@@ -4,7 +4,7 @@ use std::time::Duration;
 use clast_browser_kit::tab_control::{self, Drive, DriveError, Frames, Sent};
 use clast_browser_sdk::{Bounds, DriveInput, Popup, PopupOption};
 use clast_browser_view::personal::{
-    DriveInput as EngineInput, Driven, EngineError, FrameStream, LoadState,
+    DialogOutcome, DriveInput as EngineInput, Driven, EngineError, FrameStream, LoadState,
     PersonalContext as ChromiumContext, TabEvent, TabEventKind, TabId,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -83,9 +83,15 @@ async fn dismiss_dialog(
     updates: &mpsc::Sender<Update>,
 ) -> Result<(), EngineError> {
     match context.dismiss_dialog(tab).await {
-        Ok(Some(kind)) => {
+        Ok(Some(DialogOutcome::Dismissed(kind))) => {
             let message = format!(
                 "Chromium dismissed a {kind} dialog. JavaScript dialogs are unavailable in personal tabs."
+            );
+            notify(updates, slot, WatchUpdate::Dialog(false, message)).await;
+        }
+        Ok(Some(DialogOutcome::Left(kind))) => {
+            let message = format!(
+                "The page waits on a {kind} dialog, which the agent can answer. Take control of the tab to dismiss it."
             );
             notify(updates, slot, WatchUpdate::Dialog(false, message)).await;
         }

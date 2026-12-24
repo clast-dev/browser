@@ -200,19 +200,24 @@ impl Watching {
             stop: stopped,
             drive: inputs,
         };
-        (Self {
-            notes: WatchedNotes::default(),
-            personal: true,
-            session: String::new(),
-            tab,
-            banner: "Chromium · Personal · Separate sign-ins. Agent access, notes and WebKit tools unavailable.".into(),
-            slot,
-            frame: None,
-            drive,
-            driving: true,
-            cursor: PageCursor::Arrow,
-            _stop: stop,
-        }, start)
+        (
+            Self {
+                notes: WatchedNotes::default(),
+                personal: true,
+                session: String::new(),
+                tab,
+                banner:
+                    "Chromium · Personal · Separate sign-ins. Notes and WebKit tools unavailable."
+                        .into(),
+                slot,
+                frame: None,
+                drive,
+                driving: true,
+                cursor: PageCursor::Arrow,
+                _stop: stop,
+            },
+            start,
+        )
     }
 }
 

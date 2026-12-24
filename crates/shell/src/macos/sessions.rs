@@ -114,7 +114,15 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn set_sessions(&mut self, list: Option<Vec<SessionInfo>>, cx: &mut Context<Self>) {
+    pub(super) fn set_sessions(
+        &mut self,
+        mut list: Option<Vec<SessionInfo>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(list) = &mut list {
+            // The tab has its own row.
+            list.retain(|s| !self.personal.workspaces.contains(&s.id));
+        }
         self.sessions.list = list;
         // A shown backstage tab the session no longer has is closed.
         if let (Some(showing), Some(list)) = (&self.showing, &self.sessions.list)

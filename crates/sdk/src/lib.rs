@@ -509,7 +509,7 @@ impl std::fmt::Debug for JoinGrant {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Tab(pub String);
 
 #[derive(Debug, Clone)]

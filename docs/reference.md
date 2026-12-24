@@ -3516,8 +3516,10 @@ stay in the workspace when the grant ends, and its next app connection sees them
 
 #### An agent in a shared tab
 
-The host of a live WebKit window can send `share_tab { tab }`. The reply
-`tab_shared { code, expires_at }` carries a secret and its expiry in Unix
+A live app host whose engine is `webkit` or `chromium` can send
+`share_tab { tab }`. The Mac app shares a WebKit tab from its window's
+workspace, and a [personal Chromium tab](chromium.md#when-the-service-reaches-a-personal-tab)
+from a workspace it opens for that tab. The reply `tab_shared { code, expires_at }` carries a secret and its expiry in Unix
 milliseconds. The code works once and expires after ten minutes. Sharing
 again replaces an unused code. A tab with an active grant returns `busy`.
 
@@ -3570,7 +3572,7 @@ attributes actions to the grant ID and role.
 
 `stop_sharing { tab }` cancels any unused code and ends the tab's grant.
 The host can also revoke the grant by ID. Closing the shared tab, losing
-its WebKit host, or ending the workspace or service ends access. Revocation
+its host, or ending the workspace or service ends access. Revocation
 closes the grant's connections and streams and cancels in-flight calls.
 Reconnecting with the token returns `unauthorized`. The host's
 `takeover` pauses changes to the tab and `hand_back` restores them.
@@ -3584,7 +3586,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | Draw or clear an overlay (`set_overlay`, `clear_overlay`) | - | - | - | own grant layer | own grant layer | - |
 | Take a tab over, record a clip | - | yes | - | - | - | - |
 | Make joinable, answer joins, list and revoke grants | - | yes | - | - | - | - |
-| Share a WebKit tab, stop sharing | - | yes | - | - | - | - |
+| Share a tab, stop sharing | - | yes | - | - | - | - |
 | Ask for the person's site sign-in (`request_site_signin`) | - | - | yes | - | - | - |
 | Fill a saved login (`fill_login`) | - | - | approved grant only | - | - | - |
 

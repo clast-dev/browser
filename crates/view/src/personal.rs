@@ -3,11 +3,13 @@
 use std::collections::HashSet;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+mod host;
 #[cfg(target_os = "macos")]
 pub mod webkit;
 
+pub use self::host::{Pages, TabHost};
 pub use clast_browser_engine::{
     Bounds, DriveInput, Driven, EngineError, FrameStream, LoadState, Popup, SearchLink, TabEvent,
     TabEventKind, TabId, TabInfo,
@@ -19,8 +21,20 @@ use clast_browser_engine_chromium::{
 };
 
 /// Only presentation and navigation reach the window. Opening, closing
-/// and the lifetime of the profile stay with the view host.
-pub struct PersonalContext(ChromiumContext);
+/// and the lifetime of the profile stay with the view host. The service
+/// reaches a tab only while a [`TabHost`] serves it.
+///
+/// The second field holds the tabs whose dialogs an agent answers.
+pub struct PersonalContext(ChromiumContext, Mutex<HashSet<TabId>>);
+
+/// What [`PersonalContext::dismiss_dialog`] did with an open dialog, by its
+/// kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogOutcome {
+    Dismissed(&'static str),
+    /// An agent has the tab and answers it.
+    Left(&'static str),
+}
 
 impl PersonalContext {
     pub fn events(&self) -> EngineResult<tokio::sync::broadcast::Receiver<TabEvent>> {
@@ -46,13 +60,30 @@ impl PersonalContext {
     }
 
     /// The streamed view has no native dialog sheet. Never approve a prompt
-    /// on the person's behalf, or leave the renderer blocked on its answer.
-    pub async fn dismiss_dialog(&self, tab: &TabId) -> EngineResult<Option<&'static str>> {
+    /// on the person's behalf, or leave the renderer blocked on its answer,
+    /// unless an agent has the tab and answers it.
+    pub async fn dismiss_dialog(&self, tab: &TabId) -> EngineResult<Option<DialogOutcome>> {
         let Some(dialog) = self.0.dialog(tab).await? else {
             return Ok(None);
         };
+        let kind = dialog.kind.name();
+        if self.agent_answers().contains(tab) {
+            return Ok(Some(DialogOutcome::Left(kind)));
+        }
         self.0.answer_dialog(tab, false, None).await?;
-        Ok(Some(dialog.kind.name()))
+        Ok(Some(DialogOutcome::Dismissed(kind)))
+    }
+
+    fn agent_answers(&self) -> std::sync::MutexGuard<'_, HashSet<TabId>> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn leave_dialogs(&self, tab: &TabId, leave: bool) {
+        if leave {
+            self.agent_answers().insert(tab.clone());
+        } else {
+            self.agent_answers().remove(tab);
+        }
     }
 
     pub async fn navigate(&self, tab: &TabId, url: &str) -> EngineResult<()> {
@@ -80,8 +111,8 @@ impl PersonalContext {
     }
 }
 
-/// Owns the window's personal browser. Its context never enters the
-/// workspace service, so there is no session, token, or agent endpoint.
+/// Owns the window's personal browser. The service has no session, token or
+/// agent endpoint for a tab that nobody shares.
 pub struct Personal {
     profile: PathBuf,
     running: Option<Running>,
@@ -257,7 +288,7 @@ impl Running {
         .await
         .map_err(|error| error.to_string())?;
         let context = match engine.create_context().await {
-            Ok(context) => Arc::new(PersonalContext(context)),
+            Ok(context) => Arc::new(PersonalContext(context, Mutex::default())),
             Err(error) => {
                 engine.close().await;
                 return Err(error.to_string());
@@ -297,7 +328,7 @@ impl Running {
             let discovery = context.discover_pages().await.map_err(|e| e.to_string())?;
             let tab = context.open_tab(None).await.map_err(|e| e.to_string())?;
             self.isolated.push(Session {
-                context: Arc::new(PersonalContext(context)),
+                context: Arc::new(PersonalContext(context, Mutex::default())),
                 discovery,
                 tabs: HashSet::from([tab.clone()]),
             });

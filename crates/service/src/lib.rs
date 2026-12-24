@@ -2633,7 +2633,8 @@ impl Service {
             let e = "this workspace already has a live host";
             return reject(&mut write, ErrorCode::HostTaken, e).await;
         };
-        let _sharing = (engine == "webkit").then(|| {
+        // The engines of an app's own tabs. The service hosts Firefox itself.
+        let _sharing = matches!(engine, "webkit" | "chromium").then(|| {
             let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
             let ended = ws.pairing.tab_share_host(id);
             if !ended.is_empty() {

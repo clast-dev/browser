@@ -278,11 +278,7 @@ impl Shell {
                 notes,
                 expires_at,
             } => {
-                copy_token(
-                    &NSPasteboard::generalPasteboard(),
-                    &share_text(&code, notes.is_some()),
-                );
-                self.notice = Some(share_notice(self.share_notice(), notes.unwrap_or(0)));
+                self.copy_share(&code, notes);
                 self.share_notice_tab = Some(tab);
                 if let Some(sharing) = &mut self.sharing {
                     sharing.unclaimed = Some(expires_at);
@@ -317,6 +313,21 @@ impl Shell {
         cx.notify();
     }
 
+    /// Copies a tab's code for an agent and says so, in place of the notice
+    /// of an earlier one. `notes` counts the drafts that go with it.
+    pub(super) fn copy_share(&mut self, code: &str, notes: Option<u64>) {
+        copy_token(
+            &NSPasteboard::generalPasteboard(),
+            &share_text(code, notes.is_some()),
+        );
+        self.notice = Some(share_notice(self.share_notice(), notes.unwrap_or(0)));
+        self.share_notice_tab = None;
+        self.personal.share_notice = None;
+        if let Some(sharing) = &mut self.sharing {
+            sharing.unclaimed = None;
+        }
+    }
+
     /// Takes the paste notice down if it names `tab`'s code, or any code
     /// when `tab` is `None`.
     pub(super) fn drop_share_notice(&mut self, tab: Option<&Tab>) {
@@ -326,12 +337,13 @@ impl Shell {
         }
         if named {
             self.share_notice_tab = None;
+            self.personal.share_notice = None;
         }
     }
 
     /// The copied code is spent: only what its agent can do still needs
     /// saying, the first time.
-    fn code_claimed(&mut self) {
+    pub(super) fn code_claimed(&mut self) {
         match self.notice.as_deref() {
             Some(notice) if notice.starts_with(SHARE_WARNING) => {
                 self.notice = Some(SHARE_CLAIMED.into());
@@ -356,9 +368,10 @@ impl Shell {
         }
     }
 
-    /// Takes down what the tab's agent can do once its grant ended.
+    /// Takes down what the tab's agent can do once its grant ended. A
+    /// personal tab's relay does that for its own notice.
     pub(super) fn share_ended(&mut self) {
-        if self.notice.as_deref() == Some(SHARE_CLAIMED) {
+        if self.personal.share_notice.is_none() && self.notice.as_deref() == Some(SHARE_CLAIMED) {
             self.drop_share_notice(None);
         }
     }

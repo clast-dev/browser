@@ -1356,6 +1356,8 @@ impl Shell {
         self.agent_tabs = AgentTabs::default();
         self.workspace = None;
         self.sessions.list = None;
+        // A restarted service gives their ids to other sessions.
+        self.personal.workspaces.clear();
         self.sessions.stats = None;
         if self.usage_focus.contains_focused(window, cx) {
             self.focus.focus(window, cx);
@@ -3137,7 +3139,8 @@ fn open_window(
     // The personal profile belongs to the window, across service restarts.
     let personal = {
         let _entered = runtime.enter();
-        personal::start(preferences.clone(), updates.clone())
+        let service = endpoint.as_ref().ok().cloned();
+        personal::start(preferences.clone(), service, updates.clone())
     };
     cx.spawn(async move |_| {
         let mut reopen = Reopen::default();

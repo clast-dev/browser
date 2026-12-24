@@ -236,7 +236,13 @@ impl Shell {
                     .children(self.personal.tabs.iter().map(|page| {
                         let tab = page.tab.clone();
                         let close = tab.clone();
+                        let target = tab.clone();
                         let active = self.personal_tab() == Some(&tab);
+                        let access = self.personal.access(&tab);
+                        let chip = access
+                            .and_then(|access| access.agent.as_ref())
+                            .map(|agent| agent_chip(&agent.mark).mr(theme::ui(4.)));
+                        let held = access.is_some_and(|access| access.held);
                         let title = page
                             .info
                             .as_ref()
@@ -250,6 +256,16 @@ impl Shell {
                             .flex_shrink_0()
                             .rounded(theme::RADIUS_SM)
                             .when(active, |row| row.bg(theme::SURFACE_2))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(
+                                    move |shell, press: &gpui::MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let tab = target.clone();
+                                        shell.show_personal_menu(tab, press.position, window, cx);
+                                    },
+                                ),
+                            )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("chromium-{}", tab.0)))
@@ -269,6 +285,8 @@ impl Shell {
                                         shell.select_personal(tab.clone(), window, cx)
                                     })),
                             )
+                            .children(chip)
+                            .when(held, |row| row.child(held_marker()))
                             .when(!self.sidebar_collapsed, |row| {
                                 row.child(
                                     Button::new(SharedString::from(format!(

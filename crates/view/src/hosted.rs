@@ -12,31 +12,31 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    BodyContent, Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, HeldKey,
-    InspectOptions, InspectTarget, LoginField as EngineField, MarkerPlacement,
-    NetworkRequest as Request, Refusal, RequestDetails, SameSite, TabEvent, TabEventKind, TabId,
-    TabInfo, TrafficPoint, Viewport,
+    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, HeldKey, InspectOptions,
+    InspectTarget, LoginField as EngineField, MarkerPlacement, NetworkRequest as Request, SameSite,
+    TabEvent, TabEventKind, TabId, TabInfo, Viewport,
 };
 use clast_browser_engine_webkit::{
     LoadPhase, LoadStatus, Mouse, RECORDS_KEPT, StoreId, TabMetadata, UploadMeta, WebKitContext,
     copy_cookies, delete_cookies,
 };
 use clast_browser_sdk::host::{
-    DialogKind, HostBriefRequest, HostCall, HostCalls, HostConsoleMessage, HostDialog,
-    HostElementShot, HostEvent, HostOp, HostRequestDetails, HostRequestStep, HostResponseBody,
-    HostResult, HostSender, HostSentBody, HostTrafficPoint, LoginField, MarkerTarget, MouseEvent,
-    SiteCookieKey, ViewState,
+    HostCall, HostCalls, HostElementShot, HostEvent, HostOp, HostResult, HostSender,
+    HostTrafficPoint, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_sdk::{
-    Area, Bounds, CookieSameSite, ErrorBody, ErrorCode, Initiator, Level, LoadState,
-    NetworkRequest, SecretValue, SiteCookie, Tab, Target,
+    Area, Bounds, CookieSameSite, ErrorBody, Initiator, LoadState, SiteCookie, Tab, Target,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::actions::ActionLog;
 use crate::cursor::{AgentCursor, Pointer};
+use crate::wire::{
+    self, console_message, engine_traffic_point, error_body, host_dialog, network_request, publish,
+    request_details, traffic_point,
+};
 use crate::{Error, Result, ViewEvent, ViewNavigation, engine_error};
 
 pub(super) struct SleepRequest {
@@ -231,71 +231,6 @@ fn newest<T: Clone>(earlier: &[T], now: Vec<T>) -> Vec<T> {
     let dropped = (earlier.len() + now.len()).saturating_sub(RECORDS_KEPT);
     let all = earlier.iter().cloned().chain(now);
     all.skip(dropped).collect()
-}
-
-fn network_request(request: Request) -> NetworkRequest {
-    NetworkRequest {
-        id: request.id,
-        method: request.method,
-        url: request.url,
-        resource_type: request.resource_type,
-        status: request.status,
-        mime_type: request.mime_type,
-        failure: request.failure,
-        script: None,
-        messages: None,
-    }
-}
-
-fn traffic_point(point: TrafficPoint) -> HostTrafficPoint {
-    HostTrafficPoint {
-        log: point.log,
-        documents: point.documents,
-        requests: point.requests,
-        messages: point.messages,
-    }
-}
-
-fn request_details(details: RequestDetails) -> HostRequestDetails {
-    HostRequestDetails {
-        steps: details
-            .steps
-            .into_iter()
-            .map(|step| HostRequestStep {
-                method: step.method,
-                url: step.url,
-                request_headers: step.request_headers,
-                response_headers: step.response_headers,
-                status: step.status,
-                body: step.body.map(|body| HostSentBody {
-                    base64: body.bytes.map(|bytes| STANDARD.encode(bytes)),
-                    size: body.size,
-                    truncated: body.truncated,
-                }),
-            })
-            .collect(),
-        resource_type: details.resource_type,
-        mime_type: details.mime_type,
-        failure: details.failure,
-        started_at_ms: details.started_at_ms,
-        response_ms: details.response_ms,
-        finished_ms: details.finished_ms,
-        missed_events: details.missed_events,
-    }
-}
-
-fn console_message(message: ConsoleMessage) -> HostConsoleMessage {
-    use clast_browser_engine::Level as Logged;
-    HostConsoleMessage {
-        level: match message.level {
-            Logged::Debug => Level::Debug,
-            Logged::Info => Level::Info,
-            Logged::Warning => Level::Warning,
-            Logged::Error => Level::Error,
-        },
-        text: message.text,
-        url: message.url,
-    }
 }
 
 struct Answer {
@@ -1113,17 +1048,8 @@ impl HostedViews {
                     .ok_or_else(|| EngineError::UnknownRequest(request.clone()))?;
                 let max = usize::try_from(*max_bytes).unwrap_or(usize::MAX);
                 let body = ctx.response_body(page, request, max).await?;
-                let (text, base64) = match body.content {
-                    BodyContent::Text(text) => (Some(text), None),
-                    BodyContent::Binary(bytes) => (None, Some(STANDARD.encode(bytes))),
-                };
                 Some(HostResult::ResponseBody {
-                    body: Box::new(HostResponseBody {
-                        url: body.url,
-                        text,
-                        base64,
-                        truncated: body.truncated,
-                    }),
+                    body: Box::new(wire::response_body(body)),
                 })
             }
             HostOp::TrafficPoint => {
@@ -1590,12 +1516,7 @@ impl HostedViews {
     ) -> clast_browser_engine::Result<HostResult> {
         let (now, mut entries, mut dropped, navigated, missed_events) = match &tab.page {
             Some(page) => {
-                let since = since.map(|p| TrafficPoint {
-                    log: p.log,
-                    documents: p.documents,
-                    requests: p.requests,
-                    messages: p.messages,
-                });
+                let since = since.map(engine_traffic_point);
                 let traffic = self.context.network_since(page, since).await?;
                 let now = traffic
                     .now
@@ -1641,34 +1562,7 @@ impl HostedViews {
         };
         // The service applies its credential header predicate to these values.
         let brief = self.context.brief_traffic(page, |_| true).await?;
-        Ok(HostResult::BriefTraffic {
-            entries: brief
-                .entries
-                .into_iter()
-                .map(|entry| HostBriefRequest {
-                    request: network_request(entry.request),
-                    number: entry.number,
-                    document_url: entry.document_url.map(SecretValue),
-                    main_frame: entry.main_frame,
-                })
-                .collect(),
-            credential_headers: brief
-                .credential_headers
-                .into_iter()
-                .map(|(id, headers)| {
-                    (
-                        id,
-                        headers
-                            .into_iter()
-                            .map(|(name, value)| (name, SecretValue(value)))
-                            .collect(),
-                    )
-                })
-                .collect(),
-            now: traffic_point(brief.now),
-            dropped: brief.dropped + tab.requested.len() as u64,
-            missed_events: brief.missed_events,
-        })
+        Ok(wire::brief_traffic(brief, tab.requested.len() as u64))
     }
 
     async fn sleep(
@@ -1885,56 +1779,6 @@ where
     Ok(())
 }
 
-async fn publish(
-    sender: &HostSender,
-    tab: &str,
-    info: &TabInfo,
-    previous: Option<&TabInfo>,
-    initiator: Option<Initiator>,
-) -> clast_browser_sdk::Result<()> {
-    if previous.is_none_or(|p| p.revision != info.revision) {
-        sender
-            .event(
-                tab,
-                HostEvent::Committed {
-                    url: info.url.clone(),
-                    revision_hint: info.revision,
-                    can_go_back: info.can_go_back,
-                    can_go_forward: info.can_go_forward,
-                    initiator,
-                },
-            )
-            .await?;
-    } else if previous.is_some_and(|p| {
-        p.url != info.url
-            || p.can_go_back != info.can_go_back
-            || p.can_go_forward != info.can_go_forward
-    }) {
-        sender
-            .event(
-                tab,
-                HostEvent::UrlChanged {
-                    url: info.url.clone(),
-                    can_go_back: Some(info.can_go_back),
-                    can_go_forward: Some(info.can_go_forward),
-                },
-            )
-            .await?;
-    }
-    if previous.is_none_or(|p| p.title != info.title) {
-        sender
-            .event(
-                tab,
-                HostEvent::Title {
-                    url: info.url.clone(),
-                    title: info.title.clone(),
-                },
-            )
-            .await?;
-    }
-    Ok(())
-}
-
 fn is_load(op: &HostOp) -> bool {
     matches!(
         op,
@@ -1983,66 +1827,6 @@ fn engine_cookie(cookie: &SiteCookie) -> Cookie {
             CookieSameSite::Lax => SameSite::Lax,
             CookieSameSite::None => SameSite::None,
         }),
-    }
-}
-
-fn error_body(error: EngineError) -> ErrorBody {
-    // The service names the ref again; the detail names the input path.
-    if let EngineError::PointRefused(_, refusal, detail) = error {
-        let code = match refusal {
-            Refusal::OutsideBox => ErrorCode::OutsideBox,
-            Refusal::Covered => ErrorCode::Covered,
-            Refusal::Transformed => ErrorCode::Transformed,
-            Refusal::InFrame => ErrorCode::InFrame,
-            Refusal::GeometryChanged => ErrorCode::GeometryChanged,
-        };
-        return ErrorBody {
-            code,
-            message: detail,
-        };
-    }
-    let code = match error {
-        EngineError::UnknownTab(_) => ErrorCode::UnknownTab,
-        EngineError::UnknownRef(_) => ErrorCode::UnknownRef,
-        EngineError::UnknownRequest(_) => ErrorCode::UnknownRequest,
-        EngineError::UnknownCursor => ErrorCode::UnknownCursor,
-        EngineError::StaleRef(_) => ErrorCode::StaleRef,
-        EngineError::StaleRevision(_) => ErrorCode::StaleRevision,
-        EngineError::NotInteractable(..) => ErrorCode::NotInteractable,
-        EngineError::NavigationFailed(_) => ErrorCode::NavigationFailed,
-        EngineError::HostUnavailable(_) => ErrorCode::HostUnavailable,
-        EngineError::Unsupported(_) | EngineError::CannotCapture(_) => ErrorCode::Unsupported,
-        EngineError::Busy(_) => ErrorCode::Busy,
-        EngineError::Timeout(_) => ErrorCode::Timeout,
-        EngineError::ViewNotMounted(_) => ErrorCode::ViewNotMounted,
-        EngineError::DialogOpen(_) | EngineError::DialogOpened(_) => ErrorCode::DialogOpen,
-        EngineError::NoDialog(_) => ErrorCode::NoDialog,
-        EngineError::Interrupted(_) => ErrorCode::Interrupted,
-        EngineError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
-        EngineError::InvalidSelector(_) | EngineError::InvalidAnchor => ErrorCode::BadRequest,
-        _ => ErrorCode::Engine,
-    };
-    let message = match error {
-        // The service adds the prefix again.
-        EngineError::Engine(message) => message,
-        error => error.to_string(),
-    };
-    ErrorBody { code, message }
-}
-
-/// The engine's dialog as the host reports it, with the URL of the frame
-/// that opened it: the service marks its text with that origin, not the tab's.
-fn host_dialog(dialog: clast_browser_engine::Dialog) -> HostDialog {
-    HostDialog {
-        url: Some(dialog.url),
-        kind: match dialog.kind {
-            clast_browser_engine::DialogKind::Alert => DialogKind::Alert,
-            clast_browser_engine::DialogKind::Confirm => DialogKind::Confirm,
-            clast_browser_engine::DialogKind::Prompt => DialogKind::Prompt,
-            clast_browser_engine::DialogKind::BeforeUnload => DialogKind::BeforeUnload,
-        },
-        message: dialog.message,
-        default_prompt: dialog.default_prompt,
     }
 }
 
