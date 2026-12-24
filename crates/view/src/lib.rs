@@ -12,6 +12,8 @@ mod cursor;
 mod hosted;
 #[cfg(unix)]
 pub mod personal;
+#[cfg(unix)]
+mod wire;
 
 #[cfg(target_os = "macos")]
 pub use actions::AgentAction;

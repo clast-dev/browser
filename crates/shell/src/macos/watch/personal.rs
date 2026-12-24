@@ -4,10 +4,12 @@ use std::time::Duration;
 use clast_browser_kit::tab_control::{self, Drive, DriveError, Frames, Sent};
 use clast_browser_sdk::{Bounds, DriveInput, Popup, PopupOption};
 use clast_browser_view::personal::{
-    DriveInput as EngineInput, Driven, EngineError, FrameStream, LoadState,
+    DialogOutcome, DriveInput as EngineInput, Driven, EngineError, FrameStream, LoadState,
     PersonalContext as ChromiumContext, TabEvent, TabEventKind, TabId,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::macos::personal::Reply;
 
 use super::{Frame, FrameSlot, Stream, StreamWindow, Update, WatchStart, WatchUpdate};
 
@@ -54,17 +56,19 @@ async fn run(
         updates: updates.clone(),
     };
     let mut driver = PersonalDrive::new(context.clone(), tab.clone());
+    // What the window says of a dialog that an agent has yet to answer.
+    let mut waiting = None;
     let ended = async {
         let events = context.events().map_err(ended_message)?;
         let frames = tokio::select! {
             () = &mut stop => return Ok(()),
-            result = start_frames(&context, &tab, &slot, &updates) => result.map_err(ended_message)?,
+            result = start_frames(&context, &tab, &slot, &updates, &mut waiting) => result.map_err(ended_message)?,
         };
         let mut frames = PersonalFrames(frames);
         let ended = tokio::select! {
             () = &mut stop => Ok(()),
             result = tab_control::run(&mut frames, &mut driver, &window, &mut drive) => result,
-            result = stream_page(&context, &tab, events, &slot, &updates) => result,
+            result = stream_page(&context, &tab, events, &slot, &updates, &mut waiting) => result,
         };
         // Keep the receiver until input is settled. A replacement stream for
         // this tab must acquire the screencast before it can dispatch input.
@@ -81,18 +85,41 @@ async fn dismiss_dialog(
     tab: &TabId,
     slot: &Arc<FrameSlot>,
     updates: &mpsc::Sender<Update>,
+    waiting: &mut Option<String>,
 ) -> Result<(), EngineError> {
-    match context.dismiss_dialog(tab).await {
-        Ok(Some(kind)) => {
-            let message = format!(
-                "Chromium dismissed a {kind} dialog. JavaScript dialogs are unavailable in personal tabs."
-            );
-            notify(updates, slot, WatchUpdate::Dialog(false, message)).await;
+    let outcome = match context.dismiss_dialog(tab).await {
+        Err(EngineError::NoDialog(_)) => None,
+        outcome => outcome?,
+    };
+    if let Some(DialogOutcome::Left(kind)) = outcome {
+        let message = format!(
+            "The page waits on a {kind} dialog, which the agent can answer. Take control of the tab to dismiss it."
+        );
+        if waiting.as_ref() != Some(&message) {
+            *waiting = Some(message.clone());
+            say_waiting(updates, slot, Some(message)).await;
         }
-        Ok(None) | Err(EngineError::NoDialog(_)) => {}
-        Err(error) => return Err(error),
+        return Ok(());
+    }
+    if waiting.take().is_some() {
+        say_waiting(updates, slot, None).await;
+    }
+    if let Some(DialogOutcome::Dismissed(kind)) = outcome {
+        let message = format!(
+            "Chromium dismissed a {kind} dialog. JavaScript dialogs are unavailable in personal tabs."
+        );
+        notify(updates, slot, WatchUpdate::Dialog(false, message)).await;
     }
     Ok(())
+}
+
+async fn say_waiting(
+    updates: &mpsc::Sender<Update>,
+    slot: &Arc<FrameSlot>,
+    message: Option<String>,
+) {
+    let waits = Update::Personal(Reply::DialogWaits(slot.clone(), message));
+    let _ = updates.send(waits).await;
 }
 
 async fn start_frames(
@@ -100,11 +127,18 @@ async fn start_frames(
     tab: &TabId,
     slot: &Arc<FrameSlot>,
     updates: &mpsc::Sender<Update>,
+    waiting: &mut Option<String>,
 ) -> Result<FrameStream, EngineError> {
     // A rapid return to the tab can race Chromium stopping its old screencast.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        dismiss_dialog(context, tab, slot, updates).await?;
+        dismiss_dialog(context, tab, slot, updates, waiting).await?;
+        if waiting.is_some() {
+            // No frame comes before the agent answers, however long it takes.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            continue;
+        }
         match context.frames(tab).await {
             // A timer can open a dialog between the check and Page.startScreencast.
             Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_))
@@ -144,11 +178,12 @@ async fn stream_page(
     mut events: broadcast::Receiver<TabEvent>,
     slot: &Arc<FrameSlot>,
     updates: &mpsc::Sender<Update>,
+    waiting: &mut Option<String>,
 ) -> Result<(), String> {
     // The page may have finished loading before this stream showed it.
     let mut loaded = true;
     loop {
-        dismiss_dialog(context, tab, slot, updates)
+        dismiss_dialog(context, tab, slot, updates, waiting)
             .await
             .map_err(ended_message)?;
         if std::mem::take(&mut loaded)

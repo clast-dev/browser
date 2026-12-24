@@ -229,6 +229,19 @@ impl Shell {
             .is_some_and(|notice| notice.starts_with(SHARE_COPIED) || notice == SHARE_CLAIMED)
     }
 
+    /// Whether the paste notice is not for a bar, which would move the
+    /// personal page below it.
+    pub(super) fn notice_in_strip(&self) -> bool {
+        self.personal_tab().is_some() && self.shows_share_notice()
+    }
+
+    /// The paste notice of the personal tab on show, for the strip above it.
+    pub(super) fn personal_notice(&self) -> Option<&str> {
+        let named = self.personal.share_notice.as_ref();
+        let own = named.is_some() && named == self.personal_tab();
+        self.notice.as_deref().filter(|_| own)
+    }
+
     /// Whether an agent would get a note sent on `tab`. Until the agents are
     /// read, one might.
     pub(super) fn has_note_agent(&self, tab: &Tab) -> bool {
@@ -278,11 +291,7 @@ impl Shell {
                 notes,
                 expires_at,
             } => {
-                copy_token(
-                    &NSPasteboard::generalPasteboard(),
-                    &share_text(&code, notes.is_some()),
-                );
-                self.notice = Some(share_notice(self.share_notice(), notes.unwrap_or(0)));
+                self.copy_share(&code, notes);
                 self.share_notice_tab = Some(tab);
                 if let Some(sharing) = &mut self.sharing {
                     sharing.unclaimed = Some(expires_at);
@@ -317,6 +326,23 @@ impl Shell {
         cx.notify();
     }
 
+    /// Copies a tab's code for an agent and says so, in place of the notice
+    /// of an earlier one. `notes` counts the drafts that go with it.
+    pub(super) fn copy_share(&mut self, code: &str, notes: Option<u64>) {
+        let notice = share_notice(self.share_notice(), notes.unwrap_or(0));
+        self.copy_code(&share_text(code, notes.is_some()), notice);
+    }
+
+    pub(super) fn copy_code(&mut self, text: &str, notice: String) {
+        copy_token(&NSPasteboard::generalPasteboard(), text);
+        self.notice = Some(notice);
+        self.share_notice_tab = None;
+        self.personal.share_notice = None;
+        if let Some(sharing) = &mut self.sharing {
+            sharing.unclaimed = None;
+        }
+    }
+
     /// Takes the paste notice down if it names `tab`'s code, or any code
     /// when `tab` is `None`.
     pub(super) fn drop_share_notice(&mut self, tab: Option<&Tab>) {
@@ -326,6 +352,7 @@ impl Shell {
         }
         if named {
             self.share_notice_tab = None;
+            self.personal.share_notice = None;
         }
     }
 

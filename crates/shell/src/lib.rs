@@ -468,6 +468,15 @@ pub const SHARE_CLAIMED: &str = "An agent has this tab. It can use this tab and 
     choose Stop Sharing to end it.";
 pub const SHARE_COPIED: &str = "Copied for an agent. Paste it into the agent within 10 minutes.";
 
+/// The same for a personal Chromium tab, where the strip above the page has
+/// room for one line. It goes on to say who has the tab.
+pub const PERSONAL_COPIED: &str = "Copied for an agent. Paste it into the agent within 10 minutes. \
+    It can act here with your sign-ins.";
+pub const PERSONAL_SHARED: &str = "An agent has this tab and can act with your sign-ins. \
+    Right-click the tab to take control or stop sharing.";
+pub const PERSONAL_HELD: &str = "You have control and the agent waits. \
+    Right-click the tab to hand it back or stop sharing.";
+
 /// Whether an agent holds a grant to the window's `tab` from Copy for Agent
 /// (#565). Grants to project spaces name tabs of other workspaces.
 pub fn shares_tab(grants: &[clast_browser_sdk::GrantEntry], tab: &Tab) -> bool {
@@ -580,8 +589,8 @@ pub fn save_interface_size(state_dir: &Path, percent: u32) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::{
-        Event, Frame, INTERFACE_SIZES, SHARE_COPIED, SHARE_WARNING, Tab, TabRow, Usage,
-        interface_size, navigation_url, reads_notes, save_interface_size, save_share_warned,
+        Event, Frame, INTERFACE_SIZES, PERSONAL_COPIED, SHARE_COPIED, SHARE_WARNING, Tab, TabRow,
+        Usage, interface_size, navigation_url, reads_notes, save_interface_size, save_share_warned,
         save_sidebar_collapsed, save_sidebar_width, share_notice, share_text, share_warned,
         shares_tab, sidebar_collapsed, sidebar_width, usage_label,
     };
@@ -802,6 +811,7 @@ mod tests {
         assert!(share_notice(SHARE_WARNING, 2).contains("Your 2 notes stay private until"));
         // The window takes either notice down by its first words.
         assert!(SHARE_WARNING.starts_with(SHARE_COPIED));
+        assert!(PERSONAL_COPIED.starts_with(SHARE_COPIED));
     }
 
     #[test]
