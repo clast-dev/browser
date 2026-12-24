@@ -2,12 +2,37 @@
 //! the clear ranges, the search text and each entry's row. The GPUI code
 //! only draws these values.
 
-use clast_browser_sdk::HistoryEntry;
+use clast_browser_sdk::{Endpoint, HistoryEntry};
 
 use crate::sessions;
 
 /// The most entries the view asks the service for.
 pub const LIMIT: usize = 500;
+
+/// What to change before the list is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    None,
+    /// Remove the entry with this id.
+    Delete(String),
+    /// Remove the visits at or after the time, or all of them.
+    Clear(Option<u64>),
+}
+
+/// Makes `change` with the owner token, then reads the history for `text`.
+pub async fn change(
+    endpoint: &Endpoint,
+    change: Change,
+    text: Option<&str>,
+) -> clast_browser_sdk::Result<Vec<HistoryEntry>> {
+    let mut owner = endpoint.for_person().await?;
+    match change {
+        Change::None => {}
+        Change::Delete(id) => owner.browser().history_delete(&[id]).await?,
+        Change::Clear(since) => owner.browser().history_clear(since).await?,
+    }
+    owner.browser().history(text, Some(LIMIT)).await
+}
 
 /// What Clear history removes: the visits of the last hour, day or week,
 /// or all of them.
