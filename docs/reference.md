@@ -1741,18 +1741,26 @@ only `navigate` on an existing tab asks the app.
 
 An approved download is saved once complete and can finish after the tab
 navigates or closes, until the workspace ends. An existing file is replaced
-only with `replace: true`. Another volume gets the file under a temporary name first, so the chosen path never holds a
-part of it. A service that is killed during that copy, or a drive that does
-not respond while the service stops, can leave the temporary file. On macOS,
-saved downloads carry the quarantine attribute on volumes that support it.
-On Windows, saved downloads currently lack the `Zone.Identifier` stream.
+only with `replace: true`. Another volume gets the file under a temporary
+name first, so the chosen path never holds a part of it. A service that is
+killed during that copy, or a drive that does not respond while the service
+stops, can leave the temporary file.
+
+A volume without hard links, such as exFAT, has no single step for a new
+file: its name first holds an empty file for a few milliseconds. A kill at
+that moment leaves the empty file, and a file that another program puts in
+its place is overwritten.
+
+On macOS, saved downloads carry the quarantine attribute on volumes that
+support it. On Windows, saved downloads currently lack the
+`Zone.Identifier` stream.
 
 Workspace subscribers get `file_activity { tab, activity, outcome }`.
 `activity` is `download` or `file_picker`. `outcome` is `no_app`, `refused`
 or `timeout`, `finished` for a saved download, or `failed` for one that
-broke off or could not be saved. The
-call that caused the activity or the tab's next agent call carries the
-same fields in a `file_activity` notice. The CLI and MCP print it.
+broke off or could not be saved. The call that caused the activity or the
+tab's next agent call carries the same fields in a `file_activity` notice.
+The CLI and MCP print it.
 Local paths are private to the app's answer.
 
 ### Holding keys

@@ -133,6 +133,8 @@ fn save_using(
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
+        // A drive that stalled may answer after the workspace ended.
+        going()?;
         if replace {
             fs::rename(source, target)
         } else {
@@ -163,7 +165,8 @@ fn save_using(
     if !replace && result.as_ref().is_err_and(hard_link_unavailable) {
         going()?;
         // Creating the name fails if it is taken. The complete file then
-        // takes the place of the empty one.
+        // takes the place of the empty one. Such a volume has no single step
+        // for both, so a file put there in between is lost.
         drop(
             fs::OpenOptions::new()
                 .write(true)

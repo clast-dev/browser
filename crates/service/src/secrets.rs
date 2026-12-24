@@ -203,11 +203,13 @@ impl Redactor {
     /// it replaces what a file name cannot hold.
     pub(crate) fn and_file_names(&self) -> Option<Arc<Self>> {
         let kept = |c: char| !c.is_control() && !"\"*/:<>?\\|".contains(c);
-        Self::of(self.values.iter().flat_map(|value| {
+        let mut all = Self::of(self.values.iter().flat_map(|value| {
             let text = value.text.replace(|c| !kept(c), "_");
             let matching = value.matching;
             [value.clone(), Value { text, matching }]
-        }))
+        }))?;
+        Arc::make_mut(&mut all).hosts = self.hosts.clone();
+        Some(all)
     }
 
     /// The values also as a host has them in the hosts of the URLs in a text. In
@@ -1058,6 +1060,10 @@ mod tests {
             known.and_file_names().unwrap().str(&mut shown);
             assert_eq!(shown, "[secret].txt", "{name}");
         }
+        let held = Redactor::passwords(&["Hunter22".into()]).unwrap();
+        let mut shown = "http%3A%2F%2Fhunter22.test%2Fx.txt".to_owned();
+        held.and_hosts().and_file_names().unwrap().str(&mut shown);
+        assert!(!shown.contains("hunter22"), "{shown}");
     }
 
     #[test]
