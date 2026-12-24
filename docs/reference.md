@@ -417,10 +417,9 @@ one that does not wait never goes ahead of one already in line. After
 the line by hanging up or, on a protocol 4 connection, by cancelling the
 request. When the service stops, requests in line end at once, with `engine`
 or a closed connection. A client that hangs up before the service has written
-the answer leaves no session behind, unless it sent a `session_key`. On
-Windows an answer that is still in the pipe counts as written. A service from
-before these limits ignores `wait_ms` and starts the session. `list_waiting`
-(owner only) and the CLI show who waits, first to last:
+the answer leaves no session behind, unless it sent a `session_key`. A service
+from before these limits ignores `wait_ms` and starts the session.
+`list_waiting` (owner only) and the CLI show who waits, first to last:
 
 ```sh
 clast-browser sessions waiting      # since (Unix milliseconds) and reason

@@ -764,7 +764,11 @@ impl Packet {
 
     async fn write(self, socket: &mut WriteHalf) -> io::Result<()> {
         tokio::time::timeout(WRITE_TIMEOUT, async {
-            socket.write_all(&self.line).await?;
+            if self.unheard.is_some() {
+                local::write_taken(socket, &self.line).await?;
+            } else {
+                socket.write_all(&self.line).await?;
+            }
             if let Some((header, bytes)) = self.image {
                 socket.write_all(&header.encode()).await?;
                 socket.write_all(&bytes).await?;

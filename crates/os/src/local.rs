@@ -253,7 +253,23 @@ mod system {
     }
 }
 
+use tokio::io::AsyncWriteExt as _;
+
 pub use system::{Listener, ReadHalf, Stream, WriteHalf, answers, listen, peer_pid, same};
+
+/// Writes `message` and fails when the other end left before the system had
+/// taken it.
+///
+/// A plain `write_all` misses that on Windows: a write there ends when it is
+/// submitted, and a full pipe can still hold it back. The next write waits
+/// for it and gets its error, so the last byte is written on its own. The
+/// other end cannot have read the whole message before that, so one that read
+/// it and left at once does not look like one that never got it.
+pub async fn write_taken(write: &mut WriteHalf, message: &[u8]) -> std::io::Result<()> {
+    let (rest, last) = message.split_at(message.len().saturating_sub(1));
+    write.write_all(rest).await?;
+    write.write_all(last).await
+}
 
 #[cfg(test)]
 mod tests {
