@@ -2711,8 +2711,8 @@ Omit the flag for the viewport, or use `--ref REF` for one element. On
 Chromium, a screenshot of an element does not scroll the page. If a scrolling
 part of the page cuts the element off, that part moves for the capture and then
 back. Content that loads or appears only once it is scrolled into view can be
-missing, and a bar fixed over the element shows in the picture. To avoid both,
-scroll the element into view first with `pointer`'s `scroll_into_view`. Use
+missing: scroll the element into view first with `pointer`'s
+`scroll_into_view`. A bar fixed over the element shows in the picture. Use
 `clast-browser compare-screenshots BEFORE AFTER [--diff FILE]` to compare two
 local PNGs without connecting to the service. It prints width and height,
 changed and total pixel counts, the proportion changed, and the smallest

@@ -12,68 +12,114 @@ use crate::{Shared, Tab, Undo};
 
 /// Run on an element in the isolated world, with whether to `reveal` it: its
 /// border box in the document's CSS pixels as `[left, top, width, height]`,
-/// and whether that changed the page, which [`PUT_BACK`] undoes.
-/// JSON, or `null` when the element left the document.
+/// and whether that changed the page, which [`PUT_BACK`] undoes. JSON, or
+/// `null` when the element left the document.
+///
+/// Calls go through the prototypes: a form answers `form.scrollBy` with its
+/// control of that name.
 const MEASURE: &str = "function (reveal) {
     HELPERS;
     if (!this.isConnected) return 'null';
-    // How far to scroll for the element's middle, or for the start of one
-    // larger than the part. Nothing when all of it shows.
-    const by = (start, size, from, room, scale) => {
-        const before = (start - from) / scale;
-        const spare = room - size / scale;
-        if (before > -0.5 && before < spare + 0.5) return 0;
-        return before - Math.max(spare, 0) / 2;
+    const rectOf = (n) => Element.prototype.getBoundingClientRect.call(n);
+    const read = (n, name, of = Element) =>
+        Object.getOwnPropertyDescriptor(of.prototype, name).get.call(n);
+    const revealed = { moved: [], shown: [] };
+    // First: what follows can fail half way.
+    if (reveal) globalThis.__clastRevealed = revealed;
+
+    // Out of view, `content-visibility: auto` draws nothing. A paused
+    // animation overrides it and leaves the page's DOM alone. The other
+    // properties stand in for the containment that goes with it.
+    const show = (n) => {
+        const s = getComputedStyle(n);
+        if (s.contentVisibility !== 'auto') return;
+        const frame = { contentVisibility: 'visible' };
+        if (s.filter === 'none') frame.filter = 'opacity(1)';
+        if (s.display === 'block') frame.display = 'flow-root';
+        if (s.overflow === 'visible') frame.overflow = 'clip';
+        const shown = Element.prototype.animate.call(n, [frame, frame], 1000);
+        shown.pause();
+        revealed.shown.push(shown);
     };
-    const moved = [];
-    const shown = [];
-    const seen = this.getBoundingClientRect();
+    const showInside = (root) => {
+        for (const n of root.querySelectorAll('*')) {
+            show(n);
+            const shadow = read(n, 'shadowRoot');
+            if (shadow) showInside(shadow);
+        }
+    };
+    const seen = rectOf(this);
     if (reveal && (seen.top < 0 || seen.left < 0
         || seen.bottom > innerHeight || seen.right > innerWidth)) {
-        // Out of view, `content-visibility: auto` draws nothing. A paused
-        // animation overrides it and leaves the page's DOM alone.
-        const around = [];
-        for (let n = this; n; n = up(n)) around.push(n);
-        for (const n of [...around, ...this.querySelectorAll('*')]) {
-            if (getComputedStyle(n).contentVisibility !== 'auto') continue;
-            const show = n.animate({ contentVisibility: ['visible', 'visible'] }, 1000);
-            show.pause();
-            shown.push(show);
-        }
+        for (let n = this; n; n = up(n)) show(n);
+        const shadow = read(this, 'shadowRoot');
+        if (shadow) showInside(shadow);
+        showInside(this);
     }
-    for (let part = up(this); reveal && part; part = up(part)) {
-        if (part === document.scrollingElement
-            || (part.scrollWidth <= part.clientWidth && part.scrollHeight <= part.clientHeight)) {
-            continue;
+
+    // How a distance in `n` shows in the view: turned, scaled or flipped, as
+    // an upside down list is.
+    const mapOf = (n) => {
+        const zoom = read(n, 'currentCSSZoom');
+        let map = new DOMMatrix([zoom, 0, 0, zoom, 0, 0]);
+        for (; n; n = up(n)) {
+            const s = getComputedStyle(n);
+            const own = new DOMMatrix();
+            if (/^[^ ]+deg$/.test(s.rotate)) own.rotateSelf(parseFloat(s.rotate));
+            const [x, y = x] = s.scale.split(' ').map(Number);
+            if (x) own.scaleSelf(x, y);
+            map = own.multiply(new DOMMatrix(s.transform)).multiply(map);
         }
-        const el = this.getBoundingClientRect();
-        const outer = part.getBoundingClientRect();
-        const sx = outer.width / part.offsetWidth || 1;
-        const sy = outer.height / part.offsetHeight || 1;
-        const left = by(el.left, el.width, outer.left + part.clientLeft * sx, part.clientWidth, sx);
-        const top = by(el.top, el.height, outer.top + part.clientTop * sy, part.clientHeight, sy);
-        if (!left && !top) continue;
-        const from = [part.scrollLeft, part.scrollTop];
-        part.scrollBy({ left, top, behavior: 'instant' });
-        const now = this.getBoundingClientRect();
+        map.e = map.f = 0;
+        return map;
+    };
+    for (let part = up(this); reveal && part; part = up(part)) {
+        if (part === document.scrollingElement || !(part instanceof HTMLElement)) continue;
+        const [width, height] = [read(part, 'clientWidth'), read(part, 'clientHeight')];
+        if (read(part, 'scrollWidth') <= width && read(part, 'scrollHeight') <= height) continue;
+        // The middle of what the part shows, without borders and scrollbars.
+        const map = mapOf(part);
+        const outer = rectOf(part);
+        const inset = map.transformPoint({
+            x: read(part, 'clientLeft') + (width - read(part, 'offsetWidth', HTMLElement)) / 2,
+            y: read(part, 'clientTop') + (height - read(part, 'offsetHeight', HTMLElement)) / 2,
+        });
+        const el = rectOf(this);
+        // How far the element's middle is from it, if the part cuts it off.
+        const off = (start, size, middle, room) => {
+            const by = start + size / 2 - middle;
+            return Math.abs(by) + size / 2 > room / 2 + 0.5 ? by : 0;
+        };
+        const x = off(el.left, el.width, outer.left + outer.width / 2 + inset.x,
+            Math.abs(map.a) * width + Math.abs(map.c) * height);
+        const y = off(el.top, el.height, outer.top + outer.height / 2 + inset.y,
+            Math.abs(map.b) * width + Math.abs(map.d) * height);
+        if (!x && !y) continue;
+        const by = map.inverse().transformPoint({ x, y });
+        const at = () => [read(part, 'scrollLeft'), read(part, 'scrollTop')];
+        const [left, top] = at();
+        const scroll = (to) => Element.prototype.scrollTo.call(part, { ...to, behavior: 'instant' });
+        scroll({ left: left + by.x, top: top + by.y });
+        const now = rectOf(this);
         if (now.left === el.left && now.top === el.top) {
             // A fixed element does not move with the part.
-            part.scrollTo({ left: from[0], top: from[1], behavior: 'instant' });
+            scroll({ left, top });
             continue;
         }
-        moved.push({ part, left: from[0] - part.scrollLeft, top: from[1] - part.scrollTop });
+        const [toLeft, toTop] = at();
+        revealed.moved.push({ part, left: left - toLeft, top: top - toTop });
     }
-    if (reveal) globalThis.__clastRevealed = { moved, shown };
-    const r = this.getBoundingClientRect();
+    const r = rectOf(this);
     return JSON.stringify({ rect: [r.left + scrollX, r.top + scrollY, r.width, r.height],
-        changed: moved.length + shown.length > 0 });
+        changed: revealed.moved.length + revealed.shown.length > 0 });
 }";
 
 /// Undoes what [`MEASURE`] changed. By distance: where the person scrolled a
 /// part meanwhile, that stays.
-const PUT_BACK: &str = "for (const show of globalThis.__clastRevealed?.shown ?? []) show.cancel();
+const PUT_BACK: &str =
+    "for (const shown of globalThis.__clastRevealed?.shown ?? []) shown.cancel();
 for (const { part, left, top } of globalThis.__clastRevealed?.moved ?? []) {
-    part.scrollBy({ left, top, behavior: 'instant' });
+    Element.prototype.scrollBy.call(part, { left, top, behavior: 'instant' });
 }
 delete globalThis.__clastRevealed;";
 

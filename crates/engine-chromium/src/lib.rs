@@ -5796,21 +5796,24 @@ impl ChromiumContext {
             Area::Viewport => None,
             _ => Some(tab.turn().await?),
         };
-        // A clipped screenshot temporarily changes the compositor's origin.
-        // Never sample the viewport during that override or a live drag.
-        let viewport = if matches!(area, Area::Viewport) {
-            let guard = tab.with_page(&tab.capture).await?;
-            if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
-                return Err(EngineError::CannotCapture("pointer button held".into()));
+        // A clipped screenshot temporarily changes the compositor's origin,
+        // and one of an element what parts of the page show. Never sample the
+        // viewport during that or a live drag.
+        let capturing = match area {
+            Area::Viewport => {
+                let guard = tab.with_page(&tab.capture).await?;
+                if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
+                    return Err(EngineError::CannotCapture("pointer button held".into()));
+                }
+                Some(guard)
             }
-            Some(guard)
-        } else {
-            None
+            Area::Element(_) => Some(tab.capture.clone().lock_owned().await),
+            _ => None,
         };
         let revision = tab.revision.get();
         // A clip is in document CSS pixels; captureBeyondViewport renders
         // what lies outside the viewport instead of leaving it blank.
-        let mut _put_back = None;
+        let mut put_back = None;
         let clip = match area {
             Area::Viewport => None,
             Area::FullPage => {
@@ -5826,8 +5829,8 @@ impl ChromiumContext {
                 Some([0.0, 0.0, size("width")?, size("height")?])
             }
             Area::Element(r) => {
-                let (found, put_back) = self.revealed_box(&tab, r).await?;
-                _put_back = put_back;
+                let (found, undo) = self.revealed_box(&tab, r).await?;
+                put_back = undo;
                 Some(found)
             }
             Area::Recording(r) => {
@@ -5865,7 +5868,7 @@ impl ChromiumContext {
         // Chromium changes the page's view for a clip and then puts back what
         // it found: a size set meanwhile, or the view of another capture. So
         // the lock stays until it answers, also when the caller has gone.
-        let capturing = match viewport {
+        let capturing = match capturing {
             Some(guard) => guard,
             None => tab.capture.clone().lock_owned().await,
         };
@@ -5874,13 +5877,13 @@ impl ChromiumContext {
         let shot = tokio::spawn(async move {
             let left = || captured.revision.get() != revision;
             let shot = engine.call(&captured, "Page.captureScreenshot", params);
-            let shot = unless_left(left, shot).await;
-            drop(capturing);
-            shot
+            (unless_left(left, shot).await, capturing)
         });
-        let shot = shot
+        // Dropped in this order: the page is back before the next capture.
+        let (shot, _capturing) = shot
             .await
             .map_err(|error| EngineError::Engine(error.to_string()))?;
+        let _put_back = put_back;
         drop(settled);
         if left() {
             return Err(match area {

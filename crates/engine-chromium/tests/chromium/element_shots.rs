@@ -10,8 +10,9 @@ use clast_browser_engine_chromium::{
 use serde_json::{Value, json};
 
 /// Buttons of 80 by 60 with a blue border and a red fill. The person looks at
-/// [100, 4304]: `edge` is cut by the top of the view, `skipped` is not drawn
-/// out of view, and `nested` is cut off by two parts that scroll.
+/// [100, 4304]: `edge` is cut by the top of the view, and `skipped`, `section`
+/// and what `shadow` holds are not drawn out of view. `nested` is cut off by
+/// two parts that scroll, and `flipped` by one that shows upside down.
 const PAGE: &str = "data:text/html,<style>\
     *{margin:0} body{height:9000px;width:3000px}\
     button{all:unset;box-sizing:border-box;position:absolute;width:80px;height:60px;\
@@ -22,6 +23,12 @@ const PAGE: &str = "data:text/html,<style>\
     <button aria-label=top style='left:40px;top:30px'></button>\
     <div style='content-visibility:auto;position:absolute;top:200px;width:300px;height:200px'>\
       <button aria-label=skipped style='left:40px;top:30px'></button></div>\
+    <div style='position:absolute;top:500px;width:300px;padding-top:100px'>\
+      <div role=button aria-label=section tabindex=0 \
+        style='content-visibility:auto;width:80px;height:60px'>\
+        <button tabindex=-1 style='left:0;top:0'></button></div></div>\
+    <widget-card role=button aria-label=shadow tabindex=0 \
+      style='position:absolute;left:400px;top:200px;width:80px;height:60px'></widget-card>\
     <button aria-label=edge style='left:140px;top:4270px'></button>\
     <button aria-label=aside style='left:2500px;top:8000px'></button>\
     <div class=part id=outer style='left:300px;top:4400px;width:300px;height:250px'><div>\
@@ -30,7 +37,15 @@ const PAGE: &str = "data:text/html,<style>\
         <button aria-label=fixed style='position:fixed;left:20px;top:300px'></button>\
       </div></div></div></div>\
     <div class=part id=list style='left:300px;top:4700px'><div>\
-      <button aria-label=item style='left:500px;top:1200px'></button></div></div>";
+      <button aria-label=item style='left:500px;top:1200px'></button></div></div>\
+    <form class=part style='left:600px;top:4400px;transform:scale(-1,-1)'><div>\
+      <input name=scrollBy><input name=scrollTo><input name=animate>\
+      <button aria-label=flipped style='left:500px;top:1200px'></button></div></form>\
+    <script>\
+      const root = document.querySelector('widget-card').attachShadow({mode: 'open'});\
+      root.innerHTML = `<div style='content-visibility:auto;height:60px'><div style='box-sizing:\
+        border-box;height:60px;background:rgb(255,0,0);border:5px solid rgb(0,0,255)'></div></div>`\
+    </script>";
 
 /// Where the page and both of its parts are scrolled to.
 const SCROLLED: &str =
@@ -102,7 +117,9 @@ fn assert_whole(png: &[u8], name: &str) {
 async fn an_elements_screenshot_leaves_the_page_where_it_was_scrolled() {
     let chromium = launch().await;
     let context = chromium.create_context().await.unwrap();
-    let names = ["top", "skipped", "edge", "aside", "nested", "fixed"];
+    let names = [
+        "top", "skipped", "section", "shadow", "edge", "aside", "nested", "fixed", "flipped",
+    ];
     let (tab, areas) = scrolled(&context, names).await;
     for (name, area) in names.iter().zip(&areas) {
         let shot = context.screenshot(&tab, area).await.unwrap();
@@ -137,7 +154,8 @@ async fn a_person_scrolls_on_while_an_element_is_captured_over_and_over() {
                 shot = context.screenshot(&tab, &area) => match shot {
                     Ok(shot) => assert_whole(&shot.png, name),
                     // Scrolling the part moves the element off its picture.
-                    Err(error) => assert!(error.to_string().contains("retry"), "{name}: {error}"),
+                    Err(error) if name == "item" && error.to_string().contains("retry") => {}
+                    Err(error) => panic!("{name}: {error}"),
                 }
             }
         }
@@ -147,5 +165,38 @@ async fn a_person_scrolls_on_while_an_element_is_captured_over_and_over() {
             assert!(Instant::now() < deadline, "{name}: stopped at {at}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn a_part_scrolled_while_it_shows_an_element_keeps_that_distance() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let (tab, [item]) = scrolled(&context, ["item"]).await;
+    // As the person's own scroll would, when the part has moved for the capture.
+    let scroll = "list.onscroll = () => { \
+                    window.moved = list.scrollTop; list.onscroll = null; list.scrollBy({top: 50, behavior: 'instant'}) }; 1";
+    eval(&context, &tab, scroll).await;
+    let error = context.screenshot(&tab, &item).await.unwrap_err();
+    assert!(error.to_string().contains("retry"), "{error}");
+    let at = eval(&context, &tab, "[moved, list.scrollLeft, list.scrollTop]").await;
+    assert_eq!(at, json!([1155, 0, 50]));
+    assert_whole(&context.screenshot(&tab, &item).await.unwrap().png, "item");
+}
+
+/// A watch takes pictures of the view in between.
+#[tokio::test]
+async fn a_picture_of_the_view_never_shows_a_part_moved_for_an_element() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let (tab, [item]) = scrolled(&context, ["item"]).await;
+    let still = context.screenshot(&tab, &Area::Viewport).await.unwrap().png;
+    for _ in 0..15 {
+        let (shot, view) = tokio::join!(
+            context.screenshot(&tab, &item),
+            context.screenshot(&tab, &Area::Viewport)
+        );
+        assert_whole(&shot.unwrap().png, "item");
+        assert!(view.unwrap().png == still, "the part was moved");
     }
 }
