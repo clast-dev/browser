@@ -14,7 +14,7 @@
 //! of a workspace's earlier browsers stay retired.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -3240,7 +3240,10 @@ impl Service {
             if let Some(origin) = lock(&dispatched.frame).take() {
                 audit.in_frame(origin);
             }
-            audit.hide(std::mem::take(&mut lock(&dispatched.passwords)));
+            audit.hide(
+                std::mem::take(&mut lock(&dispatched.passwords)),
+                std::mem::take(&mut lock(&dispatched.short)),
+            );
             audit.hide_checks(&lock(&dispatched.revealed));
             if let Some(event) = audit.finish(&w.events.journal, &result, retained) {
                 self.journal.append(event).await;
@@ -4574,7 +4577,12 @@ impl Service {
     /// dialog is a reply.
     async fn failed(&self, shown: Option<&Shown<'_>>, failure: Failure) -> ErrorBody {
         let dialog = match failure {
-            Failure::Error(e) | Failure::Moved(e) => return e,
+            Failure::Error(e) | Failure::Moved(e) => {
+                return match shown {
+                    Some(shown) => shown.error(e).await,
+                    None => e,
+                };
+            }
             // A workflow step that opened one failed there, and says why.
             Failure::Refused(dialog) | Failure::Opened(dialog) => dialog,
         };
@@ -4711,12 +4719,18 @@ impl Service {
             Ok(())
         };
         let tab = TabId(tab);
-        let snapshot = |snap: &clast_browser_engine::PageSnapshot| {
+        let snapshot = |snap: &clast_browser_engine::PageSnapshot, short: &[String]| {
             if self.journal.recording() {
-                entry.events.journal.snapshot(&client, snap, false);
+                entry.events.journal.snapshot(&client, snap, short, false);
+                let mut reads = lock(&dispatched.short);
+                // More hide the event whole.
+                if reads.len() <= secrets::MAX_READS {
+                    reads.insert(short.into());
+                }
             }
         };
         let revealed = |text: &str| lock(&dispatched.revealed).push(text.to_owned());
+        let hides = Self::hides_passwords(entry, access);
         let running = Box::pin(workflow::run_planned(
             ws.as_ref(),
             &caps,
@@ -4727,6 +4741,7 @@ impl Service {
             items,
             &secrets,
             entry.events.tab_secrets.typed(&client),
+            hides,
             &snapshot,
             observe_selectors,
             entry.show_revealed_passwords.then_some(&revealed),
@@ -4742,7 +4757,6 @@ impl Service {
         if !ran.selectors.is_empty() {
             lock(&entry.events.brief).workflow(&client, ran.selectors);
         }
-        let hides = Self::hides_passwords(entry, access);
         let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
         let failed = match ran.failed {
             Some((step, failure)) => Some(FailedStep {
@@ -5088,10 +5102,12 @@ impl Service {
                     Some(_) => ws.typed_passwords(&tab).await.map_err(fail)?,
                     None => Vec::new(),
                 };
-                let snap = match (entry.show_revealed_passwords, root.as_deref()) {
-                    (true, root) => ws.snapshot_with_revealed_passwords(&tab, root).await,
-                    (false, Some(r)) => ws.snapshot_root(&tab, r).await,
-                    (false, None) => ws.snapshot(&tab).await,
+                let root = root.as_deref();
+                let (snap, short) = if entry.show_revealed_passwords {
+                    let shown = ws.snapshot_with_revealed_passwords(&tab, root).await;
+                    shown.map(|snap| (snap, Vec::new()))
+                } else {
+                    ws.snapshot_and_short(&tab, root).await
                 }
                 .map_err(fail)?;
                 // Revealed values belong only in the explicit test reply.
@@ -5100,7 +5116,7 @@ impl Service {
                     entry
                         .events
                         .journal
-                        .snapshot(&client, &snap, root.is_some());
+                        .snapshot(&client, &snap, &short, root.is_some());
                 }
                 let scoped = scope::apply(&snap.text, &scope);
                 let omitted = scoped.omitted;
@@ -6663,13 +6679,14 @@ impl Service {
         // A hung page must not hold the reply for two more call deadlines.
         let deadline = tokio::time::Instant::now() + CAPTURE_TIME;
         if caps.contains(&Capability::Snapshot)
-            && let Ok(Ok(snap)) = tokio::time::timeout_at(deadline, ws.snapshot(tab)).await
+            && let read = tokio::time::timeout_at(deadline, ws.snapshot_and_short(tab, None))
+            && let Ok(Ok((snap, short))) = read.await
             // Not kept without them: its address could show one.
             && let Ok(passwords) = ws.typed_passwords(tab).await
         {
             if self.journal.recording() {
                 let client = client_tab(tab.0.clone(), epoch);
-                entry.events.journal.snapshot(&client, &snap, false);
+                entry.events.journal.snapshot(&client, &snap, &short, false);
             }
             let mut url = snap.url;
             secrets::hide_address(&passwords, redactor.as_deref(), &mut url);
@@ -6683,7 +6700,8 @@ impl Service {
             });
             // Redacting a large snapshot takes a while: off the runtime's
             // threads and within the deadline, or the snapshot is not kept.
-            let reply = match redactor.as_ref().and_then(|r| r.over(&passwords)) {
+            let over = |r: &Arc<secrets::Redactor>| r.over(&passwords, [&short[..]]);
+            let reply = match redactor.as_ref().and_then(over) {
                 None => Some(reply),
                 Some(r) => {
                     let redacting = tokio::task::spawn_blocking(move || {
@@ -10108,6 +10126,17 @@ impl<'a> Shown<'a> {
         }
     }
 
+    /// The error `e` of a call on the tab.
+    async fn error(&self, e: ErrorBody) -> ErrorBody {
+        if !self.hides {
+            return e;
+        }
+        // First: a close of the tab takes them with it.
+        let typed = self.entry.events.tab_secrets.typed(&self.client);
+        let passwords = self.ws.typed_passwords(&self.tab).await;
+        hidden_error(e, passwords, typed.as_deref())
+    }
+
     /// An address of the tab, with the one [`Op::TabInfo`] would answer.
     async fn address(&self, url: &str) -> (String, String) {
         let mut shown = url.to_owned();
@@ -10122,6 +10151,36 @@ impl<'a> Shown<'a> {
         }
         (url.to_owned(), shown)
     }
+}
+
+/// The error `e` of a call on a tab, which can name an address or an element of
+/// the page, without the values of `known` and what the tab's password fields
+/// held. When that is not known, why is all the error says next to its code.
+pub(crate) fn hidden_error(
+    mut e: ErrorBody,
+    passwords: clast_browser_engine::Result<Vec<String>>,
+    known: Option<&secrets::Redactor>,
+) -> ErrorBody {
+    // The service's and the browser's own words.
+    if matches!(
+        e.code,
+        ErrorCode::UnknownTab
+            | ErrorCode::TabClosed
+            | ErrorCode::BrowserCrashed
+            | ErrorCode::PageCrashed
+            | ErrorCode::HostUnavailable
+            | ErrorCode::UnderHumanControl
+            | ErrorCode::StaleRef
+            | ErrorCode::UnknownRef
+    ) {
+        return e;
+    }
+    match passwords {
+        Ok(passwords) => secrets::hide_error(&passwords, known, &mut e),
+        Err(EngineError::UnknownTab(_)) => e.message = "the tab closed during the call".into(),
+        Err(gone) => e.message = error(gone).message,
+    }
+    e
 }
 
 /// Hides in a reply what the password fields of its tab, `shown`, held. Each
@@ -10805,6 +10864,9 @@ pub(crate) struct Dispatch {
     frame: std::sync::Mutex<Option<String>>,
     /// What the password fields of the journaled change's tab held.
     passwords: std::sync::Mutex<Vec<String>>,
+    /// The short passwords the engine hid in the snapshots a journaled workflow
+    /// checked, once for each time it hid others.
+    short: std::sync::Mutex<BTreeSet<Arc<[String]>>>,
     /// The texts a workflow checked for that only a snapshot with revealed
     /// passwords shows.
     revealed: std::sync::Mutex<Vec<String>>,

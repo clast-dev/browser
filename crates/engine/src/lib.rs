@@ -1726,6 +1726,24 @@ pub trait Context: Send + Sync + 'static {
         }
     }
 
+    /// [`Context::snapshot`], or [`Context::snapshot_root`] with a `root`, and
+    /// the passwords shorter than [`hidden::MIN_COPIED`] that the engine hid
+    /// inside any text of it, as a field of the page showed them. Empty for an
+    /// engine that does not.
+    fn snapshot_and_short(
+        &self,
+        tab: &TabId,
+        root: Option<&str>,
+    ) -> impl Future<Output = Result<(PageSnapshot, Vec<String>)>> + Send {
+        async move {
+            let snapshot = match root {
+                Some(r) => self.snapshot_root(tab, r).await,
+                None => self.snapshot(tab).await,
+            };
+            Ok((snapshot?, Vec::new()))
+        }
+    }
+
     /// Clicks the element behind `r`. A ref from an older revision fails
     /// with [`EngineError::StaleRef`]; it is never re-resolved by role or name.
     fn click(&self, tab: &TabId, r: &str) -> impl Future<Output = Result<()>> + Send;
