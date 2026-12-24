@@ -5,6 +5,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Take, Write};
 use std::path::Path;
 
+use tempfile::NamedTempFile;
+
 // A Chromium capture can be 16384 CSS px on either side at up to 4x.
 const MAX_SIDE: u32 = 65_536;
 // A page 8192 px wide at that height. A few MiB of PNG can claim far more,
@@ -60,26 +62,34 @@ impl fmt::Display for ScreenshotComparison {
 /// Compares noninterlaced, still PNGs as 8-bit RGBA, decoding one row at a time.
 /// A requested difference PNG is published privately at a new path only
 /// after both inputs have been validated and at least one pixel differs.
+/// An unusable input fails with [`io::ErrorKind::InvalidInput`].
 pub fn compare_screenshots(
     before: &Path,
     after: &Path,
     diff: Option<&Path>,
 ) -> io::Result<ScreenshotComparison> {
-    compare_with_output(before, after, diff).map(|(result, _)| result)
+    let (result, temp) = compare_with_output(before, after, diff)?;
+    if let (Some(temp), Some(path)) = (temp, diff) {
+        temp.persist_noclobber(path)
+            .map_err(|e| output_error(path, e.error))?;
+    }
+    Ok(result)
 }
 
+/// Returns a difference as a temporary file beside `diff`, positioned at its
+/// start. The caller persists it there.
 pub(crate) fn compare_with_output(
     before: &Path,
     after: &Path,
     diff: Option<&Path>,
-) -> io::Result<(ScreenshotComparison, Option<File>)> {
+) -> io::Result<(ScreenshotComparison, Option<NamedTempFile>)> {
     let mut a = open(before)?;
     let mut b = open(after)?;
     if let Some(path) = diff {
         match path.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(file_error(path, e)),
-            Ok(_) => return Err(file_error(path, "difference output already exists")),
+            Err(e) => return Err(output_error(path, e)),
+            Ok(_) => return Err(output_error(path, "difference output already exists")),
         }
     }
     let result = compare((&mut a, before), (&mut b, after), None)?;
@@ -89,8 +99,8 @@ pub(crate) fn compare_with_output(
 
     // Validate before creating an output. Reuse the open files for the pass
     // that renders the difference, so a path replacement cannot swap inputs.
-    a.rewind().map_err(|e| file_error(before, e))?;
-    b.rewind().map_err(|e| file_error(after, e))?;
+    a.rewind().map_err(|e| input_error(before, e))?;
+    b.rewind().map_err(|e| input_error(after, e))?;
     let mut temp = crate::capture_store::temporary_file(path)?;
     let result = compare(
         (&mut a, before),
@@ -102,35 +112,39 @@ pub(crate) fn compare_with_output(
     }
     temp.as_file_mut()
         .rewind()
-        .map_err(|e| file_error(path, e))?;
-    let file = temp
-        .persist_noclobber(path)
-        .map_err(|e| file_error(path, e.error))?;
-    Ok((result, Some(file)))
+        .map_err(|e| output_error(path, e))?;
+    Ok((result, Some(temp)))
 }
 
-fn file_error(path: &Path, reason: impl fmt::Display) -> io::Error {
+fn input_error(path: &Path, reason: impl fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{path:?}: {reason}"))
+}
+
+fn output_error(path: &Path, reason: impl fmt::Display) -> io::Error {
     io::Error::other(format!("{path:?}: {reason}"))
 }
 
 fn open(path: &Path) -> io::Result<File> {
     let regular = |meta: &std::fs::Metadata| {
         if !meta.is_file() {
-            return Err(file_error(path, "expected a regular file"));
+            return Err(input_error(path, "expected a regular file"));
         }
         if meta.len() > MAX_BYTES {
-            return Err(file_error(path, format_args!("file exceeds {MAX_MIB} MiB")));
+            return Err(input_error(
+                path,
+                format_args!("file exceeds {MAX_MIB} MiB"),
+            ));
         }
         Ok(())
     };
-    regular(&path.metadata().map_err(|e| file_error(path, e))?)?;
+    regular(&path.metadata().map_err(|e| input_error(path, e))?)?;
     let mut options = OpenOptions::new();
     options.read(true);
     // A FIFO swapped in after the metadata check must not block open.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(path).map_err(|e| file_error(path, e))?;
-    regular(&file.metadata().map_err(|e| file_error(path, e))?)?;
+    let file = options.open(path).map_err(|e| input_error(path, e))?;
+    regular(&file.metadata().map_err(|e| input_error(path, e))?)?;
     Ok(file)
 }
 
@@ -142,25 +156,25 @@ fn rows<'a>(file: &'a mut File, path: &Path) -> io::Result<Rows<'a>> {
     decoder.ignore_checksums(false);
     let header = decoder
         .read_header_info()
-        .map_err(|e| file_error(path, e))?;
+        .map_err(|e| input_error(path, e))?;
     if header.interlaced {
-        return Err(file_error(path, "interlaced PNGs are unsupported"));
+        return Err(input_error(path, "interlaced PNGs are unsupported"));
     }
     if header.width > MAX_SIDE || header.height > MAX_SIDE {
-        return Err(file_error(
+        return Err(input_error(
             path,
             format_args!("dimensions exceed {MAX_SIDE} px per side"),
         ));
     }
     if u64::from(header.width) * u64::from(header.height) > MAX_PIXELS {
-        return Err(file_error(
+        return Err(input_error(
             path,
             format_args!("the image exceeds {MAX_PIXELS} pixels"),
         ));
     }
-    let reader = decoder.read_info().map_err(|e| file_error(path, e))?;
+    let reader = decoder.read_info().map_err(|e| input_error(path, e))?;
     if reader.info().animation_control.is_some() {
-        return Err(file_error(path, "animated PNGs are unsupported"));
+        return Err(input_error(path, "animated PNGs are unsupported"));
     }
     Ok(reader)
 }
@@ -184,14 +198,14 @@ fn compare(
     let (width, height) = a.info().size();
     let (bw, bh) = b.info().size();
     if (width, height) != (bw, bh) {
-        return Err(file_error(
+        return Err(input_error(
             after_path,
             format_args!("{bw}x{bh} does not match {width}x{height} in {before_path:?}"),
         ));
     }
     let channels = |r: &Rows<'_>| r.output_color_type().0.samples();
     let (ac, bc) = (channels(&a), channels(&b));
-    let mut read = |writer: Option<&mut dyn Write>| {
+    let mut read = |writer: Option<(&mut dyn Write, &Path)>| {
         let mut writer = writer;
         let mut diff_row = Vec::new();
         let mut changed_pixels = 0;
@@ -217,8 +231,10 @@ fn compare(
                     diff_row.extend(if changed { CHANGED } else { [light; 3] });
                 }
             }
-            if let Some(writer) = writer.as_mut() {
-                writer.write_all(&diff_row)?;
+            if let Some((writer, path)) = writer.as_mut() {
+                writer
+                    .write_all(&diff_row)
+                    .map_err(|e| output_error(path, e))?;
                 diff_row.clear();
             }
         }
@@ -240,12 +256,12 @@ fn compare(
     let Some((file, path)) = diff else {
         return read(None);
     };
-    let png_error = |e| file_error(path, e);
+    let png_error = |e| output_error(path, e);
     let mut encoder = png::Encoder::new(file, width, height);
     encoder.set_color(png::ColorType::Rgb);
     let mut png = encoder.write_header().map_err(png_error)?;
     let mut stream = png.stream_writer().map_err(png_error)?;
-    let result = read(Some(&mut stream))?;
+    let result = read(Some((&mut stream, path)))?;
     stream.finish().map_err(png_error)?;
     png.finish().map_err(png_error)?;
     Ok(result)
@@ -254,15 +270,15 @@ fn compare(
 fn next_row<'a>(reader: &'a mut Rows<'_>, path: &Path) -> io::Result<&'a [u8]> {
     reader
         .next_row()
-        .map_err(|e| file_error(path, e))?
+        .map_err(|e| input_error(path, e))?
         .map(|r| r.data())
-        .ok_or_else(|| file_error(path, "missing PNG row"))
+        .ok_or_else(|| input_error(path, "missing PNG row"))
 }
 
 fn finish(reader: &mut Rows<'_>, path: &Path) -> io::Result<()> {
     // Read through the end of IDAT, including its checksum, then through IEND.
-    reader.next_row().map_err(|e| file_error(path, e))?;
-    reader.finish().map_err(|e| file_error(path, e))
+    reader.next_row().map_err(|e| input_error(path, e))?;
+    reader.finish().map_err(|e| input_error(path, e))
 }
 
 #[cfg(test)]

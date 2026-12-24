@@ -9,7 +9,8 @@ use std::time::Duration;
 use clast_browser_engine::{Capability, Chord, Context, EngineError, TabId};
 use clast_browser_protocol::{
     Condition, ErrorBody, ErrorCode, Gesture, MAX_EXTRACT_BYTES, MAX_SECRET_BYTES, MAX_SECRETS,
-    MAX_SLEEP_MS, Reply, SecretValue, Step, Target, Text, WORKFLOW_DEADLINE_MS, WorkflowStep,
+    MAX_SLEEP_MS, Reply, SECRET_MARK, SecretValue, Step, Target, Text, WORKFLOW_DEADLINE_MS,
+    WorkflowStep,
 };
 use tokio::time::Instant;
 
@@ -891,7 +892,7 @@ impl<C: Context> Runner<'_, C> {
                 self.needs(Capability::Snapshot)?;
                 let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
                 (self.observe_snapshot)(&snap);
-                Ok(quoted(&snap.text).any(|s| s.contains(text.as_str())))
+                Ok(quoted(&snap.text).any(|s| shows(&s, text)))
             }
             Condition::Url(part) => {
                 let info = self.ctx.tab_info(self.tab).await.map_err(crate::fail)?;
@@ -1002,6 +1003,13 @@ pub(crate) fn test_id_selector(id: &str) -> String {
         .join(",")
 }
 
+/// Whether a snapshot string shows `text`. A part of the mark is no text of
+/// the page, so each mark counts as one character, which no page can hold.
+fn shows(shown: &str, text: &str) -> bool {
+    let whole = |s: &str| s.replace(SECRET_MARK, "\0");
+    !text.contains('\0') && whole(shown).contains(&whole(text))
+}
+
 /// The names and values in snapshot text: its JSON string literals, decoded.
 fn quoted(snapshot: &str) -> impl Iterator<Item = String> + '_ {
     snapshot.lines().flat_map(|line| {
@@ -1108,6 +1116,19 @@ mod tests {
             element: None,
             note_capture: None,
         }
+    }
+
+    #[test]
+    fn a_text_check_finds_the_whole_secret_mark_or_none_of_it() {
+        let shown = "Typed [secret] today";
+        for text in ["Typed", "Typed ", " today", "[secret]", "Typed [secret] t"] {
+            assert!(shows(shown, text), "{text}");
+        }
+        for text in ["Typed [secr", "cret] today", "secret", "Typed  today", "\0"] {
+            assert!(!shows(shown, text), "{text}");
+        }
+        assert!(!shows("[secret] [secret]", "[secret] [sec"));
+        assert!(shows("The secret garden", "secret"));
     }
 
     fn wait(ms: u64) -> WorkflowStep {

@@ -105,7 +105,8 @@
 //! refuses an event a replay cannot repeat, naming it. A navigation recorded
 //! as an origin only (`journal.full_urls` off) is saved as a `url_N` variable,
 //! listed in the output: `run` needs a `--var url_N=https://...` for it, as it
-//! needs a `--var value_N=TEXT` for each other variable the file lists, and `--var secret_N=VALUE` for each secret
+//! needs a `--var text_N=TEXT` for each text check whose text the journal hid,
+//! a `--var value_N=TEXT` for each other variable the file lists, and `--var secret_N=VALUE` for each secret
 //! (a value on a command line shows in the process list; keep real secrets
 //! out of shared machines). It prints the workflow's receipt, with the evidence
 //! handles when a step failed, and exits 1 then. A missing variable stops
