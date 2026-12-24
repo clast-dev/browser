@@ -166,6 +166,8 @@ async fn a_renamed_binary_starts_as_clast_browser_does_or_is_refused() {
     };
     let message = refused("exit 1").await;
     assert!(message.contains("does not run here"), "{message}");
+    let message = refused("echo 'true (GNU coreutils) 9.7'").await;
+    assert!(message.contains("is not clast-browser"), "{message}");
     // `clast-browserd` under another name.
     let old = "echo 'unknown argument \"--version\"' >&2
         echo 'usage: clast-browser serve --socket PATH' >&2; exit 2";
@@ -174,7 +176,10 @@ async fn a_renamed_binary_starts_as_clast_browser_does_or_is_refused() {
     assert!(!dir.path().join("service.log").exists());
 
     let started = dir.path().join("started");
-    let body = format!("[ \"$1\" != serve ] || touch '{}'", started.display());
+    let body = format!(
+        "[ \"$1\" = serve ] && touch '{}' || echo 0.1.0",
+        started.display()
+    );
     let daemon = script_named(dir.path(), "clast-browser-x86_64", &body);
     let ours = clast_browser_protocol::PROTOCOL_VERSION;
     let endpoint = endpoint(dir.path());
@@ -191,14 +196,20 @@ async fn a_renamed_binary_starts_as_clast_browser_does_or_is_refused() {
 }
 
 /// #722: the npm package's `clast-browser` on `PATH` is a link to a script
-/// beside the binary, and newer than it. That is no other build.
+/// beside the binary, and newer than it. That is no other build, not even
+/// before the script gave a binary npm just unpacked its release time back.
 #[tokio::test]
 async fn a_script_beside_the_running_binary_does_not_replace_it() {
     let dir = StateDir::new("cb722");
     let binary = dir.path().join("clast-browser");
     std::fs::write(&binary, "the binary").unwrap();
+    let file = std::fs::File::options().write(true).open(&binary).unwrap();
+    let released = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    file.set_modified(released).unwrap();
     let running = clast_browser_sdk::exe_build(&binary).unwrap();
-    let launcher = script_named(dir.path(), "run.sh", "exit 0");
+    let restore = "touch -d 2023-11-14T22:13:20Z \"${0%/*}\"/../clast-browser; echo 0.1.0";
+    let launcher = script_named(dir.path(), "run.sh", restore);
+    file.set_modified(std::time::SystemTime::now()).unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let daemon = bin.join("clast-browser");
@@ -213,6 +224,8 @@ async fn a_script_beside_the_running_binary_does_not_replace_it() {
             let ensured = endpoint.ensure_service_with(&daemon).await;
             assert_eq!(ensured.unwrap(), Ensured::Running);
         }
+        let build = clast_browser_sdk::exe_build(&binary).unwrap();
+        assert_eq!(build, running, "the script ran");
     };
     tokio::select! {
         () = client => {}
@@ -231,7 +244,7 @@ async fn a_started_service_of_another_protocol_is_named() {
         let daemon = script(
             dir.path(),
             &format!(
-                "[ \"$1\" = --version ] || touch '{}'",
+                "[ \"$1\" = --version ] && echo 0.1.0 || touch '{}'",
                 started.to_str().unwrap()
             ),
         );
@@ -258,7 +271,7 @@ async fn a_started_service_of_another_protocol_is_named() {
 async fn an_unusable_binary_leaves_the_running_service() {
     let dir = StateDir::new("cb530");
     // As the npm package has it: the binary beside it tells the build.
-    script(dir.path(), "exit 2");
+    std::fs::write(dir.path().join("clast-browser"), "the binary").unwrap();
     let daemon = script_named(dir.path(), "run.sh", "exit 2");
     let ours = clast_browser_protocol::PROTOCOL_VERSION;
     let endpoint = endpoint(dir.path());

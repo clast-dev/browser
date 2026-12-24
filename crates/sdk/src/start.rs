@@ -249,12 +249,17 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
                 // The running service stays when nothing usable would take
                 // its place. An installed one is the manager's to start.
                 if installed.is_none() {
-                    match usable(daemon).await {
+                    let daemon = match usable(daemon).await {
                         Err(Error::Binary(_)) if status.speaks_ours() => {
                             return Ok(Ensured::Running);
                         }
                         daemon => daemon?,
                     };
+                    // That ran the npm package's script, which gives a
+                    // binary npm just unpacked its release time back.
+                    if status.plan(build_of(&daemon).as_deref()) == Plan::Use {
+                        return Ok(Ensured::Running);
+                    }
                 }
                 if stop(socket, state_dir, None).await?.is_err() {
                     // A session appeared after the status: keep this one
@@ -516,7 +521,9 @@ fn daemon_for(exe: Option<&Path>, path: Option<&std::ffi::OsStr>) -> PathBuf {
 /// longer name, such as `clast-browser-x86_64`.
 fn is_legacy(exe: &Path) -> bool {
     let name = exe.file_name().unwrap_or_default().to_ascii_lowercase();
-    name.as_encoded_bytes().starts_with(LEGACY.as_bytes())
+    let more = name.as_encoded_bytes().strip_prefix(LEGACY.as_bytes());
+    // Not `clast-browserdev`.
+    more.is_some_and(|more| !more.first().is_some_and(u8::is_ascii_alphanumeric))
 }
 
 /// The arguments before the daemon's flags: `serve`, whatever name
@@ -529,14 +536,17 @@ pub fn serve_args(daemon: &Path) -> &'static [&'static str] {
 /// nothing about that: the npm package's stands beside its `clast-browser`,
 /// and what another one runs is not known.
 fn build_of(daemon: &Path) -> Option<String> {
-    let mut start = [0; 2];
-    let read = std::fs::File::open(daemon).and_then(|mut file| file.read_exact(&mut start));
-    if read.is_err() || &start != b"#!" {
+    let is_script = |file: &Path| {
+        let mut start = [0; 2];
+        let read = std::fs::File::open(file).and_then(|mut file| file.read_exact(&mut start));
+        read.is_ok() && &start == b"#!"
+    };
+    if !is_script(daemon) {
         return exe_build(daemon);
     }
     let script = std::fs::canonicalize(daemon).ok()?;
     let binary = script.with_file_name(file_name(SERVICE));
-    exe_build(&binary).filter(|_| binary != script)
+    exe_build(&binary).filter(|_| !is_script(&binary))
 }
 
 /// How to give the client a `clast-browser` it can start.
@@ -544,7 +554,7 @@ const FIX: &str = "install a current clast-browser (https://github.com/clast-dev
 
 /// `daemon` as an absolute path, once it is there and, unless it is the old
 /// `clast-browserd` or this process, runs here and knows `serve`: it answers
-/// `--version`, or a usage that names `serve`.
+/// `--version` with one, or with a usage that names `serve`.
 pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
     let Some(exe) = resolve(daemon) else {
         let named = daemon.components().count() > 1;
@@ -564,7 +574,11 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let why = match tokio::time::timeout(START_TIMEOUT, version.output()).await {
-        Ok(Ok(out)) if out.status.success() => return Ok(exe),
+        // Its version alone; other programs say their name first.
+        Ok(Ok(out)) if out.status.success() => match out.stdout.first() {
+            Some(b'0'..=b'9') => return Ok(exe),
+            _ => "is not clast-browser".to_owned(),
+        },
         Ok(Ok(out)) => {
             let err = String::from_utf8_lossy(&out.stderr);
             // The old daemon's usage names `serve` too, which it does not take.
@@ -967,7 +981,7 @@ mod tests {
         );
         assert_eq!(serve_args(&cli), ["serve"]);
         assert!(serve_args(&legacy).is_empty());
-        for renamed in ["CLAST-BROWSER.EXE", "clast-browser-x86_64", "browser"] {
+        for renamed in ["clast-browser-x86_64", "clast-browserdev", "browser"] {
             assert_eq!(serve_args(Path::new(renamed)), ["serve"], "{renamed}");
         }
         for old in ["CLAST-BROWSERD.EXE", "clast-browserd-x86_64"] {
