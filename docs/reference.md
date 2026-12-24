@@ -1116,7 +1116,8 @@ The service also limits the final JSON to 64 KiB after redaction. Navigation or 
 control ends the call and stops code that is running. It does not undo
 changes or cancel what the page still waits for: code after an unsettled
 `await`, timers and network requests can run later, also while a person
-controls the tab. Navigate to drop them. The tab can take another call after
+controls the tab. Navigate to drop them. An error in that later code is in
+[`console`](#console), not in a reply. The tab can take another call after
 cleanup.
 If the page stays busy for the whole time limit before the script can start,
 the script does not run and the page keeps working, for example on a
@@ -1899,7 +1900,8 @@ command replays a [saved workflow](#saved-workflows).
   by `visible` is attached, has a size and is not hidden by CSS, or `url` is
   part of the tab's URL, or the element named by `gone` is not visible (no
   match, hidden, or its ref's document is gone). A missing element is not
-  visible.
+  visible. A part of the mark `[secret]` is no text: only a check for all of it
+  finds a hidden value.
 - An optional step that fails is listed in the reply's `skipped` with its
   error, and the workflow goes on. It still stops when a person takes the
   tab, the tab closes, a dialog opens, or the deadline passes.
@@ -2001,6 +2003,13 @@ hold: typed values and select options stay `{value_N}` variables, and
   is saved as `"url": "{url_1}"`, one `url_N` variable per origin, which
   `journal save` lists and prints; pass `--var url_1=https://...` at replay.
   A replay that omits it stops at that step, as for any variable.
+  A `wait` or `assert` for a text the journal hid is saved as
+  `"text": "{text_1}"`, one `text_N` variable per check. Give it a text the
+  page's snapshot shows: a value that reads `[secret]` there never matches,
+  and an empty one is a `bad_request`.
+  A check for `[secret]` itself, which any hidden value would pass, is a
+  `bad_request` before any step runs, also in a file saved by an older
+  version: save it again.
 - `run` replays on one tab and answers a workflow's receipt, with the failing
   step and a snapshot. With `--session ID` it runs in that workspace (on
   `--tab`, or a new tab); without, in a workspace of its own that it ends
@@ -2089,7 +2098,8 @@ redacted as the reply was for a workflow with secrets.
 
 `console` returns what a tab logged since it opened, oldest first: `console`
 calls with their level, uncaught exceptions and unhandled promise rejections.
-An error the page handles with `preventDefault` is left out. A tab keeps its
+An error the page handles with `preventDefault` is left out, and in Chromium a
+rejection that is handled later goes again. A tab keeps its
 newest 1000 messages, each cut to 8 KiB, across navigations and while it is
 unloaded. A browser or app that restarts begins a new log. `min_level` leaves out the levels below it.
 
@@ -2125,6 +2135,11 @@ started: method, URL, type, status and, when no answer came, the failure. A
 redirect is a request of its own. A tab keeps its newest 1000 requests across
 navigations and while it is unloaded. A browser or app that restarts begins a
 new list.
+
+In Chromium the script a dedicated worker starts with has the status the server
+sent, so one the cache still has can read 304. Chromium does not tell the page
+about one that came without the network, from the cache, a service worker, a
+`blob:` or a `data:` URL: it stays `pending` although the worker runs.
 
 Hosted WebKit lists them too. The page cannot see or change that record. WebKit
 does not report WebSockets, `data:` URLs, what a page takes from its memory
@@ -2482,7 +2497,12 @@ workspace's newest 16 are kept), and the reply names the file. It keeps only
 the renderer processes of the tab's frames: Chromium also records the browser
 and GPU processes, which can carry other workspaces' URLs. A renderer the tab
 shares with a same-site tab of its own workspace is kept whole. A raw trace
-over 128 MiB fails; trace a shorter action.
+over 128 MiB fails; trace a shorter action. A stop can take about 5 s longer
+when a page process started during the trace, as after a load of another site
+or of a page that crashed: Chromium waits that long for a process that never
+confirms the end. The stop still returns the captured trace. When Chromium
+took 5 s or more to end it, the summary says how long (`slow_end_ms`); a very
+large trace can take that long too.
 
 ## Recordings
 
@@ -3373,11 +3393,26 @@ provides `Client::claim_tab`, `browser().share_tab` and
 `browser().stop_sharing`; `claim_tab_grant` on a pairing connection returns
 the grant instead of a connection.
 
+With `notes: true`, `share_tab` also names the tab's notes that the person
+has not sent, or sent and no agent took on. The reply counts the drafts in
+`notes` (SDK: `share_tab_with_notes`). Drafts stay private until an agent
+claims the code: the claim then sends them with the text they have by then, as
+`note_send` does, so agents that joined the window see them too. Drafts written
+after the code was made stay private, and so do all of them when the code
+expires, is replaced or is cancelled. The Notes panel's **Copy for Agent** asks
+for this; the tab menu's does not.
+
+A tab grant reaches the notes that came with its code and what the person sends
+on its tabs after the claim, edits, replies and reopened notes included. Other
+notes sent there before stay out of its reach, with their captures and history.
+
 An agent claims a code with the MCP tool `claim_shared_tab{code}`, which
-replaces the server's workspace with the tab grant for every later call, or
+replaces the server's workspace with the tab grant for every later call and
+returns the notes waiting on the tab, or
 with `clast-browser claim [CODE]`, which prints
 `export CLAST_BROWSER_TOKEN=...` for the CLI and keeps nothing; without
-CODE it reads the code from stdin. Neither asks the person. Check the exit
+CODE it reads the code from stdin. The CLI prints the waiting notes on stderr;
+answering them needs the MCP tools. Neither asks the person. Check the exit
 status before using the output, and pass the code on stdin to keep it out of
 the process list: `out=$(printf %s "$CODE" | clast-browser claim) && eval "$out"`.
 Once the grant ends, MCP refuses every later call with `unauthorized`
@@ -3389,7 +3424,9 @@ The grant reaches the shared tab and tabs opened from it after you copy it,
 including further descendants of those tabs. The tab keeps the person's
 sign-ins. An agent can visit another site in the tab and act there as the
 person if they are signed in.
-The host and owner see the shared tab in the grant listing, and the host
+The host and owner see the shared tab in the grant listing, where `connected`
+says that an agent has a connection open now. It covers grants only, not an
+agent that uses the workspace token. The host
 gets `tab_agent` with the grant when the code is claimed and without it when
 sharing stops. The Mac app's tab menu reads the listing to offer **Copy for
 Agent** or **Stop Sharing**. The journal
@@ -3417,7 +3454,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 
 | Tab grant operations | Result |
 | --- | --- |
-| `list_tabs`, `subscribe` | Lists and streams only the shared tab and its descendants. |
+| `list_tabs`, `subscribe`, `note_list` | Lists and streams only the shared tab and its descendants, and the notes in its reach on them. |
 | `tab_info`, `snapshot`, `inspect`, `check_accessibility`, `screenshot`, `picked_anchor`, `lookup_anchor` | Allowed on those tabs, subject to engine capabilities. Recording clips is host-only. |
 | `close_tab`, `navigate`, `set_viewport`, `emulate_media`, `back`, `forward`, `reload`, `stop` | Allowed on those tabs. Closing the shared tab disconnects its grant. |
 | `click`, `type`, `press`, `fill`, `select_option`, `paste`, `upload`, `pointer`, `answer_dialog`, `key_down`, `key_up` | Allowed on those tabs, subject to the normal controls and capabilities. |
@@ -3427,7 +3464,8 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `workflow`, `run_saved`, `receipt`, `evidence` | Forbidden, as is attaching an action ID to a request. |
 | `watch`, `watch_clip`, `takeover`, `hand_back`, `drive`, `drive_end`, `watched_dialog` | Forbidden. |
 | `set_overlay`, `clear_overlay` | Forbidden. |
-| `note_create`, `note_send`, `note_list`, `note_edit`, `note_follow_up`, `note_reply`, `note_round_image`, `note_ack_at`, `note_answer_at`, `set_note_markers`, `note_ack`, `note_answer`, `note_resolve`, `note_reopen`, `note_image`, `note_claims`, `note_claim`, `note_release` | Forbidden. |
+| `note_ack`, `note_ack_at`, `note_answer`, `note_answer_at`, `note_image`, `note_round_image`, `note_claims`, `note_claim`, `note_release` | Allowed for the notes in its reach. |
+| `note_create`, `note_send`, `note_edit`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `set_note_markers` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
 | `create_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage` | Forbidden. |

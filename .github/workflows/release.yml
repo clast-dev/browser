@@ -268,8 +268,17 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.skip != 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    # A binary runs on the glibc it was built with and newer ones, so build on
+    # the oldest one we support: 2.34, of RHEL 9 and its rebuilds.
+    container: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
     timeout-minutes: 45
     steps:
+      # git first: without it, checkout downloads the tree without its history.
+      # The window builds against fontconfig and xkbcommon (CONTRIBUTING.md).
+      - name: Build tools and window libraries
+        timeout-minutes: 10
+        run: dnf install -y -q binutils diffutils findutils fontconfig-devel gcc-c++ git-core gzip libxkbcommon-devel pkgconf-pkg-config tar
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -286,19 +295,13 @@ jobs:
           rustup toolchain install
           cargo --version
 
-      # The Linux window builds against these (CONTRIBUTING.md).
-      - name: Linux window libraries
-        timeout-minutes: 10
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends libfontconfig-dev libxkbcommon-dev
-
       - name: Build, package and check the command and window
         env:
           LABEL: ${{ needs.prepare.outputs.label }}
         run: |
+          # The runner's user owns the checkout, and the container runs as root.
+          git config --global --add safe.directory "$PWD"
           scripts/release-package.sh linux "$LABEL" dist
-          echo "Linux build glibc: $(ldd --version | head -n1)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload
         uses: actions/upload-artifact@v7

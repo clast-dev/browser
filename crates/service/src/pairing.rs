@@ -23,6 +23,7 @@ use clast_browser_protocol::{
 use tokio::sync::{oneshot, watch};
 
 use crate::identity;
+use crate::notes::Handover;
 use crate::spaces::Admission;
 use crate::tab_lifecycle::SharedTab;
 
@@ -73,6 +74,7 @@ struct State {
 
 struct Share {
     scope: SharedTab,
+    notes: Handover,
     deadline: Instant,
     expires: SystemTime,
 }
@@ -550,6 +552,7 @@ impl Pairing {
     pub(crate) fn share_tab(
         &self,
         scope: SharedTab,
+        notes: Handover,
         digest: [u8; 32],
         ttl: Duration,
     ) -> Result<u64, ErrorBody> {
@@ -574,6 +577,7 @@ impl Pairing {
             digest,
             Share {
                 scope,
+                notes,
                 deadline: Instant::now() + ttl,
                 expires,
             },
@@ -591,7 +595,7 @@ impl Pairing {
         &self,
         digest: &[u8; 32],
         mint: impl FnOnce() -> Approval,
-    ) -> Option<(SharedTab, Approval)> {
+    ) -> Option<(SharedTab, Handover, Approval)> {
         let mut st = self.state();
         let share = st.shares.remove(digest)?;
         if !share.live() {
@@ -607,7 +611,7 @@ impl Pairing {
         let mut issued = Issued::new(&st.grants, who, None, false, approval.digest);
         issued.tab = Some(share.scope.root.clone());
         st.grants.insert(approval.grant.clone(), issued);
-        Some((share.scope, approval))
+        Some((share.scope, share.notes, approval))
     }
 
     pub(crate) fn stop_sharing(&self, tab: &str) -> Vec<[u8; 32]> {
@@ -713,6 +717,7 @@ impl Pairing {
                 mark: Some(g.mark.clone()),
                 role: g.who.role,
                 tab: g.tab.clone(),
+                connected: g.held > 0,
             })
             .collect();
         grants.sort_by(|a, b| a.grant.cmp(&b.grant));

@@ -10,7 +10,7 @@
 //! `secret_N` references.
 
 use clast_browser_os::files::{self, Private as _};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -485,12 +485,21 @@ fn bad(message: impl Into<String>) -> ErrorBody {
     }
 }
 
-/// The variable a `{value_N}` or `{url_N}` at the start of `tail` names.
+/// The variable a placeholder such as `{value_N}` at the start of `tail`
+/// names.
 fn name_at(tail: &str) -> Option<&str> {
     let rest = tail.strip_prefix('{')?;
     let end = rest.find('}')?;
     let name = &rest[..end];
-    (numbered(name, "value_") || numbered(name, "url_")).then_some(name)
+    is_variable(name).then_some(name)
+}
+
+/// Whether `name` is one a saved workflow gives its variables: `value_N`
+/// for a typed value, `url_N` and `text_N` for what the journal hid or cut.
+fn is_variable(name: &str) -> bool {
+    ["value_", "url_", "text_"]
+        .iter()
+        .any(|prefix| numbered(name, prefix))
 }
 
 /// Whether `name` is `prefix` and digits.
@@ -499,10 +508,16 @@ fn numbered(name: &str, prefix: &str) -> bool {
         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The `{value_N}` placeholders in `text`, as `value_N`.
-fn placeholders(text: &str) -> impl Iterator<Item = &str> {
+/// The variables whose placeholders are in `text`.
+fn variables_in(text: &str) -> impl Iterator<Item = &str> {
     text.match_indices('{')
         .filter_map(|(at, _)| name_at(&text[at..]))
+}
+
+/// The `{value_N}` placeholders in `text`, as `value_N`. The journal writes
+/// no other kind: a `{text_1}` is the page's own.
+fn placeholders(text: &str) -> impl Iterator<Item = &str> {
+    variables_in(text).filter(|name| numbered(name, "value_"))
 }
 
 /// Whether a recorded URL is a full URL: an origin serializes without a
@@ -634,9 +649,11 @@ struct Draft {
 
 #[derive(Default)]
 struct Builder {
+    /// The names of variables that recorded texts show.
+    shown: HashSet<String>,
     variables: Vec<String>,
-    /// The origins `{url_N}` stand for, in order.
-    origins: Vec<String>,
+    /// The origins `{url_N}` stand for, with their variables.
+    origins: Vec<(String, String)>,
     secrets: Vec<String>,
 }
 
@@ -659,20 +676,36 @@ impl Builder {
         Text::Plain(raw.to_owned())
     }
 
+    /// A new variable: the first `prefix` and number that no other one has
+    /// and no recorded text shows, which a replay would replace too.
+    fn variable(&mut self, prefix: &str) -> String {
+        let name = (1..)
+            .map(|n| format!("{prefix}{n}"))
+            .find(|name| !self.variables.contains(name) && !self.shown.contains(name))
+            .expect("a number is free");
+        self.variables.push(name.clone());
+        name
+    }
+
     /// The `{url_N}` variable standing for a URL recorded as an origin only,
     /// the same one for the same origin. Hidden ones can differ.
     fn origin(&mut self, origin: &str) -> String {
-        let same = |o: &String| o == origin && !origin.contains(SECRET_MARK);
-        let at = self.origins.iter().position(same);
-        let n = at.unwrap_or_else(|| {
-            self.origins.push(origin.to_owned());
-            self.origins.len() - 1
-        }) + 1;
-        let name = format!("url_{n}");
-        if !self.variables.contains(&name) {
-            self.variables.push(name.clone());
-        }
+        let same = |(o, _): &&(String, String)| o == origin && !origin.contains(SECRET_MARK);
+        let name = match self.origins.iter().find(same) {
+            Some((_, name)) => name.clone(),
+            None => {
+                let name = self.variable("url_");
+                self.origins.push((origin.to_owned(), name.clone()));
+                name
+            }
+        };
         format!("{{{name}}}")
+    }
+
+    /// The `{text_N}` variable standing for a text the journal hid. Each is
+    /// its own, as two hidden ones can differ.
+    fn hidden_text(&mut self) -> String {
+        format!("{{{}}}", self.variable("text_"))
     }
 
     fn plain(&mut self, raw: &str) -> String {
@@ -844,7 +877,15 @@ impl Builder {
                         .ok_or(format!("its {} text was not recorded", until.kind))
                 };
                 let condition = match until.kind.as_str() {
-                    "text" => Condition::Text(self.plain(&text()?)),
+                    "text" => {
+                        let text = text()?;
+                        // Any hidden value in a snapshot reads as the mark.
+                        Condition::Text(if text.contains(SECRET_MARK) {
+                            self.hidden_text()
+                        } else {
+                            self.plain(&text)
+                        })
+                    }
                     "url" => {
                         let url = text()?;
                         // The page's address never holds the mark: a replay
@@ -940,7 +981,16 @@ pub(crate) fn convert(
             tabs.join(", ")
         ));
     }
-    let mut builder = Builder::default();
+    // The first later event of the tab, when the journal kept one.
+    let next = tabs
+        .first()
+        .and_then(|tab| following.iter().find(|e| e.tab.as_deref() == Some(tab)));
+    let mut builder = Builder {
+        shown: variables_in(&json!([events, next]).to_string())
+            .map(str::to_owned)
+            .collect(),
+        ..Builder::default()
+    };
     let mut drafts = Vec::new();
     for event in events {
         let mut add = |parts: Parts<'_>, what: String| {
@@ -963,21 +1013,17 @@ pub(crate) fn convert(
             )?;
         }
     }
-    // The last step ends where the first later event of the tab acts, when
-    // the journal kept one.
-    let after = tabs
-        .first()
-        .and_then(|tab| following.iter().find(|e| e.tab.as_deref() == Some(tab)))
-        .and_then(|event| {
-            let step = event.steps.iter().flatten().next();
-            let parts = match (event.op.as_str(), step) {
-                ("workflow", Some(step)) => Parts::of_step(step, event.revision),
-                ("workflow", None) => return None,
-                _ => Parts::of_event(event),
-            };
-            let draft = Builder::default().one(&parts).ok().flatten()?;
-            Some((draft, parts.owned_element()))
-        });
+    // The last step ends where the next event acts.
+    let after = next.and_then(|event| {
+        let step = event.steps.iter().flatten().next();
+        let parts = match (event.op.as_str(), step) {
+            ("workflow", Some(step)) => Parts::of_step(step, event.revision),
+            ("workflow", None) => return None,
+            _ => Parts::of_event(event),
+        };
+        let draft = Builder::default().one(&parts).ok().flatten()?;
+        Some((draft, parts.owned_element()))
+    });
     // A step ends when the next one can act: on its page, or on an element
     // it needs. A navigation's URL is where it goes, not where the step before
     // ends, so it is not used.
@@ -1133,20 +1179,12 @@ pub(crate) fn load(state: &Path, name: &str) -> Result<Saved, ErrorBody> {
             saved.version
         )));
     }
-    let variable = |n: &str, prefix: &str| {
-        n.strip_prefix(prefix)
-            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-    };
-    if let Some(n) = saved
-        .variables
-        .iter()
-        .find(|n| !variable(n, "value_") && !variable(n, "url_"))
-    {
+    if let Some(n) = saved.variables.iter().find(|n| !is_variable(n)) {
         return Err(bad(format!(
-            "saved workflow {name}: {n:?} is not a value_N or url_N variable"
+            "saved workflow {name}: {n:?} is not a value_N, url_N or text_N variable"
         )));
     }
-    if let Some(n) = saved.secrets.iter().find(|n| !variable(n, "secret_")) {
+    if let Some(n) = saved.secrets.iter().find(|n| !numbered(n, "secret_")) {
         return Err(bad(format!(
             "saved workflow {name}: {n:?} is not a secret_N reference"
         )));
@@ -1156,7 +1194,8 @@ pub(crate) fn load(state: &Path, name: &str) -> Result<Saved, ErrorBody> {
 
 /// What a replay's `vars` and `secrets` make of the saved steps: variables
 /// substituted, a step that needs one the replay lacks marked so the run
-/// stops there.
+/// stops there. A check for the text `[secret]`, which any hidden value
+/// would pass, or for no text is refused.
 pub(crate) fn plan(
     saved: Saved,
     vars: &BTreeMap<String, String>,
@@ -1171,7 +1210,7 @@ pub(crate) fn plan(
     }
     let known = &saved.variables;
     let mut steps = saved.steps;
-    for planned in &mut steps {
+    for (i, planned) in steps.iter_mut().enumerate() {
         let mut missing = None;
         if let Action::Step(ws) = &mut planned.action {
             match &mut ws.step {
@@ -1203,6 +1242,28 @@ pub(crate) fn plan(
             missing = missing.or_else(|| fill(url, known, vars));
         }
         planned.missing = missing;
+        if let Action::Step(ws) = &planned.action
+            && let Step::Wait {
+                until: Condition::Text(t),
+                ..
+            }
+            | Step::Assert {
+                that: Condition::Text(t),
+            } = &ws.step
+        {
+            let passes = if t.contains(SECRET_MARK) {
+                "the text [secret], which any hidden value shows as"
+            } else if t.trim().is_empty() {
+                "no text, which any page passes"
+            } else {
+                continue;
+            };
+            return Err(bad(format!(
+                "saved workflow {name}: step {} checks for {passes}; save it again or \
+                 give a text the page shows",
+                i + 1
+            )));
+        }
     }
     let checked: Vec<WorkflowStep> = steps.iter().map(as_step).collect();
     crate::workflow::check(&checked, secrets)?;
@@ -1383,6 +1444,50 @@ mod tests {
         ]))
         .unwrap();
         assert!(convert(&unrecorded, &[], "old", "w1").is_err());
+    }
+
+    /// #675: a file saved before hidden texts became variables holds the
+    /// mark itself.
+    #[test]
+    fn a_text_check_any_page_passes_is_refused() {
+        for step in ["wait", "assert"] {
+            let plan = |text: &str| {
+                let saved = json!({
+                    "version": SAVED_WORKFLOW_VERSION, "name": "old",
+                    "source": {"session": "w1", "from": "a", "to": "b"},
+                    "variables": [], "secrets": [],
+                    "steps": [{"step": "back"}, {"step": step, "text": text}],
+                });
+                let saved = serde_json::from_value(saved).unwrap();
+                plan(saved, &BTreeMap::new(), &BTreeMap::new())
+            };
+            assert!(plan("Signed in").is_ok());
+            for any in ["Signed in as [secret]", " ", ""] {
+                let refused = plan(any).unwrap_err();
+                assert!(refused.message.contains("step 2"), "{refused:?}");
+            }
+        }
+    }
+
+    /// A text that looks like a variable stays as recorded, and no hidden
+    /// one takes its name.
+    #[test]
+    fn a_recorded_text_like_a_variable_is_none() {
+        let events: Vec<JournalEvent> = serde_json::from_value(json!([
+            {"id":"e1","at":0,"session":"w1","tab":"t1","op":"workflow","outcome":"done","duration_ms":0,"steps":[
+                {"step":"assert","until":{"kind":"text","text":"[secret]"}},
+                {"step":"assert","until":{"kind":"url","text":"[secret]"}},
+                {"step":"assert","until":{"kind":"text","text":"{value_1} {text_1} {url_1}"}},
+            ]},
+        ]))
+        .unwrap();
+        let saved = convert(&events, &[], "literal", "w1").unwrap();
+        assert_eq!(saved.variables, ["text_2", "url_2", "value_1"]);
+        let given = vars(&[("text_2", "a"), ("url_2", "b"), ("value_1", "c")]);
+        let steps = serde_json::to_value(plan(saved, &given, &BTreeMap::new()).unwrap()).unwrap();
+        assert_eq!(steps[0]["text"], "a");
+        assert_eq!(steps[1]["url"], "b");
+        assert_eq!(steps[2]["text"], "c {text_1} {url_1}");
     }
 
     #[test]

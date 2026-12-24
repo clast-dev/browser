@@ -44,8 +44,8 @@ you can use for a first try.
 
 ## Try it headless
 
-On x86-64 Linux with glibc 2.39 or newer, such as Ubuntu 24.04, install the
-newest build. A server also needs a few
+On x86-64 Linux with glibc 2.34 or newer, such as Ubuntu 22.04, Debian 12 or
+RHEL 9, install the newest build. A server also needs a few
 [system packages and a sandbox step](docs/releases.md#linux-prerequisites).
 
 With Homebrew, install the newest nightly from the
@@ -87,6 +87,8 @@ is still downloading. Retry once it finishes.
 
 - [Feature guide and examples](docs/guide.md) for notes, takeover, repeatable
   checks, debugging, and sharing access with an agent.
+- [Use the browser in your harness](docs/embedding.md) with MCP or the Rust
+  SDK, or write a feature that works beside an agent.
 - [Technical reference](docs/reference.md) for the CLI, MCP, SDK, service
   configuration, and engine details.
 - [Release assets and installation details](docs/releases.md) for the Mac app

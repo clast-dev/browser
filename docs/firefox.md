@@ -102,7 +102,8 @@ person's [watch and takeover](#a-person-at-the-tab). Every other operation answe
   the user activation a person's click does, once the element is found. Every
   popup is a tab, one that asks for a size too, and opens behind its opener,
   which keeps the focus. Firefox refuses the others without telling the
-  service, so it sends no `popup_refused` event.
+  service, so it sends no `popup_refused` event. The profile hides the bar
+  Firefox would show for a refused one, which would resize the page.
 - A pin past its update window warns: eight weeks, counted from the release
   date next to `FIREFOX_VERSION` in `download.rs` (Mozilla ships every four
   weeks, so two releases behind; Chromium's window is the same). Each start
@@ -118,9 +119,12 @@ The owner can watch a Firefox tab and drive it as they drive a Chromium tab: the
 service blocks the agent meanwhile and hands the same tab back. The person's
 clicks, drags, wheel and keys are BiDi input actions, which pages see as
 trusted, and they reach a frame of another site too. Menus and color pickers
-are closed in the page, in its frames as well, and shown by the window. Going
-back loads the page again: Firefox reports no navigation for a page it restores
-from its back/forward cache, so the engine turns that cache off.
+are closed in the page, in its frames as well, and shown by the window. A press
+waits for a page or frame that is busy, and is refused after 20 seconds: sent
+earlier, it could open Firefox's own menu, which nobody sees and which takes
+every later press. Going back loads the page again: Firefox reports no
+navigation for a page it restores from its back/forward cache, so the engine
+turns that cache off.
 
 What differs from Chromium:
 

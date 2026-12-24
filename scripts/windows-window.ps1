@@ -147,6 +147,9 @@ function ClickPage($x, $y) {
   [Desk]::Click([int]($page.Right - ($script:width - $x) * $page.Scale), [int]($page.Top + $y * $page.Scale))
 }
 
+# Whether the service keeps a visit of the fixture.
+function Visited { [bool](Select-String -Quiet -SimpleMatch 'linux-watch.html' "$state/history.jsonl" -ErrorAction SilentlyContinue) }
+
 function AppWindow { $script:app.Refresh(); $h = $script:app.MainWindowHandle; if ($h -ne 0) { $h } }
 
 # The middle of the app's icon on the screen, or of the arrow that hides it.
@@ -231,6 +234,15 @@ try {
   $refused = & $exe type $tab $field 'x' 2>&1 | Out-String
   Check 'the agent is refused while the person drives' ($refused -match 'UnderHumanControl') $refused
 
+  # The person's own visit, for the history below.
+  [Desk]::Press(0x74)
+  Await 'a reload under human control is in the history' { Visited } | Out-Null
+  # What the agent typed made the marker blue, and a fresh page has a red one.
+  Await 'the window shows the reloaded page' {
+    $page = FindPage
+    if ($page) { ([Desk]::Pixel([int]($page.Right - 48 * $page.Scale), [int]($page.Top + 44 * $page.Scale)) -band 0xFF) -gt 200 }
+  } | Out-Null
+
   # The field, then all of it.
   ClickPage 220 78
   [Desk]::Press(0x11, 0x41)
@@ -276,6 +288,21 @@ try {
   Check 'the wheel scrolled the page' ($page -match 'scroll [1-9]') $page
   Browser type $tab (Field $page) 'agent again' | Out-Null
   Check 'the agent edits the same tab after the hand back' ((Browser snapshot $tab) -match 'agent again') ''
+
+  # Sessions, then Ctrl+H. Tab goes from the search field to "Last hour".
+  ClickAt 50 21
+  Start-Sleep 1
+  [Desk]::Press(0x11, 0x48)
+  Await 'Ctrl+H opens the history' { $app.Refresh(); $app.MainWindowTitle -match 'History$' } | Out-Null
+  Start-Sleep 1
+  Capture 'history'
+  [Desk]::Press(0x09); [Desk]::Press(0x0D)
+  Await 'the keys clear the last hour of history' { -not (Visited) } | Out-Null
+  Start-Sleep 1
+  Capture 'history-cleared'
+  [Desk]::Press(0x11, 0x48)
+  Await 'Ctrl+H goes back to the sessions' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
+  Capture 'history-closed'
 
   # With its icon in the taskbar the app outlives the window.
   $script:arrow = Await 'the taskbar has the icon' { Icon }

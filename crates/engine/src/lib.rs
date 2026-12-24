@@ -1210,6 +1210,10 @@ pub struct TraceSummary {
     /// Where main-thread time went, largest first, at most
     /// [`MAX_CONTRIBUTORS`].
     pub contributors: Vec<Contributor>,
+    /// The time from asking the browser to end the trace until it had the data
+    /// ready, when that was at least as long as it waits for a process that
+    /// never confirms the end.
+    pub slow_end_ms: Option<f64>,
 }
 
 pub const MAX_LONG_TASKS: usize = 10;

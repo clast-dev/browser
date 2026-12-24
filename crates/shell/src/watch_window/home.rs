@@ -9,12 +9,13 @@ use std::{
 
 use clast_browser_sdk::{BrowserMode, Endpoint, Error, SessionInfo, Tab};
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, ScrollHandle, SharedString, SvgRenderer, Task, Window, div,
-    prelude::*, px, rgb,
+    Context, FocusHandle, KeyDownEvent, Modifiers, ScrollHandle, SharedString, SvgRenderer, Task,
+    Window, div, prelude::*, px, rgb,
 };
 use tokio::sync::watch;
 use tokio::time::timeout;
 
+use super::history::HistoryWindow;
 use super::strip::{canonical, clean, cut, next_poll};
 use super::{Link, REM, WatchWindow, connect_driver, replace_view, scrollbar};
 use crate::sessions::groups;
@@ -26,6 +27,7 @@ use crate::watched_input::connection_message;
 const MAX_TEXT: usize = 200;
 
 const NOT_RUNNING: &str = "The browser service is not running. It starts when an agent needs it.";
+pub(super) const NO_ANSWER: &str = "The browser service does not answer.";
 const NO_SESSIONS: &str = "No sessions yet. An agent's session shows here once it starts.";
 
 /// One session as the list shows it.
@@ -111,7 +113,7 @@ fn neighbor(entries: &[Entry], selected: Option<&str>, forward: bool) -> Option<
 }
 
 /// Why there is no list, for the person.
-fn failure(error: &Error, state_dir: Option<&Path>) -> String {
+pub(super) fn failure(error: &Error, state_dir: Option<&Path>) -> String {
     // A service that never ran has written no owner token either.
     let never_ran = state_dir.is_some_and(|dir| !dir.join("owner-token").exists());
     let stopped = matches!(error, Error::Io(error) if matches!(
@@ -165,7 +167,7 @@ async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing
                 if !std::mem::replace(&mut slow, true) {
                     continue;
                 }
-                Err("The browser service does not answer.".into())
+                Err(NO_ANSWER.into())
             }
         };
         slow = false;
@@ -255,6 +257,12 @@ impl HomeWindow {
     /// Tab and the arrows choose a session, Enter and Space watch it.
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let forward = match event.keystroke.key.as_str() {
+            "h" if event.keystroke.modifiers == Modifiers::control() => {
+                if !event.is_held {
+                    self.show_history(true, window, cx);
+                }
+                return cx.stop_propagation();
+            }
             "tab" => !event.keystroke.modifiers.shift,
             "down" => true,
             "up" => false,
@@ -276,6 +284,14 @@ impl HomeWindow {
             cx.notify();
         }
         cx.stop_propagation();
+    }
+
+    fn show_history(&self, by_keys: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
+        let (svg, selected) = (self.svg.clone(), self.selected.clone());
+        replace_view(window, cx, |window, cx| {
+            HistoryWindow::new(endpoint, tasks, svg, selected, by_keys, window, cx)
+        });
     }
 
     fn watch(&self, session: &str, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -379,8 +395,24 @@ impl Render for HomeWindow {
                     .flex_none()
                     .px_4()
                     .py_3()
+                    .flex()
+                    .items_center()
                     .bg(rgb(0x263346))
-                    .child("Agent sessions"),
+                    .child(div().flex_1().child("Agent sessions"))
+                    .child(
+                        div()
+                            .id("history")
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(0x465269))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.show_history(false, window, cx);
+                            }))
+                            .child("History"),
+                    ),
             )
             .children(message.map(|message| {
                 div()

@@ -155,6 +155,8 @@ struct Entry {
     dom: Option<String>,
     pinned: Option<std::sync::Arc<Png>>,
     host_draft: bool,
+    /// When the person last sent it, by [`Notes::sends`]; 0 for a draft.
+    sent: u64,
     /// One slot per round, including the current one. Reopening never
     /// duplicates the previous PNG, even when its answer stays visible.
     captures: Vec<Option<Png>>,
@@ -264,7 +266,20 @@ pub(crate) struct Notes {
     epoch: u32,
     /// Never reset, so an expired note's id never names a newer note.
     next: u64,
+    /// Counts what the person sent: a tab grant reaches only what came after
+    /// its claim.
+    sends: u64,
     items: Vec<Entry>,
+}
+
+/// The notes that go with a tab's code, named when it was made and handed
+/// over when it is claimed ([`Notes::handover`], [`Notes::hand_over`]).
+#[derive(Default)]
+pub(crate) struct Handover {
+    epoch: u32,
+    notes: Vec<String>,
+    /// How many of them were drafts then.
+    pub(crate) drafts: u64,
 }
 
 /// What an answer needs to find the note's element again.
@@ -322,6 +337,7 @@ impl Notes {
             dom,
             pinned,
             host_draft,
+            sent: 0,
             captures: vec![None],
             version: 0,
             legacy_readers: Default::default(),
@@ -333,24 +349,78 @@ impl Notes {
     /// them.
     pub(crate) fn send(&mut self, epoch: u32, tab: Option<&str>, host: bool) -> Vec<Note> {
         self.at(epoch);
+        self.open_drafts(|e| (host || !e.host_draft) && tab.is_none_or(|tab| e.note.tab == tab))
+    }
+
+    fn open_drafts(&mut self, which: impl Fn(&Entry) -> bool) -> Vec<Note> {
+        self.sends += 1;
         self.items
             .iter_mut()
-            .filter(|e| e.note.status == NoteStatus::Draft)
-            .filter(|e| host || !e.host_draft)
-            .filter(|e| tab.is_none_or(|tab| e.note.tab == tab))
+            .filter(|e| e.note.status == NoteStatus::Draft && which(e))
             .map(|e| {
                 e.note.status = NoteStatus::Open;
                 e.host_draft = false;
+                e.sent = self.sends;
                 e.advance_request();
                 e.note.clone()
             })
             .collect()
     }
 
-    pub(crate) fn list(&mut self, epoch: u32, drafts: bool, host: bool) -> Vec<Note> {
+    /// The notes of the client tab `tab` that a code hands over: its drafts
+    /// of now, and what was sent there and no agent took on.
+    pub(crate) fn handover(&self, tab: &str) -> Handover {
+        let mut handover = Handover {
+            epoch: self.epoch,
+            ..Handover::default()
+        };
+        for note in self.items.iter().map(|e| &e.note).filter(|n| n.tab == tab) {
+            if matches!(note.status, NoteStatus::Draft | NoteStatus::Open) {
+                handover.notes.push(note.note.clone());
+                handover.drafts += u64::from(note.status == NoteStatus::Draft);
+            }
+        }
+        handover
+    }
+
+    /// Sends the drafts of `handover`, and its waiting notes again to the
+    /// claimant alone. Returns how much was sent before, for
+    /// [`Self::sent_on`], and the drafts it opened. A note of an older
+    /// browser context, or one that moved on since, stays as it is.
+    pub(crate) fn hand_over(&mut self, handover: &Handover) -> (u64, Vec<Note>) {
+        let before = self.sends;
+        if self.epoch != handover.epoch {
+            return (before, Vec::new());
+        }
+        let opened = self.open_drafts(|e| handover.notes.contains(&e.note.note));
+        for e in &mut self.items {
+            if e.note.status == NoteStatus::Open && handover.notes.contains(&e.note.note) {
+                e.sent = self.sends;
+            }
+        }
+        (before, opened)
+    }
+
+    /// The client tab of note `id`, if the person sent it after `sends`.
+    pub(crate) fn sent_on(&self, id: &str, sends: u64) -> Option<&str> {
+        self.items
+            .iter()
+            .find(|e| e.note.note == id && e.sent > sends)
+            .map(|e| e.note.tab.as_str())
+    }
+
+    /// `reaches` as for [`Self::deliver_legacy`].
+    pub(crate) fn list(
+        &mut self,
+        epoch: u32,
+        drafts: bool,
+        host: bool,
+        reaches: impl Fn(&str, u64) -> bool,
+    ) -> Vec<Note> {
         self.at(epoch);
         self.items
             .iter()
+            .filter(|e| reaches(&e.note.tab, e.sent))
             .filter(|e| drafts || e.note.status != NoteStatus::Draft)
             .filter(|e| host || !e.host_draft)
             .map(|e| e.note.clone())
@@ -359,11 +429,18 @@ impl Notes {
 
     /// Old readers have no way to detect a later edit. Lock before returning
     /// the text, under the same mutex as the list snapshot.
-    pub(crate) fn deliver_legacy(&mut self, epoch: u32, conn: u64) -> Vec<String> {
+    /// `reaches` tells which notes the reader gets, by their client tab and
+    /// when they were sent ([`Entry::sent`]).
+    pub(crate) fn deliver_legacy(
+        &mut self,
+        epoch: u32,
+        conn: u64,
+        reaches: impl Fn(&str, u64) -> bool,
+    ) -> Vec<String> {
         self.at(epoch);
         self.items
             .iter_mut()
-            .filter(|e| e.note.status != NoteStatus::Draft)
+            .filter(|e| e.note.status != NoteStatus::Draft && reaches(&e.note.tab, e.sent))
             .filter_map(|e| {
                 e.legacy_readers.insert(conn);
                 let already_locked = std::mem::replace(&mut e.note.legacy_locked, true);
@@ -409,7 +486,20 @@ impl Notes {
             e.note.text = text;
             e.advance_request();
         }
-        Ok((e.note.clone(), changed && e.note.status == NoteStatus::Open))
+        let publish = changed && e.note.status == NoteStatus::Open;
+        let note = e.note.clone();
+        if publish {
+            self.sent_again(epoch, id)?;
+        }
+        Ok((note, publish))
+    }
+
+    /// The person sent note `id` once more, by an edit, a reply or a reopen.
+    fn sent_again(&mut self, epoch: u32, id: &str) -> Result<(), ErrorBody> {
+        let sends = self.sends + 1;
+        self.entry(epoch, id)?.sent = sends;
+        self.sends = sends;
+        Ok(())
     }
 
     pub(crate) fn follow_up(
@@ -445,7 +535,9 @@ impl Notes {
             NoteStatus::Open,
         )?;
         e.next_round(Some(text))?;
-        Ok(e.note.clone())
+        let note = e.note.clone();
+        self.sent_again(epoch, id)?;
+        Ok(note)
     }
 
     pub(crate) fn acknowledge(
@@ -496,7 +588,11 @@ impl Notes {
             e.note.status = to;
             e.version += 1;
         }
-        Ok((e.note.clone(), true))
+        let note = e.note.clone();
+        if to == NoteStatus::Open {
+            self.sent_again(epoch, id)?;
+        }
+        Ok((note, true))
     }
 
     /// Where an answer must look for the note's element; fails when the
@@ -1062,7 +1158,7 @@ mod tests {
         let n = draft(&mut notes, 0);
         assert_eq!(n.status, NoteStatus::Draft);
         assert!(
-            notes.list(0, false, true).is_empty(),
+            notes.list(0, false, true, |_, _| true).is_empty(),
             "drafts stay with the person"
         );
         let ack = &[NoteStatus::Open];
@@ -1187,7 +1283,7 @@ mod tests {
         assert_eq!(separate.linked_to.as_ref(), Some(&id));
         assert!(separate.history.is_empty());
         assert_eq!(separate.round, Some(1));
-        assert_eq!(notes.list(0, false, true), [opened]);
+        assert_eq!(notes.list(0, false, true, |_, _| true), [opened]);
     }
 
     #[test]
@@ -1207,7 +1303,7 @@ mod tests {
             );
             if i == MAX_ROUNDS {
                 assert_eq!(result.unwrap_err().code, ErrorCode::NoteState);
-                assert_eq!(notes.list(0, false, true), [resolved]);
+                assert_eq!(notes.list(0, false, true, |_, _| true), [resolved]);
             } else {
                 assert_eq!(result.unwrap().history.len(), i);
             }
@@ -1226,7 +1322,7 @@ mod tests {
             sent.iter().map(|n| &n.note).collect::<Vec<_>>(),
             [&on_t2.note]
         );
-        let listed = notes.list(0, true, true);
+        let listed = notes.list(0, true, true, |_, _| true);
         assert_eq!(listed[0].note, on_t1.note);
         assert_eq!(listed[0].status, NoteStatus::Draft, "t1's draft stays");
         assert_eq!(notes.send(0, None, true).len(), 1, "no tab sends the rest");
@@ -1251,7 +1347,10 @@ mod tests {
             .answer(0, &n.note, &first, answer(2), png([1], 2))
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NoteState);
-        assert_eq!(notes.list(0, false, true)[0].status, NoteStatus::Open);
+        assert_eq!(
+            notes.list(0, false, true, |_, _| true)[0].status,
+            NoteStatus::Open
+        );
     }
 
     /// Review R4 on #664: an expired id never names a newer note.
@@ -1259,7 +1358,7 @@ mod tests {
     fn notes_expire_with_their_context_and_their_ids_stay_retired() {
         let mut notes = Notes::default();
         let old = draft(&mut notes, 0);
-        assert_eq!(notes.list(1, true, true), []);
+        assert_eq!(notes.list(1, true, true, |_, _| true), []);
         let err = notes.step(1, &old.note, &[NoteStatus::Draft], NoteStatus::Open);
         assert_eq!(err.unwrap_err().code, ErrorCode::UnknownNote);
         let new = draft(&mut notes, 1);

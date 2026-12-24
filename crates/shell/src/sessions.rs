@@ -2,7 +2,7 @@
 //! [`SessionInfo`] list. The GPUI code only draws these values.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clast_browser_avatar::{Shape, avatar};
 use clast_browser_sdk::{
@@ -401,6 +401,13 @@ pub fn size(bytes: u64) -> String {
     } else {
         format!("{:.1} GB", b / (KB * KB * KB))
     }
+}
+
+/// The time now, as the service writes it.
+pub(crate) fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// "45s", "12m", "3h 20m", "2d 4h": the two largest units that apply.

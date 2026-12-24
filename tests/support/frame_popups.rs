@@ -42,18 +42,24 @@ async fn serve() -> u16 {
                     Some("/same-scaled") => scaled("/form"),
                     Some("/other-scaled") => scaled(&format!("http://localhost:{port}/form")),
                     Some("/other") => frame(&format!("http://localhost:{port}/form")),
-                    // Its script holds the frame for a second after a press.
+                    // Its script holds the frame for three seconds after a
+                    // press, longer than an engine waits for a frame.
                     Some("/busy") => frame(&format!("http://localhost:{port}/busy-form")),
                     Some("/busy-form") => "<body style='margin:0'>\
                          <input type=color style='display:block;width:200px;height:40px'>\
-                         <button style='display:block;width:200px;height:40px'>Hold</button><script>\
+                         <button style='display:block;width:200px;height:40px'>Hold</button>\
+                         <select style='display:block;margin-top:40px;width:200px;height:40px'>\
+                         <option>Small<option>Large</select><script>\
                          const say = (text) => top.postMessage(text, '*');\
+                         let kept;\
+                         onmousedown = (e) => setTimeout(() => kept = e.defaultPrevented);\
                          onclick = (e) => setTimeout(() => {\
+                             if (e.target.localName === 'select') return say(kept ? 'menu kept' : 'menu free');\
                              if (e.target.localName === 'input') return say(e.defaultPrevented ? 'kept' : 'free');\
                              if (e.target.localName !== 'button') return say('beside');\
                              say('holds');\
                              setTimeout(() => {\
-                                 for (const end = performance.now() + 1000; performance.now() < end;);\
+                                 for (const end = performance.now() + 3000; performance.now() < end;);\
                                  say('done');\
                              }, 20);\
                          })</script>"
@@ -178,7 +184,7 @@ pub async fn popups_in_frames_are_the_windows_to_show<C: Context>(context: &C) {
     }
 }
 
-/// A frame that answers too late to be armed for an input keeps none of its
+/// A frame that answers only after an input was given up keeps none of its
 /// popups closed for the next one, which may be an agent's.
 pub async fn a_busy_frame_is_not_left_armed<C: Context>(context: &C) {
     let port = serve().await;
@@ -207,14 +213,51 @@ pub async fn a_busy_frame_is_not_left_armed<C: Context>(context: &C) {
         );
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    // The frame has the focus and cannot be armed in time for this key.
+    // The frame has the focus and cannot be armed before this key's caller
+    // gives up, as a host does at its call's deadline.
     let arrow = DriveInput::Key("ArrowDown".parse().unwrap());
     let arrow = context.drive_popups(&tab, &arrow);
-    let _ = tokio::time::timeout(Duration::from_secs(5), arrow).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), arrow).await;
     while title().await != "done" {
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(std::time::Instant::now() < deadline, "the frame stays busy");
     }
     context.drive(&tab, &press(20.0)).await.unwrap();
     got(context, &tab, "Got free").await;
+}
+
+/// A press on a menu in a frame too busy to be armed opens no menu of the
+/// browser's own, which nobody sees and which takes every later press. Answers
+/// that press's popup: an engine may answer the menu once the frame is free, or
+/// give up on it.
+pub async fn a_menu_pressed_in_a_busy_frame_opens_later<C: Context>(context: &C) -> Option<Popup> {
+    let port = serve().await;
+    let url = format!("http://127.0.0.1:{port}/busy");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let title = || async { context.tab_info(&tab).await.unwrap().title };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while title().await != "beside" {
+        click(context, &tab, [128.0, 258.0]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(std::time::Instant::now() < deadline, "no press arrived");
+    }
+    let hold = DriveInput::Click {
+        at: [128.0, 118.0],
+        count: 1,
+    };
+    context.drive(&tab, &hold).await.unwrap();
+    while title().await != "holds" {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the frame is not busy"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let menu = [128.0, 198.0];
+    let first = click(context, &tab, menu).await;
+    got(context, &tab, "Got menu kept").await;
+    let opened = click(context, &tab, menu).await;
+    assert!(matches!(opened, Some(Popup::Select { .. })), "{opened:?}");
+    first
 }

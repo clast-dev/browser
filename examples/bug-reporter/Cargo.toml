@@ -1,6 +1,6 @@
 # A feature built outside the workspace, on the public SDK only (#529): its
-# own lock file, and the SDK by path until it is published (#530). CI runs
-# its test against the service.
+# own lock file, and the SDK as packaged for crates.io (#530). CI runs its
+# test against the service.
 [package]
 name = "bug-reporter"
 version = "0.0.0"
@@ -10,16 +10,23 @@ publish = false
 
 [dependencies]
 base64 = "=0.23.1"
-clast-browser-sdk = { path = "../../crates/sdk", features = ["anchors", "overlay"] }
+clast-browser-sdk = { version = "0.1.0", features = ["anchors", "overlay"] }
 serde_json = "=1.0.157"
 tokio = { version = "=1.54.1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
 
 # The test plays the owner, who lets the feature in.
 [dev-dependencies]
-clast-browser-sdk = { path = "../../crates/sdk", features = ["browser"] }
+clast-browser-sdk = { version = "0.1.0", features = ["browser"] }
 tokio = { version = "=1.54.1", features = ["process"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 
 [workspace]
+
+# The crates as crates.io would serve them; `scripts/package-sdk.sh` puts them
+# there.
+[patch.crates-io]
+clast-browser-os = { path = "../../target/sdk/clast-browser-os" }
+clast-browser-protocol = { path = "../../target/sdk/clast-browser-protocol" }
+clast-browser-sdk = { path = "../../target/sdk/clast-browser-sdk" }

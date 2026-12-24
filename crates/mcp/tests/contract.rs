@@ -324,9 +324,14 @@ impl PairingFixture {
             .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
             .await
             .unwrap();
-        let (calls, sender) = Host::connect(&self.socket, &grant.host_token, "webkit", &["open"])
-            .await
-            .unwrap();
+        let (calls, sender) = Host::connect(
+            &self.socket,
+            &grant.host_token,
+            "webkit",
+            &["open", "snapshot"],
+        )
+        .await
+        .unwrap();
         let events = Client::connect(&self.socket, &grant.host_token)
             .await
             .unwrap()
@@ -648,10 +653,11 @@ async fn mcp_claims_a_shared_tab_by_its_code_and_sees_only_that_tab() {
     let tabs = mcp.ok("tabs", json!({})).await;
     assert!(tabs.contains("fixture-shared"), "{tabs}");
     assert!(!tabs.contains("fixture-private"), "{tabs}");
-    // A tab grant holds no notes, on this tab or another.
-    for tab in ["fixture-shared", "fixture-private"] {
-        mcp.err("claim", json!({ "tab": tab })).await;
-    }
+    // It takes the notes of its tab only.
+    mcp.ok("claim", json!({ "tab": "fixture-shared" })).await;
+    let other = mcp.err("claim", json!({ "tab": "fixture-private" })).await;
+    assert!(other.starts_with("forbidden: "), "{other}");
+    mcp.ok("release", json!({ "tab": "fixture-shared" })).await;
     let reused = mcp.err("claim_shared_tab", json!({ "code": code })).await;
     assert!(reused.contains("invalid_code"), "{reused}");
 
@@ -675,6 +681,63 @@ async fn mcp_claims_a_shared_tab_by_its_code_and_sees_only_that_tab() {
         !matches!(asked, Ok(Ok(Some(Event::JoinRequested { .. })))),
         "{asked:?}"
     );
+}
+
+/// #567: the answer to the claim holds the notes the person copied along.
+#[tokio::test]
+async fn mcp_gets_the_tabs_notes_with_its_claim() {
+    let mut fixture = PairingFixture::start().await;
+    let ShownWorkspace {
+        mut requests,
+        mut events,
+        mut calls,
+        sender,
+        ..
+    } = fixture.hosted(Some("Shown")).await;
+    let opened = HostEvent::Opened { opener: None };
+    sender.event("fixture-shared", opened).await.unwrap();
+    while !matches!(events.next().await.unwrap(), Some(Event::TabOpened { .. })) {}
+    let page = tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            let reply = match call.call {
+                HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    content: "- document\n  - button \"Save\" [ref=e1]".into(),
+                    url: "http://fixture.test/a".into(),
+                }),
+                other => panic!("unexpected call {other:?}"),
+            };
+            sender.reply(call.id, 1, reply).await.unwrap();
+        }
+    });
+    let shared = Tab("fixture-shared".into());
+    let snap = requests.snapshot(&shared).await.unwrap();
+    let button = ref_of(&snap.content.text, r#"button "Save""#);
+    for text in ["make it blue", "and bigger"] {
+        requests
+            .notes()
+            .create_note(&shared, &button, snap.revision, text, false)
+            .await
+            .unwrap();
+    }
+    let share = requests.browser().share_tab_with_notes(&shared).await;
+    let code = share.unwrap().code;
+
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let claimed = mcp.ok("claim_shared_tab", json!({ "code": code })).await;
+    assert!(claimed.contains("2 notes wait for you"), "{claimed}");
+    for part in [
+        "make it blue",
+        "and bigger",
+        "- button \"Save\"",
+        "n1",
+        "n2",
+    ] {
+        assert!(claimed.contains(part), "no {part}: {claimed}");
+    }
+    let revision = json!({ "note": "n1", "request_revision": 2 });
+    let taken = mcp.ok("note_ack", revision).await;
+    assert!(taken.contains("note n1 (acknowledged)"), "{taken}");
+    page.abort();
 }
 
 /// #600: an MCP server started with a configured token also says why after

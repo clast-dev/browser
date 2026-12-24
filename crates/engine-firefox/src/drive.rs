@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
 use clast_browser_engine::{DriveInput, Driven, EngineError, Result, TabId, popup};
+use futures_util::FutureExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::{CALL, FirefoxContext, LOAD, SANDBOX, chord_actions, engine, lock};
 
@@ -18,11 +20,18 @@ const QUICK_FAILURE: Duration = Duration::from_millis(500);
 /// How long an input or a dialog's report waits for a document that is not
 /// the tab's own, or that may not answer.
 const FRAME_WITHIN: Duration = Duration::from_millis(250);
-/// How long a document armed for an input gets to see it and to hand over the
-/// popup it kept closed. It answered the arming, so it is not stuck, but a
-/// loaded machine can take longer than [`FRAME_WITHIN`]; a [`popup::TAKE`]
-/// cut short still runs there and loses the popup.
+/// How long each frame a key goes to gets to be armed for it, and then how
+/// long the document armed for any input gets to see it and to hand over the
+/// popup it kept closed. A loaded machine can take longer than
+/// [`FRAME_WITHIN`], and a [`popup::TAKE`] cut short still runs there and loses
+/// the popup.
 const ARMED_WITHIN: Duration = Duration::from_secs(2);
+/// How long after its input began the mouse waits for the documents it goes to
+/// to be armed. A frame that was busy can handle a mouse event before a script
+/// sent to it earlier, and a menu that opens in a frame not armed takes every
+/// later press. Firefox has the mouse wait for a busy frame anyway. A host gives
+/// a call 30 seconds, which leaves time to send a release.
+const MOUSE_ARMED_WITHIN: Duration = Duration::from_secs(20);
 /// How many documents of other origins an input is followed through.
 const MAX_FRAME_DEPTH: usize = 8;
 /// How far the pointer may move during a press that still counts as a click.
@@ -175,6 +184,33 @@ const HOLDS_FOCUS: &str = "(() => {
     }
 })()";
 
+/// What [`FirefoxContext::arm`] armed.
+struct Armed {
+    /// The browsing contexts, each with its place.
+    armed: Vec<(String, popup::Place)>,
+    /// The frame the input goes to, when it did not answer in time.
+    late: Option<String>,
+}
+
+/// Disarms what an input leaves armed, once it is over: a frame that has not
+/// answered yet, or every document when a dialog or the caller's deadline cut
+/// the input short. A document that is still busy handles this after what it
+/// was sent before, the input included, so nobody waits for it.
+struct Disarm<'a>(&'a FirefoxContext, &'a str);
+
+impl Drop for Disarm<'_> {
+    fn drop(&mut self) {
+        let Self(tab, context) = self;
+        let armed = tab.set_armed(context, Vec::new());
+        if tokio::runtime::Handle::try_current().is_ok() {
+            for document in armed {
+                // The first poll sends it, ahead of any later input.
+                let _ = tab.read::<Value>(&document, popup::DISARM).now_or_never();
+            }
+        }
+    }
+}
+
 impl FirefoxContext {
     pub(crate) async fn drive_input(
         &self,
@@ -210,17 +246,13 @@ impl FirefoxContext {
             });
         }
         let sent = self.page(context, |page| page.sent)?;
+        let _disarm = popups.then(|| Disarm(self, context));
         let driven = self
             .unless_dialog(context, self.send_input(context, input, popups))
             .await;
         let Err(EngineError::DialogOpened(dialog)) = driven else {
             return driven;
         };
-        let armed = self.set_armed(context, Vec::new());
-        for document in armed {
-            let disarm = self.read::<Value>(&document, popup::DISARM);
-            let _ = tokio::time::timeout(FRAME_WITHIN, disarm).await;
-        }
         // The page's own dialog came before the release was sent, so the
         // button is still down.
         if matches!(input, D::Up { .. }) && self.page(context, |page| page.sent)? == sent {
@@ -230,6 +262,7 @@ impl FirefoxContext {
     }
 
     async fn send_input(&self, context: &str, input: &DriveInput, popups: bool) -> Result<Driven> {
+        let mouse_by = Instant::now() + MOUSE_ARMED_WITHIN;
         let goes_on = matches!(
             input,
             DriveInput::Compose { .. }
@@ -245,7 +278,9 @@ impl FirefoxContext {
             DriveInput::Down { at, .. } => {
                 self.front(context).await?;
                 self.set_pressed(context, Some(*at));
-                let armed = self.arm(context, popups, true, Some(*at)).await;
+                let armed = self
+                    .arm(context, popups, true, Some((*at, mouse_by)))
+                    .await?;
                 let pressed = self.mouse(context, *at, &[button("pointerDown", 0)]).await;
                 return self.taken(context, armed, pressed).await;
             }
@@ -268,7 +303,9 @@ impl FirefoxContext {
                 if second {
                     self.each_document(context, NOTE_CLICK).await;
                 }
-                let armed = self.arm(context, popups, false, Some(*at)).await;
+                let armed = self
+                    .arm(context, popups, false, Some((*at, mouse_by)))
+                    .await?;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
                 if second {
                     self.each_document(context, DOUBLE_CLICK).await;
@@ -280,7 +317,9 @@ impl FirefoxContext {
                 if *count == 2 {
                     self.each_document(context, NOTE_CLICK).await;
                 }
-                let armed = self.arm(context, popups, true, Some(*at)).await;
+                let armed = self
+                    .arm(context, popups, true, Some((*at, mouse_by)))
+                    .await?;
                 let click = [button("pointerDown", 0), button("pointerUp", 0)];
                 let clicked = self.mouse(context, *at, &click).await;
                 if *count == 2 {
@@ -318,7 +357,7 @@ impl FirefoxContext {
             DriveInput::Key(chord) => {
                 let code = chord.key.code.as_str();
                 let opens = popup::MENU_KEYS.contains(&code) || popup::CLICK_KEYS.contains(&code);
-                let armed = self.arm(context, popups && opens, false, None).await;
+                let armed = self.arm(context, popups && opens, false, None).await?;
                 let pressed = self.act(context, "key", chord_actions(chord)).await;
                 return self.taken(context, armed, pressed).await;
             }
@@ -588,59 +627,65 @@ impl FirefoxContext {
     }
 
     /// With `popups`, keeps the popups the next input would open closed
-    /// ([`popup::ARM`]) until [`Self::taken`]; `at` is where a press or
-    /// release goes, and `fresh` is for a press. Answers the browsing contexts
-    /// it armed, each with its place.
+    /// ([`popup::ARM`]) until [`Self::taken`]; `mouse` is where a press or
+    /// release goes and until when it waits, and `fresh` is for a press, which
+    /// fails when a document it goes to is not armed by then.
     async fn arm(
         &self,
         context: &str,
         popups: bool,
         fresh: bool,
-        at: Option<[f64; 2]>,
-    ) -> Vec<(String, popup::Place)> {
+        mouse: Option<([f64; 2], Instant)>,
+    ) -> Result<Armed> {
         let mut armed = Vec::new();
+        let mut late = None;
         if !popups {
-            return armed;
+            return Ok(Armed { armed, late });
         }
         if fresh {
             self.set_popup_in(context, None);
         }
         let id = popup::next_id();
         let keys = json!(popup::MENU_KEYS);
+        let (at, mouse_by) = mouse.unzip();
+        let refused = || {
+            let why = format!("the page took no press within {MOUSE_ARMED_WITHIN:?}");
+            EngineError::Timeout(why)
+        };
         let mut next = Some((context.to_owned(), popup::Place::TAB));
         while let Some((document, place)) = next.take() {
-            let at = json!(at.map(|at| place.point(at)));
-            let call = format!("({})({id}, {fresh}, {keys}, {at})", popup::ARM);
-            // Noted first, for a dialog that cuts this short.
+            let point = json!(at.map(|at| place.point(at)));
+            let call = format!("({})({id}, {fresh}, {keys}, {point})", popup::ARM);
+            // Noted first, for [`Disarm`].
             let mut documents: Vec<_> = armed.iter().map(|(d, _)| d.clone()).collect();
             documents.push(document.clone());
             self.set_armed(context, documents);
             let arm = self.read::<Option<[f64; 4]>>(&document, &call);
-            // A page that cannot be read opens what it opens, and a frame
-            // that does not answer holds up no input.
-            let frame = match armed.is_empty() {
-                true => arm.await.ok(),
-                false => tokio::time::timeout(FRAME_WITHIN, arm)
-                    .await
-                    .ok()
-                    .and_then(Result::ok),
-            };
-            let Some(frame) = frame else {
-                // It may still run, once the document answers again: this runs
-                // after it, and nobody waits for it.
-                let disarm = self.read::<Value>(&document, popup::DISARM);
-                let _ = tokio::time::timeout(Duration::ZERO, disarm).await;
-                break;
+            let within = if armed.is_empty() { CALL } else { ARMED_WITHIN };
+            let by = mouse_by.unwrap_or_else(|| Instant::now() + within);
+            let frame = match tokio::time::timeout_at(by, arm).await {
+                Ok(Ok(frame)) => frame,
+                Err(_) if fresh => return Err(refused()),
+                // A page that cannot be read opens what it opens, and a frame
+                // that does not answer holds up no input for good.
+                _ => {
+                    late = Some(document);
+                    break;
+                }
             };
             armed.push((document.clone(), place));
             if let Some(at) = frame
                 && armed.len() < MAX_FRAME_DEPTH
             {
-                let frame = self.armed_frame(&document).await;
+                let by = mouse_by.unwrap_or_else(|| Instant::now() + CALL);
+                let frame = match tokio::time::timeout_at(by, self.armed_frame(&document)).await {
+                    Err(_) if fresh => return Err(refused()),
+                    frame => frame.ok().flatten(),
+                };
                 next = frame.map(|frame| (frame, place.inner(at)));
             }
         }
-        armed
+        Ok(Armed { armed, late })
     }
 
     /// The browsing context of the frame [`popup::ARM`] found in `document`.
@@ -674,13 +719,15 @@ impl FirefoxContext {
     async fn taken(
         &self,
         context: &str,
-        armed: Vec<(String, popup::Place)>,
+        Armed { armed, late }: Armed,
         sent: Result<()>,
     ) -> Result<Driven> {
         let mut opened = None;
         // The input went to the last one, which may handle it only after
         // Firefox answered: a frame of another site has its own process.
-        if let Some((document, _)) = armed.last() {
+        if late.is_none()
+            && let Some((document, _)) = armed.last()
+        {
             let reached = async {
                 while matches!(self.read(document, popup::SEEN).await, Ok(false)) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -698,7 +745,9 @@ impl FirefoxContext {
                 opened = Some(popup);
             }
         }
-        self.set_armed(context, Vec::new());
+        // [`Disarm`] sees to a late one after the input: disarmed before it, the
+        // frame would open a menu nobody sees.
+        self.set_armed(context, late.into_iter().collect());
         sent?;
         Ok(opened.map_or(Driven::Done, Driven::Popup))
     }

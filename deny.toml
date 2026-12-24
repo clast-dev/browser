@@ -49,5 +49,5 @@ confidence-threshold = 0.9
 exceptions = [{ crate = "ksni", allow = ["Unlicense"] }]
 
 [licenses.private]
-# The workspace's own crates are not published to crates.io yet.
+# The workspace's own unpublished crates.
 ignore = true

@@ -1625,13 +1625,27 @@ impl Session {
         .map_err(|e| Error::Protocol(format!("claiming the tab stopped: {e}")))??;
         self.client = None;
         let context = clast_browser_sdk::agent_context("clast-browser-mcp");
-        let client = Client::connect_reporting(&self.endpoint.socket, &token, context).await?;
+        let mut client = Client::connect_reporting(&self.endpoint.socket, &token, context).await?;
         let Role::Tab { tab, .. } = client.role() else {
             return Err(Error::Protocol("expected a tab grant".into()));
         };
-        let text = format!(
+        let shared = tab.clone();
+        let mut text = format!(
             "claimed tab {tab}: you can read and act in it and in tabs it opens, not in the person's other tabs. It keeps the person's sign-ins, so act there only as they asked. Access ends when they stop sharing or close the tab."
         );
+        // The claim stands whether or not its notes can be read now.
+        match client.notes().list_notes(false).await {
+            Ok(notes) => {
+                if let Some(waiting) = waiting_notes(&notes, &shared) {
+                    text.push_str(&format!(
+                        "\n\n{waiting}\n\nTake each on with note_ack before acting, then reply with note_answer."
+                    ));
+                }
+            }
+            Err(e) => text.push_str(&format!(
+                "\n\nThe tab's notes could not be read ({e}); call notes."
+            )),
+        }
         self.client = Some(client);
         Ok(vec![text_item(text)])
     }
@@ -2641,6 +2655,22 @@ fn note_text(n: &Note) -> String {
     text
 }
 
+/// The notes of `notes` that wait for an agent on `tab`, for the answer to its
+/// claimed code; `None` without any.
+pub fn waiting_notes(notes: &[Note], tab: &str) -> Option<String> {
+    let waiting: Vec<_> = notes
+        .iter()
+        .filter(|n| n.status == NoteStatus::Open && n.tab == tab)
+        .map(note_with_history)
+        .collect();
+    let count = match waiting.len() {
+        0 => return None,
+        1 => "1 note waits".to_owned(),
+        n => format!("{n} notes wait"),
+    };
+    Some(format!("{count} for you:\n\n{}", waiting.join("\n\n")))
+}
+
 fn note_with_history(n: &Note) -> String {
     let mut text = note_text(n);
     if n.history.is_empty() {
@@ -2836,7 +2866,7 @@ fn help(topic: &str) -> Option<String> {
             "run_page_script takes tab, JavaScript source (up to 32 KiB), and optional timeout_ms ({PAGE_SCRIPT_DEFAULT_TIMEOUT_MS} by default, {PAGE_SCRIPT_MIN_TIMEOUT_MS}–{PAGE_SCRIPT_MAX_TIMEOUT_MS}). It evaluates in the main frame of a private Chromium test tab (start with --unattended) and awaits the value. Use top-level await directly, for example await Promise.resolve(document.title). The value of the last expression is the result: write it bare, without return, and put an object literal in parentheses. DOM nodes serialize to {{}}, so read the properties you need. Bindings such as const persist across calls. Navigation clears bindings. While another document loads, the call fails as busy: try again once it shows, and check document.readyState, as it can still be parsing. The page's CSP and Trusted Types policies stay in effect.\n\nThe reply starts with returned for JSON, undefined for empty text, threw for an exception (including syntax errors and an awaited rejection), or rejected for a returned promise that rejects. Threw and rejected include redacted detail without a stack and set isError. The CLI prints the same outcomes and exits 0 for returned or undefined and 1 for threw or rejected. Evaluation fails if the result can't be serialized or exceeds 16,384 UTF-16 code units of JSON, the time limit expires, or the tab navigates or loses control. A timeout stops running code, but code after an unsettled await, timers and requests can still run later; navigate to drop them. If the page is too busy for the script to start, it does not run and the page keeps working: try again, or close the tab if it stays busy. If the page cannot be stopped, the call takes up to 8 seconds longer and the error says what became of the page. A popup or opener of such a page can hang too: navigate or close it. If the script opens a dialog, the reply is dialog_open without the script's value: call answer_dialog. Code can read and modify anything the page can access. Use test data. {UNTRUSTED_NOTE}"
         ),
         "saved" => format!(
-            "run_saved replays a workflow saved from the journal (clast-browser journal save), by name, in this workspace. It is owner only: it works for a server that acts with the person's owner token and fails with forbidden for one given CLAST_BROWSER_TOKEN, a workspace token. vars gives each value_N and url_N of the saved workflow its text (url_N stands for a recorded navigation's URL when journal.full_urls was off; clast-browser journal save lists them); secrets gives each secret_N its value (at most {MAX_SECRETS}, shown as {SECRET_MARK}). A variable left out fails the step that needs it. tab names the tab to run on; without it a new tab opens, named in the result. It returns what workflow returns for the replay; when a step failed it also returns the snapshot taken then, so you can decide whether to repair the run or record it again. It takes no action id: the replay runs on another connection than the workspace's, so receipt could not find it. {UNTRUSTED_NOTE}"
+            "run_saved replays a workflow saved from the journal (clast-browser journal save), by name, in this workspace. It is owner only: it works for a server that acts with the person's owner token and fails with forbidden for one given CLAST_BROWSER_TOKEN, a workspace token. vars gives each value_N, url_N and text_N of the saved workflow its text (url_N stands for a recorded navigation's URL when journal.full_urls was off, text_N for a checked text the journal hid; clast-browser journal save lists them); secrets gives each secret_N its value (at most {MAX_SECRETS}, shown as {SECRET_MARK}). A variable left out fails the step that needs it. tab names the tab to run on; without it a new tab opens, named in the result. It returns what workflow returns for the replay; when a step failed it also returns the snapshot taken then, so you can decide whether to repair the run or record it again. It takes no action id: the replay runs on another connection than the workspace's, so receipt could not find it. {UNTRUSTED_NOTE}"
         ),
         "captures" => format!(
             "screenshot with save:true returns a path and size. compare_screenshots reads two local PNG paths and compares exact 8-bit RGBA pixels. Its rectangle is x y width height in pixels, from the top left. A difference PNG uses pink for changes and light gray for the rest. All workspaces on the same state directory share the newest {} saved screenshots and the newest {} differences. A difference is sent inline at up to {} KiB and {} pixels. Larger differences return a path only.",
@@ -3003,7 +3033,7 @@ fn tools() -> Value {
         },
         {
             "name": "claim_shared_tab",
-            "description": "Work in the one tab the person shared with Copy for Agent, by its code. Replaces this server's workspace.",
+            "description": "Work in the one tab the person shared with Copy for Agent, by its code. Returns the notes waiting there. Replaces this server's workspace.",
             "inputSchema": schema(json!({ "code": string }), &["code"]),
         },
         { "name": "chromium_trace_start", "description": "Chromium only: start a performance trace of the tab.", "inputSchema": on_tab.clone() },

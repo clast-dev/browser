@@ -329,7 +329,8 @@ pub fn redact_copied_password_values(documents: &mut [Document], held: &[String]
 }
 
 /// Adds the text inside the node to `text`, up to [`MAX_TEXT_NAME`]
-/// characters, without what its fields hold.
+/// characters, without what its fields hold. A `[secret]` stays whole, past
+/// that limit too: a part of one would read as text of the page.
 fn add_text(nodes: &HashMap<&str, Node>, id: &str, text: &mut String) {
     let Some(node) = nodes.get(id) else { return };
     if node.role == "StaticText" {
@@ -339,7 +340,12 @@ fn add_text(nodes: &HashMap<&str, Node>, id: &str, text: &mut String) {
             }
             text.push_str(word);
         }
-        if let Some((end, _)) = text.char_indices().nth(MAX_TEXT_NAME) {
+        if let Some((cut, _)) = text.char_indices().nth(MAX_TEXT_NAME) {
+            let end = text
+                .match_indices("[secret]")
+                .map(|(at, mark)| at..at + mark.len())
+                .find(|mark| mark.start < cut && cut < mark.end)
+                .map_or(cut, |mark| mark.end);
             text.truncate(end);
         }
         return;
@@ -771,6 +777,25 @@ mod tests {
             text.starts_with(&format!("- group \"{name}\" [draggable]")),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_cut_leaves_a_hidden_value_whole_or_out() {
+        for before in MAX_TEXT_NAME - 10..=MAX_TEXT_NAME {
+            let start = "a".repeat(before);
+            let nodes = [
+                json!({"nodeId":"1","role":{"value":"group"},"name":{"value":""},"childIds":["2","3","4"],"backendDOMNodeId":1}),
+                json!({"nodeId":"2","role":{"value":"StaticText"},"name":{"value":start}}),
+                json!({"nodeId":"3","role":{"value":"StaticText"},"name":{"value":"[secret]"}}),
+                json!({"nodeId":"4","role":{"value":"StaticText"},"name":{"value":"more"}}),
+            ];
+            let text = render_from(&nodes, None, &HashSet::from([1]), &HashSet::new(), |_| {
+                "e1".into()
+            })
+            .unwrap();
+            let name = text.split('"').nth(1).unwrap();
+            assert!(!name.replace("[secret]", "").contains('['), "{name}");
+        }
     }
 
     #[test]

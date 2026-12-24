@@ -81,7 +81,7 @@ pub use self::site_signin::export as export_site_cookies;
 use self::{
     activity::ActivityUi,
     address_suggestions::AddressSuggestions,
-    history::{HistoryCommand, HistoryReply, HistoryUi},
+    history::{HistoryReply, HistoryUi},
     idle::{MemoryPressure, Sweep},
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, chrome_view, focus_chrome},
@@ -92,6 +92,7 @@ use self::{
         FrameSlot, InputMonitor, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching,
     },
 };
+use crate::history::Change;
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::search_engines::Engines;
@@ -229,7 +230,7 @@ enum Command {
     Sessions(SessionCommand),
     /// Change the history if asked, then read it for the search `text`.
     History {
-        op: HistoryCommand,
+        change: Change,
         text: Option<String>,
         reply: HistoryReply,
     },
@@ -469,8 +470,8 @@ async fn drive(
                             }
                             continue;
                         }
-                        Some(Command::History { op, text, reply }) => {
-                            if !history::answer(&endpoint, op, text, reply, updates).await {
+                        Some(Command::History { change, text, reply }) => {
+                            if !history::answer(&endpoint, change, text, reply, updates).await {
                                 return Ok(None);
                             }
                             continue;
@@ -1078,6 +1079,12 @@ impl Shell {
     /// The service tab summaries and current selection.
     pub fn frame(&self) -> &Frame {
         &self.frame
+    }
+
+    /// The line above the page, for native checks.
+    #[doc(hidden)]
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// The question the save offer asks, for native checks.
@@ -1769,6 +1776,13 @@ impl Shell {
                     PairingUpdate::Requested { request, .. } => Some(*request),
                     _ => None,
                 };
+                // The person may have revoked the tab's agent in the list.
+                if let PairingUpdate::Grants(grants) = &update
+                    && let Some(tab) = &self.share_notice_tab
+                    && !crate::shares_tab(grants, tab)
+                {
+                    self.share_ended();
+                }
                 if let Some(error) = self.pairing.update(update) {
                     self.error = Some(error);
                 }
@@ -1864,6 +1878,7 @@ impl Shell {
             }
             Update::ShareReady(sharing) => {
                 self.sharing = Some(sharing);
+                self.watch_note_agents();
                 return;
             }
             Update::Share(conn, reply) => return self.share_reply(conn, reply, window, cx),
@@ -1960,12 +1975,22 @@ impl Shell {
             self.close_viewer(window, cx);
         }
         self.notes.sync(&self.frame, &frame, cx);
+        self.watch_note_agents();
         let before: Vec<Tab> = self
             .frame
             .tabs()
             .iter()
             .map(|tab| tab.tab.clone())
             .collect();
+        if let Some(tab) = self.share_notice_tab.clone() {
+            let agent = |frame: &Frame| {
+                let row = frame.tabs().iter().find(|row| row.tab == tab);
+                row.is_some_and(|row| row.agent.is_some())
+            };
+            if agent(&self.frame) && !agent(&frame) {
+                self.share_ended();
+            }
+        }
         self.frame = frame;
         self.look_for_search_links(cx);
         if (ready || selected)
@@ -1997,6 +2022,7 @@ impl Shell {
         self.sync_menus(cx);
         if selected {
             self.notice = None;
+            self.watch_note_agents();
             self.wake_on_selection = self.frame.active().is_some();
             self.page.unmount();
             match self.frame.active() {
@@ -2967,7 +2993,7 @@ impl Render for Shell {
                                         |page| page.child(self.new_tab_page(cx)),
                                     )
                                     .when(self.history_open(), |page| {
-                                        page.child(self.history_page(cx))
+                                        page.child(self.history_page())
                                     })
                                     .when(self.settings_open(), |page| {
                                         page.child(

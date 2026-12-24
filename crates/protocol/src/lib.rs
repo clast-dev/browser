@@ -2706,6 +2706,10 @@ pub enum Op {
     /// Host only: creates a single-use code for a tab in its window.
     ShareTab {
         tab: String,
+        /// Send the tab's drafts of now once an agent claims the code. Until
+        /// then, and when the code ends unclaimed, they stay drafts.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        notes: bool,
     },
     /// Pairing only: exchanges a live share code for a tab grant.
     ClaimTab {
@@ -3343,6 +3347,9 @@ pub struct GrantEntry {
     /// The shared tab, for a tab grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
+    /// The agent has a connection open now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connected: bool,
 }
 
 /// How a joined agent looks to the person. The service assigns it when the
@@ -4697,6 +4704,10 @@ pub enum Reply {
     TabShared {
         code: SecretValue,
         expires_at: u64,
+        /// How many drafts go with the code, when [`Op::ShareTab`] asked for
+        /// `notes`; an older service ignores that and leaves this out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<u64>,
     },
     /// Answers [`Op::WorkspaceCapabilities`].
     WorkspaceCapabilities(WorkspaceCapabilities),
@@ -5120,6 +5131,12 @@ pub struct TraceSummary {
     pub long_tasks: Vec<LongTask>,
     /// Where main-thread time went, largest first, at most 5.
     pub contributors: Vec<Contributor>,
+    /// The time from asking the browser to end the trace until it had the data
+    /// ready, when that was 5 s or more; absent otherwise. It waits 5 s for a
+    /// page process that started during the trace and never confirms the end. A
+    /// very large trace can take as long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_end_ms: Option<f64>,
     /// Path of the raw trace (Chrome trace event JSON) on the service's
     /// machine, readable by the service's user only. The service keeps each
     /// workspace's newest traces and deletes older ones.

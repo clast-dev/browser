@@ -14,6 +14,9 @@ type Closed = Box<dyn Fn(&str) + Send + Sync>;
 pub(crate) struct SharedTab {
     pub(crate) root: String,
     opened_after: u64,
+    /// What the person sent before the claim ([`crate::notes::Notes::hand_over`])
+    /// stays out of the grant's reach.
+    pub(crate) notes_after: u64,
 }
 
 #[derive(Default)]
@@ -116,6 +119,7 @@ impl Tabs {
         SharedTab {
             root: root.to_owned(),
             opened_after: self.opening_sequence,
+            notes_after: 0,
         }
     }
 

@@ -5,14 +5,18 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clast_browser_sdk::{Client, Error, ErrorCode, Tab};
+use clast_browser_sdk::{Client, Error, ErrorCode, GrantEntry, Tab};
 use gpui::{Context, Pixels, Point, Window};
 use objc2_app_kit::NSPasteboard;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{Shell, Update, copy_token};
-use crate::{SHARE_COPIED, SHARE_WARNING, save_share_warned, share_text, share_warned, shares_tab};
+use crate::{
+    SHARE_CLAIMED, SHARE_COPIED, SHARE_WARNING, reads_notes, save_share_warned, share_notice,
+    share_text, share_warned, shares_tab,
+};
 
 pub(super) enum ShareCommand {
     /// Read whether `tab` is shared, then show its menu at `at`.
@@ -20,7 +24,12 @@ pub(super) enum ShareCommand {
         tab: Tab,
         at: Point<Pixels>,
     },
-    Copy(Tab),
+    /// Copy a code for `tab`; with `notes`, claiming it also sends the
+    /// drafts the tab has now.
+    Copy {
+        tab: Tab,
+        notes: bool,
+    },
     Stop(Tab),
 }
 
@@ -35,7 +44,12 @@ pub(super) enum ShareReply {
     Copied {
         tab: Tab,
         code: String,
+        /// The drafts that go with it, when it was copied with the notes.
+        notes: Option<u64>,
+        /// When it stops working, in Unix milliseconds.
+        expires_at: u64,
     },
+    Agents(Vec<GrantEntry>),
     Stopped(Tab),
     Failed(String),
 }
@@ -44,7 +58,17 @@ pub(super) enum ShareReply {
 pub(super) struct Sharing {
     pub(super) conn: u64,
     commands: mpsc::Sender<ShareCommand>,
+    /// The window's agents, while the worker reads them; `None` until then.
+    agents: Option<Vec<GrantEntry>>,
+    /// Whether the worker reads the window's agents and reports each change.
+    watching: watch::Sender<bool>,
+    /// The expiry of the code the notice tells of, until an agent claims it.
+    unclaimed: Option<u64>,
 }
+
+/// How often the agents are read. No event tells that an agent connected or
+/// left.
+const AGENTS_EVERY: Duration = Duration::from_secs(2);
 
 /// Ends the worker with its connection.
 pub(super) struct Worker(tokio::task::JoinHandle<()>);
@@ -64,16 +88,69 @@ pub(super) fn start(
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let conn = NEXT.fetch_add(1, Ordering::Relaxed);
     let (commands, mut received) = mpsc::channel(8);
+    let (watching, mut watched) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut host: Option<Client> = None;
-        while let Some(command) = received.recv().await {
-            let reply = run(&socket, &token, &mut host, command).await;
+        let mut reported = None;
+        let mut read = tokio::time::interval(AGENTS_EVERY);
+        read.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let reply = tokio::select! {
+                command = received.recv() => match command {
+                    None => return,
+                    Some(command) => run(&socket, &token, &mut host, command).await,
+                },
+                Ok(()) = watched.changed() => {
+                    reported = None;
+                    read.reset_immediately();
+                    continue;
+                }
+                _ = read.tick(), if *watched.borrow() => {
+                    // Read again at the next tick if the browser did not answer.
+                    let Ok(agents) = agents(&socket, &token, &mut host).await else {
+                        host = None;
+                        continue;
+                    };
+                    if reported.as_ref() == Some(&agents) {
+                        continue;
+                    }
+                    reported = Some(agents.clone());
+                    ShareReply::Agents(agents)
+                }
+            };
             if updates.send(Update::Share(conn, reply)).await.is_err() {
                 return;
             }
         }
     });
-    (Sharing { conn, commands }, Worker(task))
+    let sharing = Sharing {
+        conn,
+        commands,
+        agents: None,
+        watching,
+        unclaimed: None,
+    };
+    (sharing, Worker(task))
+}
+
+async fn connected<'a>(
+    socket: &PathBuf,
+    token: &str,
+    host: &'a mut Option<Client>,
+) -> Result<&'a mut Client, Error> {
+    if host.is_none() {
+        *host = Some(Client::connect(socket, token).await?);
+    }
+    Ok(host.as_mut().expect("connected"))
+}
+
+async fn agents(
+    socket: &PathBuf,
+    token: &str,
+    host: &mut Option<Client>,
+) -> Result<Vec<GrantEntry>, Error> {
+    let host = connected(socket, token, host).await?;
+    host.browser().grants(None).await
 }
 
 async fn run(
@@ -83,18 +160,24 @@ async fn run(
     command: ShareCommand,
 ) -> ShareReply {
     let reply = async {
-        if host.is_none() {
-            *host = Some(Client::connect(socket, token).await?);
-        }
-        let browser = host.as_mut().expect("connected").browser();
+        let browser = connected(socket, token, host).await?.browser();
         Ok::<_, Error>(match command {
             ShareCommand::Menu { tab, at } => {
                 let shared = shares_tab(&browser.grants(None).await?, &tab);
                 ShareReply::Menu { tab, at, shared }
             }
-            ShareCommand::Copy(tab) => {
-                let code = browser.share_tab(&tab).await?.code;
-                ShareReply::Copied { tab, code }
+            ShareCommand::Copy { tab, notes } => {
+                let share = if notes {
+                    browser.share_tab_with_notes(&tab).await?
+                } else {
+                    browser.share_tab(&tab).await?
+                };
+                ShareReply::Copied {
+                    tab,
+                    code: share.code,
+                    notes: notes.then_some(share.notes),
+                    expires_at: share.expires_at,
+                }
             }
             ShareCommand::Stop(tab) => {
                 browser.stop_sharing(&tab).await?;
@@ -125,6 +208,35 @@ impl Shell {
             .map(|sharing| sharing.conn)
     }
 
+    /// Keeps the worker reading the window's agents while the Notes panel or
+    /// the notice of an unclaimed code shows, and only then.
+    pub(super) fn watch_note_agents(&mut self) {
+        let notice = self.shows_share_notice();
+        let Some(sharing) = &mut self.sharing else {
+            return;
+        };
+        sharing.unclaimed = sharing.unclaimed.filter(|_| notice);
+        let wanted = self.notes.visible || sharing.unclaimed.is_some();
+        if *sharing.watching.borrow() != wanted {
+            sharing.agents = None;
+            sharing.watching.send_replace(wanted);
+        }
+    }
+
+    fn shows_share_notice(&self) -> bool {
+        self.notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with(SHARE_COPIED) || notice == SHARE_CLAIMED)
+    }
+
+    /// Whether an agent would get a note sent on `tab`. Until the agents are
+    /// read, one might.
+    pub(super) fn has_note_agent(&self, tab: &Tab) -> bool {
+        let agents = self.sharing.as_ref().and_then(|s| s.agents.as_deref());
+        let row = self.frame.tabs().iter().find(|row| row.tab == *tab);
+        agents.is_none_or(|agents| row.is_some_and(|row| reads_notes(agents, row)))
+    }
+
     pub(super) fn send_share(&mut self, command: ShareCommand, cx: &mut Context<Self>) {
         let Some(sharing) = self.sharing.as_ref().filter(|_| self.can_act()) else {
             return;
@@ -144,7 +256,11 @@ impl Shell {
     ) {
         // A reply from an ended or restarting connection names that
         // workspace's tabs, and its codes no longer work.
-        if self.share_conn() != Some(conn) {
+        // The agents of this connection stay true through a restart that is
+        // refused, and the worker reports them once.
+        let agents = matches!(reply, ShareReply::Agents(_));
+        let current = self.sharing.as_ref().map(|sharing| sharing.conn);
+        if (if agents { current } else { self.share_conn() }) != Some(conn) {
             return;
         }
         match reply {
@@ -155,10 +271,44 @@ impl Shell {
             ShareReply::Copied { tab, .. } if !self.frame.tabs().iter().any(|r| r.tab == tab) => {
                 return;
             }
-            ShareReply::Copied { tab, code } => {
-                copy_token(&NSPasteboard::generalPasteboard(), &share_text(&code));
-                self.notice = Some(self.share_notice().into());
+            ShareReply::Copied {
+                tab,
+                code,
+                notes,
+                expires_at,
+            } => {
+                copy_token(
+                    &NSPasteboard::generalPasteboard(),
+                    &share_text(&code, notes.is_some()),
+                );
+                self.notice = Some(share_notice(self.share_notice(), notes.unwrap_or(0)));
                 self.share_notice_tab = Some(tab);
+                if let Some(sharing) = &mut self.sharing {
+                    sharing.unclaimed = Some(expires_at);
+                }
+                self.watch_note_agents();
+                let left = (UNIX_EPOCH + Duration::from_millis(expires_at))
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default();
+                cx.spawn(async move |shell, cx| {
+                    cx.background_executor().timer(left).await;
+                    let _ = shell.update(cx, |shell, cx| shell.code_expired(expires_at, cx));
+                })
+                .detach();
+            }
+            ShareReply::Agents(agents) => {
+                let claimed = self
+                    .share_notice_tab
+                    .as_ref()
+                    .is_some_and(|tab| shares_tab(&agents, tab));
+                if let Some(sharing) = self.sharing.as_mut().filter(|s| *s.watching.borrow()) {
+                    sharing.agents = Some(agents);
+                }
+                if claimed {
+                    self.code_claimed();
+                } else {
+                    self.share_ended();
+                }
             }
             ShareReply::Stopped(tab) => self.drop_share_notice(Some(&tab)),
             ShareReply::Failed(message) => self.error = Some(message),
@@ -170,15 +320,45 @@ impl Shell {
     /// when `tab` is `None`.
     pub(super) fn drop_share_notice(&mut self, tab: Option<&Tab>) {
         let named = tab.is_none_or(|tab| self.share_notice_tab.as_ref() == Some(tab));
-        let showing = self
-            .notice
-            .as_deref()
-            .is_some_and(|notice| [SHARE_WARNING, SHARE_COPIED].contains(&notice));
-        if named && showing {
+        if named && self.shows_share_notice() {
             self.notice = None;
         }
         if named {
             self.share_notice_tab = None;
+        }
+    }
+
+    /// The copied code is spent: only what its agent can do still needs
+    /// saying, the first time.
+    fn code_claimed(&mut self) {
+        match self.notice.as_deref() {
+            Some(notice) if notice.starts_with(SHARE_WARNING) => {
+                self.notice = Some(SHARE_CLAIMED.into());
+            }
+            Some(SHARE_CLAIMED) => {}
+            _ => self.drop_share_notice(None),
+        }
+        if let Some(sharing) = &mut self.sharing {
+            sharing.unclaimed = None;
+        }
+        self.watch_note_agents();
+    }
+
+    /// Takes down the notice of the code that worked until `expires_at`, if
+    /// nobody claimed it.
+    fn code_expired(&mut self, expires_at: u64, cx: &mut Context<Self>) {
+        let unclaimed = self.sharing.as_ref().and_then(|s| s.unclaimed);
+        if unclaimed == Some(expires_at) {
+            self.drop_share_notice(None);
+            self.watch_note_agents();
+            cx.notify();
+        }
+    }
+
+    /// Takes down what the tab's agent can do once its grant ended.
+    pub(super) fn share_ended(&mut self) {
+        if self.notice.as_deref() == Some(SHARE_CLAIMED) {
+            self.drop_share_notice(None);
         }
     }
 

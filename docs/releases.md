@@ -46,17 +46,26 @@ To uninstall, quit the app and run `brew uninstall --cask local/clast/clast-brow
 
 ### Linux prerequisites
 
-All three Linux methods require x86_64 and glibc 2.39 or newer. The Bash
-installer and npm packer use GNU coreutils and tar.
+All three Linux methods require x86_64 and glibc 2.34 or newer. Older
+nightlies need glibc 2.35, and the Bash installer says so. It and the npm
+packer use GNU coreutils and tar.
 
 The service downloads its own Chromium but uses the system's libraries. A
-desktop usually has them. On a server, install them first. For Ubuntu 24.04:
+desktop usually has them. On a server, install them first. For Ubuntu 24.04
+(on Ubuntu 22.04 and Debian 12, leave out each `t64`):
 
 ```sh
 sudo apt-get update
 sudo apt-get install --no-install-recommends libasound2t64 libatk1.0-0t64 \
   libatk-bridge2.0-0t64 libatspi2.0-0t64 libgbm1 libnss3 libxcomposite1 \
-  libxdamage1 libxfixes3 libxrandr2
+  libxdamage1 libxfixes3 libxkbcommon0 libxrandr2
+```
+
+For RHEL 9 and its rebuilds:
+
+```sh
+sudo dnf install alsa-lib atk at-spi2-atk at-spi2-core libXcomposite \
+  libXdamage libXfixes libXrandr libxkbcommon mesa-libgbm nss
 ```
 
 Ubuntu 24.04 also blocks the user namespaces that Chromium's sandbox needs.
@@ -200,9 +209,10 @@ extended attributes, and with them the signature of the shell script
 `codesign --verify`. A Mach-O login launcher would remove that limit.
 
 Both download their pinned browser engine on first start; no engine ships in
-an asset. The Linux binaries link the glibc of the Ubuntu 24.04 runner (2.39),
-which the run's summary names. Linux arm64 and a standalone macOS CLI are not built
-yet: neither has a native test run behind it.
+an asset. The Linux binaries are built in an AlmaLinux 9 container, so they run
+on glibc 2.34 and newer; `scripts/release-package.sh` checks that. Linux arm64
+and a standalone macOS CLI are not built yet: neither has a native test run
+behind it.
 
 ## Channels
 
@@ -311,6 +321,10 @@ scripts/release-package.sh macos 0.1.0-local dist   # on an Apple silicon Mac
 scripts/release-package.sh linux 0.1.0-local dist   # on x86_64 Linux
 ```
 
+On a Linux with a newer glibc than 2.34 the script builds and then fails its
+glibc check. Run it in the container that the `linux` job in
+`.github/workflows/release.yml` names, after that job's `dnf install`.
+
 ## Signing secrets (release channel)
 
 Repository secrets, under **Settings → Secrets and variables → Actions**.
@@ -341,3 +355,39 @@ uses `blacksmith-6vcpu-macos-15` (Apple M4). The Linux build uses
 `blacksmith-4vcpu-ubuntu-2404`. Blacksmith bills per runner type beyond its
 monthly free minutes; a macOS build takes roughly 15–25 minutes. The nightly
 builds only on days when `main` has a new green commit.
+
+## Publish the SDK crates
+
+`clast-browser-protocol`, `clast-browser-os` and `clast-browser-sdk` go to
+crates.io together, by hand, from a maintainer's account that owns them. The
+release workflow does not publish them. CI packages them on every pull request
+and builds two outside projects from the packages.
+
+1. Set the version in `Cargo.toml`: `[workspace.package]`, and the two exact
+   `clast-browser-*` versions under `[workspace.dependencies]`. Set it for
+   `clast-browser-sdk` in the manifests of both `examples/` too. A published
+   version cannot be replaced. Raise each range under
+   `[workspace.dependencies]` to the version in `Cargo.lock`: CI tests no
+   older one. Then update the lock files:
+
+   ```sh
+   cargo update --workspace
+   scripts/package-sdk.sh --allow-dirty
+   cargo update --workspace --manifest-path examples/sdk-outside/Cargo.toml
+   cargo update --workspace --manifest-path examples/bug-reporter/Cargo.toml
+   ```
+
+2. From a clean checkout of a `main` commit whose CI passed, check the
+   packages and look at what would go out:
+
+   ```sh
+   scripts/package-sdk.sh
+   cargo publish --dry-run -p clast-browser-protocol -p clast-browser-os -p clast-browser-sdk
+   ```
+
+3. Run `cargo login`, then the same command without `--dry-run`. Cargo
+   publishes them in the right order. If it stops halfway, the ones already
+   there stay: run it again with only the missing `-p` options.
+4. In a new project on another machine, run `cargo add clast-browser-sdk` and
+   build it. After the first publish, remove the git dependency note from
+   [the guide](embedding.md#rust).
