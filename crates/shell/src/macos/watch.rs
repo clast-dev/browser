@@ -13,6 +13,7 @@
 //! shortcuts reach the page, and copy and paste use the Mac clipboard,
 //! only while the person drives.
 
+mod notes;
 mod personal;
 
 use std::cell::{Cell, RefCell};
@@ -29,8 +30,8 @@ use gpui::{
 use objc2::{MainThreadMarker, Message as _, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
     NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage,
-    NSImageScaling, NSImageView, NSPasteboard, NSPasteboardTypeString, NSResponder, NSView,
-    NSWindowOrderingMode,
+    NSImageScaling, NSImageView, NSPasteboard, NSPasteboardTypeString, NSResponder, NSTextView,
+    NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{NSData, NSString};
 use tokio::sync::{mpsc, oneshot};
@@ -46,6 +47,8 @@ use crate::watched_input::Composer;
 
 // The loop that shows and drives a watched tab is the kit's (#525); the
 // shell keeps its names for what goes in and comes out of it.
+use self::notes::Pointer;
+pub(super) use self::notes::{NotesStart, WatchedNotes};
 pub(super) use clast_browser_kit::tab_control::sdk::drive_failed;
 use clast_browser_kit::tab_control::sdk::{Driver, Watched};
 use clast_browser_kit::tab_control::{self, CopyDone, Window as _};
@@ -168,6 +171,7 @@ impl Stream {
 
 /// What the person is watching.
 pub(super) struct Watching {
+    pub(super) notes: WatchedNotes,
     pub(super) personal: bool,
     pub(super) session: String,
     pub(super) tab: Tab,
@@ -197,6 +201,7 @@ impl Watching {
             drive: inputs,
         };
         (Self {
+            notes: WatchedNotes::default(),
             personal: true,
             session: String::new(),
             tab,
@@ -261,9 +266,24 @@ struct Target {
     /// The dismiss count last sent ([`DriveCommand::Dismissed`]); `None`
     /// until the first input to the stream.
     dismissed: Option<u64>,
+    /// The person annotates: the picker has the pointer, not the page.
+    pointer: Option<Pointer>,
 }
 
 impl Target {
+    /// Whether the frame is the topmost view under the event.
+    fn under(&self, event: &NSEvent) -> bool {
+        let content = self.view.window().and_then(|w| w.contentView());
+        content
+            .and_then(|content| {
+                // SAFETY: AppKit's superview is read on the main thread.
+                let parent = unsafe { content.superview() };
+                let at = event.locationInWindow();
+                content.hitTest(parent.map_or(at, |view| view.convertPoint_fromView(at, None)))
+            })
+            .is_some_and(|hit| hit.isDescendantOf(&self.view))
+    }
+
     /// The event's point in the view from its top left corner, and the
     /// view's size.
     fn view_point(&self, event: &NSEvent) -> ([f64; 2], [f64; 2]) {
@@ -356,6 +376,9 @@ impl Target {
         let ours = self.view.window().map(|w| w.windowNumber()) == Some(event.windowNumber());
         if !ours {
             return false;
+        }
+        if let Some(pointer) = &self.pointer {
+            return pointer.handle(self, event);
         }
         let kind = event.r#type();
         if kind == NSEventType::KeyDown
@@ -648,6 +671,7 @@ impl WatchView {
         frame: Option<&Frame>,
         drive: Option<&mpsc::UnboundedSender<DriveCommand>>,
         driving: bool,
+        mut pointer: Option<Pointer>,
     ) {
         let (Some(frame), Some(chrome)) = (frame, page_slot::chrome_view(window)) else {
             self.clear();
@@ -665,6 +689,7 @@ impl WatchView {
             }
             target.drive = drive.cloned();
             target.focus.driving = driving;
+            target.pointer = pointer.take();
             if target.view.frame() != rect {
                 target.view.setFrame(rect);
             }
@@ -696,6 +721,7 @@ impl WatchView {
                     copying: None,
                     density: 1.0,
                     dismissed: None,
+                    pointer,
                 }));
                 let mask = NSEventMask::LeftMouseDown
                     | NSEventMask::LeftMouseDragged
@@ -807,6 +833,7 @@ impl Shell {
             return;
         }
         self.recording.stop();
+        self.keep_unfinished_note();
         self.reset_address_edit(cx);
         self.stop_showing();
         self.sessions.waking = None;
@@ -838,6 +865,7 @@ impl Shell {
         };
         if self.send(start, cx) {
             self.watching = Some(Watching {
+                notes: WatchedNotes::default(),
                 personal: false,
                 session,
                 tab,
@@ -849,6 +877,9 @@ impl Shell {
                 cursor: PageCursor::Arrow,
                 _stop: stop,
             });
+            if self.notes.visible {
+                self.start_watched_notes(cx);
+            }
         }
     }
 
@@ -856,6 +887,7 @@ impl Shell {
     pub fn stop_watching(&mut self, cx: &mut Context<Self>) {
         if self.watching.is_some() {
             self.recording.stop();
+            self.keep_unfinished_note();
         }
         let waking = self.sessions.waking.take().is_some();
         if waking | self.watching.take().is_some() | self.stop_showing() {

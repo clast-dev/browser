@@ -18,7 +18,8 @@ use super::{
     theme,
     watch::InputMonitor,
 };
-use crate::{Action, NotesAction, notes::TargetBox};
+use crate::drive::view_rect;
+use crate::{NotesAction, notes::TargetBox};
 
 const WIDTH: f64 = 280.;
 const HEIGHT: f64 = 114.;
@@ -102,6 +103,9 @@ pub(super) struct Composer {
     target: Option<TargetBox>,
     picks: u64,
     docked: bool,
+    /// The scrolls of a watched page when each target was picked
+    /// (`WatchedNotes::scrolls`).
+    scrolled: Vec<u64>,
     outline: Rc<Cell<Option<Bounds>>>,
     observer: Rc<dyn Fn([f64; 4])>,
     _keys: Option<InputMonitor>,
@@ -114,13 +118,19 @@ impl Drop for Composer {
 }
 
 impl Composer {
+    /// The words of a note that has a target and was not added yet.
+    pub(super) fn unfinished(&self) -> Option<String> {
+        self.target.as_ref()?;
+        Some(self.card.ivars().text().trim().to_owned()).filter(|text| !text.is_empty())
+    }
+
     fn new(chrome: &NSView, tab: Tab, cx: &mut Context<Shell>) -> Self {
         let mtm = MainThreadMarker::new().expect("AppKit layout");
         let shell = cx.weak_entity();
         let app = cx.to_async();
         let send = Box::new(move |action| {
             let _ = shell.update(&mut app.clone(), |shell, cx| {
-                shell.send(Action::Notes(action), cx);
+                shell.act_on_notes(action, cx);
             });
         });
         let field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
@@ -237,6 +247,7 @@ impl Composer {
             target: None,
             picks: 0,
             docked: false,
+            scrolled: Vec::new(),
             _keys: keys,
         }
     }
@@ -250,9 +261,8 @@ impl Shell {
         mut slot: gpui::Bounds<gpui::Pixels>,
     ) -> gpui::Bounds<gpui::Pixels> {
         if self
-            .frame
-            .active()
-            .and_then(|entry| self.notes.editors.get(&entry.tab.0))
+            .notes_tab()
+            .and_then(|tab| self.notes_ui().editors.get(&tab.0))
             .is_some_and(|editor| editor.docked)
         {
             let strip = gpui::px((card_size().1 + 16.) as f32);
@@ -269,35 +279,51 @@ impl Shell {
         covered: bool,
         cx: &mut Context<Self>,
     ) {
+        let watched = self.watched_notes().is_some();
         let active = self
-            .frame
-            .active()
-            .filter(|_| !covered && !self.recording.recording_local())
-            .map(|t| &t.tab);
-        for (id, editor) in &self.notes.editors {
-            if active.is_none_or(|t| t.0 != *id) {
+            .notes_tab()
+            .filter(|_| !covered && !self.recording.recording_local());
+        for (id, editor) in &self.notes_ui().editors {
+            if active.as_ref().is_none_or(|t| t.0 != *id) {
                 editor.card.setHidden(true);
             }
         }
-        let (Some(tab), Some(chrome)) = (active, chrome_view(window)) else {
+        if watched {
+            // Tab ids repeat between workspaces.
+            for editor in self.notes.editors.values() {
+                editor.card.setHidden(true);
+            }
+        }
+        let (Some(tab), Some(chrome)) = (&active, chrome_view(window)) else {
             return;
         };
-        let Some(annotation) = self.frame.notes().annotations.get(&tab.0) else {
+        let notes = self.notes_frame().notes();
+        let Some(annotation) = notes.annotations.get(&tab.0) else {
             return;
         };
-        let target = self.frame.notes().target(tab);
-        if target.is_none() && !self.notes.editors.contains_key(&tab.0) {
+        let (picks, moves) = (annotation.picks, annotation.moves());
+        let target = notes.target(tab).cloned();
+        if target.is_none() && !self.notes_ui().editors.contains_key(&tab.0) {
             return;
         }
+        let scrolls = self.watched_notes().map(|notes| notes.scrolls());
+        let css = self.shown_frame().and_then(|frame| frame.css_size);
+        let host = self.page.host.clone().filter(|_| !watched);
         let editor = self
-            .notes
+            .notes_ui_mut()
             .editors
             .entry(tab.0.clone())
             .or_insert_with(|| Composer::new(chrome, tab.clone(), cx));
-        let changed = editor.target.as_ref() != target;
-        let focus = changed || editor.picks != annotation.picks || editor.card.isHidden();
-        editor.picks = annotation.picks;
-        let moves = annotation.moves();
+        let changed = editor.target != target;
+        let focus = changed || editor.picks != picks || editor.card.isHidden();
+        if editor.picks != picks {
+            editor.picks = picks;
+            editor.scrolled.truncate(moves);
+        }
+        // Going back keeps what was noted when that target was picked.
+        editor
+            .scrolled
+            .resize(moves + 1, scrolls.unwrap_or_default());
         let controls = editor.card.ivars();
         if changed {
             editor.outline.set(None);
@@ -307,7 +333,7 @@ impl Shell {
                 .boundaries
                 .borrow_mut()
                 .resize_with(moves, || controls.text());
-            editor.target = target.cloned();
+            editor.target.clone_from(&target);
         }
         editor.undo.setEnabled(moves > 0);
         editor.add.setEnabled(target.is_some());
@@ -320,10 +346,35 @@ impl Shell {
             }));
         let w = f64::from(f32::from(slot.size.width));
         let h = f64::from(f32::from(slot.size.height));
-        if let Some(host) = &self.page.host {
+        if let Some(host) = &host {
             let _ = host.observe_outline(tab, Rc::downgrade(&editor.observer));
         }
-        let placement = target.and_then(|t| beside(editor.outline.get().unwrap_or(t.bounds), w, h));
+        let placement = target.and_then(|t| {
+            let Some(scrolls) = scrolls else {
+                return beside(editor.outline.get().unwrap_or(t.bounds), w, h);
+            };
+            // A watched page does not report where a scroll moved the target.
+            if editor.scrolled.last() != Some(&scrolls) {
+                return None;
+            }
+            let Bounds {
+                x,
+                y,
+                width,
+                height,
+            } = t.bounds;
+            let [x, y, width, height] = view_rect([x, y, width, height], [w, h], css?)?;
+            beside(
+                Bounds {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                w,
+                h,
+            )
+        });
         let docked = placement.is_none() || (editor.docked && !changed);
         if editor.docked != docked {
             editor.docked = docked;
@@ -342,10 +393,16 @@ impl Shell {
             .setFrame(slot_frame(rect, chrome.bounds(), chrome.isFlipped()));
         // AppKit scales the field and buttons to the frame.
         editor.card.setBoundsSize(NSSize::new(WIDTH, HEIGHT));
+        if watched && editor.card.isHidden() {
+            // The frame's view may have been made again since, on top.
+            chrome.addSubview_positioned_relativeTo(
+                &editor.card,
+                NSWindowOrderingMode::Above,
+                None,
+            );
+        }
         editor.card.setHidden(false);
         if focus && let Some(native) = chrome.window() {
-            self.page_should_have_focus = false;
-            self.focus_page_on_mount = false;
             native.makeFirstResponder(Some(&controls.field));
             // Refocusing a text field selects everything. Continue typing after
             // the existing text, with a separate undo group for the new pick.
@@ -356,6 +413,8 @@ impl Shell {
                     view.breakUndoCoalescing();
                 }
             }
+            self.page_should_have_focus = false;
+            self.focus_page_on_mount = false;
         }
     }
 }

@@ -119,6 +119,8 @@ struct Handover {
     conn: Option<u64>,
     /// An agent would get a sent note.
     agent: bool,
+    /// A code can hand the tab to a new agent: not an agent's own tab.
+    shareable: bool,
     drafts: usize,
     /// Sent, and no agent took them on yet.
     waiting: usize,
@@ -129,15 +131,17 @@ struct Handover {
 impl Handover {
     fn of(shell: &Shell, tab: Option<&Tab>, notes: &[&Note]) -> Self {
         let count = |status| notes.iter().filter(|note| note.status == status).count();
-        let editing = shell.notes.edit.as_ref().is_some_and(|edit| {
+        let editing = shell.notes_ui().edit.as_ref().is_some_and(|edit| {
             notes
                 .iter()
                 .any(|note| note.note == edit.note && note.status == NoteStatus::Draft)
         });
+        let own = shell.watched_notes().is_none();
         Self {
             tab: tab.cloned(),
             conn: shell.share_conn(),
-            agent: tab.is_none_or(|tab| shell.has_note_agent(tab)),
+            agent: !own || tab.is_none_or(|tab| shell.has_note_agent(tab)),
+            shareable: own,
             drafts: count(NoteStatus::Draft),
             waiting: count(NoteStatus::Open),
             ready: shell.can_act() && !editing,
@@ -162,7 +166,7 @@ impl Handover {
                 let notes = self.drafts + self.waiting > 0;
                 (
                     "Copy for Agent".to_owned(),
-                    self.ready && self.conn.is_some() && notes,
+                    self.ready && self.shareable && self.conn.is_some() && notes,
                 )
             }
         }
@@ -200,7 +204,9 @@ impl NotesUi {
         }
     }
 
-    pub(super) fn sync(&mut self, previous: &Frame, next: &Frame, cx: &mut Context<Shell>) {
+    /// Follows the notes from `previous` to `next`; true for a new draft on
+    /// the shown tab, which the panel opens for.
+    pub(super) fn sync(&mut self, previous: &Frame, next: &Frame, cx: &mut Context<Shell>) -> bool {
         // A replaced browser context retires its notes. An invisible editor
         // must not prevent starting a new edit in the replacement context.
         if self.edit.as_ref().is_some_and(|edit| {
@@ -214,11 +220,6 @@ impl NotesUi {
         }
         self.editors
             .retain(|id, _| next.notes().annotations.contains_key(id));
-        if let Some(active) = next.active()
-            && next.notes().drafts_on(&active.tab) > previous.notes().drafts_on(&active.tab)
-        {
-            self.visible = true;
-        }
         self.images.retain(|id, image| {
             next.notes()
                 .capture(id)
@@ -263,7 +264,7 @@ impl NotesUi {
             }
         }
         let Some(active) = next.active().map(|t| &t.tab) else {
-            return;
+            return false;
         };
         if previous.active().is_none_or(|tab| &tab.tab != active)
             && self.edit.as_ref().is_some_and(|edit| {
@@ -275,21 +276,21 @@ impl NotesUi {
         {
             self.others = true;
         }
+        next.notes().drafts_on(active) > previous.notes().drafts_on(active)
     }
 }
 
 impl Shell {
     pub(super) fn picker_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        if let Some(watch) = &self.watching {
-            return self.clip_picker(watch, cx);
-        }
-        let active = self.frame.active().map(|tab| tab.tab.clone());
+        let active = self.notes_tab();
         let picker = active
             .as_ref()
-            .and_then(|tab| self.frame.notes().picker(tab));
+            .and_then(|tab| self.notes_frame().notes().picker(tab));
         let picking = picker.is_some();
         let (picker_label, tooltip) = if picking {
             ("Cancel pick", "Cancel pick (Escape)")
+        } else if self.watching.as_ref().is_some_and(|watch| watch.driving) {
+            ("Annotate", "Hand back control before annotating")
         } else {
             ("Annotate", "Annotate")
         };
@@ -303,23 +304,36 @@ impl Shell {
                 !self.can_act()
                     || self.recording.recording_local()
                     || active.is_none()
+                    || self.watching.as_ref().is_some_and(|watch| {
+                        watch.driving
+                            || !self.recording.status().is_empty()
+                            || (watch.notes.arming() && !picking)
+                    })
                     || matches!(picker, Some(PickerState::Cancelling)),
             )
             .on_click(cx.listener(|shell, _, window, cx| {
-                let Some(tab) = shell.frame.active().map(|tab| tab.tab.clone()) else {
+                let Some(tab) = shell.notes_tab() else {
                     return;
                 };
-                match shell.frame.notes().picker(&tab) {
+                match shell.notes_frame().notes().picker(&tab) {
                     None => {
-                        if shell.send(Action::Notes(NotesAction::Annotate(tab)), cx) {
+                        if !shell.act_on_notes(NotesAction::Annotate(tab), cx) {
+                            return;
+                        }
+                        if shell.watched_notes().is_some() {
+                            // The window keeps the keys: Escape ends the pick.
+                            shell.watch_view.blur();
+                            focus_chrome(window);
+                            shell.focus.focus(window, cx);
+                        } else {
                             shell.focus_page(window, cx);
                         }
                     }
                     Some(PickerState::Picked { .. }) => {
-                        shell.send(Action::Notes(NotesAction::Discard(tab)), cx);
+                        shell.act_on_notes(NotesAction::Discard(tab), cx);
                     }
                     Some(PickerState::Picking) => {
-                        shell.send(Action::Notes(NotesAction::CancelPick(tab)), cx);
+                        shell.act_on_notes(NotesAction::CancelPick(tab), cx);
                     }
                     _ => {}
                 }
@@ -341,6 +355,9 @@ impl Shell {
             .accessibility_label(label)
             .on_click(cx.listener(|shell, _, _, cx| {
                 shell.notes.visible = !shell.notes.visible;
+                if shell.notes.visible {
+                    shell.start_watched_notes(cx);
+                }
                 shell.watch_note_agents();
                 cx.notify();
             }));
@@ -348,8 +365,8 @@ impl Shell {
     }
 
     pub(super) fn notes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let notes = self.frame.notes();
-        let active = self.frame.active().map(|entry| {
+        let notes = self.notes_frame().notes();
+        let active = self.notes_frame().active().map(|entry| {
             let title = if entry.title.is_empty() {
                 entry.url.clone()
             } else {
@@ -424,7 +441,7 @@ impl Shell {
                     .children(on_tab.into_iter().map(|note| self.note_card(note, cx)))
                     .when(!others.is_empty(), |list| {
                         list.child(self.other_tabs_header(others.len(), cx)).when(
-                            self.notes.others,
+                            self.notes_ui().others,
                             |list| {
                                 list.children(
                                     others.into_iter().map(|note| self.note_card(note, cx)),
@@ -499,18 +516,18 @@ impl Shell {
         // that reuses its id, while the menu was open.
         let Some(tab) = handover.tab.clone().filter(|tab| {
             self.share_conn() == handover.conn
-                && self.frame.tabs().iter().any(|row| row.tab == *tab)
+                && self.notes_frame().tabs().iter().any(|row| row.tab == *tab)
         }) else {
             return;
         };
         match way {
-            HandoverWay::Send => drop(self.send(Action::Notes(NotesAction::Send(tab)), cx)),
+            HandoverWay::Send => drop(self.act_on_notes(NotesAction::Send(tab), cx)),
             HandoverWay::Copy => self.send_share(ShareCommand::Copy { tab, notes: true }, cx),
         }
     }
 
     fn other_tabs_header(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.notes.others;
+        let open = self.notes_ui().others;
         let label = format!("Other tabs ({count})");
         div()
             .id("notes-other-tabs")
@@ -531,7 +548,8 @@ impl Shell {
             })
             .child(label)
             .on_click(cx.listener(|shell, _, _, cx| {
-                shell.notes.others = !shell.notes.others;
+                let notes = shell.notes_ui_mut();
+                notes.others = !notes.others;
                 cx.notify();
             }))
     }
@@ -543,11 +561,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.notes.edit.is_some() || !self.can_act() {
+        if self.notes_ui().edit.is_some() || !self.can_act() {
             return;
         }
         let Some(note) = self
-            .frame
+            .notes_frame()
             .notes()
             .items()
             .iter()
@@ -576,7 +594,7 @@ impl Shell {
         self.focus_page_on_mount = false;
         focus_chrome(window);
         editor.focus_handle(cx).focus(window, cx);
-        self.notes.edit = Some(NoteEdit {
+        self.notes_ui_mut().edit = Some(NoteEdit {
             note: id.to_owned(),
             revision,
             kind,
@@ -591,7 +609,7 @@ impl Shell {
     }
 
     fn submit_note_edit(&mut self, follow_up: bool, cx: &mut Context<Self>) {
-        let Some(edit) = self.notes.edit.as_ref().filter(|edit| !edit.pending) else {
+        let Some(edit) = self.notes_ui().edit.as_ref().filter(|edit| !edit.pending) else {
             return;
         };
         let text = edit.input.editor.read(cx).value().trim().to_owned();
@@ -614,8 +632,8 @@ impl Shell {
                 text,
             },
         };
-        if self.send(Action::Notes(action), cx)
-            && let Some(edit) = &mut self.notes.edit
+        if self.act_on_notes(action, cx)
+            && let Some(edit) = &mut self.notes_ui_mut().edit
         {
             edit.pending = true;
             edit.error = None;
@@ -698,8 +716,13 @@ impl Shell {
     }
 
     fn cancel_note_edit(&mut self, cx: &mut Context<Self>) {
-        if self.notes.edit.as_ref().is_some_and(|edit| !edit.pending) {
-            self.notes.edit = None;
+        if self
+            .notes_ui()
+            .edit
+            .as_ref()
+            .is_some_and(|edit| !edit.pending)
+        {
+            self.notes_ui_mut().edit = None;
             cx.notify();
         }
     }
@@ -787,7 +810,7 @@ impl Shell {
 
     fn note_history(&self, note: &Note, cx: &mut Context<Self>) -> impl IntoElement {
         let id = note.note.clone();
-        let opened = self.notes.history_open.contains(&id);
+        let opened = self.notes_ui().history_open.contains(&id);
         let button = SharedString::from(format!("note-history-{id}"));
         div()
             .flex()
@@ -807,9 +830,9 @@ impl Shell {
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         cx.stop_propagation();
                         if opened {
-                            shell.notes.history_open.remove(&id);
+                            shell.notes_ui_mut().history_open.remove(&id);
                         } else {
-                            shell.notes.history_open.insert(id.clone());
+                            shell.notes_ui_mut().history_open.insert(id.clone());
                         }
                         cx.notify();
                     })),
@@ -826,8 +849,8 @@ impl Shell {
     fn note_round(&self, note: &Note, round: &NoteRound, cx: &mut Context<Self>) -> gpui::Div {
         let id = note.note.clone();
         let number = round.round;
-        let capture = self.frame.notes().round_capture(&id, number);
-        let image = self.notes.round_images.get(&(id.clone(), number));
+        let capture = self.notes_frame().notes().round_capture(&id, number);
+        let image = self.notes_ui().round_images.get(&(id.clone(), number));
         let style = cx.theme().clone();
         div()
             .flex()
@@ -900,13 +923,11 @@ impl Shell {
                         .disabled(loading || !self.can_act())
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             cx.stop_propagation();
-                            shell.send(
-                                Action::Notes(NotesAction::LoadRoundCapture {
-                                    note: id.clone(),
-                                    round: number,
-                                }),
-                                cx,
-                            );
+                            let action = NotesAction::LoadRoundCapture {
+                                note: id.clone(),
+                                round: number,
+                            };
+                            shell.act_on_notes(action, cx);
                         })),
                 )
             })
@@ -930,7 +951,7 @@ impl Shell {
                     .disabled(
                         !self.can_act()
                             || self
-                                .notes
+                                .notes_ui()
                                 .edit
                                 .as_ref()
                                 .is_some_and(|edit| edit.note == id && edit.pending),
@@ -942,7 +963,7 @@ impl Shell {
                         } else {
                             NotesAction::Resolve(id.clone())
                         };
-                        shell.send(Action::Notes(action), cx);
+                        shell.act_on_notes(action, cx);
                     })),
             )
             .when(EditorKind::Reply.revision(note).is_some(), |row| {
@@ -954,7 +975,7 @@ impl Shell {
                         .outline()
                         .flex_1()
                         .label("Reply")
-                        .disabled(!self.can_act() || self.notes.edit.is_some())
+                        .disabled(!self.can_act() || self.notes_ui().edit.is_some())
                         .on_click(cx.listener(move |shell, _, window, cx| {
                             cx.stop_propagation();
                             shell.begin_note_edit(&reply_id, EditorKind::Reply, window, cx);
@@ -967,11 +988,11 @@ impl Shell {
         let status = note_status(note.status);
         let theme = cx.theme().clone();
         let id = note.note.clone();
-        let edit = self.notes.edit.as_ref().filter(|edit| edit.note == id);
+        let edit = self.notes_ui().edit.as_ref().filter(|edit| edit.note == id);
         let edit_id = id.clone();
         let request_edit = edit.filter(|edit| edit.kind == EditorKind::Edit);
-        let opened = self.frame.notes().opened() == Some(id.as_str());
-        let loading = self.frame.notes().loading_images;
+        let opened = self.notes_frame().notes().opened() == Some(id.as_str());
+        let loading = self.notes_frame().notes().loading_images;
         let carried_round = note.answer.as_ref().and_then(|answer| {
             answer
                 .round
@@ -979,9 +1000,13 @@ impl Shell {
         });
         let height = if opened { 180. } else { 96. };
         // On another page the element is not missing, only elsewhere (#950).
-        let elsewhere = self.frame.note_elsewhere(note);
-        let missing = !elsewhere && self.frame.notes().missing(note);
-        let destination = self.frame.tabs().iter().find(|open| open.tab.0 == note.tab);
+        let elsewhere = self.notes_frame().note_elsewhere(note);
+        let missing = !elsewhere && self.notes_frame().notes().missing(note);
+        let destination = self
+            .notes_frame()
+            .tabs()
+            .iter()
+            .find(|open| open.tab.0 == note.tab);
         let closed = destination.is_none();
         let title = destination.map_or("Tab closed", |entry| {
             if entry.title.is_empty() {
@@ -1012,13 +1037,18 @@ impl Shell {
                 card.cursor_pointer()
                     .when(!opened, |card| card.hover(|card| card.bg(theme::SURFACE)))
                     .on_click(cx.listener(move |shell, _, _, cx| {
+                        // A watch stays on its tab.
                         if open.is_some()
                             && !closed
-                            && shell.frame.active().is_none_or(|active| active.tab != tab)
+                            && shell.watched_notes().is_none()
+                            && shell
+                                .notes_frame()
+                                .active()
+                                .is_none_or(|active| active.tab != tab)
                         {
                             shell.send(Action::Select(tab.clone()), cx);
                         }
-                        shell.send(Action::Notes(NotesAction::Open(open.clone())), cx);
+                        shell.act_on_notes(NotesAction::Open(open.clone()), cx);
                     }))
             })
             .child(
@@ -1050,7 +1080,7 @@ impl Shell {
                                 .ghost()
                                 .ml_auto()
                                 .label("Edit")
-                                .disabled(!self.can_act() || self.notes.edit.is_some())
+                                .disabled(!self.can_act() || self.notes_ui().edit.is_some())
                                 .on_click(cx.listener(move |shell, _, window, cx| {
                                     cx.stop_propagation();
                                     shell.begin_note_edit(&edit_id, EditorKind::Edit, window, cx);
@@ -1119,7 +1149,7 @@ impl Shell {
                                     // The card around it opens the note on click.
                                     cx.stop_propagation();
                                     let action = NotesAction::GoToPage(go_to.clone());
-                                    shell.send(Action::Notes(action), cx);
+                                    shell.act_on_notes(action, cx);
                                 })),
                         ),
                 )
@@ -1136,7 +1166,7 @@ impl Shell {
                     )
                     .child(thumbnail(
                         "Original",
-                        self.notes.pinned.get(&id),
+                        self.notes_ui().pinned.get(&id),
                         height,
                         note.screenshot && loading,
                         &id,
@@ -1148,7 +1178,7 @@ impl Shell {
                             show_returned_slot(
                                 carried_round,
                                 answer.screenshot,
-                                self.notes.images.contains_key(&id),
+                                self.notes_ui().images.contains_key(&id),
                             )
                         }),
                         |row, answer| {
@@ -1159,7 +1189,7 @@ impl Shell {
                             };
                             row.child(thumbnail(
                                 label,
-                                self.notes.images.get(&id),
+                                self.notes_ui().images.get(&id),
                                 height,
                                 answer.screenshot && loading,
                                 &id,
@@ -1332,7 +1362,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(note) = self
-            .frame
+            .notes_frame()
             .notes()
             .items()
             .iter()
@@ -1342,7 +1372,7 @@ impl Shell {
         };
         let (text, returned) = match target {
             CaptureTarget::Pinned | CaptureTarget::Answer => {
-                (&note.text, self.notes.images.get(id))
+                (&note.text, self.notes_ui().images.get(id))
             }
             CaptureTarget::Round(round) => {
                 let Some(entry) = note.history.iter().find(|entry| entry.round == round) else {
@@ -1350,12 +1380,12 @@ impl Shell {
                 };
                 (
                     &entry.text,
-                    self.notes.round_images.get(&(id.to_owned(), round)),
+                    self.notes_ui().round_images.get(&(id.to_owned(), round)),
                 )
             }
         };
         let after = !matches!(target, CaptureTarget::Pinned);
-        let images = [self.notes.pinned.get(id), returned];
+        let images = [self.notes_ui().pinned.get(id), returned];
         let Some(origin) = images[usize::from(after)] else {
             return;
         };
@@ -1363,7 +1393,7 @@ impl Shell {
             text.clone(),
             super::viewer::Captures::new(
                 images.map(|image| image.map(|i| i.image.clone())),
-                self.frame.notes().comparison(
+                self.notes_frame().notes().comparison(
                     id,
                     match target {
                         CaptureTarget::Round(round) => Some(round),
@@ -1403,6 +1433,7 @@ mod tests {
             tab: Some(clast_browser_sdk::Tab("t1".into())),
             conn: Some(1),
             agent,
+            shareable: true,
             drafts,
             waiting,
             ready: true,

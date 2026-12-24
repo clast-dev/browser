@@ -193,6 +193,8 @@ enum Update {
     RestartRefused(String),
     /// A watched tab's stream, for the watch that owns the slot.
     Watch(Arc<FrameSlot>, WatchUpdate),
+    /// That tab's notes.
+    WatchNotes(Arc<FrameSlot>, crate::watched_notes::Update),
     Personal(personal::Reply),
     PersonalPage(Arc<FrameSlot>, clast_browser_view::personal::TabInfo),
     /// The description a personal Chromium tab's page links to.
@@ -237,6 +239,7 @@ enum Command {
     },
     /// Start or stop watching a headless tab (#9).
     Watch(WatchStart),
+    WatchNotes(watch::NotesStart),
     /// Restart the service so startup settings apply, then reconnect.
     Restart,
 }
@@ -505,6 +508,10 @@ async fn drive(
                         }
                         Some(Command::Watch(start)) => {
                             _watch = Some(Stream::start(&endpoint, start, updates.clone()));
+                            continue;
+                        }
+                        Some(Command::WatchNotes(start)) => {
+                            start.run(&endpoint, updates.clone());
                             continue;
                         }
                         Some(Command::Pairing(action)) => {
@@ -1913,6 +1920,9 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            Update::WatchNotes(slot, update) => {
+                return self.watched_notes_update(&slot, update, cx);
+            }
             Update::Watch(slot, update) => {
                 // Keys go to the driven page, through the window's input
                 // method ([`PageKeys`]): no field of the window looks
@@ -1976,7 +1986,9 @@ impl Shell {
         if selected && !personal {
             self.close_viewer(window, cx);
         }
-        self.notes.sync(&self.frame, &frame, cx);
+        if self.notes.sync(&self.frame, &frame, cx) {
+            self.notes.visible = true;
+        }
         self.watch_note_agents();
         let before: Vec<Tab> = self
             .frame
@@ -2102,25 +2114,31 @@ impl Shell {
         let drive = self.watch_drive().cloned();
         let driving = self.driving();
         let personal = self.watching.as_ref().is_some_and(|w| w.personal);
+        let pointer = self.picker_pointer(window).filter(|_| !viewing);
+        // A docked editor takes a strip of the page area.
+        let annotated = self.annotation_page(bounds);
         self.watch_view
             .tell_view(window, bounds, drive.as_ref().filter(|_| personal));
-        self.watch_view
-            .layout(window, bounds, frame.as_ref(), drive.as_ref(), driving);
+        self.watch_view.layout(
+            window,
+            annotated,
+            frame.as_ref(),
+            drive.as_ref(),
+            driving,
+            pointer,
+        );
         self.layout_private_webkit(window, bounds, viewing);
         self.page_keys.update(cx, |keys, _| {
             keys.set_drive(drive.filter(|_| frame.is_some()))
         });
         let covered = covered || viewing;
-        let page_bounds = if covered {
-            bounds
-        } else {
-            self.annotation_page(bounds)
-        };
+        let page_bounds = if covered { bounds } else { annotated };
         if let Err(error) = self.page.layout(window, page_bounds, active, covered) {
             self.inspection_failed(&error);
             cx.notify();
         }
-        self.layout_annotation(window, bounds, covered, cx);
+        let shown = !covered || (frame.is_some() && self.watched_notes().is_some());
+        self.layout_annotation(window, bounds, !shown, cx);
         // A woken tab may fall back to Safari inspection. This rebuilds the
         // menus only when the checkmark changes.
         self.sync_menus(cx);
@@ -2799,6 +2817,9 @@ impl Render for Shell {
                                                 bar.child(self.record_button(entry.tab.clone(), cx))
                                             },
                                         )
+                                        .when_some(self.watching.as_ref(), |bar, watch| {
+                                            bar.child(self.clip_picker(watch, cx))
+                                        })
                                         .child(self.picker_button(cx))
                                         .child(self.notes_button(cx))
                                 }),

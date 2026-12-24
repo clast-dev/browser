@@ -3378,6 +3378,10 @@ watch streams and hands back any tab it drove. The agent's session keeps
 running. The journal and, when `history.record_agents` is enabled, history
 identify the app's grant.
 
+The person writes notes through an app, so its drafts are private like a
+window's: the workspace's agents cannot list, edit, copy or send them. They stay
+in the workspace when the grant ends, and its next app connection sees them.
+
 #### An agent in a shared tab
 
 The host of a live WebKit window can send `share_tab { tab }`. The reply

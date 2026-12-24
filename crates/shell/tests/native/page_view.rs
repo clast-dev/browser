@@ -45,6 +45,8 @@ mod menu_keys;
 mod recording_clip;
 #[path = "traffic_evidence.rs"]
 mod traffic_evidence;
+#[path = "watched_notes.rs"]
+mod watched_notes;
 use menu_keys::type_into_next_menu;
 
 // Chrome geometry in points from the window's top-left corner, with the

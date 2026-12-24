@@ -433,6 +433,12 @@ impl Access {
         }
     }
 
+    /// The person writes notes through it: its drafts stay private from the
+    /// agents until they are sent.
+    fn writes_for_person(&self) -> bool {
+        matches!(self, Self::Host | Self::App(_))
+    }
+
     fn overlay_grant(&self) -> Option<&str> {
         match self {
             Self::Feature(grant) | Self::App(grant) => Some(grant),
@@ -5540,7 +5546,7 @@ impl Service {
                     tab,
                     place,
                     pinned.map(Arc::new),
-                    *access == Access::Host,
+                    access.writes_for_person(),
                 )?;
                 Ok(Reply::Note(Box::new(note)))
             }
@@ -5550,7 +5556,7 @@ impl Service {
                 let notes = store.send(
                     epoch,
                     tab.map(|t| canonical_tab(&t)).as_deref(),
-                    *access == Access::Host,
+                    access.writes_for_person(),
                 );
                 for n in &notes {
                     entry.events.send(note_changed(n));
@@ -5574,7 +5580,7 @@ impl Service {
                     }
                 }
                 Ok(Reply::Notes {
-                    notes: store.list(epoch, drafts, *access == Access::Host, reaches),
+                    notes: store.list(epoch, drafts, access.writes_for_person(), reaches),
                 })
             }
             Op::NoteEdit {
@@ -5589,7 +5595,7 @@ impl Service {
                     &note,
                     request_revision,
                     text,
-                    *access == Access::Host,
+                    access.writes_for_person(),
                 )?;
                 if publish {
                     entry.events.send(note_changed(&saved));
@@ -5610,7 +5616,7 @@ impl Service {
             Op::NoteFollowUp { note, text } => {
                 check_text(&text)?;
                 let draft =
-                    lock(&entry.notes).follow_up(epoch, &note, text, *access == Access::Host)?;
+                    lock(&entry.notes).follow_up(epoch, &note, text, access.writes_for_person())?;
                 Ok(Reply::Note(Box::new(draft)))
             }
             Op::SetNoteMarkers {

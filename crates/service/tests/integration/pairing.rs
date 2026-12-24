@@ -1445,6 +1445,53 @@ async fn automatic_and_remembered_agent_approvals_do_not_admit_an_app() {
     assert_eq!(profile.host.browser().grants(None).await.unwrap().len(), 1);
 }
 
+/// #352: the person writes notes through the app's grant.
+#[tokio::test]
+async fn an_apps_drafts_stay_private_from_the_agent_until_sent() {
+    let env = start_default().await;
+    let workspace = env.workspace().await;
+    let mut agent = env.client(&workspace.token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let revision = agent.snapshot(&tab).await.unwrap().revision;
+    let mut owner = env.client(&env.owner).await;
+    let grant = owner
+        .browser()
+        .issue_grant(&workspace.workspace, "Notes", JoinRole::App)
+        .await
+        .unwrap();
+    let mut app = env.client(&grant.token).await;
+    let draft = app
+        .notes()
+        .create_note(&tab, "e1", revision, "make it blue", false)
+        .await
+        .unwrap();
+    assert_eq!(agent.notes().list_notes(true).await.unwrap(), []);
+    assert_eq!(agent.notes().send_notes().await.unwrap(), []);
+    let edited = agent.notes().edit_note(&draft.note, 1, "mine").await;
+    assert_eq!(code(edited), ErrorCode::UnknownNote);
+    let copied = agent.notes().follow_up_note(&draft.note, "mine").await;
+    assert_eq!(code(copied), ErrorCode::UnknownNote);
+    let edited = app.notes().edit_note(&draft.note, 1, "make it red").await;
+    assert_eq!(edited.unwrap().text, "make it red");
+    // It outlives the grant: the person's next app connection has it.
+    owner
+        .browser()
+        .revoke_grant(Some(&workspace.workspace), &grant.grant)
+        .await
+        .unwrap();
+    let grant = owner
+        .browser()
+        .issue_grant(&workspace.workspace, "Notes", JoinRole::App)
+        .await
+        .unwrap();
+    let mut app = env.client(&grant.token).await;
+    assert_eq!(app.notes().list_notes(true).await.unwrap().len(), 1);
+    app.notes().send_tab_notes(&tab).await.unwrap();
+    let sent = agent.notes().list_notes(false).await.unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].text, "make it red");
+}
+
 /// #528: where no window would answer a request, such as on a server, the
 /// owner lets a feature in by naming it, and revokes it the same way.
 #[tokio::test]
