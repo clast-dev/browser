@@ -612,6 +612,8 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
         let app = exe.with_file_name("clast-browser-shell");
         if cfg!(target_os = "macos") {
             service.set_webkit_host(app, args.socket.clone(), Some(args.state_dir.clone()));
+        } else {
+            service.set_app_socket(args.socket.clone(), Some(args.state_dir.clone()));
         }
         service.set_firefox_host(exe, args.socket.clone(), args.cache_dir.clone());
         service.restore_spaces().await;

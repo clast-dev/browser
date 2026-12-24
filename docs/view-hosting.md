@@ -699,6 +699,10 @@ parks each tab's view in its backstage (`AppKitHost::park`). A later launch
 of the app opens a window in the same process. The workspace is refused if
 the app does not attach within 60 s.
 
+The person can register [another app](reference.md#another-app-as-the-visible-browser)
+for this. The service then uses that app's program and socket instead, with no
+flag of its own, and keeps each store with the app that made it.
+
 An explicit WebKit request off macOS returns `unsupported`. Starting a new
 host on macOS requires a graphical login session and the
 `clast-browser-shell` binary beside the service. When WebKit is unavailable,

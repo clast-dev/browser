@@ -3,14 +3,17 @@
 //! (`docs/view-hosting.md`, "Hidden WebKit tabs").
 //!
 //! The service hands the workspace's host token to the app over the app's
-//! one-instance socket (`browser.shell.sock` beside the service socket; the
-//! shell's `instance` module owns that protocol) as one `host <token>`
+//! one-instance socket (`browser.shell.sock` beside the service socket; its
+//! requests are the SDK's `host::AppRequest`) as one `host <token>`
 //! line. The token never goes on a command line or into the environment.
 //! When no app answers, the service starts `clast-browser-shell
 //! --engine-host` from beside its own binary, which runs windowless, and
 //! sends the line again once it listens.
 //! Visible pairing uses the same socket to send `open`, starting the app
 //! with `--background` when needed.
+//!
+//! A registered app ([`crate::browser_app`]) takes that place with its own
+//! program, arguments and socket.
 //!
 //! The app is not the service's child to keep: it may also be the person's
 //! own shell, and it outlives the service. If it goes away, the
@@ -22,6 +25,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use clast_browser_os::local::Stream;
+use clast_browser_protocol::BrowserApp;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::time::Instant;
 
@@ -33,13 +37,15 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 /// itself before that and answers `kept`.
 const FORGET_WITHIN: Duration = Duration::from_secs(25);
 
-/// How the service reaches the Mac app.
+/// How the service reaches the Mac app, or the registered one.
 #[derive(Clone, Debug)]
 pub(crate) struct Launcher {
     /// The app's one-instance socket.
     pub instance: PathBuf,
     /// The app's binary, started windowless when nothing answers.
     pub app: PathBuf,
+    /// A registered app's arguments; the Mac app gets a flag per request.
+    registered: Option<Vec<String>>,
     /// The service socket and state directory the started app uses.
     pub socket: PathBuf,
     pub state_dir: Option<PathBuf>,
@@ -56,10 +62,21 @@ impl Launcher {
         Self {
             instance: socket.with_extension("shell.sock"),
             app,
+            registered: None,
             socket,
             state_dir,
             listen_within: LISTEN_WITHIN,
             attach_within: crate::firefox_host::ATTACH_WITHIN,
+        }
+    }
+
+    /// The launcher for `app` in place of the Mac app.
+    pub(crate) fn registered(self, app: &BrowserApp) -> Self {
+        Self {
+            instance: app.socket.clone(),
+            app: app.program.clone(),
+            registered: Some(app.args.clone()),
+            ..self
         }
     }
 
@@ -85,6 +102,12 @@ impl Launcher {
         if send(&self.instance, line).await.is_ok() {
             return Ok(());
         }
+        if self.registered.is_some() && !self.app.is_file() {
+            return Err(format!(
+                "the registered browser app {} is missing; register it again with `clast-browser app set`, or go back to Clast Browser with `clast-browser app reset`",
+                self.app.display()
+            ));
+        }
         #[cfg(target_os = "macos")]
         if self.app.is_file() {
             check_gui_login().await?;
@@ -96,7 +119,10 @@ impl Launcher {
             match send(&self.instance, line).await {
                 Ok(()) => return Ok(()),
                 Err(e) if Instant::now() >= deadline => {
-                    return Err(format!("the app did not take the request: {e}"));
+                    return Err(match self.registered {
+                        Some(_) => format!("{} did not take the request: {e}", self.app.display()),
+                        None => format!("the app did not take the request: {e}"),
+                    });
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             }
@@ -107,8 +133,11 @@ impl Launcher {
     /// this service. Not waited for: it runs until it quits.
     fn start(&self, launch_arg: &str) -> std::io::Result<()> {
         let mut command = std::process::Command::new(&self.app);
+        match &self.registered {
+            Some(args) => command.args(args),
+            None => command.arg(launch_arg),
+        };
         command
-            .arg(launch_arg)
             .env("CLAST_BROWSER_SOCKET", &self.socket)
             .env_remove("CLAST_BROWSER_TOKEN")
             .env_remove("CLAST_BROWSER_HOST_TOKEN")

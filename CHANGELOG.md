@@ -72,6 +72,8 @@ this repository existed; its full history is in `git log`.
   color and glyph.
 - `request_human` asks the person for help. `clast-browser notes watch` and
   Claude Code channel events wake an agent when a note arrives.
+- Another app can be the visible browser: `clast-browser app set` registers it,
+  and `sdk::host::AppListener` takes the service's requests in it.
 
 ### Notes and the person in the loop
 
