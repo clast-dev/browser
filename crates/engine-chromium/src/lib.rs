@@ -10870,11 +10870,14 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         loop {
             let mut start = Box::pin(context.trace_start(&a));
-            let polled = start
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(waker));
+            let mut poll = || (start.as_mut()).poll(&mut std::task::Context::from_waker(waker));
+            let mut polled = poll();
+            // A lock can hold it up before it asks the browser.
+            while polled.is_pending() && !context.traced_lock().contains_key(&a.0) {
+                tokio::task::yield_now().await;
+                polled = poll();
+            }
             if polled.is_pending() {
-                assert!(context.traced_lock().contains_key(&a.0));
                 drop(start);
                 assert!(context.traced_lock().is_empty(), "it keeps nothing");
                 break;
