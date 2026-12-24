@@ -856,6 +856,25 @@ impl std::fmt::Debug for SiteData {
     }
 }
 
+/// What signs a test user in to some origins ([`Context::save_sign_in`]).
+/// It holds credentials: `Debug` shows counts, not values.
+#[derive(Clone, Default, PartialEq)]
+pub struct SignInState {
+    /// The unpartitioned cookies the origins are sent.
+    pub cookies: Vec<Cookie>,
+    /// Each of the origins, with its localStorage items if it has any.
+    pub local_storage: Vec<(String, StorageItems)>,
+}
+
+impl std::fmt::Debug for SignInState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignInState")
+            .field("cookies", &self.cookies.len())
+            .field("local_storage_origins", &self.local_storage.len())
+            .finish()
+    }
+}
+
 /// One cookie to copy into a context ([`Context::copy_cookies`]), in the
 /// shape a WebKit cookie store exports it. It holds a credential: `Debug`
 /// shows its name and domain, never its value.
@@ -2037,6 +2056,29 @@ pub trait Context: Send + Sync + 'static {
     fn delete_cookies(&self, keys: &[CookieKey]) -> impl Future<Output = Result<()>> + Send {
         let _ = keys;
         async { Err(EngineError::Unsupported(Capability::SiteCookies)) }
+    }
+
+    /// Reads what signs the context in to `origins`, each as a page's
+    /// `location.origin` has it: the unpartitioned cookies they are sent
+    /// and their localStorage. No request reaches them. For an engine with
+    /// [`Capability::TestSignIn`].
+    fn save_sign_in(&self, origins: &[String]) -> impl Future<Output = Result<SignInState>> + Send {
+        let _ = origins;
+        async { Err(EngineError::Unsupported(Capability::TestSignIn)) }
+    }
+
+    /// Writes what [`Context::save_sign_in`] read into a context without
+    /// tabs, cookies or localStorage of its origins, all of it or nothing.
+    /// The inner error says why not; nothing of it is left then. After any
+    /// other error the context may hold a part of it. The caller opens no
+    /// tab and saves nothing meanwhile. For an engine with
+    /// [`Capability::TestSignIn`].
+    fn restore_sign_in(
+        &self,
+        state: &SignInState,
+    ) -> impl Future<Output = Result<std::result::Result<(), String>>> + Send {
+        let _ = state;
+        async { Err(EngineError::Unsupported(Capability::TestSignIn)) }
     }
 
     /// Caps how many of the context's tabs are loaded at once (`None`: no

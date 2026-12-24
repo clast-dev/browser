@@ -46,7 +46,8 @@ use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
 use clast_browser_sdk::{describe_accessibility, describe_inspected};
 use clast_browser_sdk::{
-    describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
+    describe_login_fill, describe_site_signin, describe_test_sign_in, login_fill_error,
+    site_signin_error,
 };
 use clast_browser_sdk::{describe_recording, describe_trace};
 use serde_json::{Value, json};
@@ -536,6 +537,9 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         {
             Err("action goes with add, remove or clear".to_owned())
         }
+        None if name == "test_sign_in" && rest.as_object().is_none_or(|o| o.len() != 1) => {
+            Err("give one of save, restore or delete".to_owned())
+        }
         None if name == "inspect" && rest.get("ref").or(rest.get("selector")).is_none() => {
             Err("inspect needs a ref or a selector".to_owned())
         }
@@ -753,6 +757,11 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("vars", Kind::Secrets, false),
             ("secrets", Kind::Secrets, false),
             ("tab", Kind::Str, false),
+        ],
+        "test_sign_in" => &[
+            ("save", Kind::Strs, false),
+            ("restore", Kind::Str, false),
+            ("delete", Kind::Str, false),
         ],
         "evidence" => &[("handle", Kind::Str, true)],
         "notes" => &[],
@@ -2273,6 +2282,22 @@ impl Session {
                 main.capture(c);
                 vec![text_item(describe_receipt(&receipt?))]
             }
+            "test_sign_in" => {
+                let automation = c.automation();
+                let text = if let Some(origins) = args.get("save").and_then(Value::as_array) {
+                    let origins = origins.iter().filter_map(Value::as_str);
+                    let saved = automation.save_test_sign_in(origins).await;
+                    saved.map(|s| format!("saved {}\n{}", s.id.0, describe_test_sign_in(&s)))
+                } else if args.get("restore").is_some() {
+                    let restored = automation.restore_test_sign_in(arg("restore")).await;
+                    restored.map(|s| format!("restored {}", describe_test_sign_in(&s)))
+                } else {
+                    let deleted = automation.delete_test_sign_in(arg("delete")).await;
+                    deleted.map(|()| "deleted".to_owned())
+                };
+                main.capture(c);
+                vec![text_item(text?)]
+            }
             "evidence" => {
                 let evidence = c.automation().evidence(arg("handle")).await;
                 main.capture(c);
@@ -2844,6 +2869,7 @@ const HELP_TOPICS: &[&str] = &[
     "test_setup",
     "captures",
     "request_rules",
+    "test_sign_in",
 ];
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
@@ -2855,9 +2881,9 @@ const HELP_TOPICS: &[&str] = &[
 /// 17 KiB since `emulate_media` (#613), 17.5 KiB since `test_setup` (#618),
 /// 18 KiB since `run_page_script` (#615), 18.5 KiB since
 /// `accessibility` (#626), 19 KiB since `compare_screenshots` (#625),
-/// 19.5 KiB since `request_rules` (#617).
+/// 19.5 KiB since `request_rules` (#617), 20 KiB since `test_sign_in` (#619).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 19 * 1024 + 512;
+const TOOLS_BUDGET: usize = 20 * 1024;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2890,6 +2916,7 @@ fn help(topic: &str) -> Option<String> {
         "certificate_hosts" => "certificate_hosts lets this workspace open local HTTPS servers with a self-signed certificate, only in a private test workspace (an MCP server started with --unattended) on Chromium. add takes one exact host, for every port: localhost, a name under it such as app.localhost, a loopback address such as 127.0.0.1 or ::1, or a name that resolves to loopback alone. A scheme, port or *, and any other host, is bad_request. remove takes one host, clear is true for all, and without any of them the hosts are listed.\n\nAll the workspace's tabs accept them; other workspaces and the system's trust store do not. A redirect or a request to another host still fails with its certificate error, as does one on an accepted host for any reason but an unknown issuer. An unknown issuer covers an expired certificate or one for another name. A service worker's script still fails to load. After a removal, connections already open stay usable until they close: restart the server to be sure.".to_owned(),
         "test_setup" => "test_setup gives a tab what its next page starts with, before that page's first script, only in a private test workspace (an MCP server started with --unattended) on Chromium. Open a tab without a URL, add the items, then navigate. With only tab it lists what waits. add takes one item:\n\n{\"cookie\":{\"origin\":\"http://127.0.0.1:3000\",\"name\":\"sid\",\"value\":\"V\"}} sets a cookie at once for the whole workspace, so the first request carries it; optional domain, path, secure, http_only, same_site (strict, lax or none) and expires (seconds since 1970; in the past deletes the cookie). {\"local_storage\":{\"origin\":\"http://127.0.0.1:3000\",\"items\":{\"theme\":\"dark\"}}} and the same with session_storage are written once, into the tab's next page on that origin, over keys it has. {\"script\":{\"source\":\"window.ready = true\",\"origin\":\"http://127.0.0.1:3000\"}} runs as the body of a function in each new page of the tab, on every origin without origin, until removed. Nothing is written or run in frames and popups; what they share with the page by the browser's own rules, they share as always.\n\nItems apply in the order they were added. Scripts and unwritten storage are listed with an id such as s1: remove takes one, clear:true all; storage a page has, a cookie or a page a script ran in stays as it is. A script that does not parse is refused with the line; one that throws while it starts shows failed in the list and its message in console. An unloaded tab is not loaded for any of this. Lists show origins, storage keys and source sizes, never values or sources. Page code can read all of this, so use test credentials.".to_owned(),
         "request_rules" => "request_rules answers, stops or changes requests of one tab, only in a private test workspace (an MCP server started with --unattended) on Chromium. With only tab it lists the rules in the order they are tried, with how many requests each was chosen for: matched 0 means that none fit or a newer rule took them. add takes one rule:\n\n{\"url\":\"*/api/users\",\"method\":\"GET\",\"action\":{\"mock\":{\"status\":503,\"headers\":{\"content-type\":\"application/json\"},\"body\":\"{}\"}}} answers the page itself; {\"url\":\"*.png\",\"action\":\"block\"} fails the request; {\"url\":\"http://127.0.0.1:3000/save\",\"method\":\"POST\",\"action\":{\"modify\":{\"set_headers\":{\"x-test\":\"1\"},\"remove_headers\":[\"x-old\"],\"body\":\"{}\"}}} changes what the server gets. url is the whole http or https URL without its fragment; * stands for any text and ? is itself, so */api/users leaves out /api/users?page=1 and */api/users* takes both. method is optional and its case does not matter. A body is text. A modify rule names its origin without *, and with a body also its method. Cookies and headers only the browser sets cannot be changed.\n\nA rule applies to requests sent after it is added: for those of a page's first load, open a tab without a URL, add the rule, then navigate. The newest rule that matches applies, alone. Rules stay until remove (a rule's id) or clear, reach no other tab, and cover the page, its frames and its dedicated workers, not WebSockets, shared workers or CORS preflights. Each request of a redirect is matched on its own, and one that would carry a rule's body to another origin fails, unless it is a keepalive fetch or a beacon that outlives its tab or frame. A mocked answer to another origin needs CORS headers as a real one does. A frame from another site with its own process can send requests past the rules as it or its page goes away, or just after it navigates to the page's own site; so can a page that sends a beacon and closes itself at once. While a tab has rules its service workers are bypassed.".to_owned(),
+        "test_sign_in" => "test_sign_in reuses a test account's sign-in in another private test workspace (an MCP server started with --unattended), on Chromium. Sign in with a page, then call it with save, a list of the site's origins such as [\"http://127.0.0.1:3000\"]; name each origin the app keeps something on. It answers an id. In a new workspace, call it with restore and that id before you open a tab, then open the protected page. delete removes it; the service also does after 7 days.\n\nKept: the cookies those origins are sent, HttpOnly ones and those of a parent domain included, with domain, path, expiry, Secure and SameSite, and each origin's localStorage. Cookies do not know ports, so those of another server on the same host come along. Not kept: sessionStorage, IndexedDB, Cache Storage, service workers, partitioned cookies and open tabs.\n\nA restore is whole or not at all: it is refused in a workspace that has or had a tab, or has a cookie or localStorage of these origins, and for a damaged file. The id is all it takes to restore the sign-in, so keep it out of logs; no reply shows a cookie or a stored value.".to_owned(),
         "viewport" => format!(
             "set_viewport sets one tab's CSS size and device pixel ratio, as the page sees them and a viewport screenshot has them (CSS size times ratio); other tabs keep theirs, and touch and the user agent do not change. viewport is a preset name, WIDTHxHEIGHT with an optional @RATIO (sides 1 to 8192 CSS and 1 to 8192 device pixels, ratio above 0 and at most 4, default 1; such as 412x915@2.625), or reset for automatic sizing. A workflow step takes {{\"step\":\"set_viewport\",\"preset\":P}}, {{...,\"width\":W,\"height\":H,\"scale\":S}} or {{...,\"reset\":true}}. An unknown preset, a mix of these or a size out of range is bad_request and nothing is resized; an engine without it answers unsupported.\n\nPresets:\n{}",
             viewport_presets()
@@ -3008,6 +3035,7 @@ fn tools() -> Value {
         },
         { "name": "test_setup", "description": "Give a tab cookies, web storage or a script before its next page starts, in a private test workspace. add is {cookie: {origin, name, value}}, {local_storage or session_storage: {origin, items}} or {script: {source}}. Without add, remove or clear: list what waits. browser_help test_setup.", "inputSchema": schema(json!({ "tab": tab, "add": { "type": "object" }, "remove": string, "clear": { "type": "boolean" } }), &["tab"]) },
         { "name": "request_rules", "description": "Mock, block or modify a tab's requests, in a private test workspace. Without add, remove or clear: list the rules. browser_help request_rules.", "inputSchema": schema(json!({ "tab": tab, "add": { "type": "object", "required": ["url", "action"] }, "remove": string, "clear": { "type": "boolean" } }), &["tab"]) },
+        { "name": "test_sign_in", "description": "Save a test sign-in for origins, or restore it in a new private test workspace before opening a tab. See browser_help test_sign_in.", "inputSchema": schema(json!({ "save": { "type": "array", "items": string }, "restore": string, "delete": string }), &[]) },
         { "name": "evidence", "description": "A snapshot or screenshot a workflow captured, by its handle.", "inputSchema": schema(json!({ "handle": string }), &["handle"]) },
         { "name": "receipt", "description": "What became of a change sent with this action id, should its reply be lost. See browser_help actions.", "inputSchema": schema(json!({ "action": string }), &["action"]) },
         { "name": "notes", "description": "Note history. See browser_help notes.", "inputSchema": schema(json!({}), &[]) },

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clast_browser_engine::{Chord, Described, HeldKey};
+use clast_browser_engine::{Chord, Described, HeldKey, SignInState};
 use clast_browser_protocol::settings::{Key, Parsed, Setting};
 use clast_browser_protocol::{
     Condition, ErrorBody, ErrorCode, Event, JournalAgent, JournalCondition, JournalCursor,
@@ -293,12 +293,18 @@ impl Values {
     }
 
     fn remember_setup(&mut self, item: &SetupItem) -> Kept {
+        match item {
+            SetupItem::Cookie(cookie) => self.remember_given([&cookie.value]),
+            SetupItem::LocalStorage(s) | SetupItem::SessionStorage(s) => {
+                self.remember_given(s.items.values())
+            }
+            SetupItem::Script(_) => Kept::default(),
+        }
+    }
+
+    /// Values a test gave its workspace.
+    fn remember_given<'a>(&mut self, values: impl IntoIterator<Item = &'a String>) -> Kept {
         let mut kept = Kept::default();
-        let values: Vec<&String> = match item {
-            SetupItem::Cookie(cookie) => vec![&cookie.value],
-            SetupItem::LocalStorage(s) | SetupItem::SessionStorage(s) => s.items.values().collect(),
-            SetupItem::Script(_) => return kept,
-        };
         for value in values.into_iter().filter(|v| !v.is_empty()) {
             if let Some(items) = self.setup_values.get_mut(value) {
                 *items += 1;
@@ -509,6 +515,14 @@ impl Session {
     /// Hides the values of `item` in what is recorded from now on.
     pub(crate) fn remember_setup(&self, item: &SetupItem) -> Kept {
         lock(&self.values).remember_setup(item)
+    }
+
+    /// The same for a saved or restored test sign-in, for good.
+    pub(crate) fn remember_sign_in(&self, state: &SignInState) {
+        let stored = state.local_storage.iter().flat_map(|(_, items)| items);
+        let stored = stored.map(|(_, value)| value);
+        let cookies = state.cookies.iter().map(|c| &c.value);
+        lock(&self.values).remember_given(cookies.chain(stored));
     }
 
     /// Takes back one of those: the item was refused.

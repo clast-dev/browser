@@ -20,6 +20,7 @@ mod release;
 mod request_rules;
 mod scratch;
 mod scripts;
+mod sign_in_state;
 mod site_data;
 mod snapshot;
 mod stats;
@@ -47,10 +48,11 @@ use clast_browser_engine::{
     FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, InspectedPlace, Located,
     MediaFeatures, Messages, NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame,
     Pointer, Recorded, Recording, ReducedMotion, RequestDetails, RequestRules, ResponseBody,
-    Result, Screenshot, ScriptQuery, SearchLink, SelectedOption, SetupItem, SiteData, StreamFrame,
-    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
-    TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport, anchor_expression,
-    describe_expression, from_page_json, inspect_expression, parse_inspected,
+    Result, Screenshot, ScriptQuery, SearchLink, SelectedOption, SetupItem, SignInState, SiteData,
+    StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage,
+    Viewport, anchor_expression, describe_expression, from_page_json, inspect_expression,
+    parse_inspected,
 };
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
@@ -125,6 +127,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::SiteCookies,
     Capability::LocalCertificates,
     Capability::RequestRules,
+    Capability::TestSignIn,
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
@@ -5712,6 +5715,17 @@ impl Context for ChromiumContext {
 
     async fn delete_cookies(&self, keys: &[CookieKey]) -> Result<()> {
         site_data::delete(&self.cdp, &self.context, keys).await
+    }
+
+    async fn save_sign_in(&self, origins: &[String]) -> Result<SignInState> {
+        sign_in_state::save(self, origins).await
+    }
+
+    async fn restore_sign_in(
+        &self,
+        state: &SignInState,
+    ) -> Result<std::result::Result<(), String>> {
+        sign_in_state::restore(self, state).await
     }
 
     async fn adopt_unloaded(&self, carried: Carried) -> Result<()> {

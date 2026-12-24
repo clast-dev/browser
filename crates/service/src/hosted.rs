@@ -17,8 +17,8 @@ use clast_browser_engine::{
     MarkerPlacement, MarkerTarget, MediaFeatures, Messages, NetworkRequest, OverlayItem,
     OverlayPlacement, PageScriptValue, PageScripts, PageSnapshot, PointFrame, Pointer, Recorded,
     Recording, RequestDetails, RequestRules, ResponseBody, Result, Screenshot, ScriptQuery,
-    SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TestSetup, TraceSummary,
-    Traffic, TrafficPoint, UploadFile, Usage, Viewport,
+    SelectedOption, SignInState, TabEvent, TabId, TabInfo, TabObserver, TabStats, TestSetup,
+    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -125,6 +125,8 @@ impl<C: Context> Context for Ctx<C> {
         adopt_unloaded(carried: Carried) -> ();
         copy_cookies(cookies: &[Cookie]) -> CookieCopy;
         delete_cookies(keys: &[CookieKey]) -> ();
+        save_sign_in(origins: &[String]) -> SignInState;
+        restore_sign_in(state: &SignInState) -> std::result::Result<(), String>;
         locate(tab: &TabId, selector: &str) -> Option<Located>;
         is_visible(tab: &TabId, r: &str) -> bool;
         describe(tab: &TabId, r: &str) -> Described;

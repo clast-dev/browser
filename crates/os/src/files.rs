@@ -43,6 +43,23 @@ pub fn check_private(_: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Fails unless `file` is a regular file of this user that no other can
+/// open: call before trusting a secret read from it.
+#[cfg(unix)]
+pub fn check_unshared(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    if meta.is_file() && meta.uid() == user && meta.mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "another account can open the file, or owns it",
+    ))
+}
+
 /// Whether `dir` is a real directory this user owns, not a symlink to one.
 #[cfg(unix)]
 pub fn is_own_dir(dir: &Path) -> io::Result<bool> {
@@ -50,6 +67,13 @@ pub fn is_own_dir(dir: &Path) -> io::Result<bool> {
     // SAFETY: geteuid has no preconditions.
     let user = unsafe { libc::geteuid() };
     Ok(meta.is_dir() && std::os::unix::fs::MetadataExt::uid(&meta) == user)
+}
+
+/// [`is_own_dir`], and closed to every other account.
+#[cfg(unix)]
+pub fn is_private_dir(dir: &Path) -> io::Result<bool> {
+    let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(dir)?);
+    Ok(is_own_dir(dir)? && mode & 0o077 == 0)
 }
 
 #[cfg(windows)]
@@ -93,6 +117,14 @@ pub fn check_private(file: &File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+pub fn check_unshared(file: &File) -> io::Result<()> {
+    match file.metadata()?.is_file() {
+        true => refuse(crate::security::stranger_to(file)?, "the file"),
+        false => Err(io::Error::other("not a file")),
+    }
+}
+
+#[cfg(windows)]
 fn refuse(stranger: Option<String>, what: &str) -> io::Result<()> {
     let Some(who) = stranger else { return Ok(()) };
     Err(io::Error::new(
@@ -106,6 +138,12 @@ fn refuse(stranger: Option<String>, what: &str) -> io::Result<()> {
 pub fn is_own_dir(dir: &Path) -> io::Result<bool> {
     let real = std::fs::symlink_metadata(dir)?.is_dir();
     Ok(real && crate::security::stranger(dir)?.is_none())
+}
+
+/// [`is_own_dir`], which here is closed to every other account.
+#[cfg(windows)]
+pub fn is_private_dir(dir: &Path) -> io::Result<bool> {
+    is_own_dir(dir)
 }
 
 #[cfg(test)]
