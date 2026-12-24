@@ -21,6 +21,8 @@ pub(in crate::macos) struct WatchedNotes {
     /// An Annotate the worker has not answered yet.
     arming: bool,
     gestures: Rc<Gestures>,
+    /// The note an Add is under way for.
+    adding: Option<Words>,
 }
 
 /// What the person's pointer did in the frame while they annotate.
@@ -37,34 +39,37 @@ pub(in crate::macos) struct NotesStart {
     tab: Tab,
     slot: Arc<FrameSlot>,
     commands: mpsc::UnboundedReceiver<NotesCommand>,
-    saving: Vec<oneshot::Receiver<()>>,
 }
 
-/// Words of notes whose watch ended before they were added.
+/// Words of notes that were not added, by the window's own count.
 #[derive(Default)]
 pub(in crate::macos) struct Unfinished {
-    /// Being saved as private drafts, by the watch they come from.
-    saving: Vec<(Arc<FrameSlot>, Lost)>,
-    /// What a new watch waits for before it lists the notes.
-    waits: Vec<oneshot::Receiver<()>>,
-    /// Not saved: shown until the person dismisses them.
-    pub(in crate::macos) lost: Vec<Lost>,
+    /// Being added while their watch ended: its worker still answers.
+    adding: Vec<(Arc<FrameSlot>, Words)>,
+    /// Shown until the person dismisses them.
+    lost: Vec<(u64, Words)>,
+    next: u64,
 }
 
-#[derive(Clone)]
-pub(in crate::macos) struct Lost {
+struct Words {
     /// The address of the page they were written on.
-    pub(in crate::macos) page: String,
-    pub(in crate::macos) text: String,
+    page: String,
+    text: String,
 }
 
 impl Unfinished {
-    /// The watch of `slot` is through: what it did not save is lost.
-    fn ended(&mut self, slot: &Arc<FrameSlot>) {
-        let lost = self
-            .saving
-            .extract_if(.., |(from, _)| Arc::ptr_eq(from, slot));
-        self.lost.extend(lost.map(|(_, lost)| lost));
+    fn lose(&mut self, words: Words) {
+        self.next += 1;
+        self.lost.push((self.next, words));
+    }
+
+    /// The worker of a watch that ended added its note, or did not.
+    fn answered(&mut self, slot: &Arc<FrameSlot>, added: bool) {
+        let ours = |(from, _): &mut (Arc<FrameSlot>, Words)| Arc::ptr_eq(from, slot);
+        let words: Vec<_> = self.adding.extract_if(.., ours).collect();
+        if !added {
+            words.into_iter().for_each(|(_, words)| self.lose(words));
+        }
     }
 }
 
@@ -89,13 +94,7 @@ impl NotesStart {
         let endpoint = endpoint.clone();
         let (session, tab, commands) = (self.session, self.tab, self.commands);
         tokio::spawn(watched_notes::run(
-            endpoint,
-            session,
-            tab,
-            commands,
-            self.saving,
-            updates,
-            wrap,
+            endpoint, session, tab, commands, updates, wrap,
         ));
     }
 }
@@ -224,6 +223,9 @@ impl Shell {
             return false;
         }
         let arming = matches!(action, NotesAction::Annotate(_));
+        let adding = matches!(action, NotesAction::Queue { .. });
+        let words = self.unfinished_note().filter(|_| adding);
+        let settles = adding || matches!(action, NotesAction::Discard(_));
         let Some(watch) = &mut self.watching else {
             return false;
         };
@@ -232,6 +234,10 @@ impl Shell {
             return false;
         }
         watch.notes.arming |= arming;
+        if settles && let Some(editor) = watch.notes.ui.editors.get_mut(&watch.tab.0) {
+            editor.settled = true;
+            watch.notes.adding = words;
+        }
         self.error = None;
         cx.notify();
         true
@@ -247,9 +253,7 @@ impl Shell {
             return true;
         }
         let (commands, received) = mpsc::unbounded_channel();
-        let saving = std::mem::take(&mut self.unfinished.waits);
         let start = NotesStart {
-            saving,
             session: watch.session.clone(),
             tab: watch.tab.clone(),
             slot: watch.slot.clone(),
@@ -265,32 +269,38 @@ impl Shell {
         update: watched_notes::Update,
         cx: &mut Context<Self>,
     ) {
-        if update.done == Done::Kept {
-            let saving = &mut self.unfinished.saving;
-            saving.retain(|(from, _)| !Arc::ptr_eq(from, slot));
+        let watching = self.watching.as_ref();
+        if watching.is_none_or(|watch| !Arc::ptr_eq(&watch.slot, slot)) {
+            if matches!(update.done, Done::Add | Done::Ended) {
+                let added = update.done == Done::Add && update.error.is_none();
+                self.unfinished.answered(slot, added);
+                cx.notify();
+            }
             return;
         }
-        if update.done == Done::Ended {
-            // Its editor goes with it, if the watch still runs.
-            let watching = self.watching.as_ref();
-            if watching.is_some_and(|watch| Arc::ptr_eq(&watch.slot, slot))
-                && let Some(words) = self.unfinished_note()
-            {
-                self.unfinished.lost.push(words);
-            }
-            self.unfinished.ended(slot);
-            cx.notify();
-        }
+        let words = self.unfinished_note();
         let Some(watch) = &mut self.watching else {
             return;
         };
-        if !Arc::ptr_eq(&watch.slot, slot) {
-            return;
-        }
         let watched_notes::Update { frame, error, done } = update;
         let notes = &mut watch.notes;
         if matches!(done, Done::Annotate | Done::Ended) {
             notes.arming = false;
+        }
+        // The page left, the tab closed or the connection ended: the editor
+        // goes, but not its words.
+        let gone = !frame.notes().annotations.contains_key(&watch.tab.0);
+        if let Some(words) = words.filter(|_| gone) {
+            self.unfinished.lose(words);
+        }
+        let answered = matches!(done, Done::Add | Done::Ended);
+        let adding = notes.adding.take_if(|_| answered);
+        if let Some(words) = adding.filter(|_| done == Done::Ended || error.is_some()) {
+            if gone {
+                self.unfinished.lose(words);
+            } else if let Some(editor) = notes.ui.editors.get_mut(&watch.tab.0) {
+                editor.settled = false;
+            }
         }
         // Drafts of an earlier watch, in its first frame, are not new.
         let connected = notes.frame.active().is_some();
@@ -306,84 +316,69 @@ impl Shell {
         cx.notify();
     }
 
-    /// The words in the watched tab's note editor.
-    fn unfinished_note(&self) -> Option<Lost> {
+    /// The words in the watched tab's note editor, unless the person is
+    /// through with them.
+    fn unfinished_note(&self) -> Option<Words> {
         let watch = self.watching.as_ref()?;
         let editor = watch.notes.ui.editors.get(&watch.tab.0)?;
-        Some(Lost {
+        Some(Words {
             page: self.watched_url().unwrap_or_default().to_owned(),
             text: editor.unfinished()?,
         })
     }
 
-    /// Keeps the words of an unfinished note as a private draft: the watch
-    /// that holds them is about to end.
+    /// Keeps the words of an unfinished note in the window: the watch that
+    /// holds them is about to end.
     pub(in crate::macos) fn keep_unfinished_note(&mut self) {
-        let Some(words) = self.unfinished_note() else {
+        let words = self.unfinished_note();
+        let Some(watch) = &mut self.watching else {
             return;
         };
-        let Some(watch) = &self.watching else {
-            return;
-        };
-        let slot = watch.slot.clone();
-        let (saved, wait) = oneshot::channel();
-        let text = words.text.clone();
-        let commands = watch.notes.commands.as_ref();
-        let sent = commands.is_some_and(|commands| {
-            let keep = NotesCommand::Keep { text, saved };
-            commands.send(keep).is_ok()
-        });
-        self.unfinished.saving.push((slot.clone(), words));
-        self.unfinished.waits.push(wait);
-        if !sent {
-            self.unfinished.ended(&slot);
+        if let Some(adding) = watch.notes.adding.take() {
+            self.unfinished.adding.push((watch.slot.clone(), adding));
+        } else if let Some(words) = words {
+            self.unfinished.lose(words);
         }
     }
 
-    /// The words of notes that could not be saved, until dismissed.
+    /// The words of notes that were not added, until dismissed.
     pub(in crate::macos) fn lost_notes(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if self.unfinished.lost.is_empty() {
             return None;
         }
-        let rows = self
-            .unfinished
-            .lost
-            .iter()
-            .enumerate()
-            .map(|(index, lost)| {
-                let text = lost.text.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
-                    .child(div().flex_1().min_w_0().child(format!(
-                        "Your note on {} was not saved: {}",
-                        lost.page, lost.text
-                    )))
-                    .child(
-                        Button::new(("copy-lost-note", index))
-                            .small()
-                            .outline()
-                            .label("Copy")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    text.clone(),
-                                ));
-                            }),
-                    )
-                    .child(
-                        Button::new(("dismiss-lost-note", index))
-                            .small()
-                            .ghost()
-                            .label("Dismiss")
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.unfinished.lost.remove(index);
-                                cx.notify();
-                            })),
-                    )
-            });
+        let rows = self.unfinished.lost.iter().map(|(id, lost)| {
+            let id = *id;
+            let text = lost.text.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .child(div().flex_1().min_w_0().child(format!(
+                    "Your note on {} was not added: {}",
+                    lost.page, lost.text
+                )))
+                .child(
+                    Button::new(("copy-lost-note", id))
+                        .small()
+                        .outline()
+                        .label("Copy")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                        }),
+                )
+                .child(
+                    Button::new(("dismiss-lost-note", id))
+                        .small()
+                        .ghost()
+                        .label("Dismiss")
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.unfinished.lost.retain(|(other, _)| *other != id);
+                            cx.notify();
+                        })),
+                )
+        });
         let theme = cx.theme();
         Some(
             div()

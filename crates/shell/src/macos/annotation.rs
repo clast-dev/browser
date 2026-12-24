@@ -103,6 +103,8 @@ pub(super) struct Composer {
     target: Option<TargetBox>,
     picks: u64,
     docked: bool,
+    /// The person chose Add or Cancel for its words.
+    pub(super) settled: bool,
     outline: Rc<Cell<Option<Bounds>>>,
     observer: Rc<dyn Fn([f64; 4])>,
     _keys: Option<InputMonitor>,
@@ -117,6 +119,9 @@ impl Drop for Composer {
 impl Composer {
     /// The words of a note not added yet.
     pub(super) fn unfinished(&self) -> Option<String> {
+        if self.settled {
+            return None;
+        }
         Some(self.card.ivars().text().trim().to_owned()).filter(|text| !text.is_empty())
     }
 
@@ -243,6 +248,7 @@ impl Composer {
             target: None,
             picks: 0,
             docked: false,
+            settled: false,
             _keys: keys,
         }
     }

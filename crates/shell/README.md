@@ -403,9 +403,8 @@ Notes panel then shows the notes of that agent's workspace:
   navigation are refused. If you already control the tab, hand it back first.
 - After you scroll the page, the editor moves to a strip above it, because the
   window no longer knows where the element is.
-- If you stop watching with an unfinished note, it is saved as a private note. If
-  it cannot be saved, because the page changed or the session ended, the window
-  shows its text until you dismiss it.
+- If you stop watching with an unfinished note, or its page or session goes away,
+  the window shows its text until you dismiss it, so you can copy it.
 - **Copy for Agent** is off there: the tab already belongs to an agent.
 
 A person's own Chromium tabs have no notes yet.

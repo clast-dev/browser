@@ -5,18 +5,13 @@
 //! picker gets their pointer, the page none of it, and the agents wait. The
 //! tab goes back as soon as no pick and no target is left.
 
-use std::time::Duration;
-
 use clast_browser_sdk::{
     DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinGrant, JoinRole, Result, Tab,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::watched_input::merge;
 use crate::{Action, ActionError, Frame, NotesAction, PickerState, Session, SessionEvent};
-
-/// How long an earlier watch may take to save its note.
-const SAVED_WITHIN: Duration = Duration::from_secs(10);
 
 /// The grant's name, in `sessions grants` and the journal.
 const GRANT_NAME: &str = "Clast Browser notes";
@@ -25,12 +20,6 @@ pub enum Command {
     Act(NotesAction),
     /// The person's pointer over the page while they annotate.
     Input(DriveInput),
-    /// The words of an unfinished note, to keep as a private draft: the
-    /// watch ends. `saved` is dropped once that is through.
-    Keep {
-        text: String,
-        saved: oneshot::Sender<()>,
-    },
 }
 
 pub struct Update {
@@ -47,9 +36,8 @@ pub enum Done {
     Annotate,
     /// An edit, a reply or a follow-up.
     Edit,
-    /// A [`Command::Keep`] whose words are a draft now.
-    Kept,
-    /// All of them, and the last update: what was not kept by now is not.
+    Add,
+    /// All of them, and the last update.
     Ended,
 }
 
@@ -60,21 +48,19 @@ impl Done {
             Work::Command(Command::Act(
                 NotesAction::Edit { .. } | NotesAction::Reply { .. } | NotesAction::FollowUp { .. },
             )) => Self::Edit,
+            Work::Command(Command::Act(NotesAction::Queue { .. })) => Self::Add,
             _ => Self::Other,
         }
     }
 }
 
 /// Serves `commands` for `tab` of the headless session `workspace` until
-/// they end, sending each change as `wrap` has it. It first lets the notes
-/// of earlier watches finish saving (`saving`), so that none is missing from
-/// the list the person sends from.
+/// they end, sending each change as `wrap` has it.
 pub async fn run<T: Send>(
     endpoint: Endpoint,
     workspace: String,
     tab: Tab,
     mut commands: mpsc::UnboundedReceiver<Command>,
-    saving: Vec<oneshot::Receiver<()>>,
     updates: mpsc::Sender<T>,
     wrap: impl Fn(Update) -> T + Send + Sync,
 ) {
@@ -82,9 +68,6 @@ pub async fn run<T: Send>(
         let update = Update { frame, error, done };
         updates.send(wrap(update)).await.is_ok()
     };
-    for saved in saving {
-        let _ = tokio::time::timeout(SAVED_WITHIN, saved).await;
-    }
     let grant = match join(&endpoint, &workspace).await {
         Ok(grant) => grant,
         Err(error) => {
@@ -112,13 +95,6 @@ pub async fn run<T: Send>(
                 event = notes.session.recv() => vec![Work::Event(event?)],
             };
             for work in work {
-                if let Work::Command(Command::Keep { text, saved }) = work {
-                    if notes.keep(text).await {
-                        send(Frame::default(), None, Done::Kept).await;
-                    }
-                    drop(saved);
-                    continue;
-                }
                 let done = Done::of(&work);
                 let input = matches!(work, Work::Command(Command::Input(_)));
                 let error = notes.work(work).await?;
@@ -222,7 +198,7 @@ impl Annotator {
             Work::Command(Command::Act(action)) => self.act(action).await,
             Work::Command(Command::Input(input)) => self.input(input).await,
             Work::Event(SessionEvent::Browser(event)) => self.apply(&event).await,
-            Work::Command(Command::Keep { .. }) | Work::Event(_) => Ok(()),
+            Work::Event(_) => Ok(()),
         };
         // The notes stay on the watched tab, whatever a note or an agent
         // selected.
@@ -232,19 +208,6 @@ impl Annotator {
         }
         self.settle().await?;
         refusal(done)
-    }
-
-    /// Saves an unfinished note as a private draft; false when it could not.
-    async fn keep(&mut self, text: String) -> bool {
-        let tab = self.tab.clone();
-        let picker = self.session.notes.picker(&tab);
-        if !matches!(picker, Some(PickerState::Picked { .. })) {
-            return false;
-        }
-        let _ = self.act(NotesAction::Queue { tab, text }).await;
-        // The target goes once the draft exists; ending the pick after that
-        // may still fail.
-        self.session.notes.picker(&self.tab).is_none()
     }
 
     async fn act(&mut self, action: NotesAction) -> Result<()> {
@@ -267,7 +230,21 @@ impl Annotator {
                 error => error,
             })?;
         }
+        let adds = matches!(action, NotesAction::Queue { .. });
+        let picked = matches!(
+            self.session.notes.picker(&self.tab),
+            Some(PickerState::Picked { .. })
+        );
+        if adds && !picked {
+            return Err(Error::Service(ErrorBody {
+                code: ErrorCode::StaleRef,
+                message: "The page changed before the note was added.".into(),
+            }));
+        }
         match self.session.act(Action::Notes(action)).await {
+            // The target goes once the draft exists. Ending the pick after
+            // that may still fail.
+            Err(_) if adds && self.session.notes.picker(&self.tab).is_none() => Ok(()),
             Err(ActionError::Sdk(error)) => Err(error),
             // Only an address is refused so, and no note action has one.
             Ok(()) | Err(ActionError::InvalidAddress) => Ok(()),

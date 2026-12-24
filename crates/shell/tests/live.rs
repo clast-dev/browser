@@ -15,7 +15,7 @@ use clast_browser_shell::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
 #[path = "support/daemon.rs"]
@@ -59,10 +59,17 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                     return;
                 }
                 let button = if request.starts_with("GET /notes ") {
-                    "<button id='confirm' style='background:#d99a41' onclick=\"document.querySelector('output').textContent = 'Clicks: 1'\">Confirm purchase</button>
+                    "<button id='confirm' style='background:#d99a41'>Confirm purchase</button>
                      <button onclick='this.previousElementSibling.remove()'>Remove target</button>
                      <button onclick=\"document.querySelector('#confirm').style.background = '#207b7b'\">Change color</button>
-                     <output>Clicks: 0</output>"
+                     <output>Clicks: 0</output>
+                     <script>
+                       let clicks = 0;
+                       for (const button of document.querySelectorAll('button'))
+                         button.addEventListener('click', () => {
+                           document.querySelector('output').textContent = `Clicks: ${++clicks}`;
+                         });
+                     </script>"
                 } else {
                     ""
                 };
@@ -686,7 +693,6 @@ async fn a_watched_tab_is_annotated_moved_and_undone_before_the_agent_hears_of_i
         grant.workspace.clone(),
         tab.clone(),
         received,
-        Vec::new(),
         updates,
         |update| update,
     ));
@@ -769,6 +775,12 @@ async fn a_watched_tab_is_annotated_moved_and_undone_before_the_agent_hears_of_i
         .unwrap();
 
     // A cancelled annotation leaves nothing, and the grant ends with the watch.
+    // The click below lands on the button that is first now.
+    let clicks = |snapshot: String| {
+        let line = snapshot.lines().find(|line| line.contains("Clicks: "));
+        line.unwrap().to_owned()
+    };
+    let before = clicks(agent.snapshot(&tab).await.unwrap().content.text);
     act(NotesAction::Annotate(tab.clone()));
     see(&mut shown, |frame| {
         frame.notes().picker(&tab) == Some(&PickerState::Picking)
@@ -787,61 +799,34 @@ async fn a_watched_tab_is_annotated_moved_and_undone_before_the_agent_hears_of_i
             .len(),
         1
     );
-    let clicked = agent.snapshot(&tab).await.unwrap().content.text;
-    assert!(clicked.contains("Clicks: 0"), "{clicked}");
+    let after = clicks(agent.snapshot(&tab).await.unwrap().content.text);
+    assert_eq!(after, before);
 
-    // The watch ends with an unfinished note: the next one lists it from the
-    // start, however soon it comes.
-    act(NotesAction::Annotate(tab.clone()));
-    see(&mut shown, |frame| {
-        frame.notes().picker(&tab) == Some(&PickerState::Picking)
-    })
-    .await;
-    click(40.0);
-    see(&mut shown, |frame| picked(frame).is_some()).await;
-    let (saved, saving) = oneshot::channel();
-    let text = "Half a thought".to_owned();
-    let keep = NotesCommand::Keep { text, saved };
-    commands.send(keep).ok().unwrap();
-    drop(commands);
-    let (next, received) = mpsc::unbounded_channel();
-    let (updates, mut reopened) = mpsc::channel(64);
-    let next_worker = tokio::spawn(watched_notes::run(
-        endpoint.clone(),
-        grant.workspace.clone(),
-        tab.clone(),
-        received,
-        vec![saving],
-        updates,
-        |update| update,
-    ));
-    let first = timeout(Duration::from_secs(10), reopened.recv());
-    let first = first.await.unwrap().unwrap().frame;
-    let texts: Vec<_> = first.notes().items().iter().map(|n| &n.text).collect();
-    assert_eq!(texts, ["Make it green", "Half a thought"]);
-    let ends = async |shown: &mut mpsc::Receiver<watched_notes::Update>| {
-        let mut seen = Vec::new();
-        while let Some(update) = shown.recv().await {
-            seen.push(update.done);
+    // Without a target there is nothing to pin a note on, and Add says so.
+    act(NotesAction::Queue {
+        tab: tab.clone(),
+        text: "Too late".into(),
+    });
+    let refused = timeout(Duration::from_secs(10), async {
+        loop {
+            let update = shown.recv().await.expect("the notes still run");
+            if update.done == Done::Add {
+                return update;
+            }
         }
-        assert_eq!(seen.last(), Some(&Done::Ended));
-        seen.contains(&Done::Kept)
-    };
-    let kept = timeout(Duration::from_secs(10), ends(&mut shown)).await;
-    assert!(kept.unwrap());
-
-    // Without a target there is nothing to pin the words on: the window
-    // hears no Kept, and shows them.
-    let (saved, _saving) = oneshot::channel();
-    let text = "Lost".to_owned();
-    next.send(NotesCommand::Keep { text, saved }).ok().unwrap();
-    drop(next);
-    let kept = timeout(Duration::from_secs(10), ends(&mut reopened)).await;
-    assert!(!kept.unwrap());
-    timeout(Duration::from_secs(10), next_worker)
-        .await
-        .unwrap()
-        .unwrap();
+    });
+    let refused = refused.await.unwrap();
+    assert!(refused.error.is_some());
+    assert_eq!(refused.frame.notes().items().len(), 1);
+    drop(commands);
+    let last = timeout(Duration::from_secs(10), async {
+        let mut last = None;
+        while let Some(update) = shown.recv().await {
+            last = Some(update.done);
+        }
+        last
+    });
+    assert_eq!(last.await.unwrap(), Some(Done::Ended));
     timeout(Duration::from_secs(10), worker)
         .await
         .unwrap()

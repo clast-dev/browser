@@ -206,38 +206,23 @@ pub(super) async fn check(
         shell.stop_watching(cx);
         assert!(composer(view).is_none(), "the editor goes with the watch");
     });
-    // The ended watch gives the tab back once it saved the note.
-    let target = tab.clone();
-    runtime
-        .spawn(async move {
-            let freed = async {
-                loop {
-                    let snapshot = agent.snapshot(&target).await.unwrap().content.text;
-                    let (_, rest) = snapshot.split_once("Second target").unwrap();
-                    let reference = rest.split("[ref=").nth(1).unwrap();
-                    let reference = reference.split(']').next().unwrap();
-                    if agent.click(&target, reference).await.is_ok() {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                }
-            };
-            tokio::time::timeout(std::time::Duration::from_secs(8), freed)
-                .await
-                .expect("the agent has its tab back");
-        })
-        .await
-        .unwrap();
+    let dismiss = NSString::from_str("Dismiss");
+    let content = native.contentView().unwrap();
+    let kept = |_: &mut AsyncApp| button_frame(&content, &dismiss).map(drop);
+    wait_for(cx, "the window keeps the unfinished words", kept).await;
     cx.update_entity(shell, |shell, cx| {
         shell.watch_tab(session.into(), tab.clone(), "Watching again".into(), cx);
     });
-    wait_for(cx, "the unfinished note is kept as a draft", |cx| {
+    wait_for(cx, "only the added note is in the workspace", |cx| {
         cx.read_entity(shell, |shell, _| {
-            let note = shell.notes_frame().notes().items().get(1)?;
-            (note.status == NoteStatus::Draft && note.text == "z").then_some(())
+            (shell.notes_frame().notes().items().len() == 1).then_some(())
         })
     })
     .await;
+    wait_for(cx, "another watch leaves them there", kept).await;
+    click_button(cx, window, view, "Dismiss").await;
+    let gone = |_: &mut AsyncApp| button_frame(&content, &dismiss).is_none().then_some(());
+    wait_for(cx, "dismissing removes them", gone).await;
     click_button(cx, window, view, "Hide notes").await;
 
     // The session ends under an unfinished note: its words stay in the window.
@@ -255,17 +240,9 @@ pub(super) async fn check(
         .spawn(async move { endpoint.end_session(&ended).await.unwrap() })
         .await
         .unwrap();
-    let title = NSString::from_str("Dismiss");
-    let content = native.contentView().unwrap();
-    wait_for(cx, "the window shows the words it could not save", |_| {
-        button_frame(&content, &title)
-    })
-    .await;
-    capture_note_state(cx, &native, "watched-note-not-saved").await;
+    wait_for(cx, "the window keeps the words of an ended session", kept).await;
+    capture_note_state(cx, &native, "watched-note-not-added").await;
     click_button(cx, window, view, "Dismiss").await;
-    wait_for(cx, "dismissing removes them", |_| {
-        button_frame(&content, &title).is_none().then_some(())
-    })
-    .await;
+    wait_for(cx, "dismissing removes these too", gone).await;
     println!("ok native_watched_chromium_annotate_move_undo_send");
 }
