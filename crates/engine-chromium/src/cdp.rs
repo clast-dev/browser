@@ -208,7 +208,7 @@ struct Tracked {
     /// each renderer that comes back is told.
     bypass_late: bool,
     /// Whether the page crashed while it was hidden: each document from then
-    /// on is shown.
+    /// on is shown, until a freeze hides the page again.
     show_late: bool,
     /// Requests under way whose body a rule replaced.
     replaced: request_rules::Replaced,
@@ -633,11 +633,11 @@ impl Revision {
         }
     }
 
-    /// The page crashed before it took [`show`]: the reader sends that once a
-    /// document is there again.
-    pub fn show_later(&self) {
+    /// Whether the reader sends [`show`] once a document is there: the page
+    /// crashed before it took that.
+    pub fn show_later(&self, late: bool) {
         if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
-            tracked.show_late = true;
+            tracked.show_late = late;
         }
     }
 

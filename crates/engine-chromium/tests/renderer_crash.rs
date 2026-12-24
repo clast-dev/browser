@@ -73,7 +73,9 @@ async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
                      })()</script>"
                 } else if head[..n].starts_with(b"GET /shown-loading") {
                     "<img src=/never><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible?' + Math.random()))()</script>"
-                } else if head[..n].starts_with(b"GET /shown") {
+                } else if head[..n].starts_with(b"GET /shown")
+                    || head[..n].starts_with(b"GET /slow-shown")
+                {
                     "<title>here</title><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible?' + Math.random()))()</script>"
                 } else {
                     "<title>here</title><h1>still</h1><a href=/ target=_blank rel=opener>open</a>"
@@ -529,6 +531,44 @@ async fn a_persons_load_shows_the_page_after_a_frozen_one_crashed() {
         shown(seen + 1, &input).await;
         context.close_tab(&tab).await.unwrap();
     }
+}
+
+/// A tab shown again after a crash still freezes, also while its page is on
+/// the way to another one.
+#[tokio::test]
+async fn a_tab_that_recovered_stays_hidden_once_it_freezes() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let visible = Arc::<AtomicUsize>::default();
+    let port = serve_counting(visible.clone()).await;
+    let url = format!("http://127.0.0.1:{port}/shown");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    context.freeze_idle(Duration::ZERO).await.unwrap();
+    kill_renderers(&chromium);
+    crash_reported().await;
+    past_the_crash(async || context.navigate(&tab, &url).await).await;
+    // Answered after 300 ms, so the tab freezes first.
+    let leave = "setTimeout(() => location = '/slow-shown', 100); 1";
+    let limit = Duration::from_secs(5);
+    context.run_page_script(&tab, leave, limit).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
+    assert_eq!(frozen, std::slice::from_ref(&tab));
+    let seen = visible.load(Ordering::Relaxed);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !context
+        .tab_info(&tab)
+        .await
+        .unwrap()
+        .url
+        .ends_with("/slow-shown")
+    {
+        assert!(tokio::time::Instant::now() < deadline, "no other page");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(visible.load(Ordering::Relaxed), seen, "a frozen tab shows");
+    context.wake(&tab).await.unwrap();
 }
 
 /// The page paints once: a screencast that misses that picture gets no other.

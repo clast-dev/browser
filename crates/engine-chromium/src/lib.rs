@@ -2229,6 +2229,8 @@ impl Shared {
         // Marked first: a freeze whose reply times out may still reach the
         // page, and waking a page that is awake does no harm.
         *frozen = true;
+        // Before the page is hidden: a document on its way would show it.
+        tab.revision.show_later(false);
         // The emulation of an earlier wake keeps the page shown, and
         // Chromium freezes only a hidden page, without an error.
         let hidden = json!({ "enabled": false });
@@ -2257,7 +2259,7 @@ impl Shared {
             Ok(_) => {}
             // No page to show. The call that loads one must get through, and
             // that page comes up hidden.
-            Err(EngineError::PageCrashed) => tab.revision.show_later(),
+            Err(EngineError::PageCrashed) => tab.revision.show_later(true),
             Err(e) => return Err(e),
         }
         *frozen = false;
