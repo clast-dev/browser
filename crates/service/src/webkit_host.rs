@@ -37,6 +37,9 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 /// itself before that and answers `kept`.
 const FORGET_WITHIN: Duration = Duration::from_secs(25);
 
+const REFUSED: &str = "the app refused the request";
+const HUNG_UP: &str = "the app hung up";
+
 /// How the service reaches the Mac app, or the registered one.
 #[derive(Clone, Debug)]
 pub(crate) struct Launcher {
@@ -99,8 +102,15 @@ impl Launcher {
     }
 
     async fn deliver(&self, line: &str, launch_arg: &str) -> Result<(), String> {
-        if send(&self.instance, line).await.is_ok() {
-            return Ok(());
+        // Another copy of an app that says no would say the same. The Mac app
+        // refuses only while it quits, and a new one then takes its place.
+        let refused = |e| self.registered.is_some() && e == REFUSED;
+        match send(&self.instance, line).await {
+            Ok(()) => return Ok(()),
+            Err(e) if refused(e) => {
+                return Err(format!("{} refused the request", self.app.display()));
+            }
+            Err(_) => {}
         }
         if self.registered.is_some() && !self.app.is_file() {
             return Err(format!(
@@ -118,7 +128,7 @@ impl Launcher {
         loop {
             match send(&self.instance, line).await {
                 Ok(()) => return Ok(()),
-                Err(e) if Instant::now() >= deadline => {
+                Err(e) if refused(e) || Instant::now() >= deadline => {
                     return Err(match self.registered {
                         Some(_) => format!("{} did not take the request: {e}", self.app.display()),
                         None => format!("the app did not take the request: {e}"),
@@ -256,7 +266,8 @@ fn user_of(_: &Stream) -> Option<u32> {
 async fn send_to(instance: &Path, line: &str, uid: u32) -> Result<(), &'static str> {
     match exchange(instance, line, uid, ANSWER_WITHIN).await?.as_str() {
         "ok" => Ok(()),
-        _ => Err("the app refused the request"),
+        "" => Err(HUNG_UP),
+        _ => Err(REFUSED),
     }
 }
 
@@ -278,12 +289,12 @@ async fn exchange(
         stream
             .write_all(format!("{line}\n").as_bytes())
             .await
-            .map_err(|_| "the app hung up")?;
+            .map_err(|_| HUNG_UP)?;
         let mut reply = String::new();
         BufReader::new(stream)
             .read_line(&mut reply)
             .await
-            .map_err(|_| "the app hung up")?;
+            .map_err(|_| HUNG_UP)?;
         Ok(reply.trim_end().to_owned())
     };
     tokio::time::timeout(within, exchange)

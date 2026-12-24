@@ -97,6 +97,9 @@ impl Kept {
 #[derive(Default)]
 struct State {
     kept: Kept,
+    /// Stores of deleted spaces that are still closing: an app may be opening
+    /// one, so none is told to remove it yet.
+    closing: BTreeSet<String>,
     /// The last write failed: the next change writes it too.
     unwritten: bool,
     /// The file could be neither read nor set aside, so nothing is written
@@ -227,6 +230,32 @@ impl Spaces {
         lock(&self.state).kept.apps.get(store).cloned()
     }
 
+    /// The app that holds a store and listens on `socket`.
+    pub(crate) fn app_on(&self, socket: &Path) -> Option<BrowserApp> {
+        let state = lock(&self.state);
+        state
+            .kept
+            .apps
+            .values()
+            .find(|a| a.socket == socket)
+            .cloned()
+    }
+
+    /// `app` was registered: its program may have moved since it took the
+    /// stores it holds. The socket says that it is the same app.
+    pub(crate) fn app_moved(&self, app: &BrowserApp) -> io::Result<()> {
+        self.change(|kept| {
+            for held in kept.apps.values_mut().filter(|a| a.socket == app.socket) {
+                *held = app.clone();
+            }
+        })
+    }
+
+    /// The deleted space in `store` is closed, after any handoff.
+    pub(crate) fn closed(&self, store: &str) {
+        lock(&self.state).closing.remove(store);
+    }
+
     /// The workspace in `store` ended: an app still has to remove its site
     /// data. Nothing when it ended before.
     pub(crate) fn end_workspace(&self, store: &str) -> io::Result<()> {
@@ -246,8 +275,10 @@ impl Spaces {
         if state.unwritten {
             return Vec::new();
         }
-        let due = state.kept.deleted.iter().filter(|d| new_app || !d.told);
-        due.map(|d| d.store.clone()).collect()
+        let due = state.kept.deleted.iter();
+        due.filter(|d| (new_app || !d.told) && !state.closing.contains(&d.store))
+            .map(|d| d.store.clone())
+            .collect()
     }
 
     /// An app removed `store`, or could not (`removed` false).
@@ -598,9 +629,11 @@ impl Service {
     /// Takes `ws`, which the person deleted, out of what the next service
     /// finds; nothing unless it is a space.
     pub(crate) fn delete_space(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) {
-        if let (Some(project), Some(store)) = (&ws.space, &ws.webkit_store)
-            && let Err(e) = self.spaces.delete(store)
-        {
+        let (Some(project), Some(store)) = (&ws.space, &ws.webkit_store) else {
+            return;
+        };
+        lock(&self.spaces.state).closing.insert(store.clone());
+        if let Err(e) = self.spaces.delete(store) {
             eprintln!("clast-browserd: {project}'s space was not deleted from the disk: {e}");
         }
     }
@@ -608,14 +641,28 @@ impl Service {
     /// Tells each running app to remove the site data it holds of deleted
     /// spaces and ended workspaces. While an app does not run, its part stays
     /// due until one registers as the profile host (`new_app`) or a
-    /// registered app takes a workspace.
+    /// registered app takes a workspace ([`Service::forget_held_by`]).
     pub(crate) async fn forget_deleted(&self, new_app: bool) {
+        self.forget_due(new_app, |_| true).await;
+    }
+
+    /// The registered `app` runs now: tells it of the stores it still holds,
+    /// also of those it could not remove before.
+    pub(crate) async fn forget_held_by(&self, app: &BrowserApp) {
+        self.forget_due(true, |held| held.is_some_and(|h| h.socket == app.socket))
+            .await;
+    }
+
+    async fn forget_due(&self, new_app: bool, by: impl Fn(Option<&BrowserApp>) -> bool) {
         let _one = self.spaces.telling.lock().await;
         if self.spaces.flush().is_err() {
             return;
         }
         for store in self.spaces.to_forget(new_app) {
             let app = self.spaces.app_of(&store);
+            if !by(app.as_ref()) {
+                continue;
+            }
             let Some(launcher) = self.launcher(app.as_ref()) else {
                 continue;
             };
@@ -770,6 +817,13 @@ mod tests {
         assert_eq!(next.app_of("left"), None);
         next.delete("1").unwrap();
         assert_eq!(next.app_of("1").as_ref(), Some(&app), "still to remove");
+
+        // While its space closes, an app may still be opening it.
+        assert_eq!(next.to_forget(false), ["1"]);
+        lock(&next.state).closing.insert("1".into());
+        assert!(next.to_forget(true).is_empty());
+        next.closed("1");
+        assert_eq!(next.to_forget(false), ["1"]);
     }
 
     /// While the directory cannot be written a new space is refused, and a

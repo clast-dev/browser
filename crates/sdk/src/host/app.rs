@@ -1,6 +1,7 @@
 //! What the service asks of the app that is the visible browser, and the
 //! listener that takes it.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
 use std::str::FromStr;
@@ -8,7 +9,8 @@ use std::time::Duration;
 
 pub use clast_browser_protocol::BrowserApp;
 
-use clast_browser_os::{files::create_private_dir, local};
+use clast_browser_os::files::{Private as _, create_private_dir};
+use clast_browser_os::local;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
 
@@ -89,20 +91,45 @@ impl FromStr for AppRequest {
 pub struct AppListener {
     calls: mpsc::UnboundedReceiver<AppCall>,
     accepting: tokio::task::JoinHandle<()>,
+    /// Locked while this copy of the app listens.
+    _one: File,
 }
 
 impl AppListener {
     /// Listens on `socket`, for this user only. Fails with
-    /// [`io::ErrorKind::AddrInUse`] while another copy of the app does. Call
-    /// inside a Tokio runtime.
+    /// [`io::ErrorKind::AddrInUse`] while another copy of the app does, or
+    /// another program, and with [`io::ErrorKind::AlreadyExists`] on a path
+    /// that is no socket. Holds a lock on a `.lock` file beside it. Call inside
+    /// a Tokio runtime.
     pub fn bind(socket: impl AsRef<Path>) -> Result<Self> {
         let socket = socket.as_ref();
-        if local::answers(socket) {
-            let taken = format!("another app listens on {}", socket.display());
-            return Err(io::Error::new(io::ErrorKind::AddrInUse, taken).into());
-        }
+        let taken = |kind, why: &str| {
+            let e = io::Error::new(kind, format!("{} {why}", socket.display()));
+            Err(e.into())
+        };
         if let Some(dir) = socket.parent().filter(|dir| !dir.exists()) {
             create_private_dir(dir)?;
+        }
+        // Before the look at the socket: two copies that start at once would
+        // both find it free, and one would unlink the other's.
+        let mut lock = socket.as_os_str().to_owned();
+        lock.push(".lock");
+        let one = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .private()
+            .open(lock)?;
+        match one.try_lock() {
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+            Ok(()) if !local::answers(socket) => {}
+            _ => return taken(io::ErrorKind::AddrInUse, "is another app's"),
+        }
+        #[cfg(unix)]
+        if let Ok(found) = std::fs::symlink_metadata(socket)
+            && !std::os::unix::fs::FileTypeExt::is_socket(&found.file_type())
+        {
+            return taken(io::ErrorKind::AlreadyExists, "is no socket");
         }
         let listener = local::listen(socket)?;
         let (sender, calls) = mpsc::unbounded_channel();
@@ -121,7 +148,11 @@ impl AppListener {
                 });
             }
         });
-        Ok(Self { calls, accepting })
+        Ok(Self {
+            calls,
+            accepting,
+            _one: one,
+        })
     }
 
     /// The next request. Answer each one: the service waits 3 seconds, and
@@ -236,6 +267,39 @@ mod tests {
         let mut answer = String::new();
         BufReader::new(stream).read_line(&mut answer).await.unwrap();
         answer
+    }
+
+    /// The path in a registration is typed by hand.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_in_the_sockets_place_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "mine").unwrap();
+        let Err(crate::Error::Io(refused)) = AppListener::bind(&file) else {
+            panic!("it listened in place of a file");
+        };
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_copies_that_start_at_once_one_listens() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = &dir.path().join("app.sock");
+        let all = (0..8).map(|_| {
+            let socket = socket.clone();
+            tokio::task::spawn_blocking({
+                let runtime = tokio::runtime::Handle::current();
+                move || runtime.block_on(async { AppListener::bind(socket) })
+            })
+        });
+        let mut listening = Vec::new();
+        for copy in all.collect::<Vec<_>>() {
+            listening.extend(copy.await.unwrap());
+        }
+        assert_eq!(listening.len(), 1);
+        assert!(local::answers(socket));
     }
 
     #[tokio::test]

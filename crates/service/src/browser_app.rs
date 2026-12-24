@@ -95,9 +95,17 @@ impl Service {
         match app {
             Some(app) => mac
                 .or_else(|| lock(&self.other_apps).clone())
-                .map(|launcher| launcher.registered(app)),
+                .map(|launcher| launcher.registered(&self.as_registered_last(app))),
             None => mac,
         }
+    }
+
+    /// `app` with the program it was last registered with: the socket says
+    /// which app it is, so one that moved keeps its workspaces.
+    fn as_registered_last(&self, app: &BrowserApp) -> BrowserApp {
+        let now = self.app.get().filter(|now| now.socket == app.socket);
+        now.or_else(|| self.spaces.app_on(&app.socket))
+            .unwrap_or_else(|| app.clone())
     }
 
     pub(crate) fn set_browser_app(&self, app: Option<BrowserApp>) -> Result<(), ErrorBody> {
@@ -105,9 +113,11 @@ impl Service {
             self.check_app(app)
                 .map_err(|why| err(ErrorCode::BadRequest, &why))?;
         }
-        self.app
-            .set(app)
-            .map_err(|e| err(ErrorCode::Engine, &format!("the app cannot be kept: {e}")))
+        let kept = |e| err(ErrorCode::Engine, &format!("the app cannot be kept: {e}"));
+        if let Some(app) = &app {
+            self.spaces.app_moved(app).map_err(kept)?;
+        }
+        self.app.set(app).map_err(kept)
     }
 
     fn check_app(&self, app: &BrowserApp) -> Result<(), String> {

@@ -15,7 +15,7 @@ use clast_browser_sdk::host::{
     AppListener, AppRequest, BrowserApp, Host, HostCalls, HostEvent, HostOp, HostResult, HostSender,
 };
 use clast_browser_sdk::{
-    Client, Endpoint, ErrorCode, Event, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
+    Client, Endpoint, ErrorCode, Event, JoinRole, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
 };
 use clast_browser_service::{Config, Service};
 
@@ -324,7 +324,7 @@ async fn a_workspace_stays_with_its_app_when_another_is_registered() {
     let (_, _, _host) = env.hosted_by(&mut mac).await;
 }
 
-/// A store its app could not be told of goes when the app next takes a
+/// A store its app could not remove comes again when the app next takes a
 /// workspace: such an app need not register as the profile host.
 #[tokio::test]
 async fn a_registered_app_hears_of_the_stores_it_still_has() {
@@ -332,14 +332,76 @@ async fn a_registered_app_hears_of_the_stores_it_still_has() {
     let app = env.app("other");
     env.register(Some(&app)).await.unwrap();
     let mut listening = AppListener::bind(&app.socket).unwrap();
-    let (grant, store, host) = env.hosted_by(&mut listening).await;
-    drop((host, listening));
+    let (grant, store, _host) = env.hosted_by(&mut listening).await;
     env.end(&grant.workspace).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let call = within("a store to forget", listening.next()).await;
+    let forget = AppRequest::Forget {
+        store: store.clone(),
+    };
+    assert_eq!(call.request, forget);
+    call.refuse().await.unwrap();
 
-    let mut again = AppListener::bind(&app.socket).unwrap();
-    let (_, _, _host) = env.hosted_by(&mut again).await;
-    assert_eq!(forgotten(&mut again).await, store);
+    let (_, _, _host) = env.hosted_by(&mut listening).await;
+    assert_eq!(forgotten(&mut listening).await, store);
+}
+
+/// The socket says which app it is: one that moved keeps its workspaces,
+/// also once yet another app is registered.
+#[tokio::test]
+async fn an_app_that_moved_registers_again_and_keeps_its_workspaces() {
+    let env = start().await;
+    let app = env.app("other");
+    env.register(Some(&app)).await.unwrap();
+    let mut listening = AppListener::bind(&app.socket).unwrap();
+    let (grant, _, host) = env.hosted_by(&mut listening).await;
+    drop((host, listening));
+    let mut agent = Client::connect(&env.socket, &grant.token).await.unwrap();
+    let mut names = async |program: &Path| {
+        let program = program.display().to_string();
+        within("an error that names the program", async {
+            loop {
+                if let Err(e) = agent.list_tabs().await
+                    && e.to_string().contains(&program)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    };
+    let moved = BrowserApp {
+        program: env.dir.path().join("moved"),
+        ..app.clone()
+    };
+    std::fs::rename(&app.program, &moved.program).unwrap();
+    names(&app.program).await;
+    env.register(Some(&moved)).await.unwrap();
+    names(&moved.program).await;
+    env.register(Some(&env.app("third"))).await.unwrap();
+    names(&moved.program).await;
+}
+
+/// Another copy of it would say the same, so none is started and nothing is
+/// asked twice.
+#[tokio::test]
+async fn a_registered_app_that_refuses_is_asked_once() {
+    let env = start().await;
+    let app = env.app("other");
+    env.register(Some(&app)).await.unwrap();
+    let mut listening = AppListener::bind(&app.socket).unwrap();
+    let mut owner = env.owner().await;
+    let webkit = WorkspaceOptions::new(WorkspaceEngine::Webkit);
+    let refusing = async {
+        let call = listening.next().await;
+        call.refuse().await.unwrap();
+    };
+    let creating = owner.create_workspace_on(webkit);
+    let (created, ()) = within("the refusal", async { tokio::join!(creating, refusing) }).await;
+    let refused = created.unwrap_err().to_string();
+    assert!(refused.contains("refused the request"), "{refused}");
+    // The failed workspace's store may have been opened.
+    forgotten(&mut listening).await;
 }
 
 #[tokio::test]
@@ -349,8 +411,18 @@ async fn only_the_owner_registers_an_app_that_exists() {
     let mut owner = env.owner().await;
     let hosted = WorkspaceOptions::new(WorkspaceEngine::Hosted);
     let grant = owner.create_workspace_on(hosted).await.unwrap();
+    let mut clients = Vec::new();
+    for role in [JoinRole::Feature, JoinRole::App] {
+        let let_in = owner.browser().issue_grant(&grant.workspace, "x", role);
+        let token = let_in.await.unwrap().token;
+        clients.push(Client::connect(&env.socket, &token).await.unwrap());
+    }
     for token in [&grant.token, &grant.host_token] {
-        let mut client = Client::connect(&env.socket, token).await.unwrap();
+        clients.push(Client::connect(&env.socket, token).await.unwrap());
+        let v4 = Client::connect_negotiated(&env.socket, token).await;
+        clients.push(v4.unwrap());
+    }
+    for mut client in clients {
         let set = client.browser().set_app(Some(app.clone())).await;
         assert_eq!(set.unwrap_err().code(), Some(ErrorCode::Forbidden));
         let get = client.browser().app().await;
@@ -359,6 +431,8 @@ async fn only_the_owner_registers_an_app_that_exists() {
     let mut pairing = Client::pair(&env.socket).await.unwrap();
     let set = pairing.browser().set_app(Some(app.clone())).await;
     assert!(set.is_err(), "a pairing connection registers nothing");
+    let mut pairing = Client::pair(&env.socket).await.unwrap();
+    assert!(pairing.browser().app().await.is_err());
 
     let bad = |change: &dyn Fn(&mut BrowserApp)| {
         let mut bad = app.clone();

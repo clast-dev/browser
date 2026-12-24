@@ -3177,6 +3177,10 @@ absolute paths, and the program must exist, else `bad_request`. Name the program
 file of a macOS app, in `Contents/MacOS`. The choice is kept in
 `browser-app.json` in the state directory.
 
+The socket says which app it is. Give each app one of its own. An app that
+moved registers again with the same socket and its new path, and keeps its
+workspaces and site data.
+
 The service connects to the socket, sends one line and reads one:
 
 | Request | The app | Answer |
@@ -3185,10 +3189,13 @@ The service connects to the socket, sends one line and reads one:
 | `host TOKEN [STORE]` | Connects as the host of this WebKit workspace within 60 s, out of sight, with its site data in `STORE` | `ok` |
 | `forget STORE` | Deletes that site data | `gone` once it is deleted, `kept` if it could not be |
 
-Any other answer refuses the request. When nothing answers on the socket, the
-service starts the program with its arguments, sets `CLAST_BROWSER_SOCKET` and
-`CLAST_BROWSER_STATE_DIR`, and sends the line again for up to 20 s. The app
-outlives the service, so it should connect again when the service comes back.
+Any other answer refuses the request, and the service does not ask again. When
+nothing answers `open` or `host`, it starts the program with its arguments, sets
+`CLAST_BROWSER_SOCKET` and `CLAST_BROWSER_STATE_DIR`, and sends the line again for
+up to 20 s. It never starts an app for `forget`: a store that no app removed, or
+that it `kept`, comes up again when the app next takes a WebKit workspace. The
+app outlives the service, so it should connect again when the service comes
+back.
 The SDK's `host::AppListener` does the listening;
 [the embedding guide](embedding.md#be-the-visible-browser) has the steps.
 
@@ -3201,9 +3208,9 @@ is registered or the choice is reset. Only that app is asked to host it again or
 to delete its data. If that app is gone, end the workspace, or delete the space,
 to start again in the new one.
 
-If the registered program is missing, `open_browser` and new WebKit workspaces
-fail with its path and the two commands that fix it. The service does not fall
-back to Clast Browser on its own.
+If the app does not run and its program is missing, `open_browser` and new WebKit
+workspaces fail with its path and the two commands that fix it. The service does
+not fall back to Clast Browser on its own.
 
 #### Site sign-in for a headless workspace
 
@@ -3392,9 +3399,10 @@ these calls:
   last focus time), most recently focused first, and whether any host app is
   connected. A connected host that lists nothing means the person has not
   allowed joining.
-- `open_browser`: asks the Mac app to open a window without taking focus.
+- `open_browser`: asks the Mac app, or [the app registered in its
+  place](#another-app-as-the-visible-browser), to open a window without taking focus.
   The reply acknowledges the request. The window advertises itself through
-  `list_joinable` once ready. Without the Mac app, the service replies
+  `list_joinable` once ready. With neither, the service replies
   `unsupported`.
 - `request_join{workspace, name, project?}`: with auto-allow, returns a grant
   token at once; otherwise waits for the person's answer. A grant token comes

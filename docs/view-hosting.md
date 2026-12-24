@@ -705,7 +705,8 @@ flag of its own, and keeps each store with the app that made it.
 
 An explicit WebKit request off macOS returns `unsupported`. Starting a new
 host on macOS requires a graphical login session and the
-`clast-browser-shell` binary beside the service. When WebKit is unavailable,
+`clast-browser-shell` binary beside the service, or a registered app. When WebKit
+is unavailable,
 the call reports the cause and how to choose Chromium explicitly
 (`engine: "chromium"` or `--engine chromium`). The app can also be the
 person's existing shell, and outlives the service.

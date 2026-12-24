@@ -7181,10 +7181,10 @@ impl Service {
         }
         // The Mac app hears of the stores it still has to remove when it
         // registers as the profile host, which another app need not do.
-        if ws.app.is_some()
+        if let Some(app) = ws.app.clone()
             && let Some(service) = self.me.upgrade()
         {
-            tokio::spawn(async move { service.forget_deleted(false).await });
+            tokio::spawn(async move { service.forget_held_by(&app).await });
         }
         Ok(())
     }
@@ -7261,6 +7261,7 @@ impl Service {
             return;
         };
         let _handoffs = ws.rehosting.lock().await;
+        self.spaces.closed(store);
         let listed = ws.space.is_some()
             || webkit_host::persistent_stores() && self.spaces.end_workspace(store).is_ok();
         if listed {
