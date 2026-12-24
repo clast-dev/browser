@@ -7,11 +7,11 @@ use clast_browser_sdk::{
 use super::Service;
 
 #[path = "../../../../tests/support/https.rs"]
-mod https;
+pub(super) mod https;
 
 const REFUSED: &str = "ERR_CERT_AUTHORITY_INVALID";
 
-async fn private(service: &Service) -> Client {
+pub(super) async fn private(service: &Service) -> Client {
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();

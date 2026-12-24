@@ -4375,13 +4375,13 @@ impl Shared {
     }
 
     /// The accessibility tree of the tab's page, or of the subtree of the
-    /// element behind `root`.
+    /// element behind `root`, and the short passwords it hides in any text.
     async fn snapshot_at(
         self: &Arc<Self>,
         tab: &TabId,
         root: Option<&str>,
         show_revealed_passwords: bool,
-    ) -> Result<PageSnapshot> {
+    ) -> Result<(PageSnapshot, Vec<String>)> {
         let tab = self.tab(tab).await?;
         let _busy = tab.turn().await?;
         let revision = tab.revision.get();
@@ -4484,11 +4484,12 @@ impl Shared {
                 String::new()
             }
         };
-        Ok(PageSnapshot {
+        let snapshot = PageSnapshot {
             url,
             text,
             revision,
-        })
+        };
+        Ok((snapshot, values.short()))
     }
 
     /// AX details of draggables and the backend IDs of password fields to hide.
@@ -6764,11 +6765,11 @@ impl Context for ChromiumContext {
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
-        self.snapshot_at(tab, None, false).await
+        Ok(self.snapshot_at(tab, None, false).await?.0)
     }
 
     async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
-        self.snapshot_at(tab, Some(r), false).await
+        Ok(self.snapshot_at(tab, Some(r), false).await?.0)
     }
 
     async fn snapshot_with_revealed_passwords(
@@ -6776,7 +6777,15 @@ impl Context for ChromiumContext {
         tab: &TabId,
         root: Option<&str>,
     ) -> Result<PageSnapshot> {
-        self.snapshot_at(tab, root, true).await
+        Ok(self.snapshot_at(tab, root, true).await?.0)
+    }
+
+    async fn snapshot_and_short(
+        &self,
+        tab: &TabId,
+        root: Option<&str>,
+    ) -> Result<(PageSnapshot, Vec<String>)> {
+        self.snapshot_at(tab, root, false).await
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
