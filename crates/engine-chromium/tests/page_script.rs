@@ -435,6 +435,10 @@ async fn page_script_is_refused_while_another_document_loads() {
     assert!(matches!(title, PageScriptValue::Returned(title) if title == "slow"));
 }
 
+/// Defines `signal()`, which returns once the server has seen `/busy`.
+const SIGNAL: &str = "const signal = () => { const request = new XMLHttpRequest(); \
+                      request.open('GET', '/busy', false); request.send(); };";
+
 /// Runs `script`, whose `signal()` blocks the page until the server has seen
 /// it. The tab then navigates to `path`, which answers once the script ended.
 async fn navigate_during(
@@ -444,10 +448,7 @@ async fn navigate_during(
     path: &str,
     script: &str,
 ) -> EngineError {
-    let source = format!(
-        "globalThis.kept = 6; const signal = () => {{ const request = new XMLHttpRequest(); \
-         request.open('GET', '/busy', false); request.send(); }}; {script}"
-    );
+    let source = format!("globalThis.kept = 6; {SIGNAL} {script}");
     let script = async {
         let limit = Duration::from_secs(20);
         let ended = context.run_page_script(tab, &source, limit).await;
@@ -527,18 +528,16 @@ async fn a_script_that_loops_as_another_document_shows_leaves_a_usable_tab() {
 }
 
 /// Runs `work` in the page's own task, and returns once that keeps the page
-/// busy: a timer can start late on a slow machine. The delay lets this script
-/// answer first.
-async fn keep_busy(context: &ChromiumContext, tab: &TabId, work: &str) {
-    let source = format!("setTimeout(() => {{ document.title = 'busy'; {work} }}, 500); 7");
+/// busy. The delay lets this script answer first. The page asks the server:
+/// on Windows a busy page's title can reach the browser only once it is free.
+async fn keep_busy(context: &ChromiumContext, tab: &TabId, pages: &SlowPages, work: &str) {
+    let source = format!("setTimeout(() => {{ {SIGNAL} signal(); {work} }}, 500); 7");
     assert_number(context, tab, &source, 7).await;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while context.tab_info(tab).await.unwrap().title != "busy" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the page gets busy");
+    tokio::time::timeout(Duration::from_secs(20), pages.busy.acquire())
+        .await
+        .expect("the page gets busy")
+        .unwrap()
+        .forget();
 }
 
 /// The page's title once the page can answer.
@@ -562,6 +561,7 @@ async fn an_ended_call_leaves_no_script_queued_behind_a_busy_page() {
     keep_busy(
         &context,
         &tab,
+        &pages,
         "const end = Date.now() + 3000; while (Date.now() < end); document.title = 'page done'",
     )
     .await;
@@ -577,14 +577,13 @@ async fn an_ended_call_leaves_no_script_queued_behind_a_busy_page() {
 
 #[tokio::test]
 async fn a_busy_page_keeps_its_own_work_when_a_script_cannot_start() {
+    let pages = slow_pages().await;
     let (_chromium, context) = context().await;
-    let tab = context
-        .open_tab(Some("data:text/html,<title>first</title>"))
-        .await
-        .unwrap();
+    let tab = context.open_tab(Some(&pages.base)).await.unwrap();
     keep_busy(
         &context,
         &tab,
+        &pages,
         "const end = Date.now() + 3000; while (Date.now() < end); document.title = 'page done'",
     )
     .await;
@@ -624,10 +623,10 @@ async fn a_stuck_page_that_a_stream_holds_is_unloaded_once_the_stream_ends() {
 
 #[tokio::test]
 async fn closing_the_tab_ends_leftover_code_that_never_ends() {
+    let pages = slow_pages().await;
     let (_chromium, context) = context().await;
-    let page = "data:text/html,<title>first</title>";
-    let tab = context.open_tab(Some(page)).await.unwrap();
-    keep_busy(&context, &tab, "for (;;) {}").await;
+    let tab = context.open_tab(Some(&pages.base)).await.unwrap();
+    keep_busy(&context, &tab, &pages, "for (;;) {}").await;
     let error = context
         .run_page_script(&tab, "7", Duration::from_millis(200))
         .await
@@ -638,6 +637,6 @@ async fn closing_the_tab_ends_leftover_code_that_never_ends() {
         .await
         .expect("the tab closes")
         .unwrap();
-    let tab = context.open_tab(Some(page)).await.unwrap();
+    let tab = context.open_tab(Some(&pages.base)).await.unwrap();
     assert_number(&context, &tab, "7", 7).await;
 }
