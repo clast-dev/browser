@@ -1084,8 +1084,7 @@ struct Tab {
     frame_worlds: std::sync::Mutex<FrameWorlds>,
     /// Serializes client navigations, snapshots and actions. Shared so
     /// that work outliving its call (a chord's key events) keeps holding it.
-    /// Taken with [`Tab::turn`]; directly only to let go of input or refs,
-    /// which a close that fails must not leave behind.
+    /// Taken with [`Tab::turn`] only.
     busy: Arc<Mutex<()>>,
     loading: navigation::Loading,
     stops: navigation::Stops,
@@ -1100,7 +1099,8 @@ struct Tab {
     /// Its page is left before the tab closes ([`Shared::leave_held`]): the
     /// watcher keeps that to itself.
     leaving: Arc<AtomicBool>,
-    closing: AtomicBool,
+    /// The closes under way ([`Closing`]).
+    closing: tokio::sync::watch::Sender<usize>,
     /// When a call last needed the page; idle unloading reads it.
     last_used: std::sync::Mutex<Instant>,
     /// The revision that last got input ([`Tab::mark_input`]); `u64::MAX`
@@ -1239,6 +1239,22 @@ impl Drop for ClearOnDrop<'_> {
     }
 }
 
+/// A close of the tab under way, until dropped.
+struct Closing(Arc<Tab>);
+
+impl Closing {
+    fn start(tab: &Arc<Tab>) -> Self {
+        tab.closing.send_modify(|n| *n += 1);
+        Self(tab.clone())
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0.closing.send_modify(|n| *n -= 1);
+    }
+}
+
 /// A running recording: `stop` ends it, `done` finishes its file.
 struct Recorder {
     stop: tokio::sync::oneshot::Sender<()>,
@@ -1285,21 +1301,28 @@ impl Tab {
         *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
-    /// The tab's `busy` lock. A call that waited for it while the tab closed
-    /// fails: the page it would find is the blank one of [`Shared::leave_held`].
+    /// The tab's `busy` lock, once the tab is [`Self::still_open`].
     async fn turn(&self) -> Result<OwnedMutexGuard<()>> {
         let turn = self.busy.clone().lock_owned().await;
-        self.still_open()?;
+        self.still_open().await?;
         Ok(turn)
     }
 
-    fn still_open(&self) -> Result<()> {
-        // Held while `closing` is read: a close clears it after `open`.
-        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        if !*open || self.closing.load(Ordering::Relaxed) {
-            return Err(EngineError::UnknownTab(self.id.0.clone()));
+    /// Waits for a close under way, whose page may be the blank one of
+    /// [`Shared::leave_held`], and fails if the tab closed. After a close that
+    /// failed the caller goes on: what it lets go of must not stay.
+    async fn still_open(&self) -> Result<()> {
+        // Fails only without its sender, which the tab holds.
+        let _ = self.closing.subscribe().wait_for(|n| *n == 0).await;
+        if *self.open.lock().unwrap_or_else(|e| e.into_inner()) {
+            Ok(())
+        } else {
+            Err(EngineError::UnknownTab(self.id.0.clone()))
         }
-        Ok(())
+    }
+
+    fn is_closing(&self) -> bool {
+        *self.closing.borrow() > 0
     }
 
     /// Input is about to reach the page. Recorded against the revision
@@ -1451,7 +1474,7 @@ impl Shared {
         };
         tab.watcher.abort();
         *tab.open.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        let reason = if tab.closing.load(Ordering::Relaxed) {
+        let reason = if tab.is_closing() {
             CloseReason::Client
         } else {
             CloseReason::Page
@@ -1599,7 +1622,7 @@ impl Shared {
         let (restoring, held, parked) = loop {
             let restoring = match self.slot(tab, state).await? {
                 // Its page is left for good: another would close unruled.
-                Ok(t) if t.closing.load(Ordering::Relaxed) => {
+                Ok(t) if t.is_closing() => {
                     return Err(EngineError::UnknownTab(tab.0.clone()));
                 }
                 Ok(t) => {
@@ -2185,9 +2208,6 @@ impl Shared {
 
     /// Closes the page of loaded tab `tab`, and unregisters it.
     async fn close_live(&self, tab: &TabId, entry: &Tab) -> Result<()> {
-        // Cleared however this ends, so a page that later closes itself is not
-        // taken for this client's close.
-        let _closing = ClearOnDrop(&entry.closing);
         let left = self.leave_held(entry).await;
         let closed = self
             .cdp
@@ -2287,9 +2307,9 @@ impl Shared {
             let _ = self.register_setup(tab, &waiting.id, &waiting.item).await;
         }
         tab.leaving.store(false, Ordering::Relaxed);
-        let page = json!({ "url": url });
-        self.cdp
-            .send_and_forget(Some(&tab.session), "Page.navigate", page);
+        // Until it shows, a call that waited would find the blank page.
+        let page = self.call_any(tab, "Page.navigate", json!({ "url": url }));
+        let _ = tokio::time::timeout(LEAVE_TIMEOUT, page).await;
     }
 
     /// Best effort: a page no client can reach must not stay open.
@@ -2573,7 +2593,7 @@ impl Shared {
             target: target.to_owned(),
             open,
             leaving,
-            closing: AtomicBool::default(),
+            closing: Default::default(),
             watcher,
             certificates: answering,
             session,
@@ -5071,7 +5091,7 @@ impl ChromiumContext {
             // Sent again if the one on its way had gone out: a second
             // release of a button that is up does nothing. A page that asks
             // before leaving gets it once that is answered.
-            let _busy = live.busy.lock().await;
+            let _busy = live.turn().await?;
             self.after_dialog(&live, method, params);
             match input {
                 D::Up { .. } => live.pressed.store(false, Ordering::Relaxed),
@@ -5116,12 +5136,7 @@ impl ChromiumContext {
             return Ok(Driven::Done);
         }
         let tab = self.tab(tab).await?;
-        let busy = match input {
-            DriveInput::Up { .. } | DriveInput::Compose { .. } => {
-                tab.busy.clone().lock_owned().await
-            }
-            _ => tab.turn().await?,
-        };
+        let busy = tab.turn().await?;
         let loads = match input {
             DriveInput::Click { .. }
             | DriveInput::Down { .. }
@@ -5365,7 +5380,7 @@ impl ChromiumContext {
         // Never sample the viewport during that override or a live drag.
         let _viewport = if matches!(area, Area::Viewport) {
             let guard = tab.capture.lock().await;
-            tab.still_open()?;
+            tab.still_open().await?;
             if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
                 return Err(EngineError::CannotCapture("pointer button held".into()));
             }
@@ -5935,8 +5950,7 @@ impl Context for ChromiumContext {
                         return Ok(());
                     }
                     Some(Slot::Live(t)) => {
-                        t.closing.store(true, Ordering::Relaxed);
-                        break t.clone();
+                        break Closing::start(t);
                     }
                 }
             };
@@ -5944,7 +5958,7 @@ impl Context for ChromiumContext {
         };
         // Its own task, so that a dropped call leaves no tab without its page.
         let (this, tab) = (self.0.clone(), tab.clone());
-        tokio::spawn(async move { this.close_live(&tab, &entry).await })
+        tokio::spawn(async move { this.close_live(&tab, &entry.0).await })
             .await
             .map_err(|e| EngineError::Engine(format!("close: {e}")))?
     }
@@ -6429,7 +6443,7 @@ impl Context for ChromiumContext {
             None => return Err(EngineError::UnknownTab(tab.0.clone())),
         };
         // After the tab's running call, which may resolve its ref again.
-        let _busy = live.busy.lock().await;
+        let _busy = live.turn().await?;
         live.refs.lock().await.forget();
         Ok(())
     }
@@ -6686,7 +6700,11 @@ impl Context for ChromiumContext {
             Err(EngineError::UnknownTab(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
-        let _busy = tab.busy.lock().await;
+        let _busy = match tab.turn().await {
+            Ok(turn) => turn,
+            Err(EngineError::UnknownTab(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         let mut failed = None;
         // The button went down after the keys, so it goes up first, where
         // the pointer is, with the modifiers still held.
@@ -10859,10 +10877,10 @@ mod tests {
         assert!(context.live_targets().await.unwrap().contains_key(&target));
     }
 
-    /// A hand back that waits while a close is under way still takes the refs
-    /// and lets go of the mouse: the close can fail, and the page is there.
+    /// A call that waits while the tab closes goes on when the close fails, or
+    /// the page that is still there would keep its refs and the mouse button.
     #[tokio::test]
-    async fn refs_and_the_mouse_are_let_go_while_the_tab_closes() {
+    async fn a_call_waiting_for_a_close_that_fails_runs_on_the_page() {
         let (_chromium, context) = capped_context(1).await;
         let url = "data:text/html,<button>Go</button>";
         let a = context.open_tab(Some(url)).await.unwrap();
@@ -10873,9 +10891,13 @@ mod tests {
         let tab = context.tab(&a).await.unwrap();
         assert!(tab.pressed.load(Ordering::Relaxed));
         let turn = tab.turn().await.unwrap();
-        let up = tokio::spawn({
+        let calls = tokio::spawn({
             let (context, a) = (context.clone(), a.clone());
-            async move { context.drive(&a, &DriveInput::Up { at, count: 1 }).await }
+            async move {
+                let up = DriveInput::Up { at, count: 1 };
+                context.drive(&a, &up).await.unwrap();
+                context.forget_refs(&a).await.unwrap();
+            }
         });
         // This one, the registry's and the release's.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -10883,12 +10905,16 @@ mod tests {
             assert!(Instant::now() < deadline, "the release never got the tab");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tab.closing.store(true, Ordering::Relaxed);
+        let closes = [Closing::start(&tab.0), Closing::start(&tab.0)];
         drop(turn);
-        up.await.unwrap().unwrap();
+        for close in closes {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!calls.is_finished(), "ran while the tab closes");
+            assert!(tab.pressed.load(Ordering::Relaxed));
+            drop(close);
+        }
+        calls.await.unwrap();
         assert!(!tab.pressed.load(Ordering::Relaxed));
-        context.forget_refs(&a).await.unwrap();
-        tab.closing.store(false, Ordering::Relaxed);
         let click = context.click(&a, "e1").await;
         assert!(
             matches!(click, Err(EngineError::StaleBeforeInput(_))),
