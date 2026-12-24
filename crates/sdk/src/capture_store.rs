@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use clast_browser_os::files::{self, Private as _};
+use tempfile::NamedTempFile;
 
 use crate::{ScreenshotComparison, compare::compare_with_output, new_action_id};
 
@@ -43,12 +44,14 @@ impl CaptureStore {
     /// Opens or makes the private directory under `state`.
     pub fn open(state: &Path) -> io::Result<Self> {
         let dir = state.join("captures");
-        files::create_private_dir(&dir)?;
-        let own = files::is_own_dir(&dir)?;
+        let unusable = |e| at_path(&dir, e);
+        files::create_private_dir(&dir).map_err(unusable)?;
+        let own = files::is_own_dir(&dir).map_err(unusable)?;
         #[cfg(unix)]
         let own = {
             use std::os::unix::fs::PermissionsExt as _;
-            own && dir.symlink_metadata()?.permissions().mode() & 0o077 == 0
+            let mode = dir.symlink_metadata().map_err(unusable)?.permissions();
+            own && mode.mode() & 0o077 == 0
         };
         if !own {
             return Err(io::Error::new(
@@ -57,7 +60,7 @@ impl CaptureStore {
             ));
         }
         Ok(Self {
-            dir: dir.canonicalize()?,
+            dir: dir.canonicalize().map_err(unusable)?,
         })
     }
 
@@ -70,8 +73,8 @@ impl CaptureStore {
             .size();
         let path = self.path(SCREENSHOT);
         let mut temp = temporary_file(&path)?;
-        temp.write_all(png)?;
-        temp.persist_noclobber(&path).map_err(|e| e.error)?;
+        temp.write_all(png).map_err(|e| at_path(&path, e))?;
+        self.persist_newest(temp, SCREENSHOT, &path)?;
         self.prune(|p| p == path);
         Ok(SavedScreenshot {
             width,
@@ -81,6 +84,8 @@ impl CaptureStore {
     }
 
     /// Compares local PNGs and saves a difference in the store if pixels changed.
+    /// An unusable input fails with [`io::ErrorKind::InvalidInput`], a failure of
+    /// the store with another kind.
     pub fn compare(
         &self,
         before: &Path,
@@ -88,13 +93,39 @@ impl CaptureStore {
     ) -> io::Result<(ScreenshotComparison, Option<SavedDifference>)> {
         let inputs = [before.canonicalize().ok(), after.canonicalize().ok()];
         let path = self.path(DIFFERENCE);
-        let (stats, file) = compare_with_output(before, after, Some(&path))?;
+        let (stats, temp) = compare_with_output(before, after, Some(&path))?;
+        let file = temp
+            .map(|temp| self.persist_newest(temp, DIFFERENCE, &path))
+            .transpose()?;
         self.prune(|p| p == path || inputs.iter().flatten().any(|input| input == p));
         Ok((stats, file.map(|file| SavedDifference { path, file })))
     }
 
     fn path(&self, prefix: &str) -> PathBuf {
         self.dir.join(format!("{prefix}{}.png", new_action_id()))
+    }
+
+    /// Persists `temp` with a date after every file of its kind. Pruning goes
+    /// by date, and the clock can step back between two saves.
+    fn persist_newest(&self, temp: NamedTempFile, prefix: &str, path: &Path) -> io::Result<File> {
+        let newest = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| is_png(n, prefix))
+            })
+            .filter_map(|entry| entry.metadata().ok()?.modified().ok())
+            .max();
+        let next = newest.and_then(|newest| newest.checked_add(Duration::from_millis(1)));
+        let date = SystemTime::now().max(next.unwrap_or(SystemTime::UNIX_EPOCH));
+        // The capture is complete, even if it cannot be dated.
+        let _ = temp.as_file().set_modified(date);
+        temp.persist_noclobber(path)
+            .map_err(|e| at_path(path, e.error))
     }
 
     fn prune(&self, protected: impl Fn(&Path) -> bool) {
@@ -125,9 +156,9 @@ impl CaptureStore {
                 continue;
             };
             let path = entry.path();
-            if has_id(name, SCREENSHOT, ".png", 32, |b| b.is_ascii_hexdigit()) {
+            if is_png(name, SCREENSHOT) {
                 screenshots.push((modified, path));
-            } else if has_id(name, DIFFERENCE, ".png", 32, |b| b.is_ascii_hexdigit()) {
+            } else if is_png(name, DIFFERENCE) {
                 differences.push((modified, path));
             } else if has_id(name, TEMP, TEMP_SUFFIX, TEMP_RANDOM_LEN, |b| {
                 b.is_ascii_alphanumeric()
@@ -141,6 +172,10 @@ impl CaptureStore {
         prune_oldest(screenshots, Self::SCREENSHOTS_KEPT, &protected);
         prune_oldest(differences, Self::DIFFERENCES_KEPT, &protected);
     }
+}
+
+fn is_png(name: &str, prefix: &str) -> bool {
+    has_id(name, prefix, ".png", 32, |b| b.is_ascii_hexdigit())
 }
 
 fn has_id(name: &str, prefix: &str, suffix: &str, len: usize, digit: impl Fn(u8) -> bool) -> bool {
@@ -165,7 +200,7 @@ fn prune_oldest(
     }
 }
 
-pub(crate) fn temporary_file(path: &Path) -> io::Result<tempfile::NamedTempFile> {
+pub(crate) fn temporary_file(path: &Path) -> io::Result<NamedTempFile> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let temp = tempfile::Builder::new()
         .prefix(TEMP)
@@ -207,23 +242,34 @@ mod tests {
             .count()
     }
 
+    fn fill(store: &CaptureStore, prefix: &str, files: usize, modified: SystemTime) {
+        for _ in 0..files {
+            File::create(store.path(prefix))
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+    }
+
     #[test]
-    fn keeps_the_returned_screenshot_if_the_clock_went_back() {
+    fn captures_survive_each_other_after_the_clock_steps_back() {
         let state = tempfile::tempdir().unwrap();
         let store = store(&state);
         let stamped = SystemTime::now() + Duration::from_secs(86_400);
         let unrelated = store.dir.join("other.png");
         fs::write(&unrelated, []).unwrap();
-        for _ in 0..CaptureStore::SCREENSHOTS_KEPT {
-            File::create(store.path(SCREENSHOT))
-                .unwrap()
-                .set_modified(stamped)
-                .unwrap();
-        }
+        fill(&store, SCREENSHOT, CaptureStore::SCREENSHOTS_KEPT, stamped);
+        fill(&store, DIFFERENCE, CaptureStore::DIFFERENCES_KEPT, stamped);
         let saved = store.save(&png(0)).unwrap();
-        assert!(saved.path.is_file());
+        let second = store.save(&png(255)).unwrap();
+        let compare = || {
+            let (_, diff) = store.compare(&saved.path, &second.path).unwrap();
+            diff.unwrap().path
+        };
+        assert!([compare(), compare()].iter().all(|diff| diff.is_file()));
         assert!(unrelated.is_file());
         assert_eq!(count(&store, SCREENSHOT), CaptureStore::SCREENSHOTS_KEPT);
+        assert_eq!(count(&store, DIFFERENCE), CaptureStore::DIFFERENCES_KEPT);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
