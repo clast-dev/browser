@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Client, NamedValue, NetworkFilter, RequestDetails, RequestStep, Tab};
+use clast_browser_sdk::{
+    Client, Level, NamedValue, NetworkFilter, NetworkRequest, RequestDetails, RequestStep, Tab,
+};
 #[path = "request_details_http.rs"]
 mod http;
 
@@ -9,9 +11,37 @@ pub use http::api;
 pub async fn until_title(c: &mut Client, tab: &Tab, title: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while c.tab_info(tab).await.unwrap().title.text != title {
-        assert!(Instant::now() < deadline, "the title never was {title:?}");
+        if Instant::now() >= deadline {
+            let unanswered = unanswered(c, tab).await;
+            panic!("the title never was {title:?}: {unanswered}");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// What kept a page from its next request: its console errors, and the
+/// requests that failed or still wait for an answer.
+async fn unanswered(c: &mut Client, tab: &Tab) -> String {
+    let limit = Duration::from_secs(5);
+    let console = c.inspect().console(tab, Some(Level::Error));
+    let errors = match tokio::time::timeout(limit, console).await {
+        Ok(Ok(log)) => {
+            let texts = log.messages.into_iter().map(|m| m.text.text);
+            format!("{:?}", texts.collect::<Vec<_>>())
+        }
+        other => format!("unknown ({:?})", other.map(|r| r.err())),
+    };
+    let network = c.inspect().network(tab, NetworkFilter::default());
+    let requests = match tokio::time::timeout(limit, network).await {
+        Ok(Ok(log)) => {
+            let open = |r: &NetworkRequest| r.failure.is_some() || r.status.is_none();
+            let requests = log.requests.into_iter().filter(open);
+            let lines = requests.map(|r| (r.method, r.url, r.failure));
+            format!("{:?}", lines.collect::<Vec<_>>())
+        }
+        other => format!("unknown ({:?})", other.map(|r| r.err())),
+    };
+    format!("console errors {errors}, requests without an answer {requests}")
 }
 
 /// The finished request whose URL contains `url`.
