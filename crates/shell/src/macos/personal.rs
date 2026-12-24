@@ -33,8 +33,8 @@ pub(super) enum Reply {
     Failed(String),
     Exited,
     Share(Tab, ShareReply),
-    /// The dialog this message told of is answered, or out of sight.
-    DialogOver(String),
+    /// What to say of a dialog the shown tab's agent has yet to answer.
+    DialogWaits(Arc<FrameSlot>, Option<String>),
 }
 
 pub(super) fn start(
@@ -63,9 +63,11 @@ pub(super) fn start(
             let request = tokio::select! {
                 request = rx.recv() => {
                     let Some(request) = request else { break };
-                    request
+                    Some(request)
                 }
-                () = browser.pages_changed() => {
+                () = browser.pages_changed() => if browser.exited() {
+                    None
+                } else {
                     match browser.sync_pages().await {
                         Ok((opened,closed)) => {
                             for id in opened {
@@ -93,11 +95,12 @@ pub(super) fn start(
                 let _ = updates.send(Update::Personal(Reply::Exited)).await;
                 if !matches!(
                     request,
-                    Request::Open | Request::OpenUrl(_) | Request::Isolated(_)
+                    Some(Request::Open | Request::OpenUrl(_) | Request::Isolated(_))
                 ) {
                     continue;
                 }
             }
+            let Some(request) = request else { continue };
             let result = match request {
                 Request::Isolated(url) => browser
                     .open_isolated()
@@ -539,8 +542,14 @@ impl Shell {
                 self.error = Some(format!("Chromium: {error}"));
             }
             Reply::Share(tab, reply) => self.personal_share(tab, reply, cx),
-            Reply::DialogOver(message) => {
-                self.error.take_if(|shown| *shown == message);
+            Reply::DialogWaits(slot, message) => {
+                let shown = self
+                    .watching
+                    .as_mut()
+                    .filter(|w| Arc::ptr_eq(&w.slot, &slot));
+                if let Some(watch) = shown {
+                    watch.waiting = message;
+                }
             }
             Reply::Exited => {
                 self.personal.tabs.retain(|p| p.webkit.is_some());
@@ -1035,6 +1044,45 @@ mod tests {
                 assert_eq!(shell.address_text(cx).as_ref(), "https://final.test/");
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_share_notice_leaves_the_personal_pages_room_alone(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let shown = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(8);
+            shell.personal.requests = Some(requests);
+            let tab = Tab("t1".into());
+            shell.frame.opened(tab.clone());
+            shell.personal.tabs.push(Page::new(tab.clone()));
+            shell.select_personal(tab.clone(), window, cx);
+            let banner = shell.strip().expect("a personal page has a strip");
+            let code = "ab12".to_owned();
+            let copied = Reply::Share(tab.clone(), ShareReply::Copied { code });
+            shell.personal_reply(copied, window, cx);
+            // The strip is there anyway; a bar would take the page's height.
+            assert_eq!(shell.notice_bar(), None);
+            assert_eq!(shell.strip(), shell.notice.clone());
+            assert_ne!(shell.strip(), Some(banner.clone()));
+
+            // On a page of the window's own there is no strip to say it in.
+            shell.send(Action::Select(tab.clone()), cx);
+            assert!(shell.personal_tab().is_none());
+            assert_eq!(shell.notice_bar(), shell.notice.clone());
+
+            shell.select_personal(tab.clone(), window, cx);
+            let ended = Reply::Share(tab, ShareReply::Ended);
+            shell.personal_reply(ended, window, cx);
+            assert_eq!(shell.strip(), Some(banner));
+            assert_eq!(shell.notice_bar(), None);
+        });
+        shown.unwrap();
     }
 
     #[gpui::test]

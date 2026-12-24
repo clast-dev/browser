@@ -1,6 +1,6 @@
 //! The shell's personal Chromium process and persistent profile.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,8 +24,9 @@ use clast_browser_engine_chromium::{
 /// and the lifetime of the profile stay with the view host. The service
 /// reaches a tab only while a [`TabHost`] serves it.
 ///
-/// The second field holds the tabs whose dialogs an agent answers.
-pub struct PersonalContext(ChromiumContext, Mutex<HashSet<TabId>>);
+/// The second field names, for each tab whose dialogs an agent answers, the
+/// shares it reaches the tab through.
+pub struct PersonalContext(ChromiumContext, Mutex<HashMap<TabId, HashSet<u64>>>);
 
 /// What [`PersonalContext::dismiss_dialog`] did with an open dialog, by its
 /// kind.
@@ -67,23 +68,33 @@ impl PersonalContext {
             return Ok(None);
         };
         let kind = dialog.kind.name();
-        if self.agent_answers().contains(tab) {
+        if self.agent_answers().contains_key(tab) {
             return Ok(Some(DialogOutcome::Left(kind)));
         }
         self.0.answer_dialog(tab, false, None).await?;
         Ok(Some(DialogOutcome::Dismissed(kind)))
     }
 
-    fn agent_answers(&self) -> std::sync::MutexGuard<'_, HashSet<TabId>> {
+    fn agent_answers(&self) -> std::sync::MutexGuard<'_, HashMap<TabId, HashSet<u64>>> {
         self.1.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn leave_dialogs(&self, tab: &TabId, leave: bool) {
+    /// Whether an agent answers `tab`'s dialogs through `share`. True when
+    /// that was so and no agent does any more.
+    fn leave_dialogs(&self, tab: &TabId, share: u64, leave: bool) -> bool {
+        let mut answers = self.agent_answers();
         if leave {
-            self.agent_answers().insert(tab.clone());
-        } else {
-            self.agent_answers().remove(tab);
+            answers.entry(tab.clone()).or_default().insert(share);
+            return false;
         }
+        let Some(shares) = answers.get_mut(tab) else {
+            return false;
+        };
+        let ended = shares.remove(&share) && shares.is_empty();
+        if shares.is_empty() {
+            answers.remove(tab);
+        }
+        ended
     }
 
     pub async fn navigate(&self, tab: &TabId, url: &str) -> EngineResult<()> {

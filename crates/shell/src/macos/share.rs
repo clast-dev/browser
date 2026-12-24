@@ -229,6 +229,12 @@ impl Shell {
             .is_some_and(|notice| notice.starts_with(SHARE_COPIED) || notice == SHARE_CLAIMED)
     }
 
+    /// Whether the paste notice shows in the strip above a personal page,
+    /// where it does not move the page.
+    pub(super) fn notice_in_strip(&self) -> bool {
+        self.personal_tab().is_some() && self.shows_share_notice()
+    }
+
     /// Whether an agent would get a note sent on `tab`. Until the agents are
     /// read, one might.
     pub(super) fn has_note_agent(&self, tab: &Tab) -> bool {

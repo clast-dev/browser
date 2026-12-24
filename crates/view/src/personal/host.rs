@@ -5,17 +5,20 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::{
-    Area as EngineArea, Capability, Context, DriveInput, EngineError, HeldKey, InspectOptions,
-    InspectTarget, LoadState as EngineLoad, PointFrame, Result as EngineResult, TabEvent,
-    TabEventKind, TabId, TabInfo, UploadFile,
+    Area as EngineArea, Capability, Context, EngineError, HeldKey, InspectOptions, InspectTarget,
+    LoadState as EngineLoad, PointFrame, Result as EngineResult, TabEvent, TabEventKind, TabId,
+    TabInfo, UploadFile,
 };
+use clast_browser_engine_chromium::Mouse;
 use clast_browser_sdk::host::{
-    Host, HostCall, HostCalls, HostEvent, HostFile, HostOp, HostResult, HostSender, MouseEvent,
+    Host, HostCall, HostCalls, HostElementShot, HostEvent, HostFile, HostOp, HostResult,
+    HostSender, MouseEvent,
 };
 use clast_browser_sdk::{Area, Initiator, LoadState, Result, Tab, Target};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
@@ -77,8 +80,10 @@ struct Shared {
     /// Open before the share, so out of its reach.
     others: HashSet<TabId>,
     pages: Mutex<HashMap<TabId, Page>>,
+    /// Names this share among those of the window.
+    id: u64,
     /// An agent has the tabs, and so answers their dialogs.
-    agent: Mutex<bool>,
+    claimed: Mutex<bool>,
     /// The engine's events not yet told. Everything the service hears of a
     /// tab, replies included, goes out under this lock, in one order.
     delivery: AsyncMutex<broadcast::Receiver<TabEvent>>,
@@ -87,12 +92,13 @@ struct Shared {
 /// What the service was last told of a tab.
 #[derive(Default)]
 struct Page {
+    /// Opened before the current code was made, or from such a tab: the
+    /// agent that claims it does not reach the tab.
+    beyond: bool,
     info: Option<TabInfo>,
     dialog: Option<u64>,
     /// How many dialogs it was told of.
     dialogs: u64,
-    /// Where an agent holds the pointer's button down.
-    pressed: Option<[f64; 2]>,
     upload: Option<Upload>,
 }
 
@@ -124,9 +130,11 @@ impl TabHost {
         socket: &Path,
         token: &str,
     ) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         // Before the tabs are listed, so none opens unseen in between.
         let events = context.0.events().map_err(engine_error)?;
         let listed = context.0.list_tabs().await.map_err(engine_error)?;
+        let open = listed.iter().any(|(id, _)| id == page);
         let others = listed
             .into_iter()
             .map(|(id, _)| id)
@@ -138,13 +146,18 @@ impl TabHost {
             .chain(["pointer_hold"])
             .collect();
         let (calls, sender) = Host::connect(socket, token, "chromium", &capabilities).await?;
+        // Only now: the workspace ends with its host's connection.
+        if !open {
+            return Err(engine_error(unknown(&page.0)));
+        }
         let shared = Arc::new(Shared {
             context,
             sender,
             root: page.clone(),
             others,
             pages: Mutex::default(),
-            agent: Mutex::new(false),
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            claimed: Mutex::new(false),
             delivery: AsyncMutex::new(events),
         });
         shared.announce(page, None).await?;
@@ -228,20 +241,29 @@ impl Pages {
         self.0.page(&tab.0)
     }
 
-    /// The pages served now.
-    pub fn list(&self) -> Vec<TabId> {
-        locked(&self.0.pages).keys().cloned().collect()
+    /// A code was made: whoever claims it reaches the shared tab and what
+    /// its pages open from now on.
+    pub fn copied(&self) {
+        for (page, known) in locked(&self.0.pages).iter_mut() {
+            known.beyond = *page != self.0.root;
+        }
     }
 
-    /// Says whether an agent has the tabs. While one does, their dialogs are
-    /// its to answer. Otherwise the window dismisses them, an open one now.
-    pub async fn agent_has(&self, has: bool) {
-        if std::mem::replace(&mut *locked(&self.0.agent), has) == has {
-            return;
-        }
+    /// The pages in reach of an agent that claims the code.
+    pub fn list(&self) -> Vec<TabId> {
+        let pages = locked(&self.0.pages);
+        let reached = pages.iter().filter(|(_, known)| !known.beyond);
+        reached.map(|(page, _)| page.clone()).collect()
+    }
+
+    /// Says whether an agent `claimed` the code and which pages the person
+    /// `held` back. The agent answers the dialogs of the others; those of a
+    /// page it no longer has the window dismisses, an open one now.
+    pub async fn agent_has(&self, claimed: bool, held: &HashSet<TabId>) {
+        *locked(&self.0.claimed) = claimed;
         for page in &self.list() {
-            self.0.context.leave_dialogs(page, has);
-            if !has {
+            let leave = claimed && !held.contains(page);
+            if (self.0.context).leave_dialogs(page, self.0.id, leave) {
                 let _ = self.0.context.dismiss_dialog(page).await;
             }
         }
@@ -250,8 +272,9 @@ impl Pages {
     /// Ends the share once nothing runs: the service forgets the tabs, and
     /// what an agent held in them is let go of.
     pub async fn release(&self) {
-        self.agent_has(false).await;
-        for page in &self.list() {
+        self.agent_has(false, &HashSet::new()).await;
+        let served: Vec<TabId> = locked(&self.0.pages).keys().cloned().collect();
+        for page in &served {
             let _ = self.0.release_pointer(page).await;
             let _ = self.0.context.0.release_keys(page).await;
             let _ = self.0.closed(page).await;
@@ -279,8 +302,18 @@ impl Shared {
     }
 
     async fn announce(&self, page: &TabId, opener: Option<&TabId>) -> Result<()> {
-        locked(&self.pages).insert(page.clone(), Page::default());
-        self.context.leave_dialogs(page, *locked(&self.agent));
+        let beyond = opener.is_some_and(|opener| {
+            let known = self.with(opener, |known| known.beyond);
+            known.unwrap_or_default()
+        });
+        let known = Page {
+            beyond,
+            ..Page::default()
+        };
+        locked(&self.pages).insert(page.clone(), known);
+        if !beyond && *locked(&self.claimed) {
+            self.context.leave_dialogs(page, self.id, true);
+        }
         let opened = HostEvent::Opened {
             opener: opener.map(name),
         };
@@ -390,7 +423,7 @@ impl Shared {
     }
 
     async fn closed(&self, page: &TabId) -> Result<()> {
-        self.context.leave_dialogs(page, false);
+        self.context.leave_dialogs(page, self.id, false);
         if locked(&self.pages).remove(page).is_none() {
             return Ok(());
         }
@@ -463,7 +496,7 @@ impl Shared {
         if let Some(page) = &page {
             if matches!((&call.call, &result), (HostOp::CloseTab, Ok(_))) {
                 // The service closes the tab with this reply.
-                self.context.leave_dialogs(page, false);
+                self.context.leave_dialogs(page, self.id, false);
                 locked(&self.pages).remove(page);
             } else {
                 self.tell(page).await?;
@@ -618,11 +651,19 @@ impl Shared {
                     Area::Element(r) => EngineArea::Element(r.clone()),
                     Area::Recording(r) => EngineArea::Recording(r.clone()),
                 };
-                let shot = ctx.screenshot(page, &area).await?;
+                let (shot, frame) = ctx.screenshot_with_frame(page, &area).await?;
                 captured = Some(shot.revision);
                 HostResult::Screenshot {
                     png_base64: STANDARD.encode(shot.png),
-                    element: None,
+                    element: shot
+                        .element
+                        .zip(frame)
+                        .map(|(element, frame)| HostElementShot {
+                            pointer: element.pointer,
+                            rect: frame.rect,
+                            style: frame.style,
+                            content: element.content,
+                        }),
                     geometry: shot.geometry.map(|g| clast_browser_sdk::CaptureGeometry {
                         viewport: g.viewport,
                         crop: g.crop,
@@ -744,55 +785,29 @@ impl Shared {
     }
 
     async fn mouse(&self, page: &TabId, event: MouseEvent) -> EngineResult<()> {
-        let press = |at| self.with(page, |known| known.pressed = at);
-        let input = match event {
-            MouseEvent::Move { x, y, held } => {
-                if held {
-                    press(Some([x, y]));
-                }
-                DriveInput::Move {
-                    at: [x, y],
-                    pressed: held,
-                }
-            }
-            MouseEvent::Down { x, y } => {
-                // Before it goes out: a call dropped midway may have pressed.
-                press(Some([x, y]));
-                DriveInput::Down {
-                    at: [x, y],
-                    count: 1,
-                }
-            }
-            MouseEvent::Up { x, y } => DriveInput::Up {
-                at: [x, y],
-                count: 1,
-            },
+        let event = match event {
+            MouseEvent::Move { x, y, .. } => Mouse::Move([x, y]),
+            MouseEvent::Down { x, y } => Mouse::Down([x, y]),
+            MouseEvent::Up { x, y } => Mouse::Up([x, y]),
             MouseEvent::Wheel {
                 x,
                 y,
                 delta_x,
                 delta_y,
-            } => DriveInput::Wheel([x, y], [delta_x, delta_y]),
+            } => Mouse::Wheel([x, y], [delta_x, delta_y]),
         };
-        let sent = self.context.0.drive(page, &input).await;
-        if matches!(event, MouseEvent::Up { .. })
-            && matches!(sent, Ok(_) | Err(EngineError::DialogOpened(_)))
-        {
-            press(None);
-        }
-        sent.map(drop)
+        self.context.0.mouse(page, event).await
     }
 
     /// Releases a button an agent left down, outside the page, so that a drag
     /// ends without a drop.
     async fn release_pointer(&self, page: &TabId) -> EngineResult<()> {
-        if self.with(page, |known| known.pressed).flatten().is_none() {
+        if !self.context.0.button_held(page).await? {
             return Ok(());
         }
-        let at = [-1.0, -1.0];
-        let out = DriveInput::Move { at, pressed: true };
-        let _ = self.context.0.drive(page, &out).await;
-        self.mouse(page, MouseEvent::Up { x: -1.0, y: -1.0 }).await
+        let out = [-1.0, -1.0];
+        let _ = self.context.0.mouse(page, Mouse::Move(out)).await;
+        self.context.0.mouse(page, Mouse::Up(out)).await
     }
 
     fn keep_chunk(
@@ -816,23 +831,22 @@ impl Shared {
                 });
             }
             let files = &mut known.upload.as_mut()?.files;
-            if file >= count || file > files.len() {
+            if file >= count {
                 return None;
             }
-            if file == files.len() {
-                files.push(Vec::new());
-            }
+            // An empty file before this one has no chunk.
+            files.resize(files.len().max(file + 1), Vec::new());
             files[file].extend(bytes);
             Some(())
         });
         kept.ok_or_else(|| unknown(&page.0))?
-            .ok_or_else(|| refused("a chunk is out of order"))
+            .ok_or_else(|| refused("a chunk names a file past the last"))
     }
 
     fn uploaded(&self, page: &TabId, id: u64, files: &[HostFile]) -> EngineResult<Vec<UploadFile>> {
         let kept = self.with(page, |known| known.upload.take_if(|kept| kept.id == id));
         let mut kept = kept.flatten().map(|kept| kept.files).unwrap_or_default();
-        // An empty file has no chunk.
+        // Nor have empty files at the end.
         kept.resize(files.len().max(kept.len()), Vec::new());
         let whole = kept.len() == files.len()
             && (kept.iter().zip(files)).all(|(bytes, file)| bytes.len() as u64 == file.size);

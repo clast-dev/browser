@@ -6,8 +6,8 @@ use crate::host::BrowserApp;
 use crate::{
     Client, DevServerProject, DriveInput, Error, ErrorBody, ErrorCode, GrantEntry, HistoryEntry,
     JoinGrant, JoinRole, JoinScope, Op, Popup, ProfileHost, Reply, Result, Screenshot, SessionInfo,
-    Stats, StreamTransport, Tab, TabSummary, WaitingSession, Watch, WatchedDialogState, settings,
-    unexpected,
+    Stats, StreamTransport, Tab, TabSummary, WaitingSession, Watch, WatchedDialogState,
+    WorkspaceGrant, settings, unexpected,
 };
 
 /// A code to hand to an agent, with its expiry in Unix milliseconds.
@@ -83,6 +83,24 @@ impl Client {
 pub struct Browser<'a>(&'a mut Client);
 
 impl Browser<'_> {
+    /// Owner only: a hosted workspace for tabs this app lends to the service
+    /// ([`Op::CreateLentWorkspace`]): it ends when the app's host connection
+    /// does, and ending it leaves the tabs open.
+    pub async fn create_lent_workspace(self) -> Result<WorkspaceGrant> {
+        match self.0.request(Op::CreateLentWorkspace {}).await? {
+            Reply::Workspace {
+                workspace,
+                token,
+                host_token,
+            } => Ok(WorkspaceGrant {
+                workspace,
+                token,
+                host_token,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Host only: creates a ten-minute, single-use code for `tab`.
     /// Copying again replaces the tab's previous unused code.
     pub async fn share_tab(self, tab: &Tab) -> Result<TabShare> {

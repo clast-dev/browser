@@ -4,13 +4,12 @@
 //! ends with the share, so the service reaches the tab only in between, and
 //! an agent that joined the window does not see it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clast_browser_sdk::{
-    Client, Endpoint, Error, ErrorCode, Event, Subscription, Tab, TabAgent, WorkspaceEngine,
-    WorkspaceGrant, WorkspaceOptions,
+    Client, Endpoint, Error, ErrorCode, Event, Subscription, Tab, TabAgent, WorkspaceGrant,
 };
 use clast_browser_view::personal::{Pages, PersonalContext, TabHost, TabId};
 use tokio::sync::mpsc;
@@ -152,18 +151,12 @@ impl Share {
             .endpoint
             .as_ref()
             .ok_or_else(|| Error::Protocol("no browser service".into()))?;
-        // The service drops it on its own if this app goes without ending it.
-        let options = WorkspaceOptions::new(WorkspaceEngine::Hosted).auto_cleanup();
-        let grant = endpoint
-            .driver()
-            .await?
-            .create_workspace_on(options)
-            .await?;
+        // It ends with this host's connection and leaves the tabs open.
+        let mut owner = endpoint.driver().await?;
+        let grant = owner.browser().create_lent_workspace().await?;
         self.send(ShareReply::Workspace(grant.workspace.clone()))
             .await;
-        let shared = self.host(endpoint, &grant, commands).await;
-        let ended = endpoint.end_session(&grant.workspace).await;
-        shared.and(ended)
+        self.host(endpoint, &grant, commands).await
     }
 
     async fn host(
@@ -184,6 +177,8 @@ impl Share {
             pages: pages.clone(),
             client: connect().await?,
             expires_at: None,
+            agents: HashMap::new(),
+            held: HashSet::new(),
             shared: Shared::default(),
         };
         let events = connect().await?.subscribe().await?;
@@ -207,6 +202,10 @@ struct Control<'a> {
     client: Client,
     /// When the code nobody claimed yet stops working, in Unix milliseconds.
     expires_at: Option<u64>,
+    /// The agent that opened each page or last acted in it.
+    agents: HashMap<TabId, Option<TabAgent>>,
+    /// The pages the person took over.
+    held: HashSet<TabId>,
     shared: Shared,
 }
 
@@ -242,7 +241,7 @@ impl Control<'_> {
                 () = expired => {
                     // An agent may have claimed it just in time.
                     self.expires_at = None;
-                    self.claims(true).await?;
+                    self.claims().await?;
                     if !self.shared.claimed {
                         return Ok(());
                     }
@@ -261,6 +260,7 @@ impl Control<'_> {
             }
             share => share?,
         };
+        self.pages.copied();
         self.expires_at = Some(share.expires_at);
         let copied = ShareReply::Copied { code: share.code };
         self.share.send(copied).await;
@@ -286,7 +286,12 @@ impl Control<'_> {
             }
             Err(error) => return Err(error),
         }
-        self.shared.pages.entry(page).or_default().held = hold;
+        let page = TabId(page.0);
+        if hold {
+            self.held.insert(page);
+        } else {
+            self.held.remove(&page);
+        }
         self.report().await;
         Ok(())
     }
@@ -299,20 +304,18 @@ impl Control<'_> {
                 let Some(page) = self.pages.page(&tab) else {
                     return Ok(true);
                 };
-                let marked = agent.is_some();
-                let page = Tab(page.0);
-                self.shared.pages.entry(page).or_default().agent = agent;
-                if tab != self.root {
-                    self.report().await;
-                    return Ok(true);
-                }
-                if !self.claims(marked).await? {
+                self.agents.insert(page, agent);
+                if tab == self.root && !self.claims().await? {
                     return Ok(false);
                 }
             }
             Event::Lagged { .. } => {
-                let marked = self.shared.claimed;
-                if !self.claims(marked).await? {
+                for tab in self.client.list_tabs().await? {
+                    if let Some(page) = self.pages.page(&tab.tab) {
+                        self.agents.insert(page, tab.agent);
+                    }
+                }
+                if !self.claims().await? {
                     return Ok(false);
                 }
             }
@@ -324,11 +327,8 @@ impl Control<'_> {
     }
 
     /// Reads whether an agent has the tab. False once one had it and lost it.
-    async fn claims(&mut self, marked: bool) -> Result<bool, Error> {
+    async fn claims(&mut self) -> Result<bool, Error> {
         let had = self.shared.claimed;
-        if marked && had {
-            return Ok(true);
-        }
         let grants = self.client.browser().grants(None).await?;
         self.shared.claimed = shares_tab(&grants, &self.root);
         if self.shared.claimed {
@@ -338,15 +338,13 @@ impl Control<'_> {
     }
 
     async fn report(&mut self) {
-        let served = self.pages.list();
-        self.shared
-            .pages
-            .retain(|page, _| served.iter().any(|open| open.0 == page.0));
-        for page in served {
-            self.shared.pages.entry(Tab(page.0)).or_default();
-        }
-        let held = self.shared.pages.values().any(|page| page.held);
-        self.pages.agent_has(self.shared.claimed && !held).await;
+        let access = |page: TabId| {
+            let agent = self.agents.get(&page).cloned().flatten();
+            let held = self.held.contains(&page);
+            (Tab(page.0), Access { agent, held })
+        };
+        self.shared.pages = self.pages.list().into_iter().map(access).collect();
+        (self.pages.agent_has(self.shared.claimed, &self.held)).await;
         let state = ShareReply::State(self.shared.clone());
         self.share.send(state).await;
     }
@@ -388,7 +386,8 @@ mod tests {
             const n = sessionStorage.n = +(sessionStorage.n || 0) + 1;
             const at = e => {
                 const box = pad.getBoundingClientRect();
-                return Math.round(e.clientX - box.x) + ',' + Math.round(e.clientY - box.y);
+                return Math.round(e.clientX - box.x) + ',' + Math.round(e.clientY - box.y)
+                    + (e.shiftKey ? 'S' : '');
             };
             pad.onmousedown = e => { document.title = 'down ' + at(e) };
             document.onmouseup = e => {
@@ -507,8 +506,18 @@ mod tests {
         async fn sessions(&self) -> usize {
             let mut owner = self.endpoint.driver().await.unwrap();
             let listed = owner.browser().list_sessions().await.unwrap();
-            let open = listed.iter().filter(|s| !s.open_tabs.is_empty());
-            open.count()
+            listed.len()
+        }
+
+        /// Waits until the service has no workspace left.
+        async fn forgotten(&self) {
+            let none = async {
+                while self.sessions().await > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let none = tokio::time::timeout(Duration::from_secs(5), none).await;
+            none.expect("the workspace ends with its share");
         }
     }
 
@@ -597,7 +606,7 @@ mod tests {
         assert!(agent.snapshot(&tab).await.is_err());
         let back = Client::connect(&socket, &grant.token).await;
         assert_eq!(code(back), Some(ErrorCode::Unauthorized));
-        assert_eq!(f.sessions().await, 0, "the service forgot the tab");
+        f.forgotten().await;
         assert_eq!(f.title(&shared).await, "clicked1");
         f.personal.shutdown().await;
     }
@@ -663,8 +672,10 @@ mod tests {
         let streams = async {
             while !(over && frame) {
                 match shown.recv().await.unwrap() {
-                    Update::Watch(_, WatchUpdate::Dialog(..)) => notices += 1,
-                    Update::Personal(Reply::DialogOver(_)) => over = true,
+                    Update::Personal(Reply::DialogWaits(_, said)) => match said {
+                        Some(_) => notices += 1,
+                        None => over = true,
+                    },
                     Update::Watch(_, WatchUpdate::Frame) => frame = true,
                     Update::Watch(_, WatchUpdate::Ended(why)) => panic!("{why}"),
                     _ => {}
@@ -699,9 +710,19 @@ mod tests {
         let outside = point(Gesture::Click { x: 900.0, y: 5.0 }).await;
         assert_eq!(code(outside), Some(ErrorCode::OutsideBox));
 
+        // An element's picture says how its pixels map onto the element.
+        let area = clast_browser_sdk::Area::Element(pad.clone());
+        let shot = agent.screenshot_of(&tab, area).await.unwrap();
+        assert!(shot.element.is_some());
+
         let field = find(&mut agent, &tab, "Name").await;
         agent.click(&tab, &field).await.unwrap();
         agent.key_down(&tab, "Shift").await.unwrap();
+        let click = Gesture::Click { x: 10.0, y: 20.0 };
+        let held = agent.pointer(&tab, &pad, click, Origin::Content, Unit::Px);
+        held.await.unwrap();
+        assert_eq!(f.title(&shared).await, "down 10,20S up 10,20S");
+        agent.click(&tab, &field).await.unwrap();
         agent.press(&tab, None, "a").await.unwrap();
         agent.key_up(&tab, "Shift").await.unwrap();
         assert_eq!(f.title(&shared).await.to_lowercase(), "a1");
@@ -712,9 +733,14 @@ mod tests {
             mime: "text/plain".into(),
             bytes: bytes.to_vec(),
         };
-        let files = [file("a.txt", b"hello"), file("empty.txt", b"")];
+        // An empty file has no bytes to send, wherever it stands.
+        let files = [
+            file("none.txt", b""),
+            file("a.txt", b"hello"),
+            file("last.txt", b""),
+        ];
         agent.upload(&tab, &chooser, &files).await.unwrap();
-        assert_eq!(f.title(&shared).await, "a.txt:5 empty.txt:0");
+        assert_eq!(f.title(&shared).await, "none.txt:0 a.txt:5 last.txt:0");
 
         // An agent that leaves with the button down does not leave it down.
         let pad = find(&mut agent, &tab, "Pad").await;
@@ -727,6 +753,142 @@ mod tests {
         f.personal.shutdown().await;
     }
 
+    impl Fixture {
+        /// The page the person opens from `tab`'s link.
+        async fn follow_link(&mut self, tab: &Tab) -> Tab {
+            let page = TabId(tab.0.clone());
+            let context = self.personal.context_for(&page).unwrap().clone();
+            let before = self.personal.sync_pages().await.unwrap();
+            assert!(before.0.is_empty(), "nothing opened yet");
+            // The link takes the focus after the field and the two buttons.
+            let field = DriveInput::Click {
+                at: [20.0, 20.0],
+                count: 1,
+            };
+            context.drive(&page, &field).await.unwrap();
+            for key in ["Tab", "Tab", "Tab", "Enter"] {
+                let key = DriveInput::Key(key.parse().unwrap());
+                context.drive(&page, &key).await.unwrap();
+            }
+            let opened = async {
+                loop {
+                    let (opened, _) = self.personal.sync_pages().await.unwrap();
+                    if let Some(page) = opened.into_iter().next() {
+                        return Tab(page.0);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let opened = tokio::time::timeout(Duration::from_secs(10), opened).await;
+            opened.expect("the link opens a tab")
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_reaches_no_tab_opened_before_its_code() {
+        let named = |page: &Tab| Tab(format!("p-{}", page.0));
+        let mut f = Fixture::start().await;
+        let shared = f.open().await;
+        let earlier = f.follow_link(&shared).await;
+        f.copy(&shared).await;
+        let between = f.follow_link(&shared).await;
+        let (mut agent, tab) = f.claim(&shared).await;
+        let later = f.follow_link(&shared).await;
+        let reached = f.state(|shared| shared.pages.contains_key(&later)).await;
+        assert!(!reached.pages.contains_key(&earlier));
+        let refused = agent.snapshot(&named(&earlier)).await;
+        assert_eq!(code(refused), Some(ErrorCode::Forbidden));
+        // The code's reach begins when it is made, not when it is claimed.
+        let listed = agent.list_tabs().await.unwrap();
+        let listed: Vec<_> = listed.into_iter().map(|t| t.tab).collect();
+        assert_eq!(listed, [tab, named(&between), named(&later)]);
+        f.personal.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn holding_one_page_leaves_the_dialog_of_another_to_the_agent() {
+        let mut f = Fixture::start().await;
+        let shared = f.open().await;
+        let (mut agent, tab) = f.claim(&shared).await;
+        let popup = f.follow_link(&shared).await;
+        f.state(|shared| shared.pages.contains_key(&popup)).await;
+        let ask = find(&mut agent, &tab, "Ask").await;
+        let asked = agent.click(&tab, &ask).await;
+        assert!(matches!(asked, Err(Error::DialogOpened(_))), "{asked:?}");
+        f.run(&popup, Command::Hold(true));
+        f.state(|state| state.pages[&popup].held).await;
+        agent.answer_dialog(&tab, true, None).await.unwrap();
+        assert_eq!(f.title(&shared).await, "yes");
+
+        // Taking the page itself dismisses its dialog.
+        let ask = find(&mut agent, &tab, "Ask").await;
+        let asked = agent.click(&tab, &ask).await;
+        assert!(matches!(asked, Err(Error::DialogOpened(_))), "{asked:?}");
+        f.run(&shared, Command::Hold(true));
+        f.state(|state| state.pages[&shared].held).await;
+        assert_eq!(f.title(&shared).await, "no");
+        f.personal.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_closed_before_its_share_began_is_not_announced() {
+        let mut f = Fixture::start().await;
+        let (gone, _kept) = (f.open().await, f.open().await);
+        let page = TabId(gone.0.clone());
+        let context = f.personal.context_for(&page).unwrap().clone();
+        f.personal.close(&page).await.unwrap();
+        f.relays.run(gone, Command::Copy, &context);
+        f.ended().await;
+        f.forgotten().await;
+        f.personal.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_crash_of_chromium_ends_the_share_with_no_request() {
+        let f = Fixture::start().await;
+        let dir = f.dir.path().to_owned();
+        let (updates, mut replies) = mpsc::channel(256);
+        let (requests, _actor) =
+            super::super::start(Some(dir.clone()), Some(f.endpoint.clone()), updates);
+        requests.send(super::super::Request::Open).await.unwrap();
+        let mut next = async || match replies.recv().await.unwrap() {
+            Update::Personal(reply) => Some(reply),
+            _ => None,
+        };
+        let tab = loop {
+            if let Some(Reply::Opened(tab)) = next().await {
+                break tab;
+            }
+        };
+        let share = super::super::Request::Share(tab, Command::Copy);
+        requests.send(share).await.unwrap();
+        let copied = loop {
+            if let Some(Reply::Share(_, ShareReply::Copied { code })) = next().await {
+                break code;
+            }
+        };
+        let socket = &f.endpoint.socket;
+        let mut agent = Client::claim_tab(socket, &copied).await.unwrap();
+        let profile = dir.join("personal-chromium");
+        let killed = std::process::Command::new("pkill")
+            .args(["-KILL", "-f", profile.to_str().unwrap()])
+            .status();
+        assert!(killed.unwrap().success());
+        let ended = async {
+            let (mut exited, mut ended) = (false, false);
+            while !(exited && ended) {
+                match next().await {
+                    Some(Reply::Exited) => exited = true,
+                    Some(Reply::Share(_, ShareReply::Ended)) => ended = true,
+                    _ => {}
+                }
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+        ended.expect("the window hears of the crash on its own");
+        assert!(agent.list_tabs().await.is_err());
+    }
+
     #[tokio::test]
     async fn a_code_nobody_claims_ends_the_share() {
         let mut f = Fixture::start().await;
@@ -734,7 +896,7 @@ mod tests {
         f.service.set_share_code_ttl(Duration::from_millis(300));
         let code = f.copy(&shared).await;
         f.ended().await;
-        assert_eq!(f.sessions().await, 0, "the service forgot the tab");
+        f.forgotten().await;
         let late = Client::claim_tab(&f.endpoint.socket, &code).await;
         assert!(late.is_err());
 

@@ -78,14 +78,6 @@ async fn run(
     if let Err(message) = ended.await {
         notify(&updates, &slot, WatchUpdate::Ended(message)).await;
     }
-    dialog_over(&updates, &mut waiting).await;
-}
-
-async fn dialog_over(updates: &mpsc::Sender<Update>, waiting: &mut Option<String>) {
-    if let Some(message) = waiting.take() {
-        let over = Update::Personal(Reply::DialogOver(message));
-        let _ = updates.send(over).await;
-    }
 }
 
 async fn dismiss_dialog(
@@ -105,11 +97,13 @@ async fn dismiss_dialog(
         );
         if waiting.as_ref() != Some(&message) {
             *waiting = Some(message.clone());
-            notify(updates, slot, WatchUpdate::Dialog(false, message)).await;
+            say_waiting(updates, slot, Some(message)).await;
         }
         return Ok(());
     }
-    dialog_over(updates, waiting).await;
+    if waiting.take().is_some() {
+        say_waiting(updates, slot, None).await;
+    }
     if let Some(DialogOutcome::Dismissed(kind)) = outcome {
         let message = format!(
             "Chromium dismissed a {kind} dialog. JavaScript dialogs are unavailable in personal tabs."
@@ -117,6 +111,15 @@ async fn dismiss_dialog(
         notify(updates, slot, WatchUpdate::Dialog(false, message)).await;
     }
     Ok(())
+}
+
+async fn say_waiting(
+    updates: &mpsc::Sender<Update>,
+    slot: &Arc<FrameSlot>,
+    message: Option<String>,
+) {
+    let waits = Update::Personal(Reply::DialogWaits(slot.clone(), message));
+    let _ = updates.send(waits).await;
 }
 
 async fn start_frames(

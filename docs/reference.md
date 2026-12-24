@@ -3144,6 +3144,14 @@ on the same socket, `host_hello`), receives each engine call as a `host_call`
 use the workspace token or a grant. One host per workspace: a second gets
 `host_taken`. `docs/view-hosting.md` has the design.
 
+An app that shares a tab it already had, such as a personal Chromium tab
+([when the service reaches it](chromium.md#when-the-service-reaches-a-personal-tab)),
+uses `create_lent_workspace` with the owner token instead (SDK
+`client.browser().create_lent_workspace()`). It answers like
+`create_workspace`, with two differences: ending the workspace leaves its tabs
+open, and it ends as soon as the app's host connection does, along with every
+token and code for it.
+
 ### The profile host
 
 The person's windows share one persistent WebKit data store, the profile, which
@@ -3606,7 +3614,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `note_create`, `note_send`, `note_edit`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `set_note_markers` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
-| `create_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage`, `get_browser_app`, `set_browser_app` | Forbidden. |
+| `create_workspace`, `create_lent_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage`, `get_browser_app`, `set_browser_app` | Forbidden. |
 
 The agent column covers the workspace token, a resumed token and an
 approved grant. A pairing connection lists joinable workspaces, opens

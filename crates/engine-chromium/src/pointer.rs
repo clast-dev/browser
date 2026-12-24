@@ -97,7 +97,7 @@ const OBSERVE: &str = "function () {
 /// One reading of [`OBSERVE`].
 #[derive(Deserialize)]
 pub(crate) struct Observed {
-    frame: Frame,
+    pub(crate) frame: Frame,
     pub(crate) content: [f64; 4],
     pub(crate) dpr: f64,
     pub(crate) viewport: [f64; 2],
@@ -128,11 +128,86 @@ pub struct Placed {
     pub revision: u64,
 }
 
+/// One mouse event at a viewport point, for [`ChromiumContext::mouse`].
+#[derive(Debug, Clone, Copy)]
+pub enum Mouse {
+    Move([f64; 2]),
+    /// Presses the left button.
+    Down([f64; 2]),
+    /// Releases it.
+    Up([f64; 2]),
+    /// The point, then the wheel's deltas.
+    Wheel([f64; 2], [f64; 2]),
+}
+
 impl ChromiumContext {
+    /// Sends one event of an agent's gesture, with the keys it holds down.
+    /// A button left down is released by [`Context::release_keys`].
+    ///
+    /// [`Context::release_keys`]: clast_browser_engine::Context::release_keys
+    pub async fn mouse(&self, tab: &TabId, event: Mouse) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.turn().await?;
+        if !matches!(event, Mouse::Up(_)) {
+            self.hear_stops(&tab, &tab.session).await?;
+        }
+        let _capture = tab.capture.lock().await;
+        tab.mark_input();
+        let modifiers = keys::modifiers(&lock_held(&tab));
+        let send = |params: Value| self.call(&tab, "Input.dispatchMouseEvent", params);
+        match event {
+            Mouse::Move(at) => {
+                let down = {
+                    let mut button = lock_button(&tab);
+                    button.at = at;
+                    button.down
+                };
+                // Chromium starts an HTML drag only on a move that names the
+                // button.
+                let (button, buttons) = if down { ("left", 1) } else { ("none", 0) };
+                send(json!({
+                    "type": "mouseMoved", "x": at[0], "y": at[1],
+                    "button": button, "buttons": buttons, "modifiers": modifiers,
+                }))
+                .await
+                .map(drop)
+            }
+            Mouse::Down(at) => {
+                // Recorded before the press: a call dropped midway still
+                // gets the button released with the keys.
+                *lock_button(&tab) = Button { down: true, at };
+                let pressed = send(json!({
+                    "type": "mousePressed", "x": at[0], "y": at[1], "button": "left",
+                    "buttons": 1, "clickCount": 1, "modifiers": modifiers,
+                }))
+                .await;
+                if pressed.is_err() {
+                    let _ = self.release_button(&tab).await;
+                }
+                pressed.map(drop)
+            }
+            Mouse::Up(at) => {
+                *lock_button(&tab) = Button { down: true, at };
+                self.release_button(&tab).await
+            }
+            Mouse::Wheel(at, [dx, dy]) => send(json!({
+                "type": "mouseWheel", "x": at[0], "y": at[1],
+                "deltaX": dx, "deltaY": dy, "modifiers": modifiers,
+            }))
+            .await
+            .map(drop),
+        }
+    }
+
+    /// Whether a gesture left the button down in `tab`.
+    pub async fn button_held(&self, tab: &TabId) -> Result<bool> {
+        Ok(lock_button(&*self.tab(tab).await?).down)
+    }
+
     /// Maps `points` in the frame of the element behind `r` to viewport
     /// points and checks that the pointer reaches each. With `scroll` it
     /// brings them (with no points, the element) into view first. For a host
-    /// that sends the mouse events itself ([`Context::drive`]).
+    /// that sends the mouse events itself ([`ChromiumContext::mouse`]).
     pub async fn place(
         &self,
         tab: &TabId,

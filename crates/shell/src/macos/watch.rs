@@ -176,6 +176,8 @@ pub(super) struct Watching {
     pub(super) session: String,
     pub(super) tab: Tab,
     pub(super) banner: String,
+    /// Of a dialog that a personal tab's agent has yet to answer.
+    pub(super) waiting: Option<String>,
     pub(super) slot: Arc<FrameSlot>,
     frame: Option<Frame>,
     /// To the stream, for the person's input ([`WatchStart::drive`]).
@@ -209,6 +211,7 @@ impl Watching {
                 banner:
                     "Chromium · Personal · Separate sign-ins. Notes and WebKit tools unavailable."
                         .into(),
+                waiting: None,
                 slot,
                 frame: None,
                 drive,
@@ -875,6 +878,7 @@ impl Shell {
                 session,
                 tab,
                 banner,
+                waiting: None,
                 slot,
                 frame: None,
                 drive,
