@@ -391,6 +391,8 @@ fn live(p: &Value, main_frame: &str, frames: &HashMap<String, String>) -> Option
     let frame = frame.and_then(Value::as_str).unwrap_or_default();
     let document = frames.get(frame).map_or("", String::as_str);
     let url = match p.get("url")?.as_str()? {
+        // A private test command can contain source supplied in confidence.
+        crate::page_script::SOURCE_URL => return None,
         "" => document.to_owned(),
         url => bounded(url),
     };

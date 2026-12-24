@@ -1958,6 +1958,20 @@ async fn a_shared_tab_shows_its_agent_until_sharing_stops() {
 }
 
 #[tokio::test]
+async fn page_script_is_forbidden_to_a_shared_tab_grant() {
+    let env = start().await;
+    let (_, mut host, _calls, _send, tab) = hosted_tab(&env).await;
+    let shared = host.browser().share_tab(&tab).await.unwrap();
+    let mut agent = Client::claim_tab(&env.socket, &shared.code).await.unwrap();
+    let error = agent
+        .automation()
+        .run_page_script(&tab, "document.title = 'changed'", None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Forbidden));
+}
+
+#[tokio::test]
 async fn an_expired_tab_share_code_is_invalid() {
     let env = start().await;
     let (_, mut host, _calls, _send, tab) = hosted_tab(&env).await;

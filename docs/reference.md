@@ -938,6 +938,88 @@ on its next frame, which a tab in the background gets later, so read a page
 that reacts to them with a workflow `wait` step rather than at once. Journal
 events record the call, but `journal save` cannot replay it yet.
 
+## Run a page script
+
+Start a [private test workspace](#unattended-runs) and open a Chromium tab.
+Call MCP's `run_page_script` with `tab` and `source`, or use the CLI.
+
+```sh
+clast-browser run-page-script t1 'await Promise.resolve({title: document.title})' --timeout-ms 1000
+```
+
+The browser runs the script in the current document's main frame and awaits
+its completion value, which is that of the last expression: write it without
+`return`, and put an object literal in parentheses. Use top-level `await`
+directly. Values follow `JSON.stringify`, so a DOM node gives `{}` and `NaN`
+gives `null`. Bindings such as `const` remain available to later calls in the
+same document. Navigating to a new document clears them. While the tab loads
+another document, the call fails as `busy`: try again once it shows. A new
+document can still be parsing then, so check `document.readyState` or use a
+workflow `wait` step first.
+
+The CLI and MCP print the outcome followed by the untrusted content marker.
+Both SDK clients return a `PageScriptResult` with `outcome` and `content`.
+
+| Outcome | Marked text | CLI exit | MCP `isError` |
+| --- | --- | --- | --- |
+| `returned` | JSON, including `null` | 0 | omitted |
+| `undefined` | Empty | 0 | omitted |
+| `threw` | Exception detail, including syntax errors and top-level `await` rejections | 1 | true |
+| `rejected` | Rejection detail from a promise returned as the completion value | 1 | true |
+
+Exception and rejection details contain the error name and message, or the
+string form of the thrown value. Chromium limits the detail to 2 KiB and
+omits the stack. A function, symbol or cyclic value as a result fails
+serialization. A malformed CLI command exits 2. A service error exits 1
+and MCP reports it with `isError: true`.
+
+Source is limited to 32 KiB. The optional time limit is `timeout_ms` in MCP
+and both SDK clients and `--timeout-ms` in the CLI. It defaults to 5000 ms
+and accepts whole numbers from 100 through 30000 ms. Chromium can take a
+short time to clean up after the deadline. Chromium refuses object and
+promise results above 16,384 UTF-16 code units of serialized JSON in the renderer.
+Chromium sends primitive strings from direct evaluation whole, so the daemon
+rejects returned or thrown strings above the limit on arrival.
+The service also limits the final JSON to 64 KiB after redaction. Navigation or lost
+control ends the call and stops code that is running. It does not undo
+changes or cancel what the page still waits for: code after an unsettled
+`await`, timers and network requests can run later, also while a person
+controls the tab. Navigate to drop them. The tab can take another call after
+cleanup.
+If the page stays busy for the whole time limit before the script can start,
+the script does not run and the page keeps working, for example on a
+calculation an earlier script began: try again. Code that never ends then
+keeps the tab busy: close the tab.
+Chromium cannot stop every script: a thrown error whose `name` getter never
+returns is one. The call then times out after up to 8 more seconds, and the
+service unloads the page. Its state is lost and the next command loads it
+again. A recording, trace, live view or other call on the tab can keep the
+page loaded and stuck. The error says so: end that and run a script again, or
+close the tab. A page that shares the process, such as a popup or its
+opener, can hang or crash: navigate that tab to load a page again, or close it.
+If the script opens a [dialog](#dialogs), the reply is `dialog_open`
+without the script's value. The rest of the script runs once the dialog is
+answered, also when a person who took the tab over answers it.
+
+The page's Content Security Policy and Trusted Types enforcement stay in
+effect, including for `eval` and `Function` calls made by the script or page callbacks.
+
+Page code can read or change the DOM, page globals, accessible cookies and
+web storage, and anything else available to the page under its origin's
+browser permissions. It can send requests using a test account's sign-in.
+Use test accounts and fixture values. A page can alter how objects and promise
+results are serialized and can transform or send values it can read. The usual
+credential and known-secret filters apply to results and exception details.
+The journal records the operation without its source, result or exception detail,
+and as `done` also when the script threw or rejected.
+A script that writes a value to the page or sends it over the network
+creates ordinary page activity. Shells can retain command arguments.
+
+Only the private workspace's agent can run page scripts. Shared tabs and
+personal workspaces are refused, as are tabs under human control. `run_page_script` in
+the workspace capabilities says that the engine can do it, and every
+workspace on that engine lists it. Engines without it answer `unsupported`. Use [Scripts](#scripts) to inspect existing page code.
+
 ## Test setup
 
 In a [private test workspace](#unattended-runs), give a tab what its next page

@@ -1694,7 +1694,7 @@ pub enum LoadState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Notice {
-    /// The tab had been unloaded while idle and was loaded again at `url`
+    /// The tab had been unloaded and was loaded again at `url`
     /// before this call ran. Its page state (form input, scroll, script
     /// state, history) is gone and refs from before are stale; console and
     /// network entries recorded before the unload are kept.
@@ -2220,6 +2220,17 @@ pub enum Op {
         tab: String,
         #[serde(default)]
         query: ScriptsQuery,
+    },
+    /// Evaluate JavaScript in the current page of a private test tab.
+    RunPageScript {
+        tab: String,
+        source: SecretValue,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        timeout_ms: Option<u64>,
     },
     /// Structural evidence for the origin of `tab` in the asking session.
     SiteBrief {
@@ -4805,6 +4816,7 @@ pub enum Reply {
     ResponseBody(ResponseBody),
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
+    PageScript(PageScriptResult),
     TestSetup(TestSetup),
     SiteBrief(Box<SiteBrief>),
     Inspected(Box<Inspected>),
@@ -5696,6 +5708,55 @@ impl SnapshotScope {
     /// Whether the scope leaves anything out of a full snapshot.
     pub fn is_full(&self) -> bool {
         *self == SnapshotScope::default()
+    }
+}
+
+pub const PAGE_SCRIPT_MIN_TIMEOUT_MS: u64 = 100;
+pub const PAGE_SCRIPT_MAX_TIMEOUT_MS: u64 = 30_000;
+pub const PAGE_SCRIPT_DEFAULT_TIMEOUT_MS: u64 = 5_000;
+
+/// How evaluation ended after the script reached the page.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PageScriptOutcome {
+    Returned,
+    Undefined,
+    Threw,
+    Rejected,
+    /// An outcome this client does not know yet, from a newer service.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PageScriptOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Returned => "returned",
+            Self::Undefined => "undefined",
+            Self::Threw => "threw",
+            Self::Rejected => "rejected",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn is_error(self) -> bool {
+        !matches!(self, Self::Returned | Self::Undefined)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct PageScriptResult {
+    pub outcome: PageScriptOutcome,
+    /// JSON for Returned, empty for Undefined, or the exception or rejection detail.
+    #[serde(flatten)]
+    pub content: Untrusted,
+}
+
+impl std::fmt::Debug for PageScriptResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageScriptResult")
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
     }
 }
 

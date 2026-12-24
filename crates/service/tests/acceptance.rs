@@ -13,6 +13,8 @@ mod clip;
 mod crash;
 #[path = "acceptance/frames.rs"]
 mod frames;
+#[path = "acceptance/page_script.rs"]
+mod page_script;
 #[path = "acceptance/passwords.rs"]
 mod passwords;
 #[path = "../../../tests/support/processes.rs"]

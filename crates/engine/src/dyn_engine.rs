@@ -196,6 +196,12 @@ macro_rules! context_methods {
     fn navigate(tab: &$a TabId, url: &$a str) -> Result<()>;
     fn set_viewport(tab: &$a TabId, viewport: Option<Viewport>) -> Result<()>;
     fn emulate_media(tab: &$a TabId, features: MediaFeatures) -> Result<()>;
+    fn run_page_script(
+        tab: &$a TabId,
+        source: &$a str,
+        timeout: Duration
+    ) -> Result<(String, PageScriptValue)>;
+    fn wait_page_script_idle(tab: &$a TabId) -> Result<()>;
     fn change_setup(
         tab: &$a TabId,
         change: crate::test_setup::SetupChange
