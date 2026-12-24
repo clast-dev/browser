@@ -147,6 +147,22 @@ impl Png {
     }
 }
 
+/// Which tab grants a note was sent to.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Sent {
+    /// When the person last sent it, by [`Notes::sends`]; 0 for a draft.
+    at: u64,
+    /// Set if it went with a code: only to the claim made then.
+    with: Option<u64>,
+}
+
+impl Sent {
+    /// Whether it went to the grant that has what was sent after `sends`.
+    pub(crate) fn reaches(self, sends: u64) -> bool {
+        self.at > sends && self.with.is_none_or(|with| with == sends)
+    }
+}
+
 struct Entry {
     note: Note,
     /// The engine's id of the note's tab.
@@ -155,8 +171,7 @@ struct Entry {
     dom: Option<String>,
     pinned: Option<std::sync::Arc<Png>>,
     host_draft: bool,
-    /// When the person last sent it, by [`Notes::sends`]; 0 for a draft.
-    sent: u64,
+    sent: Sent,
     /// One slot per round, including the current one. Reopening never
     /// duplicates the previous PNG, even when its answer stays visible.
     captures: Vec<Option<Png>>,
@@ -338,7 +353,7 @@ impl Notes {
             dom,
             pinned,
             host_draft,
-            sent: 0,
+            sent: Sent::default(),
             captures: vec![None],
             version: 0,
             legacy_readers: Default::default(),
@@ -394,10 +409,11 @@ impl Notes {
     /// them.
     pub(crate) fn send(&mut self, epoch: u32, tab: Option<&str>, host: bool) -> Vec<Note> {
         self.at(epoch);
-        self.open_drafts(|e| (host || !e.host_draft) && tab.is_none_or(|tab| e.note.tab == tab))
+        let which = |e: &Entry| (host || !e.host_draft) && tab.is_none_or(|tab| e.note.tab == tab);
+        self.open_drafts(None, which)
     }
 
-    fn open_drafts(&mut self, which: impl Fn(&Entry) -> bool) -> Vec<Note> {
+    fn open_drafts(&mut self, with: Option<u64>, which: impl Fn(&Entry) -> bool) -> Vec<Note> {
         self.sends += 1;
         self.items
             .iter_mut()
@@ -405,7 +421,10 @@ impl Notes {
             .map(|e| {
                 e.note.status = NoteStatus::Open;
                 e.host_draft = false;
-                e.sent = self.sends;
+                e.sent = Sent {
+                    at: self.sends,
+                    with,
+                };
                 e.advance_request();
                 e.note.clone()
             })
@@ -429,7 +448,7 @@ impl Notes {
     }
 
     /// Sends the drafts of `handover`, and its waiting notes again to the
-    /// claimant alone. Returns how much was sent before, for
+    /// claimant. No other agent that has the tab gets a draft of it. Returns how much was sent before, for
     /// [`Self::sent_on`], and the drafts it opened. A note of an older
     /// browser context, or one that moved on since, stays as it is.
     pub(crate) fn hand_over(&mut self, handover: &Handover) -> (u64, Vec<Note>) {
@@ -437,20 +456,23 @@ impl Notes {
         if self.epoch != handover.epoch {
             return (before, Vec::new());
         }
-        let opened = self.open_drafts(|e| handover.notes.contains(&e.note.note));
+        let named = |e: &Entry| handover.notes.contains(&e.note.note);
+        let opened = self.open_drafts(Some(before), named);
         for e in &mut self.items {
-            if e.note.status == NoteStatus::Open && handover.notes.contains(&e.note.note) {
-                e.sent = self.sends;
+            if e.note.status == NoteStatus::Open && named(e) {
+                e.sent.at = self.sends;
+                e.sent.with = e.sent.with.and(Some(before));
             }
         }
         (before, opened)
     }
 
-    /// The client tab of note `id`, if the person sent it after `sends`.
+    /// The client tab of note `id`, if it [reaches](Sent::reaches) the grant
+    /// that has what was sent after `sends`.
     pub(crate) fn sent_on(&self, id: &str, sends: u64) -> Option<&str> {
         self.items
             .iter()
-            .find(|e| e.note.note == id && e.sent > sends)
+            .find(|e| e.note.note == id && e.sent.reaches(sends))
             .map(|e| e.note.tab.as_str())
     }
 
@@ -460,7 +482,7 @@ impl Notes {
         epoch: u32,
         drafts: bool,
         host: bool,
-        reaches: impl Fn(&str, u64) -> bool,
+        reaches: impl Fn(&str, Sent) -> bool,
     ) -> Vec<Note> {
         self.at(epoch);
         self.items
@@ -475,12 +497,12 @@ impl Notes {
     /// Old readers have no way to detect a later edit. Lock before returning
     /// the text, under the same mutex as the list snapshot.
     /// `reaches` tells which notes the reader gets, by their client tab and
-    /// when they were sent ([`Entry::sent`]).
+    /// whom they were sent to.
     pub(crate) fn deliver_legacy(
         &mut self,
         epoch: u32,
         conn: u64,
-        reaches: impl Fn(&str, u64) -> bool,
+        reaches: impl Fn(&str, Sent) -> bool,
     ) -> Vec<String> {
         self.at(epoch);
         self.items
@@ -542,7 +564,7 @@ impl Notes {
     /// The person sent note `id` once more, by an edit, a reply or a reopen.
     fn sent_again(&mut self, epoch: u32, id: &str) -> Result<(), ErrorBody> {
         let sends = self.sends + 1;
-        self.entry(epoch, id)?.sent = sends;
+        self.entry(epoch, id)?.sent.at = sends;
         self.sends = sends;
         Ok(())
     }

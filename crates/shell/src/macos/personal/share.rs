@@ -145,7 +145,6 @@ impl Relay {
             if let Err(error) = self.serve((tab, command), &mut commands).await {
                 self.send(&page, ShareReply::Failed(explain(error))).await;
             }
-            self.tell(Reply::Unlent).await;
         }
     }
 
@@ -163,14 +162,16 @@ impl Relay {
         let grant = owner.browser().create_lent_workspace().await?;
         self.tell(Reply::Lent(grant.workspace.clone())).await;
         let context = self.context.clone();
-        match TabHost::connect(context, &endpoint.socket, &grant.host_token).await {
+        let done = match TabHost::connect(context, &endpoint.socket, &grant.host_token).await {
             Ok(host) => self.host(endpoint, &grant, host, first, commands).await,
             Err(error) => {
                 // No host's connection was there to end it with.
                 let _ = owner.browser().end_session(&grant.workspace).await;
                 Err(error)
             }
-        }
+        };
+        self.tell(Reply::Unlent(grant.workspace)).await;
+        done
     }
 
     async fn host(
@@ -306,7 +307,8 @@ impl Control<'_> {
         self.pages.serve(page).await?;
         self.pages.annotate(page);
         self.heard(&[service_tab(page)]).await?;
-        self.relay.tell(Reply::Noted(Tab(page.0.clone()))).await;
+        let noted = Reply::Noted(Tab(page.0.clone()), self.workspace.to_owned());
+        self.relay.tell(noted).await;
         let _ = answer.send(self.workspace.to_owned());
         Ok(())
     }
@@ -377,15 +379,15 @@ impl Control<'_> {
             return Ok(());
         }
         let tab = service_tab(page);
-        // First, so that no load starts between the two.
-        self.pages.hold(page, true);
+        // First, so that no load starts between the two. The notes may hold
+        // it, and then this fails.
+        let had = self.pages.hold(page, true);
         let browser = self.client.browser();
         let done = if hold {
             browser.take_over(&tab).await
         } else {
             browser.hand_back(&tab).await
         };
-        let had = self.held.contains(page);
         self.pages.hold(page, if done.is_ok() { hold } else { had });
         done?;
         if hold {
@@ -416,6 +418,7 @@ impl Control<'_> {
                     }
                 }
                 self.claims().await?;
+                self.lost_holds().await;
             }
             // The person's notes hold the tab too, on their own connection.
             Event::TakenOver { tab } => self.taken(tab, true),
@@ -434,7 +437,22 @@ impl Control<'_> {
 
     fn taken(&self, tab: String, held: bool) {
         if let Some(page) = self.pages.page(&Tab(tab)) {
-            self.pages.hold(&page, held);
+            self.pages.hold(&page, held || self.held.contains(&page));
+        }
+    }
+
+    /// Finds out which tabs the person's notes hold, when it was not heard:
+    /// the service lets nobody else take those.
+    async fn lost_holds(&mut self) {
+        for page in self.pages.noted() {
+            if !self.held.contains(&page) {
+                let tab = service_tab(&page);
+                let free = self.client.browser().take_over(&tab).await.is_ok();
+                if free {
+                    let _ = self.client.browser().hand_back(&tab).await;
+                }
+                self.pages.hold(&page, !free);
+            }
         }
     }
 

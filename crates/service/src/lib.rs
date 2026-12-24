@@ -5887,9 +5887,9 @@ impl Service {
                     Access::Tab { share, .. } => Some(share),
                     _ => None,
                 };
-                let reaches = |tab: &str, sent: u64| {
+                let reaches = |tab: &str, sent: notes::Sent| {
                     share.is_none_or(|share| {
-                        sent > share.notes_after && lock(&entry.tabs).within(share, tab)
+                        sent.reaches(share.notes_after) && lock(&entry.tabs).within(share, tab)
                     })
                 };
                 let mut store = lock(&entry.notes);

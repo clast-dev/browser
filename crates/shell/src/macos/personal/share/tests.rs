@@ -619,6 +619,48 @@ async fn a_note_stays_private_until_the_person_hands_it_over() {
 }
 
 #[tokio::test]
+async fn notes_handed_over_with_a_code_go_to_no_other_agent_of_the_tab() {
+    let mut f = Fixture::start().await;
+    let shared = f.open().await;
+    let (mut first, _) = f.claim(&shared).await;
+    let popup = f.follow_link(&shared).await;
+    f.state(|state| state.pages.contains_key(&popup)).await;
+    let page = TabId(popup.0.clone());
+    let context = f.personal.context_for(&page).unwrap().clone();
+    let form = url::Url::from_file_path(f.dir.path().join("page.html")).unwrap();
+    context.navigate(&page, form.as_str()).await.unwrap();
+    let mut notes = Notes::on(&mut f, &popup).await;
+    notes.write("For the second").await;
+
+    f.run(&popup, Command::Copy { notes: true });
+    let code = f
+        .reply(|reply| match reply {
+            ShareReply::Copied { code, .. } => Some(code),
+            _ => None,
+        })
+        .await;
+    let mut second = Client::claim_tab(&f.endpoint.socket, &code).await.unwrap();
+    let handed = second.notes().list_notes(false).await.unwrap();
+    assert_eq!(handed.len(), 1);
+    first.snapshot(&notes.tab).await.unwrap();
+    assert_eq!(first.notes().list_notes(true).await.unwrap(), []);
+
+    // What the person sends goes to both.
+    notes.write("For both").await;
+    notes.act(NotesAction::Send(notes.tab.clone()));
+    let sent = |frame: &Frame| {
+        let open = |note: &&clast_browser_sdk::Note| note.status == NoteStatus::Open;
+        frame.notes().items().iter().filter(open).count() == 2
+    };
+    notes.see(sent).await;
+    let listed = first.notes().list_notes(false).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].text, "For both");
+    assert_eq!(second.notes().list_notes(false).await.unwrap().len(), 2);
+    f.personal.shutdown().await;
+}
+
+#[tokio::test]
 async fn notes_outlive_the_tab_that_opened_theirs_and_a_closed_watch() {
     let mut f = Fixture::start().await;
     let shared = f.open().await;
@@ -755,6 +797,22 @@ async fn a_load_that_waited_its_turn_does_not_start_once_the_person_has_the_page
     let refused = third.await.unwrap();
     assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
     f.titled(&shared, "own").await;
+    f.run(&shared, Command::Hold(false));
+    f.state(|state| !state.pages[&shared].held).await;
+
+    // Nor once its agent lost the tab, which stays there for its notes.
+    let _notes = Notes::on(&mut f, &shared).await;
+    let fourth = go("fourth");
+    let mut stream = request("fourth").await;
+    let fifth = go("fifth");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    f.run(&shared, Command::Stop);
+    f.ended().await;
+    answer(&mut stream, "fourth").await;
+    assert!(fourth.await.unwrap().is_err() && fifth.await.unwrap().is_err());
+    let late = tokio::time::timeout(Duration::from_secs(1), request("fifth")).await;
+    assert!(late.is_err(), "the page does not load it");
+    f.titled(&shared, "fourth").await;
     f.personal.shutdown().await;
 }
 
@@ -862,6 +920,10 @@ async fn a_dialog_while_the_person_annotates_is_not_left_to_the_agent() {
     let (_agent, _) = f.claim(&shared).await;
     let mut notes = Notes::on(&mut f, &shared).await;
     notes.pick().await;
+    // The notes have the tab. Taking it for more than that changes nothing.
+    f.run(&shared, Command::Hold(true));
+    f.reply(|reply| matches!(reply, ShareReply::Failed(_)).then_some(()))
+        .await;
     let page = TabId(shared.0.clone());
     let context = f.personal.context_for(&page).unwrap().clone();
     let resized = context.set_view(&page, [500.0, 400.0], 1.0);

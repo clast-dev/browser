@@ -37,10 +37,10 @@ pub(super) enum Reply {
     /// The workspace of the shared and annotated tabs, which is no session
     /// to list.
     Lent(String),
-    /// The workspace keeps the notes on this tab.
-    Noted(Tab),
-    /// That workspace ended, and the notes in it.
-    Unlent,
+    /// The workspace of this id keeps the notes on the tab.
+    Noted(Tab, String),
+    /// The workspace of this id ended, and the notes in it.
+    Unlent(String),
     /// What to say of a dialog the shown tab's agent has yet to answer.
     DialogWaits(Arc<FrameSlot>, Option<String>),
 }
@@ -76,7 +76,7 @@ pub(super) fn start(
                 () = browser.pages_changed() => if browser.exited() {
                     None
                 } else {
-                    let closed = sync(browser, &mut loads, &updates).await;
+                    let closed = sync(browser, &mut loads, &updates).await.unwrap_or_default();
                     if stream.as_ref().is_some_and(|(shown, _)| closed.contains(shown)) {
                         stream = None;
                     }
@@ -140,7 +140,15 @@ pub(super) fn start(
                 Request::Share(tab, command) => {
                     // A tab its page opened before the code is known then.
                     if matches!(command, ShareCommand::Copy { .. }) {
-                        let closed = sync(browser, &mut loads, &updates).await;
+                        let Some(closed) = sync(browser, &mut loads, &updates).await else {
+                            // One that is not known yet could end up in
+                            // reach of the code.
+                            let failed = "Chromium did not list its tabs. Try again.";
+                            let failed = ShareReply::Failed(failed.into());
+                            let failed = Reply::Share(tab, failed);
+                            let _ = updates.send(Update::Personal(failed)).await;
+                            continue;
+                        };
                         if stream
                             .as_ref()
                             .is_some_and(|(shown, _)| closed.contains(shown))
@@ -194,17 +202,17 @@ pub(super) fn start(
 }
 
 /// Reads which tabs pages opened and closed, tells the window, and answers
-/// the closed ones.
+/// the closed ones, or `None` if Chromium does not say.
 async fn sync(
     browser: &mut Personal,
     loads: &mut std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
     updates: &mpsc::Sender<Update>,
-) -> Vec<Tab> {
+) -> Option<Vec<Tab>> {
     let (opened, closed) = match browser.sync_pages().await {
         Ok(changed) => changed,
         Err(error) => {
             let _ = updates.send(Update::Personal(Reply::Failed(error))).await;
-            return Vec::new();
+            return None;
         }
     };
     for id in opened {
@@ -220,7 +228,7 @@ async fn sync(
         let gone = Reply::Closed(tab.clone());
         let _ = updates.send(Update::Personal(gone)).await;
     }
-    closed
+    Some(closed)
 }
 
 // Loads may wait on the network. The window must still be able to switch
@@ -277,8 +285,9 @@ pub(super) struct Ui {
     shares: std::collections::HashMap<Tab, Shared>,
     /// The workspaces of these tabs, which are no sessions to list.
     pub(super) workspaces: std::collections::HashSet<String>,
-    /// The tabs the person annotated, which the service knows for their
-    /// notes.
+    /// The one of them that the tabs are in now.
+    lent: Option<String>,
+    /// The tabs the person annotated, which that one knows for their notes.
     pub(super) noted: std::collections::HashSet<Tab>,
     /// The tab the paste notice is about.
     pub(super) share_notice: Option<Tab>,
@@ -331,6 +340,7 @@ impl Ui {
             opening: false,
             shares: Default::default(),
             workspaces: Default::default(),
+            lent: None,
             noted: Default::default(),
             share_notice: None,
             _events: events,
@@ -596,12 +606,22 @@ impl Shell {
             }
             Reply::Share(tab, reply) => self.personal_share(tab, reply, cx),
             Reply::Lent(id) => {
-                self.personal.workspaces.insert(id);
+                self.personal.workspaces.insert(id.clone());
+                self.personal.lent = Some(id);
+                self.personal.noted.clear();
             }
-            Reply::Noted(tab) => {
-                self.personal.noted.insert(tab);
+            // Of an earlier Chromium, whose relay still ends, neither counts.
+            Reply::Noted(tab, id) => {
+                if self.personal.lent == Some(id) {
+                    self.personal.noted.insert(tab);
+                }
             }
-            Reply::Unlent => self.personal.noted.clear(),
+            Reply::Unlent(id) => {
+                if self.personal.lent == Some(id) {
+                    self.personal.lent = None;
+                    self.personal.noted.clear();
+                }
+            }
             Reply::DialogWaits(slot, message) => {
                 let shown = self
                     .watching
@@ -1234,8 +1254,16 @@ mod tests {
 
             // Only the annotated tab has its notes again when it comes back,
             // also when the workspace before this one is only ending now.
-            shell.personal_reply(Reply::Unlent, window, cx);
-            shell.personal_reply(Reply::Noted(tab.clone()), window, cx);
+            let noted = |id: &str| Reply::Noted(tab.clone(), id.into());
+            for reply in [
+                Reply::Lent("old".into()),
+                noted("old"),
+                Reply::Lent("new".into()),
+                noted("new"),
+                Reply::Unlent("old".into()),
+            ] {
+                shell.personal_reply(reply, window, cx);
+            }
             shell.select_personal(other, window, cx);
             assert!(!shell.annotating_watched());
             assert_eq!(annotated(), []);
@@ -1258,7 +1286,8 @@ mod tests {
             assert!(!shell.takes_notes());
 
             // The workspace ended, and the notes with it.
-            shell.personal_reply(Reply::Unlent, window, cx);
+            shell.personal_reply(Reply::Unlent("new".into()), window, cx);
+            shell.personal_reply(noted("old"), window, cx);
             shell.select_personal(tab, window, cx);
             assert_eq!(annotated(), []);
         });

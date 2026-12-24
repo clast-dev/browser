@@ -75,8 +75,8 @@ const REPLY_MARGIN: Duration = Duration::from_millis(500);
 /// answers it, not the page.
 const READ_WITHIN: Duration = Duration::from_secs(2);
 
-/// How long a page may take to drop the picker and the note markers.
-const CLEAR_WITHIN: Duration = Duration::from_millis(500);
+/// How long the pages may take to drop the picker and the note markers.
+const CLEAR_WITHIN: Duration = Duration::from_secs(2);
 
 /// The host of the workspace of the person's tabs.
 pub struct TabHost {
@@ -111,12 +111,23 @@ struct Page {
     /// The person took it over, or annotates it.
     held: bool,
     /// They pick an element, as far as the service knows.
-    picking: bool,
+    picking: Pick,
+    /// How many agents lost it. What one of them asked for does not start.
+    lost: u64,
     info: Option<TabInfo>,
     dialog: Option<u64>,
     /// How many dialogs it was told of.
     dialogs: u64,
     upload: Option<Upload>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Pick {
+    #[default]
+    None,
+    /// The page has no picker yet.
+    Starting,
+    Running,
 }
 
 struct Upload {
@@ -146,6 +157,31 @@ fn is_web(url: &str) -> bool {
     let scheme = url.split_once(':').map(|(scheme, _)| scheme);
     let web = |s: &str| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https");
     scheme.is_some_and(web) || url == "about:blank"
+}
+
+/// Whether only an agent asks for `call`, and it changes the page. The
+/// person's notes run on this host too.
+fn acts(call: &HostOp) -> bool {
+    matches!(
+        call,
+        HostOp::CloseTab
+            | HostOp::Navigate { .. }
+            | HostOp::SetViewport { .. }
+            | HostOp::Back
+            | HostOp::Forward
+            | HostOp::Reload
+            | HostOp::Click { .. }
+            | HostOp::Type { .. }
+            | HostOp::Press { .. }
+            | HostOp::KeyDown { .. }
+            | HostOp::KeyUp { .. }
+            | HostOp::Fill { .. }
+            | HostOp::SelectOption { .. }
+            | HostOp::Paste { .. }
+            | HostOp::Upload { .. }
+            | HostOp::AnswerDialog { .. }
+            | HostOp::Mouse { .. }
+    )
 }
 
 fn unknown(tab: &str) -> EngineError {
@@ -189,13 +225,13 @@ impl TabHost {
         let shared = self.shared.clone();
         let mut wake = shared.delivery.lock().await.resubscribe();
         // A tab's calls run in the order they came.
-        let mut queues = HashMap::<String, VecDeque<HostCall>>::new();
+        let mut queues = HashMap::<String, VecDeque<(HostCall, u64)>>::new();
         let mut running = JoinSet::new();
-        let start = |running: &mut JoinSet<_>, call: HostCall, queued: bool| {
+        let start = |running: &mut JoinSet<_>, (call, lost): (HostCall, u64), queued: bool| {
             let shared = shared.clone();
             running.spawn(async move {
                 let tab = queued.then(|| call.tab.clone());
-                (tab, shared.answer(call).await)
+                (tab, shared.answer(call, lost).await)
             });
         };
         shared.flush().await?;
@@ -203,15 +239,18 @@ impl TabHost {
             tokio::select! {
                 call = self.calls.next_call() => {
                     let Some(call) = call? else { return Ok(()) };
+                    let page = shared.page(&call.tab);
+                    let lost = page.and_then(|page| shared.with(&page, |known| known.lost));
+                    let lost = lost.unwrap_or_default();
                     // A stop, and the traffic read that goes with it, must
                     // not wait for the load they are about.
                     if matches!(call.call, HostOp::Stop | HostOp::TrafficPoint) {
-                        start(&mut running, call, false);
+                        start(&mut running, (call, lost), false);
                     } else if let Some(queue) = queues.get_mut(&call.tab) {
-                        queue.push_back(call);
+                        queue.push_back((call, lost));
                     } else {
                         queues.insert(call.tab.clone(), VecDeque::new());
-                        start(&mut running, call, true);
+                        start(&mut running, (call, lost), true);
                     }
                 }
                 heard = wake.recv() => match heard {
@@ -281,8 +320,8 @@ impl Pages {
         let mut events = self.0.delivery.lock().await;
         self.0.drain(&mut events).await?;
         let listed = self.0.context.0.list_tabs().await.map_err(engine_error)?;
-        let open = listed.into_iter().map(|(page, _)| page);
-        self.0.leave_out(open.filter(|page| !self.0.serves(page)));
+        self.0
+            .leave_out_of(listed.into_iter().map(|(page, _)| page));
         Ok(Settled {
             shared: &self.0,
             _events: events,
@@ -315,7 +354,7 @@ impl Pages {
     /// The share of `shared` is over.
     pub fn unshare(&self, shared: &TabId) {
         for known in locked(&self.0.pages).values_mut() {
-            known.reach.remove(shared);
+            known.lost += u64::from(known.reach.remove(shared));
         }
     }
 
@@ -334,9 +373,18 @@ impl Pages {
     }
 
     /// The person takes `page`, or has given it back: from now on no agent's
-    /// load starts in it, also one that waits for its turn.
-    pub fn hold(&self, page: &TabId, held: bool) {
-        self.0.with(page, |known| known.held = held);
+    /// load starts in it, also one that waits for its turn. Returns whether
+    /// they had it before.
+    pub fn hold(&self, page: &TabId, held: bool) -> bool {
+        let hold = |known: &mut Page| std::mem::replace(&mut known.held, held);
+        self.0.with(page, hold) == Some(true)
+    }
+
+    /// The tabs the person annotated.
+    pub fn noted(&self) -> Vec<TabId> {
+        let pages = locked(&self.0.pages);
+        let noted = pages.iter().filter(|(_, known)| known.noted);
+        noted.map(|(page, _)| page.clone()).collect()
     }
 
     /// Says which shared tabs an agent has. It answers the dialogs of the
@@ -356,6 +404,21 @@ impl Pages {
     /// Lets go of every tab, once nothing runs.
     pub async fn release(&self) {
         self.agents_have(HashSet::new()).await;
+        // What the notes put there goes, as the tabs may stay open.
+        let mut clearing = JoinSet::new();
+        for page in self.noted() {
+            let shared = self.0.clone();
+            clearing.spawn(async move {
+                let context = &shared.context.0;
+                let (cancelled, cleared) = tokio::join!(
+                    context.pick_cancel(&page),
+                    context.set_markers(&page, None, &[])
+                );
+                drop((cancelled, cleared));
+            });
+        }
+        let cleared = async { while clearing.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(CLEAR_WITHIN, cleared).await;
         let served: Vec<TabId> = locked(&self.0.pages).keys().cloned().collect();
         for page in &served {
             let _ = self.0.let_go(page).await;
@@ -397,8 +460,10 @@ impl Shared {
         locked(&self.pages).contains_key(page)
     }
 
-    fn leave_out(&self, pages: impl IntoIterator<Item = TabId>) {
-        locked(&self.others).extend(pages);
+    /// No code reaches those of the `open` tabs that are not served.
+    fn leave_out_of(&self, open: impl Iterator<Item = TabId>) {
+        let out = open.filter(|page| !self.serves(page)).collect();
+        *locked(&self.others) = out;
     }
 
     fn page(&self, tab: &str) -> Option<TabId> {
@@ -458,11 +523,17 @@ impl Shared {
 
     async fn relay(&self, TabEvent { tab: page, kind }: TabEvent) -> Result<()> {
         if !self.serves(&page) {
-            if matches!(kind, TabEventKind::Opened) {
-                self.adopt(&page).await?;
-                if !self.serves(&page) {
-                    self.leave_out([page]);
+            match kind {
+                TabEventKind::Opened => {
+                    self.adopt(&page).await?;
+                    if !self.serves(&page) {
+                        locked(&self.others).insert(page);
+                    }
                 }
+                TabEventKind::Closed => {
+                    locked(&self.others).remove(&page);
+                }
+                _ => {}
             }
             return Ok(());
         }
@@ -499,7 +570,7 @@ impl Shared {
                 anchor,
             } => {
                 self.tell(&page).await?;
-                self.with(&page, |known| known.picking = false);
+                self.with(&page, |known| known.picking = Pick::None);
                 let picked = HostEvent::Picked {
                     r#ref,
                     bounds: Bounds {
@@ -514,7 +585,7 @@ impl Shared {
                 self.sender.event(&tab, picked).await
             }
             TabEventKind::PickCancelled => {
-                self.with(&page, |known| known.picking = false);
+                self.with(&page, |known| known.picking = Pick::None);
                 self.sender.event(&tab, HostEvent::PickCancelled).await
             }
             TabEventKind::NoteAnchorLost => {
@@ -560,9 +631,9 @@ impl Shared {
             if open.contains(page) {
                 self.tell(page).await?;
                 // How the pick ended is lost. The person can pick again.
-                let picking = self.with(page, |known| known.picking) == Some(true);
+                let picking = self.with(page, |known| known.picking) == Some(Pick::Running);
                 if picking && !matches!(self.context.0.picking(page).await, Ok(true)) {
-                    self.with(page, |known| known.picking = false);
+                    self.with(page, |known| known.picking = Pick::None);
                     let cancelled = HostEvent::PickCancelled;
                     self.sender.event(&name(page), cancelled).await?;
                 }
@@ -582,23 +653,15 @@ impl Shared {
                 break;
             }
         }
-        self.leave_out(new.into_iter().cloned());
+        self.leave_out_of(open.into_iter());
         Ok(())
     }
 
-    /// The service forgets `page`. What an agent held in it is released, and
-    /// what the notes put there goes.
+    /// The service forgets `page`. What an agent held in it is released.
     async fn let_go(&self, page: &TabId) -> Result<()> {
         let _ = self.release_pointer(page).await;
         let _ = self.context.0.release_keys(page).await;
-        if self.with(page, |known| known.noted) == Some(true) {
-            let clear = async {
-                let _ = self.context.0.pick_cancel(page).await;
-                let _ = self.context.0.set_markers(page, None, &[]).await;
-            };
-            let _ = tokio::time::timeout(CLEAR_WITHIN, clear).await;
-        }
-        self.leave_out([page.clone()]);
+        locked(&self.others).insert(page.clone());
         self.closed(page).await
     }
 
@@ -653,7 +716,8 @@ impl Shared {
         Ok(())
     }
 
-    async fn answer(self: Arc<Self>, call: HostCall) -> Result<()> {
+    /// `lost` is what [`Page::lost`] was when `call` came.
+    async fn answer(self: Arc<Self>, call: HostCall, lost: u64) -> Result<()> {
         // The service forgot the call; it hears of what follows by event.
         if call.expired() {
             return Ok(());
@@ -669,14 +733,29 @@ impl Shared {
         // start either.
         let (shared, tab) = (self.clone(), page.clone());
         let free = move || {
-            let held = tab.as_ref().and_then(|page| shared.with(page, |p| p.held));
-            if held.unwrap_or_default() {
-                let refused = "a person took over this tab";
-                return Err(EngineError::UnderHumanControl(refused.into()));
+            let Some(page) = &tab else { return Ok(()) };
+            match shared.with(page, |known| {
+                (known.held, known.lost != lost || known.reach.is_empty())
+            }) {
+                Some((true, _)) => {
+                    let refused = "a person took over this tab";
+                    Err(EngineError::UnderHumanControl(refused.into()))
+                }
+                // Its agent lost the tab, which may stay served for its
+                // notes or for another agent.
+                Some((_, true)) | None => {
+                    let refused = "the tab is not shared any more";
+                    Err(EngineError::Engine(refused.into()))
+                }
+                Some((false, false)) => Ok(()),
             }
-            Ok(())
         };
-        let ran = checking_start(free, self.run(&call, page.as_ref()));
+        let ran = async {
+            if acts(&call.call) {
+                free()?;
+            }
+            checking_start(free.clone(), self.run(&call, page.as_ref())).await
+        };
         let ran = tokio::time::timeout(left, ran).await;
         let result = ran.unwrap_or_else(|_| {
             let late = "Chromium did not finish within the call's time";
@@ -980,11 +1059,13 @@ impl Shared {
             }
             HostOp::PickStart => {
                 // First: the pick may end before this call does.
-                self.with(page, |known| known.picking = true);
+                self.with(page, |known| known.picking = Pick::Starting);
                 let started = ctx.pick_start(page).await;
-                if started.is_err() {
-                    self.with(page, |known| known.picking = false);
-                }
+                self.with(page, |known| match started {
+                    Err(_) => known.picking = Pick::None,
+                    Ok(()) if known.picking == Pick::Starting => known.picking = Pick::Running,
+                    Ok(()) => {}
+                });
                 started.map(|()| HostResult::Done)?
             }
             HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,

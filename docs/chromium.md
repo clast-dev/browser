@@ -44,8 +44,8 @@ point. Both follow when you resize the window or move it to another display,
 once no mouse button is down. Frames are at most 3840 pixels on their longer
 side, so a larger page area is scaled up from that.
 You can **Annotate** a page as in a WebKit tab. WebKit sign-ins, saved login
-tools and the Web Inspector stay with WebKit. Use **Back to WebKit** to leave a Chromium tab running. Close it
-with ⌘W. Personal Chromium tabs dismiss JavaScript dialogs automatically. A
+tools and the Web Inspector stay with WebKit. Use **Back to WebKit** to leave a
+Chromium tab running. Close it with ⌘W. Personal Chromium tabs dismiss JavaScript dialogs automatically. A
 confirmation or prompt gets Cancel, so sites that require OK may need WebKit.
 
 ### When the service reaches a personal tab
@@ -58,7 +58,8 @@ size, its form input and its sign-ins.
 
 - Annotating gives no agent access. Your notes stay on this Mac until you
   choose **Send** while an agent has the tab, or hand the tab over with **Copy
-  for Agent** in the Notes panel. A closed tab's notes move to **Other tabs**.
+  for Agent** in the Notes panel. **Send** reaches every agent that has the
+  tab, a code only the agent that claims it. A closed tab's notes move to **Other tabs**.
   All go once the last tab that you shared or annotated closes, or the app or
   the service quits.
 - The agent that claims the code reaches this tab and the tabs its pages
@@ -68,8 +69,8 @@ size, its form input and its sign-ins.
   service then forgets the tab, unless it has notes.
 - While an agent has the tab, the line above the page says so, and it answers
   the page's dialogs. **Take control** dismisses an open one. The menu of a tab
-  that the shared one opened has **Take control** and **Stop Sharing** too.
-  The agent waits while you annotate the tab.
+  that the shared one opened has **Take control** and **Stop Sharing** too. The
+  agent waits while you annotate the tab.
 - The agent cannot open tabs in your profile on its own or change the page's
   size. It can go to `http` and `https` addresses only, as you can from the
   address field, so files and Chromium's own settings pages stay out of reach.
