@@ -118,6 +118,18 @@ fn a_bad_file_or_variable_refuses_the_start_naming_the_key() {
         "{stderr}"
     );
 
+    for (name, text) in [
+        ("CLAST_BROWSER_MAX_SESSIONS", "0"),
+        ("CLAST_BROWSER_MAX_MEMORY", "4GB"),
+    ] {
+        let (code, stderr) = start(dir.path(), &[(name, text)]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(
+            stderr.starts_with(&format!("config_invalid: {name}: wants a")),
+            "{stderr}"
+        );
+    }
+
     // A good file gets past the settings: the daemon listens, even with no
     // Chromium, which it only needs for a call (#924).
     let socket = dir.path().join("browser.sock");

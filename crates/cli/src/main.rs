@@ -70,6 +70,8 @@
 //! clast-browser install-service          # launchd/systemd start the service on first connection
 //! clast-browser uninstall-service        # removes those units, keeps the state dir
 //! clast-browser sessions list            # one line per workspace, see below
+//! clast-browser sessions waiting         # who waits for a session, first to
+//!     # last: since when (Unix milliseconds) and why
 //! clast-browser sessions tabs ID         # one line per open tab, see below
 //! clast-browser sessions end ID          # ends it after 10 s, unless cancelled
 //! clast-browser sessions end ID --delete-space  # a project's own space, with
@@ -121,7 +123,9 @@
 //! project's own space there instead of the window. With
 //! `CLAST_BROWSER_UNATTENDED=1` it never joins or prompts: it acts only in a
 //! private test workspace, the one `CLAST_BROWSER_TOKEN` names or else the
-//! harness session's own, and fails at once otherwise (#610).
+//! harness session's own, and fails at once otherwise (#610). At the
+//! service's limit of sessions or memory it waits as long as
+//! `CLAST_BROWSER_SESSION_WAIT` says (`5m`), else fails at once (#628).
 //! `workspace` and `config` need neither. Paths come
 //! from `clast_browser_sdk::Endpoint`.
 //!
@@ -172,7 +176,7 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] [--since start|BASELINE] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | accessibility TAB [--json] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF | --full-page] | trace TAB start|stop | record TAB start|stop | compare-screenshots BEFORE AFTER [--diff FILE] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | run-page-script TAB SOURCE [--timeout-ms N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | test-setup TAB [add JSON|- | remove ID | clear] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] [--since start|BASELINE] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | accessibility TAB [--json] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF | --full-page] | trace TAB start|stop | record TAB start|stop | compare-screenshots BEFORE AFTER [--diff FILE] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | run-page-script TAB SOURCE [--timeout-ms N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | test-setup TAB [add JSON|- | remove ID | clear] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions waiting | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -371,7 +375,7 @@ fn valid(args: &[&str]) -> bool {
             | ["config", "set", _, _]
             | ["install-service"]
             | ["uninstall-service"]
-            | ["sessions", "list"]
+            | ["sessions", "list" | "waiting"]
             | ["sessions", "tabs", _]
             | ["stats"]
             | ["accessibility", _]
@@ -867,7 +871,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 token: None,
                 ..endpoint
             };
-            let token = fresh.unattended_token(None, engine).await?;
+            let token = unattended_token(&fresh, None, engine).await?;
             println!("export CLAST_BROWSER_TOKEN={token}");
             return Ok(());
         }
@@ -916,7 +920,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         let env = std::env::var("CLAST_BROWSER_ENGINE").ok();
         let engine =
             clast_browser_sdk::unattended_engine(None, env.as_deref()).map_err(Error::Protocol)?;
-        Some(endpoint.unattended_token(key.as_deref(), engine).await?)
+        Some(unattended_token(&endpoint, key.as_deref(), engine).await?)
     } else {
         None
     };
@@ -1320,6 +1324,41 @@ async fn receipt(
     )))
 }
 
+/// The private test workspace's token. While it waits in line (#628), says
+/// on standard error who waits and why.
+async fn unattended_token(
+    endpoint: &Endpoint,
+    key: Option<&str>,
+    engine: Option<WorkspaceEngine>,
+) -> Result<String, Error> {
+    let mut token = std::pin::pin!(endpoint.unattended_token(key, engine));
+    let mut said = String::new();
+    loop {
+        let look = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            endpoint.waiting_sessions().await.unwrap_or_default()
+        };
+        tokio::select! {
+            token = &mut token => return token,
+            waiting = look => {
+                let Some(first) = waiting.first().filter(|w| !w.reason.is_empty()) else {
+                    continue;
+                };
+                // Said again for another reason, not for each new figure.
+                let reason = first.reason.replace(|c: char| c.is_ascii_digit(), "");
+                if reason != said {
+                    eprintln!(
+                        "clast-browser: waiting for a session; requests in line: {}, the first held back by {}",
+                        waiting.len(),
+                        first.reason
+                    );
+                    said = reason;
+                }
+            }
+        }
+    }
+}
+
 /// Session commands use the owner token.
 async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
     match args {
@@ -1332,6 +1371,11 @@ async fn sessions(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
                     t.title.marked().escape_debug(),
                     if t.crashed { "\tcrashed" } else { "" }
                 );
+            }
+        }
+        ["sessions", "waiting"] => {
+            for w in endpoint.waiting_sessions().await? {
+                println!("{}\t{}", w.since_ms, w.reason);
             }
         }
         ["sessions", "end", id] => endpoint.end_session(id).await?,

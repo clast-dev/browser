@@ -5,7 +5,8 @@
 use crate::{
     Client, DevServerProject, DriveInput, Error, ErrorBody, ErrorCode, GrantEntry, HistoryEntry,
     JoinGrant, JoinRole, JoinScope, Op, Popup, ProfileHost, Reply, Result, Screenshot, SessionInfo,
-    Stats, StreamTransport, Tab, TabSummary, Watch, WatchedDialogState, settings, unexpected,
+    Stats, StreamTransport, Tab, TabSummary, WaitingSession, Watch, WatchedDialogState, settings,
+    unexpected,
 };
 
 /// A code to hand to an agent, with its expiry in Unix milliseconds.
@@ -157,6 +158,16 @@ impl Browser<'_> {
     pub async fn list_sessions(self) -> Result<Vec<SessionInfo>> {
         match self.0.request(Op::ListSessions).await? {
             Reply::Sessions { sessions } => Ok(sessions),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: the requests for a workspace that wait in line
+    /// ([`WorkspaceOptions::wait_for_room`](crate::WorkspaceOptions::wait_for_room)),
+    /// the first one first, and why.
+    pub async fn waiting_sessions(self) -> Result<Vec<WaitingSession>> {
+        match self.0.request(Op::ListWaiting).await? {
+            Reply::Waiting { waiting } => Ok(waiting),
             other => Err(unexpected(other)),
         }
     }

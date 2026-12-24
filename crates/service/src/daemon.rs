@@ -10,7 +10,7 @@
 //! call downloads again.
 //!
 //! ```text
-//! clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH[@SCALE]] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME]
+//! clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH[@SCALE]] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--max-sessions N] [--max-memory BYTES]
 //! clast-browser serve --install [--cache-dir DIR]
 //! clast-browser serve --update MANIFEST-URL [--cache-dir DIR]
 //! ```
@@ -44,6 +44,11 @@
 //! Opening or reloading a tab past it unloads the workspace's least recently
 //! used idle tab first, and fails with `over_budget` when every loaded tab
 //! is in use.
+//! `--max-sessions` refuses a new session while that many run, and
+//! `--max-memory` while the service and its browsers use that much (both
+//! default `off`; `CLAST_BROWSER_MAX_SESSIONS`, `CLAST_BROWSER_MAX_MEMORY`),
+//! or keeps it in line if it asks to wait. They have no key in
+//! `settings.toml`. See `admission.rs`.
 //! `--engine-sleep-after` stops Chromium once no tab of any workspace has
 //! been loaded for that long (default `2m`, `off` never) and no call is
 //! running. A touched tab never unloads by `--unload-idle-after`, so it keeps
@@ -91,11 +96,12 @@ use std::sync::Arc;
 
 use crate::activation::{self, Inherited};
 use crate::screen::{Viewport, headless_viewport};
-use crate::{Config, Installer, Service, SessionBrowsers};
+use crate::{Config, Installer, Service, SessionBrowsers, SessionLimits};
 use clast_browser_engine::{DynEngine, EngineError};
 use clast_browser_engine_chromium::{
     CALL_TIMEOUT, CAPABILITIES, Chromium, HeldChrome, LaunchOptions, NAME, UpdateOutcome,
-    default_cache_dir, hold_chrome, hold_chrome_at, hold_chrome_reporting, update_chrome,
+    default_cache_dir, hold_chrome, hold_chrome_at, hold_chrome_reporting, process_memory,
+    update_chrome,
 };
 use clast_browser_os::files::{self, Private as _};
 use clast_browser_os::local;
@@ -157,6 +163,7 @@ struct Args {
     cache_dir: PathBuf,
     window_size: Option<Viewport>,
     settings: Settings,
+    limits: SessionLimits,
 }
 
 /// The service's worker thread stack. Debug builds give every awaited future
@@ -170,7 +177,7 @@ const WORKER_STACK: usize = if cfg!(debug_assertions) {
     2 << 20
 };
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH[@SCALE]] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off]
+const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH[@SCALE]] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off] [--max-sessions N] [--max-memory BYTES]
        clast-browser serve --install [--cache-dir DIR]
        clast-browser serve --update MANIFEST-URL [--cache-dir DIR]";
 
@@ -242,6 +249,37 @@ fn resolve_settings(
     Ok(out)
 }
 
+/// `--max-sessions` and `--max-memory` (#628), each from its flag, else its
+/// variable, else off.
+fn session_limits(
+    max_sessions: Option<String>,
+    max_memory: Option<String>,
+) -> Result<SessionLimits, String> {
+    let given = |flag: Option<String>, name: &'static str, env: &'static str| {
+        let env = || Some((env, std::env::var(env).ok().filter(|v| !v.is_empty())?));
+        flag.map(|text| (name, text)).or_else(env)
+    };
+    let mut limits = SessionLimits::default();
+    if let Some((name, text)) = given(max_sessions, "--max-sessions", "CLAST_BROWSER_MAX_SESSIONS")
+    {
+        limits.max_sessions =
+            settings::parse_count(&text).map_err(|e| format!("config_invalid: {name}: {e}"))?;
+    }
+    if let Some((name, text)) = given(max_memory, "--max-memory", "CLAST_BROWSER_MAX_MEMORY")
+        && text != "off"
+    {
+        let bytes = settings::parse_bytes(&text)
+            .map_err(|e| format!("config_invalid: {name}: {e}, or use off"))?;
+        if process_memory(std::process::id()).is_none() {
+            return Err(format!(
+                "config_invalid: {name}: this system does not report how much memory a process uses; use off"
+            ));
+        }
+        limits.max_memory = Some(bytes);
+    }
+    Ok(limits)
+}
+
 /// `1280x720`, or `1280x720@2` for 2 pixels per CSS pixel.
 fn parse_size(s: &std::ffi::OsStr) -> Result<Viewport, String> {
     let text = s.to_string_lossy();
@@ -265,17 +303,23 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
     let mut cache_dir = None;
     let mut window_size = None;
     let mut flags: [Option<String>; Key::ALL.len()] = Default::default();
+    let (mut max_sessions, mut max_memory) = (None, None);
     let mut update = None;
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
-        if let Some(i) = Key::ALL
-            .iter()
-            .position(|key| key.flag().is_some_and(|f| flag == f))
-        {
+        let setting = match flag.to_str() {
+            Some("--max-sessions") => Some(&mut max_sessions),
+            Some("--max-memory") => Some(&mut max_memory),
+            _ => Key::ALL
+                .iter()
+                .position(|key| key.flag().is_some_and(|f| flag == f))
+                .map(|i| &mut flags[i]),
+        };
+        if let Some(setting) = setting {
             let value = args
                 .next()
                 .ok_or_else(|| format!("{flag:?} needs a value"))?;
-            flags[i] = Some(value.to_string_lossy().into_owned());
+            *setting = Some(value.to_string_lossy().into_owned());
             continue;
         }
         let slot = match flag.to_str() {
@@ -317,6 +361,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
     let state_dir = state_dir.ok_or(USAGE)?;
     let window_size = window_size.map(|s| parse_size(s.as_os_str())).transpose()?;
     let settings = resolve_settings(&state_dir, flags)?;
+    let limits = session_limits(max_sessions, max_memory)?;
     Ok(Mode::Serve(Box::new(Args {
         socket,
         state_dir,
@@ -324,6 +369,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
         cache_dir,
         window_size,
         settings,
+        limits,
     })))
 }
 
@@ -546,6 +592,7 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
         launch: Box::new(launch),
         remove: Box::new(remove),
     });
+    service.set_session_limits(args.limits);
     // Firefox workspaces run their host as this same binary.
     if let Ok(exe) = std::env::current_exe() {
         // WebKit workspaces go to the Mac app beside this binary

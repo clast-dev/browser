@@ -47,9 +47,18 @@ pub(crate) struct Launcher {
 /// A running host process. Dropping it ends the process: SIGTERM, then
 /// SIGKILL, and the process is reaped.
 pub(crate) struct HostProcess {
-    _kill: oneshot::Sender<()>,
+    kill: oneshot::Sender<()>,
+    gone: oneshot::Receiver<()>,
     pub(crate) pid: u32,
     pub(crate) browser: Option<u32>,
+}
+
+impl HostProcess {
+    /// Ends the process and waits until it is reaped.
+    pub(crate) async fn end(self) {
+        drop(self.kill);
+        let _ = self.gone.await;
+    }
 }
 
 impl Launcher {
@@ -82,6 +91,7 @@ impl Launcher {
         }
         let output = child.stdout.take().expect("piped");
         let (kill, killed) = oneshot::channel::<()>();
+        let (reaped, gone) = oneshot::channel::<()>();
         let pid = child.id().expect("newly spawned host");
         tokio::spawn(async move {
             tokio::select! {
@@ -89,10 +99,12 @@ impl Launcher {
                 _ = killed => terminate(&mut child).await,
             }
             exited();
+            drop(reaped);
         });
         Ok((
             HostProcess {
-                _kill: kill,
+                kill,
+                gone,
                 pid,
                 browser: None,
             },
