@@ -1178,7 +1178,7 @@ baseline and gets the changes with a baseline of their own:
 ```text
 $ clast-browser snapshot t1 --since 33c419ce
 url: https://shop.example/cart
-changes: -3 +1 lines, a unified diff without context. Lines not shown are unchanged, refs included. A ref on a - line and on no + line is gone.
+changes: -3 +1 lines, a unified diff without context. Lines not shown are unchanged, refs included. A ref on a - line and on no + line is gone from this snapshot.
 baseline: a74144f9
 @@ -8,1 +8,1 @@ main
 -    - button "Send" [ref=e5]
@@ -1212,7 +1212,7 @@ it does without `since`.
 | `other_scope` | It was taken with other options |
 | `truncated` | `max_items`, or the engine's own limit on WebKit and Firefox, cut lines off the end. The reply has no baseline: narrow it with `depth`, `interactive` or an element instead |
 | `too_large` | The snapshot has more than 8 MiB of text. The reply has no baseline |
-| `password` | It hides a password that the baseline may show: the tab's password fields held something new, or a changed line has a `[secret]` |
+| `password` | It hides a password that the baseline may show: the tab's password fields held something new, or other lines of the page are masked now, also ones the options leave out |
 | `shorter` | The whole snapshot is shorter than its changes |
 
 A workspace keeps its newest 32 baselines and at most 8 MiB of their text, in

@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -36,8 +37,19 @@ struct Baseline {
     id: String,
     of: Shown,
     text: String,
-    /// What the tab's password fields had held by then.
-    passwords: Vec<String>,
+    hidden: u64,
+}
+
+/// Stands for what a snapshot hides: what the tab's password fields held,
+/// read before the snapshot, and the masked lines of all of it. Another one
+/// may mask a value that the baseline shows, also outside the scope, and not
+/// every engine says what its password fields held.
+pub(crate) fn hidden(passwords: &[String], snapshot: &str) -> u64 {
+    let mut state = std::hash::DefaultHasher::new();
+    passwords.hash(&mut state);
+    let masked = snapshot.lines().filter(|line| line.contains(SECRET_MARK));
+    masked.for_each(|line| line.hash(&mut state));
+    state.finish()
 }
 
 /// Oldest use first.
@@ -53,14 +65,14 @@ pub(crate) struct Answer {
 
 impl Baselines {
     /// Answers a snapshot whose call named the baseline `since`, and keeps it
-    /// as the next one. `passwords`: what the tab's password fields held.
+    /// as the next one. `hidden`: its [`hidden`] state.
     /// Compares large texts, so not on the runtime's threads.
     pub(crate) fn answer(
         &self,
         since: &str,
         of: Shown,
         snapshot: scope::Scoped,
-        passwords: Vec<String>,
+        hidden: u64,
     ) -> Answer {
         let whole = |text, baseline, reason| Answer {
             text,
@@ -77,15 +89,15 @@ impl Baselines {
         }
         if since == SNAPSHOT_START {
             return Answer {
-                baseline: Some(self.keep(of, &text, passwords)),
+                baseline: Some(self.keep(of, &text, hidden)),
                 text,
                 compared: None,
             };
         }
-        let old = match self.find(since, &of, &passwords) {
+        let old = match self.find(since, &of, hidden) {
             Ok(old) => old,
             Err(reason) => {
-                let baseline = Some(self.keep(of, &text, passwords));
+                let baseline = Some(self.keep(of, &text, hidden));
                 return whole(text, baseline, reason);
             }
         };
@@ -99,16 +111,10 @@ impl Baselines {
                 }),
             };
         }
-        let baseline = Some(self.keep(of, &text, passwords));
+        let baseline = Some(self.keep(of, &text, hidden));
         let Some(diff) = diff(&old, &text, Instant::now() + DIFF_TIME) else {
             return whole(text, baseline, WholeReason::Shorter);
         };
-        // Not every engine says what its password fields held. The line that
-        // is masked now may be there unmasked in the baseline.
-        let mut added = diff.text.lines().filter(|line| line.starts_with('+'));
-        if added.any(|line| line.contains(SECRET_MARK)) {
-            return whole(text, baseline, WholeReason::Password);
-        }
         Answer {
             text: diff.text,
             baseline,
@@ -129,7 +135,7 @@ impl Baselines {
 
     /// The text of baseline `id`. One of another tab or client is as unknown
     /// as one that expired.
-    fn find(&self, id: &str, of: &Shown, passwords: &[String]) -> Result<String, WholeReason> {
+    fn find(&self, id: &str, of: &Shown, hidden: u64) -> Result<String, WholeReason> {
         let mut kept = lock(&self.0);
         let at = kept
             .iter()
@@ -142,7 +148,7 @@ impl Baselines {
         if known.scope != of.scope {
             return Err(WholeReason::OtherScope);
         }
-        if kept[at].passwords != passwords {
+        if kept[at].hidden != hidden {
             return Err(WholeReason::Password);
         }
         let baseline = kept.remove(at).expect("just found");
@@ -151,7 +157,7 @@ impl Baselines {
         Ok(text)
     }
 
-    fn keep(&self, of: Shown, text: &str, passwords: Vec<String>) -> String {
+    fn keep(&self, of: Shown, text: &str, hidden: u64) -> String {
         let mut kept = lock(&self.0);
         let id = loop {
             let id = random_hex()[..8].to_owned();
@@ -163,7 +169,7 @@ impl Baselines {
             id: id.clone(),
             of,
             text: text.to_owned(),
-            passwords,
+            hidden,
         });
         let mut bytes: usize = kept.iter().map(|b| b.text.len()).sum();
         while kept.len() > MAX_KEPT || bytes > MAX_BYTES {
@@ -289,7 +295,7 @@ mod tests {
     }
 
     fn start(kept: &Baselines, of: Shown, text: &str) -> String {
-        let answer = kept.answer(SNAPSHOT_START, of, scoped(text), Vec::new());
+        let answer = kept.answer(SNAPSHOT_START, of, scoped(text), 0);
         assert_eq!((&*answer.text, answer.compared), (text, None));
         answer.baseline.unwrap()
     }
@@ -350,25 +356,26 @@ mod tests {
     fn a_password_hidden_since_never_shows_in_a_removed_line() {
         let kept = Baselines::default();
         let shows = page(1..=20) + "  - text \"hunter22\"\n  - textbox \"Code\": \"hunter22\"\n";
+        let none = hidden(&[], &shows);
+        let answer = kept.answer(SNAPSHOT_START, shown("t1", 1), scoped(&shows), none);
+        let id = answer.baseline.unwrap();
         // Chromium says what a password field held, whether or not the text
-        // is still there.
-        let id = start(&kept, shown("t1", 1), &shows);
-        let (gone, held) = (page(1..=20), vec!["hunter22".to_owned()]);
-        let answer = kept.answer(&id, shown("t1", 1), scoped(&gone), held.clone());
-        assert_eq!(reason(&answer), Some(WholeReason::Password));
-        assert_eq!(answer.text, gone);
-        let next = kept.answer(
-            &answer.baseline.unwrap(),
-            shown("t1", 1),
-            scoped(&page(1..=19)),
-            held,
-        );
-        assert_eq!(reason(&next), None);
-        // WebKit and Firefox only mask it.
+        // is still there. WebKit and Firefox only mask it, here in a line
+        // the scope leaves out.
+        let gone = page(1..=20);
         let masked = shows.replace("hunter22", SECRET_MARK);
-        let answer = kept.answer(&id, shown("t1", 1), scoped(&masked), Vec::new());
-        assert_eq!(reason(&answer), Some(WholeReason::Password));
-        assert_eq!(answer.text, masked);
+        for now in [
+            hidden(&["hunter22".to_owned()], &gone),
+            hidden(&[], &masked),
+        ] {
+            let answer = kept.answer(&id, shown("t1", 1), scoped(&gone), now);
+            assert_eq!(reason(&answer), Some(WholeReason::Password));
+            assert_eq!(answer.text, gone);
+            // From there on the changes serve again.
+            let next = answer.baseline.unwrap();
+            let next = kept.answer(&next, shown("t1", 1), scoped(&page(1..=19)), now);
+            assert_eq!(reason(&next), None);
+        }
     }
 
     #[test]
@@ -409,7 +416,7 @@ mod tests {
     fn an_unchanged_page_keeps_its_baseline() {
         let (kept, text) = (Baselines::default(), page(1..=3));
         let id = start(&kept, shown("t1", 1), &text);
-        let answer = kept.answer(&id, shown("t1", 1), scoped(&text), Vec::new());
+        let answer = kept.answer(&id, shown("t1", 1), scoped(&text), 0);
         assert_eq!((&*answer.text, answer.baseline), ("", Some(id)));
         let none = Compared::Changes {
             removed: 0,
@@ -440,14 +447,14 @@ mod tests {
             (shown("t1", 2), WholeReason::Navigated),
             (controls, WholeReason::OtherScope),
         ] {
-            let answer = kept.answer(&id, of.clone(), scoped(&text), Vec::new());
+            let answer = kept.answer(&id, of.clone(), scoped(&text), 0);
             assert_eq!(reason(&answer), Some(expected));
             assert_eq!(answer.text, text);
-            let next = kept.answer(&answer.baseline.unwrap(), of, scoped(&text), Vec::new());
+            let next = kept.answer(&answer.baseline.unwrap(), of, scoped(&text), 0);
             assert_eq!(next.text, "");
         }
         kept.close("t1");
-        let answer = kept.answer(&id, shown("t1", 1), scoped(&text), Vec::new());
+        let answer = kept.answer(&id, shown("t1", 1), scoped(&text), 0);
         assert_eq!(reason(&answer), Some(WholeReason::UnknownBaseline));
     }
 
@@ -460,18 +467,13 @@ mod tests {
             ..Default::default()
         };
         for since in [SNAPSHOT_START, &id] {
-            let answer = kept.answer(
-                since,
-                shown("t1", 1),
-                scope::apply(&text, &limit(4)),
-                Vec::new(),
-            );
+            let answer = kept.answer(since, shown("t1", 1), scope::apply(&text, &limit(4)), 0);
             assert_eq!(reason(&answer), Some(WholeReason::Truncated));
             assert_eq!((answer.text.lines().count(), answer.baseline), (4, None));
         }
         // A limit the page stays under cuts nothing.
         let fits = scope::apply(&text, &limit(8));
-        let answer = kept.answer(SNAPSHOT_START, shown("t1", 1), fits, Vec::new());
+        let answer = kept.answer(SNAPSHOT_START, shown("t1", 1), fits, 0);
         assert!(answer.baseline.is_some());
     }
 
@@ -480,7 +482,7 @@ mod tests {
         let kept = Baselines::default();
         let id = start(&kept, shown("t1", 1), &page(1..=20));
         let new = page(21..=40);
-        let answer = kept.answer(&id, shown("t1", 1), scoped(&new), Vec::new());
+        let answer = kept.answer(&id, shown("t1", 1), scoped(&new), 0);
         assert_eq!(reason(&answer), Some(WholeReason::Shorter));
         assert_eq!(answer.text, new);
     }
@@ -492,7 +494,7 @@ mod tests {
         for n in 0..MAX_KEPT {
             start(&kept, shown(&format!("t{n}"), 1), &text);
         }
-        let answer = kept.answer(&first, shown("t1", 1), scoped(&text), Vec::new());
+        let answer = kept.answer(&first, shown("t1", 1), scoped(&text), 0);
         assert_eq!(reason(&answer), Some(WholeReason::UnknownBaseline));
 
         let large = format!("- text \"{}\"\n", "x".repeat(MAX_BYTES / 3));
@@ -503,7 +505,7 @@ mod tests {
         assert!(bytes <= MAX_BYTES && lock(&kept.0).len() == 2);
 
         let over = scoped(&format!("- text \"{}\"\n", "x".repeat(MAX_BYTES)));
-        let answer = kept.answer(SNAPSHOT_START, shown("t1", 1), over, Vec::new());
+        let answer = kept.answer(SNAPSHOT_START, shown("t1", 1), over, 0);
         assert_eq!(reason(&answer), Some(WholeReason::TooLarge));
         assert_eq!(answer.baseline, None);
     }

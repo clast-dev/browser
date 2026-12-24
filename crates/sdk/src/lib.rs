@@ -2201,7 +2201,7 @@ pub fn describe_compared(s: &Snapshot) -> String {
             added: 0,
         }) => "no changes in what this snapshot covers".to_owned(),
         Some(Compared::Changes { removed, added }) => format!(
-            "changes: -{removed} +{added} lines, a unified diff without context. Lines not shown are unchanged, refs included. A ref on a - line and on no + line is gone."
+            "changes: -{removed} +{added} lines, a unified diff without context. Lines not shown are unchanged, refs included. A ref on a - line and on no + line is gone from this snapshot."
         ),
         Some(Compared::Whole { reason }) => match reason {
             WholeReason::UnknownBaseline => {
