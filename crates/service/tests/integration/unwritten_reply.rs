@@ -106,14 +106,13 @@ async fn protocol_3_ends_a_workspace_whose_reply_was_never_written() {
     let mut env = start().await;
     let mut wire = env.wire(PROTOCOL_VERSION).await;
     // Protocol 3 answers one request at a time, so once nobody reads, the
-    // last workspace made is the one whose reply is stuck.
+    // last workspace made is the one whose reply is stuck. The replies to 600
+    // requests fill any socket. On Windows the requests left over must fit the
+    // pipe: a client's unfinished write would keep it open after the hang-up.
+    let requests: Vec<u8> = (1..=600).flat_map(|id| request(id, create(None))).collect();
     let stalled = tokio::spawn(async move {
-        for id in 1..=u64::MAX {
-            wire.get_mut()
-                .write_all(&request(id, create(None)))
-                .await
-                .unwrap();
-        }
+        wire.get_mut().write_all(&requests).await.unwrap();
+        std::future::pending::<()>().await
     });
     // The service shares this test's one thread, so 100 answers without a new
     // workspace mean that it is stuck, not slow.
