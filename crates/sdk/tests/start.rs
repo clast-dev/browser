@@ -1,5 +1,6 @@
 //! What `Endpoint::ensure_service_with` says about a `clast-browser` it
-//! cannot use (#530). Shell scripts stand in for the binaries.
+//! cannot use (#530), and which file it takes for one (#722). Shell scripts
+//! stand in for the binaries.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -25,7 +26,11 @@ fn endpoint(state: &Path) -> Endpoint {
 }
 
 fn script(dir: &Path, body: &str) -> PathBuf {
-    let path = dir.join("clast-browser");
+    script_named(dir, "clast-browser", body)
+}
+
+fn script_named(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
     // A process another test forks meanwhile can hold the file open for
@@ -48,10 +53,15 @@ async fn refusal(state: &Path, daemon: &Path) -> String {
 /// Stands in for a service without sessions, until a client stops it. Fails
 /// when `stoppable` is not set and one tries.
 async fn answer(socket: &Path, min: u32, max: u32, stoppable: bool) {
+    answer_as("other", socket, min, max, stoppable).await;
+}
+
+/// [`answer`] as a service of `build`.
+async fn answer_as(build: &str, socket: &Path, min: u32, max: u32, stoppable: bool) {
     let listener = Listener::bind(socket).unwrap();
     std::fs::write(socket.with_file_name("owner-token"), "owner").unwrap();
     let status = format!(
-        "{{\"type\":\"status\",\"protocol_min\":{min},\"protocol_max\":{max},\"build\":\"other\",\"sessions\":[]}}\n"
+        "{{\"type\":\"status\",\"protocol_min\":{min},\"protocol_max\":{max},\"build\":\"{build}\",\"sessions\":[]}}\n"
     );
     loop {
         let (stream, _) = listener.accept().await.unwrap();
@@ -138,6 +148,129 @@ async fn a_binary_whose_usage_names_serve_is_started() {
     }
 }
 
+/// #722: app bundlers add the target to a file's name.
+#[tokio::test]
+async fn a_renamed_binary_starts_as_clast_browser_does_or_is_refused() {
+    let dir = StateDir::new("cb722");
+    let refused = |body| {
+        let daemon = script_named(dir.path(), "clast-browser-x86_64", body);
+        let started = std::time::Instant::now();
+        let dir = dir.path();
+        async move {
+            let message = refusal(dir, &daemon).await;
+            assert!(started.elapsed() < Duration::from_secs(5), "{message}");
+            assert!(message.contains("clast-browser-x86_64"), "{message}");
+            names_the_fix(&message);
+            message
+        }
+    };
+    let message = refused("exit 1").await;
+    assert!(message.contains("does not run here"), "{message}");
+    let message = refused("echo 'true (GNU coreutils) 9.7'").await;
+    assert!(message.contains("is not clast-browser"), "{message}");
+    // `clast-browserd` under another name.
+    let old = "echo 'unknown argument \"--version\"' >&2
+        echo 'usage: clast-browser serve --socket PATH' >&2; exit 2";
+    let message = refused(old).await;
+    assert!(message.contains("is too old"), "{message}");
+    assert!(!dir.path().join("service.log").exists());
+
+    let started = dir.path().join("started");
+    let body = format!(
+        "[ \"$1\" = serve ] && touch '{}' || echo fc5040b-dirty",
+        started.display()
+    );
+    let daemon = script_named(dir.path(), "clast-browser-x86_64", &body);
+    let ours = clast_browser_protocol::PROTOCOL_VERSION;
+    let endpoint = endpoint(dir.path());
+    let service = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        answer(&endpoint.socket, ours, ours, false).await
+    };
+    tokio::select! {
+        ensured = endpoint.ensure_service_with(&daemon) => assert_eq!(ensured.unwrap(), Ensured::Started),
+        () = service => unreachable!(),
+    }
+}
+
+/// #722: the npm package's `clast-browser` on `PATH` is a link to a script
+/// beside the binary, and newer than it. That is no other build, not even
+/// before the script gave a binary npm just unpacked its release time back.
+#[tokio::test]
+async fn a_script_beside_the_running_binary_does_not_replace_it() {
+    let dir = StateDir::new("cb722");
+    let binary = dir.path().join("clast-browser");
+    std::fs::write(&binary, "the binary").unwrap();
+    let file = std::fs::File::options().write(true).open(&binary).unwrap();
+    let released = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    file.set_modified(released).unwrap();
+    let running = clast_browser_sdk::exe_build(&binary).unwrap();
+    let restore = format!(
+        "touch -d 2023-11-14T22:13:20Z '{}'; echo 0.1.0",
+        binary.display()
+    );
+    let launcher = script_named(dir.path(), "run.sh", &restore);
+    file.set_modified(std::time::SystemTime::now()).unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let daemon = bin.join("clast-browser");
+    std::os::unix::fs::symlink(launcher, &daemon).unwrap();
+    let ours = clast_browser_protocol::PROTOCOL_VERSION;
+    let endpoint = endpoint(dir.path());
+    let client = async {
+        while !endpoint.socket.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..3 {
+            let ensured = endpoint.ensure_service_with(&daemon).await;
+            assert_eq!(ensured.unwrap(), Ensured::Running);
+        }
+        let build = clast_browser_sdk::exe_build(&binary).unwrap();
+        assert_eq!(build, running, "the script ran");
+    };
+    tokio::select! {
+        () = client => {}
+        () = answer_as(&running, &endpoint.socket, ours, ours, false) => unreachable!(),
+    }
+}
+
+/// #769: a service that is exiting closes a connection it took, with the
+/// question read or not, or in the middle of its answer. The answer is the
+/// next service's: here one that cannot serve this client, so that no guess
+/// passes for it.
+#[tokio::test]
+async fn a_call_that_an_exiting_service_cuts_off_asks_the_next_one() {
+    for said in [None, Some(""), Some("{\"type\":\"sta")] {
+        let dir = StateDir::new("cb769");
+        let endpoint = endpoint(dir.path());
+        let exiting = Listener::bind(&endpoint.socket).unwrap();
+        let service = async {
+            let (mut stream, _) = exiting.accept().await.unwrap();
+            if let Some(said) = said {
+                let mut line = String::new();
+                let mut reader = BufReader::new(&mut stream);
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.contains("status"), "{line}");
+                stream.write_all(said.as_bytes()).await.unwrap();
+            }
+            drop((stream, exiting));
+            std::fs::remove_file(&endpoint.socket).unwrap();
+            answer(&endpoint.socket, 98, 99, false).await
+        };
+        let daemon = dir.path().join("clast-browser");
+        let ensured = tokio::select! {
+            ensured = endpoint.ensure_service_with(&daemon) => ensured,
+            () = service => unreachable!(),
+        };
+        let Err(Error::Service(e)) = &ensured else {
+            panic!("{said:?}, {ensured:?}");
+        };
+        assert_eq!(e.code, clast_browser_sdk::ErrorCode::ServiceOutdated);
+    }
+}
+
 /// The script reports its start and this test answers in its place, as a
 /// service of another protocol. It is stopped again, so that a matching
 /// binary can start next.
@@ -149,7 +282,7 @@ async fn a_started_service_of_another_protocol_is_named() {
         let daemon = script(
             dir.path(),
             &format!(
-                "[ \"$1\" = --version ] || touch '{}'",
+                "[ \"$1\" = --version ] && echo 0.1.0 || touch '{}'",
                 started.to_str().unwrap()
             ),
         );
@@ -175,7 +308,9 @@ async fn a_started_service_of_another_protocol_is_named() {
 #[tokio::test]
 async fn an_unusable_binary_leaves_the_running_service() {
     let dir = StateDir::new("cb530");
-    let daemon = script(dir.path(), "exit 2");
+    // As the npm package has it: the binary beside it tells the build.
+    std::fs::write(dir.path().join("clast-browser"), "the binary").unwrap();
+    let daemon = script_named(dir.path(), "run.sh", "exit 2");
     let ours = clast_browser_protocol::PROTOCOL_VERSION;
     let endpoint = endpoint(dir.path());
     let client = async {
