@@ -1049,6 +1049,7 @@ struct Tab {
     /// that work outliving its call (a chord's key events) keeps holding it.
     busy: Arc<Mutex<()>>,
     loading: navigation::Loading,
+    stops: navigation::Stops,
     /// Console and network evidence, filled by the pipe reader for as long
     /// as `revision` lives.
     log: Arc<std::sync::Mutex<evidence::Log>>,
@@ -2338,6 +2339,7 @@ impl Shared {
             page_script: Arc::default(),
             page_script_stuck: std::sync::Mutex::default(),
             loading: navigation::Loading::default(),
+            stops: navigation::Stops::default(),
             log,
             last_used: std::sync::Mutex::new(Instant::now()),
             input_at: AtomicU64::new(u64::MAX),
@@ -2438,7 +2440,10 @@ impl Shared {
         let left = || EngineError::Engine("the upload's caller went away".into());
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        let element = self.element(tab, r).await?;
+        let mut element = self.element(tab, r).await?;
+        if self.hear_stops(tab, element.session(tab)).await? {
+            element = self.element(tab, r).await?;
+        }
         tab.mark_input();
         static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
         let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
@@ -3308,6 +3313,8 @@ impl Shared {
     async fn pick(&self, tab: &Tab, kind: &str, id: u64, wanted: Value) -> Result<Driven> {
         let call = format!("({})({}, {id}, {wanted})", popup::PICK, json!(kind));
         let world = lock_frames(tab).popup.clone();
+        let session = world.as_ref().map_or(&tab.session, |w| &w.session);
+        self.hear_stops(tab, session).await?;
         let why = match world {
             Some(world) => self.in_frame(tab, &world, &call).await?,
             None => self.in_world(tab, &call).await?,
@@ -3807,6 +3814,24 @@ impl Shared {
             return Err(EngineError::StaleRef(r.to_owned()));
         }
         Ok(element)
+    }
+
+    /// [`Shared::element`] for input, which waits for stops first
+    /// ([`Shared::hear_stops`]).
+    async fn input_element(&self, tab: &Tab, r: &str) -> Result<Element> {
+        let mut element = self.element(tab, r).await;
+        if let Ok(found) = &element {
+            let asked = self.hear_stops(tab, found.session(tab)).await;
+            // The page can have changed meanwhile: a frame that went away
+            // answers with an error of its session, and its ref is stale.
+            if matches!(asked, Ok(true) | Err(EngineError::Engine(_))) {
+                element = self.element(tab, r).await;
+            }
+            if element.is_ok() {
+                asked?;
+            }
+        }
+        element.map_err(EngineError::before_input)
     }
 
     /// [`Shared::element`] for work in the page's own coordinates.
@@ -4657,6 +4682,19 @@ impl ChromiumContext {
         }
         let tab = self.tab(tab).await?;
         let busy = Arc::clone(&tab.busy).lock_owned().await;
+        let loads = match input {
+            DriveInput::Click { .. }
+            | DriveInput::Down { .. }
+            | DriveInput::Text(_)
+            | DriveInput::Key(_) => true,
+            // An empty one cancels, which must get through like a release.
+            DriveInput::Compose { text, .. } => !text.is_empty(),
+            // A choice in a popup waits in `pick`.
+            _ => false,
+        };
+        if loads {
+            self.hear_stops(&tab, &tab.session).await?;
+        }
         tab.mark_input();
         let mouse = "Input.dispatchMouseEvent";
         match input {
@@ -5535,10 +5573,7 @@ impl Context for ChromiumContext {
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
-        let element = self
-            .element(&tab, r)
-            .await
-            .map_err(EngineError::before_input)?;
+        let element = self.input_element(&tab, r).await?;
         tab.mark_input();
         if element.frame.is_some() {
             return self.click_in_frame(&tab, r, &element).await;
@@ -5592,6 +5627,9 @@ impl Context for ChromiumContext {
     ) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
+        if !matches!(pointer, Pointer::Up(_)) {
+            self.hear_stops(&tab, &tab.session).await?;
+        }
         // A watch can read the viewport without taking the busy lock. Do
         // not let that read interleave with an agent's pointer gesture.
         let _capture = tab.capture.lock().await;
@@ -5986,10 +6024,7 @@ impl Context for ChromiumContext {
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
-        let element = self
-            .element(&tab, r)
-            .await
-            .map_err(EngineError::before_input)?;
+        let element = self.input_element(&tab, r).await?;
         tab.mark_input();
         self.focus_for_input(&tab, r, &element).await?;
         self.insert_text(&tab, r, &element, text).await
@@ -6004,14 +6039,13 @@ impl Context for ChromiumContext {
             .map_err(EngineError::Engine)?;
         let mut within = None;
         if let Some(r) = r {
-            let element = self
-                .element(&tab, r)
-                .await
-                .map_err(EngineError::before_input)?;
+            let element = self.input_element(&tab, r).await?;
             self.focus_for_input(&tab, r, &element).await?;
             if element.frame.is_some() {
                 within = Some((tab.0.clone(), r.to_owned(), element));
             }
+        } else {
+            self.hear_stops(&tab, &tab.session).await?;
         }
         tab.mark_input();
         self.press_keys(&tab, key, busy, false, within).await
@@ -6020,6 +6054,7 @@ impl Context for ChromiumContext {
     async fn key_down(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
+        self.hear_stops(&tab, &tab.session).await?;
         tab.mark_input();
         // Recorded first: a call dropped midway still gets the key released.
         let modifiers = {
@@ -6100,10 +6135,7 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        let element = self
-            .element(&tab, r)
-            .await
-            .map_err(EngineError::before_input)?;
+        let element = self.input_element(&tab, r).await?;
         tab.mark_input();
         let group = "clast-fill";
         let value = async {
@@ -6149,10 +6181,7 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
-        let element = self
-            .element(&tab, r)
-            .await
-            .map_err(EngineError::before_input)?;
+        let element = self.input_element(&tab, r).await?;
         tab.mark_input();
         let group = "clast-select";
         let reply = async {
@@ -6185,10 +6214,7 @@ impl Context for ChromiumContext {
         let revision = tab.revision.get();
         let (element, answer) = match r {
             Some(r) => {
-                let element = self
-                    .element(&tab, r)
-                    .await
-                    .map_err(EngineError::before_input)?;
+                let element = self.input_element(&tab, r).await?;
                 self.focus_for_input(&tab, r, &element).await?;
                 tab.mark_input();
                 let group = "clast-paste";
@@ -6205,6 +6231,7 @@ impl Context for ChromiumContext {
             }
             // Any node of the page: the focus says where.
             None => {
+                self.hear_stops(&tab, &tab.session).await?;
                 tab.mark_input();
                 let answer = self
                     .in_world(&tab, &format!("({PASTE_EVENT})({})", json!(text)))
