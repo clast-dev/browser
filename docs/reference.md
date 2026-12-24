@@ -1942,7 +1942,7 @@ command replays a [saved workflow](#saved-workflows).
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
   page itself, so `wait` and `assert` can test for an echoed value, unless a
-  password field held it too: a snapshot hides that.
+  password field held it too and the session's snapshots hide that.
 - The tab's `console`, `network`, `network_messages`, `request`, `response_body`,
   `scripts` and `inspect` replies redact the values until the tab closes, as its
   logs keep them. A workflow with
@@ -3349,7 +3349,8 @@ is. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
 in snapshot, console and tab replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit
-snapshot replies in these workspaces.
+snapshot replies in these workspaces. A `text` condition that only a revealed
+value meets is `[secret]` in the journal, also when it names a part of the value.
 
 Approvals share the site sign-in store and its scopes, with a kind and the
 grant that asked: `this_time` and `site` cover the same grant and site,

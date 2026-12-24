@@ -108,6 +108,9 @@ pub(crate) fn check(
 /// keys this connection holds.
 pub(crate) type Held<'a> = dyn Fn(bool, Option<&Chord>) -> Result<(), ErrorBody> + Sync + 'a;
 type ObserveSnapshot<'a> = dyn Fn(&clast_browser_engine::PageSnapshot) + Sync + 'a;
+/// For a session that shows revealed passwords: takes the text of a condition
+/// that only its own snapshot shows, which the journal must hide.
+type ObserveRevealed<'a> = dyn Fn(&str) + Sync + 'a;
 
 /// What a workflow did, by step position (from 1).
 #[derive(Default)]
@@ -162,7 +165,7 @@ pub(crate) async fn run<C: Context>(
         Redactor::new(secrets),
         observe_snapshot,
         false,
-        false,
+        None,
     )
     .await
 }
@@ -191,7 +194,7 @@ pub(crate) async fn run_planned<C: Context>(
     known: Option<Arc<Redactor>>,
     observe_snapshot: &ObserveSnapshot<'_>,
     observe_selectors: bool,
-    show_revealed_passwords: bool,
+    observe_revealed: Option<&ObserveRevealed<'_>>,
 ) -> Ran {
     let gate = holds.gate(client);
     let runner = Runner {
@@ -205,7 +208,7 @@ pub(crate) async fn run_planned<C: Context>(
         secrets,
         known,
         observe_snapshot,
-        show_revealed_passwords,
+        observe_revealed,
         selector: (observe_selectors && capabilities.contains(&Capability::Traffic))
             .then(Mutex::default),
     };
@@ -377,9 +380,7 @@ struct Runner<'a, C> {
     secrets: &'a BTreeMap<String, SecretValue>,
     known: Option<Arc<Redactor>>,
     observe_snapshot: &'a ObserveSnapshot<'a>,
-    /// Whether text conditions look in the snapshot that shows them, as the
-    /// session's own snapshots do.
-    show_revealed_passwords: bool,
+    observe_revealed: Option<&'a ObserveRevealed<'a>>,
     selector: Option<Mutex<Option<SelectorUse>>>,
 }
 
@@ -896,16 +897,25 @@ impl<C: Context> Runner<'_, C> {
         match condition {
             Condition::Text(text) => {
                 self.needs(Capability::Snapshot)?;
-                let snap = if self.show_revealed_passwords {
-                    // Not observed: the journal hides these values.
-                    let shown = self.ctx.snapshot_with_revealed_passwords(self.tab, None);
-                    shown.await.map_err(crate::fail)?
-                } else {
-                    let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
-                    (self.observe_snapshot)(&snap);
-                    snap
+                let found = |snap: &clast_browser_engine::PageSnapshot| {
+                    quoted(&snap.text).any(|s| shows(&s, text))
                 };
-                Ok(quoted(&snap.text).any(|s| shows(&s, text)))
+                if self.observe_revealed.is_some() {
+                    let shown = self.ctx.snapshot_with_revealed_passwords(self.tab, None);
+                    if !found(&shown.await.map_err(crate::fail)?) {
+                        return Ok(false);
+                    }
+                }
+                let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
+                (self.observe_snapshot)(&snap);
+                let unhidden = found(&snap);
+                if let Some(observe) = self.observe_revealed
+                    && !unhidden
+                {
+                    observe(text);
+                    return Ok(true);
+                }
+                Ok(unhidden)
             }
             Condition::Url(part) => {
                 let info = self.ctx.tab_info(self.tab).await.map_err(crate::fail)?;
@@ -1262,7 +1272,7 @@ mod tests {
             None,
             &|_| {},
             false,
-            false,
+            None,
         )
         .await;
         let Some((3, Failure::Error(e))) = &ran.failed else {
@@ -1302,7 +1312,7 @@ mod tests {
             None,
             &|_| {},
             false,
-            false,
+            None,
         )
         .await;
         assert!(ran.failed.is_none());

@@ -346,13 +346,13 @@ async fn checks_a_text(revealed: bool) {
     agent.click(&tab, &show).await.unwrap();
     let text = shows(agent, &tab, "Typed ").await;
 
-    for shown in ["Typed Hunter22", "Typed [secret]"] {
+    for shown in ["Typed Hunter22", "unter2", "Typed [secret]"] {
         let found = text.contains(shown);
-        assert_eq!(found, revealed == (shown == "Typed Hunter22"), "{text}");
+        assert_eq!(found, revealed != shown.contains("[secret]"), "{text}");
         let that = || Condition::Text(shown.into());
         let wait = Step::Wait {
             until: that(),
-            timeout_ms: Some(500),
+            timeout_ms: Some(if found { 10_000 } else { 500 }),
         };
         for (step, code) in [
             (wait, ErrorCode::Timeout),
@@ -369,13 +369,17 @@ async fn checks_a_text(revealed: bool) {
     };
     let report = agent.automation().workflow(&tab, [gone]).await.unwrap();
     assert!(report.failed.is_some(), "{report:?}");
-    assert!(!report.evidence.is_empty(), "{report:?}");
+    // A screenshot shows the page as it is.
+    let mut snapshots = 0;
     for evidence in &report.evidence {
         let kept = agent.automation().evidence(&evidence.handle).await.unwrap();
         let kept = format!("{kept:?}");
+        snapshots += usize::from(kept.contains("Typed [secret]"));
         assert!(!kept.contains(PASSWORD), "{revealed} {kept}");
     }
-    // The journal writes a moment later, and keeps the two checks that passed.
+    assert_eq!(snapshots, 1, "{report:?}");
+    // The journal writes a moment later, and keeps the checks that passed.
+    let passed = if revealed { 4 } else { 2 };
     let deadline = Instant::now() + Duration::from_secs(60);
     let journal = loop {
         assert!(Instant::now() < deadline, "the journal never caught up");
@@ -384,13 +388,13 @@ async fn checks_a_text(revealed: bool) {
             .flatten()
             .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
             .collect::<String>();
-        if journal.matches("\"op\":\"workflow\"").count() == 2 {
+        if journal.matches("\"op\":\"workflow\"").count() == passed {
             break journal;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(journal.contains("[secret]\""), "{journal}");
-    assert!(!journal.contains(PASSWORD), "{revealed} {journal}");
+    assert!(!journal.contains("unter2"), "{revealed} {journal}");
 }
 
 /// An earlier password can be a part of a secret the page then shows, or end
