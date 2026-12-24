@@ -8,6 +8,58 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+/// Marks a browser download for macOS's first-open check.
+#[cfg(target_os = "macos")]
+pub fn quarantine_download(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    let value = format!("0081;{seconds:x};Clast Browser;");
+    // SAFETY: the descriptor is live and both pointers are valid for the call.
+    let status = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether a failed hard link can mean the volume cannot create links.
+pub fn hard_link_unavailable(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Linux reports EPERM when the filesystem has no link operation.
+        error.raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+
+        matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+        )
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    false
+}
+
 pub trait Private {
     /// A file this creates is only this user's: mode 0600 on Unix. On
     /// Windows it must be in a [`create_private_dir`] directory.

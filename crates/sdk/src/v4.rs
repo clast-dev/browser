@@ -138,7 +138,11 @@ impl MultiplexClient {
     ) -> Result<MultiplexResponse> {
         if matches!(
             op,
-            Op::Subscribe | Op::Watch { .. } | Op::NoteClaims { .. } | Op::AttachProfile
+            Op::Subscribe
+                | Op::Watch { .. }
+                | Op::NoteClaims { .. }
+                | Op::AttachProfile
+                | Op::AttachApp { .. }
         ) {
             return Err(Error::Protocol(
                 "use the SDK stream method for this operation".into(),
@@ -275,6 +279,18 @@ impl MultiplexClient {
             Reply::Profile { store } => Ok(ProfileHost::multiplexed(store, stream)),
             other => Err(unexpected(other)),
         }
+    }
+
+    /// Register a dedicated connection to answer downloads and file pickers.
+    /// Feature `browser`.
+    #[cfg(feature = "browser")]
+    pub async fn attach_app(&self, session: Option<&str>) -> Result<super::AppHost> {
+        let op = Op::AttachApp {
+            session: session.map(str::to_owned),
+        };
+        let (stream, reply) = self.open(op, StreamKind::ReliableEvents).await?;
+        expect_done(reply)?;
+        Ok(super::AppHost::multiplexed(stream))
     }
 
     async fn open(&self, op: Op, kind: StreamKind) -> Result<(MuxStream, MultiplexReply)> {

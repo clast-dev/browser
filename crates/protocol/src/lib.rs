@@ -26,6 +26,8 @@ pub use accessibility::{
     AccessibilitySkipReason, MAX_ACCESSIBILITY_ITEMS,
 };
 pub use capability::Capability;
+mod app_requests;
+pub use app_requests::{AppAnswer, AppRequestEnd, AppWant, FileActivity, FileOutcome};
 pub use certificate_hosts::{CertificateHosts, MAX_CERTIFICATE_HOSTS};
 pub use request_rules::{
     MAX_REQUEST_RULES, MAX_RULE_BODY, MAX_RULE_HEADER_VALUE, MAX_RULE_HEADERS, MAX_RULE_URL,
@@ -1615,6 +1617,25 @@ pub enum Event {
     PopupRefused {
         tab: String,
     },
+    /// Only on a connection registered with [`Op::AttachApp`].
+    AppRequested {
+        request: u64,
+        tab: String,
+        origin: String,
+        want: AppWant,
+        expires_in_ms: u64,
+    },
+    /// Only on a connection registered with [`Op::AttachApp`].
+    AppRequestEnded {
+        request: u64,
+        reason: AppRequestEnd,
+    },
+    /// A download or picker was refused, or an approved download finished.
+    FileActivity {
+        tab: String,
+        activity: FileActivity,
+        outcome: FileOutcome,
+    },
     /// An event this client does not know yet, from a newer service.
     #[serde(other)]
     Unknown,
@@ -1707,6 +1728,12 @@ pub enum LoadState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Notice {
+    /// A tab's file activity, with no local filename or path.
+    FileActivity {
+        tab: String,
+        activity: FileActivity,
+        outcome: FileOutcome,
+    },
     /// The tab had been unloaded and was loaded again at `url`
     /// before this call ran. Its page state (form input, scroll, script
     /// state, history) is gone and refs from before are stale; console and
@@ -2550,6 +2577,18 @@ pub enum Op {
     /// takes [`Op::AnswerSiteSignin`] and [`Op::AnswerLoginFill`] requests
     /// and nothing else.
     AttachProfile,
+    /// Registers this connection to answer downloads and file pickers in
+    /// one workspace. After `Done` it takes only [`Op::AnswerAppRequest`].
+    AttachApp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
+    /// Answers an open request on this connection's workspace. An invalid
+    /// answer leaves the request open.
+    AnswerAppRequest {
+        request: u64,
+        answer: AppAnswer,
+    },
     /// Pins a draft note on a ref from the tab's snapshot or picker at its
     /// current `revision`. With `screenshot`, keeps a PNG of the element.
     /// Drafts stay with the person until [`Op::NoteSend`].
