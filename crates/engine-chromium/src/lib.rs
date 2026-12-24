@@ -7232,7 +7232,11 @@ impl Context for ChromiumContext {
         // data stream released. The late reply comes on the reader thread.
         let (cdp, session) = (self.cdp.clone(), tab.session.clone());
         let runtime = tokio::runtime::Handle::current();
+        let (this, id) = (Arc::downgrade(&self.0), tab.id.0.clone());
         let end_late: cdp::Late = Box::new(move |_| {
+            if let Some(this) = this.upgrade() {
+                this.traced_lock().remove(&id);
+            }
             runtime.spawn(discard_trace(cdp, session));
         });
         // Streamed through `IO.read` at the end instead of as events, which
@@ -10873,6 +10877,8 @@ mod tests {
                 Err(e) => panic!("the dropped start's trace never ended: {e}"),
             }
         }
+        let traced: Vec<_> = context.traced_lock().keys().cloned().collect();
+        assert_eq!(traced, [b.0], "what the dropped one kept is gone too");
     }
 
     /// A context created after its call was dropped is disposed, not left
