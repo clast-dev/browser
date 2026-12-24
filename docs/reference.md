@@ -2037,6 +2037,10 @@ It also hides some harmless values, such as a paging token.
 
 ## Performance traces
 
+Run `clast-browser trace TAB start`, act on the tab, then run
+`clast-browser trace TAB stop`. The stop prints the same summary and path as
+the MCP tool `chromium_trace_stop`. Start and stop can run in separate processes.
+
 `chromium.trace_start` and `chromium.trace_stop` (SDK, feature `recording`:
 `recording().chromium_trace_start`, `chromium_trace_stop`) trace one tab
 around whatever the client does in between. Other engines answer
@@ -2053,6 +2057,10 @@ over 128 MiB fails; trace a shorter action.
 
 ## Recordings
 
+Run `clast-browser record TAB start`, act on the tab, then run
+`clast-browser record TAB stop`. The stop prints the file path, duration and
+frame count. MCP has `chromium_record_start` and `chromium_record_stop`.
+
 `chromium.record_start` and `chromium.record_stop` (SDK, feature `recording`:
 `recording().chromium_record_start`, `chromium_record_stop`) record one tab
 as a video around whatever the client does in between. Other engines answer
@@ -2066,6 +2074,28 @@ video. Frames are scaled to fit 1920 px. The movie goes to
 the stop names the file with its duration and frame count. A movie that reaches
 256 MiB ends there and the stop says `truncated`. Closing the tab discards its
 recording, and a tab that is recording is never unloaded while idle.
+
+## Comparing screenshots
+
+Use `clast-browser screenshot TAB FILE --full-page` to capture a whole page.
+Omit the flag for the viewport, or use `--ref REF` for one element. Use
+`clast-browser compare-screenshots BEFORE AFTER [--diff FILE]` to compare two
+local PNGs without connecting to the service. It prints width and height,
+changed and total pixel counts, the proportion changed, and the smallest
+rectangle covering the change as `x y width height` from the top left.
+Completed comparisons exit 0. Comparison errors exit 1.
+
+The images must be the same size. Comparison uses exact 8-bit RGBA values.
+Each file can be up to 512 MiB and 65,536 pixels per side. It accepts still,
+noninterlaced PNGs. When pixels change, `--diff` writes a private PNG at a new
+path. It shows changed pixels in pink and the rest in light gray.
+
+In MCP, `screenshot` with `save: true` returns the path and size instead of
+sending the image. Pass those paths to `compare_screenshots` as `before` and
+`after`. The tool returns the counts and saves a difference PNG when pixels
+change. It also sends that PNG inline if it is at most 256 KiB and 4,000,000
+pixels. The private directory `<state-dir>/captures/` keeps the newest 16
+screenshots and differences together.
 
 ## Events
 

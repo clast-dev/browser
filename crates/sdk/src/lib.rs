@@ -31,6 +31,7 @@
 //! | ---------------- | ----------------------- | ----------------------------------------------------------------- |
 //! | `browser`        | `client.browser()`      | The person's side: drive and take over a tab, settings, sessions, history, spaces, who joins; watching a tab is `Watch::open` |
 //! | `recording`      | `client.recording()`    | Recordings and performance traces                                 |
+//! | `compare`        | `compare_screenshots`   | Compare local screenshot PNGs                                      |
 //! | `inspect`        | `client.inspect()`      | Elements, console, network, page scripts and site brief           |
 //! | `automation`     | `client.automation()`   | Workflows, saved workflows, the journal and action receipts       |
 //! | `signin`         | `client.signin()`       | Site sign-in and saved-login fill                                 |
@@ -51,6 +52,8 @@ mod anchors;
 mod automation;
 #[cfg(feature = "browser")]
 mod browser;
+#[cfg(feature = "compare")]
+mod compare;
 mod endpoint;
 pub mod host;
 #[cfg(feature = "inspect")]
@@ -78,6 +81,8 @@ pub use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,
     SiteBrief,
 };
+#[cfg(feature = "compare")]
+pub use compare::{ChangedRectangle, ScreenshotComparison, compare_screenshots};
 pub use endpoint::{
     Endpoint, HostedTokens, parse_workspace_engine, session_key, unattended_engine,
     unattended_from_env, workspace_engine_from_env,
@@ -89,7 +94,7 @@ pub use notes::Notes;
 #[cfg(feature = "overlay")]
 pub use overlay::{Overlay, OverlayItem, OverlayPlacement};
 #[cfg(feature = "recording")]
-pub use recording::Recorder;
+pub use recording::{Recorder, describe_recording, describe_trace};
 #[cfg(feature = "signin")]
 pub use signin::{LoginFill, Signin, SiteSignin, describe_login_fill, describe_site_signin};
 pub use site_brief::describe_site_brief;

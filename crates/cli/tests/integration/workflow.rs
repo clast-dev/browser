@@ -20,7 +20,7 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         Self::start_on(WorkspaceOptions::new(WorkspaceEngine::Chromium)).await
     }
 
@@ -153,12 +153,12 @@ async fn run(mut cmd: Command, input: Option<&str>) -> Output {
     .expect("CLI command did not finish")
 }
 
-fn stdout(out: &Output) -> &str {
+pub(crate) fn stdout(out: &Output) -> &str {
     assert!(out.status.success(), "{out:?}");
     std::str::from_utf8(&out.stdout).unwrap()
 }
 
-async fn fixtures() -> String {
+pub(crate) async fn fixtures() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -172,6 +172,8 @@ async fn fixtures() -> String {
                 let body = match request.split_whitespace().nth(1) {
                     Some("/workflow.html") => include_str!("../../../../fixtures/workflow.html"),
                     Some("/cli-console.html") => include_str!("../fixtures/cli-console.html"),
+                    Some("/shot.html") => include_str!("../../../../fixtures/shot.html"),
+                    Some("/longtask.html") => include_str!("../../../../fixtures/longtask.html"),
                     _ => "",
                 };
                 let reply = format!(

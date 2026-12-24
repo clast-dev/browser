@@ -16,18 +16,19 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-clast-browser-sdk = { workspace = true, features = ["automation", "browser", "inspect", "recording", "signin", "unstable-notes"] }
+clast-browser-sdk = { workspace = true, features = ["automation", "browser", "compare", "inspect", "recording", "signin", "unstable-notes"] }
+clast-browser-os.workspace = true
 base64.workspace = true
+png.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 
 [dev-dependencies]
 clast-browser-engine.workspace = true
 clast-browser-engine-fake.workspace = true
 clast-browser-engine-chromium.workspace = true
-clast-browser-os.workspace = true
 clast-browser-service.workspace = true
-tempfile.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }

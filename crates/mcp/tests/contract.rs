@@ -1187,6 +1187,7 @@ async fn lists_the_tools() {
             "upload",
             "answer_dialog",
             "screenshot",
+            "compare_screenshots",
             "tabs",
             "set_viewport",
             "emulate_media",

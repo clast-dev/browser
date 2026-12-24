@@ -13,6 +13,8 @@
 // The tool list is one `json!`, which expands token by token.
 #![recursion_limit = "256"]
 
+mod captures;
+
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::Path;
@@ -27,7 +29,7 @@ use clast_browser_sdk::{
     Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, JoinableList, Level, MAX_SLEEP_MS,
     MISSED_EVENTS, NetworkFilter, Note, NoteAnswer, NoteClaims, NoteImage, NoteStatus, Notice,
-    Origin, ReplyIdentity, ResponseBody, Role, SnapshotScope, Tab, Target, TraceSummary, Unit,
+    Origin, ReplyIdentity, ResponseBody, Role, SnapshotScope, Tab, Target, Unit,
     WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice,
     describe_receipt, exe_build, older_build, parse_workspace_engine, session_key,
 };
@@ -39,6 +41,7 @@ use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
+use clast_browser_sdk::{describe_recording, describe_trace};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -654,7 +657,9 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             TAB,
             ("ref", Kind::Str, false),
             ("full_page", Kind::Bool, false),
+            ("save", Kind::Bool, false),
         ],
+        "compare_screenshots" => &[("before", Kind::Str, true), ("after", Kind::Str, true)],
         "console" => &[TAB, ("min_level", Kind::OneOf(LEVELS), false)],
         "network" => &[
             TAB,
@@ -1647,6 +1652,12 @@ impl Session {
         if name == "claim_shared_tab" {
             return self.claim_shared_tab(arg("code")).await;
         }
+        if name == "compare_screenshots" {
+            let before = arg("before").to_owned();
+            let after = arg("after").to_owned();
+            let state = captures::state_dir(&self.endpoint)?.to_owned();
+            return captures::run(move || captures::compare(&state, &before, &after)).await;
+        }
         // Refused before connecting, so its action id stays unset.
         let viewport = match name {
             "set_viewport" => {
@@ -1877,15 +1888,16 @@ impl Session {
                 let shot = c.screenshot_of(&tab, area).await;
                 main.capture(c);
                 let shot = shot?;
-                let image = json!({
-                    "type": "image",
-                    "mimeType": "image/png",
-                    "data": base64::engine::general_purpose::STANDARD.encode(shot.png),
-                });
-                match shot.element {
-                    Some(e) => vec![image, text_item(element_shot_text(&e))],
-                    None => vec![image],
+                let mut items = if args["save"] == true {
+                    let state = captures::state_dir(&endpoint)?.to_owned();
+                    captures::run(move || captures::save(&state, &shot.png)).await?
+                } else {
+                    vec![captures::image(&shot.png)]
+                };
+                if let Some(e) = shot.element {
+                    items.push(text_item(element_shot_text(&e)));
                 }
+                items
             }
             "set_viewport" => {
                 let done = c.set_viewport(&tab, viewport).await;
@@ -2055,21 +2067,12 @@ impl Session {
             "chromium_trace_stop" => {
                 let summary = c.recording().chromium_trace_stop(&tab).await;
                 main.capture(c);
-                vec![text_item(trace_text(&summary?))]
+                vec![text_item(describe_trace(&summary?))]
             }
             "chromium_record_stop" => {
                 let rec = c.recording().chromium_record_stop(&tab).await;
                 main.capture(c);
-                let rec = rec?;
-                let cut = if rec.truncated {
-                    "\nthe video reached its size limit and ends early"
-                } else {
-                    ""
-                };
-                vec![text_item(format!(
-                    "recorded {} ms, {} frames\nfile: {}{cut}",
-                    rec.duration_ms, rec.frames, rec.file
-                ))]
+                vec![text_item(describe_recording(&rec?))]
             }
             "workflow" => {
                 let steps: Vec<WorkflowStep> = serde_json::from_value(args["steps"].clone())
@@ -2374,59 +2377,6 @@ fn body_text(body: &ResponseBody) -> String {
     } else {
         content
     }
-}
-
-/// Load timings, long tasks and contributors, one per line; function names
-/// are page text, so they stay between untrusted markers.
-fn trace_text(t: &TraceSummary) -> String {
-    let ms = |v: f64| format!("{v:.0} ms");
-    let mut out = vec![format!("trace of {}", ms(t.duration_ms))];
-    let load = [
-        ("DOMContentLoaded", t.load.dom_content_loaded_ms),
-        ("load", t.load.load_ms),
-        ("first contentful paint", t.load.first_contentful_paint_ms),
-        (
-            "largest contentful paint",
-            t.load.largest_contentful_paint_ms,
-        ),
-    ];
-    for (what, at) in load {
-        if let Some(at) = at {
-            out.push(format!("{what} at {}", ms(at)));
-        }
-    }
-    if t.long_tasks.is_empty() {
-        out.push("no long tasks".into());
-    }
-    for task in &t.long_tasks {
-        let url = task
-            .url
-            .as_ref()
-            .map(|u| format!(" in {u}"))
-            .unwrap_or_default();
-        out.push(format!(
-            "long task {} at {}: {}{url}",
-            ms(task.duration_ms),
-            ms(task.start_ms),
-            task.activity
-        ));
-        if let Some(function) = &task.function {
-            out.push(format!("function:\n{}", function.marked()));
-        }
-    }
-    if !t.contributors.is_empty() {
-        out.push("main-thread time, largest first:".into());
-    }
-    for c in &t.contributors {
-        let url = c
-            .url
-            .as_ref()
-            .map(|u| format!(" in {u}"))
-            .unwrap_or_default();
-        out.push(format!("{}{url}: {}", c.activity, ms(c.total_ms)));
-    }
-    out.push(format!("raw trace: {}", t.file));
-    out.join("\n")
 }
 
 /// The outcome first (all passed, or which step failed and why, and which
@@ -2737,6 +2687,7 @@ const HELP_TOPICS: &[&str] = &[
     "actions",
     "viewport",
     "test_setup",
+    "captures",
 ];
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
@@ -2746,14 +2697,21 @@ const HELP_TOPICS: &[&str] = &[
 /// `network_messages` (#202), 15.5 KiB since `inspect` (#201), 16 KiB
 /// since `site_brief` (#204), 16.5 KiB since `set_viewport` (#612),
 /// 17 KiB since `emulate_media` (#613), 17.5 KiB since `test_setup` (#618).
+/// 18 KiB since `compare_screenshots` (#625).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 17 * 1024 + 512;
+const TOOLS_BUDGET: usize = 18 * 1024;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
     Some(match topic {
         "saved" => format!(
             "run_saved replays a workflow saved from the journal (clast-browser journal save), by name, in this workspace. It is owner only: it works for a server that acts with the person's owner token and fails with forbidden for one given CLAST_BROWSER_TOKEN, a workspace token. vars gives each value_N and url_N of the saved workflow its text (url_N stands for a recorded navigation's URL when journal.full_urls was off; clast-browser journal save lists them); secrets gives each secret_N its value (at most {MAX_SECRETS}, shown as {SECRET_MARK}). A variable left out fails the step that needs it. tab names the tab to run on; without it a new tab opens, named in the result. It returns what workflow returns for the replay; when a step failed it also returns the snapshot taken then, so you can decide whether to repair the run or record it again. It takes no action id: the replay runs on another connection than the workspace's, so receipt could not find it. {UNTRUSTED_NOTE}"
+        ),
+        "captures" => format!(
+            "screenshot with save:true returns a path and size. compare_screenshots reads two local PNG paths and compares exact 8-bit RGBA pixels. Its rectangle is x y width height in pixels, from the top left. A difference PNG uses pink for changes and light gray for the rest. The newest {} screenshots and differences together are kept under the state directory. A difference is sent inline at up to {} KiB and {} pixels. Larger differences return a path only.",
+            captures::KEEP,
+            captures::INLINE_BYTES / 1024,
+            captures::INLINE_PIXELS,
         ),
         "workflow" => format!(
             "workflow runs steps on a tab in one call, in order, stopping at the first that fails unless it has \"optional\":true (then it is reported as skipped and the rest run). It returns which step failed and why and which steps did not run (or that all passed), the text extract steps read, the tab's final URL and title, and handles to a snapshot and screenshot taken at the end; fetch those with evidence only if you need them. The whole workflow has {WORKFLOW_DEADLINE_MS} ms and at most 64 steps.\n\nSteps: {{\"step\":\"navigate\",\"url\":U}}, {{\"step\":\"click\",\"ref\":R}} or {{\"step\":\"click\",\"selector\":CSS}}, {{\"step\":\"type\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"fill\",\"ref\" or \"selector\",\"text\":T}}, {{\"step\":\"press\",\"key\":K}} and {{\"step\":\"paste\",\"text\":T}} with an optional \"ref\" or \"selector\" to focus first, {{\"step\":\"select_option\",\"ref\" or \"selector\",\"option\":value or label}}, {{\"step\":\"pointer\",\"ref\" or \"selector\",\"gesture\":G}} with optional \"origin\" and \"unit\" as the pointer tool takes them (but not its down, move and up gestures, which hold the button across calls), {{\"step\":\"sleep\",\"ms\":N}} (at most {MAX_SLEEP_MS}), {{\"step\":\"set_viewport\",\"preset\":P}} or {{\"step\":\"set_viewport\",\"width\":W,\"height\":H,\"scale\":S}} or {{\"step\":\"set_viewport\",\"reset\":true}} (see browser_help viewport), {{\"step\":\"extract\",\"ref\" or \"selector\"}} (the names and values in the element, as untrusted page text), {{\"step\":\"wait\",\"text\":T or \"visible\":{{\"ref\" or \"selector\"}} or \"gone\":{{...}} or \"url\":part,\"timeout_ms\":N}} (default 5000, at most 60000), {{\"step\":\"assert\",\"text\":T or \"visible\":{{...}} or \"gone\":{{...}} or \"url\":part}}. Text conditions match the tab's snapshot text; url conditions match part of the tab's URL. A step that acts on an element needs its selector to match exactly one element when it runs (several fail with ambiguous_match, before any input); a condition checks the first match.\n\nSecrets: secrets is an object of at most {MAX_SECRETS} values by name. A type, fill or paste step sends \"secret\":name in place of \"text\". Once a workflow has secrets, its result and evidence show each value as {SECRET_MARK} and it captures no screenshot. {UNTRUSTED_NOTE}"
@@ -2840,7 +2798,8 @@ fn tools() -> Value {
         { "name": "paste", "description": "Paste text into the focused element, focusing ref first if given. The person's clipboard is untouched.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "text"]) },
         { "name": "upload", "description": "Set a file input to local files, at most 50 MB each; this server reads them.", "inputSchema": tab_ref(json!({ "paths": { "type": "array", "items": string, "minItems": 1 } }), &["tab", "ref", "paths"]) },
         { "name": "answer_dialog", "description": "Accept or dismiss the tab's open JavaScript dialog; text answers a prompt. While one is open, changes answer dialog_open.", "inputSchema": schema(json!({ "tab": tab, "accept": { "type": "boolean" }, "text": string }), &["tab", "accept"]) },
-        { "name": "screenshot", "description": "PNG of the viewport, the full page, or one element by ref. A Chromium element shot carries an observation for pointer.", "inputSchema": tab_ref(json!({ "full_page": { "type": "boolean" } }), &["tab"]) },
+        { "name": "screenshot", "description": "PNG of viewport, full page or element. save returns a path. Element shots can carry a pointer observation.", "inputSchema": tab_ref(json!({ "full_page": { "type": "boolean" }, "save": { "type": "boolean" } }), &["tab"]) },
+        { "name": "compare_screenshots", "description": "Compare local PNGs by pixel. See browser_help captures.", "inputSchema": schema(json!({ "before": string, "after": string }), &["before", "after"]) },
         { "name": "tabs", "description": "This session's tabs with URL and title.", "inputSchema": schema(json!({}), &[]) },
         {
             "name": "set_viewport",
