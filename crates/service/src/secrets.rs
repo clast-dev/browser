@@ -372,11 +372,11 @@ impl Redactor {
                         while !s.is_char_boundary(end) {
                             end -= 1;
                         }
-                        // A mark an engine left in the value is no part of it.
-                        let own = match text.starts_with(SECRET_MARK) {
-                            true => at + SECRET_MARK.len(),
-                            false => at,
-                        };
+                        // The marks an engine left in the value are no part of it.
+                        let mut own = at;
+                        while text[own - at..].starts_with(SECRET_MARK) {
+                            own += SECRET_MARK.len();
+                        }
                         let own = s.get(own..end).unwrap_or_default();
                         let long = own.chars().nth(MIN_CUT - 1).is_some();
                         if !long
@@ -1324,6 +1324,11 @@ mod tests {
                 ["blob:http://a.test/12", "Reset your password"],
             ),
             (
+                "Bücher.22",
+                ["https://xn--bcher-kva.22.test/", "bücher.22.test"],
+                ["https://[secret].test/", "[secret].test"],
+            ),
+            (
                 "Bu\u{308}cher22",
                 ["https://xn--bcher22-n2a.test/", "bücher22.test"],
                 ["https://[secret].test/", "[secret].test"],
@@ -1403,6 +1408,17 @@ mod tests {
             // Ordinary text that only looks like the start of what is left.
             ("Password was [secret]-", "Password was [secret]-"),
             ("Section [sec", "Section [sec"),
+        ] {
+            let mut s = shown.to_owned();
+            r.str(&mut s);
+            assert_eq!(s, hidden);
+        }
+        // Two passwords next to each other leave two marks.
+        let held = ["Hunter22", "abcd"].map(str::to_owned);
+        let r = redactor(&["22abcd-key-8734"]).over(&held).unwrap();
+        for (shown, hidden) in [
+            ("[secret][secret]-key-8734.", "[secret]."),
+            ("[secret][secret]-", "[secret][secret]-"),
         ] {
             let mut s = shown.to_owned();
             r.str(&mut s);

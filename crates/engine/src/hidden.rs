@@ -224,18 +224,28 @@ impl Overlaps {
 /// outside ASCII encoded, which works for whole labels only, and as a browser
 /// shows the encoded ones, which can be other characters than were typed.
 pub fn host_forms(value: &str) -> impl Iterator<Item = String> + use<> {
+    // More of the host follows a value: alone, one that ends in a number would
+    // have to be an IP address.
+    const REST: &str = ".a";
     let encodes = !value.is_ascii() && value.chars().nth(MAX_HOST).is_none();
+    let host = match encodes.then(|| url::Host::parse(&format!("{value}{REST}"))) {
+        Some(Ok(url::Host::Domain(host))) => Some(host),
+        _ => None,
+    };
     // Encoding drops invisible characters: what is left of them can be a letter
     // that any host has.
     let least = value.chars().take(MIN_COPIED).count();
-    let encoded = match encodes.then(|| url::Host::parse(value)) {
-        Some(Ok(url::Host::Domain(host))) if host.len() >= least => Some(host),
-        _ => None,
-    };
-    let lowercase = value.to_lowercase();
-    let shown = encoded.as_deref().map(url::quirks::domain_to_unicode);
-    let shown = shown.filter(|s| *s != lowercase && Some(s) != encoded.as_ref());
-    std::iter::once(lowercase).chain(encoded).chain(shown)
+    let shown = host.as_deref().map(url::quirks::domain_to_unicode);
+    let mut forms = vec![value.to_lowercase()];
+    for host in [host, shown].into_iter().flatten() {
+        if let Some(form) = host.strip_suffix(REST)
+            && form.chars().count() >= least
+            && !forms.iter().any(|f| f == form)
+        {
+            forms.push(form.to_owned());
+        }
+    }
+    forms.into_iter()
 }
 
 /// Where `needle` starts in `s`, overlapping occurrences included.
@@ -351,7 +361,13 @@ mod tests {
                 "Bu\u{308}cher",
                 &["bu\u{308}cher", "xn--bcher-kva", "bücher"],
             ),
+            (
+                "Bu\u{308}cher.22",
+                &["bu\u{308}cher.22", "xn--bcher-kva.22", "bücher.22"],
+            ),
+            ("\u{212a}elvin", &["kelvin"]),
             ("\u{ad}\u{ad}\u{ad}a", &["\u{ad}\u{ad}\u{ad}a"]),
+            ("\u{ad}\u{ad}\u{ad}ü", &["\u{ad}\u{ad}\u{ad}ü", "xn--tda"]),
         ] {
             assert_eq!(host_forms(value).collect::<Vec<_>>(), forms);
         }
