@@ -146,6 +146,10 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
 pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
 pub use clast_browser_protocol::{
+    SETUP_ITEM_FORM, SetupCookie, SetupInfo, SetupItem, SetupKind, SetupScript, SetupStorage,
+    TestSetup,
+};
+pub use clast_browser_protocol::{
     VIEWPORT_PRESETS, ViewportPreset, parse_viewport, viewport_choice, viewport_preset,
 };
 pub use clast_browser_protocol::{exe_build, older_build};
@@ -2028,6 +2032,39 @@ pub fn describe_notice(notice: &Notice) -> String {
 /// Said when the service's event buffer overflowed, so the agent does not
 /// read a gap as silence.
 pub const MISSED_EVENTS: &str = "some events were missed; this list is incomplete";
+
+/// A tab's setup as text, in the order it applies: id, kind, origin, storage
+/// keys or size of the source, and the error it last ended with. The MCP
+/// adapter and the CLI both print it.
+pub fn describe_test_setup(setup: &TestSetup) -> String {
+    let mut out = String::new();
+    if let Some(added) = &setup.added {
+        out.push_str(&format!("added {added}\n"));
+    }
+    if setup.items.is_empty() {
+        out.push_str("nothing waits for the tab's next page\n");
+    }
+    for item in &setup.items {
+        let kind = match item.kind {
+            SetupKind::LocalStorage => "local_storage",
+            SetupKind::SessionStorage => "session_storage",
+            SetupKind::Script => "script",
+        };
+        let origin = item.origin.as_deref().unwrap_or("any origin");
+        out.push_str(&format!("{}  {kind}  {origin}", item.id));
+        if !item.keys.is_empty() {
+            out.push_str(&format!("  keys: {}", item.keys.join(", ")));
+        }
+        if let Some(bytes) = item.source_bytes {
+            out.push_str(&format!("  source: {bytes} bytes"));
+        }
+        if let Some(error) = &item.error {
+            out.push_str(&format!("  failed: {error}"));
+        }
+        out.push('\n');
+    }
+    out
+}
 
 /// One line per request: id, method, outcome, type, URL, message count and
 /// starting script, whose function name is left out as it can be any text.

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::evidence::Log;
+use crate::test_setup;
 
 #[derive(Debug, Clone)]
 pub struct Event {
@@ -103,6 +104,7 @@ struct Tracked {
     /// The page's frames that have a renderer of their own, by frame id: the
     /// session the browser attached to each.
     frames: HashMap<String, String>,
+    setup: Arc<Mutex<test_setup::Active>>,
 }
 
 /// The page that `session` belongs to: its own session, or that of one of
@@ -293,6 +295,7 @@ impl Cdp {
         let (dialog, shown) = watch::channel(None);
         let opening = Opening::new(watch::channel(None).0);
         let loading = Arc::<AtomicBool>::default();
+        let setup = Arc::<Mutex<test_setup::Active>>::default();
         let tracked = Tracked {
             main: main.to_owned(),
             revision: value.clone(),
@@ -302,6 +305,7 @@ impl Cdp {
             log,
             passwords,
             frames: HashMap::new(),
+            setup: setup.clone(),
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
@@ -309,6 +313,7 @@ impl Cdp {
             opening,
             loading,
             shown,
+            setup,
             session: session.to_owned(),
             revisions: self.revisions.clone(),
         }
@@ -337,6 +342,7 @@ pub struct Revision {
     opening: Opening,
     loading: Arc<AtomicBool>,
     shown: watch::Receiver<Option<Shown>>,
+    setup: Arc<Mutex<test_setup::Active>>,
     session: String,
     revisions: Revisions,
 }
@@ -344,6 +350,24 @@ pub struct Revision {
 impl Revision {
     pub fn get(&self) -> u64 {
         self.value.load(Ordering::Relaxed)
+    }
+
+    /// Has the page take what waits in an unloaded tab, in place of its own.
+    pub fn share_setup(&mut self, setup: Arc<Mutex<test_setup::Active>>) {
+        if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
+            tracked.setup = setup.clone();
+        }
+        self.setup = setup;
+    }
+
+    pub fn shared_setup(&self) -> Arc<Mutex<test_setup::Active>> {
+        self.setup.clone()
+    }
+
+    /// What waits for the tab's next documents. The reader takes out each
+    /// storage item as the page reports it written.
+    pub fn setup(&self) -> std::sync::MutexGuard<'_, test_setup::Active> {
+        lock(&self.setup)
     }
 
     /// The session of the page's frame `frame`, when that has a renderer of
@@ -980,6 +1004,19 @@ fn frame_event(
         "Runtime.bindingCalled" if params["name"] == passwords::BINDING => {
             let report = params["payload"].as_str().unwrap_or_default();
             lock(&page.passwords).record(report);
+            true
+        }
+        // Here, in the reader, so that a written item's script goes before
+        // the page can ask for its next document.
+        "Runtime.bindingCalled" if own && params["name"] == test_setup::BINDING => {
+            let report = params["payload"].as_str().unwrap_or_default();
+            let done = lock(&page.setup).hear(report);
+            if let Some(commands) = commands.upgrade() {
+                for script in done {
+                    let script = json!({ "identifier": script });
+                    commands.send_and_forget(Some(session), test_setup::REMOVE, script);
+                }
+            }
             true
         }
         // Nobody listens to a frame's own session.
