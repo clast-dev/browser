@@ -2300,8 +2300,9 @@ answer to one that came without the network, from the cache, a service worker, a
   looks like, such as a 404 from the cache. A worker that ends in its first
   moments can look the same.
 
-When the page ends a worker, or leaves, before the script arrived, Chromium may
-report no answer at all. The script then stays `pending`.
+When the page ends a worker, or leaves, before the script arrived or in the
+worker's first moments, Chromium may report no answer at all. The script then
+stays `pending`, also if it ran.
 
 While a tab has request rules, a script that the cache checked with the server
 reads 200, not 304. When a rule or the cache answers with a redirect, the entry
