@@ -1,0 +1,151 @@
+//! An element's screenshot leaves the page where the person scrolled it
+//! (#795), and still shows the whole element.
+
+use std::time::{Duration, Instant};
+
+use clast_browser_engine::{Area, Context, DriveInput, Engine, PageScriptValue, TabId};
+use clast_browser_engine_chromium::{
+    Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
+};
+use serde_json::{Value, json};
+
+/// Buttons of 80 by 60 with a blue border and a red fill. The person looks at
+/// [100, 4304]: `edge` is cut by the top of the view, `skipped` is not drawn
+/// out of view, and `nested` is cut off by two parts that scroll.
+const PAGE: &str = "data:text/html,<style>\
+    *{margin:0} body{height:9000px;width:3000px}\
+    button{all:unset;box-sizing:border-box;position:absolute;width:80px;height:60px;\
+      background:rgb(255,0,0);border:5px solid rgb(0,0,255)}\
+    .part{position:absolute;overflow:auto;width:200px;height:150px;scroll-behavior:smooth}\
+    .part>div{position:relative;width:900px;height:2000px}\
+    </style>\
+    <button aria-label=top style='left:40px;top:30px'></button>\
+    <div style='content-visibility:auto;position:absolute;top:200px;width:300px;height:200px'>\
+      <button aria-label=skipped style='left:40px;top:30px'></button></div>\
+    <button aria-label=edge style='left:140px;top:4270px'></button>\
+    <button aria-label=aside style='left:2500px;top:8000px'></button>\
+    <div class=part id=outer style='left:300px;top:4400px;width:300px;height:250px'><div>\
+      <div class=part id=inner style='left:20px;top:900px'><div>\
+        <button aria-label=nested style='left:500px;top:1200px'></button>\
+        <button aria-label=fixed style='position:fixed;left:20px;top:300px'></button>\
+      </div></div></div></div>\
+    <div class=part id=list style='left:300px;top:4700px'><div>\
+      <button aria-label=item style='left:500px;top:1200px'></button></div></div>";
+
+/// Where the page and both of its parts are scrolled to.
+const SCROLLED: &str =
+    "[scrollX, scrollY, outer.scrollLeft, outer.scrollTop, inner.scrollLeft, inner.scrollTop]";
+
+async fn launch() -> Chromium {
+    let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+        .await
+        .unwrap()
+        .unwrap();
+    let opts = LaunchOptions {
+        no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+        ..LaunchOptions::default()
+    };
+    Chromium::launch(&exe, &opts).await.unwrap()
+}
+
+async fn eval(context: &ChromiumContext, tab: &TabId, script: &str) -> Value {
+    let answer = context.run_page_script(tab, script, Duration::from_secs(5));
+    match answer.await.unwrap().1 {
+        PageScriptValue::Returned(value) => value,
+        other => panic!("{script}: {other:?}"),
+    }
+}
+
+/// [`PAGE`] where the person scrolled it, and the ref of each of `names`.
+async fn scrolled<const N: usize>(
+    context: &ChromiumContext,
+    names: [&str; N],
+) -> (TabId, [Area; N]) {
+    let tab = context.open_tab(Some(PAGE)).await.unwrap();
+    let text = context.snapshot(&tab).await.unwrap().text;
+    let areas = names.map(|name| {
+        let line = text.lines().find(|line| line.contains(name)).unwrap();
+        let r = line.split("[ref=").nth(1).unwrap();
+        Area::Element(r.split(']').next().unwrap().to_owned())
+    });
+    let scroll = "scrollTo(100, 4304); inner.scrollTo({left: 7, top: 11, behavior: 'instant'});";
+    let at = eval(context, &tab, &format!("{scroll} {SCROLLED}")).await;
+    assert_eq!(at, json!([100, 4304, 0, 0, 7, 11]));
+    // `skipped` is dropped from the picture a frame later.
+    eval(
+        context,
+        &tab,
+        "new Promise(done => requestAnimationFrame(() => setTimeout(() => done(1), 50)))",
+    )
+    .await;
+    (tab, areas)
+}
+
+/// Panics unless `png` is a whole button.
+fn assert_whole(png: &[u8], name: &str) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (80, 60), "{name}");
+    let channels = info.color_type.samples();
+    for (i, pixel) in pixels[..info.buffer_size()].chunks(channels).enumerate() {
+        let (x, y) = (i % 80, i / 80);
+        let border = !(5..75).contains(&x) || !(5..55).contains(&y);
+        let want = if border { [0, 0, 255] } else { [255, 0, 0] };
+        assert_eq!(pixel[..3], want, "{name}: pixel {x},{y}");
+    }
+}
+
+#[tokio::test]
+async fn an_elements_screenshot_leaves_the_page_where_it_was_scrolled() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let names = ["top", "skipped", "edge", "aside", "nested", "fixed"];
+    let (tab, areas) = scrolled(&context, names).await;
+    for (name, area) in names.iter().zip(&areas) {
+        let shot = context.screenshot(&tab, area).await.unwrap();
+        assert_whole(&shot.png, name);
+        let at = eval(&context, &tab, SCROLLED).await;
+        assert_eq!(at, json!([100, 4304, 0, 0, 7, 11]), "{name}");
+    }
+}
+
+/// The page, and a part whose own element is captured, which moves for it.
+#[tokio::test]
+async fn a_person_scrolls_on_while_an_element_is_captured_over_and_over() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    for (name, at, scroll, end) in [
+        ("item", [210.0, 400.0], "list.scrollTop", 1000),
+        ("top", [20.0, 20.0], "scrollY", 5304),
+    ] {
+        // A tab each: Chromium sends the next wheel to the part it last scrolled.
+        let (tab, [area]) = scrolled(&context, [name]).await;
+        let wheel = async {
+            for _ in 0..10 {
+                let down = DriveInput::Wheel(at, [0.0, 100.0]);
+                context.drive(&tab, &down).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(37)).await;
+            }
+        };
+        let mut wheel = std::pin::pin!(wheel);
+        loop {
+            tokio::select! {
+                () = &mut wheel => break,
+                shot = context.screenshot(&tab, &area) => match shot {
+                    Ok(shot) => assert_whole(&shot.png, name),
+                    // Scrolling the part moves the element off its picture.
+                    Err(error) => assert!(error.to_string().contains("retry"), "{name}: {error}"),
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while eval(&context, &tab, scroll).await != json!(end) {
+            let at = eval(&context, &tab, scroll).await;
+            assert!(Instant::now() < deadline, "{name}: stopped at {at}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}

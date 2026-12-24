@@ -2,6 +2,7 @@ mod certificate_hosts;
 mod drag_navigation;
 mod drive_pointer;
 mod drive_popups;
+mod element_shots;
 #[path = "../../../../tests/support/file_url.rs"]
 mod file_url;
 mod frames;
