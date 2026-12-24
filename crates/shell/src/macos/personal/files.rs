@@ -107,13 +107,20 @@ impl Files {
         self.0.retain(|item| item.request.id != id);
     }
 
-    /// Where running downloads go.
+    /// Where downloads go, or went after another began to look for a name.
     fn taken(&self) -> Vec<PathBuf> {
-        let saving = self.0.iter().filter_map(|item| match &item.state {
+        let taken = self.0.iter().filter_map(|item| match &item.state {
             State::Saving(path) => path.clone(),
+            State::Saved(path) => Some(path.clone()),
             _ => None,
         });
-        saving.collect()
+        taken.collect()
+    }
+
+    /// Whether the download still waits for its name. It may have failed.
+    fn unnamed(&mut self, id: u64) -> bool {
+        let item = self.item(id);
+        item.is_some_and(|item| matches!(item.state, State::Saving(None)))
     }
 
     /// Whether `tab` has a question that waits for the person.
@@ -309,6 +316,9 @@ impl Shell {
         cx.spawn(async move |shell, cx| {
             let path = free.await;
             let _ = shell.update(cx, |shell, cx| {
+                if !shell.personal.files.unnamed(id) {
+                    return;
+                }
                 // Another download may have got the name meanwhile.
                 match shell.personal.files.taken().contains(&path) {
                     true => shell.save_into(id, folder, cx),
@@ -651,7 +661,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn two_downloads_of_one_name_saved_at_once_get_two_names(cx: &mut gpui::TestAppContext) {
+    fn downloads_of_one_name_saved_at_once_get_names_of_their_own(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let (actions, _commands) = mpsc::channel(8);
         let window = cx.add_window(move |window, cx| {
@@ -662,19 +672,28 @@ mod tests {
         let (answers, _events) = Personal::new(state.path().into()).answer_files();
         let folder = state.path().join("Downloads");
         let saving = window.update(cx, |shell, window, cx| {
-            for id in [1, 2] {
+            for id in [1, 2, 3, 4] {
                 let event = Reply::File(download(id, "t1", "a.pdf"), answers.clone());
                 shell.personal_reply(event, window, cx);
             }
-            for id in [1, 2] {
+            for id in [1, 2, 3, 4] {
                 shell.save_into(id, folder.clone(), cx);
             }
+            // One is there before the others have their names, one fails.
+            shell.save_file(1, folder.join("a.pdf"), false, cx);
+            shell.personal_file(FileEvent::Saved(1, true), answers.clone(), window, cx);
+            shell.personal_file(FileEvent::Saved(4, false), answers.clone(), window, cx);
         });
         saving.unwrap();
         cx.run_until_parked();
-        let taken = window.update(cx, |shell, _, _| shell.personal.files.taken());
-        let mut taken = taken.unwrap();
+        let end = window.update(cx, |shell, _, _| {
+            let failed = &shell.personal.files.item(4).unwrap().state;
+            assert!(matches!(failed, State::Failed), "it stays as it ended");
+            shell.personal.files.taken()
+        });
+        let mut taken = end.unwrap();
         taken.sort();
-        assert_eq!(taken, [folder.join("a (2).pdf"), folder.join("a.pdf")]);
+        let names = ["a (2).pdf", "a (3).pdf", "a.pdf"];
+        assert_eq!(taken, names.map(|name| folder.join(name)));
     }
 }
