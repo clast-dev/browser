@@ -170,12 +170,19 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
     assert_eq!(clip_pointer(&clicked), Some([35., 21., 1.]));
     // The screencast can echo a crop during capture. The person must
     // still see a viewport and be able to click outside the element.
-    let live = frame_as(&mut watch, clast_browser_sdk::FrameFormat::Png).await;
-    assert_eq!(live.css_size, Some(viewport));
     assert!(viewport[0] > 260. && viewport[1] > 120.);
-    let (width, _, pixels) = decode(&live.image);
-    assert_eq!(pixels[0], [222, 23, 73], "crop leaked into the viewport");
-    assert!(width > 260);
+    loop {
+        let live = frame_as(&mut watch, clast_browser_sdk::FrameFormat::Png).await;
+        assert_eq!(live.css_size, Some(viewport));
+        let (width, _, pixels) = decode(&live.image);
+        assert_eq!(pixels[0], [222, 23, 73], "crop leaked into the viewport");
+        assert!(width > 260);
+        // Until the click shows. Clips keep the watch on PNG by then, so the
+        // next JPEG is of this page or a later one.
+        if pixels[82 * width as usize + 72] == [20, 120, 54] {
+            break;
+        }
+    }
     driver
         .browser()
         .drive(
@@ -215,9 +222,19 @@ async fn owner_element_clip_tracks_real_chromium_input_and_refuses_other_content
         );
         tokio::time::sleep(Duration::from_millis(170)).await;
     }
-    let feedback = frame_as(&mut watch, clast_browser_sdk::FrameFormat::Jpeg).await;
+    // The press wakes the watch, which can start its stream over and send the
+    // picture from before the drag once more (#700).
+    let feedback = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = frame_as(&mut watch, clast_browser_sdk::FrameFormat::Jpeg).await;
+            if frame.image != before_drag.image {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("drag feedback froze");
     assert_eq!(super::jpeg_size(&feedback.image), viewport);
-    assert_ne!(feedback.image, before_drag.image, "drag feedback froze");
     driver
         .browser()
         .drive(
