@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use clast_browser_engine::fake::LoggingEngine;
+use clast_browser_engine_fake::LoggingEngine;
 use clast_browser_sdk::settings::{self, Setting};
 use clast_browser_sdk::{
     Client, ErrorCode, JournalAgent, JournalEvent, UploadSource, WorkflowStep,
@@ -18,7 +18,7 @@ use serde_json::json;
 struct Running {
     socket: PathBuf,
     owner: Client,
-    service: Arc<Service<LoggingEngine>>,
+    service: Arc<Service>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 

@@ -4,11 +4,9 @@
 use clast_browser_engine::Engine;
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 
-#[path = "../../../tests/support/file_url.rs"]
-mod file_url;
-#[path = "../../../tests/support/inspect.rs"]
-mod inspect;
-use file_url::file_url;
+#[path = "../../../../tests/support/inspect.rs"]
+mod shared;
+use crate::file_url::file_url;
 
 #[tokio::test]
 async fn an_inspected_element_reads_like_in_every_other_engine() {
@@ -23,5 +21,5 @@ async fn an_inspected_element_reads_like_in_every_other_engine() {
     let chromium = Chromium::launch(&exe, &opts).await.unwrap();
     let context = chromium.create_context().await.unwrap();
     let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/inspect.html");
-    inspect::assert_inspects(&context, &file_url(fixture)).await;
+    shared::assert_inspects(&context, &file_url(fixture)).await;
 }

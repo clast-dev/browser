@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_engine::fake::{FAKE_TITLE, FakeEngine};
+use clast_browser_engine_fake::{FAKE_TITLE, FakeEngine};
 use clast_browser_sdk::{
     BrowserMode, Client, ErrorCode, HumanReason, Provenance, SessionInfo, SessionState,
     WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
@@ -17,7 +17,7 @@ use clast_browser_service::Service;
 
 struct Env {
     socket: std::path::PathBuf,
-    service: Arc<Service<FakeEngine>>,
+    service: Arc<Service>,
     owner: Client,
     _dir: tempfile::TempDir,
 }

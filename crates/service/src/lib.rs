@@ -25,9 +25,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
-    BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, Engine, EngineError,
-    InspectTarget, LoginBinding, PageScriptValue, PointFrame, Pointer, Refusal, TabId, TabInfo,
-    TrafficPoint,
+    BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, DynContext, DynEngine,
+    Engine, EngineError, InspectTarget, LoginBinding, PageScriptValue, PointFrame, Pointer,
+    Refusal, TabId, TabInfo, TrafficPoint,
 };
 use clast_browser_os::local::{self, Listener, ReadHalf, WriteHalf};
 use clast_browser_protocol::settings::{self, Key, Setting};
@@ -177,11 +177,13 @@ impl Kind {
 }
 
 /// Starts a browser: the first one, or a new one after the last ended.
-pub type Relaunch<E> = Box<
-    dyn Fn() -> Pin<Box<dyn Future<Output = clast_browser_engine::Result<E>> + Send>> + Send + Sync,
+pub type Relaunch = Box<
+    dyn Fn() -> Pin<Box<dyn Future<Output = clast_browser_engine::Result<DynEngine>> + Send>>
+        + Send
+        + Sync,
 >;
 
-pub struct Config<E> {
+pub struct Config {
     /// The state directory, holding live settings and the trace and recording directories.
     pub files_dir: PathBuf,
     /// Cap on loaded tabs for each workspace ([`Context::set_max_loaded_tabs`]).
@@ -190,25 +192,25 @@ pub struct Config<E> {
     /// [unstarted](Service::unstarted) service, and a new one after the
     /// last ended. Without it, a service whose browser crashed answers
     /// every call with an error.
-    pub relaunch: Option<Relaunch<E>>,
+    pub relaunch: Option<Relaunch>,
     /// The effective settings, as [`Op::Settings`] reports them.
     pub settings: Vec<Setting>,
 }
 
 /// Starts and removes the browser of each session, for a service whose
 /// sessions each have their own ([`Service::set_session_browsers`]).
-pub struct SessionBrowsers<E> {
+pub struct SessionBrowsers {
     /// Starts session `id`'s browser on the profile its earlier ones left,
     /// or on a new one.
-    pub launch: LaunchSession<E>,
+    pub launch: LaunchSession,
     /// Deletes session `id`'s profile, if it has one; none of its browsers
     /// runs. Fails with why it could not.
     pub remove: RemoveSession,
 }
 
 /// Starts the browser of the session it is given.
-pub type LaunchSession<E> = Box<
-    dyn Fn(&str) -> Pin<Box<dyn Future<Output = clast_browser_engine::Result<E>> + Send>>
+pub type LaunchSession = Box<
+    dyn Fn(&str) -> Pin<Box<dyn Future<Output = clast_browser_engine::Result<DynEngine>> + Send>>
         + Send
         + Sync,
 >;
@@ -217,17 +219,20 @@ pub type LaunchSession<E> = Box<
 pub type RemoveSession =
     Box<dyn Fn(&str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
-pub struct Service<E: Engine> {
+pub struct Service {
     /// Each browser slot by what it serves: [`SHARED`] by every workspace,
     /// or a session id for that session's own browser.
-    browsers: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Slot<E>>>>>,
+    browsers: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Slot>>>>,
     /// The generation the next browser started gets; unique across slots.
     next_generation: std::sync::atomic::AtomicU64,
     /// Set when each session has its own browser.
-    session_browsers: std::sync::OnceLock<SessionBrowsers<E>>,
+    session_browsers: std::sync::OnceLock<SessionBrowsers>,
     /// Set by [`Service::close_browsers`]: no browser starts after it.
     browsers_closed: AtomicBool,
-    relaunch: Option<Relaunch<E>>,
+    relaunch: Option<Relaunch>,
+    /// [`Engine::forget_cookies`] of this service's engine, known from its
+    /// first browser on: site data is only ever carried out of one.
+    forget_cookies: std::sync::OnceLock<fn(&mut clast_browser_engine::SiteData, &[CookieKey])>,
     capabilities: &'static [Capability],
     engine_name: &'static str,
     prefer_webkit: bool,
@@ -235,7 +240,7 @@ pub struct Service<E: Engine> {
     crashed: std::sync::Mutex<HashSet<u64>>,
     activity: Arc<std::sync::Mutex<Activity>>,
     /// SHA-256 of each token → what it grants. Plain tokens are never stored.
-    grants: RwLock<HashMap<[u8; 32], Granted<E>>>,
+    grants: RwLock<HashMap<[u8; 32], Granted>>,
     /// Marks page text in this process's replies; pages cannot predict it.
     nonce: String,
     next_workspace: std::sync::atomic::AtomicU64,
@@ -368,8 +373,8 @@ struct Driven {
     conn: u64,
 }
 
-/// What a token grants in a service on engine `E`.
-type Granted<E> = Grant<Ctx<<E as Engine>::Context>>;
+/// What a token grants.
+type Granted = Grant<Ctx<DynContext>>;
 
 enum Grant<W> {
     Owner,
@@ -453,14 +458,14 @@ impl<W> Grant<W> {
     }
 }
 
-struct ShareHost<'a, E: Engine> {
-    service: &'a Service<E>,
+struct ShareHost<'a> {
+    service: &'a Service,
     pairing: Arc<pairing::Pairing>,
     events: Arc<Stream>,
     id: u64,
 }
 
-impl<E: Engine> Drop for ShareHost<'_, E> {
+impl Drop for ShareHost<'_> {
     fn drop(&mut self) {
         let ended = self.pairing.tab_share_host_gone(self.id);
         if !ended.is_empty() {
@@ -550,8 +555,8 @@ fn session_ids<W>(grants: &HashMap<[u8; 32], Grant<W>>) -> Vec<String> {
 const SHARED: &str = "";
 
 /// A browser that runs, sleeps or crashed, and whoever it serves.
-struct Slot<E> {
-    running: Option<Arc<Running<E>>>,
+struct Slot {
+    running: Option<Arc<Running>>,
     /// Since when the running browser was seen with no loaded tab, for the
     /// sleep after `--engine-sleep-after`; reset by a loaded tab and by a
     /// new browser.
@@ -562,7 +567,7 @@ struct Slot<E> {
     crashed: bool,
 }
 
-impl<E> Slot<E> {
+impl Slot {
     fn empty() -> Self {
         Self {
             running: None,
@@ -572,8 +577,8 @@ impl<E> Slot<E> {
     }
 }
 
-struct Running<E> {
-    engine: E,
+struct Running {
+    engine: DynEngine,
     generation: u64,
 }
 
@@ -1010,11 +1015,11 @@ struct Binding<C> {
     forwarder: Option<Forwarder>,
 }
 
-impl<E: Engine> Service<E> {
+impl Service {
     /// A service around a running engine that writes raw traces and
     /// recordings below `files_dir` and cannot start another browser. Returns it with the
     /// owner token.
-    pub fn new(engine: E, files_dir: PathBuf) -> (Arc<Self>, String) {
+    pub fn new(engine: impl Engine, files_dir: PathBuf) -> (Arc<Self>, String) {
         let config = Config {
             files_dir,
             max_loaded_tabs: None,
@@ -1026,9 +1031,15 @@ impl<E: Engine> Service<E> {
 
     /// A service around a running engine, which is its default workspace
     /// engine. Returns it with the owner token.
-    pub fn with_config(engine: E, config: Config<E>) -> (Arc<Self>, String) {
+    pub fn with_config(engine: impl Engine, config: Config) -> (Arc<Self>, String) {
         let (name, capabilities) = (engine.name(), engine.capabilities());
-        Self::build(Some(engine), name, capabilities, config, false)
+        Self::build(
+            Some(DynEngine::new(engine)),
+            name,
+            capabilities,
+            config,
+            false,
+        )
     }
 
     /// A service with no browser yet: the first call that needs one starts
@@ -1039,20 +1050,24 @@ impl<E: Engine> Service<E> {
     pub fn unstarted(
         name: &'static str,
         capabilities: &'static [Capability],
-        config: Config<E>,
+        config: Config,
     ) -> (Arc<Self>, String) {
         Self::build(None, name, capabilities, config, cfg!(target_os = "macos"))
     }
 
     fn build(
-        engine: Option<E>,
+        engine: Option<DynEngine>,
         engine_name: &'static str,
         capabilities: &'static [Capability],
-        config: Config<E>,
+        config: Config,
         prefer_webkit: bool,
     ) -> (Arc<Self>, String) {
         let owner = random_hex();
         let generation = u64::from(engine.is_some());
+        let forget_cookies = std::sync::OnceLock::new();
+        if let Some(engine) = &engine {
+            let _ = forget_cookies.set(engine.forget_cookies_fn());
+        }
         let spaces = spaces::Spaces::load(&config.files_dir);
         let journal = journal::Journal::new(&config.files_dir, &config.settings);
         let history = Arc::new(history::History::new(&config.files_dir, &config.settings));
@@ -1072,6 +1087,7 @@ impl<E: Engine> Service<E> {
             session_browsers: std::sync::OnceLock::new(),
             browsers_closed: AtomicBool::new(false),
             relaunch: config.relaunch,
+            forget_cookies,
             crashed: std::sync::Mutex::default(),
             activity: Arc::new(std::sync::Mutex::new(Activity {
                 in_flight: 0,
@@ -1125,7 +1141,7 @@ impl<E: Engine> Service<E> {
 
     /// Gives each session a browser of its own from `browsers`, in place of
     /// the one every workspace shares. Set once, before any session exists.
-    pub fn set_session_browsers(&self, browsers: SessionBrowsers<E>) {
+    pub fn set_session_browsers(&self, browsers: SessionBrowsers) {
         if self.session_browsers.set(browsers).is_err() {
             panic!("session browsers are set once");
         }
@@ -1136,8 +1152,8 @@ impl<E: Engine> Service<E> {
     /// browser that nothing ends.
     fn slot(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
-    ) -> Result<Arc<tokio::sync::Mutex<Slot<E>>>, ErrorBody> {
+        ws: &WorkspaceEntry<Ctx<DynContext>>,
+    ) -> Result<Arc<tokio::sync::Mutex<Slot>>, ErrorBody> {
         let key = match self.session_browsers.get() {
             Some(_) => ws.id.as_str(),
             None => SHARED,
@@ -1156,7 +1172,7 @@ impl<E: Engine> Service<E> {
     }
 
     /// Every browser slot, for passes over all of them.
-    fn slots(&self) -> Vec<Arc<tokio::sync::Mutex<Slot<E>>>> {
+    fn slots(&self) -> Vec<Arc<tokio::sync::Mutex<Slot>>> {
         lock(&self.browsers).values().cloned().collect()
     }
 
@@ -1164,8 +1180,8 @@ impl<E: Engine> Service<E> {
     /// crashed browser is noticed here, by the first call after it.
     async fn browser(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
-    ) -> Result<Arc<Running<E>>, ErrorBody> {
+        ws: &WorkspaceEntry<Ctx<DynContext>>,
+    ) -> Result<Arc<Running>, ErrorBody> {
         let slot = self.slot(ws)?;
         let mut slot = slot.lock().await;
         if let Some(r) = slot.running.take_if(|r| r.engine.exited()) {
@@ -1200,8 +1216,10 @@ impl<E: Engine> Service<E> {
                 });
             }
         };
+        let engine = engine.map_err(error)?;
+        let _ = self.forget_cookies.set(engine.forget_cookies_fn());
         let running = Arc::new(Running {
-            engine: engine.map_err(error)?,
+            engine,
             generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
         });
         slot.empty_since = None;
@@ -1225,7 +1243,7 @@ impl<E: Engine> Service<E> {
     /// A crashed browser taken out of `slot`: recorded as crashed, in the
     /// slot and by `mark_crashed` before its first await, so a cancelled
     /// call cannot leave it unrecorded; then its process reaped.
-    async fn crashed_in(&self, slot: &mut Slot<E>, r: &Running<E>) {
+    async fn crashed_in(&self, slot: &mut Slot, r: &Running) {
         slot.crashed = true;
         self.mark_crashed(r.generation).await;
         r.engine.close().await;
@@ -1384,7 +1402,7 @@ impl<E: Engine> Service<E> {
     async fn exit_idle_in(
         &self,
         key: &str,
-        slot: &mut Slot<E>,
+        slot: &mut Slot,
         idle: Duration,
         keep_tabs: bool,
     ) -> bool {
@@ -1443,7 +1461,7 @@ impl<E: Engine> Service<E> {
     /// none beyond a call. `empty_since` is the browser's own.
     async fn sleep(
         &self,
-        served: &[Arc<WorkspaceEntry<Ctx<E::Context>>>],
+        served: &[Arc<WorkspaceEntry<Ctx<DynContext>>>],
         generation: u64,
         idle: Duration,
         empty_since: &mut Option<Instant>,
@@ -1541,9 +1559,9 @@ impl<E: Engine> Service<E> {
     /// is its answer instead.
     async fn context(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
-        browser: &Running<E>,
-    ) -> Result<(Arc<Ctx<E::Context>>, u32, Option<Notice>), ErrorBody> {
+        ws: &WorkspaceEntry<Ctx<DynContext>>,
+        browser: &Running,
+    ) -> Result<(Arc<Ctx<DynContext>>, u32, Option<Notice>), ErrorBody> {
         let mut b = ws.binding.lock().await;
         // A call that was running when its session closed gets no new context.
         if ws.session.is_closed() {
@@ -1582,7 +1600,7 @@ impl<E: Engine> Service<E> {
         Ok((context, b.epoch, notice))
     }
 
-    async fn new_context(&self, engine: &E) -> Result<Ctx<E::Context>, ErrorBody> {
+    async fn new_context(&self, engine: &DynEngine) -> Result<Ctx<DynContext>, ErrorBody> {
         let context = engine.create_context().await.map_err(error)?;
         if self.max_loaded_tabs.is_some() {
             context
@@ -1594,7 +1612,7 @@ impl<E: Engine> Service<E> {
 
     /// After a call failed because the browser crashed: the workspace has
     /// heard of it, so its next call runs in a new browser.
-    async fn crash_reported(&self, ws: &WorkspaceEntry<Ctx<E::Context>>, generation: u64) {
+    async fn crash_reported(&self, ws: &WorkspaceEntry<Ctx<DynContext>>, generation: u64) {
         let mut b = ws.binding.lock().await;
         if b.context.as_ref().is_some_and(|(g, _)| *g == generation) {
             b.context = None;
@@ -1608,7 +1626,7 @@ impl<E: Engine> Service<E> {
     /// `epoch`. `None` when the engine pushes no events.
     fn forward(
         &self,
-        context: &Arc<Ctx<E::Context>>,
+        context: &Arc<Ctx<DynContext>>,
         events: &Arc<Stream>,
         feed: (u64, u32),
     ) -> Option<Forwarder> {
@@ -1621,7 +1639,7 @@ impl<E: Engine> Service<E> {
     /// [`Service::forward`] for an engine already known to push events.
     fn pipe(
         &self,
-        context: &Arc<Ctx<E::Context>>,
+        context: &Arc<Ctx<DynContext>>,
         events: &Arc<Stream>,
         feed: (u64, u32),
     ) -> Option<Forwarder> {
@@ -1689,7 +1707,7 @@ impl<E: Engine> Service<E> {
         conn: u64,
         session: &str,
         tab: &str,
-    ) -> Result<Watching<Ctx<E::Context>>, ErrorBody> {
+    ) -> Result<Watching<Ctx<DynContext>>, ErrorBody> {
         let entry = self.find_session(session).await?;
         if entry.hosted.is_some() && !self.caps(&entry).contains(&Capability::Drive) {
             return Err(err(
@@ -1710,7 +1728,7 @@ impl<E: Engine> Service<E> {
 
     async fn watch_clip(
         &self,
-        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         conn: u64,
         tab: &str,
         reference: Option<&str>,
@@ -1763,7 +1781,7 @@ impl<E: Engine> Service<E> {
     /// tab, and it counts as use of the tab.
     async fn watch_frame(
         &self,
-        watching: &Watching<Ctx<E::Context>>,
+        watching: &Watching<Ctx<DynContext>>,
         conn: u64,
     ) -> Result<WatchFrame, ErrorBody> {
         let grant = Grant::Workspace(watching.entry.clone(), Access::Owner);
@@ -1795,7 +1813,7 @@ impl<E: Engine> Service<E> {
     /// points to the page; without one when the engine cannot tell.
     async fn measured(
         &self,
-        watching: &Watching<Ctx<E::Context>>,
+        watching: &Watching<Ctx<DynContext>>,
         mut frame: WatchFrame,
     ) -> WatchFrame {
         if let Some((ws, tab)) = watched_tab(watching).await {
@@ -1805,7 +1823,7 @@ impl<E: Engine> Service<E> {
     }
 
     /// Whether the watched tab is the one a person drives now.
-    fn driven(&self, watching: &Watching<Ctx<E::Context>>) -> bool {
+    fn driven(&self, watching: &Watching<Ctx<DynContext>>) -> bool {
         self.drive.borrow().as_ref().is_some_and(|d| {
             d.session == watching.entry.id && d.tab == canonical_tab(&watching.tab)
         })
@@ -1815,7 +1833,7 @@ impl<E: Engine> Service<E> {
     /// it or its session is gone; a frame stream sends nothing more then.
     async fn watch_url(
         &self,
-        watching: &Watching<Ctx<E::Context>>,
+        watching: &Watching<Ctx<DynContext>>,
         conn: u64,
     ) -> Result<String, ErrorBody> {
         let grant = Grant::Workspace(watching.entry.clone(), Access::Owner);
@@ -1842,7 +1860,7 @@ impl<E: Engine> Service<E> {
     async fn watch_stream(
         &self,
         conn: u64,
-        watching: Watching<Ctx<E::Context>>,
+        watching: Watching<Ctx<DynContext>>,
         reader: &mut BufReader<ReadHalf>,
         ahead: &mut Vec<u8>,
         write: &mut WriteHalf,
@@ -1878,7 +1896,7 @@ impl<E: Engine> Service<E> {
     async fn watch_frames<T>(
         &self,
         conn: u64,
-        mut watching: Watching<Ctx<E::Context>>,
+        mut watching: Watching<Ctx<DynContext>>,
         deliver: impl AsyncFnOnce(
             &str,
             tokio::sync::watch::Receiver<Result<WatchFrame, ErrorBody>>,
@@ -2070,8 +2088,8 @@ impl<E: Engine> Service<E> {
     /// one socket in the order they happen. Its claims end when it hangs up.
     async fn claim_stream(
         &self,
-        grant: &Grant<Ctx<E::Context>>,
-        w: &WorkspaceEntry<Ctx<E::Context>>,
+        grant: &Grant<Ctx<DynContext>>,
+        w: &WorkspaceEntry<Ctx<DynContext>>,
         conn: u64,
         (mut events, reader, ahead, write): (
             broadcast::Receiver<Recorded>,
@@ -2649,7 +2667,7 @@ impl<E: Engine> Service<E> {
     /// Answers an authenticated connection's requests until it hangs up.
     async fn requests(
         &self,
-        grant: &Grant<Ctx<E::Context>>,
+        grant: &Grant<Ctx<DynContext>>,
         conn: u64,
         agent: Option<JournalAgent>,
         mut reader: BufReader<ReadHalf>,
@@ -2857,7 +2875,7 @@ impl<E: Engine> Service<E> {
 
     async fn respond(
         &self,
-        grant: &Grant<Ctx<E::Context>>,
+        grant: &Grant<Ctx<DynContext>>,
         conn: u64,
         agent: &Option<JournalAgent>,
         (id, mut op, action): (u64, Op, Option<String>),
@@ -3069,7 +3087,7 @@ impl<E: Engine> Service<E> {
     /// its reason.
     fn reply_identity(
         &self,
-        w: &WorkspaceEntry<Ctx<E::Context>>,
+        w: &WorkspaceEntry<Ctx<DynContext>>,
         tab: Option<String>,
         result: &mut Result<Reply, ErrorBody>,
     ) -> (ReplyIdentity, Option<clast_browser_protocol::CloseReason>) {
@@ -3097,7 +3115,7 @@ impl<E: Engine> Service<E> {
         (identity, close_reason)
     }
 
-    fn workspace_identity(&self, workspace: &WorkspaceEntry<Ctx<E::Context>>) -> ReplyIdentity {
+    fn workspace_identity(&self, workspace: &WorkspaceEntry<Ctx<DynContext>>) -> ReplyIdentity {
         let (engine, mode) = match &workspace.hosted {
             // Of the hosts the service starts, only Firefox's has no window:
             // WebKit's is the Mac app.
@@ -3120,7 +3138,7 @@ impl<E: Engine> Service<E> {
     /// redacted from its errors, dialogs and logs.
     async fn run(
         &self,
-        grant: &Grant<Ctx<E::Context>>,
+        grant: &Grant<Ctx<DynContext>>,
         conn: u64,
         mut op: Op,
         dispatched: &Dispatch,
@@ -3144,7 +3162,7 @@ impl<E: Engine> Service<E> {
 
     async fn run_op(
         &self,
-        grant: &Grant<Ctx<E::Context>>,
+        grant: &Grant<Ctx<DynContext>>,
         conn: u64,
         op: Op,
         dispatched: &Dispatch,
@@ -4051,8 +4069,8 @@ impl<E: Engine> Service<E> {
     /// rest of the call: it lives as long as `ws`.
     async fn since(
         &self,
-        entry: &WorkspaceEntry<Ctx<E::Context>>,
-        ws: &Ctx<E::Context>,
+        entry: &WorkspaceEntry<Ctx<DynContext>>,
+        ws: &Ctx<DynContext>,
         (tab, client): (&TabId, &str),
         since: Option<&str>,
     ) -> Result<Option<TrafficPoint>, Failure> {
@@ -4078,8 +4096,8 @@ impl<E: Engine> Service<E> {
     /// call a dialog refused answers the error that names it.
     async fn executing(
         &self,
-        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
-        ws: &Arc<Ctx<E::Context>>,
+        entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+        ws: &Arc<Ctx<DynContext>>,
         epoch: u32,
         conn: u64,
         access: &Access,
@@ -4171,8 +4189,8 @@ impl<E: Engine> Service<E> {
     #[allow(clippy::too_many_arguments)]
     async fn run_steps(
         &self,
-        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
-        ws: &Arc<Ctx<E::Context>>,
+        entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+        ws: &Arc<Ctx<DynContext>>,
         epoch: u32,
         conn: u64,
         access: &Access,
@@ -4289,8 +4307,8 @@ impl<E: Engine> Service<E> {
 
     async fn execute(
         &self,
-        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
-        ws: &Arc<Ctx<E::Context>>,
+        entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+        ws: &Arc<Ctx<DynContext>>,
         epoch: u32,
         conn: u64,
         access: &Access,
@@ -5454,8 +5472,8 @@ impl<E: Engine> Service<E> {
     #[allow(clippy::too_many_arguments)]
     async fn drive(
         &self,
-        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
-        ws: &Arc<Ctx<E::Context>>,
+        entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+        ws: &Arc<Ctx<DynContext>>,
         epoch: u32,
         conn: u64,
         tab: String,
@@ -5635,8 +5653,8 @@ impl<E: Engine> Service<E> {
 
     async fn watched_dialog(
         &self,
-        entry: &WorkspaceEntry<Ctx<E::Context>>,
-        ws: &Arc<Ctx<E::Context>>,
+        entry: &WorkspaceEntry<Ctx<DynContext>>,
+        ws: &Arc<Ctx<DynContext>>,
         driven: &Driven,
         tab: &TabId,
         answer: Option<WatchedDialogAnswer>,
@@ -5743,7 +5761,7 @@ impl<E: Engine> Service<E> {
         &self,
         session: &str,
         client: &str,
-        ws: &Arc<Ctx<E::Context>>,
+        ws: &Arc<Ctx<DynContext>>,
         id: &TabId,
     ) {
         let mut open = std::mem::take(&mut *lock(&self.open));
@@ -5769,7 +5787,7 @@ impl<E: Engine> Service<E> {
         &self,
         session: &str,
         client: &str,
-        ws: &Arc<Ctx<E::Context>>,
+        ws: &Arc<Ctx<DynContext>>,
         id: &TabId,
     ) -> Result<(), EngineError> {
         let Some(drain) = self.start_stranded_drain(session, client, ws, id, None) else {
@@ -5788,7 +5806,7 @@ impl<E: Engine> Service<E> {
         &self,
         session: &str,
         client: &str,
-        ws: &Arc<Ctx<E::Context>>,
+        ws: &Arc<Ctx<DynContext>>,
         id: &TabId,
         deadline: Option<tokio::time::Instant>,
     ) -> Option<tokio::task::JoinHandle<Drained>> {
@@ -5848,7 +5866,7 @@ impl<E: Engine> Service<E> {
     }
 
     /// Hands back every tab the closed connection `conn` held.
-    async fn release_leases(&self, entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>, conn: u64) {
+    async fn release_leases(&self, entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>, conn: u64) {
         let tabs = entry.leases.held_by(conn);
         if tabs.is_empty() {
             return;
@@ -5880,7 +5898,7 @@ impl<E: Engine> Service<E> {
     /// anchor, and its PNG, checked against the tab's current revision.
     async fn note_create(
         &self,
-        ws: &Ctx<E::Context>,
+        ws: &Ctx<DynContext>,
         epoch: u32,
         (tab, r): (String, String),
         revision: u64,
@@ -5958,8 +5976,8 @@ impl<E: Engine> Service<E> {
     /// secrets, only the snapshot, redacted: a screenshot could show them.
     async fn capture(
         &self,
-        entry: &WorkspaceEntry<Ctx<E::Context>>,
-        ws: &Ctx<E::Context>,
+        entry: &WorkspaceEntry<Ctx<DynContext>>,
+        ws: &Ctx<DynContext>,
         epoch: u32,
         tab: &TabId,
         redactor: Option<Arc<secrets::Redactor>>,
@@ -6131,7 +6149,7 @@ impl<E: Engine> Service<E> {
     /// One tab as `list_tabs` answers it, before its id gets the epoch.
     fn tab_entry(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &WorkspaceEntry<Ctx<DynContext>>,
         epoch: u32,
         tab: TabId,
         info: TabInfo,
@@ -6154,7 +6172,7 @@ impl<E: Engine> Service<E> {
     /// Reads only what is there, like [`session_stats`]: it never starts,
     /// wakes or rehosts a browser, so the session's agent still meets a
     /// crash or restart on its own next call.
-    async fn session_tabs(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) -> Result<Reply, ErrorBody> {
+    async fn session_tabs(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) -> Result<Reply, ErrorBody> {
         let (tabs, epoch) = if let Some(h) = &ws.hosted {
             (h.list_tabs().await.map_err(error)?, 0)
         } else {
@@ -6191,14 +6209,14 @@ impl<E: Engine> Service<E> {
     /// live host's. A hosted workspace without a host reports every one a
     /// host can have, so its calls answer `host_unavailable` rather than
     /// `unsupported`.
-    fn caps(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) -> Cow<'static, [Capability]> {
+    fn caps(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) -> Cow<'static, [Capability]> {
         self.declared_capabilities(ws)
             .unwrap_or(Cow::Borrowed(clast_browser_engine_hosted::CAPABILITIES))
     }
 
     fn declared_capabilities(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &WorkspaceEntry<Ctx<DynContext>>,
     ) -> Option<Cow<'static, [Capability]>> {
         match &ws.hosted {
             None => Some(Cow::Borrowed(self.capabilities)),
@@ -6208,7 +6226,7 @@ impl<E: Engine> Service<E> {
 
     fn workspace_capabilities(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &WorkspaceEntry<Ctx<DynContext>>,
     ) -> Result<Reply, ErrorBody> {
         self.declared_capabilities(ws)
             .map(|caps| Reply::WorkspaceCapabilities(WorkspaceCapabilities::new(caps.into_owned())))
@@ -6241,7 +6259,7 @@ impl<E: Engine> Service<E> {
     }
 
     /// Restarts the deadline that ends `client`'s hold.
-    fn hold_timer(&self, entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>, client: &str) {
+    fn hold_timer(&self, entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>, client: &str) {
         let Some(id) = entry.holds.id_of(client) else {
             return;
         };
@@ -6257,7 +6275,7 @@ impl<E: Engine> Service<E> {
 
     /// Releases every key the closed connection `conn` held. Grant
     /// revocation calls this for the connections it closes.
-    async fn release_holds(&self, entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>, conn: u64) {
+    async fn release_holds(&self, entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>, conn: u64) {
         for client in entry.holds.held_by(conn) {
             release_hold(entry, &client, holds::Only::Holder(conn)).await;
         }
@@ -6265,7 +6283,7 @@ impl<E: Engine> Service<E> {
 
     /// Cancels the picks the closed connection `conn` armed: its owner is
     /// gone and no one else may complete them.
-    async fn release_pickers(&self, entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>, conn: u64) {
+    async fn release_pickers(&self, entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>, conn: u64) {
         for client in entry.events.pickers.armed_by(conn) {
             let _gate = entry.holds.gate(&client).lock_owned().await;
             if !entry.events.pickers.owned_by(conn, &client) {
@@ -6498,7 +6516,7 @@ impl<E: Engine> Service<E> {
         &self,
         events: &Arc<Stream>,
         tabs: &Arc<std::sync::Mutex<tab_lifecycle::Tabs>>,
-    ) -> (Binding<Ctx<E::Context>>, Arc<HostedContext>) {
+    ) -> (Binding<Ctx<DynContext>>, Arc<HostedContext>) {
         let context = Arc::new(HostedContext::new(*lock(&self.host_timing)));
         tab_lifecycle::Tabs::observe(tabs, context.as_ref(), 0, 0);
         // Generation 0 is no browser's: only this context feeds it.
@@ -6527,9 +6545,9 @@ impl<E: Engine> Service<E> {
         n: u64,
         events: Arc<Stream>,
         tabs: Arc<std::sync::Mutex<tab_lifecycle::Tabs>>,
-        binding: Binding<Ctx<E::Context>>,
+        binding: Binding<Ctx<DynContext>>,
         session: Arc<sessions::Session>,
-    ) -> WorkspaceEntry<Ctx<E::Context>> {
+    ) -> WorkspaceEntry<Ctx<DynContext>> {
         let _ = events.identity.set(session.identity.clone());
         let id = format!("w{n}");
         events.history.start(self.history.clone(), id.clone());
@@ -6587,7 +6605,7 @@ impl<E: Engine> Service<E> {
     /// followed by a bounded start and attach.
     async fn host_firefox(
         &self,
-        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         host_token: &str,
     ) -> Result<(), ErrorBody> {
         let launcher = lock(&self.firefox).clone();
@@ -6635,7 +6653,7 @@ impl<E: Engine> Service<E> {
     /// attach as its host.
     async fn host_webkit(
         &self,
-        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         host_token: &str,
     ) -> Result<(), ErrorBody> {
         let launcher = lock(&self.webkit).clone();
@@ -6667,7 +6685,7 @@ impl<E: Engine> Service<E> {
     /// replaces the old one, so the service never keeps a host token.
     async fn rehost_webkit(
         &self,
-        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
     ) -> Result<(), ErrorBody> {
         let (Some(_), Some(hosted)) = (&ws.webkit_store, &ws.hosted) else {
             return Ok(());
@@ -6703,7 +6721,7 @@ impl<E: Engine> Service<E> {
     /// still opening the store.
     async fn hand_off(
         &self,
-        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         one: tokio::sync::OwnedMutexGuard<()>,
         host_token: String,
     ) -> Result<(), ErrorBody> {
@@ -6727,7 +6745,7 @@ impl<E: Engine> Service<E> {
     /// any handoff under way: an app it reached has opened the store first.
     /// With no app running the next one is told. The removal runs on its
     /// own: a slow one holds up no session's end.
-    async fn forget_store(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) {
+    async fn forget_store(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) {
         let Some(store) = &ws.webkit_store else {
             return;
         };
@@ -6791,7 +6809,7 @@ impl<E: Engine> Service<E> {
     async fn find_session(
         &self,
         id: &str,
-    ) -> Result<Arc<WorkspaceEntry<Ctx<E::Context>>>, ErrorBody> {
+    ) -> Result<Arc<WorkspaceEntry<Ctx<DynContext>>>, ErrorBody> {
         let found = workspaces(&*self.grants.read().await)
             .into_iter()
             .find(|w| w.id == id);
@@ -6956,7 +6974,7 @@ impl<E: Engine> Service<E> {
     /// worktree. Under the write lock, so glyphs stay unique.
     async fn report_context(
         &self,
-        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         conn: u64,
         context: clast_browser_protocol::AgentContext,
     ) {
@@ -7013,7 +7031,7 @@ impl<E: Engine> Service<E> {
 
     /// Puts an active session in `ending`; [`Service::close_session`] closes
     /// it after the grace unless the owner cancels.
-    fn begin_end(&self, ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>) {
+    fn begin_end(&self, ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>) {
         let grace = *lock(&self.end_grace);
         let (service, ws2) = (self.me.clone(), ws.clone());
         ws.session.begin_end(|| {
@@ -7029,7 +7047,7 @@ impl<E: Engine> Service<E> {
 
     /// The end of an `ending` session: its tokens go, its open connections
     /// close, then its tabs and context.
-    async fn close_session(&self, ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>) {
+    async fn close_session(&self, ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>) {
         if !ws.session.close() {
             return;
         }
@@ -7082,7 +7100,7 @@ impl<E: Engine> Service<E> {
 
     /// Ends a closed session's own browser, if it has one, and deletes its
     /// profile once the process is gone: its logins leave the disk with it.
-    async fn end_own_browser(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) {
+    async fn end_own_browser(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) {
         let Some(own) = self.session_browsers.get() else {
             return;
         };
@@ -7205,7 +7223,7 @@ impl<E: Engine> Service<E> {
 
     /// Makes the tokens of join grants to `ws` stop working; their pairing
     /// entries are already gone.
-    async fn forget_grants(&self, ws: &WorkspaceEntry<Ctx<E::Context>>, digests: &[[u8; 32]]) {
+    async fn forget_grants(&self, ws: &WorkspaceEntry<Ctx<DynContext>>, digests: &[[u8; 32]]) {
         if digests.is_empty() {
             return;
         }
@@ -7255,7 +7273,7 @@ impl<E: Engine> Service<E> {
 
     /// Ends grant `grant` of `ws` once its "this time" runs out; nothing
     /// for a grant of another scope.
-    fn end_this_time(&self, ws: Arc<WorkspaceEntry<Ctx<E::Context>>>, grant: String) {
+    fn end_this_time(&self, ws: Arc<WorkspaceEntry<Ctx<DynContext>>>, grant: String) {
         let (idle, max) = *lock(&self.this_time);
         if ws.pairing.this_time(&grant, idle, max).is_none() {
             return;
@@ -7402,8 +7420,8 @@ impl<E: Engine> Service<E> {
     /// for each call but not while the person decides.
     async fn fill_login(
         &self,
-        entry: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
-        ws: &Ctx<E::Context>,
+        entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+        ws: &Ctx<DynContext>,
         conn: u64,
         grant: &str,
         (tab, client): (TabId, &str),
@@ -7480,7 +7498,7 @@ impl<E: Engine> Service<E> {
     /// host, then copies what it exports.
     async fn site_signin(
         &self,
-        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         site: String,
         project: Option<String>,
     ) -> Result<Reply, ErrorBody> {
@@ -7538,7 +7556,7 @@ impl<E: Engine> Service<E> {
     /// a failed write or read-back, rolls back what the copy wrote.
     async fn copy_signin<T>(
         &self,
-        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         export: signin::Export,
         requester: &tokio::sync::oneshot::Sender<T>,
     ) -> Result<Reply, ErrorBody> {
@@ -7647,7 +7665,7 @@ impl<E: Engine> Service<E> {
     /// before it opens a tab.
     async fn sweep(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &WorkspaceEntry<Ctx<DynContext>>,
         owners: &mut HashMap<CookieKey, String>,
     ) {
         let limits = *lock(&self.this_time);
@@ -7667,8 +7685,8 @@ impl<E: Engine> Service<E> {
             return;
         }
         let mut b = ws.binding.lock().await;
-        if let Some(carried) = &mut b.asleep {
-            E::forget_cookies(&mut carried.site_data, &ended);
+        if let (Some(carried), Some(forget)) = (&mut b.asleep, self.forget_cookies.get()) {
+            forget(&mut carried.site_data, &ended);
         }
         let deleted = match &b.context {
             Some((generation, context)) if !self.crashed(*generation) => {
@@ -7999,7 +8017,7 @@ impl<E: Engine> Service<E> {
     /// other operation.
     async fn admit(
         &self,
-        ws: &Arc<WorkspaceEntry<Ctx<E::Context>>>,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         conn: u64,
         op: &Op,
     ) -> Option<Result<Reply, ErrorBody>> {
@@ -10296,7 +10314,7 @@ mod tests {
         use super::{
             Access, Dispatch, ErrorCode, Grant, Op, Reply, Service, WorkspaceEngine, lock,
         };
-        use clast_browser_engine::fake::FakeEngine;
+        use clast_browser_engine_fake::FakeEngine;
         use clast_browser_protocol::OverlayItem;
 
         let files = tempfile::tempdir().unwrap();
@@ -10448,7 +10466,8 @@ mod tests {
     /// its claim, and the claimant hears it.
     #[tokio::test]
     async fn a_close_lost_to_an_engine_lag_still_ends_its_claim() {
-        use clast_browser_engine::{Context as _, EVENT_BUFFER, fake::FakeContext};
+        use clast_browser_engine::{Context as _, EVENT_BUFFER};
+        use clast_browser_engine_fake::FakeContext;
         let context = Arc::new(FakeContext::default());
         let from = context.events().unwrap();
         let stream = Stream::new();
@@ -10504,7 +10523,8 @@ mod tests {
     /// tab; a pick still running stays armed.
     #[tokio::test]
     async fn a_pick_end_lost_to_an_engine_lag_still_disarms_the_tab() {
-        use clast_browser_engine::{Context as _, EVENT_BUFFER, fake::FakeContext};
+        use clast_browser_engine::{Context as _, EVENT_BUFFER};
+        use clast_browser_engine_fake::FakeContext;
         // Through the wrapper the service runs, so the query is forwarded.
         let context = Arc::new(super::Ctx::Local(FakeContext::default()));
         let from = context.events().unwrap();
