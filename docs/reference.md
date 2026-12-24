@@ -3552,7 +3552,8 @@ stay in the workspace when the grant ends, and its next app connection sees them
 A live app host whose engine is `webkit` or `chromium` can send
 `share_tab { tab }`. The Mac app shares a WebKit tab from its window's
 workspace, and a [personal Chromium tab](chromium.md#when-the-service-reaches-a-personal-tab)
-from a workspace it opens for that tab. The reply `tab_shared { code, expires_at }` carries a secret and its expiry in Unix
+from a workspace it opens for the Chromium tabs you share or annotate. The
+reply `tab_shared { code, expires_at }` carries a secret and its expiry in Unix
 milliseconds. The code works once and expires after ten minutes. Sharing
 again replaces an unused code. A tab with an active grant returns `busy`.
 

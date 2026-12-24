@@ -1,33 +1,35 @@
-//! Serves one of the person's Chromium tabs to the service while it is
-//! shared (#566). The window keeps the browser and passes the service's
-//! calls on, so the page never moves or reloads, and the service knows of no
-//! tab but this one and those its pages open from now on.
+//! Serves the person's Chromium tabs that they shared (#566) or annotated
+//! (#352) to the service, in one workspace, as the window's WebKit tabs have
+//! one. The window keeps the browser and passes the service's calls on, so a
+//! page never moves or reloads. The service knows of no other tab but those
+//! that a shared one opens.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::{
-    Area as EngineArea, Capability, Context, EngineError, HeldKey, InspectOptions, InspectTarget,
-    LoadState as EngineLoad, PointFrame, Result as EngineResult, TabEvent, TabEventKind, TabId,
-    TabInfo, UploadFile, checking_start,
+    Area as EngineArea, Capability, Context, DriveInput, Driven, EngineError, HeldKey,
+    InspectOptions, InspectTarget, LoadState as EngineLoad, PointFrame, Result as EngineResult,
+    TabEvent, TabEventKind, TabId, TabInfo, UploadFile, checking_start,
 };
 use clast_browser_engine_chromium::Mouse;
 use clast_browser_sdk::host::{
     Host, HostCall, HostCalls, HostElementShot, HostEvent, HostFile, HostOp, HostResult,
     HostSender, MouseEvent,
 };
-use clast_browser_sdk::{Area, Initiator, LoadState, Result, Tab, Target};
+use clast_browser_sdk::{
+    Area, Bounds, DriveInput as WireInput, Initiator, LoadState, Result, Tab, Target,
+};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio::task::JoinSet;
 
 use super::PersonalContext;
 use crate::wire::{
-    brief_traffic, console_message, engine_traffic_point, error_body, host_dialog, network_request,
-    publish, request_details, response_body, traffic_point,
+    brief_traffic, console_message, engine_markers, engine_traffic_point, error_body, host_dialog,
+    network_request, publish, request_details, response_body, traffic_point,
 };
 
 /// What a shared tab can do. Not in it: the viewport, which is the window's.
@@ -57,6 +59,12 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Locate,
     Capability::Describe,
     Capability::Inspect,
+    // For the person's notes. No agent of a tab may pick or drive.
+    Capability::Drive,
+    Capability::Pick,
+    Capability::Markers,
+    Capability::Anchor,
+    Capability::AnchorLookup,
 ];
 
 /// How long before a call's deadline the host stops waiting for Chromium, so
@@ -67,7 +75,7 @@ const REPLY_MARGIN: Duration = Duration::from_millis(500);
 /// answers it, not the page.
 const READ_WITHIN: Duration = Duration::from_secs(2);
 
-/// The host of one shared tab's workspace.
+/// The host of the workspace of the person's tabs.
 pub struct TabHost {
     calls: HostCalls,
     shared: Arc<Shared>,
@@ -76,14 +84,11 @@ pub struct TabHost {
 struct Shared {
     context: Arc<PersonalContext>,
     sender: HostSender,
-    root: TabId,
-    /// Out of the share's reach: open before it, or given up since.
+    /// Seen open and not served, so no later code reaches them either.
     others: Mutex<HashSet<TabId>>,
     pages: Mutex<HashMap<TabId, Page>>,
-    /// Names this share among those of the window.
-    id: u64,
-    /// An agent has the tabs, and so answers their dialogs.
-    claimed: Mutex<bool>,
+    /// The shared tabs that an agent has.
+    claimed: Mutex<HashSet<TabId>>,
     /// The engine's events not yet told. Everything the service hears of a
     /// tab, replies included, goes out under this lock, in one order.
     delivery: AsyncMutex<broadcast::Receiver<TabEvent>>,
@@ -92,9 +97,13 @@ struct Shared {
 /// What the service was last told of a tab.
 #[derive(Default)]
 struct Page {
-    /// Opened before the current code was made, or from such a tab: the
-    /// agent that claims it does not reach the tab.
-    beyond: bool,
+    /// The shared tabs whose agent reaches this one: itself, or one whose
+    /// page opened it since its code was made.
+    reach: HashSet<TabId>,
+    /// The person annotated it, so it stays served without an agent.
+    noted: bool,
+    /// The person opened what it showed when it was first served.
+    own: bool,
     /// The person took it over.
     held: bool,
     info: Option<TabInfo>,
@@ -119,6 +128,11 @@ fn name(page: &TabId) -> String {
     format!("p-{}", page.0)
 }
 
+/// What the service calls `page` while a [`TabHost`] serves it.
+pub fn service_tab(page: &TabId) -> Tab {
+    Tab(name(page))
+}
+
 /// Whether the window's own address field would open `url` too. Not among
 /// those: files, and pages of Chromium itself, whose settings are those of
 /// the person's whole profile.
@@ -133,51 +147,29 @@ fn unknown(tab: &str) -> EngineError {
 }
 
 impl TabHost {
-    /// Attaches as the host of the workspace `token` reaches and tells it of
-    /// `page`.
+    /// Attaches as the host of the workspace `token` reaches. It serves no
+    /// tab until [`Pages::serve`].
     pub async fn connect(
         context: Arc<PersonalContext>,
-        page: &TabId,
         socket: &Path,
         token: &str,
     ) -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        // Before the tabs are listed, so none opens unseen in between.
         let events = context.0.events().map_err(engine_error)?;
-        let listed = context.0.list_tabs().await.map_err(engine_error)?;
-        let open = listed.iter().any(|(id, _)| id == page);
-        let others = listed
-            .into_iter()
-            .map(|(id, _)| id)
-            .filter(|id| id != page)
-            .collect();
         let capabilities: Vec<&str> = CAPABILITIES
             .iter()
             .map(|c| c.name())
             .chain(["pointer_hold"])
             .collect();
         let (calls, sender) = Host::connect(socket, token, "chromium", &capabilities).await?;
-        // Only now: the workspace ends with its host's connection.
-        if !open {
-            return Err(engine_error(unknown(&page.0)));
-        }
         let shared = Arc::new(Shared {
             context,
             sender,
-            root: page.clone(),
-            others: Mutex::new(others),
+            others: Mutex::default(),
             pages: Mutex::default(),
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            claimed: Mutex::new(false),
+            claimed: Mutex::default(),
             delivery: AsyncMutex::new(events),
         });
-        shared.announce(page, None).await?;
         Ok(Self { calls, shared })
-    }
-
-    /// The shared tab, as the service names it.
-    pub fn tab(&self) -> Tab {
-        Tab(name(&self.shared.root))
     }
 
     /// The view on what is served, for while [`TabHost::serve`] runs.
@@ -185,9 +177,8 @@ impl TabHost {
         Pages(self.shared.clone())
     }
 
-    /// Answers the service's calls until the shared tab closes or the
-    /// service hangs up. Dropping it stops what runs; [`Pages::release`]
-    /// lets go of what an agent held.
+    /// Answers the service's calls until it hangs up. Dropping it stops
+    /// what runs; [`Pages::release`] lets go of what an agent held.
     pub async fn serve(&mut self) -> Result<()> {
         let shared = self.shared.clone();
         let mut wake = shared.delivery.lock().await.resubscribe();
@@ -202,7 +193,7 @@ impl TabHost {
             });
         };
         shared.flush().await?;
-        while shared.serves(&shared.root) {
+        loop {
             tokio::select! {
                 call = self.calls.next_call() => {
                     let Some(call) = call? else { return Ok(()) };
@@ -233,7 +224,6 @@ impl TabHost {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -241,19 +231,36 @@ impl TabHost {
 #[derive(Clone)]
 pub struct Pages(Arc<Shared>);
 
-/// Tells whether a share has a page, and keeps nothing of the share alive:
-/// the workspace ends once the last [`Pages`] is gone.
-pub struct Served(Weak<Shared>);
-
-impl Served {
-    pub fn has(&self, page: &TabId) -> bool {
-        (self.0.upgrade()).is_some_and(|shared| shared.serves(page))
-    }
-}
-
 impl Pages {
-    pub fn served(&self) -> Served {
-        Served(Arc::downgrade(&self.0))
+    /// Serves `page` from now on. No code reaches it yet.
+    pub async fn serve(&self, page: &TabId) -> Result<()> {
+        let mut events = self.0.delivery.lock().await;
+        self.0.drain(&mut events).await?;
+        if self.0.serves(page) {
+            return Ok(());
+        }
+        let listed = self.0.context.0.list_tabs().await.map_err(engine_error)?;
+        if !listed.iter().any(|(id, _)| id == page) {
+            return Err(engine_error(unknown(&page.0)));
+        }
+        let others = listed.into_iter().map(|(id, _)| id);
+        let others = others.filter(|id| id != page && !self.0.serves(id));
+        let others = others.collect();
+        *locked(&self.0.others) = others;
+        let known = Page {
+            own: true,
+            ..Page::default()
+        };
+        self.0.announce(page, known, None).await
+    }
+
+    /// The person annotates `page`: it stays served until it closes.
+    pub fn annotate(&self, page: &TabId) {
+        self.0.with(page, |known| known.noted = true);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        locked(&self.0.pages).is_empty()
     }
 
     /// The service's id of `page`, if it is served.
@@ -277,23 +284,39 @@ impl Pages {
         })
     }
 
-    /// Takes `page` out of this share for good, so that another can have it.
-    /// The shared tab itself stays.
-    pub async fn give_up(&self, page: &TabId) -> Result<()> {
-        let mut events = self.0.delivery.lock().await;
-        self.0.drain(&mut events).await?;
-        if *page == self.0.root || !self.0.serves(page) {
-            return Ok(());
-        }
-        locked(&self.0.others).insert(page.clone());
-        self.0.let_go(page).await
+    /// The pages an agent reaches that claims the code of `shared`.
+    pub fn reached(&self, shared: &TabId) -> Vec<TabId> {
+        let pages = locked(&self.0.pages);
+        let reached = pages
+            .iter()
+            .filter(|(_, known)| known.reach.contains(shared));
+        reached.map(|(page, _)| page.clone()).collect()
     }
 
-    /// The pages in reach of an agent that claims the code.
-    pub fn list(&self) -> Vec<TabId> {
-        let pages = locked(&self.0.pages);
-        let reached = pages.iter().filter(|(_, known)| !known.beyond);
-        reached.map(|(page, _)| page.clone()).collect()
+    /// Whether any code reaches `page`.
+    pub fn is_shared(&self, page: &TabId) -> bool {
+        self.0.with(page, |known| !known.reach.is_empty()) == Some(true)
+    }
+
+    /// The share of `shared` is over.
+    pub fn unshare(&self, shared: &TabId) {
+        for known in locked(&self.0.pages).values_mut() {
+            known.reach.remove(shared);
+        }
+    }
+
+    /// Lets go of the tabs that no code reaches and that have no notes: the
+    /// service forgets them.
+    pub async fn forget_unused(&self) {
+        let unused = |known: &Page| known.reach.is_empty() && !known.noted;
+        let unused: Vec<TabId> = locked(&self.0.pages)
+            .iter()
+            .filter(|(_, known)| unused(known))
+            .map(|(page, _)| page.clone())
+            .collect();
+        for page in &unused {
+            let _ = self.0.let_go(page).await;
+        }
     }
 
     /// The person takes `page`, or has given it back: from now on no agent's
@@ -302,23 +325,23 @@ impl Pages {
         self.0.with(page, |known| known.held = held);
     }
 
-    /// Says whether an agent `claimed` the code and which pages the person
-    /// `held` back. The agent answers the dialogs of the others; those of a
-    /// page it no longer has the window dismisses, an open one now.
-    pub async fn agent_has(&self, claimed: bool, held: &HashSet<TabId>) {
+    /// Says which shared tabs an agent has. It answers the dialogs of the
+    /// tabs it reaches, unless the person holds them; those of a page that no
+    /// agent has any more the window dismisses, an open one now.
+    pub async fn agents_have(&self, claimed: HashSet<TabId>) {
         *locked(&self.0.claimed) = claimed;
-        for page in &self.list() {
-            let leave = claimed && !held.contains(page);
-            if (self.0.context).leave_dialogs(page, self.0.id, leave) {
+        let pages: Vec<TabId> = locked(&self.0.pages).keys().cloned().collect();
+        for page in &pages {
+            let leave = self.0.agent_answers(page);
+            if self.0.context.leave_dialogs(page, leave) {
                 let _ = self.0.context.dismiss_dialog(page).await;
             }
         }
     }
 
-    /// Ends the share once nothing runs: the service forgets the tabs, and
-    /// what an agent held in them is let go of.
+    /// Lets go of every tab, once nothing runs.
     pub async fn release(&self) {
-        self.agent_has(false, &HashSet::new()).await;
+        self.agents_have(HashSet::new()).await;
         let served: Vec<TabId> = locked(&self.0.pages).keys().cloned().collect();
         for page in &served {
             let _ = self.0.let_go(page).await;
@@ -339,11 +362,14 @@ impl Settled<'_> {
         pages.keys().map(|page| Tab(name(page))).collect()
     }
 
-    /// The code was made: whoever claims it reaches the shared tab and what
-    /// its pages open from now on.
-    pub fn copied(self) {
+    /// The code of `shared` was made: whoever claims it reaches that tab and
+    /// what its pages open from now on.
+    pub fn copied(self, shared: &TabId) {
         for (page, known) in locked(&self.shared.pages).iter_mut() {
-            known.beyond = *page != self.shared.root;
+            known.reach.remove(shared);
+            if page == shared {
+                known.reach.insert(shared.clone());
+            }
         }
     }
 }
@@ -367,18 +393,17 @@ impl Shared {
         locked(&self.pages).get_mut(page).map(with)
     }
 
-    async fn announce(&self, page: &TabId, opener: Option<&TabId>) -> Result<()> {
-        let beyond = opener.is_some_and(|opener| {
-            let known = self.with(opener, |known| known.beyond);
-            known.unwrap_or_default()
-        });
-        let known = Page {
-            beyond,
-            ..Page::default()
-        };
+    /// Whether an agent answers `page`'s dialogs.
+    fn agent_answers(&self, page: &TabId) -> bool {
+        let claimed = locked(&self.claimed).clone();
+        let answers = |known: &mut Page| !known.held && !known.reach.is_disjoint(&claimed);
+        self.with(page, answers) == Some(true)
+    }
+
+    async fn announce(&self, page: &TabId, known: Page, opener: Option<&TabId>) -> Result<()> {
         locked(&self.pages).insert(page.clone(), known);
-        if !beyond && *locked(&self.claimed) {
-            self.context.leave_dialogs(page, self.id, true);
+        if self.agent_answers(page) {
+            self.context.leave_dialogs(page, true);
         }
         let opened = HostEvent::Opened {
             opener: opener.map(name),
@@ -446,6 +471,30 @@ impl Shared {
                 let loaded = HostEvent::LoadState { state };
                 self.sender.event(&tab, loaded).await
             }
+            TabEventKind::Picked {
+                r#ref,
+                bounds,
+                revision,
+                anchor,
+            } => {
+                self.tell(&page).await?;
+                let picked = HostEvent::Picked {
+                    r#ref,
+                    bounds: Bounds {
+                        x: bounds.x,
+                        y: bounds.y,
+                        width: bounds.width,
+                        height: bounds.height,
+                    },
+                    revision,
+                    anchor,
+                };
+                self.sender.event(&tab, picked).await
+            }
+            TabEventKind::PickCancelled => self.sender.event(&tab, HostEvent::PickCancelled).await,
+            TabEventKind::NoteAnchorLost => {
+                self.sender.event(&tab, HostEvent::NoteAnchorLost).await
+            }
             TabEventKind::NavigationCommitted { .. }
             | TabEventKind::UrlChanged { .. }
             | TabEventKind::TitleChanged { .. }
@@ -456,16 +505,23 @@ impl Shared {
         }
     }
 
-    /// Serves `page` too if a served one opened it since the share.
+    /// Serves `page` too if a tab that a code reaches opened it since.
     async fn adopt(&self, page: &TabId) -> Result<()> {
         if locked(&self.others).contains(page) {
             return Ok(());
         }
-        let opener = self.read(page).await.and_then(|info| info.opener);
-        match opener {
-            Some(opener) if self.serves(&opener) => self.announce(page, Some(&opener)).await,
-            _ => Ok(()),
-        }
+        let Some(opener) = self.read(page).await.and_then(|info| info.opener) else {
+            return Ok(());
+        };
+        let reach = self.with(&opener, |known| known.reach.clone());
+        let Some(reach) = reach.filter(|reach| !reach.is_empty()) else {
+            return Ok(());
+        };
+        let known = Page {
+            reach,
+            ..Page::default()
+        };
+        self.announce(page, known, Some(&opener)).await
     }
 
     /// Reads every tab again after events were lost.
@@ -504,7 +560,7 @@ impl Shared {
     }
 
     async fn closed(&self, page: &TabId) -> Result<()> {
-        self.context.leave_dialogs(page, self.id, false);
+        self.context.leave_dialogs(page, false);
         if locked(&self.pages).remove(page).is_none() {
             return Ok(());
         }
@@ -526,9 +582,8 @@ impl Shared {
             let Some(previous) = self.with(page, |known| known.info.clone()) else {
                 return Ok(());
             };
-            // The person opened what the tab shows when they share it.
-            let shared = previous.is_none() && *page == self.root;
-            let initiator = shared.then_some(Initiator::Person);
+            let own = previous.is_none() && self.with(page, |known| known.own) == Some(true);
+            let initiator = own.then_some(Initiator::Person);
             publish(&self.sender, &tab, &info, previous.as_ref(), initiator).await?;
             self.with(page, |known| known.info = Some(info));
         }
@@ -590,7 +645,7 @@ impl Shared {
         if let Some(page) = &page {
             if matches!((&call.call, &result), (HostOp::CloseTab, Ok(_))) {
                 // The service closes the tab with this reply.
-                self.context.leave_dialogs(page, self.id, false);
+                self.context.leave_dialogs(page, false);
                 locked(&self.pages).remove(page);
             } else {
                 self.tell(page).await?;
@@ -749,7 +804,11 @@ impl Shared {
                     Area::Element(r) => EngineArea::Element(r.clone()),
                     Area::Recording(r) => EngineArea::Recording(r.clone()),
                 };
-                let (shot, frame) = ctx.screenshot_with_frame(page, &area).await?;
+                let (shot, frame) = match area {
+                    // With the geometry that a note's picture needs.
+                    EngineArea::Viewport => (ctx.note_viewport(page).await?, None),
+                    area => ctx.screenshot_with_frame(page, &area).await?,
+                };
                 captured = Some(shot.revision);
                 HostResult::Screenshot {
                     png_base64: STANDARD.encode(shot.png),
@@ -876,6 +935,31 @@ impl Shared {
                 self.release_pointer(page).await?;
                 HostResult::Done
             }
+            HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,
+            HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
+            HostOp::SetMarkers { markers } => {
+                let markers = engine_markers(markers);
+                let placed = ctx.set_markers(page, call.revision, &markers).await?;
+                HostResult::Markers {
+                    drawn: placed.drawn,
+                    hidden: placed.hidden,
+                }
+            }
+            HostOp::FindAnchor { anchor } => HostResult::Found {
+                r#ref: ctx.find_anchor(page, anchor).await?,
+                more: false,
+            },
+            HostOp::LookupAnchor { anchor } => HostResult::AnchorMatch {
+                outcome: ctx.lookup_anchor(page, anchor).await?,
+            },
+            HostOp::Drive { input, .. } => match ctx.drive(page, &pointer_input(input)?).await? {
+                Driven::Text(text) => HostResult::Text { text },
+                _ => HostResult::Done,
+            },
+            HostOp::Viewport => {
+                let [width, height] = ctx.viewport(page).await?;
+                HostResult::Viewport { width, height }
+            }
             HostOp::Wake => HostResult::Done,
             other => return Err(EngineError::Unsupported(missing(other))),
         };
@@ -969,13 +1053,35 @@ fn missing(op: &HostOp) -> Capability {
     match op {
         HostOp::SetViewport { .. } => Capability::SetViewport,
         HostOp::BindLogin { .. } | HostOp::FillLogin { .. } => Capability::FillLogin,
-        HostOp::PickStart | HostOp::PickCancel => Capability::Pick,
-        HostOp::SetMarkers { .. } => Capability::Markers,
-        HostOp::FindAnchor { .. } => Capability::Anchor,
-        HostOp::LookupAnchor { .. } => Capability::AnchorLookup,
         HostOp::SetOverlay { .. } | HostOp::ClearOverlay { .. } => Capability::Overlay,
         HostOp::SelectTab => Capability::SelectTab,
         HostOp::CopyCookies { .. } | HostOp::DeleteCookies { .. } => Capability::SiteCookies,
         _ => Capability::Drive,
     }
+}
+
+/// The input that reaches a tab through the service: the person's pointer
+/// while they annotate. The window sends everything else itself.
+fn pointer_input(input: &WireInput) -> EngineResult<DriveInput> {
+    Ok(match *input {
+        WireInput::Click { x, y, count } => DriveInput::Click { at: [x, y], count },
+        WireInput::Down { x, y, count } => DriveInput::Down { at: [x, y], count },
+        WireInput::Move { x, y, pressed } => DriveInput::Move {
+            at: [x, y],
+            pressed,
+        },
+        WireInput::Up { x, y, count } => DriveInput::Up { at: [x, y], count },
+        WireInput::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => DriveInput::Wheel([x, y], [delta_x, delta_y]),
+        // Cancels a composition; the notes take the tab with one.
+        WireInput::Compose { ref text, .. } if text.is_empty() => DriveInput::Compose {
+            text: String::new(),
+            selection: None,
+        },
+        _ => return Err(EngineError::Unsupported(Capability::Drive)),
+    })
 }

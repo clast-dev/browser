@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
 use clast_browser_sdk::{DriveInput, Endpoint, Popup, Tab};
+use clast_browser_view::personal::{TabId, service_tab};
 use gpui::{
     Bounds, Context, EntityInputHandler, FocusHandle, Pixels, Subscription, UTF16Selection, Window,
 };
@@ -204,13 +205,11 @@ impl Watching {
         };
         (
             Self {
-                notes: WatchedNotes::default(),
+                notes: WatchedNotes::on(service_tab(&TabId(tab.0.clone()))),
                 personal: true,
                 session: String::new(),
                 tab,
-                banner:
-                    "Chromium · Personal · Separate sign-ins. Notes and WebKit tools unavailable."
-                        .into(),
+                banner: "Chromium · Personal · Separate sign-ins. WebKit tools unavailable.".into(),
                 waiting: None,
                 slot,
                 frame: None,
@@ -873,7 +872,7 @@ impl Shell {
         };
         if self.send(start, cx) {
             self.watching = Some(Watching {
-                notes: WatchedNotes::default(),
+                notes: WatchedNotes::on(tab.clone()),
                 personal: false,
                 session,
                 tab,
