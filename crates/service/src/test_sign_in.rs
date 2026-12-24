@@ -99,23 +99,22 @@ pub(crate) fn save(
         return Err(err(ErrorCode::NothingToCopy, e));
     }
     let id = crate::random_hex()[..32].to_owned();
-    let mut summary = summary(&id, &state, SystemTime::now());
+    let now = SystemTime::now();
+    let summary = summary(&id, &state, now);
     let saved = Saved {
         cookies: state.cookies.into_iter().map(site_cookie).collect(),
         local_storage: state.local_storage,
     };
-    let saved_at = write(&state_dir.join(DIR), &id, engine, &saved).map_err(|e| {
+    write(&state_dir.join(DIR), &id, engine, &saved, now).map_err(|e| {
         err(
             ErrorCode::Engine,
             &format!("the sign-in was not saved: {e}"),
         )
     })?;
-    summary.expires_at = seconds(saved_at + KEEP);
     Ok(summary)
 }
 
-/// Returns the time its file has, from which [`load`] counts.
-fn write(dir: &Path, id: &str, engine: &str, saved: &Saved) -> io::Result<SystemTime> {
+fn write(dir: &Path, id: &str, engine: &str, saved: &Saved, now: SystemTime) -> io::Result<()> {
     let state = serde_json::to_string(saved)?;
     if state.len() as u64 > MAX_BYTES / 2 {
         return Err(io::Error::other(format!(
@@ -144,9 +143,9 @@ fn write(dir: &Path, id: &str, engine: &str, saved: &Saved) -> io::Result<System
             .open_no_follow(&temp)?;
         files::check_private(&file)?;
         file.write_all(format!("{header}\n{state}\n").as_bytes())?;
-        let saved_at = file.metadata()?.modified()?;
-        fs::rename(&temp, &path)?;
-        Ok(saved_at)
+        // What [`load`] counts from. Windows would set it only at the close.
+        file.set_modified(now)?;
+        fs::rename(&temp, &path)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temp);

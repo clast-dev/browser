@@ -669,7 +669,7 @@ struct WorkspaceEntry<C> {
     /// Whether it may hold a part of a test sign-in (#619), so it can only
     /// end. Written for as long as a restore runs; read by the operations
     /// that could meet one in a workspace without tabs.
-    half_restored: tokio::sync::RwLock<bool>,
+    half_restored: Arc<tokio::sync::RwLock<bool>>,
     binding: tokio::sync::Mutex<Binding<C>>,
     /// What its workflows captured in its current context.
     evidence: std::sync::Mutex<workflow::Evidence>,
@@ -3804,11 +3804,15 @@ impl Service {
             return (Err(err(ErrorCode::BadRequest, test_sign_in::HALF)), None);
         }
         let _settled = settled.filter(|_| meets_restore);
-        // Asked again once it writes. Here, so that it does not wait for the
-        // browser an open starts.
-        if matches!(op, Op::RestoreTestSignIn { .. }) && ws.half_restored.try_write().is_err() {
-            return (Err(err(ErrorCode::Busy, test_sign_in::BUSY)), None);
-        }
+        // Before the browser starts, which an open could do meanwhile. Never
+        // waits: an open can take long, and everything after would wait too.
+        let restoring = match op {
+            Op::RestoreTestSignIn { .. } => match ws.half_restored.clone().try_write_owned() {
+                Ok(half) => Some(half),
+                Err(_) => return (Err(err(ErrorCode::Busy, test_sign_in::BUSY)), None),
+            },
+            _ => None,
+        };
         // Nobody joins it and none of its tabs is shared (#610).
         if ws.private_test
             && matches!(
@@ -4117,6 +4121,10 @@ impl Service {
         // The operation itself reloads an unloaded tab (or the description
         // before it does); tell the client that its page state is gone.
         dispatched.reached.store(true, Ordering::Relaxed);
+        if let (Op::RestoreTestSignIn { id }, Some(half)) = (&op, restoring) {
+            let restored = self.restore_test_sign_in(ws, &context, half, &id.0).await;
+            return (restored.map_err(|e| self.failed(e)), restarted);
+        }
         let (result, mut reload) = clast_browser_engine::reporting_reload(async {
             // Before the change, which can close the tab, and after it, which
             // can be what fills a field.
@@ -4268,6 +4276,47 @@ impl Service {
             .zip(reload)
             .map(|(tab, url)| Notice::Reloaded { tab, url });
         (result, restarted.or(reloaded))
+    }
+
+    /// Restores the saved sign-in `id`, whole or not at all. `half` is the
+    /// workspace's [`WorkspaceEntry::half_restored`], held until that is so.
+    async fn restore_test_sign_in(
+        &self,
+        entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+        ws: &Arc<Ctx<DynContext>>,
+        mut half: tokio::sync::OwnedRwLockWriteGuard<bool>,
+        id: &str,
+    ) -> Result<Reply, Failure> {
+        // Another restore can have ended since the check in `run`.
+        if *half {
+            return Err(err(ErrorCode::BadRequest, test_sign_in::HALF).into());
+        }
+        let (state, saved) = test_sign_in::load(&self.files_dir, self.engine_name, id)?;
+        // Run by the service, not this request: a client that hangs up
+        // meanwhile must not leave a part of it, nor let the browser sleep on
+        // one.
+        let running = (Active::enter(&self.activity), OwnCall::enter(entry));
+        let (ws, entry) = (ws.clone(), entry.clone());
+        let restored = tokio::spawn(async move {
+            let _running = running;
+            // Stays so if this panics.
+            *half = true;
+            let restored = ws.restore_sign_in(&state).await;
+            *half = restored.is_err();
+            if matches!(restored, Ok(Ok(()))) {
+                // Before a page can show them.
+                entry.events.journal.remember_sign_in(&state);
+            }
+            restored
+        });
+        let restored = restored
+            .await
+            .unwrap_or_else(|_| Err(EngineError::Engine(test_sign_in::HALF.into())));
+        (restored.map_err(fail)?).map_err(|why| {
+            let e = format!("nothing was restored: {why}; restore into a new private test workspace before opening a tab");
+            err(ErrorCode::BadRequest, &e)
+        })?;
+        Ok(Reply::TestSignIn(saved))
     }
 
     /// Changes or lists the tab's request rules. The reply hides what is known
@@ -4607,48 +4656,13 @@ impl Service {
             | Op::AnswerLoginFill { .. }
             | Op::ListSiteSignins
             | Op::RevokeSiteSignin { .. }
+            | Op::RestoreTestSignIn { .. }
             | Op::DeleteTestSignIn { .. } => unreachable!("handled in run"),
             Op::SaveTestSignIn { origins } => {
                 let origins = test_sign_in::origins(&origins)?;
                 let state = ws.save_sign_in(&origins).await.map_err(fail)?;
                 entry.events.journal.remember_sign_in(&state);
                 let saved = test_sign_in::save(&self.files_dir, self.engine_name, state)?;
-                Ok(Reply::TestSignIn(saved))
-            }
-            Op::RestoreTestSignIn { id } => {
-                let (state, saved) = test_sign_in::load(&self.files_dir, self.engine_name, &id.0)?;
-                // Run by the service, not this request: a client that hangs
-                // up meanwhile must not leave a part of it, nor let the
-                // browser sleep on one.
-                let running = (Active::enter(&self.activity), OwnCall::enter(entry));
-                let (ws, entry) = (ws.clone(), entry.clone());
-                let restored = tokio::spawn(async move {
-                    let _running = running;
-                    // Never waits: what holds it can be an open that takes
-                    // long, and everything after would wait as well.
-                    let Ok(mut half) = entry.half_restored.try_write() else {
-                        return Err(EngineError::Busy(test_sign_in::BUSY.into()));
-                    };
-                    if *half {
-                        return Err(EngineError::Engine(test_sign_in::HALF.into()));
-                    }
-                    // Stays so if this panics.
-                    *half = true;
-                    let restored = ws.restore_sign_in(&state).await;
-                    *half = restored.is_err();
-                    if matches!(restored, Ok(Ok(()))) {
-                        // Before a page can show them.
-                        entry.events.journal.remember_sign_in(&state);
-                    }
-                    restored
-                });
-                let restored = restored
-                    .await
-                    .unwrap_or_else(|_| Err(EngineError::Engine(test_sign_in::HALF.into())));
-                (restored.map_err(fail)?).map_err(|why| {
-                    let e = format!("nothing was restored: {why}; restore into a new private test workspace before opening a tab");
-                    err(ErrorCode::BadRequest, &e)
-                })?;
                 Ok(Reply::TestSignIn(saved))
             }
             Op::OpenTab { url } => {
@@ -6831,7 +6845,7 @@ impl Service {
             hosted,
             show_revealed_passwords,
             private_test,
-            half_restored: tokio::sync::RwLock::new(false),
+            half_restored: Arc::default(),
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
             startup: tokio::sync::watch::channel(match engine {
@@ -7019,7 +7033,7 @@ impl Service {
             id,
             show_revealed_passwords: false,
             private_test: false,
-            half_restored: tokio::sync::RwLock::new(false),
+            half_restored: Arc::default(),
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
             notes: std::sync::Mutex::default(),

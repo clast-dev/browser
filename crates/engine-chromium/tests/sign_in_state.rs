@@ -96,7 +96,7 @@ async fn a_sign_in_moves_to_another_context_without_asking_the_site() {
     let first = chromium.create_context().await.unwrap();
     first.restore_sign_in(&state).await.unwrap().unwrap();
 
-    let elsewhere = "http://localhost:1".to_owned();
+    let elsewhere = "http://localhost:4999".to_owned();
     let origins = [origin.clone(), elsewhere.clone()];
     let saved = first.save_sign_in(&origins).await.unwrap();
     // Another site has none of it, and its page needs no server.
@@ -163,9 +163,9 @@ async fn a_context_in_use_is_refused_and_stays_as_it_was() {
         async move { context.restore_sign_in(&state).await.unwrap().unwrap_err() }
     };
     let tab: TabId = context.open_tab(Some(&origin)).await.unwrap();
-    assert!(refused(state.clone()).await.contains("open tabs"));
+    assert!(refused(state.clone()).await.contains("had a tab"));
     context.close_tab(&tab).await.unwrap();
-    assert!(refused(state.clone()).await.contains("localStorage"));
+    assert!(refused(state.clone()).await.contains("had a tab"));
     let own = context
         .save_sign_in(std::slice::from_ref(&origin))
         .await
@@ -174,8 +174,10 @@ async fn a_context_in_use_is_refused_and_stays_as_it_was() {
     let mine = vec![("mine".to_owned(), "own value".to_owned())];
     assert!(own.local_storage == [(origin.clone(), mine)]);
 
+    let context = chromium.create_context().await.unwrap();
     context.copy_cookies(&[cookie("own", None)]).await.unwrap();
-    assert!(refused(state).await.contains("cookies"));
+    let refused = context.restore_sign_in(&state).await.unwrap();
+    assert!(refused.unwrap_err().contains("cookies"));
 }
 
 /// Else the page would show the account of one sign-in with the stored data
@@ -183,15 +185,17 @@ async fn a_context_in_use_is_refused_and_stays_as_it_was() {
 #[tokio::test]
 async fn cookies_alone_are_refused_where_their_origin_has_storage() {
     let chromium = launch().await;
-    let page = "<script>localStorage.setItem('mine', 'own value')</script>";
-    let (origin, _) = serve(page).await;
+    let (origin, _) = serve("").await;
     let source = chromium.create_context().await.unwrap();
     source.copy_cookies(&[cookie("sid", None)]).await.unwrap();
     let saved = source.save_sign_in(std::slice::from_ref(&origin)).await;
 
     let context = chromium.create_context().await.unwrap();
-    let tab = context.open_tab(Some(&origin)).await.unwrap();
-    context.close_tab(&tab).await.unwrap();
+    let stored = SignInState {
+        cookies: vec![],
+        local_storage: vec![(origin, items())],
+    };
+    context.restore_sign_in(&stored).await.unwrap().unwrap();
     let refused = context.restore_sign_in(&saved.unwrap()).await.unwrap();
     assert!(refused.unwrap_err().contains("localStorage"));
 }

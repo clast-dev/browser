@@ -6,6 +6,7 @@
 //! nothing reaches the site and none of its scripts run.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -78,8 +79,10 @@ async fn whole_or_nothing(
 }
 
 async fn check_free(shared: &Shared, state: &SignInState) -> Answer<Result<(), String>> {
-    if !shared.tabs.lock().await.is_empty() {
-        return Ok(Err("the workspace has open tabs".into()));
+    // Also when it is closed: a page of it may still be on its way out, and
+    // write as it goes.
+    if shared.next_tab.load(Ordering::Relaxed) != 1 {
+        return Ok(Err("the workspace has or had a tab".into()));
     }
     let held = site_data::save(&shared.cdp, &shared.context).await?;
     if !held.cookies.is_empty() {
@@ -301,12 +304,21 @@ mod tests {
         assert!(refused.unwrap().is_err(), "nothing was written");
         assert_eq!(began.elapsed().as_secs(), RESTORE_WITHIN.as_secs());
 
+        // The write gets what the check left.
+        let slow = async || {
+            tokio::time::sleep(RESTORE_WITHIN / 2).await;
+            Ok(Ok(()))
+        };
         let began = Instant::now();
-        let undone = whole_or_nothing(ready(Ok(Ok(()))), pending(), ready(Ok(()))).await;
+        let undone = whole_or_nothing(slow(), pending(), ready(Ok(()))).await;
         assert!(undone.unwrap().is_err(), "it was undone");
-        let left = whole_or_nothing(ready(Ok(Ok(()))), pending(), pending()).await;
-        assert!(left.is_err(), "a part may be left");
-        let most = 2 * RESTORE_WITHIN + UNDO_WITHIN;
+        assert_eq!(began.elapsed().as_secs(), RESTORE_WITHIN.as_secs());
+
+        let began = Instant::now();
+        let left = whole_or_nothing(slow(), pending(), pending());
+        let left = timeout(2 * RESTORE_WITHIN, left).await;
+        assert!(left.expect("no end").is_err(), "a part may be left");
+        let most = RESTORE_WITHIN + UNDO_WITHIN;
         assert_eq!(began.elapsed().as_secs(), most.as_secs());
     }
 

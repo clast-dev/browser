@@ -212,7 +212,7 @@ async fn a_refused_sign_in_leaves_the_workspace_as_it_was() {
     // It has a tab now, and stays signed out.
     let (code, said) = refusal(target.automation().restore_test_sign_in(&id).await);
     assert_eq!(code, Some(ErrorCode::BadRequest), "{said}");
-    assert!(said.contains("open tabs"), "{said}");
+    assert!(said.contains("had a tab"), "{said}");
     let shown = page(&mut target, &origin).await;
     assert!(shown.contains("Please sign in"), "{shown}");
 }
@@ -247,9 +247,9 @@ async fn hang_up_midway(meet: bool) {
     assert_eq!((saved.cookies, saved.local_storage), (2, 16));
 
     let (mut target, grant) = workspace(&service, true).await;
-    // Its browser runs already, so the hang-up comes while it writes.
-    let tab = target.open_tab(None).await.unwrap();
-    target.close_tab(&tab).await.unwrap();
+    // Its context is there already, so the hang-up comes while it writes.
+    let (code, _) = refusal(target.automation().save_test_sign_in(&origins).await);
+    assert_eq!(code, Some(ErrorCode::NothingToCopy));
     let mut other = Client::connect(&service.socket, &grant.token)
         .await
         .unwrap();
