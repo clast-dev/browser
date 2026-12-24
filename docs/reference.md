@@ -2230,12 +2230,13 @@ answer to one that came without the network, from the cache, a service worker, a
 - One from the cache or a service worker reads `200` once its first run ended,
   with or without an error in it, and is `pending` until then. A service worker's
   answer with another status from 201 to 299 reads 200 too.
-- It reads `failed` when the worker ended without a report that the script ran.
-  That is what a script that did not load looks like, such as a 404 from the
-  cache. A worker that ends in its first moments can look the same.
+- One from the cache or a service worker reads `failed` when the worker ended
+  without a report that the script ran. That is what a script that did not load
+  looks like, such as a 404 from the cache. A worker that ends in its first
+  moments can look the same.
 
-A script stays `pending` when the page ended its worker, or left, before the
-script arrived: Chromium does not report that.
+When the page ends a worker, or leaves, before the script arrived, Chromium may
+report no answer at all. The script then stays `pending`.
 
 While a tab has request rules, a script that the cache checked with the server
 reads 200, not 304. When a rule or the cache answers with a redirect, the entry
