@@ -14,7 +14,7 @@ use clast_browser_engine::{
     RequestDetails, RequestStep, ScriptPosition, SentBody, Traffic, TrafficPoint,
     passwords::Passwords,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Entries kept per list and tab.
 const MAX_ENTRIES: usize = 1000;
@@ -38,7 +38,8 @@ const MESSAGE_COST: usize = 128;
 #[derive(Default)]
 pub struct Log {
     id: LogId,
-    console: VecDeque<ConsoleMessage>,
+    /// With the id Chromium may take a page script's exception back by.
+    console: VecDeque<(Option<i64>, ConsoleMessage)>,
     requests: VecDeque<Entry>,
     /// Documents, requests and messages seen so far.
     documents: u64,
@@ -83,6 +84,9 @@ struct Entry {
     /// Why its certificate check ends it ([`Log::refuse_certificate`],
     /// [`Log::drop_certificate`]).
     refused: Option<String>,
+    /// The script a dedicated worker starts with. Its page hears of the answer
+    /// only by the headers on the wire.
+    worker: bool,
 }
 
 /// What Chromium asked about a certificate. The browser asks, but a page's own
@@ -128,7 +132,7 @@ impl Stream {
 impl Log {
     pub fn console(&self) -> Recorded<ConsoleMessage> {
         Recorded {
-            entries: self.console.iter().cloned().collect(),
+            entries: self.console.iter().map(|(_, m)| m.clone()).collect(),
             missed_events: false,
         }
     }
@@ -264,6 +268,7 @@ impl Log {
             document_url,
             frame,
             refused: None,
+            worker: false,
         });
     }
 
@@ -549,22 +554,27 @@ impl Log {
             }
             "Runtime.exceptionThrown" => {
                 let d = p.get("exceptionDetails").unwrap_or(&Value::Null);
-                // An immediate rejection can arrive before the result reader
-                // attaches its handler. Page scripts report their own errors.
+                // A rejection can arrive before the reader of a page script's
+                // result handles it. Chromium takes it back once that does.
                 let source = Some(crate::page_script::SOURCE_URL);
-                if str_at(d, "/url") == source
+                let ours = str_at(d, "/url") == source
                     || d.pointer("/stackTrace/callFrames")
                         .and_then(Value::as_array)
                         .is_some_and(|frames| {
                             frames.iter().any(|frame| str_at(frame, "/url") == source)
-                        })
-                {
-                    return;
+                        });
+                self.push_console(Level::Error, &thrown_text(d), str_at(d, "/url"));
+                if ours && let Some((id, _)) = self.console.back_mut() {
+                    *id = d.get("exceptionId").and_then(Value::as_i64);
                 }
-                let text = str_at(d, "/exception/description")
-                    .or_else(|| str_at(d, "/text"))
-                    .unwrap_or("uncaught exception");
-                self.push_console(Level::Error, text, str_at(d, "/url"));
+            }
+            "Runtime.exceptionRevoked" => {
+                let id = p.get("exceptionId").and_then(Value::as_i64);
+                self.console.retain(|(of, _)| of.is_none() || *of != id);
+            }
+            // Another process may count its exceptions from the start.
+            "Runtime.executionContextsCleared" => {
+                self.console.iter_mut().for_each(|(id, _)| *id = None);
             }
             "Network.requestWillBeSent" => {
                 let Some(id) = str_at(p, "/requestId") else {
@@ -603,12 +613,17 @@ impl Log {
                         .and_then(http_document)
                         .or_else(|| document_header(headers))
                 };
+                let worker =
+                    request.resource_type == "Script" && str_at(p, "/loaderId") == Some("");
                 self.push_request(
                     request,
                     stream,
                     document_url,
                     str_at(p, "/frameId").map(bounded),
                 );
+                if let Some(entry) = self.requests.back_mut() {
+                    entry.worker = worker;
+                }
                 if let Some(sent) = p.get("wallTime").and_then(Value::as_f64) {
                     self.join_questions(sent);
                 }
@@ -698,6 +713,29 @@ impl Log {
                     self.close_stream(id);
                 }
             }
+            "Network.responseReceivedExtraInfo" => {
+                let Some(e) = str_at(p, "/requestId").and_then(|id| self.latest(id)) else {
+                    return;
+                };
+                if !e.worker {
+                    return;
+                }
+                let first = e.request.status.is_none();
+                let status = match p.get("statusCode").and_then(Value::as_u64) {
+                    // The browser asked whether its copy is still good.
+                    Some(304) => 200,
+                    Some(status) => status,
+                    None => return,
+                };
+                let answer = json!({
+                    "requestId": e.request.id,
+                    // After a redirect, the headers on the wire that come
+                    // first are not the last step's.
+                    "hasExtraInfo": first,
+                    "response": { "status": status, "headers": p["headers"] },
+                });
+                self.record("Network.responseReceived", &answer);
+            }
             "Network.responseReceived" => {
                 let Some(e) = str_at(p, "/requestId").and_then(|id| self.latest(id)) else {
                     return;
@@ -732,14 +770,12 @@ impl Log {
     }
 
     fn push_console(&mut self, level: Level, text: &str, url: Option<&str>) {
-        push_bounded(
-            &mut self.console,
-            ConsoleMessage {
-                level,
-                text: bounded(text),
-                url: url.filter(|u| !u.is_empty()).map(bounded),
-            },
-        );
+        let message = ConsoleMessage {
+            level,
+            text: bounded(text),
+            url: url.filter(|u| !u.is_empty()).map(bounded),
+        };
+        push_bounded(&mut self.console, (None, message));
     }
 }
 
@@ -1079,6 +1115,18 @@ fn arg_text(arg: &Value) -> Cow<'_, str> {
     }
 }
 
+/// What was thrown. Only an object has a description.
+fn thrown_text(details: &Value) -> Cow<'_, str> {
+    if let Some(text) = str_at(details, "/exception/description") {
+        return text.into();
+    }
+    let text = str_at(details, "/text").unwrap_or("uncaught exception");
+    match details.get("exception") {
+        Some(value) => format!("{text} {}", cut(&arg_text(value), MAX_TEXT)).into(),
+        None => text.into(),
+    }
+}
+
 fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
     v.pointer(pointer).and_then(Value::as_str)
 }
@@ -1303,6 +1351,53 @@ mod tests {
         assert_eq!(r[2].failure.as_deref(), Some("net::ERR_CONNECTION_REFUSED"));
         assert_eq!(log.url_of("1").as_deref(), Some("http://a/new"));
         assert_eq!(log.url_of("3"), None);
+    }
+
+    /// Chromium names the redirect of a worker's script only on the wire.
+    #[test]
+    fn a_workers_script_ends_with_its_last_answer() {
+        let mut log = Log::default();
+        let sent = |id: &str, loader: &str| {
+            json!({"requestId": id, "type": "Script", "loaderId": loader,
+                "request": {"url": "http://a/w.js", "headers": {}}})
+        };
+        let wire = |id: &str, status: u16, tag: &str| json!({"requestId": id, "statusCode": status, "headers": {"etag": tag}});
+        log.record("Network.requestWillBeSent", &sent("worker", ""));
+        log.record("Network.requestWillBeSent", &sent("page", "loader"));
+        let status = |log: &Log| {
+            let entries = log.traffic(None).recorded.entries;
+            (entries[0].status, entries[1].status)
+        };
+        for (code, tag, listed) in [(302, "a", 302), (200, "b", 200), (304, "c", 200)] {
+            for id in ["worker", "page"] {
+                log.record("Network.responseReceivedExtraInfo", &wire(id, code, tag));
+            }
+            assert_eq!(status(&log), (Some(listed), None));
+            let step = &log.details("worker").unwrap().steps[0];
+            assert_eq!(step.status, Some(listed));
+            assert_eq!(step.response_headers, [("etag".into(), tag.into())]);
+        }
+    }
+
+    /// A new process can use the id of an exception from before again.
+    #[test]
+    fn only_a_page_scripts_exception_of_this_process_is_taken_back() {
+        let mut log = Log::default();
+        let thrown = |id: i64, url: &str| json!({"exceptionDetails": {"exceptionId": id, "text": "Uncaught", "url": url}});
+        let revoked = json!({"exceptionId": 1});
+        let ours = crate::page_script::SOURCE_URL;
+        let count = |log: &Log| log.console().entries.len();
+        log.record("Runtime.exceptionThrown", &thrown(1, "http://a/"));
+        log.record("Runtime.exceptionRevoked", &revoked);
+        assert_eq!(count(&log), 1, "the page's own");
+        log.record("Runtime.exceptionThrown", &thrown(1, ours));
+        assert_eq!(count(&log), 2);
+        log.record("Runtime.exceptionRevoked", &revoked);
+        assert_eq!(count(&log), 1);
+        log.record("Runtime.exceptionThrown", &thrown(1, ours));
+        log.record("Runtime.executionContextsCleared", &json!({}));
+        log.record("Runtime.exceptionRevoked", &revoked);
+        assert_eq!(count(&log), 2, "from before");
     }
 
     /// Wire headers come before or after the request they belong to, and a

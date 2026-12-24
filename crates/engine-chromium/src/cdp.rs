@@ -1126,10 +1126,19 @@ fn read_loop(
             // Recorded before any state below changes, so a caller that saw
             // the change finds the event in the tab's log.
             if let Some(session) = &session
-                && let Some(tracked) = lock(&revisions).get(session)
                 && !request_rules::is_probe(&params)
             {
-                lock(&tracked.log).record(&method, &params);
+                let tracked = lock(&revisions);
+                let page = tracked.get(session).or_else(|| {
+                    // A rule's answer to a worker's script, which the page
+                    // asked for, reaches only the worker.
+                    let mut pages = tracked.values();
+                    (method == "Network.responseReceived")
+                        .then(|| pages.find(|t| t.workers.contains(session)))?
+                });
+                if let Some(page) = page {
+                    lock(&page.log).record(&method, &params);
+                }
             }
             if method == "Target.detachedFromTarget"
                 && session.is_none()

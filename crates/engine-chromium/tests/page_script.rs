@@ -30,6 +30,50 @@ async fn assert_number(context: &ChromiumContext, tab: &TabId, source: &str, exp
     assert!(matches!(value, PageScriptValue::Returned(value) if value == expected));
 }
 
+/// #685: the reply has what the script itself threw or rejected, the console
+/// what its code does later.
+#[tokio::test]
+async fn an_error_shows_in_the_reply_or_in_the_console_not_in_both() {
+    let (_chromium, context) = context().await;
+    let tab = context.open_tab(None).await.unwrap();
+    for source in [
+        "setTimeout(() => { throw new Error('late') }, 100); 1",
+        "Promise.reject(new Error('stray')); 1",
+        "setTimeout(() => { throw 'plain' }, 1); 1",
+    ] {
+        assert_number(&context, &tab, source, 1).await;
+    }
+    for source in [
+        "throw new Error('replied')",
+        "Promise.reject(new Error('replied'))",
+        "(async () => { throw new Error('replied') })()",
+        "new Promise((_, no) => setTimeout(() => no(new Error('replied')), 150))",
+    ] {
+        let (_, value) = context
+            .run_page_script(&tab, source, TEST_LIMIT)
+            .await
+            .unwrap();
+        let (PageScriptValue::Threw(text) | PageScriptValue::Rejected(text)) = value else {
+            panic!("{source} gave {value:?}");
+        };
+        assert_eq!(text, "Error: replied");
+    }
+    let listed = context.console(&tab).await.unwrap().entries;
+    let mut first_lines: Vec<_> = listed
+        .iter()
+        .map(|m| m.text.lines().next().unwrap_or_default())
+        .collect();
+    first_lines.sort_unstable();
+    assert_eq!(
+        first_lines,
+        ["Error: late", "Error: stray", "Uncaught plain"]
+    );
+    assert!(
+        listed.iter().all(|m| !m.text.contains("setTimeout")),
+        "{listed:?}"
+    );
+}
+
 #[tokio::test]
 async fn page_script_respects_script_src_self() {
     strict_page("script-src 'self'").await;
