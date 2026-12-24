@@ -65,7 +65,8 @@ pub fn describe_trace(t: &TraceSummary) -> String {
     if t.incomplete {
         out.push(
             "incomplete: the trace ended before a page process that started during it had \
-             joined, so that page's events are missing; trace again and stop a little later"
+             joined, so the events of that page or frame are missing; trace again and stop a \
+             little later"
                 .into(),
         );
     }
@@ -165,7 +166,10 @@ mod tests {
         let trace: TraceSummary = serde_json::from_value(reply.clone()).unwrap();
         assert_eq!(serde_json::to_value(&trace).unwrap(), reply);
         let text = describe_trace(&trace);
-        assert!(text.contains("page's events are missing"), "{text}");
+        assert!(
+            text.contains("events of that page or frame are missing"),
+            "{text}"
+        );
     }
 
     #[test]

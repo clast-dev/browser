@@ -95,14 +95,10 @@ pub fn process(trace: &str) -> Result<(String, TraceSummary), String> {
     out.push_str("]}");
 
     let end = kept.iter().map(|e| e.end()).fold(tab.start, f64::max);
-    let missing = tab.missing(&kept);
-    let main_frame = tab.main_frame.as_deref();
     let summary = TraceSummary {
         duration_ms: (end - tab.start) / 1000.0,
-        // Without the last page's events, the last load here is the one of
-        // the page before.
-        load: load_timings(&kept, main_frame.filter(|f| !missing.contains(f))),
-        incomplete: !missing.is_empty(),
+        load: load_timings(&kept, &tab),
+        incomplete: tab.lacks_a_process(&kept),
         ..main_thread(&kept, tab.start)
     };
     Ok((out, summary))
@@ -240,17 +236,15 @@ impl TabProcesses {
         Ok(tab)
     }
 
-    /// The frames whose last process left no event in `kept`. A renderer
+    /// Whether a frame's last process left no event in `kept`. A renderer
     /// records nothing until it has joined the trace, which can be after its
     /// page loaded; all it did by then is lost when the trace ends first
     /// (#707).
-    fn missing(&self, kept: &[&Event]) -> HashSet<&str> {
+    fn lacks_a_process(&self, kept: &[&Event]) -> bool {
         let recorded: HashSet<i64> = kept.iter().filter(|e| e.ph != "M").map(|e| e.pid).collect();
         self.process
-            .iter()
-            .filter(|(_, pid)| pid.is_none_or(|pid| !recorded.contains(&pid)))
-            .map(|(frame, _)| frame.as_str())
-            .collect()
+            .values()
+            .any(|pid| pid.is_none_or(|pid| !recorded.contains(&pid)))
     }
 
     fn keeps(&self, e: &Event) -> bool {
@@ -271,12 +265,17 @@ impl TabProcesses {
     }
 }
 
-/// Times from the main frame's last navigation in the trace.
-fn load_timings(events: &[&Event], main_frame: Option<&str>) -> LoadTimings {
-    let Some(main_frame) = main_frame else {
+/// Times from the main frame's last navigation in the trace. Only its last
+/// process counts: when that one recorded no navigation, the last one here is
+/// of the page before.
+fn load_timings(events: &[&Event], tab: &TabProcesses) -> LoadTimings {
+    let Some(main_frame) = tab.main_frame.as_deref() else {
         return LoadTimings::default();
     };
-    let in_main = |e: &&&Event| e.frame() == Some(main_frame);
+    let Some(&Some(pid)) = tab.process.get(main_frame) else {
+        return LoadTimings::default();
+    };
+    let in_main = |e: &&&Event| e.pid == pid && e.frame() == Some(main_frame);
     let Some(nav) = events.iter().rev().filter(in_main).find(|e| {
         e.name == "navigationStart"
             && e.args.pointer("/data/isLoadingMainFrame") == Some(&Value::Bool(true))
@@ -743,27 +742,34 @@ mod tests {
 
     #[test]
     fn a_trace_with_events_of_every_page_process_is_complete() {
-        let joined = |name| x(30, name, 8000.0, 1.0, json!({}));
-        for after in [
-            vec![],
-            vec![
-                browser("FrameCommittedInBrowser", 6000.0, json!({ "frame": "F1" })),
-                browser(
-                    "ProcessReadyInBrowser",
-                    7000.0,
-                    json!({ "frame": "F1", "processId": 30 }),
-                ),
-                joined("RunTask"),
-            ],
+        for (load_ms, after) in [
+            (Some(4.0), vec![]),
+            // It joined after its load: the load here is the page before's.
+            (
+                None,
+                vec![
+                    browser("FrameCommittedInBrowser", 6000.0, json!({ "frame": "F1" })),
+                    browser(
+                        "ProcessReadyInBrowser",
+                        7000.0,
+                        json!({ "frame": "F1", "processId": 30 }),
+                    ),
+                    x(30, "RunTask", 8000.0, 1.0, json!({})),
+                ],
+            ),
             // Another tab's frame.
-            vec![browser(
-                "FrameCommittedInBrowser",
-                6000.0,
-                json!({ "frame": "OTHER", "processId": OTHER }),
-            )],
+            (
+                Some(4.0),
+                vec![browser(
+                    "FrameCommittedInBrowser",
+                    6000.0,
+                    json!({ "frame": "OTHER", "processId": OTHER }),
+                )],
+            ),
         ] {
             let (_, s) = process(&left_for_another_site(after)).unwrap();
             assert!(!s.incomplete);
+            assert_eq!(s.load.load_ms, load_ms);
         }
         // A tab that crashed before the trace has no process.
         let crashed = json!([browser(

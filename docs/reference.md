@@ -2580,9 +2580,9 @@ large trace can take that long too.
 A page process that starts during the trace joins it on its own, sometimes only
 after its page has loaded. The stop therefore lets the trace go on for 0.1 s
 when a page loaded during it. If a process still had not joined, as on a busy
-machine, the summary says so (`incomplete`): that page's events are missing, and
-`load` is empty instead of showing the page before. Trace again and stop a
-little later.
+machine, the summary says so (`incomplete`): the events of that page or frame
+are missing. `load` is empty when they are the main frame's, and never shows the
+page before. Trace again and stop a little later.
 
 ## Recordings
 
