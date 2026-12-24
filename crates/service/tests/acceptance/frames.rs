@@ -143,8 +143,6 @@ async fn frames_follow_the_scope_and_the_tabs_access() {
     assert!(!text.contains(": \"x\""), "{text}");
 }
 
-/// A saved step names no frame: it finds the page's own elements only, and
-/// one recorded in a frame does not save.
 #[tokio::test]
 async fn an_extract_names_the_document_it_read() {
     let (service, port) = (Service::start().await, serve().await);
@@ -185,6 +183,8 @@ async fn an_extract_names_the_document_it_read() {
     assert!(own.contains("Name") && !own.contains("Pay now"), "{own}");
 }
 
+/// A saved step names no frame: it finds the page's own elements only, and
+/// one recorded in a frame does not save.
 #[tokio::test]
 async fn a_saved_workflow_never_acts_in_a_frame() {
     let (service, port) = (journaling_service().await, serve().await);

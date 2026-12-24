@@ -109,6 +109,11 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   as `clast-browser serve`; any other gets the flags alone. `CLAST_BROWSER_AUTOSTART=off` turns starting off. A client
   with no state dir (only `CLAST_BROWSER_SOCKET` and a token) never starts
   one.
+- A `clast-browser` that is missing, too old to have `serve`, does not run on
+  this machine or speaks another protocol fails with an error that names the
+  file and the fix (`Error::Binary` in the SDK). To choose one, set
+  `CLAST_BROWSERD`, or call `Endpoint::ensure_service_with` with its path.
+  A running service that can serve the client is kept instead.
 - Before connecting, a client asks the socket for the service's protocol
   range and build. A service of another build that holds no session is
   stopped and replaced. One with sessions, active or settled (but for a
@@ -1255,8 +1260,10 @@ not reach another origin's frame.
 
 - A snapshot whose `root` is in a frame says so on its first line:
   `- button "Pay" [in frame=https://pay.example] [ref=e8]`.
-- If a script moves the focus out of the frame, text and keys still to come
-  are not sent, and the call answers `not_interactable`.
+- If a script moves the focus out of the element's document, also into a frame
+  below it, text and keys still to come are not sent, and the call answers
+  `not_interactable`. A key already down is still released. This holds for an
+  element of the page itself, too.
 - `pointer`, element screenshots and clips do not take a ref in a frame and
   answer `not_interactable`. An overlay reports its item as missing.
 - Saved workflows find the page's own elements only, and a step recorded in a
