@@ -199,6 +199,19 @@ impl Redactor {
         Self::of(values.chain(lowercase))
     }
 
+    /// The values also as a browser writes them in the name of a download, where
+    /// it replaces what a file name cannot hold.
+    pub(crate) fn and_file_names(&self) -> Option<Arc<Self>> {
+        let kept = |c: char| !c.is_control() && !"\"*/:<>?\\|".contains(c);
+        let mut all = Self::of(self.values.iter().flat_map(|value| {
+            let text = value.text.replace(|c| !kept(c), "_");
+            let matching = value.matching;
+            [value.clone(), Value { text, matching }]
+        }))?;
+        Arc::make_mut(&mut all).hosts = self.hosts.clone();
+        Some(all)
+    }
+
     /// The values also as a host has them in the hosts of the URLs in a text. In
     /// all of it, the password `Password` would take an ordinary word with it.
     fn and_hosts(mut self: Arc<Self>) -> Arc<Self> {
@@ -1035,6 +1048,22 @@ mod tests {
             .map(|(i, v)| (format!("s{i}"), SecretValue((*v).to_owned())))
             .collect();
         Redactor::new(&secrets).unwrap()
+    }
+
+    #[test]
+    fn a_file_name_hides_the_longest_value_also_as_the_browser_wrote_it() {
+        let typed = Redactor::from_values(["test-key-8734", "a/b:c phrase"].into_iter()).unwrap();
+        let held = Redactor::passwords(&["test".into()]).unwrap();
+        let known = Redactor::combined([&*typed, &*held]).unwrap();
+        for name in ["test-key-8734.txt", "a_b_c phrase.txt", "test.txt"] {
+            let mut shown = name.to_owned();
+            known.and_file_names().unwrap().str(&mut shown);
+            assert_eq!(shown, "[secret].txt", "{name}");
+        }
+        let held = Redactor::passwords(&["Hunter22".into()]).unwrap();
+        let mut shown = "http%3A%2F%2Fhunter22.test%2Fx.txt".to_owned();
+        held.and_hosts().and_file_names().unwrap().str(&mut shown);
+        assert!(!shown.contains("hunter22"), "{shown}");
     }
 
     #[test]

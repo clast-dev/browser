@@ -37,6 +37,10 @@ pub enum Capability {
     /// Set a file input from file contents the client sent
     /// (`Context::upload`).
     Upload,
+    /// Ask an attached app where to save a download.
+    Downloads,
+    /// Ask an attached app which files to give to a page's file input.
+    FilePicker,
     /// Report the modal dialog a page opened and answer it
     /// (`Context::dialog`, `Context::answer_dialog`); a call that
     /// opens one returns `EngineError::DialogOpened` instead of waiting,
@@ -151,6 +155,8 @@ impl Capability {
             Capability::SelectOption => "select_option",
             Capability::Paste => "paste",
             Capability::Upload => "upload",
+            Capability::Downloads => "downloads",
+            Capability::FilePicker => "file_picker",
             Capability::Dialogs => "dialogs",
             Capability::KeyHold => "key_hold",
             Capability::Locate => "locate",

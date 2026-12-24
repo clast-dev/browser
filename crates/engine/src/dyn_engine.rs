@@ -131,6 +131,8 @@ macro_rules! erased {
     ($a:lifetime $(fn $name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
         trait ErasedContext: Send + Sync + 'static {
             fn observe_tabs(&self, observer: TabObserver);
+            fn set_app_requests(&self, requests: Arc<dyn AppRequests>);
+            fn downloads_pending(&self) -> bool;
             fn input_path(&self) -> &'static str;
             fn set_max_loaded_tabs(&self, max: Option<usize>) -> Result<()>;
             fn events(&self) -> Result<tokio::sync::broadcast::Receiver<TabEvent>>;
@@ -140,6 +142,14 @@ macro_rules! erased {
         impl<C: Context> ErasedContext for C {
             fn observe_tabs(&self, observer: TabObserver) {
                 Context::observe_tabs(self, observer);
+            }
+
+            fn set_app_requests(&self, requests: Arc<dyn AppRequests>) {
+                Context::set_app_requests(self, requests);
+            }
+
+            fn downloads_pending(&self) -> bool {
+                Context::downloads_pending(self)
             }
 
             fn input_path(&self) -> &'static str {
@@ -167,6 +177,14 @@ macro_rules! forwarded {
         impl Context for DynContext {
             fn observe_tabs(&self, observer: TabObserver) {
                 self.0.observe_tabs(observer);
+            }
+
+            fn set_app_requests(&self, requests: Arc<dyn AppRequests>) {
+                self.0.set_app_requests(requests);
+            }
+
+            fn downloads_pending(&self) -> bool {
+                self.0.downloads_pending()
             }
 
             fn input_path(&self) -> &'static str {

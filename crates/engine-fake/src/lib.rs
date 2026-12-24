@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 use clast_browser_engine::{
-    AnchorMatch, Area, Bounds, Capability, Changes, Chord, CloseReason, Context, Cookie,
-    CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine,
-    EngineError, FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, OverlayItem,
-    OverlayPlacement, PageSnapshot, PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result,
-    Screenshot, SelectedOption, SignInState, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, UploadFile,
+    AnchorMatch, AppAnswer, AppRequests, AppWant, Area, Bounds, Capability, Changes, Chord,
+    CloseReason, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput,
+    Driven, EVENT_BUFFER, Engine, EngineError, FileActivity, FileOutcome, FrameStream, HeldKey,
+    LoadState, Located, LoginBinding, LoginField, OverlayItem, OverlayPlacement, PageSnapshot,
+    PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result, Screenshot, SelectedOption,
+    SignInState, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
@@ -197,6 +198,8 @@ impl Engine for FakeEngine {
             Capability::SnapshotRoot,
             Capability::Locate,
             Capability::Events,
+            Capability::Downloads,
+            Capability::FilePicker,
             Capability::Pick,
             Capability::Anchor,
             Capability::AnchorLookup,
@@ -452,6 +455,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct FakeContext {
     tabs: Mutex<(u64, Vec<(String, Page)>)>,
     events: broadcast::Sender<TabEvent>,
+    apps: std::sync::OnceLock<Arc<dyn AppRequests>>,
     lifecycle: TabLifecycle,
     log: Option<KeyLog>,
     overlay_gate: Option<OverlayGate>,
@@ -474,6 +478,7 @@ impl Default for FakeContext {
         Self {
             tabs: Mutex::default(),
             events: broadcast::channel(EVENT_BUFFER).0,
+            apps: Default::default(),
             lifecycle: TabLifecycle::default(),
             log: None,
             overlay_gate: None,
@@ -577,6 +582,13 @@ impl FakeContext {
     }
 
     fn emit(&self, tab: &TabId, kind: TabEventKind) {
+        if matches!(
+            kind,
+            TabEventKind::Closed | TabEventKind::NavigationCommitted { .. }
+        ) && let Some(apps) = self.apps.get()
+        {
+            apps.cancel(Some(tab));
+        }
         let tab = tab.clone();
         let _ = self.events.send(TabEvent { tab, kind });
     }
@@ -782,6 +794,10 @@ impl FakeContext {
 }
 
 impl Context for FakeContext {
+    fn set_app_requests(&self, requests: Arc<dyn AppRequests>) {
+        let _ = self.apps.set(requests);
+    }
+
     fn observe_tabs(&self, observer: TabObserver) {
         self.lifecycle.observe(observer);
     }
@@ -973,6 +989,35 @@ impl Context for FakeContext {
             !same
         })?;
         self.emit_move(tab, (url.to_owned(), new_document));
+        if let Some(apps) = self.apps.get() {
+            let origin = "http://fixture.test".to_owned();
+            match url {
+                "http://fixture.test/file-picker" => {
+                    if let Some(mut answer) =
+                        apps.request(tab, origin, AppWant::Files { multiple: false }, &[])
+                    {
+                        tokio::spawn(async move {
+                            let _ = answer.wait().await;
+                        });
+                    }
+                }
+                "http://fixture.test/download" => {
+                    let want = AppWant::Download {
+                        url: format!("{url}?token=example-secret"),
+                        filename: "../\u{202e}example.txt".into(),
+                    };
+                    if let Some(mut answer) = apps.request(tab, origin, want, &[]) {
+                        let (apps, tab) = (apps.clone(), tab.clone());
+                        tokio::spawn(async move {
+                            if matches!(answer.wait().await, Some(AppAnswer::Save { .. })) {
+                                apps.report(&tab, FileActivity::Download, FileOutcome::Finished);
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
