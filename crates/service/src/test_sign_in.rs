@@ -34,6 +34,10 @@ const MAX_BYTES: u64 = 64 << 20;
 /// Answers everything in a workspace whose restore broke off.
 pub(crate) const HALF: &str = "restoring a test sign-in failed partway and this workspace may hold a part of it; end it and restore into a new one";
 
+/// Answers a restore that meets another call.
+pub(crate) const BUSY: &str =
+    "another call runs in this workspace; restore in a new one, before it opens a tab";
+
 /// What every [`Header`] has, also one of another version.
 #[derive(Deserialize)]
 struct Version {
@@ -95,21 +99,23 @@ pub(crate) fn save(
         return Err(err(ErrorCode::NothingToCopy, e));
     }
     let id = crate::random_hex()[..32].to_owned();
-    let summary = summary(&id, &state, SystemTime::now());
+    let mut summary = summary(&id, &state, SystemTime::now());
     let saved = Saved {
         cookies: state.cookies.into_iter().map(site_cookie).collect(),
         local_storage: state.local_storage,
     };
-    write(&state_dir.join(DIR), &id, engine, &saved).map_err(|e| {
+    let saved_at = write(&state_dir.join(DIR), &id, engine, &saved).map_err(|e| {
         err(
             ErrorCode::Engine,
             &format!("the sign-in was not saved: {e}"),
         )
     })?;
+    summary.expires_at = seconds(saved_at + KEEP);
     Ok(summary)
 }
 
-fn write(dir: &Path, id: &str, engine: &str, saved: &Saved) -> io::Result<()> {
+/// Returns the time its file has, from which [`load`] counts.
+fn write(dir: &Path, id: &str, engine: &str, saved: &Saved) -> io::Result<SystemTime> {
     let state = serde_json::to_string(saved)?;
     if state.len() as u64 > MAX_BYTES / 2 {
         return Err(io::Error::other(format!(
@@ -138,7 +144,9 @@ fn write(dir: &Path, id: &str, engine: &str, saved: &Saved) -> io::Result<()> {
             .open_no_follow(&temp)?;
         files::check_private(&file)?;
         file.write_all(format!("{header}\n{state}\n").as_bytes())?;
-        fs::rename(&temp, &path)
+        let saved_at = file.metadata()?.modified()?;
+        fs::rename(&temp, &path)?;
+        Ok(saved_at)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temp);

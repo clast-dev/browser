@@ -11,13 +11,19 @@ use std::time::Duration;
 use base64::Engine as _;
 use clast_browser_engine::{Cookie, EngineError, Result as Answer, SignInState, StorageItems};
 use serde_json::{Value, json};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::cdp::Cdp;
 use crate::shared::Shared;
 use crate::{TargetGuard, engine, site_data, str_field};
 
-/// How long writing a saved state may take before it is undone.
+/// How long checking the context and writing to it may take before what was
+/// written is undone.
 const RESTORE_WITHIN: Duration = Duration::from_secs(60);
+
+/// How long that may take. The workspace waits for it, and a browser that
+/// stopped answering would take its time for every origin.
+const UNDO_WITHIN: Duration = Duration::from_secs(30);
 
 /// Ends the page's reads and writes when it is not on `origin`.
 const ON_ORIGIN: &str = "if (location.origin !== origin) throw new Error('another origin');";
@@ -39,23 +45,35 @@ pub(crate) async fn save(shared: &Shared, origins: &[String]) -> Answer<SignInSt
 /// Writes `state` whole or not at all; the inner error says why not. After
 /// any other error a part of it may be left.
 pub(crate) async fn restore(shared: &Shared, state: &SignInState) -> Answer<Result<(), String>> {
+    let (check, write) = (check_free(shared, state), write(shared, state));
+    whole_or_nothing(check, write, undo(shared, state)).await
+}
+
+async fn whole_or_nothing(
+    check: impl Future<Output = Answer<Result<(), String>>>,
+    write: impl Future<Output = Answer<Result<(), String>>>,
+    undo: impl Future<Output = Answer<()>>,
+) -> Answer<Result<(), String>> {
+    let late = || "it took too long".to_owned();
+    let deadline = Instant::now() + RESTORE_WITHIN;
     // Nothing is written before the context proved to be free.
-    if let Err(why) = check_free(shared, state)
+    if let Err(why) = timeout_at(deadline, check)
         .await
+        .unwrap_or_else(|_| Ok(Err(late())))
         .unwrap_or_else(|e| Err(e.to_string()))
     {
         return Ok(Err(why));
     }
-    let why = match tokio::time::timeout(RESTORE_WITHIN, write(shared, state)).await {
+    let why = match timeout_at(deadline, write).await {
         Ok(Ok(Ok(()))) => return Ok(Ok(())),
         Ok(Ok(Err(why))) => why,
         // The error itself can name a cookie.
         Ok(Err(_)) => "the browser failed while it was written".to_owned(),
-        Err(_) => "it took too long".to_owned(),
+        Err(_) => late(),
     };
-    match undo(shared, state).await {
-        Ok(()) => Ok(Err(why)),
-        Err(_) => Err(EngineError::Engine(format!("{why}, and it was not undone"))),
+    match timeout(UNDO_WITHIN, undo).await {
+        Ok(Ok(())) => Ok(Err(why)),
+        _ => Err(EngineError::Engine(format!("{why}, and it was not undone"))),
     }
 }
 
@@ -270,7 +288,27 @@ impl OriginPage {
 
 #[cfg(test)]
 mod tests {
+    use std::future::{pending, ready};
+
     use super::*;
+
+    /// Opening a tab waits for a restore, also in a browser that stopped
+    /// answering.
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_ends_in_time_whatever_part_of_it_stalls() {
+        let began = Instant::now();
+        let refused = whole_or_nothing(pending(), async { panic!("written") }, pending()).await;
+        assert!(refused.unwrap().is_err(), "nothing was written");
+        assert_eq!(began.elapsed().as_secs(), RESTORE_WITHIN.as_secs());
+
+        let began = Instant::now();
+        let undone = whole_or_nothing(ready(Ok(Ok(()))), pending(), ready(Ok(()))).await;
+        assert!(undone.unwrap().is_err(), "it was undone");
+        let left = whole_or_nothing(ready(Ok(Ok(()))), pending(), pending()).await;
+        assert!(left.is_err(), "a part may be left");
+        let most = 2 * RESTORE_WITHIN + UNDO_WITHIN;
+        assert_eq!(began.elapsed().as_secs(), most.as_secs());
+    }
 
     #[test]
     fn an_origin_gets_its_own_cookies_and_those_of_its_parents() {

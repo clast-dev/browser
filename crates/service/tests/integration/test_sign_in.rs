@@ -129,6 +129,28 @@ async fn calls_that_wait_for_a_restore_do_not_use_what_it_left() {
     }
 }
 
+/// An open that starts the browser takes as long as the browser does.
+#[tokio::test]
+async fn a_restore_does_not_wait_for_a_browser_that_starts() {
+    let mut env = start().await;
+    let (mut source, _) = env.private().await;
+    let saved = source.automation().save_test_sign_in(ORIGIN).await.unwrap();
+    let (mut target, grant) = env.private().await;
+    let mut opens = env.client(&grant.token).await;
+    let gate = env.jars.creating().hold().await;
+    let open = tokio::spawn(async move { opens.open_tab(None).await.map(drop) });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!open.is_finished());
+
+    let restore = target.automation();
+    let restore = restore.restore_test_sign_in(&saved.id.0);
+    let refused = tokio::time::timeout(Duration::from_secs(5), restore).await;
+    let refused = refused.expect("it waited for the browser");
+    assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Busy));
+    drop(gate);
+    open.await.unwrap().unwrap();
+}
+
 /// Else every later call would wait for the page as well.
 #[tokio::test]
 async fn a_restore_does_not_wait_for_a_page_that_loads() {

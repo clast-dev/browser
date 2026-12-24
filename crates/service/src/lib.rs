@@ -3804,6 +3804,11 @@ impl Service {
             return (Err(err(ErrorCode::BadRequest, test_sign_in::HALF)), None);
         }
         let _settled = settled.filter(|_| meets_restore);
+        // Asked again once it writes. Here, so that it does not wait for the
+        // browser an open starts.
+        if matches!(op, Op::RestoreTestSignIn { .. }) && ws.half_restored.try_write().is_err() {
+            return (Err(err(ErrorCode::Busy, test_sign_in::BUSY)), None);
+        }
         // Nobody joins it and none of its tabs is shared (#610).
         if ws.private_test
             && matches!(
@@ -4622,8 +4627,7 @@ impl Service {
                     // Never waits: what holds it can be an open that takes
                     // long, and everything after would wait as well.
                     let Ok(mut half) = entry.half_restored.try_write() else {
-                        let e = "another call runs in this workspace; restore in a new one, before it opens a tab";
-                        return Err(EngineError::Busy(e.into()));
+                        return Err(EngineError::Busy(test_sign_in::BUSY.into()));
                     };
                     if *half {
                         return Err(EngineError::Engine(test_sign_in::HALF.into()));

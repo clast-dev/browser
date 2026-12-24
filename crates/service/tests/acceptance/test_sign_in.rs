@@ -268,7 +268,11 @@ async fn hang_up_midway(meet: bool) {
     }
     drop(other);
     // Without a call that would keep the browser awake.
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !service.browsers().is_empty() {
+        assert!(Instant::now() < deadline, "the idle browser never slept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     let mut target = Client::connect(&service.socket, &grant.token)
         .await
