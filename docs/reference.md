@@ -2001,6 +2001,12 @@ hold: typed values and select options stay `{value_N}` variables, and
   is saved as `"url": "{url_1}"`, one `url_N` variable per origin, which
   `journal save` lists and prints; pass `--var url_1=https://...` at replay.
   A replay that omits it stops at that step, as for any variable.
+  A `wait` or `assert` for a text the journal hid is saved as
+  `"text": "{text_1}"`, one `text_N` variable per check. Give it a text the
+  page's snapshot shows: a value that reads `[secret]` there never matches.
+  A check for `[secret]` itself, which any hidden value would pass, is a
+  `bad_request` before any step runs, also in a file saved by an older
+  version: save it again.
 - `run` replays on one tab and answers a workflow's receipt, with the failing
   step and a snapshot. With `--session ID` it runs in that workspace (on
   `--tab`, or a new tab); without, in a workspace of its own that it ends

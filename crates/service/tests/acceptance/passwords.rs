@@ -4,12 +4,12 @@
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    Client, Condition, NetworkFilter, Notice, SecretValue, SnapshotScope, Step, Tab, Target,
-    WorkspaceEngine, WorkspaceOptions,
+    Client, Condition, ErrorCode, NetworkFilter, Notice, SecretValue, SnapshotScope, Step, Tab,
+    Target, WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{Service, journaling, journaling_service, ref_of};
+use super::{Service, journaling, journaling_service, ref_of, save_all};
 
 const PASSWORD: &str = "Hunter22";
 
@@ -256,6 +256,54 @@ async fn the_journal_hides_a_password_no_call_typed() {
     for kept in [workflow, journal, format!("{events:?}")] {
         assert!(!kept.to_lowercase().contains("hunter22"), "{kept}");
     }
+}
+
+/// An agent checks for the text a snapshot shows it. Any hidden value reads
+/// `[secret]` there, so the replay has to give the text.
+#[tokio::test]
+async fn a_saved_check_for_a_hidden_text_fails_on_another_hidden_value() {
+    let (service, port) = (journaling_service().await, serve().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let page = format!("http://a.localhost:{port}/filled");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    agent
+        .click(&tab, &ref_of(&text, "button \"Show\""))
+        .await
+        .unwrap();
+    let shown = || Condition::Text("Typed [secret]".into());
+    let checks = [
+        Step::Wait {
+            until: shown(),
+            timeout_ms: Some(1000),
+        },
+        Step::Assert { that: shown() },
+    ];
+    let report = agent.automation().workflow(&tab, checks).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    let saved = save_all(&mut owner, &session, "shown").await;
+    assert_eq!(saved.variables, ["text_1", "text_2"]);
+    let file = std::fs::read_to_string(&saved.path).unwrap();
+    assert!(!file.contains("[secret]"), "{file}");
+
+    let mut replay = async |given: &[(&str, &str)]| {
+        let vars = given.iter().map(|(k, v)| ((*k).into(), (*v).into()));
+        owner
+            .automation()
+            .run_saved(&session, None, "shown", vars.collect(), Default::default())
+            .await
+    };
+    let given = [("text_1", "Typed"), ("text_2", "Typed")];
+    let report = replay(&given).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    // The page shows "Typed [secret]", for another value than this one.
+    let given = [("text_1", "Typed"), ("text_2", "Typed Other33")];
+    let failed = replay(&given).await.unwrap().failed.unwrap();
+    assert!(failed.error.message.contains("Other33"), "{failed:?}");
+    let failed = replay(&[]).await.unwrap().failed.unwrap();
+    assert!(failed.error.message.contains("text_1"), "{failed:?}");
+    let refused = replay(&[("text_1", "[secret]")]).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::BadRequest), "{refused}");
 }
 
 /// An earlier password can be a part of a secret the page then shows, and
