@@ -2953,7 +2953,8 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    `unstable-notes`) pins a draft on
    an element from the snapshot or picker at the tab's current revision
    (`stale_ref` if the revision differs), optionally with a PNG of the element.
-   Drafts stay private to the person until sent.
+   Drafts stay private to the person until sent: for an agent, a draft's ID
+   answers `unknown_note`, its picture included.
 2. `send_notes` sends every draft: each becomes `open` and sends
    `note_changed`.
 3. The person can edit a draft or an open note with `edit_note` until an
@@ -3287,9 +3288,9 @@ use the tab's real address. Tab info, tab lists, workflow reports and the notice
 that a tab was loaded again, also as an event, hide the same values in URLs and
 titles, and so do dialogs, the summary of a performance trace, and the addresses
 in notes and element anchors. The person's app reads its notes with the real
-address. A tab that a page opened hides what the tab it came from held too. The
-other events, the watch window and the history show the page as it is. For test
-accounts,
+address, and so does an app that shows and drives tabs for them. A tab that a
+page opened hides what the tab it came from held too. The other events, the
+watch window and the history show the page as it is. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
 in snapshot, console and tab replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit
@@ -3459,6 +3460,10 @@ closing the driver hands the tab back. Revoking the grant also closes its
 watch streams and hands back any tab it drove. The agent's session keeps
 running. The journal and, when `history.record_agents` is enabled, history
 identify the app's grant.
+
+The person writes notes through an app, so its drafts are private like a
+window's: the workspace's agents cannot list, read, edit, copy or send them. They
+stay in the workspace when the grant ends, and its next app connection sees them.
 
 #### An agent in a shared tab
 

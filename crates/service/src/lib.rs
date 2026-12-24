@@ -436,6 +436,12 @@ impl Access {
         }
     }
 
+    /// The person writes notes through it: its drafts stay private from the
+    /// agents until they are sent.
+    fn writes_for_person(&self) -> bool {
+        matches!(self, Self::Host | Self::App(_))
+    }
+
     fn overlay_grant(&self) -> Option<&str> {
         match self {
             Self::Feature(grant) | Self::App(grant) => Some(grant),
@@ -4640,7 +4646,7 @@ impl Service {
         op: Op,
     ) -> Result<Reply, Failure> {
         let workspace = entry.id.as_str();
-        let hides = Self::hides_passwords(entry, access);
+        let hides = Self::hides_in(entry, access, &op);
         let expected = match &op {
             Op::NoteAckAt {
                 request_revision, ..
@@ -4650,6 +4656,12 @@ impl Service {
             } => Some(*request_revision),
             _ => None,
         };
+        // To an agent a draft of the person's is like no note at all.
+        if !access.writes_for_person()
+            && let Some(note) = named_note(&op)
+        {
+            lock(&entry.notes).check_sent(epoch, note)?;
+        }
         match op {
             Op::CreateWorkspace { .. }
             | Op::CreatePrivateWorkspace { .. }
@@ -4708,8 +4720,7 @@ impl Service {
             Op::TabInfo { tab } => {
                 let tab = TabId(tab);
                 let mut info = ws.tab_info(&tab).await.map_err(fail)?;
-                // The owner's is the watch window's ([`Self::watch_url`]).
-                if Self::hides_passwords(entry, access) && *access != Access::Owner {
+                if hides {
                     let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                     secrets::hide_page(&passwords, None, &mut info.url, &mut info.title);
                 }
@@ -5485,7 +5496,6 @@ impl Service {
                             "the ref has no picked anchor at this revision",
                         )
                     })?;
-                let hides = Self::hides_passwords(entry, access);
                 let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
                 let (real, url) = shown.address(&info.url).await;
                 let hidden = url != real;
@@ -5505,7 +5515,6 @@ impl Service {
                     None => secrets::same_page(url, now),
                 };
                 if !there(&before.url) {
-                    let hides = Self::hides_passwords(entry, access);
                     let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
                     let (_, url) = shown.address(&before.url).await;
                     return Ok(Reply::AnchorLookup {
@@ -5568,7 +5577,7 @@ impl Service {
                     Ok(summary)
                 })
                 .await?;
-                let known = Self::hides_passwords(entry, access).then(|| {
+                let known = hides.then(|| {
                     let passwords: Vec<_> = summary.passwords.iter().map(|p| p.0.clone()).collect();
                     entry.events.tab_secrets.known(&client, &passwords)
                 });
@@ -5743,7 +5752,7 @@ impl Service {
                     tab,
                     place,
                     pinned.map(Arc::new),
-                    *access == Access::Host,
+                    access.writes_for_person(),
                 )?;
                 store.shows(&note.note, hidden);
                 Ok(store.answer_with(note, hides))
@@ -5754,7 +5763,7 @@ impl Service {
                 let notes = store.send(
                     epoch,
                     tab.map(|t| canonical_tab(&t)).as_deref(),
-                    *access == Access::Host,
+                    access.writes_for_person(),
                 );
                 for n in &notes {
                     entry.events.send(note_changed(n));
@@ -5777,7 +5786,7 @@ impl Service {
                         entry.events.send(Event::NoteLocked { note });
                     }
                 }
-                let notes = store.list(epoch, drafts, *access == Access::Host, reaches);
+                let notes = store.list(epoch, drafts, access.writes_for_person(), reaches);
                 Ok(store.answer_with_all(notes, hides))
             }
             Op::NoteEdit {
@@ -5792,7 +5801,7 @@ impl Service {
                     &note,
                     request_revision,
                     text,
-                    *access == Access::Host,
+                    access.writes_for_person(),
                 )?;
                 if publish {
                     entry.events.send(note_changed(&saved));
@@ -5813,7 +5822,7 @@ impl Service {
             Op::NoteFollowUp { note, text } => {
                 check_text(&text)?;
                 let mut store = lock(&entry.notes);
-                let draft = store.follow_up(epoch, &note, text, *access == Access::Host)?;
+                let draft = store.follow_up(epoch, &note, text, access.writes_for_person())?;
                 Ok(store.answer_with(draft, hides))
             }
             Op::SetNoteMarkers {
@@ -5827,6 +5836,7 @@ impl Service {
                 TabId(tab),
                 note_ids,
                 outline,
+                access.writes_for_person(),
             )
             .await
             .map_err(Failure::from),
@@ -6652,14 +6662,19 @@ impl Service {
         !ws.show_revealed_passwords && *access != Access::Host
     }
 
-    /// The same for `op`: the owner drives and reads a tab for the person's
-    /// watch window ([`Self::watch_url`]).
+    /// The same for `op`. The person's window, also in an app of theirs, drives
+    /// tabs, answers their dialogs and goes back to the page of a note.
     fn hides_in(ws: &WorkspaceEntry<Ctx<DynContext>>, access: &Access, op: &Op) -> bool {
-        let watches = matches!(
-            op,
-            Op::TabInfo { .. } | Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. }
-        );
-        Self::hides_passwords(ws, access) && !(*access == Access::Owner && watches)
+        let shows = match op {
+            Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. } => true,
+            // The watch window's ([`Self::watch_url`]).
+            Op::TabInfo { .. } => *access == Access::Owner,
+            Op::NoteCreate { .. } | Op::NoteSend { .. } | Op::NoteList { .. } => {
+                access.writes_for_person()
+            }
+            op => named_note(op).is_some() && access.writes_for_person(),
+        };
+        Self::hides_passwords(ws, access) && !shows
     }
 
     /// One tab as `list_tabs` answers it, before its id gets the epoch.
@@ -9861,11 +9876,7 @@ impl<'a> Shown<'a> {
 /// kind of reply is named, so that a new one decides it here first.
 async fn hide_held(shown: Option<&Shown<'_>>, reply: &mut Reply) {
     match reply {
-        Reply::DialogOpen { dialog }
-        | Reply::WatchedDialog {
-            dialog: Some(WatchedDialog { dialog, .. }),
-            ..
-        } => {
+        Reply::DialogOpen { dialog } => {
             if let Some(shown) = shown
                 && let Some(known) = shown.known().await
             {
@@ -9898,7 +9909,8 @@ async fn hide_held(shown: Option<&Shown<'_>>, reply: &mut Reply) {
         // As the call that failed answered it, so it is hidden there.
         Reply::Receipt(_) => {}
         // For the person, who sees the page.
-        Reply::Copied { .. }
+        Reply::WatchedDialog { .. }
+        | Reply::Copied { .. }
         | Reply::Popup { .. }
         | Reply::JournalList { .. }
         | Reply::JournalShow { .. }
@@ -9927,7 +9939,6 @@ async fn hide_held(shown: Option<&Shown<'_>>, reply: &mut Reply) {
         | Reply::UploadStarted { .. }
         | Reply::UploadReceived { .. }
         | Reply::Pointed { .. }
-        | Reply::WatchedDialog { dialog: None, .. }
         | Reply::Screenshot { .. }
         | Reply::CertificateHosts(_)
         | Reply::TestSetup(_)
@@ -10065,6 +10076,24 @@ fn note_changed(note: &Note) -> Event {
     }
 }
 
+/// The note a request names.
+fn named_note(op: &Op) -> Option<&str> {
+    match op {
+        Op::NoteEdit { note, .. }
+        | Op::NoteReply { note, .. }
+        | Op::NoteFollowUp { note, .. }
+        | Op::NoteAck { note }
+        | Op::NoteAckAt { note, .. }
+        | Op::NoteAnswer { note, .. }
+        | Op::NoteAnswerAt { note, .. }
+        | Op::NoteResolve { note }
+        | Op::NoteReopen { note }
+        | Op::NoteImage { note, .. }
+        | Op::NoteRoundImage { note, .. } => Some(note),
+        _ => None,
+    }
+}
+
 async fn set_note_markers<C: Context>(
     ws: &C,
     notes: &std::sync::Mutex<notes::Notes>,
@@ -10072,6 +10101,7 @@ async fn set_note_markers<C: Context>(
     tab: TabId,
     mut ids: Vec<String>,
     outline: Option<MarkerOutline>,
+    person: bool,
 ) -> Result<Reply, ErrorBody> {
     if let Some(MarkerOutline::Note { note, .. }) = &outline
         && !ids.contains(note)
@@ -10089,7 +10119,7 @@ async fn set_note_markers<C: Context>(
     let targets: Vec<_> = {
         let mut notes = lock(notes);
         ids.iter()
-            .filter_map(|id| Some((id.clone(), notes.marker(epoch, id, &tab.0)?)))
+            .filter_map(|id| Some((id.clone(), notes.marker(epoch, id, &tab.0, person)?)))
             .collect()
     };
     let picked = match &outline {
@@ -11192,6 +11222,34 @@ mod tests {
             assert_eq!(reply.unwrap_err().code, ErrorCode::Forbidden);
             assert!(!dispatch.reached.into_inner());
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_persons_windows_read_notes_and_drive_as_the_page_is() {
+        use super::{Access, Op, Service, WorkspaceEngine};
+        use clast_browser_engine_fake::FakeEngine;
+
+        let files = tempfile::tempdir().unwrap();
+        let (service, _) = Service::new(FakeEngine, files.path().to_path_buf());
+        let created = service.create_workspace(Some(WorkspaceEngine::Chromium), None);
+        let super::Reply::Workspace { workspace, .. } = created.await.unwrap() else {
+            panic!("expected a workspace");
+        };
+        let entry = service.find_session(&workspace).await.unwrap();
+        let ack = Op::NoteAck { note: "n1".into() };
+        let info = Op::TabInfo { tab: "t1".into() };
+        let answer = Op::AnswerDialog {
+            tab: "t1".into(),
+            accept: true,
+            text: None,
+        };
+        let hides =
+            |access| [&ack, &info, &answer].map(|op| Service::hides_in(&entry, &access, op));
+        assert_eq!(hides(Access::Agent), [true, true, true]);
+        assert_eq!(hides(Access::Feature("g".into())), [true, true, true]);
+        assert_eq!(hides(Access::App("g".into())), [false, true, true]);
+        assert_eq!(hides(Access::Owner), [true, false, true]);
+        assert_eq!(hides(Access::Host), [false, false, false]);
     }
 
     /// Its call ran, so the reply stays, without the page's text.

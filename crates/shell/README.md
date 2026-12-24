@@ -395,6 +395,20 @@ binary would also need the `x86_64-apple-darwin` target.
    element and outlines it until you click the note again. When the element is
    missing, the open note shows the capture taken when it was written.
 
+**Annotate** works the same on an agent's headless tab that you watch, and the
+Notes panel then shows the notes of that agent's workspace:
+
+- From the first click on **Annotate** until you add or cancel the note, you
+  control the tab: the agent can still read it, but its clicks, typing and
+  navigation are refused. If you already control the tab, hand it back first.
+- After you scroll the page, the editor moves to a strip above it, because the
+  window no longer knows where the element is.
+- If you stop watching with an unfinished note, or its page or session goes away,
+  the window shows its text until you dismiss it, so you can copy it.
+- **Copy for Agent** is off there: the tab already belongs to an agent.
+
+A person's own Chromium tabs have no notes yet.
+
 ## Native page acceptance
 
 From the repository root in a logged-in macOS desktop session, agents can run these
