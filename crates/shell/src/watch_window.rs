@@ -15,12 +15,14 @@ use clast_browser_sdk::{
     Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab,
 };
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle,
-    SharedString, SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations,
-    WindowOptions, canvas, div, fill, img, point, prelude::*, px, rgb, size,
+    AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke,
+    MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
+    RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, SvgRenderer, Task, UTF16Selection,
+    Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, fill, img, point,
+    prelude::*, px, rgb, size,
 };
+use gpui_component::{Root, window_paddings};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
@@ -39,6 +41,7 @@ use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
 use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, Step, Update};
 
 use crate::instance::{Claim, Request, claim};
+use crate::ui::{self, RAW_KEYS, ShellAssets};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
     dialog_origin, prompt_for, visible_char,
@@ -49,6 +52,10 @@ use crate::watched_input::{
 
 const BAR: Pixels = px(42.0);
 const DIALOG_LINE_HEIGHT: Pixels = px(20.);
+
+/// The rem this window's own views are laid out for. The component library's
+/// root sets the smaller one of the shared screens before each frame.
+const REM: Pixels = px(16.);
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
@@ -97,7 +104,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = gpui_platform::linux(gpui::WindowingModes::WAYLAND);
     #[cfg(windows)]
     let app = gpui_platform::application();
-    app.run(move |cx| {
+    app.with_assets(ShellAssets).run(move |cx| {
+        ui::init(cx);
         cx.set_app_identity("clast-browser", "Clast Browser");
         let svg = cx.svg_renderer();
         let options = window_options(cx);
@@ -110,7 +118,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     svg,
                 };
                 cx.open_window(options, move |window, cx| {
-                    cx.new(|cx| WatchWindow::new(link, tab, window, cx))
+                    rooted(window, cx, |window, cx| {
+                        WatchWindow::new(link, tab, window, cx)
+                    })
                 })
                 .map(drop)
             }
@@ -118,7 +128,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let home = (endpoint.clone(), tasks.clone(), svg.clone());
                 cx.open_window(options, move |window, cx| {
                     let (endpoint, tasks, svg) = home;
-                    cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, None, window, cx))
+                    rooted(window, cx, |window, cx| {
+                        HomeWindow::new(endpoint, tasks, svg, None, window, cx)
+                    })
                 })
                 .map(|window| {
                     if let Some(launches) = launches {
@@ -162,6 +174,68 @@ fn window_options(cx: &App) -> WindowOptions {
         window_decorations: Some(WindowDecorations::Server),
         ..Default::default()
     }
+}
+
+/// A view in the root the shared components need.
+fn rooted<V: Render>(
+    window: &mut Window,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
+) -> Entity<Root> {
+    let view = cx.new(|cx| build(window, cx));
+    cx.new(|cx| Root::new(view, window, cx))
+}
+
+/// Shows another view in the window.
+fn replace_view<V: Render>(
+    window: &mut Window,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
+) {
+    window.replace_root(cx, |window, cx| {
+        let view = cx.new(|cx| build(window, cx));
+        Root::new(view, window, cx)
+    });
+}
+
+/// The view `root` shows, if it is a `V`.
+fn shown<V: Render>(root: AnyView, cx: &App) -> Option<Entity<V>> {
+    let root = root.downcast::<Root>().ok()?;
+    root.read(cx).view().clone().downcast().ok()
+}
+
+/// How far the frame reaches in from each side of the window. The component
+/// root draws one where the desktop leaves it to the app, as GNOME does.
+fn frame(window: &Window) -> Edges<Pixels> {
+    // The root's border comes on top of the padding for its shadow.
+    window_paddings(window).map(|side| {
+        if *side > px(0.) {
+            *side + px(1.)
+        } else {
+            *side
+        }
+    })
+}
+
+/// The width inside the frame.
+fn content_width(window: &Window) -> Pixels {
+    let frame = frame(window);
+    window.viewport_size().width - frame.left - frame.right
+}
+
+/// Whether a left press at `at` resizes the window: the root's band for that
+/// reaches a little over the content, which gets the press first. The band
+/// starts at the root's `padding`, outside its border.
+fn on_resize_band(padding: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels>) -> bool {
+    const BAND: Pixels = px(4.);
+    [
+        (padding.left, at.x),
+        (padding.right, window.width - at.x),
+        (padding.top, at.y),
+        (padding.bottom, window.height - at.y),
+    ]
+    .into_iter()
+    .any(|(side, distance)| side > px(0.) && distance <= side + BAND)
 }
 
 /// What reaches the tabs of one session.
@@ -737,10 +811,12 @@ impl WatchWindow {
                         tasks,
                         svg,
                     };
-                    window.replace_root(cx, |window, cx| WatchWindow::new(link, tab, window, cx));
+                    replace_view(window, cx, |window, cx| {
+                        WatchWindow::new(link, tab, window, cx)
+                    });
                 } else {
                     let left = Some(self.link.session.clone());
-                    window.replace_root(cx, |window, cx| {
+                    replace_view(window, cx, |window, cx| {
                         HomeWindow::new(endpoint, tasks, svg, left, window, cx)
                     });
                 }
@@ -1120,7 +1196,7 @@ impl WatchWindow {
         let kind = opened.dialog.kind;
         let (title, accept, dismiss) = dialog_labels(kind);
         let enabled = self.can_answer();
-        let panel_width = (window.viewport_size().width - px(32.)).min(px(520.));
+        let panel_width = (content_width(window) - px(32.)).min(px(520.));
         let inset = px(8.);
         let prompt = self
             .prompt
@@ -1483,6 +1559,7 @@ impl EntityInputHandler for WatchWindow {
 
 impl Render for WatchWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(REM);
         let driving = self.control.driving;
         let label = if driving { "Hand back" } else { "Take control" };
         let ended = self.ended.is_some();
@@ -1631,6 +1708,7 @@ impl Render for WatchWindow {
             .flex()
             .flex_col()
             .bg(rgb(0x10151d))
+            .key_context(RAW_KEYS)
             .track_focus(&self.focus)
             .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, _| {
                 view.dialog_input.key_up(&event.keystroke.key);
@@ -1729,7 +1807,9 @@ impl Render for WatchWindow {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                            let size = window.viewport_size();
                             if view.can_reach_page()
+                                && !on_resize_band(window_paddings(window), size, event.position)
                                 && let Some([x, y]) = view.at(event.position, false)
                             {
                                 view.stop_editing_address(cx);
@@ -1961,6 +2041,19 @@ fn cursor_style(cursor: PageCursor) -> CursorStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_on_the_frames_resize_band_is_not_the_pages() {
+        let window = size(px(420.), px(260.));
+        let floating = Edges::all(px(20.));
+        assert!(on_resize_band(floating, window, point(px(24.), px(130.))));
+        assert!(on_resize_band(floating, window, point(px(396.), px(130.))));
+        assert!(on_resize_band(floating, window, point(px(200.), px(236.))));
+        assert!(!on_resize_band(floating, window, point(px(25.), px(130.))));
+        // Maximized, or framed by the desktop: the page goes to the edge.
+        let none = Edges::all(px(0.));
+        assert!(!on_resize_band(none, window, point(px(0.), px(259.))));
+    }
 
     #[test]
     fn notice_moves_the_drawn_frame_and_its_pointer_coordinates_together() {

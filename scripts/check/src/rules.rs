@@ -89,7 +89,7 @@ const LICENSES: u8 = 4;
 const CHECKER: u8 = 8;
 /// The file exists for macOS only, so the real app is tried there.
 const MAC_ONLY: u8 = 16;
-/// Linux and Windows compile the file and a Mac does not.
+/// Lint and test on Linux: the window there differs from the Mac's.
 const NOT_MAC: u8 = 32;
 
 /// Why `path` needs its checks, which of the flags above it needs, and the
@@ -164,6 +164,8 @@ fn rule(path: &str, programs: &[Program]) -> (&'static str, u8, Vec<String>) {
                 .filter(|(_, _, files)| files.split_whitespace().any(|f| f == source));
             let os = match *krate {
                 "shell" if source.starts_with("shell/watch_window") => NOT_MAC,
+                // Every system's window draws these screens.
+                "shell" if source.starts_with("shell/ui/") => MAC | NOT_MAC,
                 "avatar" | "cursor" | "engine-webkit" | "shell" | "view" => MAC | MAC_ONLY,
                 "cli" | "engine" | "engine-chromium" | "engine-fake" | "engine-firefox"
                 | "engine-hosted" | "import" | "mcp" | "os" | "protocol" | "sdk" | "service" => 0,
@@ -191,19 +193,22 @@ pub struct Plan {
     pub app: bool,
     /// A changed file exists for macOS only.
     pub mac_only: bool,
+    /// A changed file draws the window of Linux and Windows.
+    pub other_window: bool,
     pub licenses: bool,
     pub checker: bool,
     pub windows: BTreeSet<String>,
 }
 
 impl Plan {
-    /// Where the person tries the change: one OS. An OS gate inside a shared
-    /// file names none, because the change may not touch the gated part.
+    /// Where the person tries the change: one OS, or two when it is in both
+    /// windows. An OS gate inside a shared file names none, because the
+    /// change may not touch the gated part.
     pub fn affected(&self) -> &'static str {
-        if self.mac_only {
-            "on macOS"
-        } else {
-            "on any OS this affects (Linux is fine)"
+        match (self.mac_only, self.other_window) {
+            (true, true) => "on macOS, and on Linux or Windows",
+            (true, false) => "on macOS",
+            (false, _) => "on any OS this affects (Linux is fine)",
         }
     }
 }
@@ -216,6 +221,7 @@ pub fn plan(changes: &[Change], programs: &[Program]) -> Plan {
         plan.linux |= needs & NOT_MAC != 0 || change.linux_gated;
         plan.app |= needs & APP != 0;
         plan.mac_only |= needs & MAC_ONLY != 0;
+        plan.other_window |= needs & NOT_MAC != 0;
         plan.licenses |= needs & LICENSES != 0;
         plan.checker |= needs & CHECKER != 0;
         // A program that no longer exists is no `--test` to name.
@@ -438,6 +444,8 @@ mod tests {
             assert!(plan.app && plan.linux && !plan.mac, "{path}");
             assert!(!plan.mac_only, "{path}");
         }
+        let screens = plan_for(&["crates/shell/src/ui/theme.rs"]);
+        assert!(screens.app && screens.mac && screens.linux && !screens.mac_only);
         for path in [
             "new-thing/file.txt",
             "crates/new-crate/src/lib.rs",
@@ -515,6 +523,8 @@ mod tests {
         ] {
             assert_eq!(plan_for(&[path]).affected(), place, "{path}");
         }
+        let both = plan_for(&["crates/shell/src/macos.rs", "crates/shell/src/ui/theme.rs"]);
+        assert_eq!(both.affected(), "on macOS, and on Linux or Windows");
     }
 
     #[test]
