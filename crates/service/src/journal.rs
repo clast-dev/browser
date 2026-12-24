@@ -365,13 +365,13 @@ impl Values {
             })
     }
 
-    /// Whether an origin holds a typed value. Its host is lowercase, however
-    /// the value was typed.
+    /// Whether an origin holds a typed value, however it was typed.
     fn origin_contains_value(&self, origin: &str) -> bool {
         self.lost()
             || self.indices.keys().any(|value| {
-                let value = secrets::norm(value).to_ascii_lowercase();
-                !value.is_empty() && value_matches(origin, &value).next().is_some()
+                secrets::host_forms(&secrets::norm(value))
+                    .filter(|value| !value.is_empty())
+                    .any(|value| value_matches(origin, &value).next().is_some())
             })
     }
 
@@ -1035,10 +1035,13 @@ fn scrub(
     passwords: &[String],
 ) {
     // One typed as an address has it, in lowercase and without spaces around
-    // it, has a variable that is found there.
-    let as_typed = |p: &String| values.typed(&p.to_ascii_lowercase()) && secrets::norm(p) == *p;
-    let untyped = passwords.iter().filter(|p| !as_typed(p));
-    let untyped = secrets::Redactor::held(untyped).and_then(|r| r.for_host());
+    // it, has a variable that is found there, but not where a host encodes it.
+    let untyped = passwords.iter().flat_map(|p| {
+        let spaced = secrets::norm(p) != *p;
+        secrets::host_forms(p).filter(move |form| spaced || !values.typed(form))
+    });
+    let untyped: Vec<_> = untyped.collect();
+    let untyped = secrets::Redactor::held(untyped.iter()).and_then(|r| r.for_host());
     let secrets_there = secrets.and_then(|s| s.for_address());
     let hidden = secrets::Redactor::combined(secrets_there.iter().chain(&untyped).map(|r| &**r));
     // A host is lowercase, however a value was typed.
@@ -1682,6 +1685,28 @@ mod tests {
             );
             assert_eq!(e.target.unwrap().css.as_deref(), expected, "{css}");
         }
+    }
+
+    #[test]
+    fn a_typed_password_is_hidden_in_a_host_that_encodes_it() {
+        let password = "bücher22".to_owned();
+        let mut values = Values::default();
+        values.variable(&password);
+        let mut event: JournalEvent = serde_json::from_str(
+            r#"{"id":"e","at":0,"session":"w1","op":"click","outcome":"done","duration_ms":0,
+                "url":"http://xn--bcher22-n2a.test/",
+                "target":{"role":"button","frame":"http://xn--bcher22-n2a.test"}}"#,
+        )
+        .unwrap();
+        scrub(&mut event, &values, None, &[password]);
+        assert_eq!(event.url.as_deref(), Some(SECRET_MARK));
+        let line = serde_json::to_string(&event).unwrap();
+        assert!(!line.contains("bcher22"), "{line}");
+        assert!(event.target.as_ref().unwrap().frame.is_some());
+        // Elsewhere in an address it is its variable.
+        event.url = Some("http://a.test/?q=bücher22".into());
+        scrub(&mut event, &values, None, &["bücher22".into()]);
+        assert_eq!(event.url.as_deref(), Some("http://a.test/?q={value_1}"));
     }
 
     #[test]
