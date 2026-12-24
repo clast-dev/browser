@@ -256,6 +256,17 @@ mod tests {
         }
     }
 
+    /// Pruning is left out while the lock is busy. A process that another test
+    /// starts has a copy of it until it runs its program.
+    fn retry(again: impl Fn(), done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "never pruned");
+            std::thread::sleep(Duration::from_millis(10));
+            again();
+        }
+    }
+
     #[test]
     fn captures_survive_each_other_after_the_clock_steps_back() {
         let state = tempfile::tempdir().unwrap();
@@ -274,9 +285,14 @@ mod tests {
             diff.unwrap().path
         };
         assert!([compare(), compare()].iter().all(|diff| diff.is_file()));
+        retry(
+            || assert!(compare().is_file()),
+            || {
+                count(&store, SCREENSHOT) == CaptureStore::SCREENSHOTS_KEPT
+                    && count(&store, DIFFERENCE) == CaptureStore::DIFFERENCES_KEPT
+            },
+        );
         assert!(unrelated.is_file());
-        assert_eq!(count(&store, SCREENSHOT), CaptureStore::SCREENSHOTS_KEPT);
-        assert_eq!(count(&store, DIFFERENCE), CaptureStore::DIFFERENCES_KEPT);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -298,13 +314,15 @@ mod tests {
             .unwrap()
             .set_modified(UNIX_EPOCH)
             .unwrap();
-        for _ in 0..20 {
+        let compare = || {
             let (stats, diff) = store.compare(&baseline.path, &current.path).unwrap();
             assert_eq!(stats.changed_pixels, 1);
             assert!(diff.unwrap().path.is_file());
-        }
+        };
+        (0..20).for_each(|_| compare());
+        let kept = CaptureStore::DIFFERENCES_KEPT;
+        retry(compare, || count(&store, DIFFERENCE) == kept);
         assert_eq!(count(&store, SCREENSHOT), 2);
-        assert_eq!(count(&store, DIFFERENCE), CaptureStore::DIFFERENCES_KEPT);
         assert!(baseline.path.is_file());
     }
 
@@ -327,9 +345,11 @@ mod tests {
         for _ in 0..CaptureStore::SCREENSHOTS_KEPT {
             File::create(store.path(SCREENSHOT)).unwrap();
         }
-        store.compare(&before, &after).unwrap();
+        let compare = || drop(store.compare(&before, &after).unwrap());
+        compare();
+        let kept = CaptureStore::SCREENSHOTS_KEPT;
+        retry(compare, || count(&store, SCREENSHOT) == kept);
         assert!(before.is_file() && after.is_file());
-        assert_eq!(count(&store, SCREENSHOT), CaptureStore::SCREENSHOTS_KEPT);
     }
 
     #[test]
@@ -364,8 +384,9 @@ mod tests {
             .unwrap()
             .set_modified(UNIX_EPOCH)
             .unwrap();
-        store.save(&png(0)).unwrap();
-        assert!(!stale.exists());
+        let save = || drop(store.save(&png(0)).unwrap());
+        save();
+        retry(save, || !stale.exists());
         assert!(fresh.is_file() && unrelated.is_file());
     }
 }
