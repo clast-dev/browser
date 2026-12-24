@@ -10,7 +10,7 @@
 //! `secret_N` references.
 
 use clast_browser_os::files::{self, Private as _};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -508,12 +508,16 @@ fn numbered(name: &str, prefix: &str) -> bool {
         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The `{value_N}` placeholders in `text`, as `value_N`.
-fn placeholders(text: &str) -> impl Iterator<Item = &str> {
+/// The variables whose placeholders are in `text`.
+fn variables_in(text: &str) -> impl Iterator<Item = &str> {
     text.match_indices('{')
         .filter_map(|(at, _)| name_at(&text[at..]))
-        // The journal writes no other kind: a `{text_1}` is the page's own.
-        .filter(|name| numbered(name, "value_"))
+}
+
+/// The `{value_N}` placeholders in `text`, as `value_N`. The journal writes
+/// no other kind: a `{text_1}` is the page's own.
+fn placeholders(text: &str) -> impl Iterator<Item = &str> {
+    variables_in(text).filter(|name| numbered(name, "value_"))
 }
 
 /// Whether a recorded URL is a full URL: an origin serializes without a
@@ -645,8 +649,8 @@ struct Draft {
 
 #[derive(Default)]
 struct Builder {
-    /// The recorded events, as JSON.
-    recorded: String,
+    /// The names of variables that recorded texts show.
+    shown: HashSet<String>,
     variables: Vec<String>,
     /// The origins `{url_N}` stand for, with their variables.
     origins: Vec<(String, String)>,
@@ -677,9 +681,7 @@ impl Builder {
     fn variable(&mut self, prefix: &str) -> String {
         let name = (1..)
             .map(|n| format!("{prefix}{n}"))
-            .find(|name| {
-                !self.variables.contains(name) && !self.recorded.contains(&format!("{{{name}}}"))
-            })
+            .find(|name| !self.variables.contains(name) && !self.shown.contains(name))
             .expect("a number is free");
         self.variables.push(name.clone());
         name
@@ -979,8 +981,14 @@ pub(crate) fn convert(
             tabs.join(", ")
         ));
     }
+    // The first later event of the tab, when the journal kept one.
+    let next = tabs
+        .first()
+        .and_then(|tab| following.iter().find(|e| e.tab.as_deref() == Some(tab)));
     let mut builder = Builder {
-        recorded: json!([events, following]).to_string(),
+        shown: variables_in(&json!([events, next]).to_string())
+            .map(str::to_owned)
+            .collect(),
         ..Builder::default()
     };
     let mut drafts = Vec::new();
@@ -1005,21 +1013,17 @@ pub(crate) fn convert(
             )?;
         }
     }
-    // The last step ends where the first later event of the tab acts, when
-    // the journal kept one.
-    let after = tabs
-        .first()
-        .and_then(|tab| following.iter().find(|e| e.tab.as_deref() == Some(tab)))
-        .and_then(|event| {
-            let step = event.steps.iter().flatten().next();
-            let parts = match (event.op.as_str(), step) {
-                ("workflow", Some(step)) => Parts::of_step(step, event.revision),
-                ("workflow", None) => return None,
-                _ => Parts::of_event(event),
-            };
-            let draft = Builder::default().one(&parts).ok().flatten()?;
-            Some((draft, parts.owned_element()))
-        });
+    // The last step ends where the next event acts.
+    let after = next.and_then(|event| {
+        let step = event.steps.iter().flatten().next();
+        let parts = match (event.op.as_str(), step) {
+            ("workflow", Some(step)) => Parts::of_step(step, event.revision),
+            ("workflow", None) => return None,
+            _ => Parts::of_event(event),
+        };
+        let draft = Builder::default().one(&parts).ok().flatten()?;
+        Some((draft, parts.owned_element()))
+    });
     // A step ends when the next one can act: on its page, or on an element
     // it needs. A navigation's URL is where it goes, not where the step before
     // ends, so it is not used.
@@ -1203,6 +1207,12 @@ pub(crate) fn plan(
     }
     if let Some(n) = secrets.keys().find(|n| !saved.secrets.contains(n)) {
         return Err(bad(format!("saved workflow {name} has no secret {n}")));
+    }
+    if let Some((n, _)) = (vars.iter()).find(|(n, v)| n.starts_with("text_") && v.trim().is_empty())
+    {
+        return Err(bad(format!(
+            "saved workflow {name}: {n} is empty, which any page would pass"
+        )));
     }
     let known = &saved.variables;
     let mut steps = saved.steps;
@@ -1469,10 +1479,13 @@ mod tests {
             ]},
         ]))
         .unwrap();
-        let saved = convert(&events, &[], "literal", "w1").unwrap();
-        assert_eq!(saved.variables, ["text_2", "url_2", "value_1"]);
-        let given = vars(&[("text_2", "a"), ("url_2", "b"), ("value_1", "c")]);
-        let steps = serde_json::to_value(plan(saved, &given, &BTreeMap::new()).unwrap()).unwrap();
+        let saved = || convert(&events, &[], "literal", "w1").unwrap();
+        assert_eq!(saved().variables, ["text_2", "url_2", "value_1"]);
+        let given = |text| vars(&[("text_2", text), ("url_2", "b"), ("value_1", "c")]);
+        let empty = plan(saved(), &given(" "), &BTreeMap::new()).unwrap_err();
+        assert!(empty.message.contains("text_2 is empty"), "{empty:?}");
+        let steps = plan(saved(), &given("a"), &BTreeMap::new()).unwrap();
+        let steps = serde_json::to_value(steps).unwrap();
         assert_eq!(steps[0]["text"], "a");
         assert_eq!(steps[1]["url"], "b");
         assert_eq!(steps[2]["text"], "c {text_1} {url_1}");
