@@ -726,12 +726,17 @@ async fn a_workers_script_from_no_server_is_listed_by_what_its_worker_did() {
         await navigator.serviceWorker.register('/sw.js');
         await ready; return 'ready'";
     for stage in ["before", "with", "after", "service worker"] {
+        // `None` for one that fails without a status.
+        let ran = [Some(200), Some(200)];
+        // While the tab has rules, the worker's session tells of the answer.
+        let cached = (stage == "with").then_some(404);
         let mut scripts = vec![
-            (format!("'/kept.js?{stage}'"), true),
-            (format!("'/lost.js?{stage}'"), false),
-            (blob.to_owned(), true),
-            ("'data:text/javascript,postMessage(0)'".to_owned(), true),
-            (revoked.clone(), false),
+            (format!("'/kept.js?{stage}'"), ran),
+            (format!("'/lost.js?{stage}'"), [Some(404), cached]),
+            (blob.to_owned(), ran),
+            ("'data:text/javascript,postMessage(0)'".to_owned(), ran),
+            ("'data:text/javascript,const x = ;'".to_owned(), ran),
+            (revoked.clone(), [None, None]),
         ];
         match stage {
             "with" => _ = page.add("*.png", None, json!("block")).await,
@@ -739,35 +744,38 @@ async fn a_workers_script_from_no_server_is_listed_by_what_its_worker_did() {
             "service worker" => {
                 assert_eq!(page.run(install).await, "ready");
                 scripts = vec![
-                    ("'/made.js'".to_owned(), true),
-                    ("'/unmade.js'".to_owned(), false),
+                    ("'/made.js'".to_owned(), ran),
+                    ("'/unmade.js'".to_owned(), [None, None]),
                 ];
             }
             _ => {}
         }
-        for (url, runs) in scripts {
+        for (url, statuses) in scripts {
             // The first fills the cache.
-            for time in ["first", "again"] {
+            for (time, status) in ["first", "again"].into_iter().zip(statuses) {
                 let when = format!("{url} {stage} {time}");
+                let listed = async || page.context.network(&page.tab).await.unwrap().entries;
+                let before = listed().await.len();
                 let code = format!(
                     "const worker = new Worker({url});
                      return await Promise.race([heard(worker).then(() => 'ran'),
                          new Promise((done) => worker.onerror = () => done('failed'))])"
                 );
+                let runs = status == Some(200) && !url.contains("x = ;");
                 let ran = if runs { "ran" } else { "failed" };
                 assert_eq!(page.run(&code).await, ran, "{when}");
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 loop {
-                    let requests = page.context.network(&page.tab).await.unwrap().entries;
-                    let last = requests.last().unwrap();
-                    let answered = last.status.is_some() || last.failure.is_some();
-                    if answered {
-                        let ok = last.status == Some(200) && last.failure.is_none();
-                        assert_eq!(ok, runs, "{when}: {last:?}");
+                    let new = listed().await.split_off(before);
+                    if let [r] = &new[..]
+                        && (r.status.is_some() || r.failure.is_some())
+                    {
+                        let got = (r.status, r.failure.is_none());
+                        assert_eq!(got, (status, status.is_some()), "{when}: {r:?}");
                         break;
                     }
                     let late = tokio::time::Instant::now() >= deadline;
-                    assert!(!late, "{when}: {last:?}");
+                    assert!(!late, "{when}: {new:?}");
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }

@@ -822,15 +822,16 @@ impl Log {
                     .unwrap_or("failed");
                 if let Some(e) = self.latest(id) {
                     e.request.failure = Some(bounded(reason));
+                    e.assumed = false;
                 }
             }
             _ => {}
         }
     }
 
-    /// Notes that the worker whose script this request is for ran it. Without
-    /// an answer on the wire it came from the cache, a service worker, a
-    /// `blob:` or a `data:` URL. Chromium runs only a script that came with a
+    /// Notes that the worker whose script this request is for ran it, or found
+    /// an error in it. Without an answer on the wire it came from the cache, a service worker, a
+    /// `blob:` or a `data:` URL. Chromium takes only a script that came with a
     /// status from 200 to 299, and does not say which.
     pub fn worker_ran(&mut self, id: &str) {
         self.assume(
@@ -1508,7 +1509,7 @@ mod tests {
             json!({"requestId": id, "type": "Script", "loaderId": "",
                 "request": {"url": "http://a/w.js", "headers": {}}})
         };
-        for id in ["ran", "ended", "both", "late", "gone", "wire"] {
+        for id in ["ran", "ended", "both", "late", "gone", "wire", "failed"] {
             log.record("Network.requestWillBeSent", &worker(id));
         }
         let wire = |id: &str| {
@@ -1519,10 +1520,12 @@ mod tests {
         for id in ["ran", "both", "late", "wire"] {
             log.worker_ran(id);
         }
-        for id in ["ended", "both", "gone", "wire", "unknown"] {
+        for id in ["ended", "both", "gone", "wire", "failed", "unknown"] {
             log.worker_ended(id);
         }
-        for id in ["late", "gone"] {
+        let failed = json!({"requestId": "failed", "errorText": "net::ERR_FAILED"});
+        log.record("Network.loadingFailed", &failed);
+        for id in ["late", "gone", "failed"] {
             log.record("Network.responseReceivedExtraInfo", &wire(id));
         }
         let entries = log.traffic(None).recorded.entries;
@@ -1535,6 +1538,7 @@ mod tests {
             (Some(404), None),
             (Some(404), None),
             (Some(404), None),
+            (Some(404), Some("net::ERR_FAILED")),
         ];
         assert_eq!(listed, expected);
         for r in &entries {
