@@ -1785,9 +1785,10 @@ async fn a_new_agent_gets_the_tabs_notes_with_the_code(
     .await;
     wait_for(cx, "Send while an agent holds the tab", button("Send")).await;
     let notice = cx.read_entity(shell, |shell, _| shell.notice().map(str::to_owned));
-    assert!(
-        !notice.is_some_and(|notice| notice.contains("stay private")),
-        "the notes are sent"
+    assert_eq!(
+        notice.as_deref(),
+        Some(clast_browser_shell::SHARE_CLAIMED),
+        "the code is spent and the notes are sent"
     );
     capture_note_state(cx, &native, "notes-send-with-an-agent").await;
     drop(agent);

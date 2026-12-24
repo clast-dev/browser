@@ -14,8 +14,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::{Shell, Update, copy_token};
 use crate::{
-    SHARE_COPIED, SHARE_WARNING, reads_notes, save_share_warned, share_notice, share_text,
-    share_warned, shares_tab,
+    SHARE_CLAIMED, SHARE_COPIED, SHARE_WARNING, reads_notes, save_share_warned, share_notice,
+    share_text, share_warned, shares_tab,
 };
 
 pub(super) enum ShareCommand {
@@ -223,7 +223,7 @@ impl Shell {
     fn shows_share_notice(&self) -> bool {
         self.notice
             .as_deref()
-            .is_some_and(|notice| notice.starts_with(SHARE_COPIED))
+            .is_some_and(|notice| notice.starts_with(SHARE_COPIED) || notice == SHARE_CLAIMED)
     }
 
     /// Whether an agent would get a note sent on `tab`. Until the agents are
@@ -306,13 +306,14 @@ impl Shell {
         }
     }
 
-    /// The copied code is spent: only the warning about what its agent can do
-    /// still holds.
+    /// The copied code is spent: only what its agent can do still needs
+    /// saying, the first time.
     fn code_claimed(&mut self) {
         match self.notice.as_deref() {
             Some(notice) if notice.starts_with(SHARE_WARNING) => {
-                self.notice = Some(SHARE_WARNING.into());
+                self.notice = Some(SHARE_CLAIMED.into());
             }
+            Some(SHARE_CLAIMED) => {}
             _ => self.drop_share_notice(None),
         }
         if let Some(sharing) = &mut self.sharing {

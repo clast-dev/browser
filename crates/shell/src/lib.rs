@@ -910,6 +910,10 @@ pub const SHARE_WARNING: &str = "Copied for an agent. Paste it into the agent wi
     The agent can use this tab and the tabs it opens, with your sign-ins: it could open another \
     site there and act as you. Once it has claimed the code, right-click the tab and choose Stop \
     Sharing to end it.";
+/// What is left of [`SHARE_WARNING`] once an agent claimed the code.
+pub const SHARE_CLAIMED: &str = "An agent has this tab. It can use this tab and the tabs it opens, \
+    with your sign-ins: it could open another site there and act as you. Right-click the tab and \
+    choose Stop Sharing to end it.";
 pub const SHARE_COPIED: &str = "Copied for an agent. Paste it into the agent within 10 minutes.";
 
 /// Whether an agent holds a grant to the window's `tab` from Copy for Agent
