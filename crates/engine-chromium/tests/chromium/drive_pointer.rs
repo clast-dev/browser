@@ -404,28 +404,39 @@ async fn a_click_right_after_a_stop_still_opens_its_link() {
     let origin = silent_server().await;
     let (_chromium, context, tab) = open().await;
     let page = format!(
-        "data:text/html,<a id=link href='{origin}/silent' \
-         onclick='setTimeout(() => {{ const end = Date.now() %2B 700; \
-         while (Date.now() < end); }}, 100)'>go</a><script>link.focus()</script>"
+        "data:text/html,<body onkeydown='setTimeout(() => {{ const end = Date.now() %2B 700; \
+         while (Date.now() < end); }}, 100)'><a id=link href='{origin}/silent'>go</a>\
+         <script>link.focus()</script>"
     );
     context.navigate(&tab, &page).await.unwrap();
-    // One event: a click's three leave the stop room to come between.
+    // Its press opens the link: a click's three events leave the stop room
+    // to come between them.
     let click = DriveInput::Key("Enter".parse().unwrap());
-    for agent in [false, true] {
-        context.drive(&tab, &click).await.unwrap();
-        until_opening(&context, &tab, true).await;
-        // The page is busy by now, and still is when the click comes.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        if agent {
-            context.stop(&tab).await.unwrap();
+    for stop in ["person", "agent", "load given up"] {
+        if stop == "load given up" {
+            let other = DriveInput::Key("x".parse().unwrap());
+            context.drive(&tab, &other).await.unwrap();
         } else {
-            context.drive(&tab, &DriveInput::Stop).await.unwrap();
+            context.drive(&tab, &click).await.unwrap();
+            until_opening(&context, &tab, true).await;
+        }
+        // The page is busy by then, and still is when the click comes.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        match stop {
+            "person" => drop(context.drive(&tab, &DriveInput::Stop).await.unwrap()),
+            "agent" => context.stop(&tab).await.unwrap(),
+            _ => {
+                let silent = format!("{origin}/silent");
+                let load = context.navigate(&tab, &silent);
+                let load = tokio::time::timeout(Duration::from_millis(200), load).await;
+                assert!(load.is_err(), "{load:?}");
+            }
         }
         until_opening(&context, &tab, false).await;
         context.drive(&tab, &click).await.unwrap();
         // Long enough for a late stop to end the load.
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert!(context.opening(&tab).await.unwrap(), "agent: {agent}");
+        assert!(context.opening(&tab).await.unwrap(), "{stop}");
         context.drive(&tab, &DriveInput::Stop).await.unwrap();
         until_opening(&context, &tab, false).await;
     }

@@ -2115,17 +2115,11 @@ impl Shared {
         Ok(())
     }
 
-    /// A call on the tab's page, [`Shared::unless_dialog`]. Input waits until
-    /// the page has heard of every stop before it ([`navigation::Stops`]).
+    /// A call on the tab's page, [`Shared::unless_dialog`].
     async fn call(&self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
-        self.unless_dialog(tab, async {
-            if method.starts_with("Input.") {
-                tab.stops.heard().await;
-            }
-            let sent = self.cdp.call(Some(&tab.session), method, params);
-            sent.await.map_err(engine)
-        })
-        .await
+        let sent = self.cdp.call(Some(&tab.session), method, params);
+        self.unless_dialog(tab, async { sent.await.map_err(engine) })
+            .await
     }
 
     /// A call a dialog does not cut short, as it does [`Shared::call`]: the
@@ -2447,7 +2441,7 @@ impl Shared {
         let _busy = tab.busy.lock().await;
         let revision = tab.revision.get();
         let element = self.element(tab, r).await?;
-        tab.mark_input();
+        self.begin_input(tab).await?;
         static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
         let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         // Its own group: a release deferred past a dialog must not free a
@@ -2619,12 +2613,6 @@ impl Shared {
         driven: bool,
         within: Option<(Arc<Tab>, String, Element)>,
     ) -> Result<()> {
-        // As in [`Shared::call`], which these keys do not go through.
-        self.unless_dialog(tab, async {
-            tab.stops.heard().await;
-            Ok(())
-        })
-        .await?;
         let mut shown = tab.revision.dialog();
         // Before anything is sent: a key a blocked page took would act when
         // the dialog is answered, after the caller was told it did not run.
@@ -4671,7 +4659,20 @@ impl ChromiumContext {
         }
         let tab = self.tab(tab).await?;
         let busy = Arc::clone(&tab.busy).lock_owned().await;
-        tab.mark_input();
+        // What can start a load; another address must not wait for the page.
+        if matches!(
+            input,
+            DriveInput::Click { .. }
+                | DriveInput::Down { .. }
+                | DriveInput::Text(_)
+                | DriveInput::Key(_)
+                | DriveInput::Choose { .. }
+                | DriveInput::Color { .. }
+        ) {
+            self.begin_input(&tab).await?;
+        } else {
+            tab.mark_input();
+        }
         let mouse = "Input.dispatchMouseEvent";
         match input {
             DriveInput::Click { at: [x, y], count } => {
@@ -5553,7 +5554,7 @@ impl Context for ChromiumContext {
             .element(&tab, r)
             .await
             .map_err(EngineError::before_input)?;
-        tab.mark_input();
+        self.begin_input(&tab).await?;
         if element.frame.is_some() {
             return self.click_in_frame(&tab, r, &element).await;
         }
@@ -5609,7 +5610,10 @@ impl Context for ChromiumContext {
         // A watch can read the viewport without taking the busy lock. Do
         // not let that read interleave with an agent's pointer gesture.
         let _capture = tab.capture.lock().await;
-        tab.mark_input();
+        match pointer {
+            Pointer::Up(_) => tab.mark_input(),
+            _ => self.begin_input(&tab).await?,
+        }
         let pointed = self.point(&tab, r, pointer, frame).await;
         // A dialog opened before the release went out, if it is still down.
         if matches!(pointer, Pointer::Up(_)) && matches!(pointed, Err(EngineError::DialogOpened(_)))
@@ -6004,7 +6008,7 @@ impl Context for ChromiumContext {
             .element(&tab, r)
             .await
             .map_err(EngineError::before_input)?;
-        tab.mark_input();
+        self.begin_input(&tab).await?;
         self.focus_for_input(&tab, r, &element).await?;
         self.insert_text(&tab, r, &element, text).await
     }
@@ -6027,14 +6031,14 @@ impl Context for ChromiumContext {
                 within = Some((tab.0.clone(), r.to_owned(), element));
             }
         }
-        tab.mark_input();
+        self.begin_input(&tab).await?;
         self.press_keys(&tab, key, busy, false, within).await
     }
 
     async fn key_down(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
         let tab = self.tab(tab).await?;
         let _busy = tab.busy.lock().await;
-        tab.mark_input();
+        self.begin_input(&tab).await?;
         // Recorded first: a call dropped midway still gets the key released.
         let modifiers = {
             let mut held = lock_held(&tab);
@@ -6118,7 +6122,7 @@ impl Context for ChromiumContext {
             .element(&tab, r)
             .await
             .map_err(EngineError::before_input)?;
-        tab.mark_input();
+        self.begin_input(&tab).await?;
         let group = "clast-fill";
         let value = async {
             let object = self.isolated_element(&tab, r, &element, group).await?;
@@ -6167,7 +6171,7 @@ impl Context for ChromiumContext {
             .element(&tab, r)
             .await
             .map_err(EngineError::before_input)?;
-        tab.mark_input();
+        self.begin_input(&tab).await?;
         let group = "clast-select";
         let reply = async {
             let object = self.isolated_element(&tab, r, &element, group).await?;
@@ -6204,7 +6208,7 @@ impl Context for ChromiumContext {
                     .await
                     .map_err(EngineError::before_input)?;
                 self.focus_for_input(&tab, r, &element).await?;
-                tab.mark_input();
+                self.begin_input(&tab).await?;
                 let group = "clast-paste";
                 // On the element, so that only its document gets the payload.
                 let answer = async {
@@ -6219,7 +6223,7 @@ impl Context for ChromiumContext {
             }
             // Any node of the page: the focus says where.
             None => {
-                tab.mark_input();
+                self.begin_input(&tab).await?;
                 let answer = self
                     .in_world(&tab, &format!("({PASTE_EVENT})({})", json!(text)))
                     .await?;

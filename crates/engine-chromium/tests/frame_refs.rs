@@ -171,15 +171,18 @@ async fn launch(isolate_sites: bool) -> (Chromium, ChromiumContext) {
 /// A snapshot with what every frame holds. One leaves out a frame that does
 /// not answer in time, as on a busy machine (#671).
 async fn snapshot(context: &ChromiumContext, tab: &TabId) -> String {
-    let mut text = String::new();
-    for _ in 0..200 {
-        text = at_once(context, tab).await;
+    let started = std::time::Instant::now();
+    loop {
+        let text = at_once(context, tab).await;
         if !text.contains("[frame unread]") {
             return text;
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a frame never answered:\n{text}"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("a frame never answered:\n{text}");
 }
 
 /// The snapshot as it is, also without some frames.
@@ -669,7 +672,13 @@ async fn frames_never_hold_up_or_flood_a_snapshot() {
 
     let url = format!("http://127.0.0.1:{port}/many");
     let tab = context.open_tab(Some(&url)).await.unwrap();
-    let text = at_once(&context, &tab).await;
+    // A busy machine can leave out more frames than the limit does.
+    let mut text = String::new();
+    until("the first 64 frames are read", async || {
+        text = at_once(&context, &tab).await;
+        text.matches("\"Tiny\"").count() >= 64
+    })
+    .await;
     assert_eq!(text.matches("\"Tiny\"").count(), 64, "{text}");
     assert_eq!(text.matches("[frame unread]").count(), 6, "{text}");
 }

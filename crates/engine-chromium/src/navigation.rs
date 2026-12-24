@@ -1,9 +1,10 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clast_browser_engine::{EngineError, Result};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{Notify, watch};
 
 use super::{NAVIGATION_TIMEOUT, Shared, Tab, Undo};
 
@@ -14,8 +15,6 @@ const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 const QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long a load waits for a page that came up hidden to be shown.
 const SHOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-/// How long input waits for a busy page to hear of a stop.
-const STOP_HEARD_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 const LOAD_STOPPED: &str = "load stopped";
 const LOAD_CRASHED: &str = "the page crashed before it loaded; try again";
 
@@ -119,29 +118,41 @@ impl Loading {
     }
 }
 
-/// How many stops the page has not heard of yet. Chromium answers a stop
-/// before it tells the page, and a page takes the input it has first: the
-/// stop then ended the load a click just started (#647).
+/// The stops sent to a tab, and how many of them its page is known to have
+/// heard of. Chromium answers a stop before it tells the page, and a page
+/// takes the input it has first: the stop then ended the load that input had
+/// just started (#647).
 #[derive(Default)]
-pub(super) struct Stops(Arc<watch::Sender<usize>>);
+pub(super) struct Stops {
+    sent: AtomicU64,
+    heard: AtomicU64,
+}
 
 impl Stops {
-    fn sent(&self) -> UnheardStop {
-        self.0.send_modify(|unheard| *unheard += 1);
-        UnheardStop(self.0.clone())
-    }
-
-    /// Resolves once the page has heard of every stop.
-    pub(super) async fn heard(&self) {
-        let _ = self.0.subscribe().wait_for(|unheard| *unheard == 0).await;
+    fn sent(&self) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-struct UnheardStop(Arc<watch::Sender<usize>>);
+/// Stops a load that is given up: its caller went away, or it took too long.
+struct GiveUp<'a> {
+    stops: &'a Stops,
+    stop: Option<Undo>,
+}
 
-impl Drop for UnheardStop {
+impl GiveUp<'_> {
+    fn disarm(mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.disarm();
+        }
+    }
+}
+
+impl Drop for GiveUp<'_> {
     fn drop(&mut self) {
-        self.0.send_modify(|unheard| *unheard -= 1);
+        if self.stop.is_some() {
+            self.stops.sent();
+        }
     }
 }
 
@@ -313,26 +324,35 @@ impl Shared {
     pub(super) async fn stop_tab(&self, page: Option<&Tab>, loading: &Loading) -> Result<()> {
         let loading = loading.current().clone();
         if let Some(page) = page {
-            let unheard = page.stops.sent();
+            // Before it as well, for a caller that goes away meanwhile.
+            page.stops.sent();
             self.call(page, "Page.stopLoading", json!({})).await?;
-            // The page answers this after it has heard of the stop. Not
-            // waited for here: another address must get through to a page
-            // that is stuck in script.
-            let (cdp, session) = (self.cdp.clone(), page.session.clone());
-            tokio::spawn(async move {
-                let answer = cdp.call_within(
-                    Some(&session),
-                    "Page.getFrameTree",
-                    json!({}),
-                    STOP_HEARD_WITHIN,
-                );
-                let _ = answer.await;
-                drop(unheard);
-            });
+            page.stops.sent();
         }
         if let Some(loading) = loading {
             loading.notify_one();
         }
+        Ok(())
+    }
+
+    /// Input is about to reach the page: waits until the page has heard of
+    /// every stop ([`Stops`]), then marks it ([`Tab::mark_input`]). Called
+    /// before an operation sends or records anything. A release does not
+    /// wait: it ends what began before the stop, and must get through.
+    pub(super) async fn begin_input(&self, tab: &Tab) -> Result<()> {
+        let sent = tab.stops.sent.load(Ordering::Relaxed);
+        if tab.stops.heard.load(Ordering::Relaxed) < sent {
+            // The page answers this after it has heard of the stops before.
+            match self.call(tab, "Page.getFrameTree", json!({})).await {
+                // What a dialog means for the input, the input itself says.
+                Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {}
+                answer => {
+                    answer?;
+                    tab.stops.heard.fetch_max(sent, Ordering::Relaxed);
+                }
+            }
+        }
+        tab.mark_input();
         Ok(())
     }
 
@@ -450,7 +470,10 @@ impl Shared {
         // even if the browser is still waiting for a response.
         let mut shown = tab.revision.dialog();
         crate::refuse_open(&shown)?;
-        let stop = Undo::new(&self.cdp, tab, "Page.stopLoading", json!({}));
+        let stop = GiveUp {
+            stops: &tab.stops,
+            stop: Some(Undo::new(&self.cdp, tab, "Page.stopLoading", json!({}))),
+        };
         // A stop that came while the load was preparing wins before its
         // command is sent.
         tokio::select! {
