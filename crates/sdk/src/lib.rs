@@ -133,6 +133,7 @@ pub use clast_browser_protocol::{
     WorkspaceCapabilities,
 };
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
+pub use clast_browser_protocol::{Compared, SNAPSHOT_START, WholeReason};
 pub use clast_browser_protocol::{
     CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
 };
@@ -1229,6 +1230,7 @@ impl Client {
 
     /// Part of the tab's snapshot: a subtree, a depth, only controls, or
     /// at most so many lines. [`Snapshot::omitted`] counts what was left out.
+    /// With [`SnapshotScope::since`], only what changed.
     pub async fn snapshot_scoped(&mut self, tab: &Tab, scope: SnapshotScope) -> Result<Snapshot> {
         let op = Op::Snapshot {
             tab: tab.0.clone(),
@@ -2196,6 +2198,50 @@ pub fn describe_messages(m: &NetworkMessages) -> String {
     }
     lines.push(format!("cursor: {}", m.cursor));
     lines.join("\n")
+}
+
+/// What the reply to a snapshot with [`SnapshotScope::since`] holds and the
+/// baseline for the next one, as lines before its content. The MCP adapter and
+/// the CLI both print it.
+pub fn describe_compared(s: &Snapshot) -> String {
+    let content = match s.compared {
+        None if s.baseline.is_none() => {
+            "whole snapshot, no baseline: this service is too old for since".to_owned()
+        }
+        None => "whole snapshot".to_owned(),
+        Some(Compared::Changes {
+            removed: 0,
+            added: 0,
+        }) => "no changes in what this snapshot covers".to_owned(),
+        Some(Compared::Changes { removed, added }) => format!(
+            "changes: -{removed} +{added} lines, a unified diff without context. Lines not shown are unchanged, refs included. A ref on a - line and on no + line is gone from this snapshot."
+        ),
+        Some(Compared::Whole { reason }) => match reason {
+            WholeReason::UnknownBaseline => {
+                "whole snapshot: that baseline expired, or is of another tab or client"
+            }
+            WholeReason::Navigated => {
+                "whole snapshot: the page navigated, so every earlier ref is stale"
+            }
+            WholeReason::OtherScope => "whole snapshot: that baseline has other options",
+            WholeReason::Truncated => {
+                "not compared, no baseline: this snapshot is cut at its item limit, not whole. Raise the limit, or narrow it with depth, interactive or an element"
+            }
+            WholeReason::TooLarge => "whole snapshot, no baseline: it is too large to compare",
+            WholeReason::Password => {
+                "whole snapshot: it hides a password that the baseline may show"
+            }
+            WholeReason::Shorter => "whole snapshot: it is shorter than its changes",
+            WholeReason::Unknown => "whole snapshot: it could not be compared",
+        }
+        .to_owned(),
+        Some(Compared::Unknown) => {
+            "the service compared this in a way this version does not know".to_owned()
+        }
+    };
+    let baseline = s.baseline.as_ref();
+    let baseline = baseline.map_or(String::new(), |id| format!("baseline: {id}\n"));
+    format!("{content}\n{baseline}")
 }
 
 /// An inspected element: its selectors, then its HTML, between

@@ -5,8 +5,18 @@
 
 use clast_browser_protocol::SnapshotScope;
 
-/// The scoped text and how many lines it left out.
-pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> (String, u64) {
+pub(crate) struct Scoped {
+    pub(crate) text: String,
+    /// How many lines the scope left out.
+    pub(crate) omitted: u64,
+    /// Whether `max_items`, or the engine before it, cut lines off the end.
+    pub(crate) truncated: bool,
+}
+
+/// The last line of a snapshot that WebKit's and Firefox's reader cut short.
+const CUT: &str = "  - note \"Snapshot truncated\"";
+
+pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> Scoped {
     let lines: Vec<Line> = text.lines().map(Line::parse).collect();
     let total = lines.len();
     let mut kept = match scope.depth {
@@ -16,6 +26,7 @@ pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> (String, u64) {
     if scope.interactive {
         kept = controls_only(kept);
     }
+    let within = kept.len();
     if let Some(max) = scope.max_items {
         kept.truncate(max as usize);
     }
@@ -30,7 +41,66 @@ pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> (String, u64) {
         }
         out.push('\n');
     }
-    (out, (total - kept.len()) as u64)
+    Scoped {
+        text: out,
+        omitted: (total - kept.len()) as u64,
+        truncated: kept.len() < within || text.lines().next_back() == Some(CUT),
+    }
+}
+
+/// How deep a line is.
+pub(crate) fn level(line: &str) -> usize {
+    Line::parse(line).level
+}
+
+/// For each line, which one contains it.
+pub(crate) fn parents(lines: &[&str]) -> Vec<Option<usize>> {
+    // The lines around the current one, with their levels.
+    let mut around: Vec<(usize, usize)> = Vec::new();
+    let each = lines.iter().enumerate().map(|(at, line)| {
+        let level = level(line);
+        while around.last().is_some_and(|(l, _)| *l >= level) {
+            around.pop();
+        }
+        let parent = around.last().map(|(_, at)| *at);
+        around.push((level, at));
+        parent
+    });
+    each.collect()
+}
+
+/// How many lines below a nameless one [`heading`] looks for a control.
+const NEAR: usize = 8;
+
+/// The first line's role and name. A nameless one, such as a list's row, is
+/// told by the first named control in it. A name of more than `max` bytes is
+/// left out.
+pub(crate) fn heading(lines: &[&str], max: usize) -> String {
+    let named = |line: &str| {
+        let (role, name, _) = Line::parse(line).parts()?;
+        let name = name.filter(|name| name.len() <= max)?;
+        Some(format!("{role} {name}"))
+    };
+    let Some((first, below)) = lines.split_first() else {
+        return String::new();
+    };
+    if let Some(named) = named(first) {
+        return named;
+    }
+    let line = Line::parse(first);
+    let body = line.body.trim_start_matches("- ");
+    let role = line.parts().map_or(body, |(role, ..)| role);
+    let inside = below
+        .iter()
+        .take(NEAR)
+        .take_while(|l| level(l) > line.level);
+    let control = inside
+        .filter(|l| Line::parse(l).has_ref())
+        .find_map(|l| named(l));
+    match control {
+        Some(control) => format!("{role} with {control}"),
+        None => role.to_owned(),
+    }
 }
 
 struct Line<'a> {
@@ -235,7 +305,8 @@ mod tests {
 ";
 
     fn scoped(scope: SnapshotScope) -> (String, u64) {
-        apply(PAGE, &scope)
+        let scoped = apply(PAGE, &scope);
+        (scoped.text, scoped.omitted)
     }
 
     #[test]
@@ -254,6 +325,18 @@ mod tests {
             "- document \"Shop\"\n  - heading \"Items\" [level=1]\n  - list [+4]\n  - form \"Order\" [+4]\n"
         );
         assert_eq!(omitted, 8);
+    }
+
+    #[test]
+    fn a_snapshot_the_engine_cut_is_truncated() {
+        let cut = format!("{PAGE}{CUT}\n");
+        let all = SnapshotScope::default();
+        assert!(apply(&cut, &all).truncated && !apply(PAGE, &all).truncated);
+        let controls = SnapshotScope {
+            interactive: true,
+            ..Default::default()
+        };
+        assert!(apply(&cut, &controls).truncated);
     }
 
     #[test]
@@ -307,7 +390,7 @@ mod tests {
             interactive: true,
             ..Default::default()
         };
-        let (text, omitted) = apply(page, &scope);
+        let Scoped { text, omitted, .. } = apply(page, &scope);
         assert_eq!(
             text,
             "- button \"Pay\" [ref=e1]
