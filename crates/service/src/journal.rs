@@ -825,6 +825,17 @@ impl Pending {
         self.passwords = passwords;
     }
 
+    /// Hides the text of each check for one of `revealed`. Not every engine
+    /// says what the password fields held, and a part of a password is none.
+    pub(crate) fn hide_checks(&mut self, revealed: &[String]) {
+        let steps = self.event.steps.iter_mut().flatten();
+        for until in steps.filter_map(|step| step.until.as_mut()) {
+            if until.kind == "text" && until.text.as_ref().is_some_and(|t| revealed.contains(t)) {
+                until.text = Some(SECRET_MARK.to_owned());
+            }
+        }
+    }
+
     pub(crate) fn finish(
         self,
         session: &Session,
