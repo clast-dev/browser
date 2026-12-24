@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Client, NamedValue, NetworkFilter, RequestDetails, RequestStep, Tab};
+use clast_browser_sdk::{
+    Client, Level, NamedValue, NetworkFilter, RequestDetails, RequestStep, Tab,
+};
 #[path = "request_details_http.rs"]
 mod http;
 
@@ -9,9 +11,25 @@ pub use http::api;
 pub async fn until_title(c: &mut Client, tab: &Tab, title: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while c.tab_info(tab).await.unwrap().title.text != title {
-        assert!(Instant::now() < deadline, "the title never was {title:?}");
+        if Instant::now() >= deadline {
+            let unanswered = unanswered(c, tab).await;
+            panic!("the title never was {title:?}: {unanswered}");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// What kept a page from its next request: its console errors, and the
+/// requests that failed or still wait for an answer.
+async fn unanswered(c: &mut Client, tab: &Tab) -> String {
+    let console = c.inspect().console(tab, Some(Level::Error)).await;
+    let log = c.inspect().network(tab, NetworkFilter::default()).await;
+    let requests = log.map(|log| {
+        let mut requests = log.requests;
+        requests.retain(|r| r.failure.is_some() || r.status.is_none());
+        requests
+    });
+    format!("console errors {console:?}, requests without an answer {requests:?}")
 }
 
 /// The finished request whose URL contains `url`.
