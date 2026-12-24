@@ -1982,7 +1982,8 @@ command replays a [saved workflow](#saved-workflows).
   part of the tab's URL, or the element named by `gone` is not visible (no
   match, hidden, or its ref's document is gone). A missing element is not
   visible. A part of the mark `[secret]` is no text: only a check for all of it
-  finds a hidden value.
+  finds a hidden value. In a session made with `--show-revealed-passwords`,
+  `text` finds the values that its snapshots show.
 - An optional step that fails is listed in the reply's `skipped` with its
   error, and the workflow goes on. It still stops when a person takes the
   tab, the tab closes, a dialog opens, or the deadline passes.

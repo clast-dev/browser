@@ -319,6 +319,80 @@ async fn a_saved_check_for_a_hidden_text_fails_on_another_hidden_value() {
     assert_eq!(refused.code(), Some(ErrorCode::BadRequest), "{refused}");
 }
 
+/// #731: a text condition finds what the session's snapshots show. What is
+/// kept of the workflow hides the password in every session.
+#[tokio::test]
+async fn a_text_check_finds_a_revealed_password_only_where_a_snapshot_shows_it() {
+    tokio::join!(checks_a_text(true), checks_a_text(false));
+}
+
+async fn checks_a_text(revealed: bool) {
+    let (service, port) = (journaling_service().await, serve().await);
+    let owner = &mut Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let mut options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
+    if revealed {
+        options = options.show_revealed_passwords();
+    }
+    let grant = owner.create_workspace_on(options).await.unwrap();
+    let agent = &mut Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let page = format!("http://a.localhost:{port}/filled");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let show = ref_of(&text, "button \"Show\"");
+    agent.click(&tab, &show).await.unwrap();
+    let text = shows(agent, &tab, "Typed ").await;
+
+    for shown in ["Typed Hunter22", "Typed [secret]"] {
+        let found = text.contains(shown);
+        assert_eq!(found, revealed == (shown == "Typed Hunter22"), "{text}");
+        let that = || Condition::Text(shown.into());
+        let wait = Step::Wait {
+            until: that(),
+            timeout_ms: Some(500),
+        };
+        for (step, code) in [
+            (wait, ErrorCode::Timeout),
+            (Step::Assert { that: that() }, ErrorCode::AssertionFailed),
+        ] {
+            let report = agent.automation().workflow(&tab, [step]).await.unwrap();
+            let failed = report.failed.as_ref().map(|failed| failed.error.code);
+            assert_eq!(failed, (!found).then_some(code), "{revealed} {report:?}");
+        }
+    }
+
+    let gone = Step::Assert {
+        that: Condition::Text("Not there".into()),
+    };
+    let report = agent.automation().workflow(&tab, [gone]).await.unwrap();
+    assert!(report.failed.is_some(), "{report:?}");
+    assert!(!report.evidence.is_empty(), "{report:?}");
+    for evidence in &report.evidence {
+        let kept = agent.automation().evidence(&evidence.handle).await.unwrap();
+        let kept = format!("{kept:?}");
+        assert!(!kept.contains(PASSWORD), "{revealed} {kept}");
+    }
+    // The journal writes a moment later, and keeps the two checks that passed.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let journal = loop {
+        assert!(Instant::now() < deadline, "the journal never caught up");
+        let journal = std::fs::read_dir(service.state.path().join("state/journal"))
+            .into_iter()
+            .flatten()
+            .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect::<String>();
+        if journal.matches("\"op\":\"workflow\"").count() == 2 {
+            break journal;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(journal.contains("[secret]\""), "{journal}");
+    assert!(!journal.contains(PASSWORD), "{revealed} {journal}");
+}
+
 /// An earlier password can be a part of a secret the page then shows, or end
 /// in its start, and the tab can close before the workflow ends.
 #[tokio::test]

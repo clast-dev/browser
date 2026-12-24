@@ -162,6 +162,7 @@ pub(crate) async fn run<C: Context>(
         Redactor::new(secrets),
         observe_snapshot,
         false,
+        false,
     )
     .await
 }
@@ -190,6 +191,7 @@ pub(crate) async fn run_planned<C: Context>(
     known: Option<Arc<Redactor>>,
     observe_snapshot: &ObserveSnapshot<'_>,
     observe_selectors: bool,
+    show_revealed_passwords: bool,
 ) -> Ran {
     let gate = holds.gate(client);
     let runner = Runner {
@@ -203,6 +205,7 @@ pub(crate) async fn run_planned<C: Context>(
         secrets,
         known,
         observe_snapshot,
+        show_revealed_passwords,
         selector: (observe_selectors && capabilities.contains(&Capability::Traffic))
             .then(Mutex::default),
     };
@@ -374,6 +377,9 @@ struct Runner<'a, C> {
     secrets: &'a BTreeMap<String, SecretValue>,
     known: Option<Arc<Redactor>>,
     observe_snapshot: &'a ObserveSnapshot<'a>,
+    /// Whether text conditions look in the snapshot that shows them, as the
+    /// session's own snapshots do.
+    show_revealed_passwords: bool,
     selector: Option<Mutex<Option<SelectorUse>>>,
 }
 
@@ -890,8 +896,15 @@ impl<C: Context> Runner<'_, C> {
         match condition {
             Condition::Text(text) => {
                 self.needs(Capability::Snapshot)?;
-                let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
-                (self.observe_snapshot)(&snap);
+                let snap = if self.show_revealed_passwords {
+                    // Not observed: the journal hides these values.
+                    let shown = self.ctx.snapshot_with_revealed_passwords(self.tab, None);
+                    shown.await.map_err(crate::fail)?
+                } else {
+                    let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
+                    (self.observe_snapshot)(&snap);
+                    snap
+                };
                 Ok(quoted(&snap.text).any(|s| shows(&s, text)))
             }
             Condition::Url(part) => {
@@ -1249,6 +1262,7 @@ mod tests {
             None,
             &|_| {},
             false,
+            false,
         )
         .await;
         let Some((3, Failure::Error(e))) = &ran.failed else {
@@ -1287,6 +1301,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             &|_| {},
+            false,
             false,
         )
         .await;

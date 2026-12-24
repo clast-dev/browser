@@ -4588,6 +4588,7 @@ impl Service {
             entry.events.tab_secrets.typed(&client),
             &snapshot,
             observe_selectors,
+            entry.show_revealed_passwords,
         ));
         let check = {
             let (entry, client) = (entry.clone(), client.clone());
