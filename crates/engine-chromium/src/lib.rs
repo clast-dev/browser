@@ -2880,7 +2880,8 @@ impl Shared {
                 .track_revision(&session, target, initial_revision, Arc::clone(&log));
         if let Some(files) = self.files.get() {
             // A page the browser did not hold may already have shown itself.
-            let shown = paused.is_none() && self.shows_a_page(&session).await;
+            let shown = paused.is_none()
+                && (!files.closes_download_tabs() || self.shows_a_page(&session).await);
             files
                 .register(&session, target, id, held(&log), shown)
                 .await;
@@ -3032,6 +3033,7 @@ impl Shared {
             }
             // One that came before its events did.
             if let Some(files) = self.files.get()
+                && files.closes_download_tabs()
                 && self.shows_a_page(&tab.session).await
             {
                 files.shown(&tab.session);
@@ -5096,6 +5098,14 @@ impl ChromiumContext {
     pub fn close_download_tabs(&self) {
         if let Some(files) = self.files.get() {
             files.close_download_tabs();
+        }
+    }
+
+    /// `tab` is no such tab: somebody uses the page in it, which its opener
+    /// may have filled without loading one.
+    pub fn keep_tab(&self, tab: &TabId) {
+        if let Some(files) = self.files.get() {
+            files.keep_tab(tab);
         }
     }
 

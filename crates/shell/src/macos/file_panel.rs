@@ -1,15 +1,17 @@
 //! The system's file panels, as sheets on the window. GPUI's own prompts
 //! cannot be closed again, and a page can take its question back.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, Message as _};
-use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSWindow};
-use objc2_foundation::{NSString, NSURL};
+use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send};
+use objc2_app_kit::{
+    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSOpenSavePanelDelegate, NSSavePanel, NSWindow,
+};
+use objc2_foundation::{NSObjectProtocol, NSString, NSURL};
 use tokio::sync::oneshot;
 
 /// What a panel asks for.
@@ -27,6 +29,46 @@ pub(super) struct Chosen {
     pub(super) replace: bool,
 }
 
+define_class!(
+    // SAFETY: NSObject permits subclassing. AppKit calls a panel's delegate
+    // on the main thread, where it stays.
+    #[unsafe(super(NSObject))]
+    #[name = "ClastBrowserSaveAsk"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<bool>]
+    /// Notes whether a file had the name when the person clicked Save, which
+    /// is when the panel asks about replacing it. One that comes later was
+    /// not asked about.
+    struct SaveAsk;
+
+    unsafe impl NSObjectProtocol for SaveAsk {}
+
+    unsafe impl NSOpenSavePanelDelegate for SaveAsk {
+        #[unsafe(method_id(panel:userEnteredFilename:confirmed:))]
+        fn entered(
+            &self,
+            sender: &AnyObject,
+            name: &NSString,
+            confirmed: bool,
+        ) -> Option<Retained<NSString>> {
+            if confirmed && let Some(panel) = sender.downcast_ref::<NSSavePanel>() {
+                let there = panel.URL().and_then(|url| url.path());
+                let there = there.is_some_and(|path| Path::new(&path.to_string()).exists());
+                self.ivars().set(there);
+            }
+            Some(name.retain())
+        }
+    }
+);
+
+impl SaveAsk {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Cell::new(false));
+        // SAFETY: NSObject's designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
 /// Shows the panel on `window` and returns what the person chose, or `None`
 /// if they cancelled. It closes when `closed` resolves. Not to be called
 /// inside an update of the app: AppKit calls back into the window at once.
@@ -36,13 +78,16 @@ pub(super) async fn ask(
     closed: impl Future<Output = ()>,
 ) -> Option<Chosen> {
     let mtm = MainThreadMarker::new().expect("panels open on AppKit's thread");
-    let saving = matches!(ask, Ask::Save(..));
+    let asked = SaveAsk::new(mtm);
     let (panel, open): (Retained<NSSavePanel>, Option<Retained<NSOpenPanel>>) = match ask {
         Ask::Save(name, folder) => {
             let panel = NSSavePanel::savePanel(mtm);
             panel.setNameFieldStringValue(&NSString::from_str(&name));
             panel.setDirectoryURL(url(&folder).as_deref());
             panel.setCanCreateDirectories(true);
+            panel.setExtensionHidden(false);
+            // SAFETY: the panel holds it weakly, and `done` keeps it.
+            unsafe { panel.setDelegate(Some(ProtocolObject::from_ref(&*asked))) };
             (panel, None)
         }
         Ask::Open { message, multiple } => {
@@ -67,7 +112,7 @@ pub(super) async fn ask(
         let paths: Vec<String> = (urls.iter())
             .filter_map(|url| url.path().map(|path| path.to_string()))
             .collect();
-        let replace = saving && paths.iter().any(|path| agreed_to_replace(Path::new(path)));
+        let replace = asked.ivars().get();
         let _ = chosen.send(Chosen { paths, replace });
     });
     panel.beginSheetModalForWindow_completionHandler(&window, &done);
@@ -81,14 +126,6 @@ pub(super) async fn ask(
             None
         }
     }
-}
-
-/// The panel asks before it takes the name of a file that is there. One that
-/// came just now came after that, and the person knows nothing of it.
-fn agreed_to_replace(path: &Path) -> bool {
-    let created = path.symlink_metadata().and_then(|file| file.created());
-    let age = created.ok().and_then(|created| created.elapsed().ok());
-    age.is_some_and(|age| age > Duration::from_secs(1))
 }
 
 pub(super) fn url(path: &Path) -> Option<Retained<NSURL>> {

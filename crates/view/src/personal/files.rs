@@ -48,6 +48,14 @@ impl FileAnswers {
     pub fn answer(&self, request: u64, answer: AppAnswer) -> bool {
         self.0.answer(request, answer)
     }
+
+    /// The person wants this download. Its place follows with
+    /// [`Self::answer`], and closing the tab no longer ends the request.
+    pub fn want(&self, request: u64) {
+        if let Some(asked) = self.0.state().open.get_mut(&request) {
+            asked.wanted = true;
+        }
+    }
 }
 
 pub(super) struct Desk {
@@ -71,6 +79,9 @@ struct Open {
     /// The browser context, as [`Sink::context`] has it.
     context: u64,
     want: FileActivity,
+    by_agent: bool,
+    /// The person said yes to the download.
+    wanted: bool,
     /// None once a yes to a download went out, until its file is there.
     answer: Option<oneshot::Sender<AppAnswer>>,
 }
@@ -117,7 +128,8 @@ impl Desk {
         let Some(sender) = asked.answer.take() else {
             return false;
         };
-        if !matches!(answer, AppAnswer::Save { .. }) {
+        asked.wanted = matches!(answer, AppAnswer::Save { .. });
+        if !asked.wanted {
             state.open.remove(&request);
         }
         sender.send(answer).is_ok()
@@ -135,17 +147,20 @@ impl Desk {
 
     pub(super) fn closed(&self, context: u64, tab: &TabId) {
         let mut state = self.state();
-        state.closed.insert((context, tab.clone()));
+        let key = (context, tab.clone());
+        state.agents.remove(&key);
+        state.closed.insert(key);
         self.end(&mut state, |asked| {
-            asked.context == context && &asked.tab == tab
+            !asked.wanted && asked.context == context && &asked.tab == tab
         });
     }
 
-    /// The files of an input in `tab` came another way.
+    /// An agent put files in an input of `tab`, so the question that its
+    /// click on it opened is over. One the person opened stays.
     pub(super) fn uploaded(&self, context: u64, tab: &TabId) {
         self.end(&mut self.state(), |asked| {
-            let picker = asked.want == FileActivity::FilePicker;
-            picker && asked.context == context && &asked.tab == tab
+            let its = asked.by_agent && asked.want == FileActivity::FilePicker;
+            its && asked.context == context && &asked.tab == tab
         });
     }
 
@@ -163,7 +178,7 @@ impl Desk {
     /// wants it.
     pub(super) fn saving(&self, context: u64) -> bool {
         let state = self.state();
-        (state.open.values()).any(|asked| asked.context == context && asked.answer.is_none())
+        (state.open.values()).any(|asked| asked.context == context && asked.wanted)
     }
 
     /// The engine is done with `request`, whatever became of it.
@@ -210,10 +225,13 @@ impl AppRequests for Sink {
         if state.closed.contains(&key) || state.open.values().filter(of_tab).count() >= MAX_OPEN {
             return None;
         }
+        let by_agent = state.agents.contains(&key);
         let asked = Open {
             tab: tab.clone(),
             context: self.context,
             want: want.activity(),
+            by_agent,
+            wanted: false,
             answer: Some(answer),
         };
         state.open.insert(id, asked);
@@ -222,14 +240,15 @@ impl AppRequests for Sink {
             tab: tab.clone(),
             origin,
             want,
-            by_agent: state.agents.contains(&key),
+            by_agent,
         }));
         let desk = self.desk.clone();
         Some(AppDecision::new(id, answered, move || desk.gone(id)))
     }
 
-    /// A tab that only left its document keeps its question: a page often
-    /// goes on to another one as its download starts. The engine ends a file
+    /// A tab that only left its document, or whose page crashed, keeps its
+    /// question: the download does not need the page, which often goes on to
+    /// another one as it starts. The engine ends a file
     /// picker with its document itself, and [`Desk::closed`] hears of a
     /// closed tab.
     fn cancel(&self, tab: Option<&TabId>) {
@@ -276,6 +295,8 @@ mod tests {
 
     /// `/report` sends its second half once told to. At `/new` the link opens
     /// a new tab for `/late`, which has to be told to go on after a few bytes.
+    /// A click on `/fills` writes the link into a new blank tab, and one on
+    /// `/opens` opens a tab that closes itself soon after its link is used.
     async fn site() -> (String, Arc<Notify>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -293,12 +314,23 @@ mod tests {
                         let head =
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
                         let mut body = PAGE.to_owned();
+                        let link = "<a href='/report' style='position:fixed;inset:0'>Report</a>";
+                        let opens = |script: String| {
+                            format!("<div style='position:fixed;inset:0' onclick=\"{script}\">")
+                        };
                         if request.starts_with("GET /new ") {
-                            body = body.replacen(
-                                "<a href='/report'",
-                                "<a target=_blank href='/late'",
-                                1,
-                            );
+                            let new = "<a target=_blank href='/late'";
+                            body = body.replacen("<a href='/report'", new, 1);
+                        } else if request.starts_with("GET /fills ") {
+                            let link = link.replace('\'', "");
+                            body = opens(format!(
+                                "window.open('').document.body.innerHTML=`{link}`.replace('/report', location.origin + '/report')"
+                            ));
+                        } else if request.starts_with("GET /opens ") {
+                            body = opens("window.open('/closes')".into());
+                        } else if request.starts_with("GET /closes ") {
+                            let soon = "<body onclick='setTimeout(() => window.close(), 500)'>";
+                            body = format!("{soon}{link}");
                         }
                         let page =
                             format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
@@ -439,16 +471,18 @@ mod tests {
         context.set_view(&tab, [800., 600.], 1.).await.unwrap();
         click(&browser, &tab, 40.).await;
         let wanted = asked(&mut events).await;
+        // The window still looks for a free name when the tab closes.
+        answers.want(wanted.id);
         click(&browser, &tab, 40.).await;
         let open = asked(&mut events).await;
         let file = folder.path().join("report.bin");
-        assert!(answers.answer(wanted.id, save(&file)));
 
         drop(context);
         browser.close(&tab).await.unwrap();
         assert_eq!(next(&mut events).await, FileEvent::Ended(open.id));
         assert!(!answers.answer(open.id, save(&folder.path().join("late.bin"))));
         assert!(browser.running.is_some(), "the download needs the browser");
+        assert!(answers.answer(wanted.id, save(&file)));
         rest.notify_one();
         rest.notify_one();
         assert_eq!(next(&mut events).await, FileEvent::Saved(wanted.id, true));
@@ -619,6 +653,65 @@ mod tests {
         rest.notify_one();
         assert_eq!(next(&mut events).await, FileEvent::Saved(request.id, true));
         assert_eq!(std::fs::read(&file).unwrap(), REPORT);
+        browser.shutdown().await;
+    }
+
+    /// Clicks in `tab`, and waits for the tab its page opens.
+    async fn open_from(browser: &mut Personal, tab: &TabId) -> TabId {
+        click(browser, tab, 40.).await;
+        let opened = async {
+            loop {
+                if let Some(new) = browser.sync_pages().await.unwrap().0.pop() {
+                    return new;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        let opened = tokio::time::timeout(Duration::from_secs(5), opened);
+        opened.await.expect("a new tab")
+    }
+
+    #[tokio::test]
+    async fn a_tab_its_opener_filled_asks_itself_and_stays() {
+        let state = tempfile::tempdir().unwrap();
+        let (origin, _rest) = site().await;
+        let mut browser = Personal::new(state.path().into());
+        let (_answers, mut events) = browser.answer_files();
+        let tab = browser.open().await.unwrap();
+        let context = browser.context_for(&tab).unwrap().clone();
+        let page = format!("{origin}/fills");
+        context.navigate(&tab, &page).await.unwrap();
+        let filled = open_from(&mut browser, &tab).await;
+        click(&browser, &filled, 40.).await;
+        assert_eq!(asked(&mut events).await.tab, filled);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(browser.sync_pages().await.unwrap(), (vec![], vec![]));
+        browser.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_question_of_an_isolated_tab_ends_when_its_page_closes_it() {
+        let state = tempfile::tempdir().unwrap();
+        let (origin, _rest) = site().await;
+        let mut browser = Personal::new(state.path().into());
+        let (_answers, mut events) = browser.answer_files();
+        let tab = browser.open_isolated().await.unwrap();
+        let context = browser.context_for(&tab).unwrap().clone();
+        let page = format!("{origin}/opens");
+        context.navigate(&tab, &page).await.unwrap();
+        let popup = open_from(&mut browser, &tab).await;
+        title(&browser, &popup, &format!("{}/closes", &origin[7..])).await;
+        click(&browser, &popup, 40.).await;
+        let request = asked(&mut events).await;
+        assert_eq!(request.tab, popup);
+        let ended = loop {
+            tokio::select! {
+                event = next(&mut events) => break event,
+                () = browser.pages_changed() => drop(browser.sync_pages().await.unwrap()),
+            }
+        };
+        assert_eq!(ended, FileEvent::Ended(request.id));
+        assert!(browser.context_for(&tab).is_some(), "its opener stays");
         browser.shutdown().await;
     }
 }

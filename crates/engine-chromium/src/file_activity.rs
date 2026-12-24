@@ -153,6 +153,16 @@ impl Files {
         }
     }
 
+    pub(super) fn keep_tab(&self, tab: &TabId) {
+        for root in lock(&self.roots).values_mut() {
+            root.shown |= &root.tab == tab;
+        }
+    }
+
+    pub(super) fn closes_download_tabs(&self) -> bool {
+        self.closes.load(Ordering::Acquire)
+    }
+
     pub(super) fn close_download_tabs(&self) {
         self.closes.store(true, Ordering::Release);
     }
@@ -563,8 +573,17 @@ impl Actor {
             .and_then(|frame| self.popups.get(frame));
         let from = if let Some(from) = opener {
             if self.closes.load(Ordering::Acquire) {
-                let blank = json!({ "targetId": frame });
-                (self.cdp).send_and_forget(None, "Target.closeTarget", blank);
+                let cdp = self.cdp.clone();
+                let target = json!({ "targetId": frame });
+                tokio::spawn(async move {
+                    // Not one that came to show a page before it was known.
+                    let info = cdp.call(None, "Target.getTargetInfo", target.clone());
+                    let info = info.await.unwrap_or_default();
+                    let url = info.pointer("/targetInfo/url").and_then(Value::as_str);
+                    if matches!(url, Some("" | "about:blank")) {
+                        cdp.send_and_forget(None, "Target.closeTarget", target);
+                    }
+                });
             }
             Some(from.clone())
         } else if let Some(root) = &root {

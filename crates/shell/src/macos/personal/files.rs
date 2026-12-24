@@ -38,7 +38,8 @@ enum State {
     Panel {
         _close: oneshot::Sender<()>,
     },
-    Saving(PathBuf),
+    /// None until its name is found.
+    Saving(Option<PathBuf>),
     Saved(PathBuf),
     Failed,
 }
@@ -184,7 +185,7 @@ impl Shell {
                     return;
                 };
                 item.state = match std::mem::replace(&mut item.state, State::Failed) {
-                    State::Saving(path) if saved => State::Saved(path),
+                    State::Saving(Some(path)) if saved => State::Saved(path),
                     _ => State::Failed,
                 };
                 // The last word of a kind is enough to read and to dismiss.
@@ -285,10 +286,15 @@ impl Shell {
         };
         let taken: Vec<PathBuf> = (self.personal.files.0.iter())
             .filter_map(|item| match &item.state {
-                State::Saving(path) => Some(path.clone()),
+                State::Saving(path) => path.clone(),
                 _ => None,
             })
             .collect();
+        if let Some(item) = self.personal.files.item(id) {
+            // The tab may close before the name is found.
+            item.answers.want(id);
+            item.state = State::Saving(None);
+        }
         // macOS may ask the person about the folder first, which takes as
         // long as they do.
         let free = cx.background_executor().spawn(async move {
@@ -303,7 +309,8 @@ impl Shell {
     }
 
     fn save_file(&mut self, id: u64, path: PathBuf, replace: bool, cx: &mut Context<Self>) {
-        let Some(item) = self.personal.files.item(id).filter(|item| item.open()) else {
+        let unplaced = |item: &&mut Item| item.open() || matches!(item.state, State::Saving(None));
+        let Some(item) = self.personal.files.item(id).filter(unplaced) else {
             return;
         };
         let save = AppAnswer::Save {
@@ -312,7 +319,7 @@ impl Shell {
         };
         // If it ended just now, its event is on the way.
         item.answers.answer(id, save);
-        item.state = State::Saving(path);
+        item.state = State::Saving(Some(path));
         cx.notify();
     }
 

@@ -67,8 +67,10 @@ impl PersonalContext {
         }
     }
 
-    /// Who acts in `tab` now, so who a file picker that opens is for.
+    /// Who acts in `tab` now, so who a file picker that opens is for. A tab
+    /// somebody acts in is not there for a download only.
     fn acts(&self, tab: &TabId, agent: bool) {
+        self.0.keep_tab(tab);
         if let Some(Asking(desk, number)) = &self.2 {
             desk.acts(*number, tab, agent);
         }
@@ -212,18 +214,18 @@ impl Personal {
             .await
             .map_err(|e| e.to_string())?;
         for session in &mut running.isolated {
-            session.tabs = session
-                .context
-                .0
-                .sync_pages(&mut session.discovery)
-                .await
-                .map_err(|e| e.to_string())?;
+            let now = session.context.0.sync_pages(&mut session.discovery).await;
+            let before = std::mem::replace(&mut session.tabs, now.map_err(|e| e.to_string())?);
+            for tab in before.difference(&session.tabs) {
+                session.context.closed(tab);
+            }
             tabs.extend(session.tabs.iter().cloned());
         }
         let opened = tabs.difference(&running.tabs).cloned().collect();
         let closed: Vec<TabId> = running.tabs.difference(&tabs).cloned().collect();
+        // Those of an isolated session are told above. No other has their ids.
         for tab in &closed {
-            running.context_for(tab).closed(tab);
+            running.context.closed(tab);
         }
         running.tabs = tabs;
         self.end_unused().await;
