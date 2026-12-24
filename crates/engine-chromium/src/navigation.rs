@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{InUse, NAVIGATION_TIMEOUT, Shared, Tab, Undo, page_script};
+use super::{InUse, NAVIGATION_TIMEOUT, SWAP_WAIT, Shared, Tab, Undo, page_script, past_swap};
 use crate::evidence::Log;
 
 const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -252,6 +252,16 @@ async fn blocked_by_page(engine: Arc<Shared>, tab: Arc<Tab>, revision: u64) -> b
     false
 }
 
+/// Chromium's "Not attached to an active page" in words a person understands.
+fn still_swapping(e: EngineError) -> EngineError {
+    match e {
+        EngineError::Engine(m) if m.contains("Not attached") => EngineError::Timeout(
+            "the next page is still taking the place of this one; try again in a moment".into(),
+        ),
+        e => e,
+    }
+}
+
 impl Shared {
     /// Ends a script that keeps the page busy before another document takes its
     /// place. Chromium can put that into the same renderer, and passes the page
@@ -373,14 +383,16 @@ impl Shared {
     /// Starts a person's load of `url`, as [`Shared::step_history`] starts
     /// their move through the history.
     pub(super) async fn start_load(&self, tab: &Tab, url: &str) -> Result<()> {
-        let go = async {
-            let go = self.leave_page(tab, "Page.navigate", json!({ "url": url }));
-            Ok(load_error(tab, &go.await?).await)
+        let go = async || {
+            let go = async {
+                let reply = self.call(tab, "Page.navigate", json!({ "url": url }));
+                Ok(load_error(tab, &reply.await?).await)
+            };
+            let answered = tokio::time::timeout(QUICK_FAILURE, go).await;
+            answered.unwrap_or(Ok(None))
         };
-        let Ok(error) = tokio::time::timeout(QUICK_FAILURE, go).await else {
-            return Ok(());
-        };
-        match error?.as_deref() {
+        let error = past_swap(SWAP_WAIT, go).await.map_err(still_swapping)?;
+        match error.as_deref() {
             // No page to show (a 204, a download): the page stays, as in a
             // browser.
             None | Some("net::ERR_ABORTED") => Ok(()),
@@ -389,18 +401,10 @@ impl Shared {
     }
 
     /// Sends a command that replaces the page, again while an earlier one
-    /// is still swapping it, as in [`Shared::history`].
+    /// is still swapping it.
     pub(super) async fn leave_page(&self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
-        let mut tries = 0;
-        loop {
-            match self.call(tab, method, params.clone()).await {
-                Err(EngineError::Engine(m)) if m.contains("Not attached") && tries < 20 => {
-                    tries += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                }
-                reply => return reply,
-            }
-        }
+        let send = || self.call(tab, method, params.clone());
+        past_swap(SWAP_WAIT, send).await.map_err(still_swapping)
     }
 
     /// Loads `url` in a tab that shows a page.
@@ -451,15 +455,23 @@ impl Shared {
     }
 
     /// Stops the load registered in `loading`, and the page's own loading
-    /// when it has a page yet (a restore may still be setting it up).
+    /// when it has a page yet (a restore may still be setting it up). While
+    /// a page takes over from the one before, waits to stop that page.
     pub(super) async fn stop_tab(&self, page: Option<&Tab>, loading: &Loading) -> Result<()> {
-        let loading = loading.current().clone();
+        let found = loading.current().clone();
         if let Some(page) = page {
             let _sent = SentStop(&page.stops);
-            self.call(page, "Page.stopLoading", json!({})).await?;
+            let stop = async || {
+                // The load it was meant for ended; the next one goes on.
+                if loading.current().as_ref().map(Arc::as_ptr) != found.as_ref().map(Arc::as_ptr) {
+                    return Ok(Value::Null);
+                }
+                self.call(page, "Page.stopLoading", json!({})).await
+            };
+            past_swap(SWAP_WAIT, stop).await.map_err(still_swapping)?;
         }
-        if let Some(loading) = loading {
-            loading.notify_one();
+        if let Some(found) = found {
+            found.notify_one();
         }
         Ok(())
     }

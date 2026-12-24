@@ -337,6 +337,80 @@ async fn an_address_loads_reloads_stops_and_reports_a_quick_failure() {
     );
 }
 
+/// #744: a reload or a stop that comes while a page takes over from one that
+/// is slow to leave reaches the new page.
+#[tokio::test]
+async fn a_reload_and_a_stop_wait_for_a_page_that_takes_over() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let asked = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let next_asked = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let asked = next_asked.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                let page = if request[..read].starts_with(b"GET /slow ") {
+                    "<script>onpagehide = () => {
+                        for (const end = Date.now() + 1500; Date.now() < end;);
+                    }</script>"
+                } else if request[..read].starts_with(b"GET /next ") {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    // Loads until it is stopped.
+                    "<script>setInterval(() => document.title = document.readyState, 20)</script>
+                     <img src=/never>"
+                } else {
+                    return std::future::pending().await;
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let (_chromium, context, tab) = open().await;
+    let shows = async |title: &str| {
+        let shown = async {
+            loop {
+                match context.tab_info(&tab).await {
+                    Ok(info) if info.url.ends_with("/next") && info.title == title => break,
+                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), shown)
+            .await
+            .unwrap_or_else(|_| panic!("the next page never gets {title}"));
+    };
+    let next = DriveInput::Navigate(format!("{origin}/next"));
+
+    context
+        .navigate(&tab, &format!("{origin}/slow"))
+        .await
+        .unwrap();
+    context.drive(&tab, &next).await.unwrap();
+    context.drive(&tab, &DriveInput::Reload).await.unwrap();
+    shows("interactive").await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "reloaded");
+    context.drive(&tab, &DriveInput::Stop).await.unwrap();
+
+    context
+        .navigate(&tab, &format!("{origin}/slow"))
+        .await
+        .unwrap();
+    context.drive(&tab, &next).await.unwrap();
+    context.drive(&tab, &DriveInput::Stop).await.unwrap();
+    shows("complete").await;
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
 /// #496: a load the page starts itself, here by a link to a server that
 /// never answers, holds no input sent after it, whether it came before or
 /// after Chromium reported the load.

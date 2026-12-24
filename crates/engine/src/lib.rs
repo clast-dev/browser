@@ -2084,7 +2084,7 @@ pub trait Context: Send + Sync + 'static {
     /// Caps how many of the context's tabs are loaded at once (`None`: no
     /// cap). Opening a tab, or loading an unloaded one again, past the cap
     /// first unloads the tabs no call is using, least recently used first,
-    /// as [`Context::unload_idle`] does; when every loaded tab is in use it
+    /// as [`Context::unload_idle`] does; when every loaded tab stays in use it
     /// fails with [`EngineError::OverBudget`]. Lowering the cap unloads
     /// nothing until the next load.
     fn set_max_loaded_tabs(&self, max: Option<usize>) -> Result<()> {
