@@ -46,8 +46,8 @@ To uninstall, quit the app and run `brew uninstall --cask local/clast/clast-brow
 
 ### Linux prerequisites
 
-All three Linux methods require x86_64 and glibc 2.34 or newer. Nightlies up
-to `v0.1.0-nightly.20261223` need glibc 2.35. The Bash installer and npm
+All three Linux methods require x86_64 and glibc 2.34 or newer. Older
+nightlies need glibc 2.35, and the Bash installer says so. It and the npm
 packer use GNU coreutils and tar.
 
 The service downloads its own Chromium but uses the system's libraries. A
@@ -59,6 +59,13 @@ sudo apt-get update
 sudo apt-get install --no-install-recommends libasound2t64 libatk1.0-0t64 \
   libatk-bridge2.0-0t64 libatspi2.0-0t64 libgbm1 libnss3 libxcomposite1 \
   libxdamage1 libxfixes3 libxrandr2
+```
+
+For RHEL 9 and its rebuilds:
+
+```sh
+sudo dnf install alsa-lib atk at-spi2-atk at-spi2-core libXcomposite \
+  libXdamage libXfixes libXrandr libxkbcommon mesa-libgbm nss
 ```
 
 Ubuntu 24.04 also blocks the user namespaces that Chromium's sandbox needs.
@@ -313,6 +320,10 @@ Run the packaging locally the same way:
 scripts/release-package.sh macos 0.1.0-local dist   # on an Apple silicon Mac
 scripts/release-package.sh linux 0.1.0-local dist   # on x86_64 Linux
 ```
+
+On a Linux with a newer glibc than 2.34 the script builds and then fails its
+glibc check. Run it in the container that the `linux` job in
+`.github/workflows/release.yml` names, after that job's `dnf install`.
 
 ## Signing secrets (release channel)
 
