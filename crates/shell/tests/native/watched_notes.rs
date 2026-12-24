@@ -6,7 +6,7 @@ use clast_browser_shell::{PickerState, Shell};
 use gpui::{AppContext as _, AsyncApp, Entity};
 use objc2::{MainThreadOnly as _, rc::Retained};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSView};
-use objc2_foundation::{NSPoint, NSRect};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use super::recording_clip::{click_button, watched_view};
 use super::{
@@ -23,6 +23,13 @@ fn composer(view: &NSView) -> Option<Retained<NSView>> {
             composer(&child)
         }
     })
+}
+
+/// The clicks the page itself got, as it counts them.
+async fn page_clicks(agent: &mut Client, tab: &Tab) -> String {
+    let snapshot = agent.snapshot(tab).await.unwrap().content.text;
+    let line = snapshot.lines().find(|line| line.contains("Clicks: "));
+    line.expect("the page's counter").to_owned()
 }
 
 /// Where the page's `#second` is drawn, as a part of the watched frame.
@@ -62,6 +69,14 @@ pub(super) async fn check(
         click(&watched, left + width * x, top + height * y);
     };
 
+    let target = tab.clone();
+    let (mut agent, clicks) = runtime
+        .spawn(async move {
+            let clicks = page_clicks(&mut agent, &target).await;
+            (agent, clicks)
+        })
+        .await
+        .unwrap();
     cx.update_entity(shell, |shell, cx| shell.hand_back_watched(cx));
     wait_for_next_frame(cx, window).await;
     click_button(cx, window, view, "Annotate").await;
@@ -91,19 +106,6 @@ pub(super) async fn check(
     wait_for(cx, "the editor beside the watched target", |_| editing()).await;
     wait_for_next_frame(cx, window).await;
     capture(&native, "watched-note-composing");
-    let card = composer(view).expect("the note editor over the frame");
-    let watched = watched_view(view).unwrap();
-    let [left, top, width, height] = frame_rect(&watched);
-    let center =
-        watched.convertPoint_toView(NSPoint::new(left + width / 2., top + height / 2.), None);
-    let card: NSRect = card.convertRect_toView(card.bounds(), None);
-    let inside = |at: f64, from: f64, size: f64| (from..from + size).contains(&at);
-    assert!(
-        !(inside(center.x, card.origin.x, card.size.width)
-            && inside(center.y, card.origin.y, card.size.height)),
-        "the editor covers its target"
-    );
-
     key(&native, "x", 7, NSEventModifierFlags::empty());
     click_at(SECOND);
     wait_for(cx, "the second click moves the watched note", |cx| {
@@ -116,6 +118,33 @@ pub(super) async fn check(
     key(&native, "y", 16, NSEventModifierFlags::empty());
     assert_eq!(editing().as_deref(), Some("xy"));
     capture(&native, "watched-note-moved");
+    // `#second` takes this part of the frame, from its top left corner.
+    let card = composer(view).expect("the note editor over the frame");
+    let watched = watched_view(view).unwrap();
+    let [left, top, width, height] = frame_rect(&watched);
+    let target = NSRect::new(
+        NSPoint::new(left + width * 0.1, top + height * 0.1),
+        NSSize::new(width * 0.2, height * 0.1),
+    );
+    let mut card = card.convertRect_toView(card.bounds(), Some(&watched));
+    if !watched.isFlipped() {
+        card.origin.y = watched.bounds().size.height - card.origin.y - card.size.height;
+    }
+    let overlap = |a: f64, a_size: f64, b: f64, b_size: f64| a < b + b_size && b < a + a_size;
+    assert!(
+        !(overlap(
+            card.origin.x,
+            card.size.width,
+            target.origin.x,
+            target.size.width
+        ) && overlap(
+            card.origin.y,
+            card.size.height,
+            target.origin.y,
+            target.size.height
+        )),
+        "the editor {card:?} covers its target {target:?}"
+    );
     key(&native, "z", 6, NSEventModifierFlags::Command);
     assert_eq!(editing().as_deref(), Some("x"), "the text is undone first");
     assert_ne!(picker(cx).as_ref(), Some(&first));
@@ -157,8 +186,7 @@ pub(super) async fn check(
             let sent = agent.notes().list_notes(false).await.unwrap();
             assert_eq!(sent.len(), 1);
             assert!(sent[0].element.text.contains("Clip target"));
-            let title = agent.tab_info(&target).await.unwrap().title.text;
-            assert_eq!(title, "Clip clicked", "the page got no click of the picks");
+            assert_eq!(page_clicks(&mut agent, &target).await, clicks);
             agent
         })
         .await

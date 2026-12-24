@@ -11,7 +11,7 @@ use clast_browser_sdk::{
 };
 use clast_browser_shell::{
     Action, ActionError, DevServers, Frame, NotesAction, PickerState, Session, SessionEvent,
-    watched_notes::{self, Command as NotesCommand},
+    watched_notes::{self, Command as NotesCommand, Done},
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -780,7 +780,19 @@ async fn a_watched_tab_is_annotated_moved_and_undone_before_the_agent_hears_of_i
             .len(),
         1
     );
+    // Without a target there is nothing to pin the words on: they come back.
+    let words = "Half a thought".to_owned();
+    commands.send(NotesCommand::Keep(words)).ok().unwrap();
     drop(commands);
+    let unkept = timeout(Duration::from_secs(10), async {
+        loop {
+            let update = shown.recv().await.expect("the words come back");
+            if update.done == Done::NotKept {
+                return update.error.unwrap();
+            }
+        }
+    });
+    assert!(unkept.await.unwrap().contains("Half a thought"));
     timeout(Duration::from_secs(10), worker)
         .await
         .unwrap()

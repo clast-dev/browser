@@ -263,6 +263,8 @@ pub(crate) struct TargetBox {
     reference: String,
     revision: u64,
     pub(crate) bounds: clast_browser_sdk::Bounds,
+    /// [`Annotation::scrolls`] at the click that picked it.
+    scrolls: u64,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -284,6 +286,11 @@ pub(super) struct Annotation {
     picker: MovePicker,
     pub(super) picks: u64,
     targets: Vec<TargetBox>,
+    /// How often the person scrolled a watched page, which does not report
+    /// where its elements went.
+    scrolls: u64,
+    /// [`Self::scrolls`] at the last click.
+    clicked: u64,
 }
 
 impl Annotation {
@@ -413,6 +420,33 @@ impl NotesFrame {
 
     pub fn picker(&self, tab: &Tab) -> Option<&PickerState> {
         self.picker.get(&tab.0)
+    }
+
+    /// The person scrolled the watched tab's page; true when that moved the
+    /// target away from its known box.
+    pub(crate) fn scrolled(&mut self, tab: &Tab) -> bool {
+        let Some(annotation) = self.annotations.get_mut(&tab.0) else {
+            return false;
+        };
+        annotation.scrolls += 1;
+        let target = annotation.targets.last();
+        target.is_some_and(|target| target.scrolls + 1 == annotation.scrolls)
+    }
+
+    /// The person clicked the watched tab's page to pick.
+    pub(crate) fn clicked(&mut self, tab: &Tab) {
+        if let Some(annotation) = self.annotations.get_mut(&tab.0) {
+            annotation.clicked = annotation.scrolls;
+        }
+    }
+
+    /// The page scrolled since the tab's target was picked.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn target_moved(&self, tab: &Tab) -> bool {
+        self.annotations.get(&tab.0).is_some_and(|annotation| {
+            let target = annotation.targets.last();
+            target.is_some_and(|target| target.scrolls != annotation.scrolls)
+        })
     }
 
     /// The next click on the tab's page picks an element.
@@ -680,9 +714,16 @@ impl NotesFrame {
                             reference: reference.into(),
                             revision,
                             bounds: *bounds,
+                            scrolls: annotation.clicked,
                         };
-                        if annotation.targets.last() != Some(&target) {
-                            annotation.targets.push(target);
+                        match annotation.targets.last_mut() {
+                            Some(last)
+                                if (&last.reference, last.revision, last.bounds)
+                                    == (&target.reference, revision, *bounds) =>
+                            {
+                                *last = target;
+                            }
+                            _ => annotation.targets.push(target),
                         }
                     }
                     self.picker.insert(
@@ -1739,6 +1780,48 @@ mod tests {
         state.undo_move(&tab, Some(8));
         assert!(state.target(&tab).is_none());
         assert_eq!(state.picker(&tab), Some(&PickerState::Picking));
+    }
+
+    /// #352: a watched page does not say where a scroll moved its elements.
+    #[test]
+    fn a_target_is_placed_only_while_the_page_stays_as_it_was_at_its_click() {
+        let mut state = NotesFrame::default();
+        let tab = Tab("a".into());
+        let pick = |name: &str| Event::Picked {
+            tab: "a".into(),
+            r#ref: name.into(),
+            revision: 7,
+            bounds: Bounds {
+                x: 10.,
+                y: 10.,
+                width: 40.,
+                height: 20.,
+            },
+        };
+        state.picker.insert("a".into(), PickerState::Picking);
+        state.arm_move(&tab);
+        assert!(!state.scrolled(&tab), "nothing is picked yet");
+        state.clicked(&tab);
+        // Scrolled before the pick's answer came: its box is from before.
+        state.scrolled(&tab);
+        state.apply_picker_event(&pick("first"));
+        assert!(state.target_moved(&tab));
+
+        state.arm_move(&tab);
+        state.clicked(&tab);
+        state.apply_picker_event(&pick("second"));
+        assert!(!state.target_moved(&tab));
+        assert!(state.scrolled(&tab), "the first scroll moves it");
+        assert!(!state.scrolled(&tab), "the next ones tell nothing new");
+        assert!(state.target_moved(&tab));
+
+        // The same element picked again is no move, and has a place again.
+        state.arm_move(&tab);
+        state.clicked(&tab);
+        state.apply_picker_event(&pick("second"));
+        assert!(!state.target_moved(&tab));
+        state.undo_move(&tab, Some(7));
+        assert!(state.target_moved(&tab), "the first one is still elsewhere");
     }
 
     #[cfg(target_os = "macos")]

@@ -27,8 +27,15 @@ pub(super) const PAGE: &str = r#"<!doctype html>
   #second { position: fixed; left: 10%; top: 10%; width: 20%; height: 10%; }
 </style>
 <button id="target">Clip target</button>
-<button id="second" onclick="document.title = 'Second clicked'">Second target</button>
+<button id="second">Second target</button>
+<output id="clicks">Clicks: 0</output>
 <script>
+  let clicks = 0;
+  for (const button of document.querySelectorAll('button')) {
+    button.addEventListener('click', () => {
+      document.querySelector('#clicks').textContent = `Clicks: ${++clicks}`;
+    });
+  }
   document.querySelector('#target').addEventListener('click', event => {
     if (!event.isTrusted) return;
     event.target.classList.add('clicked');

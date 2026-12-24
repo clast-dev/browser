@@ -398,12 +398,13 @@ binary would also need the `x86_64-apple-darwin` target.
 **Annotate** works the same on an agent's headless tab that you watch, and the
 Notes panel then shows the notes of that agent's workspace:
 
-- From the first click on **Annotate** until you add or cancel the note, the tab
-  is yours and the agent's calls to it are refused. If you already control the
-  tab, hand it back first.
+- From the first click on **Annotate** until you add or cancel the note, you
+  control the tab: the agent can still read it, but its clicks, typing and
+  navigation are refused. If you already control the tab, hand it back first.
 - After you scroll the page, the editor moves to a strip above it, because the
   window no longer knows where the element is.
-- If you stop watching with an unfinished note, it stays as a private note.
+- If you stop watching with an unfinished note, it is saved as a private note. If
+  the page changed and the note cannot be saved, the window shows its text.
 - **Copy for Agent** is off there: the tab already belongs to an agent.
 
 A person's own Chromium tabs have no notes yet.

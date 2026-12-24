@@ -20,8 +20,6 @@ pub(in crate::macos) struct WatchedNotes {
 /// What the person's pointer did in the frame while they annotate.
 #[derive(Default)]
 struct Gestures {
-    /// How often they scrolled. A target's box is known only until then.
-    scrolls: Cell<u64>,
     /// The button went down in the frame: the rest of the press is no
     /// drag of the window's, such as a sidebar's edge.
     pressed: Cell<bool>,
@@ -38,11 +36,6 @@ pub(in crate::macos) struct NotesStart {
 impl WatchedNotes {
     pub(in crate::macos) fn arming(&self) -> bool {
         self.arming
-    }
-
-    /// How often the person scrolled the page while annotating.
-    pub(in crate::macos) fn scrolls(&self) -> u64 {
-        self.gestures.scrolls.get()
     }
 }
 
@@ -127,8 +120,6 @@ impl Pointer {
                 let Some(ViewInput::Drive(wheel)) = ViewFocus::new(true).input(scroll) else {
                     return true;
                 };
-                let scrolls = &self.gestures.scrolls;
-                scrolls.set(scrolls.get() + 1);
                 wheel
             }
             _ => return false,
@@ -231,6 +222,11 @@ impl Shell {
         update: watched_notes::Update,
         cx: &mut Context<Self>,
     ) {
+        if update.done == Done::NotKept {
+            self.error = update.error;
+            cx.notify();
+            return;
+        }
         let Some(watch) = &mut self.watching else {
             return;
         };
@@ -266,8 +262,7 @@ impl Shell {
         if let Some(text) = editor.and_then(|editor| editor.unfinished())
             && let Some(commands) = &watch.notes.commands
         {
-            let tab = watch.tab.clone();
-            let _ = commands.send(NotesCommand::Act(NotesAction::Queue { tab, text }));
+            let _ = commands.send(NotesCommand::Keep(text));
         }
     }
 

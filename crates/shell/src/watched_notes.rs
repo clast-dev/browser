@@ -5,27 +5,24 @@
 //! picker gets their pointer, the page none of it, and the agents wait. The
 //! tab goes back as soon as no pick and no target is left.
 
-use std::time::{Duration, Instant};
-
 use clast_browser_sdk::{
     DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinGrant, JoinRole, Result, Tab,
 };
 use tokio::sync::mpsc;
 
 use crate::watched_input::merge;
-use crate::{Action, ActionError, Frame, NotesAction, Session, SessionEvent};
+use crate::{Action, ActionError, Frame, NotesAction, PickerState, Session, SessionEvent};
 
 /// The grant's name, in `sessions grants` and the journal.
 const GRANT_NAME: &str = "Clast Browser notes";
-
-/// How long a click may take to end its pick. Until then a second one is
-/// dropped: the picker is gone, so the page would get it.
-const PICK_ENDS_WITHIN: Duration = Duration::from_secs(1);
 
 pub enum Command {
     Act(NotesAction),
     /// The person's pointer over the page while they annotate.
     Input(DriveInput),
+    /// The words of an unfinished note, to keep as a private draft: the
+    /// watch ends.
+    Keep(String),
 }
 
 pub struct Update {
@@ -44,6 +41,9 @@ pub enum Done {
     Edit,
     /// All of them: the connection is lost.
     Ended,
+    /// A [`Command::Keep`] that failed; the error has the words. The watch it
+    /// comes from is over.
+    NotKept,
 }
 
 impl Done {
@@ -84,6 +84,7 @@ pub async fn run<T: Send>(
         host_token: Some(grant.token),
         ..endpoint.clone()
     };
+    let mut unkept = None;
     let served = async {
         let mut notes = Annotator::connect(&app, &workspace, tab).await?;
         if !send(notes.session.frame(), None, Done::Other).await {
@@ -99,11 +100,18 @@ pub async fn run<T: Send>(
                 event = notes.session.recv() => vec![Work::Event(event?)],
             };
             for work in work {
+                if let Work::Command(Command::Keep(text)) = work {
+                    if !notes.keep(&text).await {
+                        unkept = Some(text);
+                    }
+                    continue;
+                }
                 let done = Done::of(&work);
                 let input = matches!(work, Work::Command(Command::Input(_)));
                 let error = notes.work(work).await?;
                 // A pointer move alone changes nothing the window draws.
-                if input && error.is_none() {
+                let moved = std::mem::take(&mut notes.moved);
+                if input && error.is_none() && !moved {
                     continue;
                 }
                 if !send(notes.session.frame(), error, done).await {
@@ -113,6 +121,15 @@ pub async fn run<T: Send>(
         }
     }
     .await;
+    while let Ok(command) = commands.try_recv() {
+        if let Command::Keep(text) = command {
+            unkept = Some(text);
+        }
+    }
+    if let Some(text) = unkept {
+        let error = format!("Your note could not be saved. It said: {text}");
+        send(Frame::default(), Some(error), Done::NotKept).await;
+    }
     // Ends the connections too, and with them a pick and the hold on the tab.
     let revoked = async {
         let mut owner = endpoint.driver().await?;
@@ -171,9 +188,13 @@ struct Annotator {
     session: Session,
     workspace: String,
     tab: Tab,
+    /// The connection may hold the tab.
     driving: bool,
-    /// A click whose pick has not ended yet.
-    clicked: Option<Instant>,
+    /// A click whose pick has not ended yet. A second one is dropped: the
+    /// picker is gone until the pick starts again, so the page would get it.
+    clicked: bool,
+    /// A scroll moved the target since the window last heard.
+    moved: bool,
 }
 
 impl Annotator {
@@ -186,7 +207,8 @@ impl Annotator {
             workspace: workspace.to_owned(),
             tab,
             driving: false,
-            clicked: None,
+            clicked: false,
+            moved: false,
         })
     }
 
@@ -197,10 +219,28 @@ impl Annotator {
             Work::Command(Command::Act(action)) => self.act(action).await,
             Work::Command(Command::Input(input)) => self.input(input).await,
             Work::Event(SessionEvent::Browser(event)) => self.apply(&event).await,
-            Work::Event(_) => Ok(()),
+            Work::Command(Command::Keep(_)) | Work::Event(_) => Ok(()),
         };
-        let handed_back = refusal(self.settle().await)?;
-        Ok(refusal(done)?.or(handed_back))
+        // The notes stay on the watched tab, whatever a note or an agent
+        // selected.
+        let active = self.session.tabs().active().map(|open| &open.tab);
+        if active != Some(&self.tab) && self.session.tabs.select_now(&self.tab) {
+            self.session.schedule_markers();
+        }
+        self.settle().await?;
+        refusal(done)
+    }
+
+    /// Saves an unfinished note as a private draft; false when it could not.
+    async fn keep(&mut self, text: &str) -> bool {
+        let tab = self.tab.clone();
+        let picker = self.session.notes.picker(&tab);
+        if !matches!(picker, Some(PickerState::Picked { .. })) {
+            return false;
+        }
+        let text = text.to_owned();
+        let saved = self.act(NotesAction::Queue { tab, text }).await;
+        saved.is_ok()
     }
 
     async fn act(&mut self, action: NotesAction) -> Result<()> {
@@ -211,6 +251,10 @@ impl Annotator {
                 text: String::new(),
                 selection: None,
             };
+            // The service takes the tab before the input runs, so a failure
+            // may leave it held.
+            self.driving = true;
+            self.clicked = false;
             self.drive(take).await.map_err(|error| match error {
                 Error::Service(body) if body.code == ErrorCode::Busy => {
                     let message = "Hand back the other tab you control, then annotate.".into();
@@ -218,7 +262,6 @@ impl Annotator {
                 }
                 error => error,
             })?;
-            self.driving = true;
         }
         match self.session.act(Action::Notes(action)).await {
             Err(ActionError::Sdk(error)) => Err(error),
@@ -228,12 +271,15 @@ impl Annotator {
     }
 
     async fn apply(&mut self, event: &Event) -> Result<()> {
-        if let Event::Picked { tab, .. } | Event::PickCancelled { tab } = event
-            && *tab == self.tab.0
-        {
-            self.clicked = None;
+        // This starts the pick again, before any later click is read.
+        self.session.apply_event(event).await?;
+        match event {
+            Event::Picked { tab, .. } | Event::PickCancelled { tab } if *tab == self.tab.0 => {
+                self.clicked = false;
+            }
+            _ => {}
         }
-        self.session.apply_event(event).await
+        Ok(())
     }
 
     async fn input(&mut self, input: DriveInput) -> Result<()> {
@@ -249,11 +295,15 @@ impl Annotator {
                     .map(drop)
             }
             DriveInput::Click { .. } => {
-                let ending = |at: Instant| at.elapsed() < PICK_ENDS_WITHIN;
-                if self.clicked.is_some_and(ending) || !self.session.notes.picking(&self.tab) {
+                if self.clicked || !self.session.notes.picking(&self.tab) {
                     return Ok(());
                 }
-                self.clicked = Some(Instant::now());
+                self.clicked = true;
+                self.session.notes.clicked(&self.tab);
+                self.drive(input).await
+            }
+            DriveInput::Wheel { .. } => {
+                self.moved |= self.session.notes.scrolled(&self.tab);
                 self.drive(input).await
             }
             input => self.drive(input).await,
@@ -270,9 +320,26 @@ impl Annotator {
         if !self.driving || self.session.notes.picker(&self.tab).is_some() {
             return Ok(());
         }
-        self.driving = false;
-        self.clicked = None;
         let browser = self.session.tabs.requests().browser();
-        browser.drive_end(&self.workspace, &self.tab).await
+        match browser.drive_end(&self.workspace, &self.tab).await {
+            Err(error)
+                if !matches!(
+                    error.code(),
+                    // Not this connection's to hold any more.
+                    Some(
+                        ErrorCode::UnderHumanControl | ErrorCode::UnknownTab | ErrorCode::TabClosed
+                    )
+                ) =>
+            {
+                // Hanging up is what still frees the tab.
+                Err(Error::Protocol(format!(
+                    "the tab was not handed back: {error}"
+                )))
+            }
+            _ => {
+                self.driving = false;
+                Ok(())
+            }
+        }
     }
 }

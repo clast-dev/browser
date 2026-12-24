@@ -2115,8 +2115,12 @@ impl Shell {
         let driving = self.driving();
         let personal = self.watching.as_ref().is_some_and(|w| w.personal);
         let pointer = self.picker_pointer(window).filter(|_| !viewing);
-        // A docked editor takes a strip of the page area.
-        let annotated = self.annotation_page(bounds);
+        // A docked editor takes a strip of the page it is on.
+        let annotated = if covered && self.watched_notes().is_none() {
+            bounds
+        } else {
+            self.annotation_page(bounds)
+        };
         self.watch_view
             .tell_view(window, bounds, drive.as_ref().filter(|_| personal));
         self.watch_view.layout(

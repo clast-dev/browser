@@ -103,9 +103,6 @@ pub(super) struct Composer {
     target: Option<TargetBox>,
     picks: u64,
     docked: bool,
-    /// The scrolls of a watched page when each target was picked
-    /// (`WatchedNotes::scrolls`).
-    scrolled: Vec<u64>,
     outline: Rc<Cell<Option<Bounds>>>,
     observer: Rc<dyn Fn([f64; 4])>,
     _keys: Option<InputMonitor>,
@@ -118,9 +115,8 @@ impl Drop for Composer {
 }
 
 impl Composer {
-    /// The words of a note that has a target and was not added yet.
+    /// The words of a note not added yet.
     pub(super) fn unfinished(&self) -> Option<String> {
-        self.target.as_ref()?;
         Some(self.card.ivars().text().trim().to_owned()).filter(|text| !text.is_empty())
     }
 
@@ -247,7 +243,6 @@ impl Composer {
             target: None,
             picks: 0,
             docked: false,
-            scrolled: Vec::new(),
             _keys: keys,
         }
     }
@@ -306,7 +301,7 @@ impl Shell {
         if target.is_none() && !self.notes_ui().editors.contains_key(&tab.0) {
             return;
         }
-        let scrolls = self.watched_notes().map(|notes| notes.scrolls());
+        let moved = notes.target_moved(tab);
         let css = self.shown_frame().and_then(|frame| frame.css_size);
         let host = self.page.host.clone().filter(|_| !watched);
         let editor = self
@@ -316,14 +311,7 @@ impl Shell {
             .or_insert_with(|| Composer::new(chrome, tab.clone(), cx));
         let changed = editor.target != target;
         let focus = changed || editor.picks != picks || editor.card.isHidden();
-        if editor.picks != picks {
-            editor.picks = picks;
-            editor.scrolled.truncate(moves);
-        }
-        // Going back keeps what was noted when that target was picked.
-        editor
-            .scrolled
-            .resize(moves + 1, scrolls.unwrap_or_default());
+        editor.picks = picks;
         let controls = editor.card.ivars();
         if changed {
             editor.outline.set(None);
@@ -350,11 +338,11 @@ impl Shell {
             let _ = host.observe_outline(tab, Rc::downgrade(&editor.observer));
         }
         let placement = target.and_then(|t| {
-            let Some(scrolls) = scrolls else {
+            if !watched {
                 return beside(editor.outline.get().unwrap_or(t.bounds), w, h);
-            };
+            }
             // A watched page does not report where a scroll moved the target.
-            if editor.scrolled.last() != Some(&scrolls) {
+            if moved {
                 return None;
             }
             let Bounds {

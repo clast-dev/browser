@@ -1017,6 +1017,9 @@ impl Shell {
         });
         let open = (!opened).then(|| id.clone());
         let go_to = id.clone();
+        // A watch stays on its tab.
+        let reachable =
+            self.watched_notes().is_none() || self.notes_tab().is_some_and(|tab| tab.0 == note.tab);
         let tab = Tab(note.tab.clone());
         div()
             .id(SharedString::from(format!("note-{id}")))
@@ -1144,7 +1147,7 @@ impl Shell {
                                 .small()
                                 .outline()
                                 .label("Go to page")
-                                .disabled(!self.can_act())
+                                .disabled(!self.can_act() || !reachable)
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     // The card around it opens the note on click.
                                     cx.stop_propagation();
