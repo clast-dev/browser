@@ -1,0 +1,202 @@
+//! #694: a workspace without a session key ends when the reply that carries
+//! its tokens was never written, since nobody can use it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clast_browser_engine_fake::FakeEngine;
+use clast_browser_os::local::{Listener, Stream};
+use clast_browser_protocol::{Op, PROTOCOL_VERSION, v4};
+use clast_browser_sdk::{Client, Error, ErrorCode, WorkspaceEngine, WorkspaceOptions};
+use clast_browser_service::{Service, SessionLimits};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+/// Shorter than the 5 s after which protocol 4 gives up a stalled write.
+const SOON: Duration = Duration::from_secs(4);
+
+struct Env {
+    socket: PathBuf,
+    token: String,
+    service: Arc<Service>,
+    owner: Client,
+    _dir: tempfile::TempDir,
+}
+
+async fn start() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = Listener::bind(&socket).unwrap();
+    let (service, token) = Service::new(FakeEngine, dir.path().join("files"));
+    service.set_end_grace(Duration::ZERO);
+    tokio::spawn(service.clone().serve(listener));
+    let owner = Client::connect(&socket, &token).await.unwrap();
+    Env {
+        socket,
+        token,
+        service,
+        owner,
+        _dir: dir,
+    }
+}
+
+fn private() -> WorkspaceOptions {
+    WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test()
+}
+
+fn create(session_key: Option<&str>) -> Op {
+    Op::CreatePrivateWorkspace {
+        engine: Some(WorkspaceEngine::Chromium),
+        session_key: session_key.map(str::to_owned),
+        wait_ms: None,
+    }
+}
+
+fn request(id: u64, op: Op) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&json!({"type": "request", "id": id, "op": op})).unwrap();
+    line.push(b'\n');
+    line
+}
+
+impl Env {
+    async fn wire(&self, protocol: u32) -> BufReader<Stream> {
+        let mut wire = BufReader::new(Stream::connect(&self.socket).await.unwrap());
+        let hello = json!({"type": "hello", "protocol": protocol, "token": self.token});
+        let hello = format!("{hello}\n");
+        wire.get_mut().write_all(hello.as_bytes()).await.unwrap();
+        assert_eq!(read(&mut wire).await["type"], "welcome");
+        wire
+    }
+
+    async fn sessions(&mut self) -> Vec<String> {
+        let sessions = self.owner.browser().list_sessions().await.unwrap();
+        sessions.into_iter().map(|s| s.id).collect()
+    }
+
+    fn limit(&self, sessions: usize) {
+        self.service.set_session_limits(SessionLimits {
+            max_sessions: Some(sessions),
+            ..SessionLimits::default()
+        });
+    }
+
+    async fn assert_full(&mut self) {
+        match self.owner.create_workspace_on(private()).await {
+            Err(Error::Service(e)) if e.code == ErrorCode::OverBudget => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn assert_one_place_frees(&mut self) {
+        let options = private().wait_for_room(SOON);
+        self.owner.create_workspace_on(options).await.unwrap();
+        self.assert_full().await;
+    }
+}
+
+async fn read(wire: &mut BufReader<Stream>) -> Value {
+    let mut line = String::new();
+    wire.read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test]
+async fn protocol_3_ends_a_workspace_whose_reply_was_never_written() {
+    let mut env = start().await;
+    let mut wire = env.wire(PROTOCOL_VERSION).await;
+    // Protocol 3 answers one request at a time, so once nobody reads, the
+    // last workspace made is the one whose reply is stuck.
+    let stalled = tokio::spawn(async move {
+        for id in 1..=u64::MAX {
+            wire.get_mut()
+                .write_all(&request(id, create(None)))
+                .await
+                .unwrap();
+        }
+    });
+    let mut made = Vec::new();
+    let mut same = 0;
+    while same < 100 {
+        let now = env.sessions().await;
+        same = if now.is_empty() || now != made {
+            0
+        } else {
+            same + 1
+        };
+        made = now;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    env.limit(made.len());
+    env.assert_full().await;
+
+    stalled.abort();
+    assert!(stalled.await.unwrap_err().is_cancelled());
+    env.assert_one_place_frees().await;
+    let left = env.sessions().await;
+    let last = made.pop().unwrap();
+    assert!(!left.contains(&last), "{last} still runs");
+    assert!(made.iter().all(|id| left.contains(id)), "{left:?}");
+}
+
+/// Opens a protocol 4 connection whose client stopped reading, with a reply
+/// for `op` queued behind one that does not fit the socket.
+async fn stall_v4(env: &mut Env, op: Op) -> BufReader<Stream> {
+    let big = env.owner.create_workspace_on(private()).await.unwrap();
+    let mut agent = Client::connect(&env.socket, &big.token).await.unwrap();
+    for _ in 0..8 {
+        let url = format!("http://localhost/{}", "a".repeat(500_000));
+        agent.open_tab(Some(&url)).await.unwrap();
+    }
+    let mut wire = env.wire(v4::PROTOCOL_VERSION).await;
+    let list = Op::ListSessionTabs {
+        session: big.workspace,
+    };
+    wire.get_mut().write_all(&request(1, list)).await.unwrap();
+    // Its first byte: the write of the big reply is under way.
+    wire.get_mut().read_exact(&mut [0]).await.unwrap();
+    wire.get_mut().write_all(&request(2, op)).await.unwrap();
+    let started = Instant::now();
+    while env.sessions().await.len() < 2 {
+        assert!(started.elapsed() < SOON);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    wire
+}
+
+#[tokio::test]
+async fn protocol_4_ends_a_workspace_whose_reply_was_never_written() {
+    let mut env = start().await;
+    let wire = stall_v4(&mut env, create(None)).await;
+    env.limit(2);
+    env.assert_full().await;
+    drop(wire);
+    env.assert_one_place_frees().await;
+}
+
+#[tokio::test]
+async fn protocol_4_keeps_a_keyed_workspace_whose_reply_was_never_written() {
+    let mut env = start().await;
+    let wire = stall_v4(&mut env, create(Some("k"))).await;
+    let made = env.sessions().await;
+    drop(wire);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.sessions().await, made);
+}
+
+#[tokio::test]
+async fn a_workspace_whose_reply_was_written_stays() {
+    let mut env = start().await;
+    for protocol in [PROTOCOL_VERSION, v4::PROTOCOL_VERSION] {
+        let mut wire = env.wire(protocol).await;
+        wire.get_mut()
+            .write_all(&request(1, create(None)))
+            .await
+            .unwrap();
+        let reply = read(&mut wire).await;
+        assert!(reply.to_string().contains("token"), "{reply}");
+        drop(wire);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.sessions().await.len(), 2);
+}
