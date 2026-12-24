@@ -1071,7 +1071,10 @@ async fn popups_in_frames_are_the_windows_to_show() {
 async fn a_menu_pressed_in_a_busy_frame_opens_later() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
-    frame_popups::a_menu_pressed_in_a_busy_frame_opens_later(&context).await;
+    let first = frame_popups::a_menu_pressed_in_a_busy_frame_opens_later(&context).await;
+    // The press waits until the frame is armed: sent earlier, it can be handled
+    // before the arming.
+    assert!(matches!(first, Some(Popup::Select { .. })), "{first:?}");
 }
 
 /// What a dialog interrupts leaves a frame's menus as they were: an agent

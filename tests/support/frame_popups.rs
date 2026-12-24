@@ -227,8 +227,10 @@ pub async fn a_busy_frame_is_not_left_armed<C: Context>(context: &C) {
 }
 
 /// A press on a menu in a frame too busy to be armed opens no menu of the
-/// browser's own, which nobody sees and which takes every later press.
-pub async fn a_menu_pressed_in_a_busy_frame_opens_later<C: Context>(context: &C) {
+/// browser's own, which nobody sees and which takes every later press. Answers
+/// that press's popup: an engine may answer the menu once the frame is free, or
+/// give up on it.
+pub async fn a_menu_pressed_in_a_busy_frame_opens_later<C: Context>(context: &C) -> Option<Popup> {
     let port = serve().await;
     let url = format!("http://127.0.0.1:{port}/busy");
     let tab = context.open_tab(Some(&url)).await.unwrap();
@@ -253,9 +255,9 @@ pub async fn a_menu_pressed_in_a_busy_frame_opens_later<C: Context>(context: &C)
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let menu = [128.0, 198.0];
-    // An engine may answer the menu once the frame is free, or give up on it.
-    click(context, &tab, menu).await;
+    let first = click(context, &tab, menu).await;
     got(context, &tab, "Got menu kept").await;
     let opened = click(context, &tab, menu).await;
     assert!(matches!(opened, Some(Popup::Select { .. })), "{opened:?}");
+    first
 }
