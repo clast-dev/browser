@@ -15,8 +15,10 @@ const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// longer would hold back their next input.
 const QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long a page about to be left may take to answer before the script that
-/// keeps it busy is ended, and how long ending it may take.
+/// keeps it busy is ended.
 const PAGE_ANSWERS: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long ending that script may take.
+const SCRIPT_ENDS: std::time::Duration = std::time::Duration::from_secs(3);
 /// Why a document the server has sent does not show.
 const NO_WAY: &str = "; the server answered, but the page before is busy and does not give way: \
                       close the tab if it stays so";
@@ -235,7 +237,10 @@ async fn refused_document(
 /// which is stuck. Calls that need the page then fail at once.
 async fn blocked_by_page(engine: Arc<Shared>, tab: Arc<Tab>, revision: u64) -> bool {
     let same = || tab.revision.get() == revision;
-    while same() && tab.revision.opening() {
+    // Chromium can take a while to report that the document is on its way.
+    let mut opened = false;
+    while same() && (tab.revision.opening() || !opened) {
+        opened |= tab.revision.opening();
         // It tries for as long as a page usually takes to give way.
         let history = engine.history(&tab).await;
         if matches!(history, Err(EngineError::Engine(m)) if m.contains("Not attached")) {
@@ -272,7 +277,7 @@ impl Shared {
             }
             // A person can take the tab over at any time meanwhile.
             let may = || clast_browser_engine::may_start().is_ok();
-            let freed = page_script::free_renderer(self, tab, revision, PAGE_ANSWERS, may).await;
+            let freed = page_script::free_renderer(self, tab, revision, SCRIPT_ENDS, may).await;
             clast_browser_engine::may_start()?;
             Ok(freed)
         };

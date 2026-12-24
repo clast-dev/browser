@@ -446,6 +446,15 @@ impl Cdp {
             .is_some_and(|calls| calls.crashed.contains(session))
     }
 
+    /// What a call that needs `session`'s page fails with before it is sent.
+    pub fn page_gone(&self, session: &str) -> Result<(), CdpError> {
+        match lock(&self.pending).as_ref() {
+            Some(calls) if calls.crashed.contains(session) => Err(CdpError::crashed()),
+            Some(calls) if calls.stuck.contains(session) => Err(CdpError::stuck()),
+            _ => Ok(()),
+        }
+    }
+
     /// Fails the calls that wait for `session`'s renderer, and later ones at
     /// once, until the page shows another document or crashes. For a page
     /// stuck in a script while its next document waits to take its place:

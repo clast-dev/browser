@@ -6220,7 +6220,12 @@ impl Context for ChromiumContext {
                 "the browser refused the cookie: check its name, value, domain and prefix rules";
             return Ok(if set { Ok(listed) } else { Err(why.into()) });
         }
-        self.slot(tab, |_| ()).await?;
+        // Before the script is tried in a page of its own, which takes longer.
+        let gone = |s: &Slot| match s {
+            Slot::Live(t) => self.cdp.page_gone(&t.session),
+            Slot::Unloaded(_) => Ok(()),
+        };
+        self.slot(tab, gone).await?.map_err(engine)?;
         if let SetupChange::Add(SetupItem::Script(script)) = &change
             && let Some(why) = test_setup::refused(&self.cdp, script).await?
         {
