@@ -752,6 +752,10 @@ mod tests {
     async fn a_root_whose_frame_left_during_the_snapshot_is_stale() {
         const ASK: &str = "const ask = (path) => { const r = new XMLHttpRequest();\
             r.open('GET', path, false); r.send(); };";
+        // What a request ends with when the machine's network changes, and how
+        // a frame then shows for good. The page is opened again (#718).
+        const CHANGED: &str = "net::ERR_NETWORK_CHANGED";
+        const ERROR_PAGE: &str = "[frame=null]";
         let page = |path: &str| match path {
             "/" => {
                 "<iframe title=Moves src=/moves></iframe>\
@@ -807,15 +811,14 @@ mod tests {
                 loop {
                     let port = serve(page, what).await;
                     let url = format!("http://127.0.0.1:{port}/");
-                    // A request fails when the machine's network changes. Its
-                    // frame then keeps Chromium's error page, so the page is
-                    // opened again (#718).
+                    text.clear();
                     let tab = match context.open_tab(Some(&url)).await {
-                        Err(EngineError::NavigationFailed(_)) => continue,
+                        Err(EngineError::NavigationFailed(why)) if why.contains(CHANGED) => {
+                            continue;
+                        }
                         opened => opened.unwrap(),
                     };
-                    text.clear();
-                    while !text.contains("[frame=null]") {
+                    while !text.contains(ERROR_PAGE) {
                         text = context.snapshot(&tab).await.unwrap().text;
                         if missing(&text).is_empty() {
                             return tab;
