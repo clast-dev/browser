@@ -73,9 +73,7 @@ async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
                      })()</script>"
                 } else if head[..n].starts_with(b"GET /shown-loading") {
                     "<img src=/never><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible?' + Math.random()))()</script>"
-                } else if head[..n].starts_with(b"GET /shown")
-                    || head[..n].starts_with(b"GET /slow-shown")
-                {
+                } else if head[..n].starts_with(b"GET /shown") {
                     "<title>here</title><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible?' + Math.random()))()</script>"
                 } else {
                     "<title>here</title><h1>still</h1><a href=/ target=_blank rel=opener>open</a>"
@@ -547,22 +545,42 @@ async fn a_tab_that_recovered_stays_hidden_once_it_freezes() {
     kill_renderers(&chromium);
     crash_reported().await;
     past_the_crash(async || context.navigate(&tab, &url).await).await;
-    // Answered after 300 ms, so the tab freezes first.
-    let leave = "setTimeout(() => location = '/slow-shown', 100); 1";
+    // Asked for before the tab freezes, and answered while it does: the
+    // browser holds a page's freeze until the one it waits for is there.
+    let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let next = format!("http://{}/next", held.local_addr().unwrap());
+    let leave = format!("setTimeout(() => location = '{next}', 100); 1");
     let limit = Duration::from_secs(5);
-    context.run_page_script(&tab, leave, limit).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
-    assert_eq!(frozen, std::slice::from_ref(&tab));
+    context.run_page_script(&tab, &leave, limit).await.unwrap();
+    let asked = async {
+        loop {
+            let (mut stream, _) = held.accept().await.unwrap();
+            let mut head = [0; 4096];
+            let n = stream.read(&mut head).await.unwrap_or(0);
+            if head[..n].starts_with(b"GET /next") {
+                return stream;
+            }
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
+    let mut stream = asked.expect("the page does not leave");
     let seen = visible.load(Ordering::Relaxed);
+    let body = format!(
+        "<script>(document.onvisibilitychange = () => document.hidden ||
+             fetch('http://127.0.0.1:{port}/visible', {{ mode: 'no-cors' }}))()</script>"
+    );
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let answer = async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    };
+    let (frozen, ()) = tokio::join!(context.freeze_idle(Duration::ZERO), answer);
+    assert_eq!(frozen.unwrap(), std::slice::from_ref(&tab));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !context
-        .tab_info(&tab)
-        .await
-        .unwrap()
-        .url
-        .ends_with("/slow-shown")
-    {
+    while context.tab_info(&tab).await.unwrap().url != next {
         assert!(tokio::time::Instant::now() < deadline, "no other page");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
