@@ -733,13 +733,13 @@ async fn a_tab_whose_opener_closed_at_once_hides_its_password() {
     for _ in 0..200 {
         let tabs = agent.list_tabs().await.unwrap();
         assert!(tabs.iter().all(|t| !t.url.contains("hunter22")), "{tabs:?}");
-        if tabs.iter().any(|t| t.url == hidden) {
-            assert!(tabs.iter().all(|t| t.tab != tab), "{tabs:?}");
+        // The opener can still be there for a moment.
+        if tabs.iter().any(|t| t.url == hidden) && tabs.iter().all(|t| t.tab != tab) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("the tab never opened");
+    panic!("the opener never gave way to the tab");
 }
 
 #[tokio::test]

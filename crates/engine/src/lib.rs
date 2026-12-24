@@ -1234,8 +1234,9 @@ pub struct TraceSummary {
     /// never confirms the end.
     pub slow_end_ms: Option<f64>,
     /// What the password fields held of each tab there was during the trace,
-    /// for the service to hide in the rest: tabs can share a process.
-    pub passwords: Vec<SecretValue>,
+    /// for the service to hide in the rest: tabs can share a process. `None`
+    /// when that is not known.
+    pub passwords: Option<Vec<SecretValue>>,
 }
 
 pub const MAX_LONG_TASKS: usize = 10;

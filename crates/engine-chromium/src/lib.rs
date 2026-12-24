@@ -1076,6 +1076,22 @@ async fn trace_complete(
     }
 }
 
+/// A trace that starts on `tab`: dropped before it runs, also with its call, it
+/// takes back what [`Shared::traced`] keeps for it, if that `ends` with it.
+struct Starting<'a> {
+    shared: &'a Shared,
+    tab: &'a TabId,
+    ends: bool,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        if self.ends {
+            self.shared.traced_lock().remove(&self.tab.0);
+        }
+    }
+}
+
 /// Ends a trace nobody will read and closes its data stream.
 async fn discard_trace(cdp: Arc<Cdp>, session: String) {
     let mut events = cdp.subscribe();
@@ -3024,13 +3040,14 @@ impl Shared {
         let out = out.to_owned();
         tokio::task::spawn_blocking(move || {
             let (kept, mut summary) = trace::process(&raw).map_err(EngineError::Engine)?;
-            let tabs = traced.into_iter().flatten();
-            let values: std::collections::BTreeSet<_> =
-                tabs.flat_map(|tab| tab.read().values()).collect();
-            summary.passwords = values
-                .into_iter()
-                .map(clast_browser_engine::SecretValue)
-                .collect();
+            summary.passwords = traced.map(|tabs| {
+                let values = tabs.iter().flat_map(|tab| tab.read().values());
+                let values: std::collections::BTreeSet<_> = values.collect();
+                values
+                    .into_iter()
+                    .map(clast_browser_engine::SecretValue)
+                    .collect()
+            });
             summary.slow_end_ms = (took >= TRACE_END_WAIT).then_some(took.as_secs_f64() * 1000.0);
             write_private(&out, kept.as_bytes())
                 .map_err(|e| EngineError::Engine(format!("trace file {}: {e}", out.display())))?;
@@ -7217,8 +7234,12 @@ impl Context for ChromiumContext {
             .map_err(|_| EngineError::Busy("a trace call is in progress on this tab".into()))?;
         // Before the trace starts: a tab can close, or this call be dropped,
         // before the reply. One that runs on this tab keeps its own.
-        let first = !tab.tracing.load(Ordering::Relaxed);
-        if first {
+        let mut starting = Starting {
+            shared: self,
+            tab: &tab.id,
+            ends: !tab.tracing.load(Ordering::Relaxed),
+        };
+        if starting.ends {
             let tabs = self.tabs.lock().await;
             let logs = tabs.values().map(|slot| match slot {
                 Slot::Live(t) => held(&t.log),
@@ -7232,11 +7253,7 @@ impl Context for ChromiumContext {
         // data stream released. The late reply comes on the reader thread.
         let (cdp, session) = (self.cdp.clone(), tab.session.clone());
         let runtime = tokio::runtime::Handle::current();
-        let (this, id) = (Arc::downgrade(&self.0), tab.id.0.clone());
         let end_late: cdp::Late = Box::new(move |_| {
-            if let Some(this) = this.upgrade() {
-                this.traced_lock().remove(&id);
-            }
             runtime.spawn(discard_trace(cdp, session));
         });
         // Streamed through `IO.read` at the end instead of as events, which
@@ -7258,9 +7275,6 @@ impl Context for ChromiumContext {
             )
             .await
             .map_err(engine);
-        if first && started.is_err() {
-            self.traced_lock().remove(&tab.id.0);
-        }
         started.map_err(|e| match e {
             // Chromium runs one trace in the whole browser.
             EngineError::Engine(m) if m.contains("already been started") => EngineError::Busy(
@@ -7268,6 +7282,7 @@ impl Context for ChromiumContext {
             ),
             e => e,
         })?;
+        starting.ends = false;
         tab.tracing.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -10859,6 +10874,9 @@ mod tests {
                 .as_mut()
                 .poll(&mut std::task::Context::from_waker(waker));
             if polled.is_pending() {
+                assert!(context.traced_lock().contains_key(&a.0));
+                drop(start);
+                assert!(context.traced_lock().is_empty(), "it keeps nothing");
                 break;
             }
             // Answered at once under load: a plain start; stop it, try again.
@@ -10877,8 +10895,14 @@ mod tests {
                 Err(e) => panic!("the dropped start's trace never ended: {e}"),
             }
         }
-        let traced: Vec<_> = context.traced_lock().keys().cloned().collect();
-        assert_eq!(traced, [b.0], "what the dropped one kept is gone too");
+        let file = out.path().join("b.json");
+        let summary = context.trace_stop(&b, &file).await.unwrap();
+        assert_eq!(summary.passwords.map(|held| held.len()), Some(0));
+        // One whose start did not record it says that it does not know.
+        context.trace_start(&b).await.unwrap();
+        context.traced_lock().clear();
+        let summary = context.trace_stop(&b, &file).await.unwrap();
+        assert!(summary.passwords.is_none());
     }
 
     /// A context created after its call was dropped is disposed, not left

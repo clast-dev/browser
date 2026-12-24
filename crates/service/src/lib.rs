@@ -5608,9 +5608,12 @@ impl Service {
                     Ok(summary)
                 })
                 .await?;
-                let known = hides.then(|| {
-                    let passwords: Vec<_> = summary.passwords.iter().map(|p| p.0.clone()).collect();
-                    entry.events.tab_secrets.known(&client, &passwords)
+                let known = hides.then(|| match &summary.passwords {
+                    Some(held) => {
+                        let held: Vec<_> = held.iter().map(|p| p.0.clone()).collect();
+                        entry.events.tab_secrets.known(&client, &held)
+                    }
+                    None => Some(secrets::Redactor::everything()),
                 });
                 let mut trace = self.trace_summary(summary, &file);
                 if let Some(known) = known.flatten() {
