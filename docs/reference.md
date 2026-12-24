@@ -682,7 +682,7 @@ Each MCP server process uses one workspace. Without a configured token, it
 asks to join the visible shell on its first browser tool call. If no shell
 is connected or the person denies the request, MCP creates its own headless
 workspace with `<state dir>/owner-token`. Its tools are `open`, `navigate`,
-`snapshot`, `inspect`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `pointer`, `fill`, `select_option`, `paste`, `screenshot` (viewport, full page
+`snapshot`, `inspect`, `accessibility`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `pointer`, `fill`, `select_option`, `paste`, `screenshot` (viewport, full page
 or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
@@ -1220,6 +1220,63 @@ replies about traffic. In addition:
 
 On WebKit, a password that is no longer in a password field is not known, so a
 copy the page keeps elsewhere shows.
+
+### Accessibility check
+
+`accessibility` (SDK, feature `inspect`: `Client::inspect().accessibility`, CLI:
+`clast-browser accessibility TAB [--json]`, protocol `check_accessibility`) looks for
+elements without an accessible name, on the page and in its frames. It only
+reads. Chromium only: other engines answer `unsupported`, and a hosted
+workspace does too.
+
+```text
+complete: 2 problems in 14 elements checked
+- image_alt: image [ref=e7]: the image has no alternative text; add alt, or alt="" if it is decorative (WCAG 1.1.1)
+- field_label: textbox [ref=e9] in a frame: the field has no label; add a <label> or aria-label (WCAG 1.3.1, 4.1.2)
+```
+
+| Rule | Finds |
+| --- | --- |
+| `document_title` | A page with an empty title |
+| `image_alt` | An image without alternative text. `alt=""` marks a decorative one and passes. An `<svg>` counts only with a `role`. An image in a button, tab, switch, checkbox or the like counts towards that control's name instead, unless it can take the focus itself. |
+| `button_name`, `link_name` | A button, `<summary>` or link without a name |
+| `field_label` | A text, date, time or color input, dropdown, list, checkbox, radio button, switch or slider without a label. A `placeholder` or `title` passes. |
+| `item_name` | A tab, menu item, tree item, progress bar or meter without a name |
+| `frame_title` | A frame without a name |
+
+- **Element**: a finding's `ref` works like one from a snapshot. Pass it to
+  `inspect` for the HTML and selectors, or to `screenshot` for one outside a
+  frame. `document_title` is about the page and has none.
+- **Complete or not**: `complete` is false when a part could not be read, and
+  `skipped` names it: a frame that did not load, did not answer in time, shows a
+  PDF or has a role such as `img` (`frame_unread`), a `<canvas>` (`canvas`), or an
+  `<object>` or `<embed>` (`embedded`). "No findings" says something only with
+  `complete`. A page that does not answer at all is an error, not a report. So is
+  one with a frame whose script never ends, which stops the page around it too.
+- **Counts**: `checked` is how many elements a rule applied to. A report holds at
+  most 100 findings and 100 skipped parts. `findings_omitted` and
+  `skipped_omitted` count the rest and are left out when zero. A complete report
+  can have omitted findings.
+- **Page text**: a report quotes nothing from the page: no text, attribute, form
+  value or address.
+- The CLI exits 0 when it got a report, also with findings or an incomplete one.
+  In a script, read `complete` and `findings` from `--json`.
+
+The rules see the page as it is now, so wait for it to load and open menus and
+dialogs first. These pass or are not looked at:
+
+- content hidden from screen readers: inside `aria-hidden` or `inert`, or behind
+  an open modal dialog
+- what the browser names itself: a file input without a label is "Choose File",
+  and an image button without `alt` is "Submit"
+- an image with `alt=""` that can take the focus
+- a `contenteditable` element without a role, and a frame with the role `none` or
+  `presentation`
+
+A clean report does not mean that a page is accessible. Check by hand whether
+names, alternative texts and error messages make sense, color contrast, zoom and
+reflow, use with the keyboard and focus order, headings and landmarks, the
+page's language, captions, motion, and the page with a screen reader.
 
 The Rust SDK exposes `back`, `forward`, `reload` and `stop`. Use a second
 connection to stop an in-flight load. `tab_info` reports whether back and
@@ -3032,7 +3089,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | Tab grant operations | Result |
 | --- | --- |
 | `list_tabs`, `subscribe` | Lists and streams only the shared tab and its descendants. |
-| `tab_info`, `snapshot`, `inspect`, `screenshot`, `picked_anchor`, `lookup_anchor` | Allowed on those tabs, subject to engine capabilities. Recording clips is host-only. |
+| `tab_info`, `snapshot`, `inspect`, `check_accessibility`, `screenshot`, `picked_anchor`, `lookup_anchor` | Allowed on those tabs, subject to engine capabilities. Recording clips is host-only. |
 | `close_tab`, `navigate`, `set_viewport`, `emulate_media`, `back`, `forward`, `reload`, `stop` | Allowed on those tabs. Closing the shared tab disconnects its grant. |
 | `click`, `type`, `press`, `fill`, `select_option`, `paste`, `upload`, `pointer`, `answer_dialog`, `key_down`, `key_up` | Allowed on those tabs, subject to the normal controls and capabilities. |
 | `upload_start`, `upload_chunk`, `upload_discard` | Stage or discard an upload on the caller's connection. |
