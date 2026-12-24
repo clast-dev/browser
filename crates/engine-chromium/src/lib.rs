@@ -1222,13 +1222,14 @@ struct Recorder {
     pictured: Arc<tokio::sync::Notify>,
 }
 
-fn held_passwords(log: &std::sync::Mutex<evidence::Log>) -> Vec<String> {
+fn held_passwords(log: &std::sync::Mutex<evidence::Log>) -> passwords::Passwords {
     let passwords = log
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .passwords
         .clone();
-    passwords.lock().unwrap_or_else(|e| e.into_inner()).values()
+    let held = passwords.lock().unwrap_or_else(|e| e.into_inner());
+    held.clone()
 }
 
 fn lock_held(tab: &Tab) -> std::sync::MutexGuard<'_, Vec<HeldKey>> {
@@ -3955,7 +3956,7 @@ impl Shared {
         if !show_revealed_passwords {
             // Read after the documents: a value the page copied was reported
             // before it.
-            let held = held_passwords(&tab.log);
+            let held = held_passwords(&tab.log).values();
             values = snapshot::redact_copied_password_values(&mut documents, &held);
         }
         let mut hidden = false;
@@ -5360,8 +5361,9 @@ impl Context for ChromiumContext {
         let mut media = Vec::new();
         let mut setups = Vec::new();
         let mut request_rules = Vec::new();
+        let mut passwords = Vec::new();
         for (id, info) in listed {
-            let (next_ref, viewport, overrides, setup, rules) = match registry.get(&id.0) {
+            let (next_ref, viewport, overrides, setup, rules, log) = match registry.get(&id.0) {
                 Some(Slot::Unloaded(p)) => {
                     if let Some((origin, items)) = &p.session_storage {
                         session_storage.push((id.clone(), origin.clone(), items.clone()));
@@ -5373,6 +5375,7 @@ impl Context for ChromiumContext {
                         p.media,
                         setup,
                         lock_rules(&p.rules).clone(),
+                        &p.log,
                     )
                 }
                 Some(Slot::Live(t)) => {
@@ -5381,7 +5384,7 @@ impl Context for ChromiumContext {
                     let overrides = *t.media.lock().unwrap_or_else(|e| e.into_inner());
                     let setup = t.revision.setup().setup.clone();
                     let rules = t.revision.rules().clone();
-                    (next_ref, viewport, overrides, setup, rules)
+                    (next_ref, viewport, overrides, setup, rules, &t.log)
                 }
                 None => continue,
             };
@@ -5395,6 +5398,7 @@ impl Context for ChromiumContext {
             setups.push((id.clone(), setup));
             // Also when it has none now: ids count on.
             request_rules.push((id.clone(), rules));
+            passwords.push((id.clone(), held_passwords(log)));
             tabs.push((id, info, next_ref));
         }
         drop(registry);
@@ -5407,6 +5411,7 @@ impl Context for ChromiumContext {
             certificate_hosts: self.certificates.hosts(),
             setup: setups,
             request_rules,
+            passwords,
             next_tab: self.next_tab.load(Ordering::Relaxed),
             site_data,
         })
@@ -5434,6 +5439,7 @@ impl Context for ChromiumContext {
         let mut media: HashMap<_, _> = carried.media.into_iter().collect();
         let mut setups: HashMap<_, _> = carried.setup.into_iter().collect();
         let mut rules: HashMap<_, _> = carried.request_rules.into_iter().collect();
+        let mut passwords: HashMap<_, _> = carried.passwords.into_iter().collect();
         // Ids are never reused, closed tabs' included.
         self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
         for (id, info, next_ref) in carried.tabs {
@@ -5442,6 +5448,8 @@ impl Context for ChromiumContext {
             let setup = test_setup::Active::new(setups.remove(&id).unwrap_or_default());
             let rules = rules.remove(&id).unwrap_or_default();
             let session_storage = session_storage.remove(&id);
+            let mut log = evidence::Log::default();
+            log.passwords = Arc::new(passwords.remove(&id).unwrap_or_default().into());
             self.next_tab
                 .fetch_max(tab_number(&id.0).saturating_add(1), Ordering::Relaxed);
             if let Some(opener) = info.opener.clone() {
@@ -5458,7 +5466,7 @@ impl Context for ChromiumContext {
                     next: next_ref,
                     ..Refs::default()
                 },
-                log: Arc::default(),
+                log: Arc::new(log.into()),
                 restoring: Arc::default(),
                 restoring_page: Weak::new(),
                 loading: Arc::default(),
@@ -7040,7 +7048,7 @@ impl Context for ChromiumContext {
     }
 
     async fn typed_passwords(&self, tab: &TabId) -> Result<Vec<String>> {
-        Ok(held_passwords(&*self.log(tab).await?))
+        Ok(held_passwords(&*self.log(tab).await?).values())
     }
 
     async fn trace_start(&self, tab: &TabId) -> Result<()> {
