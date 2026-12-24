@@ -535,3 +535,9 @@ async fn a_busy_frame_is_not_left_armed() {
     let (_chromium, context, _) = open().await;
     frame_popups::a_busy_frame_is_not_left_armed(&context).await;
 }
+
+#[tokio::test]
+async fn a_menu_pressed_in_a_busy_frame_opens_later() {
+    let (_chromium, context, _) = open().await;
+    frame_popups::a_menu_pressed_in_a_busy_frame_opens_later(&context).await;
+}

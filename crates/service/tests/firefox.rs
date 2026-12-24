@@ -1320,6 +1320,15 @@ async fn a_history_button_takes_a_firefox_tab_only_when_it_leads_somewhere() {
     let refused = agent.navigate(&tab, &second).await.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
     person.browser().drive_end(session, &tab).await.unwrap();
-    let page = agent.snapshot(&tab).await.unwrap().content.text;
-    assert!(page.contains("Count: 0"), "{page}");
+    // The step back is answered before the page is there, and a snapshot
+    // taken as it arrives is refused.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let page = agent.snapshot(&tab).await.map(|page| page.content.text);
+        if page.as_ref().is_ok_and(|text| text.contains("Count: 0")) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{page:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

@@ -374,7 +374,8 @@ fn sweep_profiles(dir: &Path) {
 /// a page opens a tab only from a click or key press, one per input
 /// (`dom.block_multiple_popups`, on by default). Every popup is a tab, one
 /// that asks for a size too, and opens behind its opener, which keeps the
-/// focus, so the agent's next key press reaches it.
+/// focus, so the agent's next key press reaches it. The bar that tells of a
+/// refused one, which nobody sees, would take its height from the page.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -386,6 +387,7 @@ user_pref("browser.sessionhistory.max_total_viewers", 0);
 user_pref("remote.events.async.mouse.enabled", true);
 user_pref("remote.events.async.wheel.enabled", true);
 user_pref("dom.disable_open_during_load", true);
+user_pref("privacy.popups.showBrowserMessage", false);
 user_pref("browser.link.open_newwindow.restriction", 0);
 user_pref("browser.tabs.loadDivertedInBackground", true);
 "#;
