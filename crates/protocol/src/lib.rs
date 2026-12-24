@@ -5164,8 +5164,10 @@ pub struct Recording {
 }
 
 /// A performance trace, in milliseconds from its start; load timings count
-/// from the main frame's last navigation in the trace and are absent when
-/// there was none. URLs and function names are page-controlled.
+/// from the main frame's last navigation in the trace. They are absent when
+/// there was none, and when the trace ended while the next page was still
+/// arriving in a process of its own. URLs and function names are
+/// page-controlled.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TraceSummary {
     pub duration_ms: f64,
