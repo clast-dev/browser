@@ -8,6 +8,7 @@ use clast_browser_engine::{
 use clast_browser_sdk::host::{
     DialogKind, HostBriefRequest, HostConsoleMessage, HostDialog, HostEvent, HostRequestDetails,
     HostRequestStep, HostResponseBody, HostResult, HostSender, HostSentBody, HostTrafficPoint,
+    MarkerTarget,
 };
 use clast_browser_sdk::{ErrorBody, ErrorCode, Initiator, Level, NetworkRequest, SecretValue};
 
@@ -114,6 +115,16 @@ pub(crate) fn brief_traffic(brief: BriefTraffic, earlier: u64) -> HostResult {
         dropped: brief.dropped + earlier,
         missed_events: brief.missed_events,
     }
+}
+
+pub(crate) fn engine_markers(markers: &[MarkerTarget]) -> Vec<clast_browser_engine::MarkerTarget> {
+    let target = |marker: &MarkerTarget| clast_browser_engine::MarkerTarget {
+        note: marker.note.clone(),
+        r#ref: marker.r#ref.clone(),
+        outline: marker.outline,
+        reveal: marker.reveal,
+    };
+    markers.iter().map(target).collect()
 }
 
 pub(crate) fn console_message(message: ConsoleMessage) -> HostConsoleMessage {

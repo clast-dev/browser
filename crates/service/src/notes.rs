@@ -40,6 +40,7 @@ pub(crate) struct Element {
     count: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct Anchor {
     /// The semantic path, when the snapshot named this element.
     pub(crate) element: Option<Element>,
@@ -49,9 +50,33 @@ pub(crate) struct Anchor {
     url: String,
     pinned_revision: u64,
     pinned_ref: String,
+    /// The engine forgot the pinned ref, as when the person hands the tab
+    /// back.
+    forgotten: bool,
 }
 
 impl Anchor {
+    /// The pinned ref, if the element has no other name in `snapshot`'s
+    /// document.
+    fn picked_ref(&self, snapshot: &clast_browser_engine::PageSnapshot) -> Option<&str> {
+        (self.element.is_none() && snapshot.revision == self.pinned_revision)
+            .then_some(self.pinned_ref.as_str())
+    }
+
+    /// Asks the engine whether it still has the pinned ref, for
+    /// [`Self::dom_at`].
+    pub(crate) async fn check_ref(
+        &mut self,
+        ws: &impl clast_browser_engine::Context,
+        tab: &clast_browser_engine::TabId,
+        snapshot: &clast_browser_engine::PageSnapshot,
+    ) {
+        if let Some(r) = self.picked_ref(snapshot) {
+            let kept = ws.has_picked_ref(tab, r, snapshot.revision).await;
+            self.forgotten = !matches!(kept, Ok(true));
+        }
+    }
+
     pub(crate) fn url(&self) -> &str {
         &self.url
     }
@@ -66,14 +91,12 @@ impl Anchor {
     /// neither its semantic path nor its pinned ref can name it there. Only
     /// on the note's own origin: another site's lookalike is not it.
     pub(crate) fn dom_at(&self, snapshot: &clast_browser_engine::PageSnapshot) -> Option<&str> {
-        if self.element.is_some()
-            || snapshot.revision == self.pinned_revision
-            || crate::origin(&self.url) == "unknown"
-            || crate::origin(&snapshot.url) != crate::origin(&self.url)
-        {
-            return None;
-        }
-        self.dom.as_deref()
+        let origin = crate::origin(&self.url);
+        let looked_for = match snapshot.revision == self.pinned_revision {
+            true => self.forgotten,
+            false => origin != "unknown" && crate::origin(&snapshot.url) == origin,
+        };
+        (self.element.is_none() && looked_for).then_some(self.dom.as_deref()?)
     }
 
     fn pinned_at(&self, revision: u64) -> Option<String> {
@@ -147,6 +170,23 @@ impl Png {
     }
 }
 
+/// Which tab grants a note was sent to.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Sent {
+    /// When the person last sent it to every agent that has the tab, by
+    /// [`Notes::sends`]; 0 if they never did.
+    at: u64,
+    /// The claim whose code it last went with, by the same count.
+    with: Option<u64>,
+}
+
+impl Sent {
+    /// Whether it went to the grant that has what was sent after `sends`.
+    pub(crate) fn reaches(self, sends: u64) -> bool {
+        self.at > sends || self.with == Some(sends)
+    }
+}
+
 struct Entry {
     note: Note,
     /// The engine's id of the note's tab.
@@ -155,8 +195,7 @@ struct Entry {
     dom: Option<String>,
     pinned: Option<std::sync::Arc<Png>>,
     host_draft: bool,
-    /// When the person last sent it, by [`Notes::sends`]; 0 for a draft.
-    sent: u64,
+    sent: Sent,
     /// One slot per round, including the current one. Reopening never
     /// duplicates the previous PNG, even when its answer stays visible.
     captures: Vec<Option<Png>>,
@@ -246,6 +285,7 @@ impl Entry {
             url: self.note.url.clone(),
             pinned_revision: self.note.revision,
             pinned_ref: self.note.r#ref.clone(),
+            forgotten: false,
         }
     }
 
@@ -338,7 +378,7 @@ impl Notes {
             dom,
             pinned,
             host_draft,
-            sent: 0,
+            sent: Sent::default(),
             captures: vec![None],
             version: 0,
             legacy_readers: Default::default(),
@@ -394,18 +434,23 @@ impl Notes {
     /// them.
     pub(crate) fn send(&mut self, epoch: u32, tab: Option<&str>, host: bool) -> Vec<Note> {
         self.at(epoch);
-        self.open_drafts(|e| (host || !e.host_draft) && tab.is_none_or(|tab| e.note.tab == tab))
+        let which = |e: &Entry| (host || !e.host_draft) && tab.is_none_or(|tab| e.note.tab == tab);
+        self.sends += 1;
+        let sent = Sent {
+            at: self.sends,
+            with: None,
+        };
+        self.open_drafts(sent, which)
     }
 
-    fn open_drafts(&mut self, which: impl Fn(&Entry) -> bool) -> Vec<Note> {
-        self.sends += 1;
+    fn open_drafts(&mut self, sent: Sent, which: impl Fn(&Entry) -> bool) -> Vec<Note> {
         self.items
             .iter_mut()
             .filter(|e| e.note.status == NoteStatus::Draft && which(e))
             .map(|e| {
                 e.note.status = NoteStatus::Open;
                 e.host_draft = false;
-                e.sent = self.sends;
+                e.sent = sent;
                 e.advance_request();
                 e.note.clone()
             })
@@ -428,29 +473,37 @@ impl Notes {
         handover
     }
 
-    /// Sends the drafts of `handover`, and its waiting notes again to the
-    /// claimant alone. Returns how much was sent before, for
-    /// [`Self::sent_on`], and the drafts it opened. A note of an older
-    /// browser context, or one that moved on since, stays as it is.
+    /// Sends the drafts of `handover`, and its waiting notes again, to the
+    /// claimant and to no other agent that has the tab. Returns how much was
+    /// sent before, for [`Self::sent_on`], and the drafts it opened. A note of
+    /// an older browser context, or one that moved on since, stays as it is.
     pub(crate) fn hand_over(&mut self, handover: &Handover) -> (u64, Vec<Note>) {
         let before = self.sends;
+        // Each claim has a number of its own.
+        self.sends += 1;
         if self.epoch != handover.epoch {
             return (before, Vec::new());
         }
-        let opened = self.open_drafts(|e| handover.notes.contains(&e.note.note));
+        let named = |e: &Entry| handover.notes.contains(&e.note.note);
+        let sent = Sent {
+            at: 0,
+            with: Some(before),
+        };
+        let opened = self.open_drafts(sent, named);
         for e in &mut self.items {
-            if e.note.status == NoteStatus::Open && handover.notes.contains(&e.note.note) {
-                e.sent = self.sends;
+            if e.note.status == NoteStatus::Open && named(e) {
+                e.sent.with = Some(before);
             }
         }
         (before, opened)
     }
 
-    /// The client tab of note `id`, if the person sent it after `sends`.
+    /// The client tab of note `id`, if it [reaches](Sent::reaches) the grant
+    /// that has what was sent after `sends`.
     pub(crate) fn sent_on(&self, id: &str, sends: u64) -> Option<&str> {
         self.items
             .iter()
-            .find(|e| e.note.note == id && e.sent > sends)
+            .find(|e| e.note.note == id && e.sent.reaches(sends))
             .map(|e| e.note.tab.as_str())
     }
 
@@ -460,7 +513,7 @@ impl Notes {
         epoch: u32,
         drafts: bool,
         host: bool,
-        reaches: impl Fn(&str, u64) -> bool,
+        reaches: impl Fn(&str, Sent) -> bool,
     ) -> Vec<Note> {
         self.at(epoch);
         self.items
@@ -475,12 +528,12 @@ impl Notes {
     /// Old readers have no way to detect a later edit. Lock before returning
     /// the text, under the same mutex as the list snapshot.
     /// `reaches` tells which notes the reader gets, by their client tab and
-    /// when they were sent ([`Entry::sent`]).
+    /// whom they were sent to.
     pub(crate) fn deliver_legacy(
         &mut self,
         epoch: u32,
         conn: u64,
-        reaches: impl Fn(&str, u64) -> bool,
+        reaches: impl Fn(&str, Sent) -> bool,
     ) -> Vec<String> {
         self.at(epoch);
         self.items
@@ -539,10 +592,14 @@ impl Notes {
         Ok((note, publish))
     }
 
-    /// The person sent note `id` once more, by an edit, a reply or a reopen.
+    /// The person sent note `id` once more, by an edit, a reply or a reopen:
+    /// to those it went to.
     fn sent_again(&mut self, epoch: u32, id: &str) -> Result<(), ErrorBody> {
         let sends = self.sends + 1;
-        self.entry(epoch, id)?.sent = sends;
+        let sent = &mut self.entry(epoch, id)?.sent;
+        if sent.at > 0 {
+            sent.at = sends;
+        }
         self.sends = sends;
         Ok(())
     }
@@ -1009,6 +1066,7 @@ mod tests {
             url: "http://a/".into(),
             pinned_revision: 2,
             pinned_ref: "e1".into(),
+            forgotten: false,
         };
         let swapped = clast_browser_engine::PageSnapshot {
             text: "- button \"Save\" [ref=e2]\n- button \"Archive\" [ref=e1]\n".into(),
@@ -1033,6 +1091,7 @@ mod tests {
             url: "http://a/".into(),
             pinned_revision: 2,
             pinned_ref: "e2".into(),
+            forgotten: false,
         };
         let swapped = clast_browser_engine::PageSnapshot {
             text: PAGE
@@ -1119,6 +1178,7 @@ mod tests {
             url: "http://a/x".into(),
             pinned_revision: 2,
             pinned_ref: "e4".into(),
+            forgotten: false,
         };
         let page = |revision| at("http://a/x", revision);
         assert_eq!(
@@ -1127,6 +1187,15 @@ mod tests {
             "the pinned ref still names it"
         );
         assert_eq!(anchor.dom_at(&page(3)), Some("{}"));
+        let forgotten = Anchor {
+            element: None,
+            dom: Some("{}".into()),
+            url: "http://a/x".into(),
+            pinned_ref: "e4".into(),
+            pinned_revision: 2,
+            forgotten: true,
+        };
+        assert_eq!(forgotten.dom_at(&page(2)), Some("{}"));
         assert_eq!(anchor.dom_at(&at("http://b/x", 3)), None, "another site");
         let semantic = Anchor {
             element: locate(PAGE, "e2"),
@@ -1154,6 +1223,7 @@ mod tests {
             url: "http://a/settings?tab=projects".into(),
             pinned_revision: 1,
             pinned_ref: "e2".into(),
+            forgotten: false,
         };
         let targets = [("n1".to_owned(), anchor)];
         let other = markers(&snapshot("http://a/backlog/ME-1"), &targets);
@@ -1262,6 +1332,41 @@ mod tests {
         );
         let err = notes.image(0, &n.note, NoteImage::Pinned).unwrap_err();
         assert_eq!(err.code, ErrorCode::NoteState);
+    }
+
+    #[test]
+    fn a_code_hands_notes_to_its_claimant_alone() {
+        let mut notes = Notes::default();
+        let listed = |notes: &mut Notes, claim: u64| {
+            let listed = notes.list(0, false, false, |_, sent| sent.reaches(claim));
+            listed.into_iter().map(|n| n.note).collect::<Vec<_>>()
+        };
+        let sent = draft(&mut notes, 0).note;
+        notes.send(0, None, true);
+        // This one also has the tab, and claims after that.
+        let (other, _) = notes.hand_over(&Handover::default());
+        let private = draft(&mut notes, 0).note;
+        let handover = notes.handover("t1");
+        assert_eq!(handover.drafts, 1);
+        let (claimant, opened) = notes.hand_over(&handover);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(listed(&mut notes, claimant), [&*sent, &*private]);
+        assert!(listed(&mut notes, other).is_empty());
+
+        // An edit goes to those the note went to.
+        let revision = opened[0].request_revision.unwrap();
+        notes
+            .edit(0, &private, revision, "larger".into(), true)
+            .unwrap();
+        assert!(notes.sent_on(&private, claimant).is_some());
+        assert!(notes.sent_on(&private, other).is_none());
+
+        // The next claim takes the place of the last.
+        let (next, _) = notes.hand_over(&notes.handover("t1"));
+        assert_eq!(listed(&mut notes, next), [&*sent, &*private]);
+        assert!(listed(&mut notes, claimant).is_empty());
+        // Even one with no notes shares no number with another.
+        assert_ne!(notes.hand_over(&Handover::default()).0, next);
     }
 
     /// The person's app gets the notes as they are kept.

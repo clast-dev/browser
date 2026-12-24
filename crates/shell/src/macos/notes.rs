@@ -136,12 +136,18 @@ impl Handover {
                 .iter()
                 .any(|note| note.note == edit.note && note.status == NoteStatus::Draft)
         });
+        // Otherwise a watched agent's tab.
         let own = shell.watched_notes().is_none();
+        let personal = shell.personal_tab().filter(|_| !own);
+        let agent = match personal {
+            Some(tab) => shell.personal.access(tab).is_some(),
+            None => !own || tab.is_none_or(|tab| shell.has_note_agent(tab)),
+        };
         Self {
             tab: tab.cloned(),
             conn: shell.share_conn(),
-            agent: !own || tab.is_none_or(|tab| shell.has_note_agent(tab)),
-            shareable: own,
+            agent,
+            shareable: own || personal.is_some(),
             drafts: count(NoteStatus::Draft),
             waiting: count(NoteStatus::Open),
             ready: shell.can_act() && !editing,
@@ -289,8 +295,8 @@ impl Shell {
         let picking = picker.is_some();
         let (picker_label, tooltip) = if picking {
             ("Cancel pick", "Cancel pick (Escape)")
-        } else if self.watching.as_ref().is_some_and(|watch| watch.driving) {
-            ("Annotate", "Hand back control before annotating")
+        } else if let Some(why) = self.annotate_blocked() {
+            ("Annotate", why)
         } else {
             ("Annotate", "Annotate")
         };
@@ -304,10 +310,9 @@ impl Shell {
                 !self.can_act()
                     || self.recording.recording_local()
                     || active.is_none()
+                    || self.annotate_blocked().is_some()
                     || self.watching.as_ref().is_some_and(|watch| {
-                        watch.driving
-                            || !self.recording.status().is_empty()
-                            || (watch.notes.arming() && !picking)
+                        !self.recording.status().is_empty() || (watch.notes.arming() && !picking)
                     })
                     || matches!(picker, Some(PickerState::Cancelling)),
             )
@@ -526,7 +531,10 @@ impl Shell {
         };
         match way {
             HandoverWay::Send => drop(self.act_on_notes(NotesAction::Send(tab), cx)),
-            HandoverWay::Copy => self.send_share(ShareCommand::Copy { tab, notes: true }, cx),
+            HandoverWay::Copy => match self.personal_tab().cloned() {
+                Some(tab) => self.copy_personal(tab, true, cx),
+                None => self.send_share(ShareCommand::Copy { tab, notes: true }, cx),
+            },
         }
     }
 

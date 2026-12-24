@@ -43,33 +43,40 @@ The tab's viewport is the page area in points, at the display's pixels per
 point. Both follow when you resize the window or move it to another display,
 once no mouse button is down. Frames are at most 3840 pixels on their longer
 side, so a larger page area is scaled up from that.
-WebKit sign-ins, saved login tools, notes and the Web Inspector stay with
-WebKit. Use **Back to WebKit** to leave a Chromium tab running. Close it
-with ⌘W. Personal Chromium tabs dismiss JavaScript dialogs automatically. A
+You can **Annotate** a page as in a WebKit tab. WebKit sign-ins, saved login
+tools and the Web Inspector stay with WebKit. Use **Back to WebKit** to leave a
+Chromium tab running. Close it with ⌘W. Personal Chromium tabs dismiss JavaScript dialogs automatically. A
 confirmation or prompt gets Cancel, so sites that require OK may need WebKit.
 
 ### When the service reaches a personal tab
 
 The service knows none of these tabs until you right-click one in the
-sidebar and choose **Copy for Agent**. The window then opens a workspace for
-that tab alone and passes the service's calls on to the Chromium it already
-runs. The page does not reload or move, and it keeps its size, its form
-input and its sign-ins.
+sidebar and choose **Copy for Agent**, or **Annotate** its page. The window then
+opens a workspace for such tabs alone and passes the service's calls on to the
+Chromium it already runs. The page does not reload or move, and it keeps its
+size, its form input and its sign-ins.
 
+- Annotating gives no agent access. Your notes stay on this Mac until you
+  choose **Send** while an agent has the tab, or hand the tab over with **Copy
+  for Agent** in the Notes panel. **Send** reaches every agent that has the
+  tab, a code only the agent that claims it. A closed tab's notes move to **Other tabs**.
+  All go once the last tab that you shared or annotated closes, or the app or
+  the service quits.
 - The agent that claims the code reaches this tab and the tabs its pages
   open from then on. Agents that joined the window do not see it.
-- The workspace ends, and the service forgets the tab, on **Stop Sharing**,
-  when the tab closes, when nobody claims the code in time, and when the app
-  or the service quits.
+- An agent loses the tab on **Stop Sharing**, when the tab closes, and when the
+  app or the service quits. An unclaimed code runs out after ten minutes. The
+  service then forgets the tab, unless it has notes.
 - While an agent has the tab, the line above the page says so, and it answers
   the page's dialogs. **Take control** dismisses an open one. The menu of a tab
-  that the shared one opened has **Take control** and **Stop Sharing** too.
+  that the shared one opened has **Take control** and **Stop Sharing** too. The
+  agent waits while you annotate the tab.
 - The agent cannot open tabs in your profile on its own or change the page's
   size. It can go to `http` and `https` addresses only, as you can from the
   address field, so files and Chromium's own settings pages stay out of reach.
-- A tab is in one share at a time. If an agent reached it as a tab that its
-  own tab opened, copying a code for it takes it away from that agent.
-- A tab in an isolated session cannot be shared.
+- Two agents can have one tab: one through its own code, the other because its
+  tab opened it. **Take control** pauses both.
+- A tab in an isolated session cannot be shared or annotated.
 
 The Chromium runtime can also run on Unix without the Mac window.
 Linux Firefox workspaces remain headless, though a person can watch and

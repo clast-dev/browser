@@ -5,7 +5,7 @@ pub(super) mod share;
 
 use self::share::{Access, Command as ShareCommand, Relays, ShareReply, Shared};
 use super::*;
-use crate::{PERSONAL_COPIED, share_text};
+use crate::{PERSONAL_COPIED, share_notice, share_text};
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_view::personal::{EngineError, Personal, PersonalContext, TabId, TabInfo};
 
@@ -34,6 +34,13 @@ pub(super) enum Reply {
     Failed(String),
     Exited,
     Share(Tab, ShareReply),
+    /// The workspace of the shared and annotated tabs, which is no session
+    /// to list.
+    Lent(String),
+    /// The workspace of this id keeps the notes on the tab.
+    Noted(Tab, String),
+    /// The workspace of this id ended, and the notes in it.
+    Unlent(String),
     /// What to say of a dialog the shown tab's agent has yet to answer.
     DialogWaits(Arc<FrameSlot>, Option<String>),
 }
@@ -69,7 +76,7 @@ pub(super) fn start(
                 () = browser.pages_changed() => if browser.exited() {
                     None
                 } else {
-                    let closed = sync(browser, &mut loads, &updates).await;
+                    let closed = sync(browser, &mut loads, &updates).await.unwrap_or_default();
                     if stream.as_ref().is_some_and(|(shown, _)| closed.contains(shown)) {
                         stream = None;
                     }
@@ -132,8 +139,16 @@ pub(super) fn start(
                 }
                 Request::Share(tab, command) => {
                     // A tab its page opened before the code is known then.
-                    if matches!(command, ShareCommand::Copy) {
-                        let closed = sync(browser, &mut loads, &updates).await;
+                    if matches!(command, ShareCommand::Copy { .. }) {
+                        let Some(closed) = sync(browser, &mut loads, &updates).await else {
+                            // One that is not known yet could end up in
+                            // reach of the code.
+                            let failed = "Chromium did not list its tabs. Try again.";
+                            let failed = ShareReply::Failed(failed.into());
+                            let failed = Reply::Share(tab, failed);
+                            let _ = updates.send(Update::Personal(failed)).await;
+                            continue;
+                        };
                         if stream
                             .as_ref()
                             .is_some_and(|(shown, _)| closed.contains(shown))
@@ -187,17 +202,17 @@ pub(super) fn start(
 }
 
 /// Reads which tabs pages opened and closed, tells the window, and answers
-/// the closed ones.
+/// the closed ones, or `None` if Chromium does not say.
 async fn sync(
     browser: &mut Personal,
     loads: &mut std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
     updates: &mpsc::Sender<Update>,
-) -> Vec<Tab> {
+) -> Option<Vec<Tab>> {
     let (opened, closed) = match browser.sync_pages().await {
         Ok(changed) => changed,
         Err(error) => {
             let _ = updates.send(Update::Personal(Reply::Failed(error))).await;
-            return Vec::new();
+            return None;
         }
     };
     for id in opened {
@@ -213,7 +228,7 @@ async fn sync(
         let gone = Reply::Closed(tab.clone());
         let _ = updates.send(Update::Personal(gone)).await;
     }
-    closed
+    Some(closed)
 }
 
 // Loads may wait on the network. The window must still be able to switch
@@ -268,8 +283,12 @@ pub(super) struct Ui {
     pub(super) opening: bool,
     /// What agents reach, by the tab the person shared.
     shares: std::collections::HashMap<Tab, Shared>,
-    /// The workspaces of the shares, which are no sessions to list.
+    /// The workspaces of these tabs, which are no sessions to list.
     pub(super) workspaces: std::collections::HashSet<String>,
+    /// The one of them that the tabs are in now.
+    lent: Option<String>,
+    /// The tabs the person annotated, which that one knows for their notes.
+    pub(super) noted: std::collections::HashSet<Tab>,
     /// The tab the paste notice is about.
     pub(super) share_notice: Option<Tab>,
     _events: gpui::Subscription,
@@ -321,6 +340,8 @@ impl Ui {
             opening: false,
             shares: Default::default(),
             workspaces: Default::default(),
+            lent: None,
+            noted: Default::default(),
             share_notice: None,
             _events: events,
         }
@@ -331,8 +352,12 @@ impl Ui {
         self.shares.get(tab).is_some_and(|shared| shared.claimed)
     }
 
-    /// The shared tab whose agent has `tab` too.
+    /// The shared tab whose agent has `tab`: itself, or one whose page
+    /// opened it.
     fn owner(&self, tab: &Tab) -> Option<Tab> {
+        if self.shares(tab) {
+            return Some(tab.clone());
+        }
         let mut claimed = self.shares.iter().filter(|(_, shared)| shared.claimed);
         let owner = claimed.find(|(_, shared)| shared.pages.contains_key(tab));
         owner.map(|(owner, _)| owner.clone())
@@ -346,13 +371,9 @@ impl Ui {
 
 impl Shell {
     pub(super) fn restore_personal_address(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.personal_tab() else {
+        let Some(url) = self.personal_url() else {
             return;
         };
-        let Some(page) = self.personal.tabs.iter().find(|p| &p.tab == tab) else {
-            return;
-        };
-        let url = page.info.as_ref().map_or("", visible_url);
         if self.personal.address.read(cx).value().as_ref() != url {
             self.personal
                 .address
@@ -374,6 +395,13 @@ impl Shell {
         self.error = (!sent).then(|| "Chromium is busy. Try again.".to_owned());
         cx.notify();
         sent
+    }
+
+    /// The address of the personal tab on show, empty for a blank one.
+    pub(super) fn personal_url(&self) -> Option<&str> {
+        let tab = self.personal_tab()?;
+        let page = self.personal.tabs.iter().find(|p| &p.tab == tab)?;
+        Some(page.info.as_ref().map_or("", visible_url))
     }
 
     pub(super) fn personal_tab(&self) -> Option<&Tab> {
@@ -457,6 +485,8 @@ impl Shell {
                 "Chromium"
             };
             watch.banner = format!("{engine} · Isolated session · No agent access");
+            // The service, which would keep the notes, never hears of it.
+            watch.notes.tab = None;
         }
         if page.webkit.is_none() && !self.send_personal(Request::Show(start), cx) {
             return;
@@ -466,10 +496,11 @@ impl Shell {
         self.reset_address_edit(cx);
         self.history = None;
         self.settings = None;
-        self.notes.visible = false;
+        self.notes.visible &= watch.notes.tab.is_some();
         self.watch_note_agents();
         self.show_activity(false, cx);
         self.watching = Some(watch);
+        self.start_watched_notes(cx);
         self.personal
             .address
             .update(cx, |field, cx| field.set_value(url.clone(), window, cx));
@@ -577,6 +608,23 @@ impl Shell {
                 self.error = Some(format!("Chromium: {error}"));
             }
             Reply::Share(tab, reply) => self.personal_share(tab, reply, cx),
+            Reply::Lent(id) => {
+                self.personal.workspaces.insert(id.clone());
+                self.personal.lent = Some(id);
+                self.personal.noted.clear();
+            }
+            // Of an earlier Chromium, whose relay still ends, neither counts.
+            Reply::Noted(tab, id) => {
+                if self.personal.lent == Some(id) {
+                    self.personal.noted.insert(tab);
+                }
+            }
+            Reply::Unlent(id) => {
+                if self.personal.lent == Some(id) {
+                    self.personal.lent = None;
+                    self.personal.noted.clear();
+                }
+            }
             Reply::DialogWaits(slot, message) => {
                 let shown = self
                     .watching
@@ -600,15 +648,28 @@ impl Shell {
         cx.notify();
     }
 
+    /// Has the service know `tab` for its notes; `known` hears the workspace.
+    pub(super) fn annotate_personal(
+        &mut self,
+        tab: Tab,
+        known: oneshot::Sender<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.send_personal(Request::Share(tab, ShareCommand::Annotate(known)), cx)
+    }
+
+    /// Makes a code for `tab`, which hands over its drafts too if `notes`.
+    pub(super) fn copy_personal(&mut self, tab: Tab, notes: bool, cx: &mut Context<Self>) {
+        self.send_personal(Request::Share(tab, ShareCommand::Copy { notes }), cx);
+    }
+
     fn personal_share(&mut self, tab: Tab, reply: ShareReply, cx: &mut Context<Self>) {
         match reply {
-            ShareReply::Workspace(id) => {
-                self.personal.workspaces.insert(id);
-            }
             // A tab that closed meanwhile took its code along.
             ShareReply::Copied { .. } if !self.personal.tabs.iter().any(|p| p.tab == tab) => {}
-            ShareReply::Copied { code } => {
-                self.copy_code(&share_text(&code, false), PERSONAL_COPIED.into());
+            ShareReply::Copied { code, notes } => {
+                let notice = share_notice(PERSONAL_COPIED, notes.unwrap_or(0));
+                self.copy_code(&share_text(&code, notes.is_some()), notice);
                 self.personal.share_notice = Some(tab);
             }
             ShareReply::State(shared) => {
@@ -670,7 +731,7 @@ impl Shell {
             }
             let (tab, command) = match (index, owner.clone()) {
                 (0, _) => (tab.clone(), ShareCommand::Hold(!held)),
-                (1, _) if !shared => (tab.clone(), ShareCommand::Copy),
+                (1, _) if !shared => return shell.copy_personal(tab.clone(), false, cx),
                 (_, Some(owner)) => (owner, ShareCommand::Stop),
                 (_, None) => return,
             };
@@ -1105,7 +1166,7 @@ mod tests {
             shell.select_personal(tab.clone(), window, cx);
             let banner = shell.strip().expect("a personal page has a strip");
             let code = "ab12".to_owned();
-            let copied = Reply::Share(tab.clone(), ShareReply::Copied { code });
+            let copied = Reply::Share(tab.clone(), ShareReply::Copied { code, notes: None });
             shell.personal_reply(copied, window, cx);
             // The strip is there anyway; a bar would take the page's height.
             assert_eq!(shell.notice_bar(), None);
@@ -1148,6 +1209,90 @@ mod tests {
             shell.personal_reply(ended, window, cx);
             assert_eq!(shell.strip(), Some(banner));
             assert_eq!(shell.notice_bar(), None);
+        });
+        shown.unwrap();
+    }
+
+    #[gpui::test]
+    fn the_service_hears_of_a_personal_tab_only_once_it_is_annotated(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let shown = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, mut asked) = mpsc::channel(16);
+            shell.personal.requests = Some(requests);
+            let [tab, other, isolated] = ["t1", "t2", "t3"].map(|id| Tab(id.into()));
+            for id in [&tab, &other, &isolated] {
+                shell.personal.tabs.push(Page::new(id.clone()));
+            }
+            shell.personal.tabs[2].isolated = true;
+            let mut annotated = || {
+                let mut tabs = Vec::new();
+                while let Ok(request) = asked.try_recv() {
+                    if let Request::Share(tab, ShareCommand::Annotate(_)) = request {
+                        tabs.push(tab);
+                    }
+                }
+                tabs
+            };
+
+            // The panel alone tells the service nothing.
+            shell.select_personal(tab.clone(), window, cx);
+            assert!(shell.takes_notes(), "the toolbar has the buttons");
+            assert_eq!(shell.annotate_blocked(), None);
+            assert!(!shell.start_watched_notes(cx));
+            assert_eq!(annotated(), []);
+            let notes = shell.notes_tab().expect("a tab to annotate");
+            assert_eq!(notes, Tab("p-t1".into()));
+            assert!(shell.act_on_notes(NotesAction::Annotate(notes), cx));
+            assert!(shell.annotating_watched());
+            assert_eq!(annotated(), std::slice::from_ref(&tab));
+            assert!(matches!(commands.try_recv(), Ok(Command::WatchNotes(_))));
+
+            // Only the annotated tab has its notes again when it comes back,
+            // also when the workspace before this one is only ending now.
+            let noted = |id: &str| Reply::Noted(tab.clone(), id.into());
+            for reply in [
+                Reply::Lent("old".into()),
+                noted("old"),
+                Reply::Lent("new".into()),
+                noted("new"),
+                Reply::Unlent("old".into()),
+            ] {
+                shell.personal_reply(reply, window, cx);
+            }
+            shell.select_personal(other, window, cx);
+            assert!(!shell.annotating_watched());
+            assert_eq!(annotated(), []);
+            shell.select_personal(tab.clone(), window, cx);
+            assert_eq!(annotated(), std::slice::from_ref(&tab));
+
+            // The person's own hold is in the way of their picking.
+            let access = Access {
+                held: true,
+                agent: None,
+            };
+            let shared = Shared {
+                claimed: true,
+                pages: [(tab.clone(), access)].into(),
+            };
+            let held = Reply::Share(tab.clone(), ShareReply::State(shared));
+            shell.personal_reply(held, window, cx);
+            assert!(shell.annotate_blocked().unwrap().contains("Hand back"));
+            shell.select_personal(isolated, window, cx);
+            assert!(!shell.takes_notes());
+
+            // The workspace ended, and the notes with it.
+            shell.personal_reply(Reply::Unlent("new".into()), window, cx);
+            shell.personal_reply(noted("old"), window, cx);
+            shell.select_personal(tab, window, cx);
+            assert_eq!(annotated(), []);
         });
         shown.unwrap();
     }

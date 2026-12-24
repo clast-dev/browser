@@ -34,8 +34,8 @@ use tokio::task::JoinSet;
 use crate::actions::ActionLog;
 use crate::cursor::{AgentCursor, Pointer};
 use crate::wire::{
-    self, console_message, engine_traffic_point, error_body, host_dialog, network_request, publish,
-    request_details, traffic_point,
+    self, console_message, engine_markers, engine_traffic_point, error_body, host_dialog,
+    network_request, publish, request_details, traffic_point,
 };
 use crate::{Error, Result, ViewEvent, ViewNavigation, engine_error};
 
@@ -211,15 +211,7 @@ impl HostedTab {
                     .ok_or_else(|| EngineError::StaleRevision("the page changed".into()))
             })
             .transpose()?;
-        let markers = markers
-            .iter()
-            .map(|marker| clast_browser_engine::MarkerTarget {
-                note: marker.note.clone(),
-                r#ref: marker.r#ref.clone(),
-                outline: marker.outline,
-                reveal: marker.reveal,
-            })
-            .collect();
+        let markers = engine_markers(markers);
         let MarkerPlacement { drawn, hidden } = place(page, revision, markers).await?;
         Ok(HostResult::Markers { drawn, hidden })
     }
