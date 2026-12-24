@@ -144,8 +144,9 @@ struct Page {
     /// The browsing context whose page opened this tab, for a popup.
     opener: Option<String>,
     picking: Option<pick::Picking>,
-    /// How the tab's picks ended, until [`FirefoxContext::pick_ends`].
-    pick_ends: Vec<TabEventKind>,
+    /// How the tab's picks ended, each with its id, until
+    /// [`FirefoxContext::pick_ends`].
+    pick_ends: Vec<(u64, TabEventKind)>,
 }
 
 #[derive(Default)]
@@ -503,7 +504,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
             page.opening = None;
             // Neither can outlive its document.
             page.dialog.send_replace(None);
-            page.cancel_pick();
+            page.leave_pick();
             return true;
         }
         "browsingContext.navigationStarted" if top_level => {

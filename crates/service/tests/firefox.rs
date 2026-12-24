@@ -466,18 +466,30 @@ async fn a_person_picks_an_element_in_firefox_for_a_note() {
     let ended = pick_result(&mut events).await;
     assert!(matches!(ended, Event::PickCancelled { .. }), "{ended:?}");
 
+    // Hears nothing of the picks before.
+    let mut events = client().await.unwrap().subscribe().await.unwrap();
     ws.pick_start(&tab).await.unwrap();
     drop(ws);
     let ended = pick_result(&mut events).await;
     assert!(matches!(ended, Event::PickCancelled { .. }), "{ended:?}");
-    let mut ws = client().await.unwrap();
-    let page = ws.snapshot(&tab).await.unwrap().content.text;
-    assert!(page.contains("Count: 0"), "{page}");
-    ws.click(&tab, &ref_of(&page, "Remove heading"))
+    // A person's click reaches the page again, and ends no pick.
+    person
+        .browser()
+        .drive(&grant.workspace, &tab, click(40.0, 58.0))
         .await
         .unwrap();
-    let page = ws.snapshot(&tab).await.unwrap().content.text;
-    assert!(!page.contains("Count: 0"), "{page}");
+    let mut ws = client().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let page = ws.snapshot(&tab).await.unwrap().content.text;
+        if !page.contains("Count: 0") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{page}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let more = tokio::time::timeout(Duration::from_millis(300), pick_result(&mut events));
+    assert!(more.await.is_err(), "one result for a pick");
 }
 
 /// The next result of a pick.

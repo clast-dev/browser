@@ -1272,6 +1272,9 @@ async fn a_person_picks_an_element_and_the_page_gets_no_click() {
     );
     let picked = context.snapshot_root(&tab, &heading).await.unwrap();
     assert!(picked.text.contains("Count: 0"), "{}", picked.text);
+    context.click(&tab, &heading).await.unwrap();
+    let now = context.tab_info(&tab).await.unwrap();
+    assert!(now.url.ends_with('#'), "the link takes it: {}", now.url);
 
     // The button by the ref the snapshot gave it, with its click kept.
     context.pick_start(&tab).await.unwrap();
@@ -1319,12 +1322,56 @@ async fn a_pick_ends_with_escape_a_cancel_and_the_page() {
     cancelled(pick_end(&context, &tab).await);
     context.navigate(&tab, &url).await.unwrap();
 
-    // A start cut short leaves no pick and no overlay that takes a click.
-    let start = context.pick_start(&tab);
-    let cut = tokio::time::timeout(Duration::from_millis(1), start).await;
-    assert!(cut.is_err(), "the start was not cut short");
-    assert!(!context.picking(&tab).await.unwrap());
-    press(&context, &tab, [40.0, 90.0], 1).await;
-    until(&context, &tab, "Count: 1").await;
-    assert!(context.pick_ends(&tab).unwrap().is_empty());
+    // A start cut short anywhere leaves no pick and no overlay that takes a
+    // click.
+    let mut count = 0;
+    for ms in [1, 2, 4, 8, 16] {
+        let start = context.pick_start(&tab);
+        if let Ok(started) = tokio::time::timeout(Duration::from_millis(ms), start).await {
+            started.unwrap();
+            context.pick_cancel(&tab).await.unwrap();
+            cancelled(pick_end(&context, &tab).await);
+        }
+        assert!(!context.picking(&tab).await.unwrap());
+        press(&context, &tab, [40.0, 90.0], 1).await;
+        count += 1;
+        until(&context, &tab, &format!("Count: {count}")).await;
+        assert!(context.pick_ends(&tab).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_pick_on_a_busy_page_ends_at_once_and_none_starts_behind_a_dialog() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    // Busy for 3 seconds after a scroll, which the picker leaves to the page.
+    let page = "data:text/html,<body style='margin:0;height:3000px'>\
+                <button style='width:100px;height:60px'\
+                onclick=\"this.textContent = 'Clicked'\">Go</button><script>\
+                addEventListener('wheel', () => setTimeout(() => {\
+                const end = Date.now() %2B 3000; while (Date.now() < end); }, 50))</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    context.pick_start(&tab).await.unwrap();
+    let wheel = DriveInput::Wheel([50.0, 200.0], [0.0, 1.0]);
+    send(&context, &tab, wheel).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asked = std::time::Instant::now();
+    context.pick_cancel(&tab).await.unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "the cancel waited for the page: {:?}",
+        asked.elapsed()
+    );
+    let end = pick_end(&context, &tab).await;
+    assert!(matches!(end, TabEventKind::PickCancelled), "{end:?}");
+    press(&context, &tab, [20.0, 20.0], 1).await;
+    until(&context, &tab, "Clicked").await;
+
+    let (tab, button) = asking(&context, "alert('Hi')").await;
+    let clicked = context.click(&tab, &button).await;
+    opened(&context, &tab, clicked).await;
+    let refused = context.pick_start(&tab).await.unwrap_err();
+    assert!(matches!(refused, EngineError::DialogOpen(_)), "{refused}");
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    context.pick_start(&tab).await.unwrap();
 }

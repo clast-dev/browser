@@ -19,7 +19,7 @@ use crate::{CALL, FirefoxContext, LOAD, SANDBOX, chord_actions, engine, lock};
 const QUICK_FAILURE: Duration = Duration::from_millis(500);
 /// How long an input or a dialog's report waits for a document that is not
 /// the tab's own, or that may not answer.
-const FRAME_WITHIN: Duration = Duration::from_millis(250);
+pub(crate) const FRAME_WITHIN: Duration = Duration::from_millis(250);
 /// How long each frame a key goes to gets to be armed for it, and then how
 /// long the document armed for any input gets to see it and to hand over the
 /// popup it kept closed. A loaded machine can take longer than
