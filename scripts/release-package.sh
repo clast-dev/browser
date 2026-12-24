@@ -18,7 +18,8 @@
 # Linux: `clast-browser` and its window, `clast-browser-shell`, with LICENSE,
 # NOTICE and the third-party notices. The service downloads its pinned
 # Chromium on first start. The window builds against the libraries that
-# CONTRIBUTING.md names.
+# CONTRIBUTING.md names. Both must run on glibc 2.34, so this fails where the
+# build links a newer one. The workflow builds in an almalinux:9 container.
 #
 # Both builds stamp `clast-browser --version` with the version and commit,
 # and the check runs the packaged binary to confirm it.
@@ -71,6 +72,17 @@ check_window() {
   got=$(env -u WAYLAND_DISPLAY "$1" 2>&1) || true
   [[ $got == *"requires a native Wayland session"* ]] || {
     echo "release-package.sh: $1 did not start: $got" >&2
+    exit 1
+  }
+}
+
+# The newest glibc symbol version the binary needs is at most 2.34, the
+# oldest glibc that scripts/install.sh accepts.
+check_glibc() {
+  local needs
+  needs=$(objdump -T "$1" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n1)
+  [ "$(printf '%s\n' GLIBC_2.34 "$needs" | sort -V | tail -n1)" = GLIBC_2.34 ] || {
+    echo "release-package.sh: $1 needs $needs, newer than GLIBC_2.34; build it where glibc is 2.34" >&2
     exit 1
   }
 }
@@ -141,6 +153,8 @@ case "$platform" in
     mkdir "$scratch/check"
     tar -C "$scratch/check" -xzf "$tarball"
     check_notices "$scratch/check/$name"
+    check_glibc "$scratch/check/$name/clast-browser"
+    check_glibc "$scratch/check/$name/clast-browser-shell"
     check_version "$scratch/check/$name/clast-browser"
     check_window "$scratch/check/$name/clast-browser-shell"
     echo "wrote $tarball"

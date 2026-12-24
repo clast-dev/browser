@@ -46,11 +46,13 @@ To uninstall, quit the app and run `brew uninstall --cask local/clast/clast-brow
 
 ### Linux prerequisites
 
-All three Linux methods require x86_64 and glibc 2.39 or newer. The Bash
-installer and npm packer use GNU coreutils and tar.
+All three Linux methods require x86_64 and glibc 2.34 or newer. Nightlies up
+to `v0.1.0-nightly.20261223` need glibc 2.35. The Bash installer and npm
+packer use GNU coreutils and tar.
 
 The service downloads its own Chromium but uses the system's libraries. A
-desktop usually has them. On a server, install them first. For Ubuntu 24.04:
+desktop usually has them. On a server, install them first. For Ubuntu 24.04
+(on Ubuntu 22.04 and Debian 12, leave out each `t64`):
 
 ```sh
 sudo apt-get update
@@ -200,9 +202,10 @@ extended attributes, and with them the signature of the shell script
 `codesign --verify`. A Mach-O login launcher would remove that limit.
 
 Both download their pinned browser engine on first start; no engine ships in
-an asset. The Linux binaries link the glibc of the Ubuntu 24.04 runner (2.39),
-which the run's summary names. Linux arm64 and a standalone macOS CLI are not built
-yet: neither has a native test run behind it.
+an asset. The Linux binaries are built in an AlmaLinux 9 container, so they run
+on glibc 2.34 and newer; `scripts/release-package.sh` checks that. Linux arm64
+and a standalone macOS CLI are not built yet: neither has a native test run
+behind it.
 
 ## Channels
 
