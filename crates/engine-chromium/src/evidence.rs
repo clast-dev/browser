@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use clast_browser_engine::{
@@ -57,19 +57,19 @@ pub struct Log {
     pub passwords: Held,
 }
 
-/// What the password fields of a tab held.
+/// What the password fields of a tab held, the same for each clone.
 #[derive(Clone, Default)]
 pub struct Held {
     pub own: Arc<Mutex<Passwords>>,
     /// Those of the tab whose page opened this one. Shared, as a page can also
     /// send a tab it opened earlier what is typed later.
-    opener: Option<Arc<Mutex<Passwords>>>,
+    opener: Arc<OnceLock<Arc<Mutex<Passwords>>>>,
 }
 
 impl Held {
     pub fn read(&self) -> Passwords {
         let mut held = lock(&self.own).clone();
-        if let Some(opener) = &self.opener {
+        if let Some(opener) = self.opener.get() {
             held.restore(lock(opener).clone());
         }
         held
@@ -77,12 +77,12 @@ impl Held {
 
     /// The page of the tab that held `opener` opened this one. What that one's
     /// own opener held is copied, so that a chain of them keeps no more.
-    pub fn opened_by(&mut self, opener: &Self) {
-        if let Some(earlier) = &opener.opener {
+    pub fn opened_by(&self, opener: &Self) {
+        if let Some(earlier) = opener.opener.get() {
             let earlier = lock(earlier).clone();
             lock(&self.own).restore(earlier);
         }
-        self.opener = Some(opener.own.clone());
+        let _ = self.opener.set(opener.own.clone());
     }
 }
 

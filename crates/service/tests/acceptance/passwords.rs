@@ -63,6 +63,7 @@ async fn serve() -> u16 {
                          <button onclick=\"window.open('/next?early', 'other')\">Early</button>\
                          <button onclick=\"window.open('http://' + c.value + '.localhost:{port}/next?opened', 'other')\">Open</button>\
                          <button onclick=\"window.open('http://' + c.value + '.localhost:{port}/next?left'); window.close()\">Leave</button>\
+                         <button onclick=\"window.open('/telling')\">Twin</button>\
                          <button onclick=\"location = '/working?q=' + c.value\">Go</button>"
                     ),
                     path if path.starts_with("/working") => "<title>Work</title>\
@@ -756,6 +757,38 @@ async fn a_trace_hides_a_password_in_the_addresses_of_its_work() {
         (summary.long_tasks.iter()).any(|t| t.url.as_deref() == Some(&*url)),
         "{shown}"
     );
+    assert!(!shown.contains(PASSWORD), "{shown}");
+}
+
+/// A tab of the same site shares its process, and typed the password itself.
+#[tokio::test]
+async fn a_trace_hides_a_password_of_another_tab_of_its_site() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://a.localhost:{port}/telling");
+    let traced = agent.open_tab(Some(&page)).await.unwrap();
+    press(agent, &traced, "Twin").await.unwrap();
+    let twin = loop {
+        let tabs = agent.list_tabs().await.unwrap();
+        if let Some(twin) = tabs.into_iter().find(|t| t.tab != traced && t.url == page) {
+            break twin.tab;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // What is typed in the first page of an opened tab is not known yet.
+    agent.reload(&twin).await.unwrap();
+    let text = shows(agent, &twin, "\"Code\"").await;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&twin, &field, PASSWORD).await.unwrap();
+    press(agent, &twin, "Go").await.unwrap();
+    let text = shows(agent, &twin, "\"Work\"").await;
+    let work = ref_of(&text, "button \"Work\"");
+    (agent.recording().chromium_trace_start(&traced).await).unwrap();
+    agent.click(&twin, &work).await.unwrap();
+    shows(agent, &twin, "Worked").await;
+    let summary = agent.recording().chromium_trace_stop(&traced).await;
+    let shown = format!("{:?}", summary.unwrap());
+    assert!(shown.contains("/working?q=[secret]"), "{shown}");
     assert!(!shown.contains(PASSWORD), "{shown}");
 }
 

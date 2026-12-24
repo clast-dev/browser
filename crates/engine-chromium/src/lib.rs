@@ -5030,9 +5030,8 @@ impl ChromiumContext {
             }
         };
         tab.touch();
-        if let Some((_, held)) = &opener {
-            let mut log = tab.log.lock().unwrap_or_else(|e| e.into_inner());
-            log.passwords.opened_by(held);
+        if let Some((_, from)) = &opener {
+            held(&tab.log).opened_by(from);
         }
         // Registered and announced before its first load, so a subscriber
         // can list, use or close it while a slow page loads.
@@ -10291,6 +10290,7 @@ mod tests {
         for (target, id, session, held) in context.attached.lock().unwrap().take().unwrap() {
             opens.live(&target, id, session, held);
         }
+        *context.attached.lock().unwrap() = Some(Vec::new());
         types(&first, "Hunter22").await;
         context.close_tab(&first).await.unwrap();
 
@@ -10304,7 +10304,9 @@ mod tests {
         };
         let popup = register((first.clone(), opens.held(&first))).await;
         types(&popup, "Other333").await;
-        let from = held(&context.log(&popup).await.unwrap());
+        // As it was queued when it was attached, before its opener was known.
+        let queued = context.attached.lock().unwrap().take().unwrap();
+        let (.., from) = queued.into_iter().next().unwrap();
         let next = register((popup.clone(), from)).await;
         types(&popup, "Later444").await;
         let holds = async |tab| context.typed_passwords(tab).await.unwrap();

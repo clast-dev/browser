@@ -911,6 +911,10 @@ impl Context for FakeContext {
         self.with_page(tab, |page| page.info())
     }
 
+    async fn typed_passwords(&self, tab: &TabId) -> Result<Vec<String>> {
+        self.with_page(tab, |_| Vec::new())
+    }
+
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
         self.starting(tab).await?;
         if url == FAKE_BLOCKING_URL {

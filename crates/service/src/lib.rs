@@ -11067,6 +11067,50 @@ mod tests {
         }
     }
 
+    /// Its call ran, so the reply stays, without the page's text.
+    #[tokio::test]
+    async fn a_reply_about_a_tab_that_closed_since_hides_its_text() {
+        use super::{Access, Dispatch, Grant, Op, Reply, Service, Shown, WorkspaceEngine};
+        use clast_browser_engine_fake::FakeEngine;
+        use clast_browser_protocol::{Dialog, DialogKind, Untrusted};
+
+        let files = tempfile::tempdir().unwrap();
+        let (service, _) = Service::new(FakeEngine, files.path().to_path_buf());
+        let created = service.create_workspace(Some(WorkspaceEngine::Chromium), None);
+        let Reply::Workspace { workspace, .. } = created.await.unwrap() else {
+            panic!("expected a workspace");
+        };
+        let entry = service.find_session(&workspace).await.unwrap();
+        let agent = Grant::Workspace(entry.clone(), Access::Agent);
+        let open = Op::OpenTab { url: None };
+        let (opened, _) = (service.run_op(&agent, 0, open, &Dispatch::default())).await;
+        let Reply::Tab { tab } = opened.unwrap() else {
+            panic!("expected an open tab");
+        };
+        let (_, context) = entry.binding.lock().await.context.clone().unwrap();
+        for (tab, text) in [(&*tab, "Your code"), ("t99", "[secret]")] {
+            let mut reply = Reply::DialogOpen {
+                dialog: Dialog {
+                    kind: DialogKind::Alert,
+                    message: Untrusted {
+                        origin: "http://a".into(),
+                        nonce: "n".into(),
+                        text: "Your code".into(),
+                    },
+                    default_prompt: None,
+                },
+            };
+            let shown = Shown::new(&entry, &context, 0, tab, true);
+            super::hide_held(&entry, Some(&shown), &mut reply).await;
+            let Reply::DialogOpen { dialog } = reply else {
+                unreachable!("the same reply")
+            };
+            assert_eq!(dialog.message.text, text);
+            let (_, url) = shown.address("http://a/").await;
+            assert_eq!(url == "[secret]", text == "[secret]", "{url}");
+        }
+    }
+
     #[test]
     fn driven_watch_uses_the_stream_during_a_clip_drag() {
         let mut open = super::Open::default();
