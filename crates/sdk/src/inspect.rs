@@ -2,9 +2,9 @@
 //! console, network, scripts and the site brief (feature `inspect`).
 
 use crate::{
-    Client, ConsoleLog, Error, ErrorBody, ErrorCode, Inspected, Level, MessageFilter,
-    NetworkFilter, NetworkLog, NetworkMessages, Op, PageScripts, Reply, RequestDetails,
-    ResponseBody, Result, ScriptsQuery, SiteBrief, Tab, Target, unexpected,
+    AccessibilityReport, Client, ConsoleLog, Error, ErrorBody, ErrorCode, Inspected, Level,
+    MessageFilter, NetworkFilter, NetworkLog, NetworkMessages, Op, PageScripts, Reply,
+    RequestDetails, ResponseBody, Result, ScriptsQuery, SiteBrief, Tab, Target, unexpected,
 };
 
 impl Client {
@@ -40,6 +40,19 @@ impl Inspector<'_> {
         };
         match self.0.request(op).await? {
             Reply::Inspected(inspected) => Ok(*inspected),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Checks the page and its frames for elements without an accessible
+    /// name. Without findings, only a `complete` report says that the rules
+    /// found nothing wrong, and they cover a part of accessibility. A service
+    /// from before the check answers [`ErrorCode::BadRequest`]; ask
+    /// [`Client::workspace_capabilities`] for `accessibility` to tell.
+    pub async fn accessibility(self, tab: &Tab) -> Result<AccessibilityReport> {
+        let op = Op::CheckAccessibility { tab: tab.0.clone() };
+        match self.0.request(op).await? {
+            Reply::Accessibility(report) => Ok(*report),
             other => Err(unexpected(other)),
         }
     }

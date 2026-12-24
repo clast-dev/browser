@@ -4664,6 +4664,10 @@ impl Service {
                     max as usize,
                 ))))
             }
+            Op::CheckAccessibility { tab } => {
+                let report = ws.check_accessibility(&TabId(tab)).await.map_err(fail)?;
+                Ok(Reply::Accessibility(Box::new(report)))
+            }
             Op::Click { tab, r#ref } => {
                 let client = client_tab(tab.clone(), epoch);
                 let _gate = entry.input_gate(conn, &client).await?;
@@ -8263,6 +8267,7 @@ impl TabScope<'_> {
             | Op::PickedAnchor { .. }
             | Op::LookupAnchor { .. }
             | Op::Inspect { .. }
+            | Op::CheckAccessibility { .. }
             | Op::Click { .. }
             | Op::Type { .. }
             | Op::Press { .. }
@@ -9901,6 +9906,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::ClearOverlay { tab }
         | Op::Snapshot { tab, .. }
         | Op::Inspect { tab, .. }
+        | Op::CheckAccessibility { tab }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
@@ -10018,6 +10024,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::LookupAnchor { tab, .. }
         | Op::Snapshot { tab, .. }
         | Op::Inspect { tab, .. }
+        | Op::CheckAccessibility { tab }
         | Op::Click { tab, .. }
         | Op::Type { tab, .. }
         | Op::Press { tab, .. }
@@ -10222,6 +10229,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Snapshot { scope, .. } if scope.root.is_some() => Capability::SnapshotRoot,
         Op::Snapshot { .. } => Capability::Snapshot,
         Op::Inspect { .. } => Capability::Inspect,
+        Op::CheckAccessibility { .. } => Capability::Accessibility,
         Op::Click { .. } | Op::Type { .. } => Capability::Input,
         Op::Press { .. } => Capability::Press,
         Op::Fill { .. } => Capability::Fill,

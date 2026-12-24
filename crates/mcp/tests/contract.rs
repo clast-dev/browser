@@ -1229,6 +1229,7 @@ async fn lists_the_tools() {
             "network_messages",
             "request",
             "response_body",
+            "accessibility",
             "scripts",
             "site_brief",
             "workflow",
