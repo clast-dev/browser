@@ -1166,6 +1166,8 @@ struct Tab {
     /// Held until the browser has answered a scaled stream's screenshot, so
     /// no press or density change starts while one is still being taken.
     capture: Arc<Mutex<()>>,
+    /// Where overlay layers were last drawn.
+    drawn: Mutex<Option<overlay::Drawn>>,
     /// Where note markers are drawn. Held by a capture that hides them and by
     /// a new set, after `busy` and `capture`.
     notes_drawn: Mutex<Option<overlay::Drawn>>,
@@ -2632,6 +2634,7 @@ impl Shared {
             resized: Default::default(),
             pressed: AtomicBool::default(),
             capture: Arc::default(),
+            drawn: Mutex::default(),
             notes_drawn: Mutex::default(),
             restyled: Arc::default(),
             restoring_storage: std::sync::Mutex::default(),
@@ -6417,10 +6420,7 @@ impl Context for ChromiumContext {
             return Ok(());
         };
         let _busy = tab.turn().await?;
-        let Some((_, world)) = *tab.world.lock().await else {
-            return Ok(());
-        };
-        self.remove_overlay(&tab, layer, world).await
+        self.clear_layer(&tab, layer).await
     }
 
     async fn set_markers(
@@ -8336,6 +8336,56 @@ mod tests {
                 .await,
             Err(EngineError::StaleRevision(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_feature_overlay_clears_after_the_cached_world_was_dropped() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some("data:text/html,<button>One</button>"))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        context.clear_overlay(&tab, "reporter").await.unwrap();
+        assert!(
+            page.world.lock().await.is_none(),
+            "nothing was drawn, so the page is not asked"
+        );
+
+        let found = context.locate(&tab, "button").await.unwrap().unwrap();
+        let revision = context.tab_info(&tab).await.unwrap().revision;
+        let item = OverlayItem {
+            r#ref: found.r#ref,
+            badge: Some("One".into()),
+            outline: false,
+        };
+        let drawn = "globalThis.__clastOverlay?.layers.has('reporter') ?? false";
+        for dialog in [false, true] {
+            context
+                .set_overlay(&tab, "reporter", revision, std::slice::from_ref(&item))
+                .await
+                .unwrap();
+            assert_eq!(context.in_world(&page, drawn).await.unwrap(), true);
+            // As after a failed read elsewhere: the drawing stays.
+            context.forget_world(&page).await;
+            if dialog {
+                context.cdp.send_and_forget(
+                    Some(&page.session),
+                    "Runtime.evaluate",
+                    json!({ "expression": "alert('wait')" }),
+                );
+                until_dialog(&context, &tab).await;
+            }
+            context.clear_overlay(&tab, "reporter").await.unwrap();
+            if dialog {
+                context.answer_dialog(&tab, true, None).await.unwrap();
+            }
+            assert_eq!(
+                context.in_world(&page, drawn).await.unwrap(),
+                false,
+                "dialog: {dialog}"
+            );
+        }
     }
 
     #[tokio::test]
