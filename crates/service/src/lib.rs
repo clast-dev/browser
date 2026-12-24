@@ -6337,6 +6337,7 @@ impl Service {
                     total_ms: c.total_ms,
                 })
                 .collect(),
+            slow_end_ms: s.slow_end_ms,
             file: file.display().to_string(),
         }
     }

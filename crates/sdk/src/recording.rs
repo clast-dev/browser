@@ -106,6 +106,14 @@ pub fn describe_trace(t: &TraceSummary) -> String {
         let script = c.url.as_deref().map(url).unwrap_or_default();
         out.push(format!("{}: {}{script}", c.activity, ms(c.total_ms)));
     }
+    if let Some(took) = t.slow_end_ms {
+        out.push(format!(
+            "the browser took {} to end the trace, likely its 5 s wait for a page process that \
+             started during the trace and did not confirm the end; a very large trace can take \
+             as long",
+            ms(took)
+        ));
+    }
     out.push(format!("raw trace: {}", one_line(&t.file)));
     out.join("\n")
 }
@@ -135,4 +143,24 @@ fn one_line(path: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trace_that_ended_slowly_says_why() {
+        let reply = serde_json::json!({
+            "duration_ms": 200.0, "load": {}, "long_tasks": [], "contributors": [],
+            "file": "/traces/1.json",
+        });
+        // As from a service that does not know the field.
+        let mut trace: TraceSummary = serde_json::from_value(reply.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&trace).unwrap(), reply);
+        assert!(!describe_trace(&trace).contains("to end the trace"));
+        trace.slow_end_ms = Some(5090.0);
+        let text = describe_trace(&trace);
+        assert!(text.contains("took 5090 ms to end the trace"), "{text}");
+    }
 }

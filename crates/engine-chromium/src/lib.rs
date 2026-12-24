@@ -461,6 +461,10 @@ const TRACE_CATEGORIES: &[&str] = &[
     "loading",
 ];
 
+/// How long Chromium waits for its processes to confirm the end of a trace.
+/// A renderer that started during the trace sometimes never does (#662).
+const TRACE_END_WAIT: Duration = Duration::from_secs(5);
+
 /// Largest raw trace read from the browser. A longer trace fails instead
 /// of filling the disk; trace a shorter action.
 const MAX_TRACE: u64 = 128 << 20;
@@ -2880,6 +2884,7 @@ impl Shared {
     /// the kept part to `out`.
     async fn collect_trace(&self, tab: &Tab, out: &Path) -> Result<TraceSummary> {
         let mut events = self.cdp.subscribe();
+        let asked = Instant::now();
         let ended = self.call_any(tab, "Tracing.end", json!({})).await;
         tab.tracing.store(false, Ordering::Relaxed);
         ended?;
@@ -2891,6 +2896,7 @@ impl Shared {
         )
         .await
         .map_err(|_| EngineError::Timeout("trace data; the trace is lost".into()))??;
+        let took = asked.elapsed();
         let raw = self.read_stream(tab, &stream).await;
         let _ = self
             .call_any(tab, "IO.close", json!({ "handle": stream }))
@@ -2898,7 +2904,8 @@ impl Shared {
         let raw = raw?;
         let out = out.to_owned();
         tokio::task::spawn_blocking(move || {
-            let (kept, summary) = trace::process(&raw).map_err(EngineError::Engine)?;
+            let (kept, mut summary) = trace::process(&raw).map_err(EngineError::Engine)?;
+            summary.slow_end_ms = (took >= TRACE_END_WAIT).then_some(took.as_secs_f64() * 1000.0);
             write_private(&out, kept.as_bytes())
                 .map_err(|e| EngineError::Engine(format!("trace file {}: {e}", out.display())))?;
             Ok(summary)
