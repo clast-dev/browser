@@ -409,8 +409,9 @@ Notes panel then shows the notes of that agent's workspace:
 
 It also works in your own Chromium tabs. Nobody else sees those notes until you
 send them to an agent that has the tab, or choose **Copy for Agent** in the Notes
-panel. They stay when you show another tab or stop sharing, and go when the tab
-closes or the app quits. If an agent has the tab, it waits while you annotate.
+panel. They stay when you show another tab or stop sharing, and go when the last
+Chromium tab that you annotated or shared closes, or the app quits. If an agent
+has the tab, it waits while you annotate.
 [When the service reaches a personal tab](../../docs/chromium.md#when-the-service-reaches-a-personal-tab)
 
 ## Native page acceptance

@@ -37,6 +37,8 @@ pub(super) enum Reply {
     /// The workspace of the shared and annotated tabs, which is no session
     /// to list.
     Lent(String),
+    /// The workspace keeps the notes on this tab.
+    Noted(Tab),
     /// That workspace ended, and the notes in it.
     Unlent,
     /// What to say of a dialog the shown tab's agent has yet to answer.
@@ -481,7 +483,7 @@ impl Shell {
         self.reset_address_edit(cx);
         self.history = None;
         self.settings = None;
-        self.notes.visible = false;
+        self.notes.visible &= watch.notes.tab.is_some();
         self.watch_note_agents();
         self.show_activity(false, cx);
         self.watching = Some(watch);
@@ -595,6 +597,9 @@ impl Shell {
             Reply::Share(tab, reply) => self.personal_share(tab, reply, cx),
             Reply::Lent(id) => {
                 self.personal.workspaces.insert(id);
+            }
+            Reply::Noted(tab) => {
+                self.personal.noted.insert(tab);
             }
             Reply::Unlent => self.personal.noted.clear(),
             Reply::DialogWaits(slot, message) => {
@@ -1216,6 +1221,7 @@ mod tests {
 
             // The panel alone tells the service nothing.
             shell.select_personal(tab.clone(), window, cx);
+            assert!(shell.takes_notes(), "the toolbar has the buttons");
             assert_eq!(shell.annotate_blocked(), None);
             assert!(!shell.start_watched_notes(cx));
             assert_eq!(annotated(), []);
@@ -1226,7 +1232,10 @@ mod tests {
             assert_eq!(annotated(), std::slice::from_ref(&tab));
             assert!(matches!(commands.try_recv(), Ok(Command::WatchNotes(_))));
 
-            // Only the annotated tab has its notes again when it comes back.
+            // Only the annotated tab has its notes again when it comes back,
+            // also when the workspace before this one is only ending now.
+            shell.personal_reply(Reply::Unlent, window, cx);
+            shell.personal_reply(Reply::Noted(tab.clone()), window, cx);
             shell.select_personal(other, window, cx);
             assert!(!shell.annotating_watched());
             assert_eq!(annotated(), []);
@@ -1246,7 +1255,7 @@ mod tests {
             shell.personal_reply(held, window, cx);
             assert!(shell.annotate_blocked().unwrap().contains("Hand back"));
             shell.select_personal(isolated, window, cx);
-            assert!(shell.annotate_blocked().unwrap().contains("isolated"));
+            assert!(!shell.takes_notes());
 
             // The workspace ended, and the notes with it.
             shell.personal_reply(Reply::Unlent, window, cx);

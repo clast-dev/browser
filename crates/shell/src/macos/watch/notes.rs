@@ -254,11 +254,13 @@ impl Shell {
         } else {
             watch.driving
         };
-        if watch.notes.tab.is_none() {
-            Some("Notes are not available in an isolated session")
-        } else {
-            held.then_some("Hand back control before annotating")
-        }
+        held.then_some("Hand back control before annotating")
+    }
+
+    /// Whether the toolbar offers notes for what the window shows: not for an
+    /// isolated session, which the service never hears of.
+    pub(in crate::macos) fn takes_notes(&self) -> bool {
+        self.personal_tab().is_none() || self.watched_notes().is_some()
     }
 
     pub(in crate::macos) fn act_on_notes(
@@ -270,10 +272,7 @@ impl Shell {
             return self.send(Action::Notes(action), cx);
         }
         let arming = matches!(action, NotesAction::Annotate(_));
-        if let Some(tab) = self.personal_tab().filter(|_| arming).cloned() {
-            self.personal.noted.insert(tab);
-        }
-        if !self.start_watched_notes(cx) {
+        if !self.run_notes(arming, cx) {
             return false;
         }
         let adding = matches!(action, NotesAction::Queue { .. });
@@ -302,6 +301,11 @@ impl Shell {
     /// Starts the watched tab's notes unless they run already, or the person
     /// never annotated the personal tab on show.
     pub(in crate::macos) fn start_watched_notes(&mut self, cx: &mut Context<Self>) -> bool {
+        self.run_notes(false, cx)
+    }
+
+    /// With `annotate`, also for a personal tab without notes yet.
+    fn run_notes(&mut self, annotate: bool, cx: &mut Context<Self>) -> bool {
         let Some(watch) = &self.watching else {
             return false;
         };
@@ -315,7 +319,7 @@ impl Shell {
         let slot = watch.slot.clone();
         let session = if watch.personal {
             let own = watch.tab.clone();
-            if !self.personal.noted.contains(&own) {
+            if !annotate && !self.personal.noted.contains(&own) {
                 return false;
             }
             let (known, answer) = oneshot::channel();

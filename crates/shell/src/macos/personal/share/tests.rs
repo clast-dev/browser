@@ -781,6 +781,105 @@ async fn a_copy_right_after_stop_sharing_starts_a_new_share() {
 }
 
 #[tokio::test]
+async fn a_tab_is_shared_again_while_another_keeps_the_workspace() {
+    let mut f = Fixture::start().await;
+    let (shared, other) = (f.open().await, f.open().await);
+    let (mut elsewhere, others) = f.claim(&other).await;
+    f.claim(&shared).await;
+    f.run(&shared, Command::Stop);
+    f.ended().await;
+    let (mut again, tab) = f.claim(&shared).await;
+    again.snapshot(&tab).await.unwrap();
+    elsewhere.snapshot(&others).await.unwrap();
+    assert_eq!(f.sessions().await, 1);
+    f.personal.shutdown().await;
+}
+
+#[tokio::test]
+async fn lost_events_give_a_code_no_tab_from_before_it() {
+    let mut f = Fixture::start().await;
+    let shared = f.open().await;
+    let root = TabId(shared.0.clone());
+    let context = f.personal.context_for(&root).unwrap().clone();
+    let mut owner = f.endpoint.driver().await.unwrap();
+    let grant = owner.browser().create_lent_workspace().await.unwrap();
+    let host = TabHost::connect(context, &f.endpoint.socket, &grant.host_token);
+    let host = host.await.unwrap();
+    let pages = host.pages();
+    let reached = |tab: &Tab| pages.reached(&root).contains(&TabId(tab.0.clone()));
+
+    // Annotated only, so what it opens is nobody's.
+    pages.serve(&root).await.unwrap();
+    pages.annotate(&root);
+    let before = f.follow_link(&shared).await;
+    pages.settled().await.unwrap().copied(&root);
+    pages.reread().await.unwrap();
+    assert!(reached(&shared) && !reached(&before));
+    let since = f.follow_link(&shared).await;
+    pages.reread().await.unwrap();
+    assert!(reached(&since));
+
+    // The next code leaves out what the last one reached.
+    pages.settled().await.unwrap().copied(&root);
+    pages.forget_unused().await;
+    pages.reread().await.unwrap();
+    assert!(reached(&shared) && !reached(&before) && !reached(&since));
+    f.personal.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_page_no_agent_has_any_more_is_free_to_annotate() {
+    let mut f = Fixture::start().await;
+    let shared = f.open().await;
+    let (_agent, _) = f.claim(&shared).await;
+    let popup = f.follow_link(&shared).await;
+    f.state(|state| state.pages.contains_key(&popup)).await;
+    let page = TabId(popup.0.clone());
+    let context = f.personal.context_for(&page).unwrap().clone();
+    let form = url::Url::from_file_path(f.dir.path().join("page.html")).unwrap();
+    context.navigate(&page, form.as_str()).await.unwrap();
+    f.run(&popup, Command::Hold(true));
+    f.state(|state| state.pages[&popup].held).await;
+
+    // Its own code is still unclaimed when the only agent goes.
+    f.copy(&popup).await;
+    f.run(&shared, Command::Stop);
+    f.ended().await;
+    f.state(|state| state.pages.get(&popup).is_some_and(|page| !page.held))
+        .await;
+    let mut notes = Notes::on(&mut f, &popup).await;
+    notes.write("Mine again").await;
+    f.personal.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_dialog_while_the_person_annotates_is_not_left_to_the_agent() {
+    let mut f = Fixture::start().await;
+    let asks = "<!doctype html><title>start</title><input aria-label='Name'>
+        <script>onresize = () => { document.title = confirm('Sure?') ? 'yes' : 'no' }</script>";
+    std::fs::write(f.dir.path().join("page.html"), asks).unwrap();
+    let shared = f.open().await;
+    let (_agent, _) = f.claim(&shared).await;
+    let mut notes = Notes::on(&mut f, &shared).await;
+    notes.pick().await;
+    let page = TabId(shared.0.clone());
+    let context = f.personal.context_for(&page).unwrap().clone();
+    let resized = context.set_view(&page, [500.0, 400.0], 1.0);
+    // The window asks this of every dialog. The hold may dismiss it first.
+    let asked = async {
+        while matches!(context.dismiss_dialog(&page).await, Ok(None)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let asked = async { tokio::join!(resized, asked) };
+    let asked = tokio::time::timeout(Duration::from_secs(5), asked).await;
+    // The resize may answer that a dialog opened.
+    let _ = asked.expect("the page asks");
+    f.titled(&shared, "no").await;
+    f.personal.shutdown().await;
+}
+
+#[tokio::test]
 async fn holding_one_page_leaves_the_dialog_of_another_to_the_agent() {
     let mut f = Fixture::start().await;
     let shared = f.open().await;

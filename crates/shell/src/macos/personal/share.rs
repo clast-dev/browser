@@ -306,6 +306,7 @@ impl Control<'_> {
         self.pages.serve(page).await?;
         self.pages.annotate(page);
         self.heard(&[service_tab(page)]).await?;
+        self.relay.tell(Reply::Noted(Tab(page.0.clone()))).await;
         let _ = answer.send(self.workspace.to_owned());
         Ok(())
     }
@@ -372,7 +373,7 @@ impl Control<'_> {
     }
 
     async fn hold(&mut self, page: &TabId, hold: bool) -> Result<(), Error> {
-        if !self.pages.is_shared(page) {
+        if !self.pages.has_agent(page) {
             return Ok(());
         }
         let tab = service_tab(page);
@@ -416,6 +417,9 @@ impl Control<'_> {
                 }
                 self.claims().await?;
             }
+            // The person's notes hold the tab too, on their own connection.
+            Event::TakenOver { tab } => self.taken(tab, true),
+            Event::HandedBack { tab, .. } => self.taken(tab, false),
             Event::TabOpened { .. } | Event::TabClosed { .. } => {}
             _ => return Ok(()),
         }
@@ -426,6 +430,12 @@ impl Control<'_> {
         }
         self.report().await;
         Ok(())
+    }
+
+    fn taken(&self, tab: String, held: bool) {
+        if let Some(page) = self.pages.page(&Tab(tab)) {
+            self.pages.hold(&page, held);
+        }
     }
 
     /// Reads which shared tabs an agent has, and ends the shares whose agent
@@ -457,16 +467,16 @@ impl Control<'_> {
 
     /// Tells the window and the host who has which tab.
     async fn report(&mut self) {
+        let claimed = self.shares.iter().filter(|(_, share)| share.claimed);
+        let claimed = claimed.map(|(page, _)| page.clone()).collect();
+        self.pages.agents_have(claimed).await;
         // The person holds a tab only against an agent.
         let pages = &self.pages;
-        for page in self.held.extract_if(|page| !pages.is_shared(page)) {
+        for page in self.held.extract_if(|page| !pages.has_agent(page)) {
             pages.hold(&page, false);
             let browser = self.client.browser();
             let _ = browser.hand_back(&service_tab(&page)).await;
         }
-        let claimed = self.shares.iter().filter(|(_, share)| share.claimed);
-        let claimed = claimed.map(|(page, _)| page.clone()).collect();
-        self.pages.agents_have(claimed).await;
         self.pages.forget_unused().await;
         for (shared, share) in &self.shares {
             // Its agent has a tab from the start, also before it acts there.

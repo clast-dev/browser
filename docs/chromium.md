@@ -58,7 +58,8 @@ size, its form input and its sign-ins.
 
 - Annotating gives no agent access. Your notes stay on this Mac until you
   choose **Send** while an agent has the tab, or hand the tab over with **Copy
-  for Agent** in the Notes panel. They last until the tab closes, or the app or
+  for Agent** in the Notes panel. A closed tab's notes move to **Other tabs**.
+  All go once the last tab that you shared or annotated closes, or the app or
   the service quits.
 - The agent that claims the code reaches this tab and the tabs its pages
   open from then on. Agents that joined the window do not see it.

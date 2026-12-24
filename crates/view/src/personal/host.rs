@@ -75,6 +75,9 @@ const REPLY_MARGIN: Duration = Duration::from_millis(500);
 /// answers it, not the page.
 const READ_WITHIN: Duration = Duration::from_secs(2);
 
+/// How long a page may take to drop the picker and the note markers.
+const CLEAR_WITHIN: Duration = Duration::from_millis(500);
+
 /// The host of the workspace of the person's tabs.
 pub struct TabHost {
     calls: HostCalls,
@@ -84,7 +87,8 @@ pub struct TabHost {
 struct Shared {
     context: Arc<PersonalContext>,
     sender: HostSender,
-    /// Seen open and not served, so no later code reaches them either.
+    /// Open and not served when a code was made, or let go of since: no code
+    /// reaches them for the tab that opened them.
     others: Mutex<HashSet<TabId>>,
     pages: Mutex<HashMap<TabId, Page>>,
     /// The shared tabs that an agent has.
@@ -104,8 +108,10 @@ struct Page {
     noted: bool,
     /// The person opened what it showed when it was first served.
     own: bool,
-    /// The person took it over.
+    /// The person took it over, or annotates it.
     held: bool,
+    /// They pick an element, as far as the service knows.
+    picking: bool,
     info: Option<TabInfo>,
     dialog: Option<u64>,
     /// How many dialogs it was told of.
@@ -243,10 +249,6 @@ impl Pages {
         if !listed.iter().any(|(id, _)| id == page) {
             return Err(engine_error(unknown(&page.0)));
         }
-        let others = listed.into_iter().map(|(id, _)| id);
-        let others = others.filter(|id| id != page && !self.0.serves(id));
-        let others = others.collect();
-        *locked(&self.0.others) = others;
         let known = Page {
             own: true,
             ..Page::default()
@@ -278,10 +280,20 @@ impl Pages {
     pub async fn settled(&self) -> Result<Settled<'_>> {
         let mut events = self.0.delivery.lock().await;
         self.0.drain(&mut events).await?;
+        let listed = self.0.context.0.list_tabs().await.map_err(engine_error)?;
+        let open = listed.into_iter().map(|(page, _)| page);
+        self.0.leave_out(open.filter(|page| !self.0.serves(page)));
         Ok(Settled {
             shared: &self.0,
             _events: events,
         })
+    }
+
+    /// Reads every tab again, as after lost events. For tests.
+    #[doc(hidden)]
+    pub async fn reread(&self) -> Result<()> {
+        let _events = self.0.delivery.lock().await;
+        self.0.catch_up().await
     }
 
     /// The pages an agent reaches that claims the code of `shared`.
@@ -293,9 +305,11 @@ impl Pages {
         reached.map(|(page, _)| page.clone()).collect()
     }
 
-    /// Whether any code reaches `page`.
-    pub fn is_shared(&self, page: &TabId) -> bool {
-        self.0.with(page, |known| !known.reach.is_empty()) == Some(true)
+    /// Whether an agent has `page`, as [`Pages::agents_have`] last said.
+    pub fn has_agent(&self, page: &TabId) -> bool {
+        let claimed = locked(&self.0.claimed).clone();
+        let has = |known: &mut Page| !known.reach.is_disjoint(&claimed);
+        self.0.with(page, has) == Some(true)
     }
 
     /// The share of `shared` is over.
@@ -383,6 +397,10 @@ impl Shared {
         locked(&self.pages).contains_key(page)
     }
 
+    fn leave_out(&self, pages: impl IntoIterator<Item = TabId>) {
+        locked(&self.others).extend(pages);
+    }
+
     fn page(&self, tab: &str) -> Option<TabId> {
         let page = TabId(tab.strip_prefix("p-")?.to_owned());
         self.serves(&page).then_some(page)
@@ -442,6 +460,9 @@ impl Shared {
         if !self.serves(&page) {
             if matches!(kind, TabEventKind::Opened) {
                 self.adopt(&page).await?;
+                if !self.serves(&page) {
+                    self.leave_out([page]);
+                }
             }
             return Ok(());
         }
@@ -478,6 +499,7 @@ impl Shared {
                 anchor,
             } => {
                 self.tell(&page).await?;
+                self.with(&page, |known| known.picking = false);
                 let picked = HostEvent::Picked {
                     r#ref,
                     bounds: Bounds {
@@ -491,7 +513,10 @@ impl Shared {
                 };
                 self.sender.event(&tab, picked).await
             }
-            TabEventKind::PickCancelled => self.sender.event(&tab, HostEvent::PickCancelled).await,
+            TabEventKind::PickCancelled => {
+                self.with(&page, |known| known.picking = false);
+                self.sender.event(&tab, HostEvent::PickCancelled).await
+            }
             TabEventKind::NoteAnchorLost => {
                 self.sender.event(&tab, HostEvent::NoteAnchorLost).await
             }
@@ -534,6 +559,13 @@ impl Shared {
         for page in &served {
             if open.contains(page) {
                 self.tell(page).await?;
+                // How the pick ended is lost. The person can pick again.
+                let picking = self.with(page, |known| known.picking) == Some(true);
+                if picking && !matches!(self.context.0.picking(page).await, Ok(true)) {
+                    self.with(page, |known| known.picking = false);
+                    let cancelled = HostEvent::PickCancelled;
+                    self.sender.event(&name(page), cancelled).await?;
+                }
             } else {
                 self.closed(page).await?;
             }
@@ -547,15 +579,26 @@ impl Shared {
             }
             new.retain(|page| !self.serves(page));
             if new.is_empty() || new.len() == left {
-                return Ok(());
+                break;
             }
         }
+        self.leave_out(new.into_iter().cloned());
+        Ok(())
     }
 
-    /// The service forgets `page`, and what an agent held in it is released.
+    /// The service forgets `page`. What an agent held in it is released, and
+    /// what the notes put there goes.
     async fn let_go(&self, page: &TabId) -> Result<()> {
         let _ = self.release_pointer(page).await;
         let _ = self.context.0.release_keys(page).await;
+        if self.with(page, |known| known.noted) == Some(true) {
+            let clear = async {
+                let _ = self.context.0.pick_cancel(page).await;
+                let _ = self.context.0.set_markers(page, None, &[]).await;
+            };
+            let _ = tokio::time::timeout(CLEAR_WITHIN, clear).await;
+        }
+        self.leave_out([page.clone()]);
         self.closed(page).await
     }
 
@@ -935,7 +978,15 @@ impl Shared {
                 self.release_pointer(page).await?;
                 HostResult::Done
             }
-            HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,
+            HostOp::PickStart => {
+                // First: the pick may end before this call does.
+                self.with(page, |known| known.picking = true);
+                let started = ctx.pick_start(page).await;
+                if started.is_err() {
+                    self.with(page, |known| known.picking = false);
+                }
+                started.map(|()| HostResult::Done)?
+            }
             HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
             HostOp::SetMarkers { markers } => {
                 let markers = engine_markers(markers);
