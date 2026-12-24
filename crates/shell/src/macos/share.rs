@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clast_browser_sdk::{Client, Error, ErrorCode, GrantEntry, Tab};
 use gpui::{Context, Pixels, Point, Window};
@@ -46,6 +46,8 @@ pub(super) enum ShareReply {
         code: String,
         /// The drafts that go with it, when it was copied with the notes.
         notes: Option<u64>,
+        /// When it stops working, in Unix milliseconds.
+        expires_at: u64,
     },
     Agents(Vec<GrantEntry>),
     Stopped(Tab),
@@ -60,8 +62,8 @@ pub(super) struct Sharing {
     agents: Option<Vec<GrantEntry>>,
     /// Whether the worker reads the window's agents and reports each change.
     watching: watch::Sender<bool>,
-    /// The notice tells of a code nobody has claimed yet.
-    unclaimed: bool,
+    /// The expiry of the code the notice tells of, until an agent claims it.
+    unclaimed: Option<u64>,
 }
 
 /// How often the agents are read. No event tells that an agent connected or
@@ -126,7 +128,7 @@ pub(super) fn start(
         commands,
         agents: None,
         watching,
-        unclaimed: false,
+        unclaimed: None,
     };
     (sharing, Worker(task))
 }
@@ -174,6 +176,7 @@ async fn run(
                     tab,
                     code: share.code,
                     notes: notes.then_some(share.notes),
+                    expires_at: share.expires_at,
                 }
             }
             ShareCommand::Stop(tab) => {
@@ -212,8 +215,8 @@ impl Shell {
         let Some(sharing) = &mut self.sharing else {
             return;
         };
-        sharing.unclaimed &= notice;
-        let wanted = self.notes.visible || sharing.unclaimed;
+        sharing.unclaimed = sharing.unclaimed.filter(|_| notice);
+        let wanted = self.notes.visible || sharing.unclaimed.is_some();
         if *sharing.watching.borrow() != wanted {
             sharing.agents = None;
             sharing.watching.send_replace(wanted);
@@ -253,7 +256,11 @@ impl Shell {
     ) {
         // A reply from an ended or restarting connection names that
         // workspace's tabs, and its codes no longer work.
-        if self.share_conn() != Some(conn) {
+        // The agents of this connection stay true through a restart that is
+        // refused, and the worker reports them once.
+        let agents = matches!(reply, ShareReply::Agents(_));
+        let current = self.sharing.as_ref().map(|sharing| sharing.conn);
+        if (if agents { current } else { self.share_conn() }) != Some(conn) {
             return;
         }
         match reply {
@@ -264,7 +271,12 @@ impl Shell {
             ShareReply::Copied { tab, .. } if !self.frame.tabs().iter().any(|r| r.tab == tab) => {
                 return;
             }
-            ShareReply::Copied { tab, code, notes } => {
+            ShareReply::Copied {
+                tab,
+                code,
+                notes,
+                expires_at,
+            } => {
                 copy_token(
                     &NSPasteboard::generalPasteboard(),
                     &share_text(&code, notes.is_some()),
@@ -272,9 +284,17 @@ impl Shell {
                 self.notice = Some(share_notice(self.share_notice(), notes.unwrap_or(0)));
                 self.share_notice_tab = Some(tab);
                 if let Some(sharing) = &mut self.sharing {
-                    sharing.unclaimed = true;
+                    sharing.unclaimed = Some(expires_at);
                 }
                 self.watch_note_agents();
+                let left = (UNIX_EPOCH + Duration::from_millis(expires_at))
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default();
+                cx.spawn(async move |shell, cx| {
+                    cx.background_executor().timer(left).await;
+                    let _ = shell.update(cx, |shell, cx| shell.code_expired(expires_at, cx));
+                })
+                .detach();
             }
             ShareReply::Agents(agents) => {
                 let claimed = self
@@ -317,9 +337,27 @@ impl Shell {
             _ => self.drop_share_notice(None),
         }
         if let Some(sharing) = &mut self.sharing {
-            sharing.unclaimed = false;
+            sharing.unclaimed = None;
         }
         self.watch_note_agents();
+    }
+
+    /// Takes down the notice of the code that worked until `expires_at`, if
+    /// nobody claimed it.
+    fn code_expired(&mut self, expires_at: u64, cx: &mut Context<Self>) {
+        let unclaimed = self.sharing.as_ref().and_then(|s| s.unclaimed);
+        if unclaimed == Some(expires_at) {
+            self.drop_share_notice(None);
+            self.watch_note_agents();
+            cx.notify();
+        }
+    }
+
+    /// Takes down what the agent of `tab` can do once its grant ended.
+    pub(super) fn share_ended(&mut self, tab: &Tab) {
+        if self.notice.as_deref() == Some(SHARE_CLAIMED) {
+            self.drop_share_notice(Some(tab));
+        }
     }
 
     /// The warning the first Copy for Agent shows, and a short note after.

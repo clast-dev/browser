@@ -1975,6 +1975,15 @@ impl Shell {
             .iter()
             .map(|tab| tab.tab.clone())
             .collect();
+        if let Some(tab) = self.share_notice_tab.clone() {
+            let agent = |frame: &Frame| {
+                let row = frame.tabs().iter().find(|row| row.tab == tab);
+                row.is_some_and(|row| row.agent.is_some())
+            };
+            if agent(&self.frame) && !agent(&frame) {
+                self.share_ended(&tab);
+            }
+        }
         self.frame = frame;
         self.look_for_search_links(cx);
         if (ready || selected)
@@ -2006,6 +2015,7 @@ impl Shell {
         self.sync_menus(cx);
         if selected {
             self.notice = None;
+            self.watch_note_agents();
             self.wake_on_selection = self.frame.active().is_some();
             self.page.unmount();
             match self.frame.active() {

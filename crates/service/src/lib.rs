@@ -8656,7 +8656,15 @@ fn claim_events(
             .collect(),
         _ => Vec::new(),
     };
-    heard.into_iter().filter_map(|e| view.filter(e)).collect()
+    heard
+        .into_iter()
+        .filter_map(|event| match event {
+            // Its claim was in the view. The tab's ancestry, which the view
+            // asks for, may be forgotten by now.
+            Event::TabClosed { .. } => Some(event),
+            event => view.filter(event),
+        })
+        .collect()
 }
 
 fn agent_called<C>(grant: &Grant<C>) {

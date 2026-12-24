@@ -459,9 +459,14 @@ impl Shell {
                     .on_click(cx.listener(move |shell, click: &ClickEvent, window, cx| {
                         let items = HandoverWay::ALL.map(|way| menu.item(way)).to_vec();
                         let menu = menu.clone();
+                        // Its right edge stays at the button's.
+                        let at = match click {
+                            ClickEvent::Keyboard(key) => key.bounds.bottom_right(),
+                            _ => click.position(),
+                        };
                         shell.show_menu(
                             items,
-                            click.position(),
+                            at,
                             Corner::TopRight,
                             window,
                             cx,

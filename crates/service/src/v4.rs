@@ -829,6 +829,35 @@ mod tests {
         assert_eq!(heard(None), [Event::Lagged { missed: Some(3) }]);
     }
 
+    /// The service forgets a closed tab's ancestry after a while, maybe before
+    /// the claims connection reads that it closed.
+    #[test]
+    fn a_tab_grants_claim_hears_of_a_close_the_view_forgot() {
+        let tabs = Mutex::new(tab_lifecycle::Tabs::default());
+        let share = lock(&tabs).share_scope("shared");
+        let notes = Mutex::default();
+        let view = EventView {
+            host: false,
+            tab: Some(TabScope {
+                share: &share,
+                tabs: &tabs,
+                notes: &notes,
+            }),
+        };
+        let claims = super::super::claims::Claims::default();
+        claims.register(1, "agent".into());
+        claims.claim(1, "child").unwrap();
+        claims.close_tab("child");
+        let closed = || Event::TabClosed {
+            tab: "child".into(),
+        };
+        let record = Recorded {
+            event: closed(),
+            exit: None,
+        };
+        assert_eq!(claim_events(&claims, 1, &view, record), [closed()]);
+    }
+
     #[tokio::test]
     async fn a_lagging_tab_subscription_reports_loss_without_a_count() {
         let tabs = Mutex::new(tab_lifecycle::Tabs::default());
