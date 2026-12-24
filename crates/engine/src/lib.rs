@@ -2316,6 +2316,15 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Takeover)) }
     }
 
+    /// Whether the tab is still there, once a close of it that is under way
+    /// settled: [`EngineError::UnknownTab`] if not. A call that failed asks, to
+    /// tell a closed tab from another fault. An engine that cannot say answers
+    /// [`EngineError::Unsupported`].
+    fn still_open(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Open)) }
+    }
+
     /// Body of a finished response, at most `max_bytes` of it.
     fn response_body(
         &self,

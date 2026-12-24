@@ -23,6 +23,8 @@ mod passwords;
 mod processes;
 #[path = "acceptance/request_rules.rs"]
 mod request_rules;
+#[path = "acceptance/tab_close.rs"]
+mod tab_close;
 #[path = "acceptance/test_setup.rs"]
 mod test_setup;
 #[path = "acceptance/test_sign_in.rs"]

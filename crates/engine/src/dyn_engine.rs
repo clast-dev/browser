@@ -322,6 +322,7 @@ macro_rules! context_methods {
     ) -> Result<Option<u32>>;
     fn hold_live_tab(tab: &$a TabId) -> Result<Option<Box<dyn Send>>>;
     fn forget_refs(tab: &$a TabId) -> Result<()>;
+    fn still_open(tab: &$a TabId) -> Result<()>;
     fn response_body(tab: &$a TabId, request: &$a str, max_bytes: usize) -> Result<ResponseBody>;
     fn request_details(tab: &$a TabId, request: &$a str) -> Result<RequestDetails>;
     fn scripts(

@@ -198,7 +198,7 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
 
 /// Whether `ev` ends `session`: the browser reports the detach on its own
 /// session, and the page's session may say so too before it goes.
-fn detached(ev: &Event, session: &str) -> bool {
+pub(crate) fn detached(ev: &Event, session: &str) -> bool {
     match ev.session.as_deref() {
         None => {
             ev.method == "Target.detachedFromTarget"

@@ -47,7 +47,7 @@ pub struct CdpError {
 }
 
 impl CdpError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             timed_out: false,
@@ -760,6 +760,16 @@ impl Revision {
     /// until that has finished, as a browser shows its stop button.
     pub fn loading(&self) -> bool {
         self.loading.load(Ordering::Relaxed) || self.opening()
+    }
+
+    /// Resolves once the main frame loads nothing more.
+    pub fn settled(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let (opening, loading) = (self.opening.clone(), self.loading.clone());
+        async move {
+            while loading.load(Ordering::Relaxed) || opening.borrow().loader.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 
     /// Resolves once the main frame starts loading another document, at

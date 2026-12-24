@@ -714,7 +714,8 @@ its second column and ends the line of a tab whose page crashed with
 answer `tab_closed` with a `close_reason` of `client`, `page`, `person`,
 `browser_exit` or `unknown`. The service keeps reasons in closure order
 for the life of the workspace, including across Chromium restarts. Older
-addresses answer `unknown_tab`.
+addresses answer `unknown_tab`. In Chromium, a call that still runs when its
+tab closes answers `tab_closed` too, unless it has its result by then.
 
 ## Use it from an agent
 
