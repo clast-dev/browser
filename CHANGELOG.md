@@ -27,6 +27,9 @@ this repository existed; its full history is in `git log`.
   unload, a tab that got input is spared, and engines sleep when no tab is
   loaded.
 - Settings live in `settings.toml` (`clast-browser config`).
+- `--max-sessions` and `--max-memory` limit how many agent sessions run and
+  the memory in use before no more start. A request past a limit fails at once
+  or waits in line, first come first served.
 - Every agent action is recorded in a local audit journal, with the label, text
   and test id of its target.
 - Browsing history: each committed page, attributed to the person or to a

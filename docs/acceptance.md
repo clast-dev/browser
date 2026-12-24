@@ -86,6 +86,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Read only what an action changed | Open `snapshot-since.html` in a Chromium workspace and take a snapshot with `since` set to `start` | After Add, Drop, Lock and Swap, the diff applied to the first snapshot equals a fresh one and is under a twentieth of its size. The new Cancel button works by its ref, the removed ones are refused. An unchanged page answers `no changes`. A reload, other options, `max_items`, another tab and another workspace each get the whole snapshot with the reason. | `the_changes_turn_the_baseline_into_the_page`, `a_baseline_serves_one_page_scope_tab_and_client`, `the_cli_and_mcp_share_a_baseline` | Do the same with `snapshot TAB --since` and with MCP's `since`, and use a baseline of one in the other. | `crates/service/src/baselines.rs`, `crates/service/src/scope.rs`, `crates/protocol/src/lib.rs`, `crates/sdk/src/lib.rs`, `crates/mcp/src/lib.rs`, `crates/cli/src/main.rs`, `crates/service/tests/chromium/snapshot-since.html` |
 
+## Session and memory limits
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Wait for a session | Start the service with `--max-sessions 1` and make a workspace with `clast-browser workspace --unattended`. Ask for two more with `CLAST_BROWSER_SESSION_WAIT=5m` | Both wait and `sessions waiting` lists them in order with the reason. Ending the first session starts the first request, and ending that one the second. A request without the variable fails at once with `over_budget`. Ctrl-C and a cancelled MCP call leave the line. | `crates/service/tests/integration/admission.rs`, `crates/cli/tests/integration/session_limits.rs` | While requests wait, open a page and take a snapshot in the running session. Then start the service with a `--max-memory` between the totals `stats` reports without and with a loaded page: a second session is refused while the page is loaded and starts once that session has ended. | `crates/service/src/admission.rs`, `crates/service/src/daemon.rs`, `crates/sdk/src/endpoint.rs`, `crates/cli/src/main.rs` |
+
 ## Crashed page
 
 | Journey | Start | Success signal | Test | Service check | Paths |

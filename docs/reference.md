@@ -352,6 +352,69 @@ take effect when the daemon next starts. The shell reads
 show their current file values, as they do for the `search` and `history`
 keys, which have no flag or variable. See [Agent cursor](agent-cursor.md).
 
+### Limits on sessions and memory
+
+A service can hold back new sessions when the machine is busy. Both limits
+are off unless you set them, as flags of `clast-browser serve` or as
+variables in the environment of the process that starts the service. A flag
+wins over its variable. They have no key in `settings.toml`, and `config`
+does not list them.
+
+| Flag | Variable | Value |
+| --- | --- | --- |
+| `--max-sessions` | `CLAST_BROWSER_MAX_SESSIONS` | The most sessions at once: a whole number of at least 1, or `off` |
+| `--max-memory` | `CLAST_BROWSER_MAX_MEMORY` | New sessions start only below this much memory: bytes, or a number with `KiB`, `MiB` or `GiB`, or `off` |
+
+Any other value refuses the start with `config_invalid`, naming the flag or
+the variable. An empty variable counts as unset.
+
+- **What counts as a session:** each active workspace the service runs for an
+  agent, private test workspaces included, and each `ending` one until its
+  browser is gone. A session whose client is gone keeps its place until it
+  settles (`sessions.settle_after`) or someone ends it. When the agent of a
+  settled session comes back or someone revives it, it runs again even past the
+  limit. Windows of the Clast Browser app and projects' own spaces never count
+  and never wait.
+- **What counts as memory:** the service itself, the Chromium processes each
+  running browser lists, and Firefox processes the service started. These are
+  the processes `stats` totals, measured the same way (`Pss` + `SwapPss` on
+  Linux, the physical footprint on macOS). WebKit runs in the Mac app and is
+  not counted. A process that reports nothing counts as 0, so the total can
+  be too low.
+- **Not a reservation:** a new Chromium session has no browser until its first
+  call needs one, so several can start before the memory in use rises. Set
+  `--max-sessions` as well to bound that. Firefox starts with its session.
+- **No reading:** where the system does not report the memory of a process
+  (Windows), the service refuses to start with `--max-memory`. If a reading
+  fails later, no session starts until one succeeds. It fails when a Chromium
+  takes more than 5 s to start or close and list its processes.
+- **Running sessions** are never ended or unloaded to make room. The
+  [cap on loaded tabs](#settings) (`--max-loaded-tabs`) works within each
+  session as before.
+
+At a limit, `create_workspace` and `create_private_workspace` answer
+`over_budget` and name the limit, such as `sessions running: 2 of at most 2`
+or `memory in use: 4210 MiB, and the limit is 4096 MiB`. Reading the memory
+of running browsers usually takes about a second, so with `--max-memory` the
+answer does too. Resuming a session by its key needs no place.
+
+To wait instead, send `wait_ms` (1 to 3600000), or in the SDK use
+`WorkspaceOptions::wait_for_room`. Requests start in the order they came, and
+one that does not wait never goes ahead of one already in line. After
+`wait_ms` the answer is `over_budget` with the last reason. A client leaves
+the line by hanging up or, on a protocol 4 connection, by cancelling the
+request. When the service stops, requests in line end at once, with `engine`
+or a closed connection. A service from before these limits ignores `wait_ms`
+and starts the session. `list_waiting` (owner only) and the CLI show who
+waits, first to last:
+
+```sh
+clast-browser sessions waiting      # since (Unix milliseconds) and reason
+```
+
+Of the MCP server and the CLI, only [unattended runs](#unattended-runs) can wait,
+with `CLAST_BROWSER_SESSION_WAIT`. Other runs fail at once.
+
 ## Sessions
 
 Every workspace is a session. `list_sessions` (owner only) shows each one's
@@ -753,6 +816,11 @@ that says what to change. Interactive startup stays as above.
 - `sessions list` in the protocol marks it `private_test`. It ends on its
   own once no agent has used it for `sessions.keep_settled`, like any
   workspace the MCP server made; `clast-browser sessions end ID` ends it now.
+- At the service's [limit of sessions or memory](#limits-on-sessions-and-memory)
+  it fails at once with `over_budget`. Set `CLAST_BROWSER_SESSION_WAIT` to a
+  time up to `1h`, such as `5m`, to wait in line that long (`off` does not
+  wait). The CLI then says on standard error what holds the line back. Ctrl-C,
+  or cancelling the MCP call, leaves the line.
 
 From a shell, make one and export its token, then run commands with it:
 
@@ -3192,7 +3260,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `note_create`, `note_send`, `note_list`, `note_edit`, `note_follow_up`, `note_reply`, `note_round_image`, `note_ack_at`, `note_answer_at`, `set_note_markers`, `note_ack`, `note_answer`, `note_resolve`, `note_reopen`, `note_image`, `note_claims`, `note_claim`, `note_release` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
-| `create_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage` | Forbidden. |
+| `create_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage` | Forbidden. |
 
 The agent column covers the workspace token, a resumed token and an
 approved grant. A pairing connection lists joinable workspaces, opens
