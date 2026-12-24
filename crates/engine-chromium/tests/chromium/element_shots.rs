@@ -20,6 +20,7 @@ const PAGE: &str = "data:text/html,<style>\
     .part{position:absolute;overflow:auto;width:200px;height:150px;scroll-behavior:smooth}\
     .part>div{position:relative;width:900px;height:2000px}\
     .insist{content-visibility:auto !important}\
+    .bare{position:absolute;top:900px;width:80px;height:60px}\
     </style>\
     <button aria-label=top style='left:40px;top:30px'></button>\
     <div style='content-visibility:auto;position:absolute;top:200px;width:300px;height:200px'>\
@@ -30,6 +31,8 @@ const PAGE: &str = "data:text/html,<style>\
         <button tabindex=-1 style='left:0;top:0'></button></div></div>\
     <div role=button aria-label=insisted tabindex=0 class=insist \
       style='position:absolute;top:800px;width:80px;height:60px'>\
+      <button tabindex=-1 style='left:0;top:0'></button></div>\
+    <div role=button aria-label=bare tabindex=0 class='insist bare'>\
       <button tabindex=-1 style='left:0;top:0'></button></div>\
     <widget-card role=button aria-label=shadow tabindex=0 \
       style='position:absolute;left:400px;top:200px;width:80px;height:60px'></widget-card>\
@@ -146,8 +149,8 @@ async fn an_elements_screenshot_leaves_the_page_where_it_was_scrolled() {
     let chromium = launch().await;
     let context = chromium.create_context().await.unwrap();
     let names = [
-        "top", "skipped", "section", "insisted", "shadow", "form", "edge", "aside", "nested",
-        "fixed", "flipped",
+        "top", "skipped", "section", "insisted", "bare", "shadow", "form", "edge", "aside",
+        "nested", "fixed", "flipped",
     ];
     let (tab, areas) = scrolled(&context, names).await;
     for (name, area) in names.iter().zip(&areas) {
@@ -156,6 +159,8 @@ async fn an_elements_screenshot_leaves_the_page_where_it_was_scrolled() {
         let at = eval(&context, &tab, SCROLLED).await;
         assert_eq!(at, json!([100, 4304, 0, 0, 7, 11]), "{name}");
     }
+    let bare = "document.querySelector('.bare').hasAttribute('style')";
+    assert_eq!(eval(&context, &tab, bare).await, json!(false));
     let style = "document.querySelector('.insist').getAttribute('style')";
     let was = "position:absolute;top:800px;width:80px;height:60px";
     let style = eval(&context, &tab, style).await;

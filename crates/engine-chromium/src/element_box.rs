@@ -132,7 +132,10 @@ const PUT_BACK: &str =
     "for (const shown of globalThis.__clastRevealed?.shown ?? []) shown.cancel();
 for (const { n, style, bare, name, was } of globalThis.__clastRevealed?.styled ?? []) {
     style.setProperty(name, ...was);
-    if (bare && !style.length) Element.prototype.removeAttribute.call(n, 'style');
+    // Chromium removes only an attribute it has written, which reading it does.
+    if (bare && Element.prototype.getAttribute.call(n, 'style') === '') {
+        Element.prototype.removeAttribute.call(n, 'style');
+    }
 }
 for (const { part, left, top } of globalThis.__clastRevealed?.moved ?? []) {
     Element.prototype.scrollBy.call(part, { left, top, behavior: 'instant' });
