@@ -1156,6 +1156,18 @@ fn ref_of(snapshot: &str, needle: &str) -> String {
 }
 
 #[tokio::test]
+async fn page_script_help_explains_await_and_document_lifetime() {
+    let state = tempfile::tempdir().unwrap();
+    let mut mcp = Mcp::start(state.path()).await;
+    let help = mcp
+        .ok("browser_help", json!({ "topic": "run_page_script" }))
+        .await;
+    assert!(help.contains("Use top-level await directly"), "{help}");
+    assert!(help.contains("Navigation clears bindings"), "{help}");
+    assert!(help.contains("awaited rejection"), "{help}");
+}
+
+#[tokio::test]
 async fn lists_the_tools() {
     let browser = browser().await;
     let mut mcp = Mcp::start(browser.state.path()).await;
@@ -1166,6 +1178,26 @@ async fn lists_the_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let page_script = tools
+        .iter()
+        .find(|tool| tool["name"] == "run_page_script")
+        .unwrap();
+    assert_eq!(
+        page_script["inputSchema"]["properties"]["timeout_ms"],
+        json!({
+            "type": "integer", "minimum": 100, "maximum": 30000
+        })
+    );
+    let click = tools.iter().find(|tool| tool["name"] == "click").unwrap();
+    assert_eq!(
+        click["inputSchema"]["properties"]["ref"]["description"],
+        "From the tab's latest snapshot."
+    );
+    assert_eq!(
+        click["inputSchema"]["properties"]["action"]["description"],
+        "Fresh id for receipt."
+    );
     assert_eq!(
         names,
         [
@@ -1190,6 +1222,7 @@ async fn lists_the_tools() {
             "tabs",
             "set_viewport",
             "emulate_media",
+            "run_page_script",
             "close",
             "console",
             "network",

@@ -9,6 +9,7 @@ mod frames;
 mod keys;
 use clast_browser_movie as movie;
 mod navigation;
+mod page_script;
 mod pick;
 mod pointer;
 mod recording;
@@ -79,6 +80,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Navigate,
     Capability::SetViewport,
     Capability::EmulateMedia,
+    Capability::RunPageScript,
     Capability::TestSetup,
     Capability::History,
     Capability::Snapshot,
@@ -741,7 +743,7 @@ impl Drop for Admission<'_> {
     }
 }
 
-/// A registered tab: loaded, or unloaded while idle.
+/// A registered tab: loaded or unloaded.
 enum Slot {
     Live(Arc<Tab>),
     Unloaded(Box<Parked>),
@@ -1081,6 +1083,11 @@ struct Tab {
     pick_gate: Mutex<()>,
     /// What reads of the page's scripts found; they take turns ([`scripts`]).
     scripts: Mutex<scripts::Seen>,
+    /// Keeps the next evaluation behind cancellation of its predecessor. Held
+    /// also while the tab unloads, which needs its last reference.
+    page_script: Arc<Mutex<()>>,
+    /// The revision whose page a page script left stuck.
+    page_script_stuck: std::sync::Mutex<Option<u64>>,
     /// Keys left down by `key_down`, in press order.
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
@@ -2327,6 +2334,8 @@ impl Shared {
             world: Mutex::default(),
             frame_worlds: std::sync::Mutex::default(),
             busy: Arc::default(),
+            page_script: Arc::default(),
+            page_script_stuck: std::sync::Mutex::default(),
             loading: navigation::Loading::default(),
             log,
             last_used: std::sync::Mutex::new(Instant::now()),
@@ -5370,6 +5379,36 @@ impl Context for ChromiumContext {
         .map_err(|error| EngineError::Engine(error.to_string()))?
     }
 
+    async fn run_page_script(
+        &self,
+        tab: &TabId,
+        source: &str,
+        timeout: Duration,
+    ) -> Result<(String, clast_browser_engine::PageScriptValue)> {
+        clast_browser_engine::may_start()?;
+        let engine = self.0.clone();
+        let id = tab.clone();
+        let (tab, turn) = page_script::turn(&engine, tab).await?;
+        let source = source.to_owned();
+        let check = clast_browser_engine::StartCheck::current();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            page_script::run(engine, id, tab, source, timeout, check, reply).await;
+            drop(turn);
+        });
+        result
+            .await
+            .map_err(|_| EngineError::Engine("page script did not finish".into()))?
+    }
+
+    async fn wait_page_script_idle(&self, tab: &TabId) -> Result<()> {
+        let turn = self.live_tab(tab).await?.map(|tab| tab.page_script.clone());
+        if let Some(turn) = turn {
+            drop(turn.lock().await);
+        }
+        Ok(())
+    }
+
     async fn change_setup(
         &self,
         tab: &TabId,
@@ -6509,7 +6548,7 @@ impl Context for ChromiumContext {
             .await?
         else {
             return Err(EngineError::Engine(format!(
-                "body of {request} is not available: the tab was unloaded while idle"
+                "body of {request} is not available: the tab was unloaded"
             )));
         };
         // Reading bodies uses the page: idle counts from when it ends.
@@ -6596,7 +6635,7 @@ impl Context for ChromiumContext {
     ) -> Result<PageScripts> {
         let Some(tab) = self.live_tab(tab).await? else {
             return Err(EngineError::Engine(
-                "the tab was unloaded while idle, and its scripts with it: reload it first".into(),
+                "the tab was unloaded, and its scripts with it: reload it first".into(),
             ));
         };
         scripts::read(self, &tab, query, until).await

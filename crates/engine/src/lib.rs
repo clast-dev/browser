@@ -35,6 +35,15 @@ pub use page_json::{from_page_json, replace_lone_surrogates};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TabId(pub String);
 
+/// Bounded page data, before the service redacts and marks it.
+#[derive(Debug)]
+pub enum PageScriptValue {
+    Returned(serde_json::Value),
+    Undefined,
+    Threw(String),
+    Rejected(String),
+}
+
 #[derive(Clone, Copy)]
 pub enum CloseReason {
     Client,
@@ -1499,6 +1508,23 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, features);
         async { Err(EngineError::Unsupported(Capability::EmulateMedia)) }
+    }
+
+    /// Evaluate JavaScript in the tab's current page and await its result.
+    /// Returns the document URL and a bounded outcome.
+    fn run_page_script(
+        &self,
+        tab: &TabId,
+        source: &str,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(String, PageScriptValue)>> + Send {
+        let _ = (tab, source, timeout);
+        async { Err(EngineError::Unsupported(Capability::RunPageScript)) }
+    }
+
+    /// Wait for cleanup after dropping a page script during takeover.
+    fn wait_page_script_idle(&self, _tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
     }
 
     /// Changes or lists what waits for the tab's next documents, or sets a

@@ -5,8 +5,9 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Client, JournalCursor, JournalDay, JournalEvent, Op, Receipt, Reply, Result, Screenshot,
-    SecretValue, SetupItem, Snapshot, Tab, TestSetup, WorkflowReport, WorkflowStep, unexpected,
+    Client, JournalCursor, JournalDay, JournalEvent, Op, PageScriptResult, Receipt, Reply, Result,
+    Screenshot, SecretValue, SetupItem, Snapshot, Tab, TestSetup, WorkflowReport, WorkflowStep,
+    unexpected,
 };
 
 impl Client {
@@ -42,6 +43,28 @@ pub enum Evidence {
 }
 
 impl Automation<'_> {
+    /// Evaluate JavaScript in a private test tab and await its marked outcome.
+    /// A missing timeout uses the service default of 5000 ms.
+    pub async fn run_page_script(
+        self,
+        tab: &Tab,
+        source: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<PageScriptResult> {
+        match self
+            .0
+            .request(Op::RunPageScript {
+                tab: tab.0.clone(),
+                source: SecretValue(source.to_owned()),
+                timeout_ms,
+            })
+            .await?
+        {
+            Reply::PageScript(value) => Ok(value),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Runs `steps` on the tab in one request, stopping at the first that
     /// fails and is not optional. A failed step, also one naming an unknown
     /// tab, is part of the report; an error means no step ran (malformed

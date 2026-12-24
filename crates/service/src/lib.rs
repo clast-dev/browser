@@ -26,8 +26,8 @@ use base64::Engine as _;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
     BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, DynContext, DynEngine,
-    Engine, EngineError, InspectTarget, LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo,
-    TrafficPoint,
+    Engine, EngineError, InspectTarget, LoginBinding, PageScriptValue, PointFrame, Pointer,
+    Refusal, TabId, TabInfo, TrafficPoint,
 };
 use clast_browser_os::local::{self, Listener, ReadHalf, WriteHalf};
 use clast_browser_protocol::settings::{self, Key, Setting};
@@ -51,6 +51,10 @@ use clast_browser_protocol::{
 };
 use clast_browser_protocol::{
     MarkerOutline, Note, NoteAnswer, NoteMarkers, NoteStatus, NoteStatus as S,
+};
+use clast_browser_protocol::{
+    PAGE_SCRIPT_DEFAULT_TIMEOUT_MS, PAGE_SCRIPT_MAX_TIMEOUT_MS, PAGE_SCRIPT_MIN_TIMEOUT_MS,
+    PageScriptOutcome, PageScriptResult,
 };
 use clast_browser_protocol::{WatchedDialog, WatchedDialogAnswer, WorkspaceCapabilities};
 use sha2::{Digest, Sha256};
@@ -3609,6 +3613,14 @@ impl Service {
             let denied = forbidden("only the workspace's host token may do this");
             return (Err(denied), None);
         }
+        if matches!(op, Op::RunPageScript { .. })
+            && !(ws.private_test && matches!(access, Access::Agent | Access::Resumed))
+        {
+            let denied = forbidden(
+                "page scripts require the agent of a private test workspace; start one with `clast-browser mcp --unattended` or `clast-browser workspace --unattended`",
+            );
+            return (Err(denied), None);
+        }
         if ws.private_test
             && matches!(
                 op,
@@ -3698,6 +3710,33 @@ impl Service {
         }
         if let Op::SiteBrief { tab } = &op {
             return (self.site_brief(ws, access, tab, &caps).await, None);
+        }
+        if let Op::RunPageScript {
+            source, timeout_ms, ..
+        } = &op
+        {
+            if source.0.trim().is_empty() || source.0.len() > 32 << 10 {
+                return (
+                    Err(err(
+                        ErrorCode::BadRequest,
+                        "page script source must be nonempty and at most 32 KiB",
+                    )),
+                    None,
+                );
+            }
+            if timeout_ms.is_some_and(|ms| {
+                !(PAGE_SCRIPT_MIN_TIMEOUT_MS..=PAGE_SCRIPT_MAX_TIMEOUT_MS).contains(&ms)
+            }) {
+                return (
+                    Err(err(
+                        ErrorCode::BadRequest,
+                        &format!(
+                            "page script timeout_ms must be {PAGE_SCRIPT_MIN_TIMEOUT_MS} to {PAGE_SCRIPT_MAX_TIMEOUT_MS}"
+                        ),
+                    )),
+                    None,
+                );
+            }
         }
         // Staging needs no browser and no tab.
         match op {
@@ -3815,7 +3854,7 @@ impl Service {
             ws.leases.remove(&tab);
             return (Err(error(EngineError::UnknownTab(tab))), restarted);
         }
-        let mutates = lease::mutates(&op);
+        let mutates = lease::mutates(&op) || matches!(op, Op::RunPageScript { .. });
         // A dialog refuses every change but its answer, and a tab's close.
         // A workflow is refused whole: it would stop at its first step.
         let refused_by_dialog = (mutates
@@ -4439,6 +4478,69 @@ impl Service {
                     .map_err(fail)?;
                 Ok(Reply::Done)
             }
+            Op::RunPageScript {
+                tab,
+                source,
+                timeout_ms,
+            } => {
+                let client = client_tab(tab.clone(), epoch);
+                let tab = TabId(tab);
+                let gate = entry.holds.gate(&client);
+                let _gate = gate.lock().await;
+                entry.leases.check(conn, &client)?;
+                let timeout =
+                    Duration::from_millis(timeout_ms.unwrap_or(PAGE_SCRIPT_DEFAULT_TIMEOUT_MS));
+                let call = ws.run_page_script(&tab, &source.0, timeout);
+                let Some(done) = entry.holds.gestures.run(&client, call).await else {
+                    // Finish any renderer interruption before the person can drive it.
+                    let _ = ws.wait_page_script_idle(&tab).await;
+                    return Err(lease::under_control(&client).into());
+                };
+                let (url, value) = done.map_err(fail)?;
+                let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                let mut origin = crate::origin(&url);
+                let redactor = entry.events.tab_secrets.known(&client, &passwords);
+                if let Some(redactor) = &redactor {
+                    redactor.str(&mut origin);
+                }
+                redact::text(&mut origin);
+                let (outcome, mut text) = match value {
+                    PageScriptValue::Returned(mut json) => {
+                        if let Some(redactor) = &redactor {
+                            redactor.json(&mut json);
+                        }
+                        (PageScriptOutcome::Returned, json.to_string())
+                    }
+                    PageScriptValue::Undefined => (PageScriptOutcome::Undefined, String::new()),
+                    PageScriptValue::Threw(text) => (PageScriptOutcome::Threw, text),
+                    PageScriptValue::Rejected(text) => (PageScriptOutcome::Rejected, text),
+                };
+                if outcome.is_error()
+                    && let Some(redactor) = &redactor
+                {
+                    redactor.str(&mut text);
+                }
+                redact::text(&mut text);
+                if outcome == PageScriptOutcome::Returned
+                    && serde_json::from_str::<serde_json::Value>(&text).is_err()
+                {
+                    text = serde_json::Value::String(clast_browser_protocol::REDACTED.into())
+                        .to_string();
+                }
+                if text.len() > 64 << 10 {
+                    return Err(fail(EngineError::Engine(
+                        "page script result is too large".into(),
+                    )));
+                }
+                Ok(Reply::PageScript(PageScriptResult {
+                    outcome,
+                    content: Untrusted {
+                        origin,
+                        nonce: self.nonce.clone(),
+                        text,
+                    },
+                }))
+            }
             Op::AddTestSetup { tab, item } => {
                 // Before a page can show it; a refusal leaves no trace.
                 let kept = entry.events.journal.remember_setup(&item);
@@ -4981,6 +5083,9 @@ impl Service {
                         "a pick is already running in tab {client}"
                     ))));
                 }
+                ws.wait_page_script_idle(&TabId(tab.clone()))
+                    .await
+                    .map_err(fail)?;
                 let live = Some((ws, TabId(tab.clone())));
                 release_locked(entry, live, &client, holds::Only::Any).await;
                 let armed = entry.events.pickers.arm(conn, &client);
@@ -8672,6 +8777,9 @@ async fn take_tab<C: Context>(
         return Ok(());
     }
     let raw = TabId(tab);
+    // A script whose client cancelled it or went away is still being stopped,
+    // which can end the tab's page.
+    ws.wait_page_script_idle(&raw).await.map_err(fail)?;
     release_locked(entry, Some((ws, raw.clone())), &client, holds::Only::Any).await;
     // Free records of tabs that are gone (closed by the page, or in an
     // earlier browser) go, so they never pile up.
@@ -8683,6 +8791,9 @@ async fn take_tab<C: Context>(
         .map(|(t, _)| client_tab(t.0, epoch))
         .collect();
     entry.leases.prune(|t| open.contains(t));
+    if !open.contains(&client) {
+        return Err(fail(EngineError::UnknownTab(client.clone())));
+    }
     let taken = Event::TakenOver {
         tab: client.clone(),
     };
@@ -9784,6 +9895,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Navigate { tab, .. }
         | Op::SetViewport { tab, .. }
         | Op::EmulateMedia { tab, .. }
+        | Op::RunPageScript { tab, .. }
         | Op::AddTestSetup { tab, .. }
         | Op::RemoveTestSetup { tab, .. }
         | Op::ListTestSetup { tab }
@@ -9909,6 +10021,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::Navigate { tab, .. }
         | Op::SetViewport { tab, .. }
         | Op::EmulateMedia { tab, .. }
+        | Op::RunPageScript { tab, .. }
         | Op::Reload { tab }
         | Op::PickStart { tab }
         | Op::PickedAnchor { tab, .. }
@@ -10108,6 +10221,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Navigate { .. } => Capability::Navigate,
         Op::SetViewport { .. } => Capability::SetViewport,
         Op::EmulateMedia { .. } => Capability::EmulateMedia,
+        Op::RunPageScript { .. } => Capability::RunPageScript,
         Op::AddTestSetup { .. } | Op::RemoveTestSetup { .. } | Op::ListTestSetup { .. } => {
             Capability::TestSetup
         }

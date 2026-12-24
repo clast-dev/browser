@@ -396,6 +396,29 @@ impl Redactor {
         self.str(&mut u.text);
     }
 
+    /// Redact keys and leaves before encoding them, so the result stays JSON.
+    pub(crate) fn json(&self, value: &mut serde_json::Value) {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => self.str(text),
+            Value::Array(values) => values.iter_mut().for_each(|value| self.json(value)),
+            Value::Object(object) => {
+                for (mut key, mut value) in std::mem::take(object) {
+                    self.str(&mut key);
+                    self.json(&mut value);
+                    object.insert(key, value);
+                }
+            }
+            scalar => {
+                let mut text = scalar.to_string();
+                self.str(&mut text);
+                if text.contains(SECRET_MARK) {
+                    *scalar = Value::String(SECRET_MARK.to_owned());
+                }
+            }
+        }
+    }
+
     fn error(&self, e: &mut ErrorBody) {
         self.str(&mut e.message);
     }
