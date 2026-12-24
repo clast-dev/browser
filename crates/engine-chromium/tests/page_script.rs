@@ -40,6 +40,7 @@ async fn an_error_shows_in_the_reply_or_in_the_console_not_in_both() {
         "setTimeout(() => { throw new Error('late') }, 100); 1",
         "Promise.reject(new Error('stray')); 1",
         "setTimeout(() => { throw 'plain' }, 1); 1",
+        "setTimeout(() => { throw () => 'setTimeout' }, 1); 1",
     ] {
         assert_number(&context, &tab, source, 1).await;
     }
@@ -64,10 +65,13 @@ async fn an_error_shows_in_the_reply_or_in_the_console_not_in_both() {
         .map(|m| m.text.lines().next().unwrap_or_default())
         .collect();
     first_lines.sort_unstable();
-    assert_eq!(
-        first_lines,
-        ["Error: late", "Error: stray", "Uncaught plain"]
-    );
+    let expected = [
+        "Error: late",
+        "Error: stray",
+        "Uncaught function",
+        "Uncaught plain",
+    ];
+    assert_eq!(first_lines, expected);
     assert!(
         listed.iter().all(|m| !m.text.contains("setTimeout")),
         "{listed:?}"

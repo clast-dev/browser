@@ -2135,10 +2135,10 @@ redirect is a request of its own. A tab keeps its newest 1000 requests across
 navigations and while it is unloaded. A browser or app that restarts begins a
 new list.
 
-In Chromium the script a dedicated worker starts with is one request, listed
-with the status of its last redirect step. Chromium does not tell the page
-about one from the cache, a service worker, a `blob:` or a `data:` URL: it stays
-`pending` although the worker runs.
+In Chromium the script a dedicated worker starts with has the status the server
+sent, so one the cache still has can read 304. Chromium does not tell the page
+about one that came without the network, from the cache, a service worker, a
+`blob:` or a `data:` URL: it stays `pending` although the worker runs.
 
 Hosted WebKit lists them too. The page cannot see or change that record. WebKit
 does not report WebSockets, `data:` URLs, what a page takes from its memory

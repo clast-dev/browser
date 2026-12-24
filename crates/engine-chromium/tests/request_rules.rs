@@ -213,6 +213,12 @@ async fn serve() -> (u16, Got) {
                         return;
                     }
                     "/dropped.js" => return,
+                    "/cold.js" => ("304 Not Modified", String::new(), String::new()),
+                    "/old.js" => (
+                        "302 Found",
+                        "location: /worker.js".to_owned(),
+                        String::new(),
+                    ),
                     "/missing.js" => ("404 Not Found", String::new(), String::new()),
                     path => ("200 OK", String::new(), format!("server {path}")),
                 };
@@ -624,6 +630,8 @@ async fn a_workers_script_is_listed_with_its_answer() {
             ("worker.js", Some(200), false),
             ("missing.js", Some(404), false),
             ("dropped.js", None, true),
+            ("cold.js", Some(304), false),
+            ("old.js", Some(302), false),
         ];
         match stage {
             "with" => {
@@ -639,7 +647,11 @@ async fn a_workers_script_is_listed_with_its_answer() {
                  return await Promise.race([heard(worker).then(() => 'ran'),
                      new Promise((done) => worker.onerror = () => done('failed'))])"
             );
-            let ran = if status == Some(200) { "ran" } else { "failed" };
+            let ran = if matches!(status, Some(200 | 302)) {
+                "ran"
+            } else {
+                "failed"
+            };
             assert_eq!(page.run(&code).await, ran, "{file} {stage}");
             let url = format!("{}/{file}?{stage}", page.base);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
