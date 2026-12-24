@@ -2980,12 +2980,14 @@ impl Shared {
         change: SetupChange,
     ) -> Result<std::result::Result<TestSetup, String>> {
         refuse_open(&tab.revision.dialog())?;
-        clast_browser_engine::may_start()?;
         // Chromium drops the commands of a page that crashed, but still runs
         // its scripts in the next one: the state must not change either.
         if self.found_crashed(tab).await {
             return Err(EngineError::PageCrashed);
         }
+        // Asked after that wait: a person can have taken the tab meanwhile.
+        refuse_open(&tab.revision.dialog())?;
+        clast_browser_engine::may_start()?;
         // The state changes first: the page can report an item before the
         // browser's reply, and a lost reply must not bring one back.
         let changed = tab.revision.setup().change(&change);
