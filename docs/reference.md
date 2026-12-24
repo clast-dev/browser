@@ -1526,7 +1526,8 @@ command replays a [saved workflow](#saved-workflows).
   text, URL and title), in its snapshot evidence (also when fetched later),
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
-  page itself, so `wait` and `assert` can test for an echoed value.
+  page itself, so `wait` and `assert` can test for an echoed value, unless a
+  password field held it too: a snapshot hides that.
 - The tab's `console`, `network`, `network_messages`, `request`, `response_body`,
   `scripts` and `inspect` replies redact the values until the tab closes, as its
   logs keep them. A workflow with
@@ -2028,8 +2029,9 @@ It cannot recognise:
 - anything in a binary body, or that the page encrypted, hashed or
   base64-encoded;
 - one that is split over several messages;
-- a password in a closed shadow root, or one a
-  script sets and sends without any input to the page.
+- a password in a closed shadow root, one that came filled in an open shadow
+  root and nobody edited, or one a script sets and sends without any input to
+  the page.
 
 It also hides some harmless values, such as a paging token.
 
@@ -2703,7 +2705,15 @@ On an identifier-first sign-in, call `fill_login` on the username field, then
 on the password field of the next page: the person is asked once and the
 second fill uses the same login. Only the Mac app's profile windows declare `fill_login`. Its
 Snapshots hide password values, including fields the browser marked as
-passwords before the page revealed them. For test accounts,
+passwords before the page revealed them. On Chromium, a copy the page keeps
+after the field is gone reads `[secret]` too, in names, text and the hosts and
+URLs of the page and its frames, for the last 256 values the tab's password
+fields held. A value of 1 to 3 characters is then hidden only where it is all of a
+text or parameter. The journal hides the same values, also ones no call typed.
+A workflow's `text` conditions, and saved steps that find an element by role and
+name, look in the snapshot, so they do not find such a value; `url` conditions
+use the tab's real address. Tab info and page titles outside a snapshot do not
+hide them. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
 in snapshot replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit

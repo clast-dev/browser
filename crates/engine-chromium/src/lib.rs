@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
+use clast_browser_engine::hidden::Hidden;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
     AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ColorScheme,
@@ -1185,6 +1186,15 @@ struct Recorder {
     restarts: Restarts,
     /// Notified once a picture is in the file.
     pictured: Arc<tokio::sync::Notify>,
+}
+
+fn held_passwords(log: &std::sync::Mutex<evidence::Log>) -> Vec<String> {
+    let passwords = log
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .passwords
+        .clone();
+    passwords.lock().unwrap_or_else(|e| e.into_inner()).values()
 }
 
 fn lock_held(tab: &Tab) -> std::sync::MutexGuard<'_, Vec<HeldKey>> {
@@ -3566,8 +3576,12 @@ impl Shared {
                 "page navigated during snapshot; retry".into(),
             ));
         }
+        let mut values = Hidden::default();
         if !show_revealed_passwords {
-            snapshot::redact_copied_password_values(&mut documents);
+            // Read after the documents: a value the page copied was reported
+            // before it.
+            let held = held_passwords(&tab.log);
+            values = snapshot::redact_copied_password_values(&mut documents, &held);
         }
         let mut hidden = false;
         let within = match &root {
@@ -3607,7 +3621,7 @@ impl Shared {
                 })
             };
             (!hidden)
-                .then(|| snapshot::render(&documents, within, assign))
+                .then(|| snapshot::render(&documents, &values, within, assign))
                 .flatten()
         };
         let text = match (rendered, root) {
@@ -6528,14 +6542,7 @@ impl Context for ChromiumContext {
     }
 
     async fn typed_passwords(&self, tab: &TabId) -> Result<Vec<String>> {
-        let log = self.log(tab).await?;
-        let passwords = log
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .passwords
-            .clone();
-        let values = passwords.lock().unwrap_or_else(|e| e.into_inner()).values();
-        Ok(values)
+        Ok(held_passwords(&*self.log(tab).await?))
     }
 
     async fn trace_start(&self, tab: &TabId) -> Result<()> {

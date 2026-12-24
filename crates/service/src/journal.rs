@@ -346,6 +346,10 @@ impl Values {
         variable(self.next)
     }
 
+    fn typed(&self, text: &str) -> bool {
+        self.indices.contains_key(text)
+    }
+
     fn lost(&self) -> bool {
         self.overflowed || self.setup_lost > 0
     }
@@ -481,6 +485,12 @@ fn ends_with_start_of(text: &str, value: &str) -> bool {
     })
 }
 
+/// Whether `describe.js` can have cut this label, text or test id: at 64 UTF-16
+/// units, or one less before a surrogate pair.
+fn was_cut(described: &str) -> bool {
+    described.encode_utf16().count() >= 63
+}
+
 fn variable(index: usize) -> String {
     format!("{{value_{index}}}")
 }
@@ -575,6 +585,8 @@ pub(crate) struct Pending {
     started: Instant,
     secrets: Option<Arc<secrets::Redactor>>,
     retained: Option<Arc<secrets::Redactor>>,
+    /// What the tab's password fields held.
+    passwords: Vec<String>,
 }
 
 impl Pending {
@@ -752,6 +764,7 @@ impl Pending {
             started: Instant::now(),
             secrets: secret,
             retained,
+            passwords: Vec::new(),
         })
     }
 
@@ -786,6 +799,12 @@ impl Pending {
         target.frame.get_or_insert(origin);
     }
 
+    /// Hides what the tab's password fields held, `passwords`, also when no
+    /// call typed it.
+    pub(crate) fn hide(&mut self, passwords: Vec<String>) {
+        self.passwords = passwords;
+    }
+
     pub(crate) fn finish(
         self,
         session: &Session,
@@ -817,16 +836,20 @@ impl Pending {
         event.at = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
         event.duration_ms = self.started.elapsed().as_millis() as u64;
         let values = lock(&session.values);
+        // One this session typed is its variable, which a replay can fill in.
+        let untyped = self.passwords.iter().filter(|p| !values.typed(p));
         let redactor = secrets::Redactor::combined(
             self.secrets
                 .iter()
                 .chain(&self.retained)
                 .chain(&retained)
                 .chain(&values.workflow_redactor)
+                .chain(&secrets::Redactor::held(untyped))
                 .chain(&values.setup_redactor)
                 .map(|r| &**r),
-        );
-        scrub(&mut event, &values, redactor.as_deref());
+        )
+        .and_then(|all| all.over(&self.passwords));
+        scrub(&mut event, &values, redactor.as_deref(), &self.passwords);
         Some(event)
     }
 }
@@ -997,8 +1020,29 @@ fn condition_target(condition: &Condition) -> Option<&Target> {
 
 /// The final scrub covers every string from the client or page. Scrubbing
 /// strings before JSON encoding keeps escapes and schema fields intact,
-/// even when a secret is a quote or happens to equal a key.
-fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Redactor>) {
+/// even when a secret is a quote or happens to equal a key. `passwords` are
+/// what the tab's password fields held; `secrets` has those no call typed.
+fn scrub(
+    event: &mut JournalEvent,
+    values: &Values,
+    secrets: Option<&secrets::Redactor>,
+    passwords: &[String],
+) {
+    // One typed as an address has it, in lowercase and without spaces around
+    // it, has a variable that is found there.
+    let as_typed = |p: &String| values.typed(&p.to_ascii_lowercase()) && secrets::norm(p) == *p;
+    let untyped = passwords.iter().filter(|p| !as_typed(p));
+    let untyped = secrets::Redactor::held(untyped).and_then(|r| r.for_host());
+    let secrets_there = secrets.and_then(|s| s.for_address());
+    let hidden = secrets::Redactor::combined(secrets_there.iter().chain(&untyped).map(|r| &**r));
+    // A host is lowercase, however a value was typed.
+    let in_lowercase = |url: &str| {
+        let mut shown = url.to_owned();
+        if let Some(hidden) = &hidden {
+            hidden.str(&mut shown);
+        }
+        shown != url
+    };
     let field = |field: &mut Option<String>, replace_values: bool| {
         let Some(mut text) = field.take() else {
             return;
@@ -1041,6 +1085,10 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
                 && text
                     .as_ref()
                     .is_some_and(|s| s.len() <= FIELD_BYTES && values.locator_contains_value(s)))
+            || (locator
+                && (text.as_ref()).is_some_and(|s| {
+                    was_cut(s) && passwords.iter().any(|p| ends_with_start_of(s, p))
+                }))
         {
             *text = None;
         } else {
@@ -1080,11 +1128,7 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
             css_field(&mut t.css);
             if let Some(origin) = &mut t.frame {
                 // Hidden or not, the target stays one in a frame.
-                let mut shown = origin.clone();
-                if let Some(redactor) = secrets.and_then(|s| s.for_host()) {
-                    redactor.str(&mut shown);
-                }
-                if shown != *origin || values.origin_contains_value(origin) {
+                if in_lowercase(origin) || values.origin_contains_value(origin) {
                     *origin = SECRET_MARK.to_owned();
                 }
             }
@@ -1098,8 +1142,16 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
             }
         }
     };
+    let address = |url: &mut Option<String>| {
+        // Before variables go in: a typed value can be a start of a password.
+        if url.as_deref().is_some_and(in_lowercase) {
+            *url = Some(SECRET_MARK.to_owned());
+        } else {
+            input_field(url, false);
+        }
+    };
     input_field(&mut event.action, false);
-    input_field(&mut event.url, false);
+    address(&mut event.url);
     target(&mut event.target);
     field(&mut event.key, false);
     input_field(&mut event.name, false);
@@ -1111,11 +1163,15 @@ fn scrub(event: &mut JournalEvent, values: &Values, secrets: Option<&secrets::Re
         agent.name = name.unwrap_or_default();
     }
     for step in event.steps.iter_mut().flatten() {
-        input_field(&mut step.url, false);
+        address(&mut step.url);
         target(&mut step.target);
         field(&mut step.key, false);
         if let Some(until) = &mut step.until {
-            input_field(&mut until.text, false);
+            if until.kind == "url" {
+                address(&mut until.text);
+            } else {
+                input_field(&mut until.text, false);
+            }
         }
     }
 }
@@ -1545,7 +1601,7 @@ mod tests {
                 "url":"https://fixture.test:8143/?q=e&x=1"}"#,
         )
         .unwrap();
-        scrub(&mut event, &values, None);
+        scrub(&mut event, &values, None, &[]);
         let target = event.target.unwrap();
         assert_eq!(target.role.as_deref(), Some("textbox"));
         assert_eq!(target.name.as_deref(), Some("Save 123"));
@@ -1612,7 +1668,7 @@ mod tests {
             (r"#a\.b", Some(r"#a\.b")),
         ] {
             let mut e = event(css);
-            scrub(&mut e, &values, Some(&secret));
+            scrub(&mut e, &values, Some(&secret), &[]);
             let line = serde_json::to_string(&e).unwrap();
             assert!(
                 !line.contains("assword") && !line.contains("typed"),
@@ -1644,7 +1700,7 @@ mod tests {
                          {"step":"click","target":{"css":"[value='one more']"}}]}"#,
         )
         .unwrap();
-        scrub(&mut event, &values, None);
+        scrub(&mut event, &values, None, &[]);
         assert!(event.url.is_none() && event.action.is_none());
         let steps = serde_json::to_value(event.steps).unwrap();
         assert!(steps[0].get("url").is_none());
@@ -1844,6 +1900,69 @@ mod tests {
         let target = parsed.target.unwrap();
         assert!(target.name.is_none());
         assert_eq!(target.css.as_deref(), Some(SECRET_MARK));
+    }
+
+    #[test]
+    fn an_address_hides_a_password_whose_start_was_typed() {
+        let mut journal = Journal::new(Path::new("/unused"), &[]);
+        Arc::get_mut(&mut journal.settings).unwrap().full_urls = true;
+        for (typed, password, shown) in [
+            // The user name is the start of the password.
+            (["hunter", "Hunter22"], "Hunter22", SECRET_MARK),
+            (["hunter", "other"], "Hunter22", SECRET_MARK),
+            (["hunter", " hunter22 "], " hunter22 ", SECRET_MARK),
+            // A short one is all of a parameter.
+            (["hunter", "other"], "A1", SECRET_MARK),
+            // Typed as the host has it, it is a replay's variable.
+            (
+                ["hunter", "hunter22"],
+                "hunter22",
+                "https://{value_2}.test/",
+            ),
+        ] {
+            let session = Session::default();
+            for value in typed {
+                lock(&session.values).variable(value);
+            }
+            let op = Op::Navigate {
+                tab: "t1".into(),
+                url: match password {
+                    "A1" => "https://a.test/?pin=A1&n=2".into(),
+                    _ => "https://hunter22.test/".into(),
+                },
+            };
+            let mut pending =
+                Pending::new(&journal, &session, "w1", Some("t1"), &op, None, None).unwrap();
+            pending.hide(vec![password.into()]);
+            let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+            assert_eq!(event.url.as_deref(), Some(shown), "{typed:?}");
+        }
+    }
+
+    /// It is all of the second label, and only starts the first.
+    #[test]
+    fn a_short_password_no_call_typed_leaves_other_labels() {
+        let journal = Journal::new(Path::new("/unused"), &[]);
+        let session = Session::default();
+        let click = Op::Click {
+            tab: "t1".into(),
+            r#ref: "e1".into(),
+        };
+        for (label, kept) in [
+            ("12 items", "12 items"),
+            ("12\" display", "12\" display"),
+            ("12", SECRET_MARK),
+        ] {
+            let mut pending =
+                Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None).unwrap();
+            pending.describe(Described {
+                label: Some(label.into()),
+                ..Described::default()
+            });
+            pending.hide(vec!["12".into()]);
+            let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+            assert_eq!(event.target.unwrap().label.as_deref(), Some(kept));
+        }
     }
 
     #[test]
