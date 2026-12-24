@@ -1137,6 +1137,8 @@ struct Tab {
     page_script: Arc<Mutex<()>>,
     /// The revision whose page a page script left stuck.
     page_script_stuck: std::sync::Mutex<Option<u64>>,
+    /// Whether the page script that has the turn was sent to the page.
+    page_script_sent: AtomicBool,
     /// Keys left down by `key_down`, in press order.
     held: std::sync::Mutex<Vec<HeldKey>>,
     /// The pointer button left down by `Pointer::Down`.
@@ -1803,29 +1805,43 @@ impl Shared {
     /// whether it unloaded. Runs as its own task: a parked tab is always
     /// settled, even when the call that started the unload is dropped.
     /// `by_timer` spares a touched tab: only the loaded-tab cap unloads one.
+    /// With `stuck`, only while the tab still shows that page.
     async fn unload(
         self: &Arc<Self>,
         id: &str,
         target: &str,
         idle: Duration,
         by_timer: bool,
+        stuck: Option<&page_script::StuckPage>,
     ) -> bool {
         let (this, id, target) = (self.clone(), id.to_owned(), target.to_owned());
-        tokio::spawn(async move { this.unload_now(&id, &target, idle, by_timer).await })
-            .await
-            .unwrap_or(false)
+        let stuck = stuck.cloned();
+        tokio::spawn(async move {
+            this.unload_now(&id, &target, idle, by_timer, stuck.as_ref())
+                .await
+        })
+        .await
+        .unwrap_or(false)
     }
 
-    async fn unload_now(&self, id: &str, target: &str, idle: Duration, by_timer: bool) -> bool {
+    async fn unload_now(
+        &self,
+        id: &str,
+        target: &str,
+        idle: Duration,
+        by_timer: bool,
+        stuck: Option<&page_script::StuckPage>,
+    ) -> bool {
         let restoring: Arc<Mutex<()>> = Arc::default();
         let _held = restoring.clone().lock_owned().await;
-        let Some(mut tab) = self.park(id, target, idle, by_timer, &restoring).await else {
+        let parked = self.park(id, target, idle, by_timer, stuck, &restoring);
+        let Some(mut tab) = parked.await else {
             return false;
         };
         self.settle_pick_on_unload(&mut tab, &TabId(id.to_owned()))
             .await;
         // Read while no call can change the page: what it shows now.
-        let last = match self.target_info(target).await {
+        let last = match self.last_info(target, stuck).await {
             Ok((url, title)) => Some(LastShown {
                 session_storage: self.session_storage(&tab, &url).await,
                 url,
@@ -1860,6 +1876,20 @@ impl Shared {
         self.settle_unload(id, tab, &restoring, last, gone).await
     }
 
+    /// [`Shared::target_info`] of a tab that unloads. Chromium names no URL
+    /// while one document replaces another.
+    async fn last_info(
+        &self,
+        target: &str,
+        stuck: Option<&page_script::StuckPage>,
+    ) -> Result<(String, String)> {
+        let (url, title) = self.target_info(target).await?;
+        match stuck {
+            Some(page) if url.is_empty() => Ok((page.url.clone(), title)),
+            _ => Ok((url, title)),
+        }
+    }
+
     /// Takes the tab out of the registry if no call uses it and leaves it
     /// parked there as still closing, until [`Self::settle_unload`].
     async fn park(
@@ -1868,14 +1898,23 @@ impl Shared {
         target: &str,
         idle: Duration,
         by_timer: bool,
+        stuck: Option<&page_script::StuckPage>,
         restoring: &Arc<Mutex<()>>,
     ) -> Option<Tab> {
         // Shown while it is parked; refreshed once no call can change the
         // page.
-        let (url, title) = self.target_info(target).await.ok()?;
+        let (url, title) = self.last_info(target, stuck).await.ok()?;
+        // Under the registry lock: a person's load, which holds no call, can
+        // have left the page meanwhile, or be about to once it crashed.
+        let left = |t: &Tab| {
+            stuck.is_some_and(|page| {
+                t.revision.get() != page.revision
+                    || (self.cdp.crashed(&t.session) && t.revision.opening())
+            })
+        };
         let mut registry = self.tabs.lock().await;
         if !matches!(registry.get(id), Some(Slot::Live(t))
-            if t.target == target && unused(t, idle) && !(by_timer && t.touched()))
+            if t.target == target && unused(t, idle) && !(by_timer && t.touched()) && !left(t))
         {
             return None;
         }
@@ -2044,7 +2083,7 @@ impl Shared {
             };
             // Unloaded or not (a call took it meanwhile), it is not tried
             // again; the count is taken anew.
-            self.unload(&id, &target, Duration::ZERO, false).await;
+            self.unload(&id, &target, Duration::ZERO, false, None).await;
             tried.insert(id);
         }
     }
@@ -2607,6 +2646,7 @@ impl Shared {
             busy: Arc::default(),
             page_script: Arc::default(),
             page_script_stuck: std::sync::Mutex::default(),
+            page_script_sent: AtomicBool::default(),
             loading: navigation::Loading::default(),
             stops: navigation::Stops::default(),
             log,
@@ -5320,12 +5360,16 @@ impl ChromiumContext {
                     DriveInput::Back => -1,
                     _ => 1,
                 };
-                self.step_history(&tab, offset).await?;
+                let step = self.step_history(&tab, offset);
+                self.leave_freed(&tab, step).await?;
             }
-            DriveInput::Navigate(url) => self.start_load(&tab, url).await?,
+            DriveInput::Navigate(url) => {
+                self.leave_freed(&tab, self.start_load(&tab, url)).await?;
+            }
             DriveInput::Reload => {
-                self.free_page(&tab).await?;
-                self.leave_page(&tab, "Page.reload", json!({})).await?;
+                let reload = self.leave_page(&tab, "Page.reload", json!({}));
+                self.leave_freed(&tab, async { reload.await.map(drop) })
+                    .await?;
             }
             DriveInput::Stop => self.stop_tab(Some(&tab), &tab.loading).await?,
             DriveInput::Paste(_) | DriveInput::Scale(_) => unreachable!("sent above"),
@@ -5574,7 +5618,7 @@ impl Context for ChromiumContext {
         idle_tabs.sort_by_key(|(id, _)| tab_number(id));
         let mut unloaded = Vec::new();
         for (id, target) in idle_tabs {
-            if self.unload(&id, &target, idle, true).await {
+            if self.unload(&id, &target, idle, true, None).await {
                 unloaded.push(TabId(id));
             }
         }
@@ -5805,7 +5849,8 @@ impl Context for ChromiumContext {
         };
         let loaded = async {
             let _busy = tab.turn().await?;
-            self.navigate_tab(&tab, url).await?;
+            self.navigate_registered(&tab, url, tab.loading.begin())
+                .await?;
             // Going back must not reach the blank page it started on.
             self.forget_initial_blank(&tab).await
         }
@@ -5992,7 +6037,12 @@ impl Context for ChromiumContext {
         if !restored {
             clast_browser_engine::may_start()?;
         }
-        let navigated = self.navigate_tab(&tab, url).await;
+        let navigated = if restored {
+            self.navigate_registered(&tab, url, tab.loading.begin())
+                .await
+        } else {
+            self.navigate_tab(&tab, url).await
+        };
         self.restored_session_storage(&tab).await;
         navigated?;
         // A tab restored at about:blank must not go back to it either.
@@ -10832,7 +10882,7 @@ mod tests {
         let lock: Arc<Mutex<()>> = Arc::default();
         let held = lock.clone().lock_owned().await;
         let tab = context
-            .park(&a.0, &target, Duration::ZERO, false, &lock)
+            .park(&a.0, &target, Duration::ZERO, false, None, &lock)
             .await
             .expect("no call uses it");
         let last = LastShown {
@@ -10879,7 +10929,7 @@ mod tests {
         let target = context.tab(&a).await.unwrap().target.clone();
         let lock: Arc<Mutex<()>> = Arc::default();
         let tab = context
-            .park(&a.0, &target, Duration::ZERO, false, &lock)
+            .park(&a.0, &target, Duration::ZERO, false, None, &lock)
             .await
             .expect("no call uses it");
         let session = json!({ "sessionId": tab.session });

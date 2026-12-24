@@ -1129,14 +1129,15 @@ the script does not run and the page keeps working, for example on a
 calculation an earlier script began: try again. Code that never ends then
 keeps the tab busy: navigate or close the tab.
 Chromium cannot stop every script: a thrown error whose `name` getter never
-returns is one. The call then times out after about 10 more seconds, and the
+returns is one. The call then takes about 10 seconds longer, a little more
+with popups, and times out, and the
 service unloads the page. Its state is lost and the next command loads it
 again. A recording, trace, live view or other call on the tab holds that up,
 and the error says so. Until it ends, commands that need the page fail at
 once with `page_crashed`, or with `timeout` if the page was leaving for
 another one. Once it ends, the service unloads the page. A page that shares
-the process, such as a popup or its opener, crashes too: navigate that tab
-to load a page again, or close it.
+the process, as a popup of the same origin does, crashes too: navigate that
+tab to load a page again, or close it.
 If the script opens a [dialog](#dialogs), the reply is `dialog_open`
 without the script's value. The rest of the script runs once the dialog is
 answered, also when a person who took the tab over answers it.

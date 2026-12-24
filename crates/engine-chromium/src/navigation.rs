@@ -17,6 +17,9 @@ const QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long a page about to be left may take to answer before the script that
 /// keeps it busy is ended, and how long ending it may take.
 const PAGE_ANSWERS: std::time::Duration = std::time::Duration::from_secs(1);
+/// Why a document the server has sent does not show.
+const NO_WAY: &str = "; the server answered, but the page before is busy and does not give way: \
+                      close the tab if it stays so";
 const LOAD_STOPPED: &str = "load stopped";
 const LOAD_CRASHED: &str = "the page crashed before it loaded; try again";
 
@@ -232,30 +235,59 @@ impl Shared {
     /// Ends a script that keeps the page busy before another document takes its
     /// place. Chromium can put that into the same renderer, and passes the page
     /// nothing more once the server has answered: a script that never ends
-    /// would leave the tab between the two for good (#699).
-    pub(super) async fn free_page(&self, tab: &Tab) -> Result<()> {
-        // The navigation ends a page script of the tab, which then frees the
+    /// would leave the tab between the two for good (#699). False if the page
+    /// stays busy.
+    pub(super) async fn free_page(&self, tab: &Tab) -> Result<bool> {
+        // The navigation ends a page script that runs, which then frees the
         // page itself.
-        if tab.page_script.try_lock().is_err() {
-            return Ok(());
+        if tab.page_script.try_lock().is_err() && tab.page_script_sent.load(Ordering::Relaxed) {
+            return Ok(true);
         }
         // With another document on its way it may be too late, and what ends
         // the script could reach that document instead.
         let revision = tab.revision.get();
         let leaves = || tab.revision.opening() || tab.revision.get() != revision;
         if leaves() {
-            return Ok(());
+            return Ok(true);
         }
         let free = async {
             if page_script::answers(self, tab, PAGE_ANSWERS).await || leaves() {
-                return Ok(());
+                return Ok(true);
             }
             // A person can have taken the tab over meanwhile.
             clast_browser_engine::may_start()?;
-            page_script::free_renderer(self, tab, revision, PAGE_ANSWERS).await;
-            clast_browser_engine::may_start()
+            Ok(page_script::free_renderer(self, tab, revision, PAGE_ANSWERS).await)
         };
         self.unless_dialog(tab, free).await
+    }
+
+    /// Runs `leave`, a person's way to another document, after
+    /// [`Shared::free_page`]. Fails if that could not free the page and the
+    /// document now waits for it.
+    pub(super) async fn leave_freed(
+        &self,
+        tab: &Tab,
+        leave: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let freed = self.free_page(tab).await?;
+        let revision = tab.revision.get();
+        leave.await?;
+        if freed {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + QUICK_FAILURE;
+        while tab.revision.get() == revision && tab.revision.opening() {
+            if tokio::time::Instant::now() >= deadline {
+                return match self.history(tab).await {
+                    Err(EngineError::Engine(m)) if m.contains("Not attached") => {
+                        Err(EngineError::Timeout(format!("the next page{NO_WAY}")))
+                    }
+                    _ => Ok(()),
+                };
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Ok(())
     }
 
     pub(super) async fn history(&self, tab: &Tab) -> Result<History> {
@@ -296,13 +328,12 @@ impl Shared {
             same_url_index,
         };
         clast_browser_engine::may_start()?;
-        self.load(tab, navigation, wait).await
+        self.load(tab, navigation, wait, true).await
     }
 
     /// Starts a person's move through the history. Their next input does
     /// not wait for the page, as after a click on a link.
     pub(super) async fn step_history(&self, tab: &Tab, offset: isize) -> Result<()> {
-        self.free_page(tab).await?;
         let mut tries = 0;
         loop {
             let (entry, ..) = self.history(tab).await?.entry(offset)?;
@@ -321,7 +352,6 @@ impl Shared {
     /// Starts a person's load of `url`, as [`Shared::step_history`] starts
     /// their move through the history.
     pub(super) async fn start_load(&self, tab: &Tab, url: &str) -> Result<()> {
-        self.free_page(tab).await?;
         let go = async {
             let go = self.leave_page(tab, "Page.navigate", json!({ "url": url }));
             Ok(load_error(tab, &go.await?).await)
@@ -352,23 +382,25 @@ impl Shared {
         }
     }
 
+    /// Loads `url` in a tab that shows a page.
     pub(super) async fn navigate_tab(&self, tab: &Tab, url: &str) -> Result<()> {
-        self.navigate_registered(tab, url, tab.loading.begin())
+        self.load(tab, Navigation::Url(url), tab.loading.begin(), true)
             .await
     }
 
-    /// [`Shared::navigate_tab`] for a load registered earlier.
+    /// Loads `url` in a tab that shows nothing yet, for a load registered
+    /// earlier.
     pub(super) async fn navigate_registered(
         &self,
         tab: &Tab,
         url: &str,
         wait: LoadWait<'_>,
     ) -> Result<()> {
-        self.load(tab, Navigation::Url(url), wait).await
+        self.load(tab, Navigation::Url(url), wait, false).await
     }
 
     pub(super) async fn reload_tab(&self, tab: &Tab) -> Result<()> {
-        self.load(tab, Navigation::Reload, tab.loading.begin())
+        self.load(tab, Navigation::Reload, tab.loading.begin(), true)
             .await
     }
 
@@ -436,7 +468,14 @@ impl Shared {
         Ok(true)
     }
 
-    async fn load(&self, tab: &Tab, navigation: Navigation<'_>, wait: LoadWait<'_>) -> Result<()> {
+    /// `leaves`: whether the tab shows a page, which it leaves.
+    async fn load(
+        &self,
+        tab: &Tab,
+        navigation: Navigation<'_>,
+        wait: LoadWait<'_>,
+        leaves: bool,
+    ) -> Result<()> {
         let (method, params, same_url_index) = match &navigation {
             Navigation::Url(url) => ("Page.navigate", json!({ "url": url }), None),
             Navigation::History {
@@ -457,8 +496,7 @@ impl Shared {
                 _ => format!("load after {method}"),
             };
             if waits.load(Ordering::Relaxed) {
-                load += "; the server answered, but the page before is busy and does not give \
-                         way: close the tab if it stays so";
+                load += NO_WAY;
             }
             EngineError::Timeout(load)
         };
@@ -466,7 +504,12 @@ impl Shared {
         // and nothing could answer for the page.
         let in_main = |p: &Value| p["frameId"] == tab.target.as_str();
         let run = async {
-            self.free_page(tab).await?;
+            if leaves {
+                self.free_page(tab).await?;
+                // A person can have taken the tab over while the page was
+                // asked, also if it answered.
+                clast_browser_engine::may_start()?;
+            }
             let mut events = self.cdp.subscribe();
             let since = tab.log.lock().unwrap_or_else(|e| e.into_inner()).now();
             let reply = self.call(tab, method, params).await?;

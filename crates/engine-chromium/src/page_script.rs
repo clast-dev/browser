@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -55,7 +56,11 @@ pub(super) async fn run(
         // An unload that something else held up, such as a recording.
         let target = tab.target.clone();
         drop(tab);
-        let end = discard(&engine, &id, &target, revision, "about:blank").await;
+        let page = StuckPage {
+            revision,
+            url: "about:blank".into(),
+        };
+        let end = discard(&engine, &id, &target, &page).await;
         let _ = reply.send(Err(unstoppable(end)));
         return;
     }
@@ -74,7 +79,8 @@ pub(super) async fn run(
         }
     };
     let page = OnceLock::new();
-    let sent = AtomicBool::new(false);
+    let sent = &tab.page_script_sent;
+    sent.store(false, Ordering::Relaxed);
     let evaluate = async {
         let (url, _) = engine.target_info(&tab.target).await?;
         let _ = page.set(url.clone());
@@ -129,19 +135,15 @@ pub(super) async fn run(
     } else {
         let target = tab.target.clone();
         *stuck(&tab) = Some(revision);
-        let page = page.get().map_or("about:blank", String::as_str);
-        end_renderer(&engine, &tab, revision, page).await;
+        let page = StuckPage {
+            revision,
+            url: page.into_inner().unwrap_or_else(|| "about:blank".into()),
+        };
+        end_renderer(&engine, &tab, &page).await;
         drop(tab);
-        let end = discard(&engine, &id, &target, revision, page).await;
+        let end = discard(&engine, &id, &target, &page).await;
         if matches!(end, Discard::Held) {
-            let page = page.to_owned();
-            tokio::spawn(discard_later(
-                Arc::downgrade(&engine),
-                id,
-                target,
-                revision,
-                page,
-            ));
+            tokio::spawn(discard_later(Arc::downgrade(&engine), id, target, page));
         }
         result.map(|result| match end {
             Discard::Moved => result,
@@ -447,29 +449,29 @@ pub(super) async fn answers(engine: &Shared, tab: &Tab, within: Duration) -> boo
     !asked.await.is_err_and(|e| e.timed_out)
 }
 
-/// Crashes the renderer of a stuck page, which a popup or opener can share.
-/// `page` is the URL the script ran at.
-async fn end_renderer(engine: &Shared, tab: &Tab, revision: u64, page: &str) {
+/// Crashes the renderer of the page `stuck`, which a popup or opener can share.
+async fn end_renderer(engine: &Shared, tab: &Tab, stuck: &StuckPage) {
     let crash = |tab: &Tab| {
         engine
             .cdp
             .send_and_forget(Some(&tab.session), "Page.crash", json!({}));
     };
+    let same = || tab.revision.get() == stuck.revision;
     crash(tab);
     if crash_reported(engine, tab).await {
         return;
     }
     // Chromium holds the command back once the page's next document waits for
     // the renderer (#687). A page that shares it still takes the command.
-    for beside in engine.related(tab, page).await {
-        if !answers(engine, &beside, CRASH_TIME).await {
+    for beside in engine.sharing_renderer(tab, &stuck.url).await {
+        let shown = beside.revision.get();
+        if !answers(engine, &beside, CRASH_TIME).await && same() && beside.revision.get() == shown {
             crash(&beside);
             if crash_reported(engine, tab).await {
                 return;
             }
         }
     }
-    let same = || tab.revision.get() == revision;
     engine.cdp.hold_stuck(&tab.session, same);
 }
 
@@ -485,38 +487,64 @@ async fn crash_reported(engine: &Shared, tab: &Tab) -> bool {
 }
 
 impl Shared {
-    /// The loaded tabs that opened each other with `tab` among them and show
-    /// a page of `url`'s origin: those pages share a renderer.
-    async fn related(&self, tab: &Tab, url: &str) -> Vec<InUse> {
-        let Some(origin) = site_data::origin(url) else {
+    /// The other loaded tabs whose page has `url`'s origin and can reach, or
+    /// be reached by, `tab`'s page as its popup or opener: Chromium keeps such
+    /// pages in one renderer. A popup loaded again after an unload cannot, and
+    /// has its own.
+    async fn sharing_renderer(&self, tab: &Tab, url: &str) -> Vec<InUse> {
+        let (Some(origin), Ok(targets)) = (
+            site_data::origin(url),
+            self.cdp.call(None, "Target.getTargets", json!({})).await,
+        ) else {
             return Vec::new();
         };
-        let root = |id: &TabId| {
-            let mut root = id.clone();
-            while let Some(opener) = self.opener(&root) {
-                root = opener;
-            }
-            root
+        let targets = targets["targetInfos"].as_array().map_or(&[][..], |t| t);
+        let linked = || {
+            targets
+                .iter()
+                .filter(|t| t["canAccessOpener"] == true)
+                .filter_map(|t| Some([t["targetId"].as_str()?, t["openerId"].as_str()?]))
         };
-        let family = root(&tab.id);
+        let mut family = HashSet::from([tab.target.as_str()]);
+        loop {
+            let known = family.len();
+            for pair in linked() {
+                if pair.iter().any(|t| family.contains(t)) {
+                    family.extend(pair);
+                }
+            }
+            if family.len() == known {
+                break;
+            }
+        }
+        family.remove(tab.target.as_str());
+        let same_origin = |t: &&Value| {
+            let shown = t["url"].as_str().and_then(site_data::origin);
+            shown.as_ref() == Some(&origin)
+        };
+        let shares: HashSet<_> = targets
+            .iter()
+            .filter(same_origin)
+            .filter_map(|t| t["targetId"].as_str())
+            .filter(|t| family.contains(t))
+            .collect();
         let registry = self.tabs.lock().await;
         let live = registry.values().filter_map(|slot| match slot {
-            Slot::Live(other) if other.id != tab.id && root(&other.id) == family => {
+            Slot::Live(other) if shares.contains(other.target.as_str()) => {
                 Some(InUse(other.clone()))
             }
             _ => None,
         });
-        let live: Vec<_> = live.collect();
-        drop(registry);
-        let mut related = Vec::new();
-        for other in live {
-            let shown = self.target_info(&other.target).await;
-            if shown.is_ok_and(|(url, _)| site_data::origin(&url).as_ref() == Some(&origin)) {
-                related.push(other);
-            }
-        }
-        related
+        live.collect()
     }
+}
+
+/// A page that a script left stuck.
+#[derive(Clone)]
+pub(super) struct StuckPage {
+    pub(super) revision: u64,
+    /// Where the script ran.
+    pub(super) url: String,
 }
 
 enum Discard {
@@ -527,18 +555,12 @@ enum Discard {
     Held,
 }
 
-/// Unloads a tab whose page is stuck: its next use loads it again. Another
-/// call can hold the tab for a moment. `page` is the URL the script ran at.
-async fn discard(
-    engine: &Arc<Shared>,
-    id: &TabId,
-    target: &str,
-    revision: u64,
-    page: &str,
-) -> Discard {
+/// Unloads a tab whose page is `stuck`: its next use loads it again. Another
+/// call can hold the tab for a moment.
+async fn discard(engine: &Arc<Shared>, id: &TabId, target: &str, stuck: &StuckPage) -> Discard {
     let deadline = Instant::now() + DISCARD_TIME;
     loop {
-        match try_discard(engine, id, target, revision, page).await {
+        match try_discard(engine, id, target, stuck).await {
             Discard::Held if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -547,50 +569,28 @@ async fn discard(
     }
 }
 
-async fn try_discard(
-    engine: &Arc<Shared>,
-    id: &TabId,
-    target: &str,
-    revision: u64,
-    page: &str,
-) -> Discard {
-    match engine.tabs.lock().await.get(&id.0) {
-        Some(Slot::Live(tab)) if tab.target == target && tab.revision.get() == revision => {
-            // A person's load after the crash, which holds no call. A page
-            // that takes no command has no such load.
-            if tab.revision.opening() && engine.cdp.crashed(&tab.session) {
-                return Discard::Held;
-            }
-        }
-        _ => return Discard::Moved,
+async fn try_discard(engine: &Arc<Shared>, id: &TabId, target: &str, stuck: &StuckPage) -> Discard {
+    let shows = matches!(engine.tabs.lock().await.get(&id.0), Some(Slot::Live(tab))
+        if tab.target == target && tab.revision.get() == stuck.revision);
+    if !shows {
+        return Discard::Moved;
     }
-    if !engine.unload(&id.0, target, Duration::ZERO, false).await {
-        return Discard::Held;
+    let unload = engine.unload(&id.0, target, Duration::ZERO, false, Some(stuck));
+    match unload.await {
+        true => Discard::Unloaded,
+        false => Discard::Held,
     }
-    // Chromium names no URL while one document replaces another.
-    if let Some(Slot::Unloaded(parked)) = engine.tabs.lock().await.get_mut(&id.0)
-        && parked.info.url.is_empty()
-    {
-        page.clone_into(&mut parked.info.url);
-    }
-    Discard::Unloaded
 }
 
 /// [`discard`] once what holds the tab ends.
-async fn discard_later(
-    engine: Weak<Shared>,
-    id: TabId,
-    target: String,
-    revision: u64,
-    page: String,
-) {
+async fn discard_later(engine: Weak<Shared>, id: TabId, target: String, stuck: StuckPage) {
     loop {
         tokio::time::sleep(RETRY_DISCARD).await;
         // Not kept while it waits: the context can go away.
         let Some(engine) = engine.upgrade() else {
             return;
         };
-        let end = try_discard(&engine, &id, &target, revision, &page).await;
+        let end = try_discard(&engine, &id, &target, &stuck).await;
         if !matches!(end, Discard::Held) {
             return;
         }

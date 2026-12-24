@@ -1,5 +1,7 @@
 //! A tab whose page is stuck in a script (#687, #699).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clast_browser_engine::test_setup::SetupChange;
@@ -10,7 +12,8 @@ use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::sync::Semaphore;
+use tokio::time::{sleep, timeout};
 
 /// Chromium cannot end this one: it formats the thrown error.
 const STUCK: &str = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
@@ -34,33 +37,63 @@ async fn context() -> (Chromium, ChromiumContext) {
     (chromium, context)
 }
 
-/// Serves pages titled by their path. `/loop` tells `/looping` that its script
-/// is about to run for good, which `looping` counts, and `/empty` is no page.
-async fn serve() -> (u16, std::sync::Arc<tokio::sync::Semaphore>) {
+struct Pages {
+    port: u16,
+    /// A permit each time the script of `/loop` is about to run for good, or
+    /// a page waits for `/held`.
+    busy: Arc<Semaphore>,
+    /// Takes a permit to answer `/held`.
+    answer: Arc<Semaphore>,
+}
+
+impl Pages {
+    fn at(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// Returns once a page is busy.
+    async fn is_busy(&self) {
+        let busy = timeout(Duration::from_secs(20), self.busy.acquire()).await;
+        busy.expect("no page gets busy").unwrap().forget();
+    }
+}
+
+/// The body of a script that asks for `path` and waits for the answer.
+fn ask(path: &str) -> String {
+    format!(
+        "const request = new XMLHttpRequest();
+         request.open('GET', '{path}', false);
+         request.send();"
+    )
+}
+
+/// Serves pages titled by their path. The script of `/loop` never ends, nor
+/// can Chromium end that of `/stuck`. `/empty` is no page.
+async fn serve() -> Pages {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let looping = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-    let loops = looping.clone();
+    let pages = Pages {
+        port: listener.local_addr().unwrap().port(),
+        busy: Arc::new(Semaphore::new(0)),
+        answer: Arc::new(Semaphore::new(0)),
+    };
+    let (busy, answer) = (pages.busy.clone(), pages.answer.clone());
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let loops = loops.clone();
+            let (busy, answer) = (busy.clone(), answer.clone());
             tokio::spawn(async move {
                 let mut head = [0; 4096];
                 let read = stream.read(&mut head).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&head[..read]).into_owned();
                 let path = head.split(' ').nth(1).unwrap_or("/");
-                let body = match path {
-                    "/loop" => "<title>/loop</title><script>onload = () => setTimeout(() => {
-                         const request = new XMLHttpRequest();
-                         request.open('GET', '/looping', false);
-                         request.send();
-                         for (;;);
-                     }, 100)</script>"
-                        .to_owned(),
-                    _ => format!(
-                        "<title>{path}</title><a href=/popup target=_blank rel=opener>open</a>"
-                    ),
+                let script = match path {
+                    "/loop" => format!("{} for (;;);", ask("/looping")),
+                    "/stuck" => format!("{} {STUCK}", ask("/looping")),
+                    _ => String::new(),
                 };
+                let body = format!(
+                    "<title>{path}</title><a href=/popup target=_blank rel=opener>open</a>
+                     <script>onload = () => setTimeout(() => {{ {script} }}, 100)</script>"
+                );
                 let status = match path {
                     "/empty" => "204 No Content",
                     _ => "200 OK",
@@ -70,14 +103,18 @@ async fn serve() -> (u16, std::sync::Arc<tokio::sync::Semaphore>) {
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
+                if path == "/held" {
+                    busy.add_permits(1);
+                    answer.acquire().await.unwrap().forget();
+                }
                 let _ = stream.write_all(reply.as_bytes()).await;
                 if path == "/looping" {
-                    loops.add_permits(1);
+                    busy.add_permits(1);
                 }
             });
         }
     });
-    (port, looping)
+    pages
 }
 
 async fn first_ref(context: &ChromiumContext, tab: &TabId) -> String {
@@ -86,102 +123,149 @@ async fn first_ref(context: &ChromiumContext, tab: &TabId) -> String {
     found.split_once(']').unwrap().0.to_owned()
 }
 
-/// What calls that need the page of `tab` answer. Each takes milliseconds,
-/// and without an answer for the page it would wait 30 s.
-async fn refusals(context: &ChromiumContext, tab: &TabId, r: &str) -> Vec<EngineError> {
+/// What `call` fails with, within a second. It takes milliseconds, but another
+/// program can hold a busy machine up for longer, so it gets five tries.
+async fn refused_at_once<T>(
+    name: &str,
+    call: impl AsyncFn() -> Result<T, EngineError>,
+) -> EngineError {
+    for _ in 0..5 {
+        match timeout(Duration::from_secs(1), call()).await {
+            Ok(Ok(_)) => panic!("{name} works"),
+            Ok(Err(refused)) => return refused,
+            Err(_) => {}
+        }
+    }
+    panic!("{name} waits");
+}
+
+/// What calls that need the page of `tab` answer.
+async fn refusals(context: &ChromiumContext, tab: &TabId, r: &str) -> [EngineError; 4] {
     let script = SetupScript {
         source: "1".into(),
         origin: None,
     };
-    let add = SetupChange::Add(SetupItem::Script(script));
-    let limit = Duration::from_secs(10);
-    let snapshot = async { context.snapshot(tab).await.map(drop) };
-    let screenshot = async { context.screenshot(tab, &Area::Viewport).await.map(drop) };
-    let setup = async { context.change_setup(tab, add).await.map(drop) };
-    let refused = [
-        ("snapshot", timeout(limit, snapshot).await),
-        ("screenshot", timeout(limit, screenshot).await),
-        ("click", timeout(limit, context.click(tab, r)).await),
-        ("setup", timeout(limit, setup).await),
-    ];
-    refused
-        .into_iter()
-        .map(|(call, reply)| match reply {
-            Ok(reply) => reply.expect_err(call),
-            Err(_) => panic!("{call} waits"),
+    let add = || SetupChange::Add(SetupItem::Script(script.clone()));
+    let viewport = Area::Viewport;
+    [
+        refused_at_once("snapshot", async || context.snapshot(tab).await).await,
+        refused_at_once("screenshot", async || {
+            context.screenshot(tab, &viewport).await
         })
-        .collect()
+        .await,
+        refused_at_once("click", async || context.click(tab, r).await).await,
+        refused_at_once("setup", async || context.change_setup(tab, add()).await).await,
+    ]
+}
+
+enum Hold {
+    Stream,
+    Recording,
+    Trace,
+}
+
+/// Leaves a page that `hold` keeps loaded stuck in `script`.
+async fn held_page_says_so_and_unloads_after(hold: Hold, script: &str) {
+    let (_chromium, context) = context().await;
+    let pages = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let url = pages.at("/first");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let link = first_ref(&context, &tab).await;
+    let mut stream = None;
+    match hold {
+        Hold::Stream => stream = Some(context.frames(&tab).await.unwrap()),
+        Hold::Recording => context.record_start(&tab, &out).await.unwrap(),
+        Hold::Trace => context.trace_start(&tab).await.unwrap(),
+    }
+    let held = context
+        .run_page_script(&tab, script, Duration::from_secs(1))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(held.contains("end that"), "{held}");
+    for refused in refusals(&context, &tab, &link).await {
+        let named = match &refused {
+            EngineError::PageCrashed => script == STUCK,
+            EngineError::Timeout(why) => {
+                script == STUCK_LEAVING && why.contains("stuck in a script")
+            }
+            _ => false,
+        };
+        assert!(named, "{refused:?}");
+    }
+    context.tab_info(&tab).await.unwrap();
+    match hold {
+        Hold::Stream => drop(stream),
+        // What it made of the page is not the matter here.
+        Hold::Recording => drop(context.record_stop(&tab).await),
+        Hold::Trace => drop(context.trace_stop(&tab, &out).await),
+    }
+    // Without another script call or a navigation.
+    let shown = timeout(Duration::from_secs(20), async {
+        loop {
+            match context.snapshot(&tab).await {
+                Ok(snapshot) => break snapshot,
+                Err(EngineError::PageCrashed | EngineError::Timeout(_)) => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    })
+    .await
+    .expect("the page stays stuck");
+    assert_eq!(shown.url, url);
 }
 
 #[tokio::test]
 async fn a_stuck_page_that_a_stream_holds_says_so_and_unloads_after_it() {
-    let (_chromium, context) = context().await;
-    let (port, _) = serve().await;
-    let url = format!("http://127.0.0.1:{port}/first");
-    for script in [STUCK, STUCK_LEAVING] {
-        let tab = context.open_tab(Some(&url)).await.unwrap();
-        let link = first_ref(&context, &tab).await;
-        let stream = context.frames(&tab).await.unwrap();
-        let held = context
-            .run_page_script(&tab, script, Duration::from_secs(1))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(held.contains("end that"), "{held}");
-        for refused in refusals(&context, &tab, &link).await {
-            let named = match &refused {
-                EngineError::PageCrashed => script == STUCK,
-                EngineError::Timeout(why) => {
-                    script == STUCK_LEAVING && why.contains("stuck in a script")
-                }
-                _ => false,
-            };
-            assert!(named, "{refused:?}");
-        }
-        context.tab_info(&tab).await.unwrap();
-        drop(stream);
-        // Without another script call or a navigation.
-        let shown = timeout(Duration::from_secs(20), async {
-            loop {
-                match context.snapshot(&tab).await {
-                    Ok(snapshot) => break snapshot,
-                    Err(EngineError::PageCrashed | EngineError::Timeout(_)) => {
-                        sleep(Duration::from_millis(50)).await;
-                    }
-                    Err(error) => panic!("{error}"),
-                }
+    held_page_says_so_and_unloads_after(Hold::Stream, STUCK).await;
+}
+
+#[tokio::test]
+async fn a_stuck_page_that_was_leaving_says_so_and_unloads_after_a_stream() {
+    held_page_says_so_and_unloads_after(Hold::Stream, STUCK_LEAVING).await;
+}
+
+#[tokio::test]
+async fn a_stuck_page_unloads_after_its_recording() {
+    held_page_says_so_and_unloads_after(Hold::Recording, STUCK_LEAVING).await;
+}
+
+#[tokio::test]
+async fn a_stuck_page_unloads_after_its_trace() {
+    held_page_says_so_and_unloads_after(Hold::Trace, STUCK_LEAVING).await;
+}
+
+/// Opens `/first` and its popup.
+async fn open_popup(context: &ChromiumContext, pages: &Pages) -> [TabId; 2] {
+    let opener = context.open_tab(Some(&pages.at("/first"))).await.unwrap();
+    let link = first_ref(context, &opener).await;
+    context.click(&opener, &link).await.unwrap();
+    let popup = timeout(Duration::from_secs(20), async {
+        loop {
+            let tabs = context.list_tabs().await.unwrap();
+            let popup = tabs.into_iter().find(|(_, info)| info.title == "/popup");
+            if let Some((tab, _)) = popup
+                && !context.loading(&tab).await.unwrap()
+            {
+                break tab;
             }
-        })
-        .await
-        .expect("the page stays stuck");
-        assert_eq!(shown.url, url);
-        context.close_tab(&tab).await.unwrap();
-    }
+            sleep(Duration::from_millis(20)).await;
+        }
+    });
+    [opener, popup.await.expect("no popup")]
 }
 
 #[tokio::test]
 async fn a_popup_of_a_stuck_page_says_so_and_loads_a_page() {
     let (_chromium, context) = context().await;
-    let (port, _) = serve().await;
-    let url = format!("http://127.0.0.1:{port}/first");
+    let pages = serve().await;
+    let url = pages.at("/first");
     for script in [STUCK, STUCK_LEAVING] {
-        let opener = context.open_tab(Some(&url)).await.unwrap();
-        let link = first_ref(&context, &opener).await;
-        context.click(&opener, &link).await.unwrap();
-        let popup = timeout(Duration::from_secs(20), async {
-            loop {
-                let tabs = context.list_tabs().await.unwrap();
-                let popup = tabs.into_iter().find(|(_, info)| info.title == "/popup");
-                if let Some((tab, _)) = popup
-                    && !context.loading(&tab).await.unwrap()
-                {
-                    break tab;
-                }
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("no popup");
+        let [opener, popup] = open_popup(&context, &pages).await;
         let link = first_ref(&context, &popup).await;
         let unloaded = context
             .run_page_script(&opener, script, Duration::from_secs(1))
@@ -200,19 +284,36 @@ async fn a_popup_of_a_stuck_page_says_so_and_loads_a_page() {
     }
 }
 
-/// Opens `/loop` and returns once its script never ends.
-async fn open_loop(
-    context: &ChromiumContext,
-    port: u16,
-    looping: &tokio::sync::Semaphore,
-) -> TabId {
-    let url = format!("http://127.0.0.1:{port}/loop");
-    let tab = context.open_tab(Some(&url)).await.unwrap();
-    timeout(Duration::from_secs(20), looping.acquire())
+/// Loaded again, a popup has a renderer of its own, and can be busy there.
+#[tokio::test]
+async fn a_popup_with_its_own_renderer_outlives_the_stuck_page() {
+    let (_chromium, context) = context().await;
+    let pages = serve().await;
+    let [opener, popup] = open_popup(&context, &pages).await;
+    // The opener stays: it got the click.
+    let unloaded = context.unload_idle(Duration::ZERO).await.unwrap();
+    assert_eq!(unloaded, std::slice::from_ref(&popup));
+    let busy = format!("setTimeout(() => {{ {} }})", ask("/held"));
+    context
+        .run_page_script(&popup, &busy, Duration::from_secs(20))
         .await
-        .expect("the page's script runs")
-        .unwrap()
-        .forget();
+        .unwrap();
+    pages.is_busy().await;
+    let opened_by = context.tab_info(&popup).await.unwrap().opener;
+    assert_eq!(opened_by.as_ref(), Some(&opener));
+    context
+        .run_page_script(&opener, STUCK_LEAVING, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(!context.crashed(&popup).await.unwrap());
+    pages.answer.add_permits(1);
+    context.snapshot(&popup).await.unwrap();
+}
+
+/// Opens `path` and returns once its script never ends.
+async fn open_busy(context: &ChromiumContext, pages: &Pages, path: &str) -> TabId {
+    let tab = context.open_tab(Some(&pages.at(path))).await.unwrap();
+    pages.is_busy().await;
     tab
 }
 
@@ -230,15 +331,15 @@ async fn until_title(context: &ChromiumContext, tab: &TabId, expected: &str) {
 #[tokio::test]
 async fn a_page_stuck_in_its_own_script_gives_way_to_another() {
     let (_chromium, context) = context().await;
-    let (port, looping) = serve().await;
+    let pages = serve().await;
     for host in ["127.0.0.1", "localhost"] {
-        let next = format!("http://{host}:{port}/next");
-        let tab = open_loop(&context, port, &looping).await;
+        let next = format!("http://{host}:{}/next", pages.port);
+        let tab = open_busy(&context, &pages, "/loop").await;
         context.navigate(&tab, &next).await.unwrap();
         assert_eq!(context.tab_info(&tab).await.unwrap().url, next);
         assert_eq!(context.snapshot(&tab).await.unwrap().url, next);
 
-        let tab = open_loop(&context, port, &looping).await;
+        let tab = open_busy(&context, &pages, "/loop").await;
         let address = DriveInput::Navigate(next);
         context.drive(&tab, &address).await.unwrap();
         until_title(&context, &tab, "/next").await;
@@ -249,64 +350,121 @@ async fn a_page_stuck_in_its_own_script_gives_way_to_another() {
 #[tokio::test]
 async fn a_page_stuck_in_its_own_script_loads_again_and_goes_back() {
     let (_chromium, context) = context().await;
-    let (port, looping) = serve().await;
-    let first = format!("http://127.0.0.1:{port}/first");
-    let stuck = format!("http://127.0.0.1:{port}/loop");
-    let runs = async || {
-        let run = timeout(Duration::from_secs(20), looping.acquire()).await;
-        run.expect("the page's script runs").unwrap().forget();
-    };
-    let tab = context.open_tab(Some(&first)).await.unwrap();
-    context.navigate(&tab, &stuck).await.unwrap();
-    runs().await;
+    let pages = serve().await;
+    let tab = context.open_tab(Some(&pages.at("/first"))).await.unwrap();
+    context.navigate(&tab, &pages.at("/loop")).await.unwrap();
+    pages.is_busy().await;
     context.reload(&tab).await.unwrap();
-    runs().await;
+    pages.is_busy().await;
     context.drive(&tab, &DriveInput::Reload).await.unwrap();
-    runs().await;
+    pages.is_busy().await;
     context.back(&tab).await.unwrap();
     until_title(&context, &tab, "/first").await;
     context.forward(&tab).await.unwrap();
-    runs().await;
+    pages.is_busy().await;
     context.drive(&tab, &DriveInput::Back).await.unwrap();
     until_title(&context, &tab, "/first").await;
+}
+
+/// The script is not sent while the page is busy, so nothing it does frees it.
+#[tokio::test]
+async fn a_page_script_that_waits_for_a_stuck_page_holds_no_navigation_up() {
+    let (_chromium, context) = context().await;
+    let pages = serve().await;
+    let tab = open_busy(&context, &pages, "/loop").await;
+    let script = context.run_page_script(&tab, "1", Duration::from_secs(20));
+    let load = async {
+        sleep(Duration::from_millis(200)).await;
+        context.navigate(&tab, &pages.at("/next")).await
+    };
+    let (_, loaded) = tokio::join!(script, load);
+    loaded.unwrap();
+    until_title(&context, &tab, "/next").await;
+}
+
+#[tokio::test]
+async fn an_address_on_a_page_nothing_frees_says_why() {
+    let (_chromium, context) = context().await;
+    let pages = serve().await;
+    let tab = open_busy(&context, &pages, "/stuck").await;
+    let address = DriveInput::Navigate(pages.at("/next"));
+    let refused = context.drive(&tab, &address).await.unwrap_err();
+    assert!(
+        matches!(&refused, EngineError::Timeout(why) if why.contains("close the tab")),
+        "{refused:?}"
+    );
+    context.tab_info(&tab).await.unwrap();
+    context.close_tab(&tab).await.unwrap();
 }
 
 #[tokio::test]
 async fn a_stuck_page_that_stays_can_be_used_again() {
     let (_chromium, context) = context().await;
-    let (port, looping) = serve().await;
-    let tab = open_loop(&context, port, &looping).await;
-    let empty = format!("http://127.0.0.1:{port}/empty");
-    let stays = context.navigate(&tab, &empty).await;
+    let pages = serve().await;
+    let tab = open_busy(&context, &pages, "/loop").await;
+    let stays = context.navigate(&tab, &pages.at("/empty")).await;
     assert!(
         matches!(stays, Err(EngineError::NavigationFailed(_))),
         "{stays:?}"
     );
-    let shown = context.snapshot(&tab).await.unwrap().url;
-    assert!(shown.ends_with("/loop"), "{shown}");
+    assert_eq!(context.snapshot(&tab).await.unwrap().url, pages.at("/loop"));
+}
+
+/// Navigates `tab` as an agent that loses it to a person once `taken` is done.
+async fn navigate_until(
+    context: &ChromiumContext,
+    tab: &TabId,
+    url: &str,
+    taken: impl Future<Output = ()>,
+) -> EngineError {
+    let lost = Arc::new(AtomicBool::new(false));
+    let seen = lost.clone();
+    let check = move || match seen.load(Ordering::Relaxed) {
+        false => Ok(()),
+        true => Err(EngineError::UnderHumanControl("taken".into())),
+    };
+    let take = async {
+        sleep(Duration::from_millis(200)).await;
+        lost.store(true, Ordering::Relaxed);
+        taken.await;
+    };
+    let navigate = checking_start(check, context.navigate(tab, url));
+    tokio::join!(navigate, take).0.unwrap_err()
 }
 
 /// The wait for the page can outlast the agent's control of the tab.
 #[tokio::test]
-async fn a_takeover_while_a_stuck_page_is_asked_keeps_it() {
+async fn a_takeover_while_a_busy_page_is_asked_keeps_it() {
     let (_chromium, context) = context().await;
-    let (port, looping) = serve().await;
-    let tab = open_loop(&context, port, &looping).await;
-    let taken = Instant::now() + Duration::from_millis(300);
-    let check = move || match Instant::now() < taken {
-        true => Ok(()),
-        false => Err(EngineError::UnderHumanControl("taken".into())),
-    };
-    let next = format!("http://127.0.0.1:{port}/next");
-    let refused = checking_start(check, context.navigate(&tab, &next)).await;
+    let pages = serve().await;
+    let next = pages.at("/next");
+    // One that never answers: its script is not ended either.
+    let tab = open_busy(&context, &pages, "/loop").await;
+    let refused = navigate_until(&context, &tab, &next, async {}).await;
     assert!(
-        matches!(refused, Err(EngineError::UnderHumanControl(_))),
+        matches!(refused, EngineError::UnderHumanControl(_)),
         "{refused:?}"
     );
     let asked = context
         .run_page_script(&tab, "1", Duration::from_millis(200))
         .await;
-    // Its script was not ended either.
     assert!(matches!(asked, Err(EngineError::Timeout(_))), "{asked:?}");
-    assert!(context.tab_info(&tab).await.unwrap().url.ends_with("/loop"));
+    assert_eq!(context.tab_info(&tab).await.unwrap().url, pages.at("/loop"));
+
+    // One that answers after the person took the tab.
+    let first = pages.at("/first");
+    let tab = context.open_tab(Some(&first)).await.unwrap();
+    let busy = format!("setTimeout(() => {{ {} }})", ask("/held"));
+    context
+        .run_page_script(&tab, &busy, Duration::from_secs(20))
+        .await
+        .unwrap();
+    pages.is_busy().await;
+    let answers = async { pages.answer.add_permits(1) };
+    let refused = navigate_until(&context, &tab, &next, answers).await;
+    assert!(
+        matches!(refused, EngineError::UnderHumanControl(_)),
+        "{refused:?}"
+    );
+    assert_eq!(context.snapshot(&tab).await.unwrap().url, first);
 }
