@@ -71,6 +71,12 @@ merging, including changes from dependency updates.
 | Submit an inline workflow | Serve `fixtures/` on loopback and open a Chromium tab in a CLI workspace | File and standard input produce equivalent reports and evidence. A failed assertion leaves the later click unrun. Malformed input runs no steps. | `inline_workflow_file_and_stdin_match_mcp_and_keep_partial_results` | Run navigation, fill, click, wait and extract against `workflow.html`. Run again with a failing assertion before the click and check stdout and the exit status. | `crates/cli/src/workflow.rs`, `crates/cli/src/main.rs` |
 | Read a tab's console independently | Open two tabs and load `crates/cli/tests/fixtures/cli-console.html` in one | The log includes exceptions and rejections in order. Filtering applies to that tab, terminal controls are escaped, secrets are redacted and a restricted tab grant is refused. | `tab_console_orders_filters_and_redacts_messages_for_that_tab`, `claim_prints_a_token_for_the_shared_tab_only` | Check `console --tab TAB` and `--min-level warning --json` after the workflow, then read the empty tab. | `crates/cli/src/main.rs`, `crates/cli/src/terminal.rs`, `crates/cli/tests/fixtures/cli-console.html` |
 
+## Crashed page
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Recover a tab whose page crashed | Open a page and a popup from it in a Chromium workspace, then kill their renderer process | A snapshot, a screenshot and a click on either tab fail within a second with `page_crashed`, and the tab list says which pages crashed. Navigating or reloading a tab clears it for that tab alone. | `a_crashed_tab_and_its_popup_say_so_until_they_load_a_page`, `a_crashed_tab_says_so_until_it_loads_a_page` | Do the same over MCP and with the CLI, then read `tabs` before and after a navigation. | `crates/engine-chromium/src/cdp.rs`, `crates/engine-chromium/src/navigation.rs`, `crates/service/src/lib.rs`, `crates/mcp/`, `crates/cli/` |
+
 ## Service on Windows
 
 CI runs `scripts/windows-smoke.ps1` on a Windows runner. It needs an

@@ -163,6 +163,31 @@ async fn a_frame_of_another_site_follows_the_accepted_hosts() {
     }
 }
 
+/// The browser process answers for a page that crashed: a change reaches the
+/// tab, and so does the answer that its next page waits for.
+#[tokio::test]
+async fn a_crashed_tab_takes_a_change_and_loads_the_accepted_host() {
+    let (chromium, port) = (launched().await, https::serve().await);
+    let context = chromium.create_context().await.unwrap();
+    let tab = context.open_tab(None).await.unwrap();
+    let ours = format!("https://localhost:{port}/");
+    let crash = async || {
+        // The load of this address ends with the crash that it causes.
+        context.navigate(&tab, "chrome://crash").await.unwrap_err();
+        while !context.crashed(&tab).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    crash().await;
+    change(&context, Add("localhost".into())).await;
+    assert!(context.crashed(&tab).await.unwrap());
+    context.navigate(&tab, &ours).await.unwrap();
+    titled(&context, &tab, "Secure").await;
+    crash().await;
+    assert!(change(&context, Remove(None)).await.is_empty());
+    refused(&context, &tab, &ours).await;
+}
+
 /// Chromium shows no error page for a certificate it asked about: a reload
 /// or a step through the history has only the failed request to end it.
 #[tokio::test]

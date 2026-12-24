@@ -4356,21 +4356,24 @@ impl Service {
                 Ok(Reply::Tab { tab: tab.0 })
             }
             Op::TabInfo { tab } => {
-                let info = ws.tab_info(&TabId(tab)).await.map_err(fail)?;
+                let tab = TabId(tab);
+                let info = ws.tab_info(&tab).await.map_err(fail)?;
                 Ok(Reply::TabInfo {
                     title: self.untrusted(&info.url, info.title),
                     url: info.url,
                     revision: info.revision,
                     can_go_back: info.can_go_back,
                     can_go_forward: info.can_go_forward,
+                    crashed: ws.crashed(&tab).await.map_err(fail)?,
                 })
             }
             Op::ListTabs => {
                 let tabs = ws.list_tabs().await.map_err(fail)?;
-                let tabs = tabs
+                let mut tabs: Vec<_> = tabs
                     .into_iter()
                     .map(|(tab, info)| self.tab_entry(entry, epoch, tab, info))
                     .collect();
+                mark_crashed(&**ws, &mut tabs).await;
                 Ok(Reply::Tabs { tabs })
             }
             Op::Usage => {
@@ -6101,6 +6104,7 @@ impl Service {
             can_go_forward: info.can_go_forward,
             agent: None,
             opener: info.opener.map(|opener| opener.0),
+            crashed: false,
         }
     }
 
@@ -6109,6 +6113,7 @@ impl Service {
     /// wakes or rehosts a browser, so the session's agent still meets a
     /// crash or restart on its own next call.
     async fn session_tabs(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) -> Result<Reply, ErrorBody> {
+        let mut context = None;
         let (tabs, epoch) = if let Some(h) = &ws.hosted {
             (h.list_tabs().await.map_err(error)?, 0)
         } else {
@@ -6117,7 +6122,9 @@ impl Service {
             match b.context.as_ref().map(|(_, c)| c.clone()) {
                 Some(c) => {
                     drop(b);
-                    (c.list_tabs().await.map_err(error)?, epoch)
+                    let tabs = c.list_tabs().await.map_err(error)?;
+                    context = Some(c);
+                    (tabs, epoch)
                 }
                 None => {
                     let asleep = b.asleep.iter().flat_map(|c| &c.tabs);
@@ -6126,10 +6133,13 @@ impl Service {
                 }
             }
         };
-        let tabs = tabs
+        let mut tabs: Vec<_> = tabs
             .into_iter()
             .map(|(tab, info)| self.tab_entry(ws, epoch, tab, info))
             .collect();
+        if let Some(context) = context {
+            mark_crashed(&*context, &mut tabs).await;
+        }
         Ok(client_tabs(Reply::Tabs { tabs }, epoch, &ws.id))
     }
 
@@ -8219,6 +8229,15 @@ fn agent_called<C>(grant: &Grant<C>) {
     }
 }
 
+/// Says of each listed tab whether its page crashed. One closed meanwhile
+/// has no page that could have.
+async fn mark_crashed(context: &impl Context, tabs: &mut [TabEntry]) {
+    for entry in tabs {
+        let tab = TabId(entry.tab.clone());
+        entry.crashed = context.crashed(&tab).await.unwrap_or(false);
+    }
+}
+
 /// One session's tabs as [`Op::Stats`] reports them. A sleeping
 /// workspace's tabs are all unloaded, and a hosted one answers what its
 /// app can.
@@ -9159,6 +9178,7 @@ pub(crate) fn error(e: EngineError) -> ErrorBody {
         EngineError::Unsupported(_) | EngineError::CannotCapture(_) => ErrorCode::Unsupported,
         EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Crashed(_) => ErrorCode::BrowserCrashed,
+        EngineError::PageCrashed => ErrorCode::PageCrashed,
         EngineError::HostUnavailable(_) => ErrorCode::HostUnavailable,
         EngineError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
         EngineError::StaleRevision(_) => ErrorCode::StaleRevision,
