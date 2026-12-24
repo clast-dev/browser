@@ -57,3 +57,82 @@ impl Recorder<'_> {
         }
     }
 }
+
+/// Load timings, long tasks and contributors. Page text stays between untrusted markers.
+pub fn describe_trace(t: &TraceSummary) -> String {
+    let ms = |v: f64| format!("{v:.0} ms");
+    let mut out = vec![format!("trace of {}", ms(t.duration_ms))];
+    let url = |url: &str| {
+        let url = crate::Untrusted {
+            origin: "trace".into(),
+            nonce: crate::new_action_id(),
+            text: url.to_owned(),
+        };
+        format!("\nscript URL:\n{}", url.marked())
+    };
+    let load = [
+        ("DOMContentLoaded", t.load.dom_content_loaded_ms),
+        ("load", t.load.load_ms),
+        ("first contentful paint", t.load.first_contentful_paint_ms),
+        (
+            "largest contentful paint",
+            t.load.largest_contentful_paint_ms,
+        ),
+    ];
+    for (what, at) in load {
+        if let Some(at) = at {
+            out.push(format!("{what} at {}", ms(at)));
+        }
+    }
+    if t.long_tasks.is_empty() {
+        out.push("no long tasks".into());
+    }
+    for task in &t.long_tasks {
+        let script = task.url.as_deref().map(url).unwrap_or_default();
+        out.push(format!(
+            "long task {} at {}: {}{script}",
+            ms(task.duration_ms),
+            ms(task.start_ms),
+            task.activity
+        ));
+        if let Some(function) = &task.function {
+            out.push(format!("function:\n{}", function.marked()));
+        }
+    }
+    if !t.contributors.is_empty() {
+        out.push("main-thread time, largest first:".into());
+    }
+    for c in &t.contributors {
+        let script = c.url.as_deref().map(url).unwrap_or_default();
+        out.push(format!("{}: {}{script}", c.activity, ms(c.total_ms)));
+    }
+    out.push(format!("raw trace: {}", one_line(&t.file)));
+    out.join("\n")
+}
+
+/// The movie's duration, frame count and path.
+pub fn describe_recording(rec: &Recording) -> String {
+    let cut = if rec.truncated {
+        "\nthe video reached its size limit and ends early"
+    } else {
+        ""
+    };
+    format!(
+        "recorded {} ms, {} frames\nfile: {}{cut}",
+        rec.duration_ms,
+        rec.frames,
+        one_line(&rec.file)
+    )
+}
+
+fn one_line(path: &str) -> String {
+    let mut out = String::new();
+    for c in path.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

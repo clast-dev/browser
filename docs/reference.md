@@ -683,7 +683,7 @@ asks to join the visible shell on its first browser tool call. If no shell
 is connected or the person denies the request, MCP creates its own headless
 workspace with `<state dir>/owner-token`. Its tools are `open`, `navigate`,
 `snapshot`, `inspect`, `accessibility`, `click`, `type`, `press`, `key_down`, `key_up`, `select_tab`, `pointer`, `fill`, `select_option`, `paste`, `screenshot` (viewport, full page
-or one element), `tabs` and `close`; refs are per tab, so pass the tab whose snapshot printed the
+or one element), `compare_screenshots`, `tabs` and `close`. Refs are per tab, so pass the tab whose snapshot printed the
 ref. `workflow` runs several steps in one call and `evidence` fetches what it
 captured (see [Workflows](#workflows)). `notes`, `note_ack`, `note_answer`
 and `note_image` work the person's notes, and `claim` and `release` take a
@@ -699,12 +699,14 @@ storage and scripts before its page starts, in a private test workspace (see
 tools are `console`,
 `network`, `network_messages`, `request` and `response_body` (see
 [Requests](#requests)), `scripts` (see [Scripts](#scripts)),
-`site_brief` (see [Site brief](#site-brief)), plus
+`site_brief` (see [Site brief](#site-brief)), `compare_screenshots` (see
+[Comparing screenshots](#comparing-screenshots)), plus
 `chromium_trace_start`, `chromium_trace_stop`, `chromium_record_start` and
 `chromium_record_stop` for the `chromium.*` operations below. MCP clients such
 as Claude Code accept only letters, digits, `_` and `-` in tool names, hence
-the underscore. Console text, request details, messages, response bodies, scripts and traced function names arrive
-between untrusted-page-content markers.
+the underscore. Console text, request details, messages, response bodies
+and scripts arrive between untrusted-page-content markers. `chromium_trace_stop`
+also marks function names and script URLs this way.
 
 - Claude Code: `claude mcp add browser -- clast-browser mcp`
 - Codex: `codex mcp add browser -- clast-browser mcp`
@@ -2182,11 +2184,17 @@ It also hides some harmless values, such as a paging token.
 
 ## Performance traces
 
+Run `clast-browser trace TAB start`, act on the tab, then run
+`clast-browser trace TAB stop`. The stop prints the same summary and path as
+the MCP tool `chromium_trace_stop`. Start and stop can run in separate processes.
+
 `chromium.trace_start` and `chromium.trace_stop` (SDK, feature `recording`:
 `recording().chromium_trace_start`, `chromium_trace_stop`) trace one tab
 around whatever the client does in between. Other engines answer
-`unsupported`. Chromium runs one trace in the whole browser, so a second
-start, from any workspace, answers `busy` until the first stops or its tab closes. The stop returns a summary: load timings from
+`unsupported`. Chromium runs one trace per browser process. A second start
+in the same process, including from another workspace sharing it, answers
+`busy` until the first trace stops or its tab closes. Workspaces with their
+own processes can trace at the same time. The stop returns a summary: load timings from
 the main frame's last navigation, main-thread tasks over 50 ms named by the
 function or work that took most of each, and the five largest kinds of
 main-thread work. The raw trace goes to `<state-dir>/traces/` (mode 0600; each
@@ -2197,6 +2205,10 @@ shares with a same-site tab of its own workspace is kept whole. A raw trace
 over 128 MiB fails; trace a shorter action.
 
 ## Recordings
+
+Run `clast-browser record TAB start`, act on the tab, then run
+`clast-browser record TAB stop`. The stop prints the file path, duration and
+frame count. MCP has `chromium_record_start` and `chromium_record_stop`.
 
 `chromium.record_start` and `chromium.record_stop` (SDK, feature `recording`:
 `recording().chromium_record_start`, `chromium_record_stop`) record one tab
@@ -2211,6 +2223,31 @@ video. Frames are scaled to fit 1920 px. The movie goes to
 the stop names the file with its duration and frame count. A movie that reaches
 256 MiB ends there and the stop says `truncated`. Closing the tab discards its
 recording, and a tab that is recording is never unloaded while idle.
+
+## Comparing screenshots
+
+Use `clast-browser screenshot TAB FILE --full-page` to capture a whole page.
+Omit the flag for the viewport, or use `--ref REF` for one element. Use
+`clast-browser compare-screenshots BEFORE AFTER [--diff FILE]` to compare two
+local PNGs without connecting to the service. It prints width and height,
+changed and total pixel counts, the proportion changed, and the smallest
+rectangle covering the change as `x y width height` from the top left.
+Completed comparisons exit 0. Comparison errors exit 1.
+
+The images must be the same size. Comparison uses exact 8-bit RGBA values.
+Each file can be up to 512 MiB, 65,536 pixels per side and 536,870,912 pixels
+in total. It accepts still, noninterlaced PNGs. When pixels change, `--diff`
+writes a private PNG at a new path. It shows changed pixels in pink and the
+rest in light gray. On Windows, `--diff` requires a folder other accounts
+cannot open.
+
+In MCP, `screenshot` with `save: true` returns the path and size instead of
+sending the image. Pass those paths to `compare_screenshots` as `before` and
+`after`. The tool returns the counts and saves a difference PNG when pixels
+change. It also sends that PNG inline if it is at most 256 KiB and 4,000,000
+pixels. All workspaces on the same state directory share the private
+`<state-dir>/captures/` directory. It keeps the newest 64 screenshots and,
+separately, the newest 16 differences.
 
 ## Events
 
