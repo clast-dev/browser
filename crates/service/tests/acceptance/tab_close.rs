@@ -69,7 +69,7 @@ async fn a_call_running_while_its_tab_closes_says_so() {
         let button = super::ref_of(&text, r#"button "Go""#);
         let close = async {
             // Each round closes at another point of the calls.
-            tokio::time::sleep(Duration::from_millis(round * 2)).await;
+            tokio::time::sleep(Duration::from_millis(2 + round * 2)).await;
             closer.close_tab(&tab).await.unwrap();
         };
         let (snapshot, shot, click, ()) = tokio::join!(

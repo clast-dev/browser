@@ -9516,6 +9516,8 @@ async fn cut_short<C: Context>(ws: &C, tab: &TabId, epoch: u32, e: ErrorBody) ->
         ErrorCode::UnknownTab
             | ErrorCode::Engine
             | ErrorCode::Timeout
+            | ErrorCode::StaleRef
+            | ErrorCode::Interrupted
             | ErrorCode::NotInteractable
             | ErrorCode::NavigationFailed
     );
