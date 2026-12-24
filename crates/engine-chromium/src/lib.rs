@@ -462,8 +462,7 @@ const TRACE_CATEGORIES: &[&str] = &[
 ];
 
 /// How long Chromium waits for its processes to confirm the end of a trace.
-/// A renderer that started during the trace sometimes never does (#662); the
-/// trace holds its events all the same.
+/// A renderer that started during the trace sometimes never does (#662).
 const TRACE_END_WAIT: Duration = Duration::from_secs(5);
 
 /// Largest raw trace read from the browser. A longer trace fails instead

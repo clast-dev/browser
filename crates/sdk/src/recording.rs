@@ -108,8 +108,9 @@ pub fn describe_trace(t: &TraceSummary) -> String {
     }
     if let Some(took) = t.slow_end_ms {
         out.push(format!(
-            "the browser took {} to end the trace: it waits 5 s for a page process that started \
-             during the trace and does not confirm the end",
+            "the browser took {} to end the trace, likely its 5 s wait for a page process that \
+             started during the trace and did not confirm the end; a very large trace can take \
+             as long",
             ms(took)
         ));
     }
