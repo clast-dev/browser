@@ -12,8 +12,10 @@ clast-browser-protocol.workspace = true
 clast-browser-os.workspace = true
 base64.workspace = true
 getrandom.workspace = true
+png = { workspace = true, optional = true }
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 
@@ -23,6 +25,7 @@ anchors = []
 overlay = []
 automation = []
 browser = []
+compare = ["dep:png", "dep:tempfile"]
 inspect = []
 recording = []
 signin = []

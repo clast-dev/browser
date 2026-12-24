@@ -31,6 +31,7 @@
 //! | ---------------- | ----------------------- | ----------------------------------------------------------------- |
 //! | `browser`        | `client.browser()`      | The person's side: drive and take over a tab, settings, sessions, history, spaces, who joins; watching a tab is `Watch::open` |
 //! | `recording`      | `client.recording()`    | Recordings and performance traces                                 |
+//! | `compare`        | `compare_screenshots`   | Compare local screenshot PNGs                                      |
 //! | `inspect`        | `client.inspect()`      | Elements, console, network, page scripts and site brief           |
 //! | `automation`     | `client.automation()`   | Workflows, saved workflows, the journal and action receipts       |
 //! | `signin`         | `client.signin()`       | Site sign-in and saved-login fill                                 |
@@ -51,6 +52,10 @@ mod anchors;
 mod automation;
 #[cfg(feature = "browser")]
 mod browser;
+#[cfg(feature = "compare")]
+mod capture_store;
+#[cfg(feature = "compare")]
+mod compare;
 mod endpoint;
 pub mod host;
 #[cfg(feature = "inspect")]
@@ -73,11 +78,15 @@ pub use anchors::Anchors;
 pub use automation::{Automation, Evidence, SavedWorkflow};
 #[cfg(feature = "browser")]
 pub use browser::Browser;
+#[cfg(feature = "compare")]
+pub use capture_store::{CaptureStore, SavedDifference, SavedScreenshot};
 pub use clast_browser_protocol::settings;
 pub use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,
     SiteBrief,
 };
+#[cfg(feature = "compare")]
+pub use compare::{ChangedRectangle, ScreenshotComparison, compare_screenshots};
 pub use endpoint::{
     Endpoint, HostedTokens, parse_workspace_engine, session_key, unattended_engine,
     unattended_from_env, workspace_engine_from_env,
@@ -89,7 +98,7 @@ pub use notes::Notes;
 #[cfg(feature = "overlay")]
 pub use overlay::{Overlay, OverlayItem, OverlayPlacement};
 #[cfg(feature = "recording")]
-pub use recording::Recorder;
+pub use recording::{Recorder, describe_recording, describe_trace};
 #[cfg(feature = "signin")]
 pub use signin::{LoginFill, Signin, SiteSignin, describe_login_fill, describe_site_signin};
 pub use site_brief::describe_site_brief;
@@ -124,6 +133,7 @@ pub use clast_browser_protocol::{
     WorkspaceCapabilities,
 };
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
+pub use clast_browser_protocol::{Compared, SNAPSHOT_START, WholeReason};
 pub use clast_browser_protocol::{
     CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
 };
@@ -1220,6 +1230,7 @@ impl Client {
 
     /// Part of the tab's snapshot: a subtree, a depth, only controls, or
     /// at most so many lines. [`Snapshot::omitted`] counts what was left out.
+    /// With [`SnapshotScope::since`], only what changed.
     pub async fn snapshot_scoped(&mut self, tab: &Tab, scope: SnapshotScope) -> Result<Snapshot> {
         let op = Op::Snapshot {
             tab: tab.0.clone(),
@@ -2187,6 +2198,50 @@ pub fn describe_messages(m: &NetworkMessages) -> String {
     }
     lines.push(format!("cursor: {}", m.cursor));
     lines.join("\n")
+}
+
+/// What the reply to a snapshot with [`SnapshotScope::since`] holds and the
+/// baseline for the next one, as lines before its content. The MCP adapter and
+/// the CLI both print it.
+pub fn describe_compared(s: &Snapshot) -> String {
+    let content = match s.compared {
+        None if s.baseline.is_none() => {
+            "whole snapshot, no baseline: this service is too old for since".to_owned()
+        }
+        None => "whole snapshot".to_owned(),
+        Some(Compared::Changes {
+            removed: 0,
+            added: 0,
+        }) => "no changes in what this snapshot covers".to_owned(),
+        Some(Compared::Changes { removed, added }) => format!(
+            "changes: -{removed} +{added} lines, a unified diff without context. Lines not shown are unchanged, refs included. A ref on a - line and on no + line is gone from this snapshot."
+        ),
+        Some(Compared::Whole { reason }) => match reason {
+            WholeReason::UnknownBaseline => {
+                "whole snapshot: that baseline expired, or is of another tab or client"
+            }
+            WholeReason::Navigated => {
+                "whole snapshot: the page navigated, so every earlier ref is stale"
+            }
+            WholeReason::OtherScope => "whole snapshot: that baseline has other options",
+            WholeReason::Truncated => {
+                "not compared, no baseline: this snapshot is cut at its item limit, not whole. Raise the limit, or narrow it with depth, interactive or an element"
+            }
+            WholeReason::TooLarge => "whole snapshot, no baseline: it is too large to compare",
+            WholeReason::Password => {
+                "whole snapshot: it hides a password that the baseline may show"
+            }
+            WholeReason::Shorter => "whole snapshot: it is shorter than its changes",
+            WholeReason::Unknown => "whole snapshot: it could not be compared",
+        }
+        .to_owned(),
+        Some(Compared::Unknown) => {
+            "the service compared this in a way this version does not know".to_owned()
+        }
+    };
+    let baseline = s.baseline.as_ref();
+    let baseline = baseline.map_or(String::new(), |id| format!("baseline: {id}\n"));
+    format!("{content}\n{baseline}")
 }
 
 /// An inspected element: its selectors, then its HTML, between

@@ -4,6 +4,7 @@
 //! `socket_activation.rs` stays separate for inherited sockets and real service-manager units.
 
 mod accessibility;
+mod captures;
 mod config;
 mod control_characters;
 mod fill_login;
@@ -14,6 +15,7 @@ mod receipts;
 mod replay;
 mod sessions;
 mod site_signin;
+mod snapshot_since;
 mod test_setup;
 mod usage;
 mod workflow;

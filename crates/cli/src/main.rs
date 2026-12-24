@@ -19,6 +19,7 @@
 //! clast-browser test-setup TAB remove ID | clear
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
+//!     [--since start|BASELINE]           # only what changed since an earlier one
 //! clast-browser inspect TAB REF | --selector CSS [--depth N] [--max-bytes N]
 //! clast-browser accessibility TAB [--json]
 //!     # the element's HTML and the selectors that find it
@@ -32,8 +33,11 @@
 //! clast-browser pointer TAB REF GESTURE [--border] [--frac] [--observation ID]
 //!     # GESTURE: {"kind":"drag","path":[[0.1,0.1],[0.5,0.5]]}; prints the input path
 //! clast-browser answer-dialog TAB accept|dismiss [TEXT]  # a prompt's answer
-//! clast-browser screenshot TAB FILE [--ref REF]  # writes a PNG; for an
+//! clast-browser screenshot TAB FILE [--ref REF | --full-page]  # writes a PNG; for an
 //!     # element, prints its observation, scale and content box
+//! clast-browser trace TAB start|stop    # Chromium performance trace
+//! clast-browser record TAB start|stop   # Chromium video
+//! clast-browser compare-screenshots BEFORE AFTER [--diff FILE]  # local PNGs
 //! clast-browser network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD]
 //!     # one line per request, its id first, then a cursor. POINT is such a
 //!     # cursor or a change's --action ID: only what came after it; Chromium only
@@ -150,6 +154,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use clast_browser_sdk::describe_compared;
 use clast_browser_sdk::{
     Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, JoinRole,
     MediaFeatures, Origin, Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit,
@@ -162,11 +167,12 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
+use clast_browser_sdk::{compare_screenshots, describe_recording, describe_trace};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | accessibility TAB [--json] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | run-page-script TAB SOURCE [--timeout-ms N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | test-setup TAB [add JSON|- | remove ID | clear] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] [--since start|BASELINE] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | accessibility TAB [--json] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF | --full-page] | trace TAB start|stop | record TAB start|stop | compare-screenshots BEFORE AFTER [--diff FILE] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | run-page-script TAB SOURCE [--timeout-ms N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | test-setup TAB [add JSON|- | remove ID | clear] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -176,6 +182,7 @@ fn main() -> ExitCode {
         // SAFETY: dispatched first in `main`; no thread runs yet.
         Some(first) if first == "serve" => unsafe { clast_browser_service::daemon::main(raw) },
         Some(first) if first == "firefox-host" => clast_browser_service::daemon::firefox_host(raw),
+        Some(first) if first == "compare-screenshots" => compare(raw.collect()),
         Some(first) if first == "--version" => {
             if raw.next().is_some() {
                 eprintln!("{USAGE}");
@@ -218,6 +225,27 @@ fn main() -> ExitCode {
     }
 }
 
+fn compare(args: Vec<OsString>) -> ExitCode {
+    let (before, after, diff) = match args.as_slice() {
+        [before, after] => (before, after, None),
+        [before, after, flag, diff] if flag == "--diff" => (before, after, Some(Path::new(diff))),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match compare_screenshots(Path::new(before), Path::new(after), diff) {
+        Ok(result) => {
+            println!("{result}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("clast-browser: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
 async fn verbs() -> ExitCode {
     let mut raw: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -231,6 +259,12 @@ async fn verbs() -> ExitCode {
     };
     // These arguments are native paths and need not be UTF-8.
     let file = match raw.as_slice() {
+        [verb, _, path, ..]
+            if verb == "screenshot" && (path == "--full-page" || path == "--ref") =>
+        {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
         [verb, _, path, ..] if verb == "screenshot" => Some(PathBuf::from(path)),
         [verb, flag, path, ..] if verb == "workflow" && flag == "--file" => {
             Some(PathBuf::from(path))
@@ -310,6 +344,8 @@ fn valid(args: &[&str]) -> bool {
             | ["answer-dialog", _, "accept" | "dismiss", _]
             | ["screenshot", _, _]
             | ["screenshot", _, _, "--ref", _]
+            | ["screenshot", _, _, "--full-page"]
+            | ["trace" | "record", _, "start" | "stop"]
             | ["request", _, _]
             | ["workflow", "--file", _, "--tab", _]
             | ["workflow", "-", "--tab", _]
@@ -563,7 +599,7 @@ fn scripts_query(options: &[&str]) -> Option<ScriptsQuery> {
 }
 
 /// `snapshot`'s options: `--ref REF` or `--selector CSS`, `--depth N`,
-/// `--interactive`, `--max N`.
+/// `--interactive`, `--max N`, `--since start|BASELINE`.
 fn scope(options: &[&str]) -> Option<SnapshotScope> {
     let mut scope = SnapshotScope::default();
     let mut rest = options.iter();
@@ -575,6 +611,7 @@ fn scope(options: &[&str]) -> Option<SnapshotScope> {
             "--selector" => scope.root = Some(Target::Selector((*rest.next()?).to_owned())),
             "--depth" => scope.depth = Some(rest.next()?.parse().ok()?),
             "--max" => scope.max_items = Some(rest.next()?.parse().ok()?),
+            "--since" => scope.since = Some((*rest.next()?).to_owned()),
             _ => return None,
         }
     }
@@ -932,12 +969,18 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             }
             ["snapshot", t, options @ ..] => {
                 let scope = scope(options).expect("checked by valid()");
+                let asked = scope.since.is_some();
                 let snap = c.snapshot_scoped(&tab(t), scope).await?;
                 println!("url: {}", snap.url);
+                if asked {
+                    print!("{}", describe_compared(&snap));
+                }
                 if snap.omitted > 0 {
                     println!("omitted: {} lines", snap.omitted);
                 }
-                println!("{}", snap.content.marked());
+                if !snap.content.text.is_empty() || snap.compared.is_none() {
+                    println!("{}", snap.content.marked());
+                }
             }
             ["inspect", t, options @ ..] => {
                 let (target, depth, max) = inspected(options).expect("checked by valid()");
@@ -983,6 +1026,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             ["screenshot", t, _, rest @ ..] => {
                 let area = match rest {
                     ["--ref", r] => Area::Element((*r).to_owned()),
+                    ["--full-page"] => Area::FullPage,
                     _ => Area::Viewport,
                 };
                 let shot = c.screenshot_of(&tab(t), area).await?;
@@ -994,6 +1038,26 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                     println!("scale: {}", e.scale);
                     println!("content: {} {} {} {}", b.x, b.y, b.width, b.height);
                 }
+            }
+            ["trace", t, "start"] => {
+                c.recording().chromium_trace_start(&tab(t)).await?;
+                println!("started on tab {t}");
+            }
+            ["trace", t, "stop"] => {
+                println!(
+                    "{}",
+                    describe_trace(&c.recording().chromium_trace_stop(&tab(t)).await?)
+                );
+            }
+            ["record", t, "start"] => {
+                c.recording().chromium_record_start(&tab(t)).await?;
+                println!("started on tab {t}");
+            }
+            ["record", t, "stop"] => {
+                println!(
+                    "{}",
+                    describe_recording(&c.recording().chromium_record_stop(&tab(t)).await?)
+                );
             }
             ["console", "--tab", t, options @ ..] => {
                 let (min_level, json) = console_options(options).expect("checked by valid()");
