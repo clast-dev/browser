@@ -651,7 +651,7 @@ async fn an_error_of_a_tab_that_closed_says_so_and_not_its_address() {
     let (service, port) = (Service::start().await, serve().await);
     let grant = (Client::connect(&service.socket, &service.owner_token()).await)
         .unwrap()
-        .create_workspace()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
         .unwrap();
     let mut clients = Vec::new();
