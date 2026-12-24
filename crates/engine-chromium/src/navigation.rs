@@ -12,6 +12,8 @@ const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Chromium answers `Page.navigate` only once the server has, so waiting
 /// longer would hold back their next input.
 const QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a load waits for a page that came up hidden to be shown.
+const SHOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 const LOAD_STOPPED: &str = "load stopped";
 const LOAD_CRASHED: &str = "the page crashed before it loaded; try again";
 
@@ -425,6 +427,12 @@ impl Shared {
                 let result = result.map_err(|_| timeout())?;
                 if matches!(result, Ok(()) | Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_))) {
                     stop.disarm();
+                }
+                if result.is_ok() {
+                    // Still marked when the page before crashed: this one
+                    // came up hidden. A page too busy to show at once is
+                    // left to the next call.
+                    let _ = tokio::time::timeout(SHOWN_WAIT, self.thaw(tab)).await;
                 }
                 result
             }

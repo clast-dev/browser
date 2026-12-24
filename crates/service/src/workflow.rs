@@ -895,7 +895,14 @@ impl<C: Context> Runner<'_, C> {
             }
             Condition::Url(part) => {
                 let info = self.ctx.tab_info(self.tab).await.map_err(crate::fail)?;
-                Ok(info.url.contains(part.as_str()))
+                if info.url.contains(part.as_str()) {
+                    return Ok(true);
+                }
+                // The other conditions read the page, which says so itself.
+                if self.ctx.crashed(self.tab).await.map_err(crate::fail)? {
+                    return Err(crate::fail(EngineError::PageCrashed));
+                }
+                Ok(false)
             }
             Condition::Visible(target) | Condition::Gone(target) => {
                 let gone = matches!(condition, Condition::Gone(_));
