@@ -37,6 +37,7 @@ use clast_browser_sdk::{MessageFilter, describe_messages, describe_network, desc
 use clast_browser_sdk::{
     PAGE_SCRIPT_DEFAULT_TIMEOUT_MS, PAGE_SCRIPT_MAX_TIMEOUT_MS, PAGE_SCRIPT_MIN_TIMEOUT_MS,
 };
+use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
@@ -512,6 +513,14 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         {
             Err("give color_scheme or reduced_motion".to_owned())
         }
+        Some(_)
+            if name == "test_setup"
+                && !["add", "remove", "clear"]
+                    .iter()
+                    .any(|k| rest.get(*k).is_some()) =>
+        {
+            Err("a list takes no action id".to_owned())
+        }
         None if name == "inspect" && rest.get("ref").or(rest.get("selector")).is_none() => {
             Err("inspect needs a ref or a selector".to_owned())
         }
@@ -552,6 +561,8 @@ enum Kind {
     Steps,
     /// Workflow secrets: an object of strings.
     Secrets,
+    /// What a tab's next documents start with, or a cookie.
+    Setup,
     /// A pointer gesture.
     Gesture,
     /// A non-empty list of strings.
@@ -593,6 +604,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "answer_dialog",
     "close",
     "workflow",
+    "test_setup",
 ];
 
 /// The arguments of each tool, besides a change's `action`.
@@ -691,6 +703,12 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("source", Kind::Str, true),
             ("timeout_ms", Kind::Count, false),
         ],
+        "test_setup" => &[
+            TAB,
+            ("add", Kind::Setup, false),
+            ("remove", Kind::Str, false),
+            ("clear", Kind::Bool, false),
+        ],
         "workflow" => &[
             TAB,
             ("steps", Kind::Steps, true),
@@ -750,6 +768,14 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
                 }
                 true
             }
+            // The parser's own words could quote a value or a source.
+            Kind::Setup => {
+                let item = serde_json::from_value::<SetupItem>(value.clone());
+                item.map_err(|_| format!("argument {key} must be {SETUP_ITEM_FORM}"))?
+                    .checked()
+                    .map_err(|why| format!("argument {key}: {why}"))?;
+                true
+            }
             Kind::Gesture => {
                 if let Err(e) = serde_json::from_value::<Gesture>(value.clone()) {
                     return Err(format!("argument {key}: {e}"));
@@ -766,10 +792,19 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
                 Kind::OneOf(allowed) => format!("one of {}", allowed.join(", ")),
                 Kind::Strs => "a non-empty list of strings".to_owned(),
                 Kind::Secrets => "an object of strings".to_owned(),
-                Kind::Steps | Kind::Gesture => unreachable!("reported above"),
+                Kind::Steps | Kind::Setup | Kind::Gesture => unreachable!("reported above"),
             };
             return Err(format!("argument {key} must be {wanted}"));
         }
+    }
+    let clear = args.get("clear") == Some(&Value::Bool(true));
+    let changes = [
+        args.get("add").is_some(),
+        args.get("remove").is_some(),
+        clear,
+    ];
+    if changes.into_iter().filter(|c| *c).count() > 1 {
+        return Err("add, remove and clear exclude each other".into());
     }
     if args.get("ref").is_some() && args.get("full_page") == Some(&Value::Bool(true)) {
         return Err("ref and full_page exclude each other".into());
@@ -1906,6 +1941,26 @@ impl Session {
                     value.content.marked()
                 ))]
             }
+            "test_setup" => {
+                let automation = c.automation();
+                let changed = if let Some(item) = args.get("add") {
+                    let item = serde_json::from_value(item.clone())
+                        .map_err(|_| Error::Protocol(SETUP_ITEM_FORM.into()))?;
+                    automation.add_test_setup(&tab, item).await
+                } else if let Some(id) = args.get("remove").and_then(Value::as_str) {
+                    automation.remove_test_setup(&tab, Some(id)).await
+                } else if args.get("clear") == Some(&Value::Bool(true)) {
+                    automation.remove_test_setup(&tab, None).await
+                } else {
+                    automation.list_test_setup(&tab).await
+                };
+                main.capture(c);
+                let set = match args.pointer("/add/cookie") {
+                    Some(_) => "cookie set in the workspace\n",
+                    None => "",
+                };
+                vec![text_item(set.to_owned() + &describe_test_setup(&changed?))]
+            }
             "tabs" => {
                 let tabs = c.list_tabs().await;
                 main.capture(c);
@@ -2711,6 +2766,7 @@ const HELP_TOPICS: &[&str] = &[
     "actions",
     "viewport",
     "run_page_script",
+    "test_setup",
 ];
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
@@ -2719,9 +2775,10 @@ const HELP_TOPICS: &[&str] = &[
 /// `request` (#200), 14 KiB since `scripts` (#203), 15 KiB since
 /// `network_messages` (#202), 15.5 KiB since `inspect` (#201), 16 KiB
 /// since `site_brief` (#204), 16.5 KiB since `set_viewport` (#612),
-/// 17 KiB since `emulate_media` (#613), 17.5 KiB since `run_page_script`.
+/// 17 KiB since `emulate_media` (#613), 17.5 KiB since `test_setup` (#618),
+/// 18 KiB since `run_page_script` (#615).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 17 * 1024 + 512;
+const TOOLS_BUDGET: usize = 18 * 1024;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2744,6 +2801,7 @@ fn help(topic: &str) -> Option<String> {
         "notes" => format!(
             "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
         ),
+        "test_setup" => "test_setup gives a tab what its next page starts with, before that page's first script, only in a private test workspace (an MCP server started with --unattended) on Chromium. Open a tab without a URL, add the items, then navigate. With only tab it lists what waits. add takes one item:\n\n{\"cookie\":{\"origin\":\"http://127.0.0.1:3000\",\"name\":\"sid\",\"value\":\"V\"}} sets a cookie at once for the whole workspace, so the first request carries it; optional domain, path, secure, http_only, same_site (strict, lax or none) and expires (seconds since 1970; in the past deletes the cookie). {\"local_storage\":{\"origin\":\"http://127.0.0.1:3000\",\"items\":{\"theme\":\"dark\"}}} and the same with session_storage are written once, into the tab's next page on that origin, over keys it has. {\"script\":{\"source\":\"window.ready = true\",\"origin\":\"http://127.0.0.1:3000\"}} runs as the body of a function in each new page of the tab, on every origin without origin, until removed. Nothing is written or run in frames and popups; what they share with the page by the browser's own rules, they share as always.\n\nItems apply in the order they were added. Scripts and unwritten storage are listed with an id such as s1: remove takes one, clear:true all; storage a page has, a cookie or a page a script ran in stays as it is. A script that does not parse is refused with the line; one that throws while it starts shows failed in the list and its message in console. An unloaded tab is not loaded for any of this. Lists show origins, storage keys and source sizes, never values or sources. Page code can read all of this, so use test credentials.".to_owned(),
         "viewport" => format!(
             "set_viewport sets one tab's CSS size and device pixel ratio, as the page sees them and a viewport screenshot has them (CSS size times ratio); other tabs keep theirs, and touch and the user agent do not change. viewport is a preset name, WIDTHxHEIGHT with an optional @RATIO (sides 1 to 8192 CSS and 1 to 8192 device pixels, ratio above 0 and at most 4, default 1; such as 412x915@2.625), or reset for automatic sizing. A workflow step takes {{\"step\":\"set_viewport\",\"preset\":P}}, {{...,\"width\":W,\"height\":H,\"scale\":S}} or {{...,\"reset\":true}}. An unknown preset, a mix of these or a size out of range is bad_request and nothing is resized; an engine without it answers unsupported.\n\nPresets:\n{}",
             viewport_presets()
@@ -2856,6 +2914,7 @@ fn tools() -> Value {
                 "tab": tab,
             }), &["name"]),
         },
+        { "name": "test_setup", "description": "Give a tab cookies, web storage or a script before its next page starts, in a private test workspace. add is {cookie: {origin, name, value}}, {local_storage or session_storage: {origin, items}} or {script: {source}}. Without add, remove or clear: list what waits. browser_help test_setup.", "inputSchema": schema(json!({ "tab": tab, "add": { "type": "object" }, "remove": string, "clear": { "type": "boolean" } }), &["tab"]) },
         { "name": "evidence", "description": "A snapshot or screenshot a workflow captured, by its handle.", "inputSchema": schema(json!({ "handle": string }), &["handle"]) },
         { "name": "receipt", "description": "What became of a change sent with this action id, should its reply be lost. See browser_help actions.", "inputSchema": schema(json!({ "action": string }), &["action"]) },
         { "name": "notes", "description": "Note history. See browser_help notes.", "inputSchema": schema(json!({}), &[]) },
