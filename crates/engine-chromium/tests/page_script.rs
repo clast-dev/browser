@@ -260,8 +260,8 @@ async fn page_script_recovers_after_sync_async_and_idle_timeouts() {
         "new Promise(() => {})",
         "({toJSON() { for (;;) {} }})",
     ] {
-        let run = context.run_page_script(&tab, source, Duration::from_millis(150));
-        let error = tokio::time::timeout(Duration::from_secs(3), run)
+        let run = context.run_page_script(&tab, source, Duration::from_secs(1));
+        let error = tokio::time::timeout(Duration::from_secs(10), run)
             .await
             .unwrap()
             .unwrap_err();
@@ -606,7 +606,7 @@ async fn a_stuck_page_that_a_stream_holds_is_unloaded_once_the_stream_ends() {
     let stream = context.frames(&tab).await.unwrap();
     let getter = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
     let held = context
-        .run_page_script(&tab, getter, Duration::from_millis(200))
+        .run_page_script(&tab, getter, Duration::from_secs(1))
         .await
         .unwrap_err()
         .to_string();

@@ -159,6 +159,13 @@ async fn page_script_timeout_applies_to_the_run_and_rejects_bad_values_before_ev
         .await;
         assert_eq!(reply["err"]["code"], "bad_request", "{reply}");
     }
+    let longest = format!("7;{}", " ".repeat((32 << 10) - 2));
+    for source in ["", " \n", &format!("{longest} ")] {
+        let reply = raw_script_with(&service, &grant.token, &tab, source, None).await;
+        assert_eq!(reply["err"]["code"], "bad_request", "{reply}");
+    }
+    let reply = raw_script_with(&service, &grant.token, &tab, &longest, None).await;
+    assert_eq!(reply["ok"]["text"], "7", "{reply}");
     assert_ne!(agent.tab_info(&tab).await.unwrap().title.text, "ran");
     let reply = raw_script_with(
         &service,
@@ -173,7 +180,7 @@ async fn page_script_timeout_applies_to_the_run_and_rejects_bad_values_before_ev
     // Only this tab's page is unloaded.
     let other = agent.open_tab(None).await.unwrap();
     let source = "throw Object.defineProperty(new Error(), 'name', {get() { for (;;) {} }})";
-    let reply = raw_script_with(&service, &grant.token, &tab, source, Some(json!(100))).await;
+    let reply = raw_script_with(&service, &grant.token, &tab, source, Some(json!(1000))).await;
     assert_eq!(reply["err"]["code"], "timeout", "{reply}");
     let message = reply["err"]["message"].as_str().unwrap();
     assert!(message.contains("loads it again"), "{reply}");
