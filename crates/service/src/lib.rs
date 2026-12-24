@@ -66,6 +66,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 mod activation;
 mod admission;
 mod baselines;
+mod browser_app;
 mod claims;
 pub mod daemon;
 mod decoded;
@@ -273,6 +274,10 @@ pub struct Service {
     /// How to hand a WebKit workspace to the Mac app; unset in a service
     /// that cannot ([`Service::set_webkit_host`]).
     webkit: std::sync::Mutex<Option<webkit_host::Launcher>>,
+    /// How to start a registered app where there is no Mac app
+    /// ([`Service::set_app_socket`]).
+    other_apps: std::sync::Mutex<Option<webkit_host::Launcher>>,
+    app: browser_app::Registered,
     /// The connection registered as the profile host ([`Op::AttachProfile`]).
     profile: profile::Profile,
     /// The projects' own spaces, as the next service will find them.
@@ -709,6 +714,10 @@ struct WorkspaceEntry<C> {
     /// A WebKit workspace's persistent store in the Mac app (32 hex
     /// digits): its cookies and site storage outlive any one app process.
     webkit_store: Option<String>,
+    /// The socket of the registered app that holds that store, `None` for the
+    /// Mac app. It hosts this workspace also after another app was
+    /// registered.
+    app: Option<PathBuf>,
     /// The project whose own space this is ([`spaces`]).
     space: Option<String>,
     /// Held while the Mac app is handed a WebKit workspace again, so
@@ -756,6 +765,12 @@ impl Recorded {
 }
 
 impl<C> WorkspaceEntry<C> {
+    /// Whether its app keeps its site data across runs, which it then has to
+    /// be told to delete. A registered app decides that itself, on any macOS.
+    fn keeps_store(&self) -> bool {
+        self.app.is_some() || webkit_host::persistent_stores()
+    }
+
     /// Whether the session must not settle now: a person controls or
     /// watches one of its tabs, one of its tabs is being recorded, or its
     /// agent waits for the person (#911).
@@ -1127,6 +1142,7 @@ impl Service {
             let _ = forget_cookies.set(engine.forget_cookies_fn());
         }
         let spaces = spaces::Spaces::load(&config.files_dir);
+        let app = browser_app::Registered::load(&config.files_dir);
         let journal = journal::Journal::new(&config.files_dir, &config.settings);
         let history = Arc::new(history::History::new(&config.files_dir, &config.settings));
         let slot = Slot {
@@ -1170,6 +1186,8 @@ impl Service {
             host_timing: std::sync::Mutex::new(Timing::default()),
             firefox: std::sync::Mutex::new(None),
             webkit: std::sync::Mutex::new(None),
+            other_apps: std::sync::Mutex::new(None),
+            app,
             profile: profile::Profile::default(),
             spaces,
             signins: signin::Signins::default(),
@@ -3531,6 +3549,13 @@ impl Service {
             (Grant::Owner, Op::CancelEnd { id }) => {
                 return (self.cancel_end(&id).await.map(|()| Reply::Done), None);
             }
+            (Grant::Owner, Op::GetBrowserApp) => {
+                let app = self.app.get();
+                return (Ok(Reply::BrowserApp { app }), None);
+            }
+            (Grant::Owner, Op::SetBrowserApp { app }) => {
+                return (self.set_browser_app(app).map(|()| Reply::Done), None);
+            }
             (Grant::Owner, Op::ReviveSession { id }) => {
                 return (self.revive_session(&id).await.map(|()| Reply::Done), None);
             }
@@ -3622,6 +3647,10 @@ impl Service {
                 Op::HistoryList { .. } | Op::HistoryDelete { .. } | Op::HistoryClear { .. },
             ) => {
                 let denied = forbidden("only the owner token reads or clears the history");
+                return (Err(denied), None);
+            }
+            (Grant::Workspace(..), Op::GetBrowserApp | Op::SetBrowserApp { .. }) => {
+                let denied = forbidden("only the owner token registers the browser app");
                 return (Err(denied), None);
             }
             (
@@ -4684,6 +4713,8 @@ impl Service {
             | Op::EndSession { .. }
             | Op::CancelEnd { .. }
             | Op::ListDevServers
+            | Op::GetBrowserApp
+            | Op::SetBrowserApp { .. }
             | Op::SiteBrief { .. }
             | Op::ReviveSession { .. }
             | Op::ResumeSession { .. }
@@ -6957,6 +6988,9 @@ impl Service {
             half_restored: Arc::default(),
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
+            app: (engine == WorkspaceEngine::Webkit)
+                .then(|| self.app.socket())
+                .flatten(),
             startup: tokio::sync::watch::channel(match engine {
                 WorkspaceEngine::Firefox | WorkspaceEngine::Webkit => None,
                 _ => Some(Ok(())),
@@ -7003,9 +7037,9 @@ impl Service {
                 // Held from here: an end meanwhile forgets the store only
                 // after the handoff.
                 let one = entry.rehosting.clone().lock_owned().await;
-                if webkit_host::persistent_stores()
+                if entry.keeps_store()
                     && let Some(store) = &entry.webkit_store
-                    && let Err(e) = self.spaces.add_workspace(store)
+                    && let Err(e) = self.spaces.add_workspace(store, entry.app.as_deref())
                 {
                     eprintln!(
                         "clast-browserd: a WebKit workspace's store may outlive this service: {e}"
@@ -7157,6 +7191,7 @@ impl Service {
             host_lost: AtomicBool::new(false),
             service_host: false,
             webkit_store: None,
+            app: None,
             space: None,
             rehosting: Arc::default(),
             startup: tokio::sync::watch::channel(Some(Ok(()))).0,
@@ -7220,14 +7255,14 @@ impl Service {
         Ok(())
     }
 
-    /// Hands WebKit workspace `ws` to the Mac app and waits for the app to
-    /// attach as its host.
+    /// Hands WebKit workspace `ws` to its app and waits for the app to attach
+    /// as its host.
     async fn host_webkit(
         &self,
         ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         host_token: &str,
     ) -> Result<(), ErrorBody> {
-        let launcher = lock(&self.webkit).clone();
+        let launcher = self.launcher(ws.app.as_deref());
         let (Some(launcher), Some(hosted)) = (launcher, ws.hosted.clone()) else {
             return Err(webkit_unavailable(
                 ErrorCode::Unsupported,
@@ -7245,6 +7280,13 @@ impl Service {
                 return Err(webkit_unavailable(ErrorCode::Timeout, why));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The Mac app hears of the stores it still has to remove when it
+        // registers as the profile host, which another app need not do.
+        if let Some(app) = ws.app.clone()
+            && let Some(service) = self.me.upgrade()
+        {
+            tokio::spawn(async move { service.forget_held_by(&app).await });
         }
         Ok(())
     }
@@ -7321,8 +7363,9 @@ impl Service {
             return;
         };
         let _handoffs = ws.rehosting.lock().await;
-        let listed = ws.space.is_some()
-            || webkit_host::persistent_stores() && self.spaces.end_workspace(store).is_ok();
+        self.spaces.closed(store);
+        let listed =
+            ws.space.is_some() || ws.keeps_store() && self.spaces.end_workspace(store).is_ok();
         if listed {
             if let Some(service) = self.me.upgrade() {
                 tokio::spawn(async move { service.forget_deleted(false).await });
@@ -7331,7 +7374,7 @@ impl Service {
         }
         // Not written down, but no later service opens this store: the
         // running app can remove it now.
-        let launcher = lock(&self.webkit).clone();
+        let launcher = self.launcher(ws.app.as_deref());
         if let Some(launcher) = launcher {
             let store = store.clone();
             tokio::spawn(async move { launcher.forget(&store).await });
@@ -8397,9 +8440,11 @@ impl Service {
         let all = workspaces(&*self.grants.read().await);
         match op {
             Op::OpenBrowser => {
-                let launcher = lock(&self.webkit).clone();
-                let launcher = launcher
-                    .filter(|launcher| cfg!(target_os = "macos") && launcher.app.is_file())
+                let app = self.app.socket();
+                let launcher = self
+                    .launcher(app.as_deref())
+                    // A registered app that is missing says so itself.
+                    .filter(|l| app.is_some() || cfg!(target_os = "macos") && l.app.is_file())
                     .ok_or_else(|| {
                         err(
                             ErrorCode::Unsupported,
@@ -9949,6 +9994,7 @@ async fn hide_held(shown: Option<&Shown<'_>>, reply: &mut Reply) {
         | Reply::Stats(_)
         | Reply::NoteMarkers(_)
         | Reply::OverlayPlacement(_)
+        | Reply::BrowserApp { .. }
         | Reply::Settings { .. } => {}
     }
 }
@@ -10676,6 +10722,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
         | Op::ListDevServers
+        | Op::GetBrowserApp
+        | Op::SetBrowserApp { .. }
         | Op::ReviveSession { .. }
         | Op::ResumeSession { .. }
         | Op::OpenTab { .. }
@@ -10799,6 +10847,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
         | Op::ListDevServers
+        | Op::GetBrowserApp
+        | Op::SetBrowserApp { .. }
         | Op::ReviveSession { .. }
         | Op::ResumeSession { .. }
         | Op::OpenTab { .. }
@@ -10912,6 +10962,8 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::EndSession { .. }
         | Op::CancelEnd { .. }
         | Op::ListDevServers
+        | Op::GetBrowserApp
+        | Op::SetBrowserApp { .. }
         | Op::ReviveSession { .. }
         | Op::ResumeSession { .. }
         | Op::Workflow { .. }

@@ -81,7 +81,7 @@ struct WorkspaceToken {
     value: String,
     /// Kept with the token so a cancelled first call cannot lose the notice
     /// while a headless mint finishes in the background.
-    fallback: Option<&'static str>,
+    fallback: Option<String>,
     /// A tab grant from `claim_shared_tab` (#565). Once revoked it stays
     /// refused: the server never falls back to joining or minting a
     /// workspace behind the person's back.
@@ -113,7 +113,7 @@ enum WorkspaceChoice {
 
 enum VisibleJoin {
     Joined(String),
-    Headless(&'static str),
+    Headless(String),
 }
 
 /// Whether the shared token is one this process minted or resumed with the
@@ -1382,7 +1382,7 @@ impl Session {
         let mut content: Vec<Value> = outdated
             .map(text_item)
             .into_iter()
-            .chain(fallback.map(|reason| text_item(reason.to_owned())))
+            .chain(fallback.map(text_item))
             .chain(main.notice.iter().map(|n| text_item(describe_notice(n))))
             .collect();
         let mut reply = match result {
@@ -1674,9 +1674,13 @@ impl Session {
                             Some(ErrorCode::Unsupported | ErrorCode::Engine)
                         ) =>
                     {
-                        return Ok(VisibleJoin::Headless(
-                            "No Clast Browser window could open here; working in a headless workspace.",
-                        ));
+                        return Ok(VisibleJoin::Headless(match &error {
+                            Error::Service(e) if e.code == ErrorCode::Engine => format!(
+                                "No browser window could open here: {}. Working in a headless workspace.",
+                                e.message
+                            ),
+                            _ => "No Clast Browser window could open here; working in a headless workspace.".into(),
+                        }));
                     }
                     Err(error) => return Err(error),
                 }
@@ -1692,12 +1696,12 @@ impl Session {
                 .map(VisibleJoin::Joined)
         };
         let timed_out = VisibleJoin::Headless(
-            "The request for a visible Clast Browser session timed out; working in a headless workspace.",
+            "The request for a visible Clast Browser session timed out; working in a headless workspace.".into(),
         );
         match tokio::time::timeout(VISIBLE_JOIN_TIMEOUT, join).await {
             Ok(Err(error)) if error.code() == Some(ErrorCode::JoinDenied) => {
                 Ok(VisibleJoin::Headless(
-                    "The person denied the request to join Clast Browser; working in a headless workspace.",
+                    "The person denied the request to join Clast Browser; working in a headless workspace.".into(),
                 ))
             }
             Ok(Err(error)) if error.code() == Some(ErrorCode::JoinTimeout) => Ok(timed_out),

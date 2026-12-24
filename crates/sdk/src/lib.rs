@@ -919,9 +919,10 @@ impl Client {
         }
     }
 
-    /// Pairing only: asks the Mac app to show a window without activating
-    /// it. Check [`Self::list_joinable`] for when the window is ready.
-    /// Without a Mac app the service answers [`ErrorCode::Unsupported`].
+    /// Pairing only: asks the Mac app, or the app registered in its place
+    /// ([`host`]), to show a window without activating it. Check
+    /// [`Self::list_joinable`] for when the window is ready. With neither the
+    /// service answers [`ErrorCode::Unsupported`].
     pub async fn open_browser(&mut self) -> Result<()> {
         self.done(Op::OpenBrowser).await
     }
