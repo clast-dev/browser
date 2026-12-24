@@ -64,6 +64,8 @@ fn bad_commands_print_usage_without_touching_the_service() {
         &["site-brief", "--json"],
         &["site-brief", "t1", "--json"],
         &["site-brief", "t1", "--other", "brief.json"],
+        &["accessibility"],
+        &["accessibility", "t1", "--xml"],
         &["inspect", "t1"],
         &["inspect", "t1", "--selector"],
         &["inspect", "t1", "e1", "--selector", "li"],

@@ -24,7 +24,6 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::Engine as _;
-use clast_browser_sdk::describe_inspected;
 use clast_browser_sdk::{
     Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, JoinableList, Level, MAX_SLEEP_MS,
@@ -41,6 +40,7 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
+use clast_browser_sdk::{describe_accessibility, describe_inspected};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
@@ -624,6 +624,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("interactive", Kind::Bool, false),
             ("max_items", Kind::Count, false),
         ],
+        "accessibility" => &[TAB],
         "inspect" => &[
             TAB,
             ("ref", Kind::Str, false),
@@ -2027,6 +2028,11 @@ impl Session {
                 main.capture(c);
                 vec![text_item(describe_inspected(&inspected?))]
             }
+            "accessibility" => {
+                let report = c.inspect().accessibility(&tab).await;
+                main.capture(c);
+                vec![text_item(describe_accessibility(&report?))]
+            }
             "network" => {
                 let text = |key: &str| args.get(key).and_then(Value::as_str);
                 let filter = NetworkFilter {
@@ -2735,9 +2741,9 @@ const HELP_TOPICS: &[&str] = &[
 /// since `site_brief` (#204), 16.5 KiB since `set_viewport` (#612),
 /// 17 KiB since `emulate_media` (#613), 17.5 KiB since `test_setup` (#618),
 /// 18 KiB since `run_page_script` (#615), 18.5 KiB since
-/// `compare_screenshots` (#625).
+/// `accessibility` (#626), 19 KiB since `compare_screenshots` (#625).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 18 * 1024 + 512;
+const TOOLS_BUDGET: usize = 19 * 1024;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2860,6 +2866,7 @@ fn tools() -> Value {
         { "name": "network_messages", "description": "The newest messages of a WebSocket or event stream, by its network id. For those after a change, pass the since you gave network, not the cursor it returned: that is later. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "request": string, "since": string, "limit": { "type": "integer", "minimum": 0 }, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         { "name": "request", "description": "What a request sent and got back, by its network id: query, headers, body sent, redirects, timing, starting script. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
         { "name": "response_body", "description": "A request's body by its network id, cut at max_bytes (default 64 KiB, at most 1 MiB).", "inputSchema": schema(json!({ "tab": tab, "request": string, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab", "request"]) },
+        { "name": "accessibility", "description": "Checks the page and its frames for images, controls, fields, links and frames without a name. An element's finding has a ref for inspect. Without findings, only a complete check says something. Chromium only.", "inputSchema": on_tab },
         { "name": "scripts", "description": "The page's scripts: id, size, URL. search finds exact text in them and shows excerpts; script (an id) reads its source from line and column. Chromium only.", "inputSchema": schema(json!({ "tab": tab, "search": string, "script": string, "line": count, "column": count, "max_bytes": count, "limit": count }), &["tab"]) },
         { "name": "site_brief", "description": "Summarize your session's pages, endpoint shapes, action-linked requests and selectors for the tab's current origin. Chromium only.", "inputSchema": schema(json!({ "tab": tab }), &["tab"]) },
         {
