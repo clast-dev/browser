@@ -43,6 +43,7 @@ impl Service {
     ) -> io::Result<()> {
         let output = Arc::new(Output::default());
         let clips = Mutex::new(None);
+        let app = Mutex::new(std::sync::Weak::new());
         let announce = |event| {
             if let Grant::Workspace(w, _) = grant {
                 w.events.send(event);
@@ -55,6 +56,7 @@ impl Service {
             agent: &agent,
             output: &output,
             clips: &clips,
+            app: &app,
             announce: &announce,
             active: HashMap::new(),
             jobs: FuturesUnordered::new(),
@@ -122,6 +124,7 @@ struct Connection<'a> {
     agent: &'a Option<JournalAgent>,
     output: &'a Arc<Output>,
     clips: &'a Mutex<Option<Arc<ClipSession>>>,
+    app: &'a Mutex<std::sync::Weak<app_requests::Registration>>,
     announce: &'a (dyn Fn(Event) + Sync),
     active: HashMap<u64, Active>,
     jobs: Jobs<'a, ContextOf>,
@@ -134,6 +137,8 @@ enum Kind {
     Stream,
     Claims(u64),
     Profile,
+    AppOpening,
+    App,
 }
 
 struct Active {
@@ -144,6 +149,7 @@ struct Active {
 enum Finished<C> {
     Reply(Packet),
     Watch(Watching<C>),
+    App(app_requests::Attached),
     End(Option<ErrorBody>),
     Canceled,
 }
@@ -202,7 +208,50 @@ impl<'a> Connection<'a> {
         let mut conn = self.conn;
         agent_called(grant);
 
+        if self
+            .active
+            .values()
+            .any(|a| matches!(a.kind, Kind::App | Kind::AppOpening))
+        {
+            if !matches!(op, Op::AnswerAppRequest { .. }) || action.is_some() {
+                return self.refuse(
+                    id,
+                    forbidden("an attached app connection only answers app requests"),
+                );
+            }
+            let Some(registration) = lock(self.app).upgrade() else {
+                return self.refuse(
+                    id,
+                    err(
+                        ErrorCode::UnknownRequest,
+                        "no open app request with that id",
+                    ),
+                );
+            };
+            self.start(id, Kind::Request, async move {
+                let outcome = registration.answer(op).await;
+                Ok(Finished::Reply(response(id, outcome, None)?))
+            });
+            return Ok(());
+        }
+
         match (&op, grant, &action) {
+            (Op::AttachApp { session }, _, None) => {
+                if !self.active.is_empty() {
+                    return self.refuse(
+                        id,
+                        err(ErrorCode::Busy, "attach the app on its own connection"),
+                    );
+                }
+                let session = session.clone();
+                self.start(id, Kind::AppOpening, async move {
+                    match service.attach_app(grant, session.as_deref(), conn).await {
+                        Ok(attached) => Ok(Finished::App(attached)),
+                        Err(error) => Ok(Finished::Reply(response(id, Outcome::Err(error), None)?)),
+                    }
+                });
+                return Ok(());
+            }
             (Op::Subscribe | Op::NoteClaims { .. }, Grant::Workspace(w, access), None)
                 if service.caps(w).contains(&Capability::Events) =>
             {
@@ -383,7 +432,19 @@ impl<'a> Connection<'a> {
                 });
                 Ok(())
             }
-            Finished::Canceled if matches!(active.kind, Kind::Request) => {
+            Finished::App(mut attached) => {
+                let output = self.output;
+                output.reliable(response(id, Outcome::Ok(Reply::Done), None)?)?;
+                *lock(self.app) = Arc::downgrade(&attached.registration);
+                self.start(id, Kind::App, async move {
+                    while let Some(event) = attached.next().await? {
+                        output.reliable(event_packet(id, event)?)?;
+                    }
+                    Ok(Finished::End(None))
+                });
+                Ok(())
+            }
+            Finished::Canceled if matches!(active.kind, Kind::Request | Kind::AppOpening) => {
                 self.refuse(id, err(ErrorCode::Interrupted, "request canceled"))
             }
             Finished::Canceled => self.output.end(id, None),

@@ -148,3 +148,25 @@ the SDK with the `browser` feature.
 The [`sdk::host` documentation](../crates/sdk/src/host.rs) has the request loop,
 and [the reference](reference.md#another-app-as-the-visible-browser) has the
 protocol, including what happens to workspaces the previous app hosted.
+
+### Answer file requests for a Chromium workspace
+
+Use the SDK's `browser` feature and open a dedicated connection for
+`AppHost::attach`. Pass the session ID with the owner token. A workspace's
+host token or app grant can pass `None` to attach to its own workspace.
+
+Read `Event::AppRequested` with `AppHost::next`. Show the requesting
+origin and ask the person where to save the download or which files to
+choose. Send `AppAnswer::Save` or `AppAnswer::Files` with absolute paths
+on the service's machine. Send `AppAnswer::Refuse` when the person cancels.
+Set `replace` only when the person approved replacing the existing file.
+Dismiss any open prompt on `Event::AppRequestEnded`. Another app may have
+answered first.
+
+Downloads start from an open tab. Open a tab before navigating to a download
+URL. If the last app disconnects or its grant is revoked, the workspace sees
+outstanding requests as refused.
+
+The app must be attached to receive prompts. Check the workspace's
+capabilities before offering to handle them. See
+[Downloads and file pickers](reference.md#downloads-and-file-pickers).

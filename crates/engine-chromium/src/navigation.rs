@@ -560,6 +560,14 @@ impl Shared {
             let reply = self.call(tab, method, params).await?;
             let mut loader = None;
             if let Navigation::Url(url) = navigation {
+                if reply["isDownload"] == true {
+                    if let Some(stop) = lock_stop().take() {
+                        stop.disarm();
+                    }
+                    return Err(EngineError::NavigationFailed(
+                        "the address started a download".into(),
+                    ));
+                }
                 if let Some(err) = load_error(tab, &reply).await {
                     return Err(EngineError::NavigationFailed(format!("{url}: {err}")));
                 }
