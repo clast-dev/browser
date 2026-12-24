@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::cdp::{Cdp, Event};
-use crate::download_target::{self, Staging};
+use crate::download_target::{self, Saves, Staging};
 
 const RECENT_DOWNLOADS: usize = 256;
 
@@ -79,6 +79,7 @@ impl Files {
         cdp: Arc<Cdp>,
         context: String,
         profile: PathBuf,
+        saves: Arc<Saves>,
         apps: Arc<dyn AppRequests>,
     ) -> Self {
         let roots = Arc::default();
@@ -91,6 +92,7 @@ impl Files {
             cdp,
             context,
             profile,
+            saves,
             apps: apps.clone(),
             roots: Arc::clone(&roots),
             documents: HashMap::new(),
@@ -120,6 +122,7 @@ impl Files {
         frame: &str,
         tab: &TabId,
         passwords: crate::evidence::Held,
+        shown: bool,
     ) {
         self.ready.clone().wait_for(|ready| *ready).await.ok();
         lock(&self.roots).insert(
@@ -129,7 +132,7 @@ impl Files {
                 tab: tab.clone(),
                 passwords,
                 opening: false,
-                shown: false,
+                shown,
             },
         );
     }
@@ -160,6 +163,7 @@ struct Actor {
     cdp: Arc<Cdp>,
     context: String,
     profile: PathBuf,
+    saves: Arc<Saves>,
     apps: Arc<dyn AppRequests>,
     roots: Arc<Mutex<HashMap<String, Root>>>,
     documents: HashMap<String, Document>,
@@ -278,7 +282,10 @@ impl Actor {
     fn event(&mut self, event: Event, attached: bool, allowed: bool) {
         let p = &event.params;
         match (event.method.as_str(), event.session.as_deref()) {
-            ("Page.frameNavigated", Some(session)) => self.commit(session, &p["frame"]),
+            // A page that another writes with `document.write` never navigates.
+            ("Page.frameNavigated" | "Page.documentOpened", Some(session)) => {
+                self.commit(session, &p["frame"]);
+            }
             ("Runtime.executionContextCreated", Some(session)) => {
                 let context = &p["context"];
                 // Page.enable can attach to an iframe whose document has
@@ -435,6 +442,8 @@ impl Actor {
     fn detached(&mut self, session: &str, remove: bool) {
         if let Some(root) = self.root(session) {
             self.apps.cancel(Some(&root.tab));
+            // Nothing would cancel a request made for this tab from now on.
+            self.popups.retain(|_, from| from.tab != root.tab);
             self.documents
                 .retain(|_, doc| doc.frame.source.tab != root.tab);
             if remove {
@@ -466,7 +475,8 @@ impl Actor {
             if self.popups.len() >= RECENT_DOWNLOADS {
                 self.popups.clear();
             }
-            self.popups.insert(target.to_owned(), from);
+            // The document that opened it, not one the opener shows later.
+            self.popups.entry(target.to_owned()).or_insert(from);
         }
     }
 
@@ -511,7 +521,10 @@ impl Actor {
         let frame = p["frameId"].as_str();
         let root = frame.and_then(|frame| self.frame_root(frame));
         let document = frame.and_then(|frame| self.frame(frame));
-        let from = if let Some(from) = frame.and_then(|frame| self.popups.get(frame)) {
+        let opener = frame
+            .filter(|_| root.as_ref().is_none_or(|root| !root.shown))
+            .and_then(|frame| self.popups.get(frame));
+        let from = if let Some(from) = opener {
             Some(from.clone())
         } else if let Some(root) = &root {
             Some(
@@ -555,6 +568,7 @@ impl Actor {
             cdp: self.cdp.clone(),
             context: self.context.clone(),
             staging: staging.clone(),
+            saves: self.saves.clone(),
             guid: guid.to_owned(),
             running: true,
         };
@@ -639,6 +653,7 @@ struct Transfer {
     cdp: Arc<Cdp>,
     context: String,
     staging: Arc<Staging>,
+    saves: Arc<Saves>,
     guid: String,
     running: bool,
 }
@@ -653,7 +668,7 @@ impl Transfer {
         let answer = tokio::select! {
             biased;
             answer = answer.wait() => answer,
-            _ = progress.wait_for(|p| *p == Progress::Failed) => return None,
+            _ = progress.wait_for(|p| *p == Progress::Failed) => return Some(FileOutcome::Failed),
         };
         let Some(AppAnswer::Save { path, replace }) = answer else {
             let _ = self
@@ -680,6 +695,7 @@ impl Transfer {
                     Path::new(&path.0),
                     replace,
                     &open,
+                    &self.saves,
                 )
             })
             .await
@@ -842,4 +858,129 @@ fn release_input(cdp: &Cdp, session: &str, id: &str) {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records what the app is asked, as tab and origin.
+    struct App(Mutex<Vec<(String, String)>>, watch::Sender<AppState>);
+
+    impl AppRequests for App {
+        fn attached(&self) -> watch::Receiver<AppState> {
+            self.1.subscribe()
+        }
+
+        fn request(
+            &self,
+            tab: &TabId,
+            origin: String,
+            _: AppWant,
+            _: &[String],
+        ) -> Option<AppDecision> {
+            lock(&self.0).push((tab.0.clone(), origin));
+            None
+        }
+
+        fn cancel(&self, _: Option<&TabId>) {}
+
+        fn report(&self, _: &TabId, _: FileActivity, _: FileOutcome) {}
+    }
+
+    /// Tab `t1` shows a page of `one.test` in target `A` and opened target
+    /// `B`, now tab `t2`. `shown`: `B` had its page before it was attached.
+    fn opened(shown: bool) -> (Actor, Arc<App>) {
+        let (cdp, _sent, _events) =
+            crate::cdp::tests::detached_cdp(std::time::Duration::from_secs(1));
+        let app = Arc::new(App(Mutex::default(), watch::channel(AppState::Attached).0));
+        let mut actor = Actor {
+            cdp: Arc::new(cdp),
+            context: "context".into(),
+            profile: PathBuf::new(),
+            saves: Arc::default(),
+            apps: app.clone(),
+            roots: Arc::default(),
+            documents: HashMap::new(),
+            popups: HashMap::new(),
+            seen: VecDeque::new(),
+            downloads: HashMap::new(),
+            pickers: HashSet::new(),
+            staging: None,
+            open: Arc::new(Mutex::new(true)),
+            active: Arc::default(),
+            work: JoinSet::new(),
+        };
+        let root = |frame: &str, tab: &str, shown| Root {
+            frame: frame.into(),
+            tab: TabId(tab.into()),
+            passwords: Default::default(),
+            opening: false,
+            shown,
+        };
+        lock(&actor.roots).insert("SA".into(), root("A", "t1", true));
+        commit(&mut actor, "SA", "A", "https://one.test");
+        target(&mut actor, "Target.targetCreated");
+        lock(&actor.roots).insert("SB".into(), root("B", "t2", shown));
+        (actor, app)
+    }
+
+    fn send(actor: &mut Actor, session: Option<&str>, method: &str, params: Value) {
+        let event = Event {
+            session: session.map(str::to_owned),
+            method: method.into(),
+            params,
+        };
+        actor.event(event, true, true);
+    }
+
+    fn commit(actor: &mut Actor, session: &str, frame: &str, origin: &str) {
+        let frame = json!({ "id": frame, "url": origin, "securityOrigin": origin });
+        let params = json!({ "frame": frame });
+        send(actor, Some(session), "Page.frameNavigated", params);
+    }
+
+    fn target(actor: &mut Actor, method: &str) {
+        let info = json!({ "targetId": "B", "openerId": "A", "browserContextId": "context" });
+        send(actor, None, method, json!({ "targetInfo": info }));
+    }
+
+    fn download(actor: &mut Actor, app: &App) -> Vec<(String, String)> {
+        let guid = "00000000-0000-0000-0000-000000000000";
+        let params = json!({ "frameId": "B", "guid": guid, "url": "https://one.test/file" });
+        send(actor, None, "Browser.downloadWillBegin", params);
+        std::mem::take(&mut lock(&app.0))
+    }
+
+    fn asked(tab: &str, origin: &str) -> Vec<(String, String)> {
+        vec![(tab.into(), origin.into())]
+    }
+
+    #[test]
+    fn a_new_tab_that_only_downloads_counts_as_the_document_that_opened_it() {
+        let (mut actor, app) = opened(false);
+        // The opener moves on before the download begins.
+        commit(&mut actor, "SA", "A", "https://two.test");
+        target(&mut actor, "Target.targetInfoChanged");
+        assert_eq!(download(&mut actor, &app), asked("t1", "https://one.test"));
+    }
+
+    #[test]
+    fn a_tab_that_showed_a_page_before_it_was_attached_owns_its_downloads() {
+        let (mut actor, app) = opened(true);
+        let context = json!({ "origin": "https://one.test",
+            "auxData": { "isDefault": true, "frameId": "B" } });
+        let params = json!({ "context": context });
+        let created = "Runtime.executionContextCreated";
+        send(&mut actor, Some("SB"), created, params);
+        assert_eq!(download(&mut actor, &app), asked("t2", "https://one.test"));
+    }
+
+    #[test]
+    fn a_download_is_never_asked_for_an_opener_that_is_gone() {
+        let (mut actor, app) = opened(false);
+        send(&mut actor, Some("SA"), "Inspector.detached", json!({}));
+        target(&mut actor, "Target.targetInfoChanged");
+        assert_eq!(download(&mut actor, &app), asked("t2", "null"));
+    }
 }

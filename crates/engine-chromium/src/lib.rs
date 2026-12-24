@@ -654,6 +654,7 @@ impl Engine for Chromium {
     }
 
     async fn close(&self) {
+        self.browser.saves.stop().await;
         self.browser.close(CLOSE_WITHIN).await;
     }
 
@@ -718,6 +719,7 @@ impl Chromium {
             #[cfg(test)]
             closes_fail: AtomicBool::default(),
             profile: self.browser.profile.clone(),
+            saves: self.browser.saves.clone(),
             files: Default::default(),
         }))
     }
@@ -779,6 +781,7 @@ mod shared {
         #[cfg(test)]
         pub(crate) closes_fail: AtomicBool,
         pub(crate) profile: PathBuf,
+        pub(super) saves: Arc<download_target::Saves>,
         pub(super) files: std::sync::OnceLock<file_activity::Files>,
     }
 
@@ -2867,7 +2870,11 @@ impl Shared {
             self.cdp
                 .track_revision(&session, target, initial_revision, Arc::clone(&log));
         if let Some(files) = self.files.get() {
-            files.register(&session, target, id, held(&log)).await;
+            // A page the browser did not hold may already have shown itself.
+            let shown = paused.is_none();
+            files
+                .register(&session, target, id, held(&log), shown)
+                .await;
             revision.intercept_picker();
         }
         let open = Arc::new(std::sync::Mutex::new(true));
@@ -5984,6 +5991,7 @@ impl Context for ChromiumContext {
                 self.cdp.clone(),
                 self.context.clone(),
                 self.profile.clone(),
+                self.saves.clone(),
                 apps,
             )
         });

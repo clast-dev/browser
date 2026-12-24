@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use super::{
     Access, BufReader, Capability, ErrorBody, ErrorCode, Event, Grant, Granted, Notice, Op,
     Outcome, ReadHalf, Reply, ServerMessage, Service, Stream, WriteHalf, client_tab, err,
-    forbidden, lock, read_message, redact,
+    forbidden, lock, read_message, redact, secrets::Redactor,
 };
 
 const ANSWER_WITHIN: Duration = Duration::from_secs(120);
@@ -264,6 +264,12 @@ impl AppRequests for Sink {
         }
         if let AppWant::Download { url, filename } = &mut want {
             *url = download_url(url);
+            // A browser replaces what a file name cannot hold. These first: a
+            // part of one can be a value of its own.
+            let saved: Vec<_> = passwords.iter().map(|held| as_file_name(held)).collect();
+            if let Some(redactor) = Redactor::passwords(&saved) {
+                redactor.str(filename);
+            }
             if let Some(redactor) = &known {
                 redactor.str(url);
                 redactor.str(filename);
@@ -491,6 +497,10 @@ fn limit(s: &mut String, length: usize) {
         end -= 1;
     }
     s.truncate(end);
+}
+
+fn as_file_name(text: &str) -> String {
+    text.replace(|c: char| c.is_control() || "\"*/:<>?\\|".contains(c), "_")
 }
 
 fn file_name(raw: &str) -> String {

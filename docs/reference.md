@@ -1741,13 +1741,16 @@ only `navigate` on an existing tab asks the app.
 An approved download is saved once complete and can finish after the tab
 navigates or closes, until the workspace ends. An existing file is replaced
 only with `replace: true`. On volumes without hard links, saving to a new
-name reserves it before copying and removes it if the copy fails. On macOS,
+name reserves it before copying and removes it if the copy fails or the
+service stops. A service that is killed during a copy to another volume can
+leave a partial file there. On macOS,
 saved downloads carry the quarantine attribute on volumes that support it.
 On Windows, saved downloads currently lack the `Zone.Identifier` stream.
 
 Workspace subscribers get `file_activity { tab, activity, outcome }`.
 `activity` is `download` or `file_picker`. `outcome` is `no_app`, `refused`
-or `timeout`, or `finished` or `failed` for an approved download. The
+or `timeout`, `finished` for a saved download, or `failed` for one that
+broke off or could not be saved. The
 call that caused the activity or the tab's next agent call carries the
 same fields in a `file_activity` notice. The CLI and MCP print it.
 Local paths are private to the app's answer.

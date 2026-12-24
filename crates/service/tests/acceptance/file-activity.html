@@ -5,6 +5,7 @@
 <button id="download">Download a file</button>
 <button id="open">Open file API</button>
 <a href="/file-activity.html" target="_blank" rel="opener">Open picker tab</a>
+<button id="write">Open written tab</button>
 <input type="password" aria-label="Fixture password">
 <button id="copy-password">Download with copied password</button>
 <output id="result"></output>
@@ -19,6 +20,12 @@
     link.href = URL.createObjectURL(new Blob(["download bytes"]));
     link.download = "fixture.txt";
     link.click();
+  };
+  document.querySelector("#write").onclick = () => {
+    const page = window.open("").document;
+    page.write("<title>Written</title>", document.querySelector("input").outerHTML,
+      "<a href='/file-activity.html' download='written.txt'>Download here</a>");
+    page.close();
   };
   document.querySelector("#open").onclick = async () => {
     try {

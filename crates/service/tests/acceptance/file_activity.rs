@@ -254,10 +254,15 @@ async fn fixture() -> (String, String, Arc<Notify>) {
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let raw = String::from_utf8_lossy(&buf[..n]);
                 let route = raw.split_whitespace().nth(1).unwrap_or("/");
-                if route == "/attachment" || route == "/slow-attachment" {
+                if route.ends_with("attachment") {
                     if stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-disposition: attachment; filename=fixture.bin\r\ncontent-length: 16\r\nconnection: close\r\n\r\nattachment").await.is_err() { return; }
-                    if route == "/slow-attachment" {
+                    if route != "/attachment" {
                         grant.notified().await;
+                    }
+                    if route == "/broken-attachment" {
+                        // A reset: Chromium retries a download that only ends early.
+                        stream.set_zero_linger().unwrap();
+                        return;
                     }
                     let _ = stream.write_all(b" bytes").await;
                     return;
@@ -498,6 +503,30 @@ async fn chromium_reports_a_direct_download_and_saves_an_approved_blank_target_a
 }
 
 #[tokio::test]
+async fn chromium_tells_the_agent_about_a_download_that_fails_before_the_answer() {
+    let (service, (base, _, release)) = (Service::start().await, fixture().await);
+    let Workspace {
+        mut agent,
+        mut app,
+        mut events,
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let tab = agent.open_tab(Some(&base)).await.unwrap();
+    let broken = format!("{base}/broken-attachment");
+    agent.navigate(&tab, &broken).await.unwrap_err();
+    let (id, _, _, _) = request(&mut app).await;
+    release.notify_one();
+    activity(&mut events, FileActivity::Download, FileOutcome::Failed).await;
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: id,
+            reason: AppRequestEnd::Cancelled,
+        }
+    );
+    until(|| staged_files(service.state.path()).is_empty()).await;
+}
+
+#[tokio::test]
 async fn chromium_picker_requests_follow_their_own_popup_or_opener() {
     let (service, (base, _, _)) = (Service::start().await, fixture().await);
     let Workspace {
@@ -599,19 +628,62 @@ async fn chromium_hides_copied_passwords_in_app_requests() {
     let (id, _, origin, _) = request(&mut app).await;
     assert!(!origin.contains(host), "{origin}");
     app.answer(id, AppAnswer::Refuse).await.unwrap();
-    let secret = "sample-fixture-phrase";
-    agent.fill(&tab, &field, secret).await.unwrap();
-    click(&mut agent, &tab, "Download with copied password").await;
-    let (id, _, origin, want) = request(&mut app).await;
-    let AppWant::Download { url, filename } = want else {
-        panic!("{want:?}")
-    };
-    assert!(!origin.contains(host), "{origin}");
-    assert!(!url.contains(secret), "{url}");
-    assert!(!filename.contains(secret), "{filename}");
-    assert!(url.contains("copied="), "{url}");
-    assert!(filename.ends_with(".txt"), "{filename}");
-    app.answer(id, AppAnswer::Refuse).await.unwrap();
+    // The browser replaces some characters of the second one in a file name.
+    for secret in ["sample-fixture-phrase", "sample a/b:c phrase"] {
+        agent.fill(&tab, &field, secret).await.unwrap();
+        click(&mut agent, &tab, "Download with copied password").await;
+        let (id, _, origin, want) = request(&mut app).await;
+        let AppWant::Download { url, filename } = want else {
+            panic!("{want:?}")
+        };
+        assert!(!origin.contains(host), "{origin}");
+        assert!(!url.contains("phrase"), "{url}");
+        assert!(!filename.contains("phrase"), "{filename}");
+        assert!(url.contains("copied="), "{url}");
+        assert!(filename.ends_with(".txt"), "{filename}");
+        app.answer(id, AppAnswer::Refuse).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn chromium_requests_of_a_script_written_tab_are_its_own() {
+    let (service, (base, _, _)) = (Service::start().await, fixture().await);
+    let Workspace {
+        mut agent, mut app, ..
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let page = format!("{base}/file-activity.html");
+    let opener = agent.open_tab(Some(&page)).await.unwrap();
+    click(&mut agent, &opener, "Open written tab").await;
+    let written = tokio::time::timeout(WAIT, async {
+        loop {
+            let tabs = agent.list_tabs().await.unwrap();
+            if let Some(tab) = tabs.into_iter().find(|tab| tab.tab != opener) {
+                break tab.tab;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    click(&mut agent, &written, "Pick a file").await;
+    let (picker, source, origin, _) = request(&mut app).await;
+    assert_eq!((source, origin), (written.0.clone(), base.clone()));
+    click(&mut agent, &written, "Download here").await;
+    let (download, source, origin, _) = request(&mut app).await;
+    assert_eq!((source, origin), (written.0.clone(), base));
+    agent.close_tab(&opener).await.unwrap();
+    app.answer(picker, AppAnswer::Refuse).await.unwrap();
+    assert!(
+        matches!(next(&mut app).await, Event::AppRequestEnded { request, .. } if request == picker)
+    );
+    agent.close_tab(&written).await.unwrap();
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: download,
+            reason: AppRequestEnd::Cancelled,
+        }
+    );
 }
 
 #[tokio::test]

@@ -1012,6 +1012,7 @@ pub struct Browser {
     /// The profile when the caller gave none ([`crate::LaunchOptions::profile`]).
     _profile: Option<tempfile::TempDir>,
     pub(crate) profile: std::path::PathBuf,
+    pub(crate) saves: Arc<crate::download_target::Saves>,
 }
 
 impl Browser {
@@ -1143,6 +1144,7 @@ impl Browser {
                 revisions,
             }),
             profile: profile.to_path_buf(),
+            saves: Arc::default(),
             _profile: temporary,
         })
     }
@@ -1369,6 +1371,7 @@ fn read_loop(
             let file_event = file_only
                 || match method.as_str() {
                     "Page.frameNavigated"
+                    | "Page.documentOpened"
                     | "Page.frameDetached"
                     | "Target.detachedFromTarget"
                     | "Inspector.detached"
@@ -1989,13 +1992,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use clast_browser_engine::request_rules::RuleChange;
 
     /// A `Cdp` with no browser behind it, and the event sender its reader
     /// would hold.
-    fn detached_cdp(
+    pub(crate) fn detached_cdp(
         timeout: Duration,
     ) -> (
         Cdp,

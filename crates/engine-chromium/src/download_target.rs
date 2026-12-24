@@ -1,10 +1,12 @@
 use std::fs;
-use std::io::{self, ErrorKind, Seek};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use clast_browser_os::files::{Private, create_private_dir, hard_link_unavailable};
 use tempfile::TempDir;
+use tokio::sync::watch;
 
 pub(super) struct Staging(TempDir);
 
@@ -37,6 +39,46 @@ impl Staging {
     }
 }
 
+/// The saves of one browser process. The service ends without waiting for
+/// blocking work, so a stop first lets each copy remove its partial file.
+#[derive(Default)]
+pub(super) struct Saves(watch::Sender<(bool, usize)>);
+
+impl Saves {
+    fn begin(&self) -> Option<Saving<'_>> {
+        self.0
+            .send_if_modified(|(stopped, running)| {
+                *running += usize::from(!*stopped);
+                !*stopped
+            })
+            .then(|| Saving(self))
+    }
+
+    fn stopped(&self) -> bool {
+        self.0.borrow().0
+    }
+
+    /// Refuses new saves and waits for the running ones to clean up.
+    pub(super) async fn stop(&self) {
+        self.0.send_modify(|(stopped, _)| *stopped = true);
+        let mut state = self.0.subscribe();
+        let ended = state.wait_for(|(_, running)| *running == 0);
+        let _ = tokio::time::timeout(Duration::from_secs(5), ended).await;
+    }
+}
+
+struct Saving<'a>(&'a Saves);
+
+impl Drop for Saving<'_> {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|(_, running)| *running -= 1);
+    }
+}
+
+fn ended() -> io::Error {
+    io::Error::new(ErrorKind::Interrupted, "download context ended")
+}
+
 /// Publish a complete file. On a filesystem without links, an exclusive
 /// create protects a new name while its bytes are copied.
 pub(super) fn save(
@@ -45,8 +87,10 @@ pub(super) fn save(
     target: &Path,
     replace: bool,
     open: &Mutex<bool>,
+    saves: &Saves,
 ) -> io::Result<()> {
-    save_using(staging, guid, target, replace, open, |from, to| {
+    let _saving = saves.begin().ok_or_else(ended)?;
+    save_using(staging, guid, target, replace, open, saves, |from, to| {
         fs::hard_link(from, to)
     })
 }
@@ -57,6 +101,7 @@ fn save_using(
     target: &Path,
     replace: bool,
     open: &Mutex<bool>,
+    saves: &Saves,
     link: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let source = staging.path().join(guid);
@@ -69,15 +114,13 @@ fn save_using(
     clast_browser_os::files::quarantine_download(&file)?;
 
     let check_open = |open: bool| {
-        if open {
+        if open && !saves.stopped() {
             Ok(())
         } else {
-            Err(io::Error::new(
-                ErrorKind::Interrupted,
-                "download context ended",
-            ))
+            Err(ended())
         }
     };
+    let going = || check_open(*open.lock().unwrap_or_else(|e| e.into_inner()));
     let publish = |source: &Path| {
         let open = open.lock().unwrap_or_else(|e| e.into_inner());
         check_open(*open)?;
@@ -108,7 +151,12 @@ fn save_using(
             .parent()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "save path has no parent"))?;
         let mut copying = tempfile::NamedTempFile::new_in(parent)?;
-        copy_download(&mut file, copying.as_file_mut(), metadata.permissions())?;
+        copy_download(
+            &mut file,
+            copying.as_file_mut(),
+            metadata.permissions(),
+            going,
+        )?;
         result = publish(copying.path());
     }
 
@@ -123,8 +171,8 @@ fn save_using(
                 .private()
                 .open(target)?
         };
-        result = copy_download(&mut file, &mut created, metadata.permissions())
-            .and_then(|()| check_open(*open.lock().unwrap_or_else(|e| e.into_inner())));
+        result = copy_download(&mut file, &mut created, metadata.permissions(), going)
+            .and_then(|()| going());
         drop(created);
         if result.is_err() {
             fs::remove_file(target)?;
@@ -137,6 +185,7 @@ fn copy_download(
     source: &mut fs::File,
     output: &mut fs::File,
     permissions: fs::Permissions,
+    going: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     if let Err(error) = clast_browser_os::files::quarantine_download(output)
@@ -144,7 +193,16 @@ fn copy_download(
     {
         return Err(error);
     }
-    io::copy(source, output)?;
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        going()?;
+        match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => output.write_all(&buffer[..read])?,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
     output.set_permissions(permissions)?;
     output.sync_all()
 }
@@ -161,7 +219,15 @@ mod tests {
         let staging = Staging::new(dir.path()).unwrap();
         fs::write(staging.path().join("guid"), b"download").unwrap();
         let target = dir.path().join("target");
-        save(&staging, "guid", &target, false, &Mutex::new(true)).unwrap();
+        save(
+            &staging,
+            "guid",
+            &target,
+            false,
+            &Mutex::new(true),
+            &Saves::default(),
+        )
+        .unwrap();
         assert_quarantined(&target);
     }
 
@@ -194,6 +260,7 @@ mod tests {
             &target,
             false,
             &Mutex::new(true),
+            &Saves::default(),
             |from, to| {
                 if from == source {
                     return Err(ErrorKind::CrossesDevices.into());
@@ -224,6 +291,7 @@ mod tests {
                 &target,
                 false,
                 &Mutex::new(true),
+                &Saves::default(),
                 |from, to| {
                     if from == source {
                         return Err(ErrorKind::CrossesDevices.into());
@@ -245,6 +313,55 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"racing file");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_the_browser_ends_a_running_copy_and_removes_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = Staging::new(dir.path()).unwrap();
+        let source = staging.path().join("guid");
+        fs::write(&source, vec![7; 3 << 20]).unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        for links in [true, false] {
+            let saves = Saves::default();
+            let (reached, copying) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let saving = scope.spawn(|| {
+                    let _saving = saves.begin().unwrap();
+                    save_using(
+                        &staging,
+                        "guid",
+                        &folder.join("target"),
+                        false,
+                        &Mutex::new(true),
+                        &saves,
+                        |from, _| {
+                            if links || from != source {
+                                reached.send(()).unwrap();
+                                // The copy starts only once the browser stops.
+                                while !saves.stopped() {
+                                    std::thread::yield_now();
+                                }
+                            }
+                            Err(if links || from == source {
+                                ErrorKind::CrossesDevices.into()
+                            } else {
+                                ErrorKind::Unsupported.into()
+                            })
+                        },
+                    )
+                });
+                copying.recv().unwrap();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(saves.stop());
+                });
+                assert_eq!(saves.0.borrow().1, 0, "a save still ran after the stop");
+                assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+                assert!(saving.join().unwrap().is_err());
+            });
+            assert!(saves.begin().is_none(), "a save began after the stop");
+        }
+    }
+
     #[test]
     fn a_download_never_follows_a_symlink_in_the_save_location() {
         let dir = tempfile::tempdir().unwrap();
@@ -256,9 +373,16 @@ mod tests {
         std::os::unix::fs::symlink(&original, &target).unwrap();
         for replace in [false, true] {
             assert_eq!(
-                save(&staging, "guid", &target, replace, &Mutex::new(true))
-                    .unwrap_err()
-                    .kind(),
+                save(
+                    &staging,
+                    "guid",
+                    &target,
+                    replace,
+                    &Mutex::new(true),
+                    &Saves::default()
+                )
+                .unwrap_err()
+                .kind(),
                 ErrorKind::AlreadyExists
             );
             assert_eq!(fs::read(&original).unwrap(), b"original");
