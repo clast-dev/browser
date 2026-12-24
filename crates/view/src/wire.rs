@@ -159,6 +159,7 @@ pub(crate) fn error_body(error: EngineError) -> ErrorBody {
         EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Timeout(_) => ErrorCode::Timeout,
         EngineError::UnderHumanControl(_) => ErrorCode::UnderHumanControl,
+        EngineError::PageCrashed => ErrorCode::PageCrashed,
         EngineError::ViewNotMounted(_) => ErrorCode::ViewNotMounted,
         EngineError::DialogOpen(_) | EngineError::DialogOpened(_) => ErrorCode::DialogOpen,
         EngineError::NoDialog(_) => ErrorCode::NoDialog,

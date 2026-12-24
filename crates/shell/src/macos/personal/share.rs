@@ -963,6 +963,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_hears_that_the_shared_page_crashed() {
+        let mut f = Fixture::start().await;
+        let shared = f.open().await;
+        let (mut agent, tab) = f.claim(&shared).await;
+        let page = TabId(shared.0.clone());
+        let context = f.personal.context_for(&page).unwrap().clone();
+        let _ = context.navigate(&page, "chrome://crash").await;
+        let failed = agent.snapshot(&tab).await;
+        assert_eq!(code(failed), Some(ErrorCode::PageCrashed));
+        // A load brings it back, for the agent too.
+        agent.navigate(&tab, "about:blank").await.unwrap();
+        agent.snapshot(&tab).await.unwrap();
+        f.personal.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn an_agent_opens_only_web_pages_in_the_persons_profile() {
         let mut f = Fixture::start().await;
         let shared = f.open().await;

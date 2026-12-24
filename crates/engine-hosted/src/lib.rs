@@ -1513,6 +1513,7 @@ fn host_error(
         C::HostUnavailable => EngineError::HostUnavailable(e.message),
         C::OutcomeUnknown => EngineError::OutcomeUnknown(e.message),
         C::BrowserCrashed => EngineError::Crashed(e.message),
+        C::PageCrashed => EngineError::PageCrashed,
         C::ViewNotMounted => EngineError::ViewNotMounted(tab.to_owned()),
         C::NoDialog => EngineError::NoDialog(tab.to_owned()),
         C::Interrupted => EngineError::Interrupted(e.message),
