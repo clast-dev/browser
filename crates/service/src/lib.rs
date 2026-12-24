@@ -5562,18 +5562,20 @@ impl Service {
                     Access::Tab { share, .. } => Some(share),
                     _ => None,
                 };
-                let reaches =
-                    |tab: &str| share.is_none_or(|share| lock(&entry.tabs).within(share, tab));
+                let reaches = |tab: &str, sent: u64| {
+                    share.is_none_or(|share| {
+                        sent > share.notes_after && lock(&entry.tabs).within(share, tab)
+                    })
+                };
                 let mut store = lock(&entry.notes);
                 if !revisions && *access != Access::Host {
                     for note in store.deliver_legacy(epoch, conn, reaches) {
                         entry.events.send(Event::NoteLocked { note });
                     }
                 }
-                let drafts = drafts && share.is_none();
-                let mut notes = store.list(epoch, drafts, *access == Access::Host);
-                notes.retain(|note| reaches(&note.tab));
-                Ok(Reply::Notes { notes })
+                Ok(Reply::Notes {
+                    notes: store.list(epoch, drafts, *access == Access::Host, reaches),
+                })
             }
             Op::NoteEdit {
                 note,
@@ -8317,7 +8319,7 @@ impl Service {
         if w.session.is_closed() {
             return Err(invalid());
         }
-        let (share, drafts, approval) = w
+        let (mut share, handover, approval) = w
             .pairing
             .claim_tab(&code, || self.mint_grant())
             .ok_or_else(invalid)?;
@@ -8333,8 +8335,10 @@ impl Service {
         {
             // Announced under the lock, as `NoteSend` does.
             let mut store = lock(&w.notes);
-            for note in store.send_drafts(&drafts) {
-                w.events.send(note_changed(&note));
+            let (before, sent) = store.hand_over(&handover);
+            share.notes_after = before;
+            for note in &sent {
+                w.events.send(note_changed(note));
             }
         }
         grants.insert(
@@ -8366,12 +8370,12 @@ impl Service {
         let reply = match op {
             Op::ShareTab { tab, notes } => {
                 let tab = canonical_tab(tab);
-                let drafts = if *notes {
-                    lock(&ws.notes).drafts_on(&tab)
+                let handover = if *notes {
+                    lock(&ws.notes).handover(&tab)
                 } else {
-                    notes::Drafts::default()
+                    notes::Handover::default()
                 };
-                let sent = notes.then(|| drafts.count());
+                let drafts = notes.then(|| handover.drafts());
                 let ttl = *lock(&self.share_code_ttl);
                 let code = random_hex();
                 let _opening = lock(&ws.events.host_opening);
@@ -8380,11 +8384,11 @@ impl Service {
                     return Some(Err(error(EngineError::UnknownTab(tab))));
                 }
                 ws.pairing
-                    .share_tab(tabs.share_scope(&tab), drafts, digest(&code), ttl)
+                    .share_tab(tabs.share_scope(&tab), handover, digest(&code), ttl)
                     .map(|expires_at| Reply::TabShared {
                         code: SecretValue(code),
                         expires_at,
-                        notes: sent,
+                        notes: drafts,
                     })
             }
             Op::StopSharing { tab } => {
@@ -8513,6 +8517,15 @@ impl TabScope<'_> {
         lock(self.tabs).within(self.share, tab)
     }
 
+    /// Only what the person sent since the claim, the notes that came with
+    /// the code included: a tab shared later tells nothing of earlier ones.
+    fn reaches_note(&self, note: &str) -> bool {
+        let tab = lock(self.notes)
+            .sent_on(note, self.share.notes_after)
+            .map(str::to_owned);
+        tab.is_some_and(|tab| self.reaches(&tab))
+    }
+
     fn allows(&self, op: &Op, tab: Option<&str>) -> bool {
         match op {
             // The listing is cut to the grant's tabs.
@@ -8555,10 +8568,7 @@ impl TabScope<'_> {
             | Op::NoteAnswer { note, .. }
             | Op::NoteAnswerAt { note, .. }
             | Op::NoteImage { note, .. }
-            | Op::NoteRoundImage { note, .. } => {
-                let tab = lock(self.notes).sent_on(note).map(str::to_owned);
-                tab.is_some_and(|tab| self.reaches(&tab))
-            }
+            | Op::NoteRoundImage { note, .. } => self.reaches_note(note),
             _ => false,
         }
     }
@@ -8573,6 +8583,9 @@ impl EventView<'_> {
     fn filter(&self, mut event: Event) -> Option<Event> {
         if let Some(scope) = &self.tab {
             let tab = match &mut event {
+                Event::NoteChanged { note, .. } => {
+                    return scope.reaches_note(note).then_some(event);
+                }
                 Event::TabOpened { tab, identity } => {
                     *identity = None;
                     tab
@@ -8593,7 +8606,6 @@ impl EventView<'_> {
                 | Event::DialogOpened { tab, .. }
                 | Event::DialogClosed { tab }
                 | Event::PopupRefused { tab }
-                | Event::NoteChanged { tab: Some(tab), .. }
                 | Event::Notice {
                     notice: Notice::Reloaded { tab, .. },
                 } => tab,

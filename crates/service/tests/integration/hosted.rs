@@ -1151,6 +1151,83 @@ async fn claiming_a_code_sends_its_tabs_notes_and_no_others() {
     assert!(!heard.contains(&elsewhere), "{heard:?}");
 }
 
+/// #567: sharing a tab without its notes tells the agent nothing of those
+/// sent there before, also not of their captures. What the person sends to it
+/// arrives, a note they pick up again included.
+#[tokio::test]
+async fn a_plain_share_leaves_earlier_notes_out() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut host = env.client(&env.host_token(&token)).await;
+    let mut window = env.client(&token).await;
+    let url = Some("http://fixture.test/a");
+    let tab = window.open_tab(url).await.unwrap();
+    let old = draft(&mut host, &tab, "an old customer note").await;
+    let sent = host.notes().send_notes().await.unwrap();
+    let request = sent[0].request_revision.unwrap();
+
+    let share = host.browser().share_tab(&tab).await.unwrap();
+    let mut pairing = Client::pair(&env.socket).await.unwrap();
+    let grant = pairing.claim_tab_grant(&share.code).await.unwrap();
+    let mut agent = env.client(&grant.token).await;
+    let mut events = env.client(&grant.token).await.subscribe().await.unwrap();
+    assert!(agent.notes().list_notes(false).await.unwrap().is_empty());
+    for error in [
+        agent.notes().acknowledge_note_at(&old, request).await.err(),
+        agent
+            .notes()
+            .note_image(&old, NoteImage::Pinned)
+            .await
+            .err(),
+    ] {
+        assert_eq!(error.unwrap().code(), Some(ErrorCode::Forbidden));
+    }
+    // The window's own agent works on it: this one hears nothing of that.
+    window
+        .notes()
+        .acknowledge_note_at(&old, request)
+        .await
+        .unwrap();
+    window
+        .notes()
+        .answer_note_at(&old, request, "Done")
+        .await
+        .unwrap();
+
+    let new = draft(&mut host, &tab, "for this agent").await;
+    host.notes().send_tab_notes(&tab).await.unwrap();
+    let heard = next_event(&mut events, |e| matches!(e, Event::NoteChanged { .. })).await;
+    assert!(matches!(heard, Event::NoteChanged { note, .. } if note == new));
+    host.notes()
+        .reply_note(&old, request, "Look again")
+        .await
+        .unwrap();
+    let listed = agent.notes().list_notes(false).await.unwrap();
+    let ids: Vec<_> = listed.into_iter().map(|n| n.note).collect();
+    assert_eq!(ids, [old, new]);
+}
+
+/// #567: a note sent while nobody was there goes with the code too.
+#[tokio::test]
+async fn a_code_hands_over_notes_nobody_took_on() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut host = env.client(&env.host_token(&token)).await;
+    let mut window = env.client(&token).await;
+    let url = Some("http://fixture.test/a");
+    let tab = window.open_tab(url).await.unwrap();
+    let waiting = draft(&mut host, &tab, "nobody took this on").await;
+    host.notes().send_notes().await.unwrap();
+    let share = host.browser().share_tab_with_notes(&tab).await.unwrap();
+    assert_eq!(share.notes, 0, "it is no draft any more");
+    let mut agent = Client::claim_tab(&env.socket, &share.code).await.unwrap();
+    let listed = agent.notes().list_notes(false).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].note, waiting);
+}
+
 /// #567: a code that ends unclaimed leaves the notes private.
 #[tokio::test]
 async fn a_code_nobody_claims_leaves_its_notes_drafts() {
