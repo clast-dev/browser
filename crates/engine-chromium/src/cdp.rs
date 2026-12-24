@@ -857,9 +857,9 @@ impl Browser {
                 "--hide-scrollbars",
             ]);
         // Chromium asks Windows for a random local port on each connection.
-        // Windows 11 and Server 2025 fail about 1 in 16,000 of those with
-        // ERR_NO_BUFFER_SPACE, however few ports are in use, and the page
-        // load or request fails with it (#595).
+        // Windows 11 and Server 2025 fail about 1 in 20,000 of those with
+        // ERR_NO_BUFFER_SPACE while ports are free, to any address, and the
+        // page load or request with it (#595).
         #[cfg(windows)]
         cmd.arg("--disable-features=TcpPortRandomizationWin");
         if opts.no_sandbox {
