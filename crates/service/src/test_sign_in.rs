@@ -28,6 +28,8 @@ const DIR: &str = "test-sign-ins";
 const VERSION: u32 = 1;
 /// How long one is kept.
 pub(crate) const KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// A save writes its file in far less. One that is older was left behind.
+const WRITTEN_WITHIN: Duration = Duration::from_secs(60);
 const MAX_ORIGINS: usize = 16;
 /// Room for a full localStorage of several origins.
 const MAX_BYTES: u64 = 64 << 20;
@@ -180,7 +182,7 @@ pub(crate) fn load(
         _ => err(ErrorCode::Engine, &format!("it cannot be read: {e}")),
     })?;
     // Whether or not the file could be deleted.
-    if is_old(saved_at) {
+    if is_older(saved_at, KEEP) {
         return Err(unknown());
     }
     let (header, state) = text.trim_end().split_once('\n').ok_or_else(damaged)?;
@@ -225,7 +227,7 @@ pub(crate) fn delete(state_dir: &Path, id: &str) -> Result<(), ErrorBody> {
     })
 }
 
-/// Removes what is past [`KEEP`], also what a save that died left.
+/// Removes what is past [`KEEP`], and what a save that died left.
 pub(crate) fn sweep(state_dir: &Path) {
     let dir = state_dir.join(DIR);
     if !files::is_own_dir(&dir).unwrap_or(false) {
@@ -234,17 +236,22 @@ pub(crate) fn sweep(state_dir: &Path) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_str().unwrap_or_default();
-        let id = name.strip_suffix(".json");
-        let id = id.or_else(|| name.strip_prefix('.')?.strip_suffix(".tmp"));
+        let (id, keep) = match name.strip_suffix(".json") {
+            Some(id) => (Some(id), KEEP),
+            None => (
+                name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")),
+                WRITTEN_WITHIN,
+            ),
+        };
         let saved_at = entry.metadata().and_then(|m| m.modified());
-        if id.is_some_and(is_id) && saved_at.is_ok_and(is_old) {
+        if id.is_some_and(is_id) && saved_at.is_ok_and(|at| is_older(at, keep)) {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-fn is_old(saved_at: SystemTime) -> bool {
-    saved_at.elapsed().is_ok_and(|age| age > KEEP)
+fn is_older(saved_at: SystemTime, than: Duration) -> bool {
+    saved_at.elapsed().is_ok_and(|age| age > than)
 }
 
 fn is_empty(state: &SignInState) -> bool {
@@ -508,7 +515,21 @@ mod tests {
         fs::write(&other, "").unwrap();
         let opened = OpenOptions::new().write(true).open(&other).unwrap();
         opened.set_modified(old).unwrap();
+        // Left by a save that died, and one still written.
+        let (left, written) = [('a', 120), ('b', 0)]
+            .map(|(id, age)| {
+                let temp = dir
+                    .path()
+                    .join(DIR)
+                    .join(format!(".{}.tmp", id.to_string().repeat(32)));
+                let made = fs::File::create(&temp).unwrap();
+                let at = SystemTime::now() - Duration::from_secs(age);
+                made.set_modified(at).unwrap();
+                temp
+            })
+            .into();
         sweep(dir.path());
         assert!(!path.exists() && other.exists());
+        assert!(!left.exists() && written.exists());
     }
 }

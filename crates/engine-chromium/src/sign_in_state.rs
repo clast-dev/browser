@@ -14,7 +14,7 @@ use clast_browser_engine::{Cookie, EngineError, Result as Answer, SignInState, S
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::cdp::Cdp;
+use crate::cdp::{Cdp, Routed};
 use crate::shared::Shared;
 use crate::{TargetGuard, engine, site_data, str_field};
 
@@ -169,6 +169,8 @@ struct OriginPage {
     cdp: Arc<Cdp>,
     session: String,
     origin: String,
+    /// Holds what the page would still ask the site for.
+    _held: Option<Routed>,
     _close: TargetGuard,
 }
 
@@ -182,17 +184,18 @@ impl OriginPage {
         };
         let attach = json!({ "targetId": target, "flatten": true });
         let attached = cdp.call(None, "Target.attachToTarget", attach).await;
-        let page = Self {
+        let mut page = Self {
             session: str_field(&attached.map_err(engine)?, "sessionId")?,
             origin: origin.to_owned(),
             cdp,
+            _held: None,
             _close: close,
         };
-        page.load().await?;
+        page._held = Some(page.load().await?);
         Ok(page)
     }
 
-    async fn load(&self) -> Answer<()> {
+    async fn load(&self) -> Answer<Routed> {
         let mut requests = self.cdp.route(&self.session, "Fetch.requestPaused");
         // A service worker of the site would answer in the service's place.
         self.call("Network.enable", json!({})).await?;
@@ -226,7 +229,7 @@ impl OriginPage {
                 "{}: {why}",
                 self.origin
             ))),
-            None => Ok(()),
+            None => Ok(requests),
         }
     }
 
@@ -320,6 +323,17 @@ mod tests {
         assert!(left.expect("no end").is_err(), "a part may be left");
         let most = RESTORE_WITHIN + UNDO_WITHIN;
         assert_eq!(began.elapsed().as_secs(), most.as_secs());
+    }
+
+    /// The browser's own words could quote a cookie.
+    #[tokio::test]
+    async fn a_failed_write_does_not_say_what_it_wrote() {
+        let failed = || async { Err(EngineError::Engine("sid=fixture-key".into())) };
+        for undone in [Ok(()), Err(EngineError::Engine("sid=fixture-key".into()))] {
+            let said = whole_or_nothing(ready(Ok(Ok(()))), failed(), ready(undone)).await;
+            let said = format!("{said:?}");
+            assert!(!said.contains("fixture-key"), "{said}");
+        }
     }
 
     #[test]

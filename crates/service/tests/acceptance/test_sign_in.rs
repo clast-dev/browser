@@ -36,7 +36,8 @@ async fn login_site() -> String {
                 } else if request.contains(&format!("sid={SESSION}")) {
                     page = "<button></button><p id=scripts></p><script>
                         document.querySelector('button').textContent =
-                          'Account of ' + localStorage.getItem('name');
+                          'Account of ' + localStorage.getItem('name') +
+                          ' on ' + document.cookie;
                         document.querySelector('#scripts').textContent =
                           'Scripts see sid: ' + document.cookie.includes('sid=');
                         </script>"
@@ -96,6 +97,26 @@ fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
     found
 }
 
+/// Clicks the button that shows the stored name and a cookie. The journal
+/// keeps the click without either.
+async fn click_account(
+    ws: &mut Client,
+    tab: &clast_browser_sdk::Tab,
+    owner: &mut Client,
+    grant: &WorkspaceGrant,
+) {
+    let shown = ws.snapshot(tab).await.unwrap().content.text;
+    let button = shown.lines().find(|l| l.contains("Account of")).unwrap();
+    assert!(button.contains(NAME) && button.contains(DEVICE), "{shown}");
+    ws.click(tab, &ref_of(&shown, "Account of")).await.unwrap();
+    let journal = owner.automation().journal_show(&grant.workspace, None);
+    let events = format!("{:?}", journal.await.unwrap().0);
+    assert!(events.contains("click"), "{events}");
+    for secret in [SESSION, DEVICE, NAME] {
+        assert!(!events.contains(secret), "{events}");
+    }
+}
+
 fn refusal<T: std::fmt::Debug>(result: Result<T, Error>) -> (Option<ErrorCode>, String) {
     let e = result.unwrap_err();
     (e.code(), e.to_string())
@@ -111,8 +132,10 @@ async fn a_fixture_login_is_restored_after_its_workspace_ended() {
     assert_eq!((saved.cookies, saved.local_storage), (2, 1));
     assert_eq!(saved.origins, std::slice::from_ref(&origin));
 
-    drop(source);
     let mut owner = owner(&service).await;
+    let tab = source.open_tab(Some(&origin)).await.unwrap();
+    click_account(&mut source, &tab, &mut owner, &grant).await;
+    drop(source);
     owner.browser().end_session(&grant.workspace).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let ended = async |owner: &mut Client| {
@@ -139,20 +162,13 @@ async fn a_fixture_login_is_restored_after_its_workspace_ended() {
     let clean = page(&mut control, &origin).await;
     assert!(clean.contains("Please sign in"), "{clean}");
 
-    // The journal keeps the click without the stored name its button shows,
-    // and only the saved file holds a value.
-    let button = ref_of(&first, "Account of");
-    restored.click(&tab, &button).await.unwrap();
-    let journal = owner.automation().journal_show(&grant.workspace, None);
-    let events = format!("{:?}", journal.await.unwrap().0);
-    assert!(events.contains("click"), "{events}");
+    click_account(&mut restored, &tab, &mut owner, &grant).await;
+    // Only the saved file holds a value.
     let state = service.state.path().join("state");
     let file = state.join(format!("test-sign-ins/{}.json", saved.id.0));
     for secret in [SESSION, DEVICE] {
-        assert!(!events.contains(secret), "{events}");
         assert_eq!(files_with(&state, secret), std::slice::from_ref(&file));
     }
-    assert!(!events.contains(NAME), "{events}");
     assert!(files_with(&state, &saved.id.0).is_empty());
 
     // Deleted: the workspace that has it stays signed in, no other gets it.

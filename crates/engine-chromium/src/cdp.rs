@@ -1164,7 +1164,10 @@ fn read_loop(
             if method == "Fetch.requestPaused"
                 && let Some(session) = &session
             {
-                answer_paused(&revisions, &pending, &commands, session, &params);
+                // Whoever routes them answers them.
+                if let Some(params) = deliver_routed(&routes, session, &method, params) {
+                    answer_paused(&revisions, &pending, &commands, session, &params);
+                }
                 continue;
             }
             if let Some(page) = &session
@@ -1820,6 +1823,9 @@ mod tests {
             let params = json!({ "requestId": "R1", "request": request });
             json!({ "method": "Fetch.requestPaused", "sessionId": session, "params": params })
         };
+        let mut routed = cdp.route("own", "Fetch.requestPaused");
+        assert!(read(paused("own", "http://a/x")).is_none(), "not let go");
+        assert_eq!(routed.rx.try_recv().unwrap()["requestId"], "R1");
         for other in [paused("S1", "http://a/y"), paused("gone", "http://a/x")] {
             assert_eq!(read(other).unwrap().0, "Fetch.continueRequest");
         }

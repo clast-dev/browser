@@ -96,7 +96,7 @@ async fn a_sign_in_moves_to_another_context_without_asking_the_site() {
     let first = chromium.create_context().await.unwrap();
     first.restore_sign_in(&state).await.unwrap().unwrap();
 
-    let elsewhere = "http://localhost:4999".to_owned();
+    let elsewhere = "http://localhost:1".to_owned();
     let origins = [origin.clone(), elsewhere.clone()];
     let saved = first.save_sign_in(&origins).await.unwrap();
     // Another site has none of it, and its page needs no server.
