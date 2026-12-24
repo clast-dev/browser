@@ -5,13 +5,13 @@
 //! an agent that joined the window does not see it.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clast_browser_sdk::{
     Client, Endpoint, Error, ErrorCode, Event, Subscription, Tab, TabAgent, WorkspaceGrant,
 };
-use clast_browser_view::personal::{Pages, PersonalContext, TabHost, TabId};
+use clast_browser_view::personal::{Pages, PersonalContext, Served, TabHost, TabId};
 use tokio::sync::{mpsc, oneshot};
 
 use super::Reply;
@@ -71,12 +71,25 @@ const HEARD_WITHIN: Duration = Duration::from_secs(5);
 pub(super) struct Relays {
     endpoint: Option<Endpoint>,
     updates: mpsc::Sender<Update>,
-    running: HashMap<Tab, Relay>,
+    running: Vec<Relay>,
 }
 
 struct Relay {
+    tab: Tab,
     commands: mpsc::UnboundedSender<(Tab, Ask)>,
     task: tokio::task::JoinHandle<()>,
+    /// What it serves, once it does.
+    pages: Arc<OnceLock<Served>>,
+    /// Told to stop, so it takes no new code.
+    stopping: bool,
+}
+
+impl Relay {
+    /// Whether it may have `tab`, its own or one opened from it.
+    fn may_have(&self, tab: &Tab) -> bool {
+        let page = TabId(tab.0.clone());
+        self.tab == *tab || self.pages.get().is_none_or(|served| served.has(&page))
+    }
 }
 
 impl Relays {
@@ -84,22 +97,23 @@ impl Relays {
         Self {
             endpoint,
             updates,
-            running: HashMap::new(),
+            running: Vec::new(),
         }
     }
 
     pub(super) fn run(&mut self, tab: Tab, command: Command, context: &Arc<PersonalContext>) {
-        self.running.retain(|_, relay| !relay.task.is_finished());
+        self.running.retain(|relay| !relay.task.is_finished());
         match command {
             // The one that has the page acts.
             Command::Hold(_) => {
-                for relay in self.running.values() {
+                for relay in &self.running {
                     let _ = relay.commands.send((tab.clone(), Ask::Do(command)));
                 }
             }
             Command::Stop => {
-                if let Some(relay) = self.running.get(&tab) {
-                    let _ = relay.commands.send((tab, Ask::Do(command)));
+                for relay in self.running.iter_mut().filter(|relay| relay.tab == tab) {
+                    relay.stopping = true;
+                    let _ = relay.commands.send((tab.clone(), Ask::Do(command)));
                 }
             }
             Command::Copy => {
@@ -107,11 +121,12 @@ impl Relays {
                 let copy = |commands: &mpsc::UnboundedSender<_>| {
                     commands.send((tab.clone(), Ask::Do(command))).is_ok()
                 };
-                let sent = (self.running.get(&tab)).is_some_and(|relay| copy(&relay.commands));
-                if !sent {
+                let mut current = self.running.iter().filter(|r| r.tab == tab && !r.stopping);
+                if !current.any(|relay| copy(&relay.commands)) {
                     // One share has a page at a time, so that the person's
                     // hold on it and the agent's keys have one owner.
-                    let given = self.running.values().filter_map(|relay| {
+                    let owners = self.running.iter().filter(|relay| relay.may_have(&tab));
+                    let given = owners.filter_map(|relay| {
                         let (given, answer) = oneshot::channel();
                         let ask = (tab.clone(), Ask::GiveUp(given));
                         relay.commands.send(ask).ok().map(|()| answer)
@@ -124,9 +139,17 @@ impl Relays {
                         context: context.clone(),
                         tab: tab.clone(),
                         updates: self.updates.clone(),
+                        pages: Arc::default(),
                     };
+                    let pages = share.pages.clone();
                     let task = tokio::spawn(share.run(given, received));
-                    self.running.insert(tab, Relay { commands, task });
+                    self.running.push(Relay {
+                        tab,
+                        commands,
+                        task,
+                        pages,
+                        stopping: false,
+                    });
                 }
             }
         }
@@ -134,7 +157,7 @@ impl Relays {
 
     /// Ends every share, before Chromium closes.
     pub(super) async fn end(&mut self) {
-        let ending: Vec<_> = self.running.drain().map(|(_, relay)| relay.task).collect();
+        let ending: Vec<_> = self.running.drain(..).map(|relay| relay.task).collect();
         let all = async {
             for task in ending {
                 let _ = task.await;
@@ -149,6 +172,7 @@ struct Share {
     context: Arc<PersonalContext>,
     tab: Tab,
     updates: mpsc::Sender<Update>,
+    pages: Arc<OnceLock<Served>>,
 }
 
 impl Share {
@@ -161,14 +185,14 @@ impl Share {
     async fn run(
         self,
         given: Vec<oneshot::Receiver<bool>>,
-        commands: mpsc::UnboundedReceiver<(Tab, Ask)>,
+        mut commands: mpsc::UnboundedReceiver<(Tab, Ask)>,
     ) {
         let mut held = false;
         for given in given {
-            // One that ends without an answer has no page any more.
+            // One that ends drops its requests last, once it holds nothing.
             held |= given.await.unwrap_or_default();
         }
-        if let Err(error) = self.serve(held, commands).await {
+        if let Err(error) = self.serve(held, &mut commands).await {
             self.send(ShareReply::Failed(explain(error))).await;
         }
         self.send(ShareReply::Ended).await;
@@ -177,7 +201,7 @@ impl Share {
     async fn serve(
         &self,
         held: bool,
-        commands: mpsc::UnboundedReceiver<(Tab, Ask)>,
+        commands: &mut mpsc::UnboundedReceiver<(Tab, Ask)>,
     ) -> Result<(), Error> {
         let endpoint = self
             .endpoint
@@ -207,10 +231,11 @@ impl Share {
         grant: &WorkspaceGrant,
         mut host: TabHost,
         held: bool,
-        commands: mpsc::UnboundedReceiver<(Tab, Ask)>,
+        commands: &mut mpsc::UnboundedReceiver<(Tab, Ask)>,
     ) -> Result<(), Error> {
         let connect = || Client::connect(&endpoint.socket, &grant.host_token);
         let pages = host.pages();
+        let _ = self.pages.set(pages.served());
         let control = Control {
             share: self,
             root: host.tab(),
@@ -256,7 +281,7 @@ impl Control<'_> {
         mut self,
         held: bool,
         mut events: Subscription,
-        mut commands: mpsc::UnboundedReceiver<(Tab, Ask)>,
+        commands: &mut mpsc::UnboundedReceiver<(Tab, Ask)>,
     ) -> Result<(), Error> {
         if held {
             Self::heard(&mut self.client, std::slice::from_ref(&self.root)).await?;
@@ -341,15 +366,21 @@ impl Control<'_> {
     }
 
     async fn hold(&mut self, page: Tab, hold: bool) -> Result<(), Error> {
-        let Some(tab) = self.pages.tab(&TabId(page.0.clone())) else {
+        let page = TabId(page.0);
+        let Some(tab) = self.pages.tab(&page) else {
             return Ok(());
         };
+        // First, so that no load starts between the two.
+        self.pages.hold(&page, true);
         let browser = self.client.browser();
         let done = if hold {
             browser.take_over(&tab).await
         } else {
             browser.hand_back(&tab).await
         };
+        let had = self.held.contains(&page);
+        self.pages
+            .hold(&page, if done.is_ok() { hold } else { had });
         match done {
             Ok(()) => {}
             Err(Error::Service(error)) => {
@@ -358,7 +389,6 @@ impl Control<'_> {
             }
             Err(error) => return Err(error),
         }
-        let page = TabId(page.0);
         if hold {
             self.held.insert(page);
         } else {
@@ -410,8 +440,11 @@ impl Control<'_> {
     }
 
     async fn report(&mut self) {
+        let root = TabId(self.share.tab.0.clone());
         let access = |page: TabId| {
-            let agent = self.agents.get(&page).cloned().flatten();
+            // Its agent has a tab from the start, also before it acts there.
+            let known = |page| self.agents.get(page).cloned().flatten();
+            let agent = known(&page).or_else(|| known(&root));
             let held = self.held.contains(&page);
             (Tab(page.0), Access { agent, held })
         };
@@ -536,6 +569,26 @@ mod tests {
             context.tab_info(&page).await.unwrap().title
         }
 
+        /// Waits until the title is `wanted`: it arrives by event, after the
+        /// answer to what changed it.
+        async fn titled(&self, tab: &Tab, wanted: &str) {
+            self.titled_as(tab, |title| title == wanted).await;
+        }
+
+        async fn titled_as(&self, tab: &Tab, wanted: impl Fn(&str) -> bool) {
+            let titled = async {
+                while !wanted(&self.title(tab).await) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(5), titled)
+                .await
+                .is_err()
+            {
+                panic!("the title is {:?}", self.title(tab).await);
+            }
+        }
+
         /// The first reply `wanted` picks, within 10 seconds.
         async fn reply<T>(&mut self, mut wanted: impl FnMut(ShareReply) -> Option<T>) -> T {
             let picked = async {
@@ -621,7 +674,7 @@ mod tests {
         context.drive(&page, &click).await.unwrap();
         let typed = DriveInput::Text("Ada".into());
         context.drive(&page, &typed).await.unwrap();
-        assert_eq!(f.title(&shared).await, "Ada1");
+        f.titled(&shared, "Ada1").await;
         assert_eq!(f.sessions().await, 0, "the service knows of neither tab");
 
         let old = f.copy(&shared).await;
@@ -662,7 +715,7 @@ mod tests {
         );
         let field = find(&mut agent, &tab, "Name").await;
         agent.fill(&tab, &field, "Grace").await.unwrap();
-        assert_eq!(f.title(&shared).await, "Grace1");
+        f.titled(&shared, "Grace1").await;
 
         f.run(&shared, Command::Hold(true));
         f.state(|state| state.pages[&shared].held).await;
@@ -679,7 +732,7 @@ mod tests {
         let back = Client::connect(&socket, &grant.token).await;
         assert_eq!(code(back), Some(ErrorCode::Unauthorized));
         f.forgotten().await;
-        assert_eq!(f.title(&shared).await, "clicked1");
+        f.titled(&shared, "clicked1").await;
         f.personal.shutdown().await;
     }
 
@@ -693,7 +746,7 @@ mod tests {
         let asked = agent.click(&tab, &ask).await;
         assert!(matches!(asked, Err(Error::DialogOpened(_))), "{asked:?}");
         agent.answer_dialog(&tab, true, None).await.unwrap();
-        assert_eq!(f.title(&shared).await, "yes");
+        f.titled(&shared, "yes").await;
 
         let link = find(&mut agent, &tab, "Open").await;
         agent.click(&tab, &link).await.unwrap();
@@ -757,7 +810,7 @@ mod tests {
         let streams = tokio::time::timeout(Duration::from_secs(10), streams).await;
         streams.expect("the page streams once the agent answered");
         assert_eq!(notices, 1);
-        assert_eq!(f.title(&shared).await, "yes");
+        f.titled(&shared, "yes").await;
         f.personal.shutdown().await;
     }
 
@@ -775,10 +828,10 @@ mod tests {
                 .await
         };
         point(Gesture::Click { x: 10.0, y: 20.0 }).await.unwrap();
-        assert_eq!(f.title(&shared).await, "down 10,20 up 10,20");
+        f.titled(&shared, "down 10,20 up 10,20").await;
         let path = vec![[5.0, 5.0], [30.0, 40.0]];
         point(Gesture::Drag { path }).await.unwrap();
-        assert_eq!(f.title(&shared).await, "down 5,5 up 30,40");
+        f.titled(&shared, "down 5,5 up 30,40").await;
         let outside = point(Gesture::Click { x: 900.0, y: 5.0 }).await;
         assert_eq!(code(outside), Some(ErrorCode::OutsideBox));
 
@@ -793,11 +846,11 @@ mod tests {
         let click = Gesture::Click { x: 10.0, y: 20.0 };
         let held = agent.pointer(&tab, &pad, click, Origin::Content, Unit::Px);
         held.await.unwrap();
-        assert_eq!(f.title(&shared).await, "down 10,20S up 10,20S");
+        f.titled(&shared, "down 10,20S up 10,20S").await;
         agent.click(&tab, &field).await.unwrap();
         agent.press(&tab, None, "a").await.unwrap();
         agent.key_up(&tab, "Shift").await.unwrap();
-        assert_eq!(f.title(&shared).await.to_lowercase(), "a1");
+        f.titled_as(&shared, |t| t.eq_ignore_ascii_case("a1")).await;
 
         let chooser = find(&mut agent, &tab, "Files").await;
         let file = |name: &str, bytes: &[u8]| UploadSource {
@@ -812,7 +865,7 @@ mod tests {
             file("last.txt", b""),
         ];
         agent.upload(&tab, &chooser, &files).await.unwrap();
-        assert_eq!(f.title(&shared).await, "none.txt:0 a.txt:5 last.txt:0");
+        f.titled(&shared, "none.txt:0 a.txt:5 last.txt:0").await;
 
         // An agent that leaves with the button down does not leave it down.
         let pad = find(&mut agent, &tab, "Pad").await;
@@ -821,7 +874,7 @@ mod tests {
         held.await.unwrap();
         f.run(&shared, Command::Stop);
         f.ended().await;
-        assert!(f.title(&shared).await.contains(" up "), "released");
+        f.titled_as(&shared, |t| t.contains(" up ")).await;
         f.personal.shutdown().await;
     }
 
@@ -925,7 +978,7 @@ mod tests {
             let refused = agent.navigate(&tab, url).await;
             assert_eq!(code(refused), Some(ErrorCode::Engine), "{url}");
         }
-        assert_eq!(f.title(&shared).await, "start");
+        f.titled(&shared, "start").await;
         agent.navigate(&tab, "about:blank").await.unwrap();
         f.personal.shutdown().await;
     }
@@ -953,19 +1006,72 @@ mod tests {
             })
         };
         let first = go("first");
-        let (mut stream, _) = site.accept().await.unwrap();
+        let request = async |path: &str| loop {
+            let (mut stream, _) = site.accept().await.unwrap();
+            let mut line = [0; 64];
+            let read = tokio::io::AsyncReadExt::read(&mut stream, &mut line);
+            read.await.unwrap();
+            if line.starts_with(format!("GET /{path} ").as_bytes()) {
+                break stream;
+            }
+        };
+        let mut stream = request("first").await;
         let second = go("second");
         tokio::time::sleep(Duration::from_millis(200)).await;
         f.run(&shared, Command::Hold(true));
         f.state(|state| state.pages[&shared].held).await;
-        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<title>first</title>";
-        tokio::io::AsyncWriteExt::write_all(&mut stream, answer)
-            .await
-            .unwrap();
+        let answer = async |stream: &mut tokio::net::TcpStream, title: &str| {
+            let body = format!("<title>{title}</title>");
+            let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length";
+            let all = format!("{head}: {}\r\n\r\n{body}", body.len());
+            let sent = tokio::io::AsyncWriteExt::write_all(stream, all.as_bytes());
+            sent.await.unwrap();
+        };
+        answer(&mut stream, "first").await;
         first.await.unwrap().unwrap();
         let refused = second.await.unwrap();
         assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
-        assert_eq!(f.title(&shared).await, "first");
+        f.titled(&shared, "first").await;
+        f.run(&shared, Command::Hold(false));
+        f.state(|state| !state.pages[&shared].held).await;
+
+        // Nor one that waits in Chromium, for a load of the person's.
+        let page = TabId(shared.0.clone());
+        let context = f.personal.context_for(&page).unwrap().clone();
+        let own = format!("{url}own");
+        let own = tokio::spawn(async move { context.navigate(&page, &own).await });
+        let mut stream = request("own").await;
+        let third = go("third");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        f.run(&shared, Command::Hold(true));
+        f.state(|state| state.pages[&shared].held).await;
+        answer(&mut stream, "own").await;
+        own.await.unwrap().unwrap();
+        let refused = third.await.unwrap();
+        assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+        f.titled(&shared, "own").await;
+        f.personal.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_copy_right_after_stop_sharing_starts_a_new_share() {
+        let mut f = Fixture::start().await;
+        let shared = f.open().await;
+        let (mut first, _) = f.claim(&shared).await;
+        let popup = f.follow_link(&shared).await;
+        f.state(|state| state.pages.contains_key(&popup)).await;
+        f.run(&shared, Command::Stop);
+        let (mut second, tab) = f.claim(&shared).await;
+        assert!(first.list_tabs().await.is_err());
+        second.snapshot(&tab).await.unwrap();
+
+        // Also for a tab the ending share had from its page.
+        let popup = f.follow_link(&shared).await;
+        f.state(|state| state.pages.contains_key(&popup)).await;
+        f.run(&shared, Command::Stop);
+        let (mut third, own) = f.claim(&popup).await;
+        assert!(second.list_tabs().await.is_err());
+        third.snapshot(&own).await.unwrap();
         f.personal.shutdown().await;
     }
 
@@ -982,7 +1088,7 @@ mod tests {
         f.run(&popup, Command::Hold(true));
         f.state(|state| state.pages[&popup].held).await;
         agent.answer_dialog(&tab, true, None).await.unwrap();
-        assert_eq!(f.title(&shared).await, "yes");
+        f.titled(&shared, "yes").await;
 
         // Taking the page itself dismisses its dialog.
         let ask = find(&mut agent, &tab, "Ask").await;
@@ -990,7 +1096,7 @@ mod tests {
         assert!(matches!(asked, Err(Error::DialogOpened(_))), "{asked:?}");
         f.run(&shared, Command::Hold(true));
         f.state(|state| state.pages[&shared].held).await;
-        assert_eq!(f.title(&shared).await, "no");
+        f.titled(&shared, "no").await;
         f.personal.shutdown().await;
     }
 

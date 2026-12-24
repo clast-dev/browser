@@ -6,14 +6,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::{
     Area as EngineArea, Capability, Context, EngineError, HeldKey, InspectOptions, InspectTarget,
     LoadState as EngineLoad, PointFrame, Result as EngineResult, TabEvent, TabEventKind, TabId,
-    TabInfo, UploadFile,
+    TabInfo, UploadFile, checking_start,
 };
 use clast_browser_engine_chromium::Mouse;
 use clast_browser_sdk::host::{
@@ -241,7 +241,21 @@ impl TabHost {
 #[derive(Clone)]
 pub struct Pages(Arc<Shared>);
 
+/// Tells whether a share has a page, and keeps nothing of the share alive:
+/// the workspace ends once the last [`Pages`] is gone.
+pub struct Served(Weak<Shared>);
+
+impl Served {
+    pub fn has(&self, page: &TabId) -> bool {
+        (self.0.upgrade()).is_some_and(|shared| shared.serves(page))
+    }
+}
+
 impl Pages {
+    pub fn served(&self) -> Served {
+        Served(Arc::downgrade(&self.0))
+    }
+
     /// The service's id of `page`, if it is served.
     pub fn tab(&self, page: &TabId) -> Option<Tab> {
         self.0.serves(page).then(|| Tab(name(page)))
@@ -282,14 +296,17 @@ impl Pages {
         reached.map(|(page, _)| page.clone()).collect()
     }
 
+    /// The person takes `page`, or has given it back: from now on no agent's
+    /// load starts in it, also one that waits for its turn.
+    pub fn hold(&self, page: &TabId, held: bool) {
+        self.0.with(page, |known| known.held = held);
+    }
+
     /// Says whether an agent `claimed` the code and which pages the person
     /// `held` back. The agent answers the dialogs of the others; those of a
     /// page it no longer has the window dismisses, an open one now.
     pub async fn agent_has(&self, claimed: bool, held: &HashSet<TabId>) {
         *locked(&self.0.claimed) = claimed;
-        for (page, known) in locked(&self.0.pages).iter_mut() {
-            known.held = held.contains(page);
-        }
         for page in &self.list() {
             let leave = claimed && !held.contains(page);
             if (self.0.context).leave_dialogs(page, self.0.id, leave) {
@@ -538,7 +555,7 @@ impl Shared {
         Ok(())
     }
 
-    async fn answer(&self, call: HostCall) -> Result<()> {
+    async fn answer(self: Arc<Self>, call: HostCall) -> Result<()> {
         // The service forgot the call; it hears of what follows by event.
         if call.expired() {
             return Ok(());
@@ -549,7 +566,20 @@ impl Shared {
         // Answered within the call's own deadline, even when Chromium takes
         // longer: a host that stays silent past it is dropped.
         let left = call.left().saturating_sub(REPLY_MARGIN);
-        let ran = tokio::time::timeout(left, self.run(&call, page.as_ref())).await;
+        // The service lets no load start once the person has the page. One
+        // that waited its turn meanwhile, here or in Chromium, must not
+        // start either.
+        let (shared, tab) = (self.clone(), page.clone());
+        let free = move || {
+            let held = tab.as_ref().and_then(|page| shared.with(page, |p| p.held));
+            if held.unwrap_or_default() {
+                let refused = "a person took over this tab";
+                return Err(EngineError::UnderHumanControl(refused.into()));
+            }
+            Ok(())
+        };
+        let ran = checking_start(free, self.run(&call, page.as_ref()));
+        let ran = tokio::time::timeout(left, ran).await;
         let result = ran.unwrap_or_else(|_| {
             let late = "Chromium did not finish within the call's time";
             Err(EngineError::Timeout(late.into()))
@@ -614,21 +644,6 @@ impl Shared {
             && ctx.tab_info(page).await?.revision != expected
         {
             return Err(EngineError::StaleRevision("the page changed".into()));
-        }
-        // The service lets no call start once the person has the page; one
-        // that waited its turn here meanwhile must not run either.
-        let moves = matches!(
-            call.call,
-            HostOp::Navigate { .. }
-                | HostOp::Back
-                | HostOp::Forward
-                | HostOp::Reload
-                | HostOp::Stop
-                | HostOp::CloseTab
-        );
-        if moves && self.with(page, |known| known.held) == Some(true) {
-            let refused = "a person took over this tab";
-            return Err(EngineError::UnderHumanControl(refused.into()));
         }
         let mut captured = None;
         let outcome = match &call.call {

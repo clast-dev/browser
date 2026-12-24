@@ -2595,6 +2595,12 @@ async fn a_lent_workspace_ends_with_its_host_and_closes_no_tab() {
     let back = Client::connect(&env.socket, &grant.host_token).await;
     assert_eq!(back.err().unwrap().code(), Some(ErrorCode::Unauthorized));
 
+    // The app died before it came to host it.
+    env.service.set_end_grace(Duration::from_millis(50));
+    let mut owner = env.client(&env.owner).await;
+    let grant = owner.browser().create_lent_workspace().await.unwrap();
+    ended(&mut owner, &grant.workspace).await;
+
     // Cleanup never ends it while the app hosts it, however idle.
     let (mut owner, grant, mut calls, _send, mut agent) = lend().await;
     for _ in 0..3 {
@@ -2602,6 +2608,7 @@ async fn a_lent_workspace_ends_with_its_host_and_closes_no_tab() {
             .settle_once(Duration::ZERO, Duration::ZERO)
             .await;
     }
+    tokio::time::sleep(Duration::from_millis(100)).await;
     agent.list_tabs().await.unwrap();
 
     // The person ends the session: the app is told to close nothing.

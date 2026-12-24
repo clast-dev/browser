@@ -5,6 +5,7 @@ pub(super) mod share;
 
 use self::share::{Access, Command as ShareCommand, Relays, ShareReply, Shared};
 use super::*;
+use crate::{PERSONAL_COPIED, share_text};
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_view::personal::{EngineError, Personal, PersonalContext, TabId, TabInfo};
 
@@ -330,12 +331,16 @@ impl Ui {
         self.shares.get(tab).is_some_and(|shared| shared.claimed)
     }
 
+    /// The shared tab whose agent has `tab` too.
+    fn owner(&self, tab: &Tab) -> Option<Tab> {
+        let mut claimed = self.shares.iter().filter(|(_, shared)| shared.claimed);
+        let owner = claimed.find(|(_, shared)| shared.pages.contains_key(tab));
+        owner.map(|(owner, _)| owner.clone())
+    }
+
     /// What an agent has of `tab`, shared itself or opened by a shared one.
     pub(super) fn access(&self, tab: &Tab) -> Option<&Access> {
-        let claimed = self.shares.values().filter(|shared| shared.claimed);
-        let mut reached = claimed.filter_map(|shared| shared.pages.get(tab));
-        let first = reached.next()?;
-        Some(reached.find(|access| access.held).unwrap_or(first))
+        self.shares.get(&self.owner(tab)?)?.pages.get(tab)
     }
 }
 
@@ -603,14 +608,14 @@ impl Shell {
             // A tab that closed meanwhile took its code along.
             ShareReply::Copied { .. } if !self.personal.tabs.iter().any(|p| p.tab == tab) => {}
             ShareReply::Copied { code } => {
-                self.copy_share(&code, None);
+                self.copy_code(&share_text(&code, false), PERSONAL_COPIED.into());
                 self.personal.share_notice = Some(tab);
             }
             ShareReply::State(shared) => {
                 let claimed = shared.claimed && !self.personal.shares(&tab);
                 self.personal.shares.insert(tab.clone(), shared);
                 if claimed && self.personal.share_notice.as_ref() == Some(&tab) {
-                    self.code_claimed();
+                    self.drop_share_notice(None);
                 }
             }
             ShareReply::Failed(message) => self.error = Some(message),
@@ -635,6 +640,8 @@ impl Shell {
         let access = self.personal.access(&tab);
         let held = access.is_some_and(|access| access.held);
         let shared = self.personal.shares(&tab);
+        // One that a shared tab's page opened ends with the share it is in.
+        let owner = self.personal.owner(&tab);
         // An isolated session promises that no agent reaches it.
         let shareable = (self.personal.tabs.iter())
             .any(|p| p.tab == tab && !p.isolated && p.webkit.is_none())
@@ -648,20 +655,24 @@ impl Shell {
         } else {
             "Copy for Agent"
         };
-        let items = vec![
+        let mut items = vec![
             (hold.to_owned(), access.is_some()),
             (share.to_owned(), shared || shareable),
         ];
+        if owner.is_some() && !shared {
+            items.push(("Stop Sharing".to_owned(), true));
+        }
         let corner = popup::Corner::TopLeft;
         self.show_menu(items, at, corner, window, cx, move |shell, index, cx| {
             // Neither may have changed while the menu was open.
-            if shell.personal.shares(&tab) != shared {
+            if shell.personal.shares(&tab) != shared || shell.personal.owner(&tab) != owner {
                 return;
             }
-            let command = match index {
-                0 => ShareCommand::Hold(!held),
-                _ if shared => ShareCommand::Stop,
-                _ => ShareCommand::Copy,
+            let (tab, command) = match (index, owner.clone()) {
+                (0, _) => (tab.clone(), ShareCommand::Hold(!held)),
+                (1, _) if !shared => (tab.clone(), ShareCommand::Copy),
+                (_, Some(owner)) => (owner, ShareCommand::Stop),
+                (_, None) => return,
             };
             shell.send_personal(Request::Share(tab, command), cx);
         });
@@ -1077,7 +1088,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_share_notice_leaves_the_personal_pages_room_alone(cx: &mut gpui::TestAppContext) {
+    fn the_strip_says_who_has_the_personal_tab_it_is_above(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let (actions, _commands) = mpsc::channel(8);
         let window = cx.add_window(move |window, cx| {
@@ -1088,7 +1099,7 @@ mod tests {
             shell.connected = true;
             let (requests, _rx) = mpsc::channel(8);
             shell.personal.requests = Some(requests);
-            let tab = Tab("t1".into());
+            let [tab, popup, other] = ["t1", "t2", "t3"].map(|id| Tab(id.into()));
             shell.frame.opened(tab.clone());
             shell.personal.tabs.push(Page::new(tab.clone()));
             shell.select_personal(tab.clone(), window, cx);
@@ -1106,7 +1117,33 @@ mod tests {
             assert!(shell.personal_tab().is_none());
             assert_eq!(shell.notice_bar(), shell.notice.clone());
 
-            shell.select_personal(tab.clone(), window, cx);
+            // Another personal page says nothing of that tab, in either.
+            shell.personal.tabs.push(Page::new(other.clone()));
+            shell.select_personal(other.clone(), window, cx);
+            assert_eq!(shell.strip().as_ref(), Some(&banner));
+            assert_eq!(shell.notice_bar(), None);
+
+            // Once an agent has the tab, the strip says so for as long.
+            let state = |held| {
+                let access = Access { held, agent: None };
+                let pages = [tab.clone(), popup.clone()].map(|tab| (tab, access.clone()));
+                let shared = Shared {
+                    claimed: true,
+                    pages: pages.into(),
+                };
+                Reply::Share(tab.clone(), ShareReply::State(shared))
+            };
+            shell.personal_reply(state(false), window, cx);
+            assert_eq!(shell.notice, None);
+            assert_eq!(shell.strip().as_ref(), Some(&banner));
+            shell.personal.tabs.push(Page::new(popup.clone()));
+            for reached in [&popup, &tab] {
+                shell.select_personal(reached.clone(), window, cx);
+                assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_SHARED));
+                assert_eq!(shell.personal.owner(reached).as_ref(), Some(&tab));
+            }
+            shell.personal_reply(state(true), window, cx);
+            assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_HELD));
             let ended = Reply::Share(tab, ShareReply::Ended);
             shell.personal_reply(ended, window, cx);
             assert_eq!(shell.strip(), Some(banner));

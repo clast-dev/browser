@@ -61,8 +61,9 @@ input and its sign-ins.
 - The workspace ends, and the service forgets the tab, on **Stop Sharing**,
   when the tab closes, when nobody claims the code in time, and when the app
   or the service quits.
-- While an agent has the tab, it answers the page's dialogs. **Take
-  control** dismisses an open one.
+- While an agent has the tab, the line above the page says so, and it answers
+  the page's dialogs. **Take control** dismisses an open one. The menu of a tab
+  that the shared one opened has **Take control** and **Stop Sharing** too.
 - The agent cannot open tabs in your profile on its own or change the page's
   size. It can go to `http` and `https` addresses only, as you can from the
   address field, so files and Chromium's own settings pages stay out of reach.

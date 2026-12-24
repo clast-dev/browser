@@ -1092,7 +1092,7 @@ impl Shell {
         &self.frame
     }
 
-    /// The notice, unless the strip above a personal page shows it.
+    /// The notice, unless it is one for the strip above a personal page.
     fn notice_bar(&self) -> Option<String> {
         self.notice.clone().filter(|_| !self.notice_in_strip())
     }
@@ -1102,9 +1102,16 @@ impl Shell {
         let Some(watch) = &self.watching else {
             return self.showing.as_ref().map(|s| s.banner.clone());
         };
-        let notice = self.notice.as_ref().filter(|_| self.notice_in_strip());
-        let said = watch.waiting.as_ref().or(notice);
-        Some(said.unwrap_or(&watch.banner).clone())
+        let personal = self.personal_tab();
+        let access = personal.and_then(|tab| self.personal.access(tab));
+        let has = access.map(|access| match access.held {
+            true => crate::PERSONAL_HELD,
+            false => crate::PERSONAL_SHARED,
+        });
+        let said = (watch.waiting.as_deref())
+            .or(self.personal_notice())
+            .or(has);
+        Some(said.unwrap_or(&watch.banner).to_owned())
     }
 
     /// The line above the page, for native checks.

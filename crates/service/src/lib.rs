@@ -3423,7 +3423,11 @@ impl Service {
                 let engine = Some(WorkspaceEngine::Hosted);
                 let created =
                     self.create_keyed_workspace(engine, None, None, false, Purpose::Lent, None);
-                return (created.await, None);
+                let created = created.await;
+                if let Ok(Reply::Workspace { workspace, .. }) = &created {
+                    self.expect_host(workspace.clone());
+                }
+                return (created, None);
             }
             (Grant::Owner, Op::ListWaiting) => return (Ok(self.waiting_sessions()), None),
             (Grant::Owner, Op::ResumeSession { session_key }) => {
@@ -7615,6 +7619,26 @@ impl Service {
     /// it after the grace unless the owner cancels.
     fn begin_end(&self, ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>) {
         self.end_after(ws, *lock(&self.end_grace));
+    }
+
+    /// Ends the lent workspace `id` if its app does not come to host it: an
+    /// app that died before that has no connection to end it with.
+    fn expect_host(&self, id: String) {
+        let (service, wait) = (self.me.clone(), *lock(&self.end_grace));
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let Some(service) = service.upgrade() else {
+                return;
+            };
+            if let Ok(ws) = service.find_session(&id).await
+                && ws
+                    .hosted
+                    .as_ref()
+                    .is_some_and(|h| h.capabilities().is_none())
+            {
+                service.end_after(&ws, Duration::ZERO);
+            }
+        });
     }
 
     fn end_after(&self, ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>, grace: Duration) {

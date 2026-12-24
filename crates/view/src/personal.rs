@@ -9,7 +9,7 @@ mod host;
 #[cfg(target_os = "macos")]
 pub mod webkit;
 
-pub use self::host::{Pages, TabHost};
+pub use self::host::{Pages, Served, TabHost};
 pub use clast_browser_engine::{
     Bounds, DriveInput, Driven, EngineError, FrameStream, LoadState, Popup, SearchLink, TabEvent,
     TabEventKind, TabId, TabInfo,
