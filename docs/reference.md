@@ -1944,7 +1944,7 @@ command replays a [saved workflow](#saved-workflows).
   and in the workspace's events (URLs, titles, dialog messages) while it runs
   and for 2 s after. It captures no screenshot. Conditions still check the
   page itself, so `wait` and `assert` can test for an echoed value, unless a
-  password field held it too: a snapshot hides that.
+  password field held it too and the session's snapshots hide that.
 - The tab's `console`, `network`, `network_messages`, `request`, `response_body`,
   `scripts` and `inspect` replies redact the values until the tab closes, as its
   logs keep them. A workflow with
@@ -1984,7 +1984,8 @@ command replays a [saved workflow](#saved-workflows).
   part of the tab's URL, or the element named by `gone` is not visible (no
   match, hidden, or its ref's document is gone). A missing element is not
   visible. A part of the mark `[secret]` is no text: only a check for all of it
-  finds a hidden value.
+  finds a hidden value. In a session made with `--show-revealed-passwords`,
+  `text` finds the values that its snapshots show.
 - An optional step that fails is listed in the reply's `skipped` with its
   error, and the workflow goes on. It still stops when a person takes the
   tab, the tab closes, a dialog opens, or the deadline passes.
@@ -2588,6 +2589,14 @@ took 5 s or more to end it, the summary says how long (`slow_end_ms`); a very
 large trace can take that long too. The summary hides a password that a page
 copied into an address, also in another tab of the workspace. The raw trace has
 the addresses as they are.
+
+A page process that starts during the trace joins it on its own, sometimes only
+after its page has loaded. The stop therefore lets the trace go on for 0.1 s
+when a page loaded during it. If a process still had not joined, as on a busy
+machine, the summary says so (`incomplete`): the events of that page or frame
+are missing. `load` is empty when they are the main frame's. It is also empty when
+the trace ended while the next page was still arriving in a process of its own:
+it never shows the page before. Trace again and stop a little later.
 
 ## Recordings
 
@@ -3358,7 +3367,8 @@ watch window and the history show the page as it is. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
 in snapshot, console and tab replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit
-snapshot replies in these workspaces.
+snapshot replies in these workspaces. A `text` condition that only a revealed
+value meets is `[secret]` in the journal, also when it names a part of the value.
 
 Approvals share the site sign-in store and its scopes, with a kind and the
 grant that asked: `this_time` and `site` cover the same grant and site,

@@ -3174,6 +3174,7 @@ impl Service {
                 audit.in_frame(origin);
             }
             audit.hide(std::mem::take(&mut lock(&dispatched.passwords)));
+            audit.hide_checks(&lock(&dispatched.revealed));
             if let Some(event) = audit.finish(&w.events.journal, &result, retained) {
                 self.journal.append(event).await;
             }
@@ -4242,7 +4243,7 @@ impl Service {
             let changes = tab_of(&mut op)
                 .filter(|_| mutates)
                 .map(|tab| client_tab(tab.clone(), epoch));
-            let executing = self.executing(ws, &context, epoch, conn, access, op);
+            let executing = self.executing(ws, &context, epoch, conn, access, op, dispatched);
             let result = match changes {
                 Some(tab) => {
                     let (entry, refused) = (ws.clone(), Arc::new(AtomicBool::new(false)));
@@ -4436,6 +4437,7 @@ impl Service {
     /// [`Service::execute`] with its dialog outcomes made replies: a call
     /// that opened a dialog ran, so it answers [`Reply::DialogOpen`], and a
     /// call a dialog refused answers the error that names it.
+    #[allow(clippy::too_many_arguments)]
     async fn executing(
         &self,
         entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
@@ -4444,17 +4446,19 @@ impl Service {
         conn: u64,
         access: &Access,
         mut op: Op,
+        dispatched: &Dispatch,
     ) -> Result<Reply, ErrorBody> {
         let hides = Self::hides_in(entry, access, &op);
         let shown = tab_of(&mut op).map(|tab| Shown::new(entry, ws, epoch, tab, hides));
         // Boxed: its future is large, and a workflow nests more under it.
-        let mut reply = match Box::pin(self.execute(entry, ws, epoch, conn, access, op)).await {
-            Ok(reply) => reply,
-            Err(Failure::Opened(dialog)) => Reply::DialogOpen {
-                dialog: wire_dialog(dialog, &self.nonce),
-            },
-            Err(failure) => return Err(self.failed(shown.as_ref(), failure).await),
-        };
+        let mut reply =
+            match Box::pin(self.execute(entry, ws, epoch, conn, access, op, dispatched)).await {
+                Ok(reply) => reply,
+                Err(Failure::Opened(dialog)) => Reply::DialogOpen {
+                    dialog: wire_dialog(dialog, &self.nonce),
+                },
+                Err(failure) => return Err(self.failed(shown.as_ref(), failure).await),
+            };
         if hides {
             hide_held(shown.as_ref(), &mut reply).await;
         }
@@ -4559,6 +4563,7 @@ impl Service {
         items: Vec<saved::Planned>,
         secrets: BTreeMap<String, SecretValue>,
         observe_selectors: bool,
+        dispatched: &Dispatch,
     ) -> Result<Reply, Failure> {
         let _counted = Counted::enter(&entry.workflows);
         // A sleep step runs no call, and the page must run meanwhile.
@@ -4606,6 +4611,7 @@ impl Service {
                 entry.events.journal.snapshot(&client, snap, false);
             }
         };
+        let revealed = |text: &str| lock(&dispatched.revealed).push(text.to_owned());
         let running = Box::pin(workflow::run_planned(
             ws.as_ref(),
             &caps,
@@ -4618,6 +4624,7 @@ impl Service {
             entry.events.tab_secrets.typed(&client),
             &snapshot,
             observe_selectors,
+            entry.show_revealed_passwords.then_some(&revealed),
         ));
         let check = {
             let (entry, client) = (entry.clone(), client.clone());
@@ -4683,6 +4690,7 @@ impl Service {
         Ok(Reply::Workflow(Box::new(report)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         &self,
         entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
@@ -4691,6 +4699,7 @@ impl Service {
         conn: u64,
         access: &Access,
         op: Op,
+        dispatched: &Dispatch,
     ) -> Result<Reply, Failure> {
         let workspace = entry.id.as_str();
         let hides = Self::hides_in(entry, access, &op);
@@ -5688,8 +5697,10 @@ impl Service {
             } => {
                 workflow::check(&steps, &secrets)?;
                 let items = steps.into_iter().map(saved::Planned::from).collect();
-                self.run_steps(entry, ws, epoch, conn, access, tab, items, secrets, true)
-                    .await
+                self.run_steps(
+                    entry, ws, epoch, conn, access, tab, items, secrets, true, dispatched,
+                )
+                .await
             }
             Op::RunSaved {
                 tab,
@@ -5706,7 +5717,9 @@ impl Service {
                 };
                 let shown = client_tab(tab.clone(), epoch);
                 let ran = self
-                    .run_steps(entry, ws, epoch, conn, access, tab, items, secrets, false)
+                    .run_steps(
+                        entry, ws, epoch, conn, access, tab, items, secrets, false, dispatched,
+                    )
                     .await?;
                 Ok(match ran {
                     Reply::Workflow(mut report) => {
@@ -6635,6 +6648,7 @@ impl Service {
                 })
                 .collect(),
             slow_end_ms: s.slow_end_ms,
+            incomplete: s.incomplete,
             file: file.display().to_string(),
         }
     }
@@ -10613,6 +10627,9 @@ pub(crate) struct Dispatch {
     frame: std::sync::Mutex<Option<String>>,
     /// What the password fields of the journaled change's tab held.
     passwords: std::sync::Mutex<Vec<String>>,
+    /// The texts a workflow checked for that only a snapshot with revealed
+    /// passwords shows.
+    revealed: std::sync::Mutex<Vec<String>>,
 }
 
 impl Dispatch {
