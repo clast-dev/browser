@@ -10,6 +10,7 @@ mod frames;
 mod keys;
 use clast_browser_movie as movie;
 mod navigation;
+mod overlay;
 mod page_script;
 mod pick;
 mod pointer;
@@ -112,6 +113,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Anchor,
     Capability::AnchorLookup,
     Capability::Overlay,
+    Capability::Markers,
     Capability::Takeover,
     Capability::Describe,
     Capability::Inspect,
@@ -1134,6 +1136,9 @@ struct Tab {
     /// Held until the browser has answered a scaled stream's screenshot, so
     /// no press or density change starts while one is still being taken.
     capture: Arc<Mutex<()>>,
+    /// Whether note markers are drawn. Held by a capture that hides them and
+    /// by a new set, after `busy` and `capture`.
+    notes_drawn: Mutex<bool>,
     /// Wakes the frame stream once the density or the button changed, so
     /// a page that does not paint still gets a frame at the new density.
     restyled: Arc<tokio::sync::Notify>,
@@ -2516,6 +2521,7 @@ impl Shared {
             resized: Default::default(),
             pressed: AtomicBool::default(),
             capture: Arc::default(),
+            notes_drawn: Mutex::default(),
             restyled: Arc::default(),
             restoring_storage: std::sync::Mutex::default(),
         };
@@ -6075,81 +6081,10 @@ impl Context for ChromiumContext {
             return Ok(Default::default());
         }
         let Some(tab) = self.live_tab(tab).await? else {
-            return Err(overlay_stale());
+            return Err(overlay::stale());
         };
         let _busy = tab.busy.lock().await;
-        if tab.revision.get() != revision {
-            return Err(overlay_stale());
-        }
-        let world = self.isolated_world(&tab).await?;
-        let group = "clast-overlay";
-        let _release = Undo::new(
-            &self.cdp,
-            &tab,
-            "Runtime.releaseObjectGroup",
-            json!({ "objectGroup": group }),
-        );
-        let result = async {
-            let mut args = vec![json!({ "value": layer }), json!({ "value": items })];
-            for item in items {
-                let argument = match self.page_element(&tab, &item.r#ref).await {
-                    Ok(Element { node, .. }) => {
-                        let resolved = self
-                            .on_element(
-                                &tab,
-                                &item.r#ref,
-                                &tab.session,
-                                "DOM.resolveNode",
-                                json!({
-                                    "backendNodeId": node,
-                                    "executionContextId": world,
-                                    "objectGroup": group,
-                                }),
-                            )
-                            .await;
-                        match resolved {
-                            Ok(value) => value.pointer("/object/objectId").map_or_else(
-                                || json!({ "value": null }),
-                                |object| json!({ "objectId": object }),
-                            ),
-                            Err(EngineError::StaleRef(_)) => json!({ "value": null }),
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Err(
-                        EngineError::UnknownRef(_)
-                        | EngineError::StaleRef(_)
-                        | EngineError::NotInteractable(..),
-                    ) => {
-                        json!({ "value": null })
-                    }
-                    Err(error) => return Err(error),
-                };
-                args.push(argument);
-            }
-            if tab.revision.get() != revision {
-                return Err(overlay_stale());
-            }
-            let result = self
-                .call(
-                    &tab,
-                    "Runtime.callFunctionOn",
-                    json!({
-                        "executionContextId": world,
-                        "functionDeclaration": clast_browser_engine::overlay_expression(),
-                        "arguments": args,
-                        "returnByValue": true,
-                    }),
-                )
-                .await?;
-            serde_json::from_value(result.pointer("/result/value").cloned().unwrap_or_default())
-                .map_err(|error| EngineError::Engine(format!("could not place overlay: {error}")))
-        }
-        .await;
-        if tab.revision.get() != revision {
-            return Err(overlay_stale());
-        }
-        result
+        self.place_overlay(&tab, layer, revision, items).await
     }
 
     async fn clear_overlay(&self, tab: &TabId, layer: &str) -> Result<()> {
@@ -6157,24 +6092,23 @@ impl Context for ChromiumContext {
             return Ok(());
         };
         let _busy = tab.busy.lock().await;
-        let Some((_, world)) = *tab.world.lock().await else {
-            return Ok(());
+        self.remove_overlay(&tab, layer).await
+    }
+
+    async fn set_markers(
+        &self,
+        tab: &TabId,
+        revision: Option<u64>,
+        markers: &[clast_browser_engine::MarkerTarget],
+    ) -> Result<clast_browser_engine::MarkerPlacement> {
+        let Some(tab) = self.live_tab(tab).await? else {
+            return match markers {
+                [] => Ok(Default::default()),
+                _ => Err(overlay::stale()),
+            };
         };
-        let expression = format!(
-            "({})({}, [])",
-            clast_browser_engine::overlay_expression(),
-            json!(layer)
-        );
-        let params = json!({ "expression": expression, "contextId": world });
-        match self.call(&tab, "Runtime.evaluate", params.clone()).await {
-            Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {
-                Deferred::new(&self.cdp, &tab).send(vec![("Runtime.evaluate", params)]);
-                Ok(())
-            }
-            // The context disappearing means its drawing went with it.
-            Err(EngineError::Engine(message)) if message.contains("Cannot find context") => Ok(()),
-            result => result.map(drop),
-        }
+        let _busy = tab.busy.lock().await;
+        self.place_notes(&tab, revision, markers).await
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
@@ -6783,7 +6717,9 @@ impl Context for ChromiumContext {
             params["captureBeyondViewport"] = json!(true);
         }
         let left = || tab.revision.get() != revision;
+        let hidden = self.hide_notes(&tab).await?;
         let shot = unless_left(left, self.call(&tab, "Page.captureScreenshot", params)).await;
+        drop(hidden);
         if left() {
             return Err(match area {
                 Area::Element(r) => EngineError::StaleRef(r.clone()),
@@ -7731,10 +7667,6 @@ fn verdict(r: &str, got: &str, want: &str) -> Result<()> {
     }
 }
 
-fn overlay_stale() -> EngineError {
-    EngineError::StaleRevision("the page changed while placing the overlay".into())
-}
-
 /// `element` for work in the page's own coordinates, which an element
 /// inside a frame does not have.
 fn in_page(r: &str, element: Element) -> Result<Element> {
@@ -8217,6 +8149,127 @@ mod tests {
                 .await,
             Err(EngineError::StaleRevision(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn note_markers_keep_their_own_layer_and_stay_out_of_captures() {
+        use clast_browser_engine::{MarkerPlacement, MarkerTarget};
+
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<style>html{scroll-behavior:smooth}</style>\
+                 <button id='first'>One</button><button id='gone' style='display:none'>Gone</button>\
+                 <iframe srcdoc='<button>Framed</button>'></iframe>\
+                 <div style='height:3000px'></div><button id='below'>Below</button>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let mut refs = Vec::new();
+        for selector in ["#first", "#below", "#gone"] {
+            refs.push(context.locate(&tab, selector).await.unwrap().unwrap().r#ref);
+        }
+        let snapshot = context.snapshot(&tab).await.unwrap();
+        let framed = snapshot
+            .text
+            .lines()
+            .find_map(|line| line.split_once("\"Framed\"")?.1.split_once("[ref="))
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .expect("the snapshot names the button in the frame")
+            .0;
+        refs.extend([framed.to_owned(), "e9999".to_owned()]);
+        let revision = snapshot.revision;
+        let feature = OverlayItem {
+            r#ref: refs[0].clone(),
+            badge: Some("Feature".into()),
+            outline: false,
+        };
+        context
+            .set_overlay(&tab, "1", revision, &[feature])
+            .await
+            .unwrap();
+        let read = async || {
+            context
+                .in_world(
+                    &page,
+                    "Array.from(globalThis.__clastOverlay.root.children, (box) => [ \
+                         box.textContent, box.style.borderTopWidth, box.hidden, box.style.visibility \
+                     ])",
+                )
+                .await
+                .unwrap()
+        };
+        let clean = context.screenshot(&tab, &Area::Viewport).await.unwrap().png;
+
+        let mut markers: Vec<_> = refs
+            .iter()
+            .zip(1..)
+            .map(|(r, n)| MarkerTarget {
+                note: format!("n{n}"),
+                r#ref: r.clone(),
+                ..MarkerTarget::default()
+            })
+            .collect();
+        let placement = context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        assert_eq!(
+            placement,
+            MarkerPlacement {
+                drawn: vec!["n1".into()],
+                hidden: vec!["n2".into(), "n3".into(), "n4".into()],
+            },
+            "offscreen, boxless and framed elements are hidden, an unknown ref is neither"
+        );
+        let shown = json!([
+            ["Feature", "", false, ""],
+            ["n1", "", false, ""],
+            ["n2", "", true, ""],
+            ["n3", "", true, ""],
+        ]);
+        assert_eq!(read().await, shown);
+        let shot = context.screenshot(&tab, &Area::Viewport).await.unwrap().png;
+        assert!(shot == clean, "a capture shows only the feature's badge");
+        assert_eq!(read().await, shown, "the markers return after a capture");
+
+        markers.truncate(2);
+        markers[1].outline = true;
+        markers[1].reveal = true;
+        markers.push(MarkerTarget {
+            r#ref: refs[1].clone(),
+            outline: true,
+            ..MarkerTarget::default()
+        });
+        let placement = context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        assert_eq!(
+            placement,
+            MarkerPlacement {
+                drawn: vec!["n2".into()],
+                hidden: vec!["n1".into()],
+            },
+            "the revealed element scrolled into view"
+        );
+        assert_eq!(read().await[2], json!(["n2", "2px", false, ""]));
+        assert_eq!(read().await[3], json!(["", "2px", false, ""]));
+
+        assert!(matches!(
+            context
+                .set_markers(&tab, Some(revision + 1), &markers)
+                .await,
+            Err(EngineError::StaleRevision(_))
+        ));
+        context.set_markers(&tab, None, &[]).await.unwrap();
+        let left = read().await;
+        assert_eq!(left.as_array().map(Vec::len), Some(1), "{left}");
+        assert_eq!(
+            left[0][0], "Feature",
+            "clearing the notes keeps other layers"
+        );
     }
 
     #[tokio::test]
