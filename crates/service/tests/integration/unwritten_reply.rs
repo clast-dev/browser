@@ -117,21 +117,24 @@ async fn protocol_3_ends_a_workspace_whose_reply_was_never_written() {
     });
     // The service shares this test's one thread, so 100 answers without a new
     // workspace mean that it is stuck, not slow.
-    let mut made = Vec::new();
-    let mut same = 0;
-    let started = Instant::now();
-    while same < 100 {
-        assert!(started.elapsed() < Duration::from_secs(60), "{same} same");
-        assert!(!stalled.is_finished(), "the client's connection ended");
-        let now = env.sessions().await;
-        same = if now.is_empty() || now != made {
-            0
-        } else {
-            same + 1
-        };
-        made = now;
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    let stuck = async {
+        let mut made = Vec::new();
+        let mut same = 0;
+        while same < 100 {
+            assert!(!stalled.is_finished(), "the client's connection ended");
+            let now = env.sessions().await;
+            same = if now.is_empty() || now != made {
+                0
+            } else {
+                same + 1
+            };
+            made = now;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        made
+    };
+    let stuck = tokio::time::timeout(Duration::from_secs(60), stuck).await;
+    let mut made = stuck.expect("the service stops at a reply nobody reads");
     env.limit(made.len());
     env.assert_full().await;
 
