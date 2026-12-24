@@ -31,6 +31,7 @@ use clast_browser_sdk::{
     WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice,
     describe_receipt, exe_build, older_build, parse_workspace_engine, session_key,
 };
+use clast_browser_sdk::{Compared, describe_compared};
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use clast_browser_sdk::{MessageFilter, describe_messages, describe_network, describe_request};
@@ -620,6 +621,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("depth", Kind::Count, false),
             ("interactive", Kind::Bool, false),
             ("max_items", Kind::Count, false),
+            ("since", Kind::Str, false),
         ],
         "inspect" => &[
             TAB,
@@ -1723,6 +1725,7 @@ impl Session {
                     depth: count("depth"),
                     interactive: args.get("interactive") == Some(&Value::Bool(true)),
                     max_items: count("max_items"),
+                    since: args.get("since").map(|_| arg("since").to_owned()),
                 };
                 let snap = c.snapshot_scoped(&tab, scope).await;
                 main.capture(c);
@@ -1734,10 +1737,17 @@ impl Session {
                          interactive, or pass the ref of a line marked [+N] (children cut by depth)\n"
                     ),
                 };
+                let compared = describe_compared(&snap);
+                let content = match snap.compared {
+                    Some(Compared::Changes {
+                        removed: 0,
+                        added: 0,
+                    }) => String::new(),
+                    _ => snap.content.marked(),
+                };
                 vec![text_item(format!(
-                    "url: {}\n{omitted}{}",
-                    snap.url,
-                    snap.content.marked()
+                    "url: {}\n{compared}{omitted}{content}",
+                    snap.url
                 ))]
             }
             "click" => {
@@ -2856,6 +2866,7 @@ fn tools() -> Value {
                 "depth": { "type": "integer", "minimum": 0 },
                 "interactive": { "type": "boolean", "description": "Only elements with a ref." },
                 "max_items": { "type": "integer", "minimum": 0 },
+                "since": { "type": "string", "description": "\"start\" or a reply's baseline: only what changed since." },
             }), &["tab"]),
         },
         { "name": "inspect", "description": "An element's HTML and stable CSS selectors with match counts, by ref or selector. One marked unique works as a workflow selector.", "inputSchema": tab_ref(json!({ "selector": string, "depth": { "type": "integer", "minimum": 0 }, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab"]) },

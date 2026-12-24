@@ -5676,6 +5676,58 @@ pub struct Snapshot {
     /// `root`, or raise `depth`, to see them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted: u64,
+    /// Names this snapshot in a later call's [`SnapshotScope::since`]. Only
+    /// for a call with `since`, and absent when the snapshot cannot be compared with
+    /// ([`WholeReason::Truncated`], [`WholeReason::TooLarge`]). It holds for
+    /// the same tab, client and scope until the page navigates or newer
+    /// baselines take its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    /// How `content` relates to the baseline the call named. Absent for a
+    /// call that named none: `content` is the whole snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compared: Option<Compared>,
+}
+
+/// The `since` of a first snapshot, which has no baseline yet.
+pub const SNAPSHOT_START: &str = "start";
+
+/// What a snapshot's `content` holds after a call with a baseline.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "content", rename_all = "snake_case")]
+pub enum Compared {
+    /// Only what changed, as a unified diff without context lines, empty for
+    /// no change. Line numbers count the lines of the two whole snapshots,
+    /// and a hunk's heading is the line that contains it. A line that is not
+    /// there kept its ref; the ref of a `-` line without the same ref on a
+    /// `+` line is gone from the snapshot. A password the tab learned after
+    /// the baseline shows as `[secret]` in a `-` line.
+    Changes { removed: u64, added: u64 },
+    /// The whole snapshot, which replaces the baseline.
+    Whole { reason: WholeReason },
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a call with a baseline got the whole snapshot.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WholeReason {
+    /// The baseline expired, or is of another tab or client.
+    UnknownBaseline,
+    /// The tab shows another document: every earlier ref is stale.
+    Navigated,
+    /// The baseline has another scope.
+    OtherScope,
+    /// `max_items` cut lines off the end, so changes would name lines that
+    /// only moved past it.
+    Truncated,
+    /// The snapshot is too large to keep.
+    TooLarge,
+    /// The whole snapshot is shorter than its changes.
+    Shorter,
+    #[serde(other)]
+    Unknown,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -5702,6 +5754,12 @@ pub struct SnapshotScope {
     /// At most this many lines, in document order, after the other limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_items: Option<u32>,
+    /// Only what changed after the snapshot with this [`Snapshot::baseline`],
+    /// taken with the same other limits, or [`SNAPSHOT_START`] for a whole
+    /// snapshot and a first baseline. [`Snapshot::compared`] says what came
+    /// back. A service from before #627 ignores it and names no baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
 }
 
 impl SnapshotScope {

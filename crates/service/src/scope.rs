@@ -5,8 +5,15 @@
 
 use clast_browser_protocol::SnapshotScope;
 
-/// The scoped text and how many lines it left out.
-pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> (String, u64) {
+pub(crate) struct Scoped {
+    pub(crate) text: String,
+    /// How many lines the scope left out.
+    pub(crate) omitted: u64,
+    /// Whether `max_items` cut lines off the end.
+    pub(crate) truncated: bool,
+}
+
+pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> Scoped {
     let lines: Vec<Line> = text.lines().map(Line::parse).collect();
     let total = lines.len();
     let mut kept = match scope.depth {
@@ -16,6 +23,7 @@ pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> (String, u64) {
     if scope.interactive {
         kept = controls_only(kept);
     }
+    let within = kept.len();
     if let Some(max) = scope.max_items {
         kept.truncate(max as usize);
     }
@@ -30,7 +38,32 @@ pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> (String, u64) {
         }
         out.push('\n');
     }
-    (out, (total - kept.len()) as u64)
+    Scoped {
+        text: out,
+        omitted: (total - kept.len()) as u64,
+        truncated: kept.len() < within,
+    }
+}
+
+/// How deep a line is.
+pub(crate) fn level(line: &str) -> usize {
+    Line::parse(line).level
+}
+
+/// The line of `above` that contains `line`, which comes after them.
+pub(crate) fn parent<'a>(above: &[&'a str], line: &str) -> Option<&'a str> {
+    let mut above = above.iter().rev();
+    above.find(|l| level(l) < level(line)).copied()
+}
+
+/// A line's role, and its quoted name when that has at most `max` bytes.
+pub(crate) fn heading(line: &str, max: usize) -> String {
+    let line = Line::parse(line);
+    match line.parts() {
+        Some((role, Some(name), _)) if name.len() <= max => format!("{role} {name}"),
+        Some((role, ..)) => role.to_owned(),
+        None => line.body.trim_start_matches("- ").to_owned(),
+    }
 }
 
 struct Line<'a> {
@@ -235,7 +268,8 @@ mod tests {
 ";
 
     fn scoped(scope: SnapshotScope) -> (String, u64) {
-        apply(PAGE, &scope)
+        let scoped = apply(PAGE, &scope);
+        (scoped.text, scoped.omitted)
     }
 
     #[test]
@@ -307,7 +341,7 @@ mod tests {
             interactive: true,
             ..Default::default()
         };
-        let (text, omitted) = apply(page, &scope);
+        let Scoped { text, omitted, .. } = apply(page, &scope);
         assert_eq!(
             text,
             "- button \"Pay\" [ref=e1]

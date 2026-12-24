@@ -120,6 +120,7 @@ pub use clast_browser_protocol::{
     WorkspaceCapabilities,
 };
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
+pub use clast_browser_protocol::{Compared, SNAPSHOT_START, WholeReason};
 pub use clast_browser_protocol::{
     CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
 };
@@ -1216,6 +1217,7 @@ impl Client {
 
     /// Part of the tab's snapshot: a subtree, a depth, only controls, or
     /// at most so many lines. [`Snapshot::omitted`] counts what was left out.
+    /// With [`SnapshotScope::since`], only what changed.
     pub async fn snapshot_scoped(&mut self, tab: &Tab, scope: SnapshotScope) -> Result<Snapshot> {
         let op = Op::Snapshot {
             tab: tab.0.clone(),
@@ -2183,6 +2185,41 @@ pub fn describe_messages(m: &NetworkMessages) -> String {
     }
     lines.push(format!("cursor: {}", m.cursor));
     lines.join("\n")
+}
+
+/// What a reply to [`SnapshotScope::since`] holds and the baseline for the next
+/// one, as lines before its content. The MCP adapter and the CLI both print it.
+pub fn describe_compared(s: &Snapshot) -> String {
+    let content = match s.compared {
+        None => None,
+        Some(Compared::Changes {
+            removed: 0,
+            added: 0,
+        }) => Some("no changes".to_owned()),
+        Some(Compared::Changes { removed, added }) => Some(format!(
+            "changes: -{removed} +{added} lines, as a unified diff; every other line is as before, with its ref"
+        )),
+        Some(Compared::Whole { reason }) => Some(format!(
+            "whole snapshot: {}",
+            match reason {
+                WholeReason::UnknownBaseline =>
+                    "that baseline expired, or is of another tab or client",
+                WholeReason::Navigated => "the page navigated, so every earlier ref is stale",
+                WholeReason::OtherScope => "that baseline has other options",
+                WholeReason::Truncated =>
+                    "the item limit cut it, so it cannot be compared; use depth, interactive or a ref to make it smaller",
+                WholeReason::TooLarge => "it is too large to compare",
+                WholeReason::Shorter => "it is shorter than its changes",
+                WholeReason::Unknown => "it could not be compared",
+            }
+        )),
+        Some(Compared::Unknown) => {
+            Some("the service compared this in a way this version does not know".to_owned())
+        }
+    };
+    let baseline = s.baseline.as_ref().map(|id| format!("baseline: {id}"));
+    let lines = content.into_iter().chain(baseline);
+    lines.map(|line| line + "\n").collect()
 }
 
 /// An inspected element: its selectors, then its HTML, between
