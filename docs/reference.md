@@ -1690,8 +1690,10 @@ Use `--min-level debug|info|warning|error` to set the minimum level and
 `--json` to get the message objects in order. The command can read the tab
 after a workflow fails.
 
-On hosted WebKit, what the tab's password fields held (the last 256 values) reads
-`[secret]`. The Mac app hides it, so it never reaches the service.
+On Chromium and hosted WebKit, what the tab's password fields held (the last 256
+values) reads `[secret]`, as in [replies about traffic](#credentials-in-replies).
+On WebKit the Mac app hides it, so it never reaches the service. On Chromium, a
+session made with `--show-revealed-passwords` shows it.
 
 Hosted WebKit records the same messages with a script that wraps the page's
 `console`, because WebKit gives an app no access to it. This has limits:
@@ -1941,7 +1943,8 @@ hosted WebKit what the tab's password fields held (the last 256 values), also
 URL- or JSON-encoded. The Mac app hides the latter itself: they never reach the
 service. While one was being typed, it is hidden from its fourth character
 on. A password of 1 to 3 characters is hidden only where it is a whole string or
-parameter.
+parameter. On Chromium, a lowercase copy in the host of a URL is hidden too, as
+browsers write hosts in lowercase.
 `network`'s filters match what is shown, and `search` skips a match that touches a
 hidden value, so neither can be used to guess one. Sizes and positions stay those
 of the original, so they can tell how long a hidden value is.
@@ -2638,10 +2641,11 @@ fields held. A value of 1 to 3 characters is then hidden only where it is all of
 text or parameter. The journal hides the same values, also ones no call typed.
 A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
-use the tab's real address. Tab info and page titles outside a snapshot do not
-hide them. For test accounts,
+use the tab's real address. Tab info, tab lists, workflow reports and the notice
+that a tab was loaded again hide the same values in URLs and titles; events, the
+watch window and the history show the page as it is. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
-in snapshot replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
+in snapshot, console and tab replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit
 snapshot replies in these workspaces.
 

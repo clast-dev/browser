@@ -55,6 +55,10 @@ pub(crate) struct Redactor {
     /// one is all of a parameter or a string.
     whole: HashMap<String, Matching>,
     whole_lengths: Vec<usize>,
+    /// The values as a host has them, for the hosts of the URLs in a text
+    /// ([`Tabs::known`]). In all of it, the password `Password` would take an
+    /// ordinary word with it.
+    hosts: Option<Arc<Self>>,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -237,6 +241,7 @@ impl Redactor {
                 short,
                 whole,
                 whole_lengths,
+                hosts: None,
             })
         })
     }
@@ -282,8 +287,15 @@ impl Redactor {
         let work = Work::for_text(s.len());
         let mut spans = Vec::new();
         for view in View::all(s) {
-            let found = self.find(&view.text, &work).into_iter();
-            spans.extend(found.map(|at| view.original(at)));
+            let mut found = self.find(&view.text, &work);
+            if let Some(values) = &self.hosts {
+                for host in hosts(&view.text) {
+                    let at = host.start;
+                    let there = values.find(&view.text[host], &work).into_iter();
+                    found.extend(there.map(|f| at + f.start..at + f.end));
+                }
+            }
+            spans.extend(found.into_iter().map(|at| view.original(at)));
         }
         (!work.exhausted()).then_some(spans)
     }
@@ -423,7 +435,16 @@ impl Redactor {
             }),
             Reply::NetworkMessages(m) => crate::traffic::each_message(m, &mut |s| self.str(s)),
             Reply::ResponseBody(body) => body.text.iter_mut().for_each(|t| self.untrusted(t)),
-            Reply::RequestDetails(d) => crate::traffic::each_string(d, &mut |s| self.str(s)),
+            Reply::RequestDetails(d) => {
+                crate::traffic::each_string(d, &mut |s| self.str(s));
+                let headers = (d.steps.iter_mut()).flat_map(|s| &mut s.request_headers);
+                let named = |name: &str| [":authority", "host"].contains(&name);
+                for header in headers.filter(|h| named(&h.name.to_ascii_lowercase())) {
+                    if let Some(hosts) = &self.hosts {
+                        hosts.str(&mut header.value);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -451,11 +472,48 @@ impl Redactor {
 /// `passwords`, and the values of `known`, matched together: one can be a part
 /// of another.
 pub(crate) fn hide_address(passwords: &[String], known: Option<&Redactor>, url: &mut String) {
-    let held = Redactor::held(passwords.iter());
-    let all = Redactor::combined(held.as_deref().into_iter().chain(known));
-    if let Some(all) = all.and_then(|all| all.for_address()) {
+    if let Some(all) = shown_values(passwords, known).and_then(|all| all.for_address()) {
         all.str(url);
     }
+}
+
+/// The same for a page's address and its title.
+pub(crate) fn hide_page(
+    passwords: &[String],
+    known: Option<&Redactor>,
+    url: &mut String,
+    title: &mut String,
+) {
+    let Some(all) = shown_values(passwords, known) else {
+        return;
+    };
+    // A browser shows a page without a title by its address.
+    let address = hosts(url)
+        .next()
+        .is_some_and(|host| title.contains(&url[host]));
+    let in_address = all.for_address();
+    let for_title = if address { &in_address } else { &Some(all) };
+    for (values, text) in [(for_title, title), (&in_address, url)] {
+        if let Some(values) = values {
+            values.str(text);
+        }
+    }
+}
+
+fn shown_values(passwords: &[String], known: Option<&Redactor>) -> Option<Arc<Redactor>> {
+    let held = Redactor::held(passwords.iter());
+    Redactor::combined(held.as_deref().into_iter().chain(known))
+}
+
+/// Where the hosts of the URLs in `s` are, with a login and a port. A page's
+/// comments and paths have `//` too, so only one after a scheme counts.
+fn hosts(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    s.match_indices("://").filter_map(|(at, mark)| {
+        let start = at + mark.len();
+        let ends = |c: char| c.is_whitespace() || "/?#\\\"'`<>".contains(c);
+        let end = s[start..].find(ends).map_or(s.len(), |len| start + len);
+        (start < end).then_some(start..end)
+    })
 }
 
 fn whole_token(bytes: &[u8], at: usize, end: usize) -> bool {
@@ -721,7 +779,12 @@ impl Tabs {
     pub(crate) fn known(&self, tab: &str, passwords: &[String]) -> Option<Arc<Redactor>> {
         let fields = Redactor::passwords(passwords);
         let typed = self.typed(tab);
-        Redactor::combined(fields.iter().chain(&typed).map(|r| &**r))
+        let mut all = Redactor::combined(fields.iter().chain(&typed).map(|r| &**r))?;
+        let hosts = all.for_host();
+        if let Some(all) = Arc::get_mut(&mut all) {
+            all.hosts = hosts;
+        }
+        Some(all)
     }
 
     /// The values secret workflows typed in `tab`, for any answer about it
@@ -1058,6 +1121,75 @@ mod tests {
             hide_address(&held, None, &mut s);
             assert_eq!(s, shown);
         }
+    }
+
+    #[test]
+    fn a_reply_about_a_tab_hides_a_lowercase_password_only_in_hosts() {
+        let known = Tabs::default().known("t1", &["Hunter22".to_owned()]);
+        let known = known.unwrap();
+        for (text, shown) in [
+            (
+                "at http://hunter22.test:12/hunter22?q=Hunter22 now",
+                "at http://[secret].test:12/hunter22?q=[secret] now",
+            ),
+            (
+                r#"{"to":"http:\/\/a.hunter22.test\/x"}"#,
+                r#"{"to":"http:\/\/a.[secret].test\/x"}"#,
+            ),
+            (
+                "/go?to=http%3A%2F%2Fhunter22.test%2Fhunter22",
+                "/go?to=http%3A%2F%2F[secret].test%2Fhunter22",
+            ),
+            ("hunter22 //hunter22 ://", "hunter22 //hunter22 ://"),
+        ] {
+            let mut s = text.to_owned();
+            known.str(&mut s);
+            assert_eq!(s, shown);
+        }
+    }
+
+    #[test]
+    fn a_page_hides_a_password_in_its_address_and_title() {
+        for (password, page, shown) in [
+            (
+                "Hunter22",
+                ["http://a.test/?q=Hunter22", "T Hunter22"],
+                ["http://a.test/?q=[secret]", "T [secret]"],
+            ),
+            // A page without a title: the browser shows its address.
+            (
+                "Hunter22",
+                ["http://hunter22.test/x", "hunter22.test/x"],
+                ["http://[secret].test/x", "[secret].test/x"],
+            ),
+            (
+                "Password1",
+                ["http://a.test/password", "Forgot Password"],
+                ["http://a.test/password", "Forgot Password"],
+            ),
+            (
+                "Password",
+                ["http://a.test/", "Your password"],
+                ["http://a.test/", "Your password"],
+            ),
+            (
+                "12",
+                ["http://a.test/?n=12", "12 items"],
+                ["http://a.test/?n=[secret]", "12 items"],
+            ),
+            ("12", ["about:blank", "12"], ["about:blank", "[secret]"]),
+        ] {
+            let [mut url, mut title] = page.map(str::to_owned);
+            hide_page(&[password.to_owned()], None, &mut url, &mut title);
+            assert_eq!([&*url, &*title], shown);
+        }
+        // A workflow's secret that holds one is hidden whole.
+        let secret = redactor(&["Hunter22-key"]);
+        let mut url = "http://hunter22-key.test/Hunter22".to_owned();
+        let mut title = "Hunter22-key, Hunter22".to_owned();
+        hide_page(&["Hunter22".into()], Some(&*secret), &mut url, &mut title);
+        assert_eq!(url, "http://[secret].test/[secret]");
+        assert_eq!(title, "[secret], [secret]");
     }
 
     /// The engine hides a password before the service sees the text.
