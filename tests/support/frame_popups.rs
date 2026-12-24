@@ -51,7 +51,10 @@ async fn serve() -> u16 {
                          <select style='display:block;margin-top:40px;width:200px;height:40px'>\
                          <option>Small<option>Large</select><script>\
                          const say = (text) => top.postMessage(text, '*');\
+                         let kept;\
+                         onmousedown = (e) => setTimeout(() => kept = e.defaultPrevented);\
                          onclick = (e) => setTimeout(() => {\
+                             if (e.target.localName === 'select') return say(kept ? 'menu kept' : 'menu free');\
                              if (e.target.localName === 'input') return say(e.defaultPrevented ? 'kept' : 'free');\
                              if (e.target.localName !== 'button') return say('beside');\
                              say('holds');\
@@ -240,28 +243,19 @@ pub async fn a_menu_pressed_in_a_busy_frame_opens_later<C: Context>(context: &C)
         at: [128.0, 118.0],
         count: 1,
     };
-    let menu = [128.0, 198.0];
-    loop {
-        context.drive(&tab, &hold).await.unwrap();
-        while title().await != "holds" {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the frame is not busy"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let opened = click(context, &tab, menu).await;
-        while title().await == "holds" {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            assert!(std::time::Instant::now() < deadline, "the frame stays busy");
-        }
-        // A menu it answered means that the press came after the hold.
-        if opened.is_none() {
-            break;
-        }
+    context.drive(&tab, &hold).await.unwrap();
+    while title().await != "holds" {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the frame is not busy"
+        );
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let menu = [128.0, 198.0];
+    // An engine may answer the menu once the frame is free, or give up on it.
+    click(context, &tab, menu).await;
+    got(context, &tab, "Got menu kept").await;
     let opened = click(context, &tab, menu).await;
     assert!(matches!(opened, Some(Popup::Select { .. })), "{opened:?}");
 }

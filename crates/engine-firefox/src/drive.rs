@@ -239,7 +239,7 @@ impl FirefoxContext {
             });
         }
         let sent = self.page(context, |page| page.sent)?;
-        let _disarm = Disarm(self, context);
+        let _disarm = popups.then(|| Disarm(self, context));
         let driven = self
             .unless_dialog(context, self.send_input(context, input, popups))
             .await;
@@ -653,7 +653,9 @@ impl FirefoxContext {
             if let Some(at) = frame
                 && armed.len() < MAX_FRAME_DEPTH
             {
-                let frame = tokio::time::timeout_at(deadline, self.armed_frame(&document)).await;
+                // Not until `deadline`: the press goes to that frame, so it is
+                // sent an arming even when no time is left to wait for one.
+                let frame = tokio::time::timeout(ARMED_WITHIN, self.armed_frame(&document)).await;
                 next = frame.ok().flatten().map(|frame| (frame, place.inner(at)));
             }
         }
