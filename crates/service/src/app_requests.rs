@@ -167,7 +167,7 @@ impl Broker {
             return;
         }
         let notice = (tab.clone(), activity, outcome);
-        // A page can try again and again: the agent hears of a refusal once.
+        // A page can try again and again: one notice waits for the agent.
         let repeated = matches!(outcome, FileOutcome::NoApp | FileOutcome::Refused)
             && state.notices.contains(&notice);
         if !repeated {
