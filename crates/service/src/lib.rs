@@ -6123,7 +6123,7 @@ impl Service {
 
     /// Whether a reply on this access hides what a tab's password fields held.
     /// Not from the person's app: its window shows the pages as they are.
-    fn hides_passwords(ws: &WorkspaceEntry<Ctx<E::Context>>, access: &Access) -> bool {
+    fn hides_passwords(ws: &WorkspaceEntry<Ctx<DynContext>>, access: &Access) -> bool {
         !ws.show_revealed_passwords && *access != Access::Host
     }
 
