@@ -2091,7 +2091,7 @@ pub trait Context: Send + Sync + 'static {
     /// Caps how many of the context's tabs are loaded at once (`None`: no
     /// cap). Opening a tab, or loading an unloaded one again, past the cap
     /// first unloads the tabs no call is using, least recently used first,
-    /// as [`Context::unload_idle`] does; when every loaded tab is in use it
+    /// as [`Context::unload_idle`] does; when every loaded tab stays in use it
     /// fails with [`EngineError::OverBudget`]. Lowering the cap unloads
     /// nothing until the next load.
     fn set_max_loaded_tabs(&self, max: Option<usize>) -> Result<()> {
@@ -2314,6 +2314,15 @@ pub trait Context: Send + Sync + 'static {
     fn forget_refs(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
         let _ = tab;
         async { Err(EngineError::Unsupported(Capability::Takeover)) }
+    }
+
+    /// Whether the tab is still there, once a close of it that is under way
+    /// settled: [`EngineError::UnknownTab`] if not. A call that failed asks, to
+    /// tell a closed tab from another fault. An engine that cannot say answers
+    /// [`EngineError::Unsupported`].
+    fn still_open(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
+        let _ = tab;
+        async { Err(EngineError::Unsupported(Capability::Open)) }
     }
 
     /// Body of a finished response, at most `max_bytes` of it.

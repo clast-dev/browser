@@ -4307,6 +4307,10 @@ impl Service {
                 }
                 None => executing.await,
             };
+            let result = match (result, &journaled) {
+                (Err(e), Some(tab)) => Err(cut_short(&*context, tab, epoch, e).await),
+                (result, _) => result,
+            };
             if let Some(tab) = &journaled {
                 dispatched.note_passwords(&*context, tab).await;
             }
@@ -9502,6 +9506,35 @@ async fn take_tab<C: Context>(
     let taken_over = clast_browser_protocol::HumanRequestEnd::TakenOver;
     events.human.end(&client, taken_over, |e| events.send(e));
     Ok(())
+}
+
+/// The error `e` of a call on `tab`, or that the tab closed meanwhile: what the
+/// engine says of a page that goes away does not tell that from a fault.
+async fn cut_short<C: Context>(ws: &C, tab: &TabId, epoch: u32, e: ErrorBody) -> ErrorBody {
+    let can_be = matches!(
+        e.code,
+        ErrorCode::UnknownTab
+            | ErrorCode::Engine
+            | ErrorCode::Timeout
+            | ErrorCode::StaleRef
+            | ErrorCode::Interrupted
+            | ErrorCode::NotInteractable
+            | ErrorCode::NavigationFailed
+    );
+    if !can_be {
+        return e;
+    }
+    match ws.still_open(tab).await {
+        Err(EngineError::UnknownTab(_)) => {
+            error(EngineError::UnknownTab(client_tab(tab.0.clone(), epoch)))
+        }
+        // Refused while a close was under way, which then failed.
+        Ok(()) if e.code == ErrorCode::UnknownTab => err(
+            ErrorCode::Busy,
+            "the tab was closing and is still open; try again",
+        ),
+        _ => e,
+    }
 }
 
 /// Ends the lease on `client`: the tab's refs go stale first, so no client

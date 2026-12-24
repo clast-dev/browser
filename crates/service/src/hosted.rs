@@ -139,6 +139,7 @@ impl<C: Context> Context for Ctx<C> {
         live_selector_count(tab: &TabId, selector: &str, origin: &str) -> Option<u32>;
         hold_live_tab(tab: &TabId) -> Option<Box<dyn Send>>;
         forget_refs(tab: &TabId) -> ();
+        still_open(tab: &TabId) -> ();
         response_body(tab: &TabId, request: &str, max_bytes: usize) -> ResponseBody;
         request_details(tab: &TabId, request: &str) -> RequestDetails;
         traffic_point(tab: &TabId) -> TrafficPoint;
