@@ -2118,6 +2118,15 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
             ErrorCode::Forbidden
         );
         assert_eq!(
+            code(agent.inspect().accessibility(&other).await),
+            ErrorCode::Forbidden
+        );
+        // Allowed on the shared tab, and this engine has no such check.
+        assert_eq!(
+            code(agent.inspect().accessibility(&tab).await),
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
             code(agent.navigate(&other, "http://fixture.test/private").await),
             ErrorCode::Forbidden
         );

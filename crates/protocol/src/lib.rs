@@ -13,11 +13,16 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+mod accessibility;
 mod capability;
 pub mod settings;
 mod site_brief;
 mod test_setup;
 pub mod v4;
+pub use accessibility::{
+    AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
+    AccessibilitySkipReason, MAX_ACCESSIBILITY_ITEMS,
+};
 pub use capability::Capability;
 pub use site_brief::*;
 pub use test_setup::{
@@ -1954,6 +1959,12 @@ pub enum Op {
         tab: String,
         #[serde(flatten)]
         scope: SnapshotScope,
+    },
+    /// Checks the page and its frames for elements without an accessible
+    /// name; reads only. Its refs work like a snapshot's. Chromium only:
+    /// other engines answer [`ErrorCode::Unsupported`].
+    CheckAccessibility {
+        tab: String,
     },
     /// The HTML of one element and the selectors that find it; reads only.
     /// A selector names the first match in the document, or else in an open
@@ -4820,6 +4831,7 @@ pub enum Reply {
     TestSetup(TestSetup),
     SiteBrief(Box<SiteBrief>),
     Inspected(Box<Inspected>),
+    Accessibility(Box<AccessibilityReport>),
     Trace(TraceSummary),
     Recording(Recording),
     Usage(Usage),
