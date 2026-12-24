@@ -38,6 +38,13 @@ async fn a_command_whose_reader_left_does_its_work_and_keeps_its_exit_code() {
     let mut unknown = browser.cli(&["snapshot", "no-such-tab"]);
     let status = unknown.stdout(closed()).stderr(closed()).status().await;
     assert_eq!(status.unwrap().code(), Some(1));
+    // It says on standard error where it runs.
+    #[cfg(target_os = "linux")]
+    {
+        let full = std::fs::File::options().write(true).open("/dev/full");
+        let status = browser.cli(&["tabs"]).stderr(full.unwrap()).status().await;
+        assert_eq!(status.unwrap().code(), Some(1));
+    }
     browser.stop().await;
 }
 

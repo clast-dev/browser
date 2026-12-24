@@ -40,9 +40,13 @@ pub(crate) fn write(text: &str) {
     }
 }
 
-/// Writes to standard error, whose own failure has nowhere to go.
+/// Writes to standard error. A failure has nowhere to show but the exit code.
 pub(crate) fn write_error(text: &str) {
-    let _ = std::io::stderr().write_all(text.as_bytes());
+    if let Err(e) = std::io::stderr().write_all(text.as_bytes())
+        && e.kind() != ErrorKind::BrokenPipe
+    {
+        FAILED.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Keep the serialized values intact while escaping terminal controls that
