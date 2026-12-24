@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
 use clast_browser_engine::{DriveInput, Driven, EngineError, Result, TabId, popup};
-use futures_util::FutureExt as _;
+use futures_util::future::ready;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt as _, StreamExt as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -20,6 +22,10 @@ const QUICK_FAILURE: Duration = Duration::from_millis(500);
 /// How long an input or a dialog's report waits for a document that is not
 /// the tab's own, or that may not answer.
 const FRAME_WITHIN: Duration = Duration::from_millis(250);
+/// How long the documents get to say which of them holds the focus. A busy
+/// machine or frame can take longer than [`FRAME_WITHIN`], and what is pasted
+/// or copied then would miss the frame it belongs to.
+const FOCUS_WITHIN: Duration = Duration::from_secs(2);
 /// How long each frame a key goes to gets to be armed for it, and then how
 /// long the document armed for any input gets to see it and to hand over the
 /// popup it kept closed. A loaded machine can take longer than
@@ -173,9 +179,10 @@ pub(crate) const UNSWALLOW: &str = "(() => {
     for (const type of ['click', 'drop']) removeEventListener(type, clastSwallow, true);
 })()";
 
-/// Whether the focus is in this document or a frame this sandbox reaches.
+/// Whether the focus is in this document or a frame this sandbox reaches. Such
+/// a frame leaves the answer to the document around it, so only one says yes.
 const HOLDS_FOCUS: &str = "(() => {
-    if (!document.hasFocus()) return false;
+    if (!document.hasFocus() || window.frameElement) return false;
     let focus = document.activeElement;
     for (;;) {
         const inner = focus?.shadowRoot?.activeElement ?? focus?.contentDocument?.activeElement;
@@ -589,16 +596,16 @@ impl FirefoxContext {
     }
 
     /// The browsing context the focus is in: the tab's, or that of a
-    /// cross-origin frame its sandbox does not reach.
+    /// cross-origin frame its sandbox does not reach. All are asked at once, so
+    /// a busy one without the focus holds up nothing.
     async fn focused(&self, context: &str) -> String {
-        for candidate in self.documents(context) {
-            let holds = self.read(&candidate, HOLDS_FOCUS);
-            let holds = tokio::time::timeout(FRAME_WITHIN, holds).await;
-            if matches!(holds, Ok(Ok(true))) {
-                return candidate;
-            }
-        }
-        context.to_owned()
+        let asked = self.documents(context).into_iter().map(|document| async {
+            let holds = self.read(&document, HOLDS_FOCUS).await;
+            matches!(holds, Ok(true)).then_some(document)
+        });
+        let mut answers = asked.collect::<FuturesUnordered<_>>().filter_map(ready);
+        let holder = tokio::time::timeout(FOCUS_WITHIN, answers.next()).await;
+        holder.ok().flatten().unwrap_or_else(|| context.to_owned())
     }
 
     async fn traverse(&self, context: &str, delta: i64) -> Result<()> {
