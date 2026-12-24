@@ -3038,9 +3038,11 @@ impl Service {
             else {
                 return Ok(());
             };
-            send(&mut write, &response).await?;
             if let Some(unheard) = unheard {
+                local::write_taken(&mut write, &json_line(&response)?).await?;
                 unheard.disarm();
+            } else {
+                send(&mut write, &response).await?;
             }
         }
         Ok(())
@@ -9341,10 +9343,14 @@ fn take_line(buf: &mut Vec<u8>, scanned: &mut usize) -> Option<Vec<u8>> {
     Some(std::mem::replace(buf, rest))
 }
 
-async fn send(write: &mut WriteHalf, msg: &ServerMessage) -> std::io::Result<()> {
+fn json_line(msg: &ServerMessage) -> std::io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    write.write_all(&line).await
+    Ok(line)
+}
+
+async fn send(write: &mut WriteHalf, msg: &ServerMessage) -> std::io::Result<()> {
+    write.write_all(&json_line(msg)?).await
 }
 
 /// Frames a second of a watch when `view.watch_fps` cannot be read.

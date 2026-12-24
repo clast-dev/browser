@@ -181,6 +181,64 @@ async fn protocol_4_ends_a_workspace_whose_reply_was_never_written() {
     env.assert_one_place_frees().await;
 }
 
+/// #747: a pipe takes a write whole and sends it when there is room. The reply
+/// to the workspace request is the one that waits here.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_reply_still_in_the_pipe_at_the_hang_up_was_not_written() {
+    // What the pipe holds, and what the client's `BufReader` has it read ahead.
+    const ROOM: usize = (64 << 10) + (8 << 10);
+    // Less than the reply to a workspace request.
+    const LEFT: usize = 100;
+
+    for protocol in [PROTOCOL_VERSION, v4::PROTOCOL_VERSION] {
+        let mut env = start().await;
+        let big = env.owner.create_workspace_on(private()).await.unwrap();
+        let mut agent = Client::connect(&env.socket, &big.token).await.unwrap();
+        let mut reader = env.wire(protocol).await;
+        let list = request(
+            1,
+            Op::ListSessionTabs {
+                session: big.workspace,
+            },
+        );
+        let mut size = async || {
+            let mut line = String::new();
+            reader.get_mut().write_all(&list).await.unwrap();
+            reader.read_line(&mut line).await.unwrap();
+            line.len()
+        };
+        let mut open = async |more: usize| {
+            let url = format!("http://localhost/{}", "a".repeat(more));
+            agent.open_tab(Some(&url)).await.unwrap();
+        };
+        open(0).await;
+        let one = size().await;
+        open(0).await;
+        let two = size().await;
+        open(ROOM - LEFT - two - (two - one)).await;
+        assert_eq!(size().await, ROOM - LEFT);
+
+        let mut wire = env.wire(protocol).await;
+        wire.get_mut().write_all(&list).await.unwrap();
+        let made = request(2, create(None));
+        wire.get_mut().write_all(&made).await.unwrap();
+        let started = Instant::now();
+        while env.sessions().await.len() < 2 {
+            assert!(started.elapsed() < SOON);
+        }
+        // The service shares this test's one thread, so it goes on to the
+        // reply while it answers these.
+        for _ in 0..50 {
+            env.sessions().await;
+        }
+        env.limit(2);
+        env.assert_full().await;
+        drop(wire);
+        env.assert_one_place_frees().await;
+    }
+}
+
 #[tokio::test]
 async fn protocol_4_keeps_a_keyed_workspace_whose_reply_was_never_written() {
     let mut env = start().await;
