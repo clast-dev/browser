@@ -918,7 +918,8 @@ async fn a_frame_of_another_origin_in_a_shadow_root_takes_edits_and_double_click
     let context = firefox.create_context().await.unwrap();
     let page = "data:text/html,<body style='margin:0'><div id=h></div><script>\
         h.attachShadow({mode:'open'}).innerHTML=\"<iframe style='border:0' \
-        src='data:text/html,<body style=margin:0><input style=width:200px;height:30px>'>\"</script>";
+        src='data:text/html,<body style=margin:0><input style=width:200px;height:30px>\
+        <script>oncopy=()=>setTimeout(()=>{for(const t=Date.now()+700;Date.now()<t;);})<\\/script>'>\"</script>";
     let tab = context.open_tab(Some(page)).await.unwrap();
     press(&context, &tab, [20.0, 15.0], 1).await;
     send(&context, &tab, DriveInput::Paste("framed".into())).await;
@@ -930,6 +931,10 @@ async fn a_frame_of_another_origin_in_a_shadow_root_takes_edits_and_double_click
     send(&context, &tab, DriveInput::Text("one two".into())).await;
     press(&context, &tab, [12.0, 15.0], 1).await;
     press(&context, &tab, [12.0, 15.0], 2).await;
+    let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
+    assert_eq!(copied, Driven::Text("one".into()));
+
+    // Also while the frame, busy after each copy, takes long to answer.
     let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
     assert_eq!(copied, Driven::Text("one".into()));
 }
