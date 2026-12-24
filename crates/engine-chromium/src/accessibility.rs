@@ -232,7 +232,7 @@ impl Shared {
         let revision = tab.revision.get();
         let (documents, gone) =
             tokio::join!(self.documents(&tab, false), self.gone_documents(&tab));
-        let (documents, frames) = documents?;
+        let (documents, frames, _) = documents?;
         let Read {
             mut applied,
             mut skipped,

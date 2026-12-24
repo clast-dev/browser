@@ -1255,8 +1255,10 @@ not reach another origin's frame.
 
 - A snapshot whose `root` is in a frame says so on its first line:
   `- button "Pay" [in frame=https://pay.example] [ref=e8]`.
-- If a script moves the focus out of the frame, text and keys still to come
-  are not sent, and the call answers `not_interactable`.
+- If a script moves the focus out of the element's document, also into a frame
+  below it, text and keys still to come are not sent, and the call answers
+  `not_interactable`. A key already down is still released. This holds for an
+  element of the page itself, too.
 - `pointer`, element screenshots and clips do not take a ref in a frame and
   answer `not_interactable`. An overlay reports its item as missing.
 - Saved workflows find the page's own elements only, and a step recorded in a
