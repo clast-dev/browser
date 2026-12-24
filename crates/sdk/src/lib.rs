@@ -490,6 +490,9 @@ pub struct TabInfo {
     pub revision: u64,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    /// The page crashed and the tab has loaded none since: calls that need it
+    /// fail with [`ErrorCode::PageCrashed`]. Navigate or reload the tab.
+    pub crashed: bool,
 }
 
 /// PNG bytes and the tab-local page revision they show.
@@ -542,6 +545,8 @@ pub struct TabSummary {
     /// The tab whose page opened this one, by a link or `window.open`;
     /// `None` for a tab a client opened.
     pub opener: Option<Tab>,
+    /// As [`TabInfo::crashed`].
+    pub crashed: bool,
 }
 
 /// Which requests `Inspector::network` returns; the default is all of them.
@@ -1043,12 +1048,14 @@ impl Client {
                 revision,
                 can_go_back,
                 can_go_forward,
+                crashed,
             } => Ok(TabInfo {
                 url,
                 title,
                 revision,
                 can_go_back,
                 can_go_forward,
+                crashed,
             }),
             other => Err(unexpected(other)),
         }
@@ -1094,6 +1101,7 @@ impl Client {
                     notes_claimed_by: t.notes_claimed_by,
                     agent: t.agent,
                     opener: t.opener.map(Tab),
+                    crashed: t.crashed,
                 })
                 .collect()),
             other => Err(unexpected(other)),

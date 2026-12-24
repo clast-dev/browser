@@ -1962,6 +1962,9 @@ impl Session {
                             if let Some(incarnation) = &t.incarnation {
                                 state.push_str(&format!("\nincarnation: {incarnation}"));
                             }
+                            if t.crashed {
+                                state.push_str(CRASHED);
+                            }
                             state
                         })
                         .collect::<Vec<_>>()
@@ -2277,6 +2280,9 @@ impl Session {
     }
 }
 
+/// Ends the state of a tab whose page crashed.
+const CRASHED: &str = "\nthe page crashed: navigate the tab to load a page";
+
 /// The state line after an action: tab, URL and title. The action already
 /// succeeded, so a failed lookup is reported in the text, not as an error
 /// that would invite the agent to repeat the action. A lost connection sets
@@ -2284,10 +2290,11 @@ impl Session {
 async fn state(c: &mut Client, tab: &Tab, broken: &mut bool) -> String {
     match c.tab_info(tab).await {
         Ok(info) => format!(
-            "tab {} at {}\ntitle: {}",
+            "tab {} at {}\ntitle: {}{}",
             tab.0,
             info.url,
-            info.title.marked()
+            info.title.marked(),
+            if info.crashed { CRASHED } else { "" }
         ),
         Err(e) => {
             *broken |= e.code().is_none();
@@ -2801,7 +2808,7 @@ fn tools() -> Value {
         { "name": "answer_dialog", "description": "Accept or dismiss the tab's open JavaScript dialog; text answers a prompt. While one is open, changes answer dialog_open.", "inputSchema": schema(json!({ "tab": tab, "accept": { "type": "boolean" }, "text": string }), &["tab", "accept"]) },
         { "name": "screenshot", "description": "PNG of viewport, full page or element. save returns a path. Element shots can carry a pointer observation.", "inputSchema": tab_ref(json!({ "full_page": { "type": "boolean" }, "save": { "type": "boolean" } }), &["tab"]) },
         { "name": "compare_screenshots", "description": "Compare local PNGs by pixel. See browser_help captures.", "inputSchema": schema(json!({ "before": string, "after": string }), &["before", "after"]) },
-        { "name": "tabs", "description": "This session's tabs with URL and title.", "inputSchema": schema(json!({}), &[]) },
+        { "name": "tabs", "description": "This session's tabs with URL and title, and which of their pages crashed.", "inputSchema": schema(json!({}), &[]) },
         {
             "name": "set_viewport",
             "description": "Set a tab's CSS size and pixel ratio: viewport is a preset, WxH[@ratio] or reset. See browser_help viewport.",

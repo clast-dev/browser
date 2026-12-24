@@ -8,6 +8,9 @@
 
 #[path = "acceptance/clip.rs"]
 mod clip;
+#[cfg(unix)]
+#[path = "acceptance/crash.rs"]
+mod crash;
 #[path = "acceptance/frames.rs"]
 mod frames;
 #[path = "acceptance/passwords.rs"]
