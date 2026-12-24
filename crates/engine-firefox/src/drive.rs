@@ -19,7 +19,7 @@ const QUICK_FAILURE: Duration = Duration::from_millis(500);
 /// How long an input or a dialog's report waits for a document that is not
 /// the tab's own, or that may not answer.
 const FRAME_WITHIN: Duration = Duration::from_millis(250);
-/// How long the frames an input goes to get to be armed for it, and then how
+/// How long each frame an input goes to gets to be armed for it, and then how
 /// long the armed document gets to see it and to hand over the popup it kept
 /// closed. A loaded machine can take longer than [`FRAME_WITHIN`], and a menu
 /// that opens in a frame not armed takes every later press; a [`popup::TAKE`]
@@ -626,7 +626,6 @@ impl FirefoxContext {
         }
         let id = popup::next_id();
         let keys = json!(popup::MENU_KEYS);
-        let deadline = tokio::time::Instant::now() + ARMED_WITHIN;
         let mut next = Some((context.to_owned(), popup::Place::TAB));
         while let Some((document, place)) = next.take() {
             let at = json!(at.map(|at| place.point(at)));
@@ -640,7 +639,7 @@ impl FirefoxContext {
             // that does not answer holds up no input for long.
             let frame = match armed.is_empty() {
                 true => arm.await.ok(),
-                false => tokio::time::timeout_at(deadline, arm)
+                false => tokio::time::timeout(ARMED_WITHIN, arm)
                     .await
                     .ok()
                     .and_then(Result::ok),
