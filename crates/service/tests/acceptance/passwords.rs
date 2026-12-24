@@ -1,10 +1,11 @@
-//! What a page keeps of a password once its field is gone: snapshots, the
-//! journal and saved workflows hide it.
+//! What a page keeps of a password, also once its field is gone: snapshots,
+//! the journal, saved workflows and replies about the tab hide it.
 
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    Client, Condition, SecretValue, SnapshotScope, Step, Target, WorkspaceEngine, WorkspaceOptions,
+    Client, Condition, NetworkFilter, Notice, SecretValue, SnapshotScope, Step, Tab, Target,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -17,7 +18,9 @@ const PASSWORD: &str = "Hunter22";
 /// and to a link's host. Answers the port.
 ///
 /// `/filled` comes with the value in the field; `/framed` has the page in a
-/// frame, which then navigates away and tells the page the value.
+/// frame, which then navigates away and tells the page the value. `/copied`
+/// puts the value in its address, title and console; `/untitled` leaves the
+/// title to the browser, which shows the address.
 async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -32,6 +35,17 @@ async fn serve() -> u16 {
                     "/framed" => "<title>Outer</title><p id=o></p>\
                          <iframe title=Login src=/frame></iframe>\
                          <script>onmessage = (e) => o.textContent = 'Heard ' + e.data;</script>"
+                        .to_owned(),
+                    "/copied" => "<title>Login</title>\
+                         <label>Code <input id=c type=password></label>\
+                         <button onclick=\"const v = c.value; document.title = 'T ' + v;\
+                         history.pushState({}, '', '/extra/' + v + '?q=' + v + '#' + v);\
+                         console.log('log ' + v); a.href = 'http://' + v + '.localhost:' + location.port + '/untitled';\
+                         a.textContent = 'Leave'\">Show</button><a id=a></a>"
+                        .to_owned(),
+                    "/untitled" => "<button>Go on</button><a id=a>Self</a>\
+                         <script>a.href = location.href; console.log('at ' + location.href);\
+                         fetch('/next')</script>"
                         .to_owned(),
                     "/next" => {
                         "<title>Next</title><button>Go on</button><input value=Hunter22-key>"
@@ -68,7 +82,7 @@ async fn serve() -> u16 {
 }
 
 /// The snapshot, once it contains `what`.
-async fn shows(agent: &mut Client, tab: &clast_browser_sdk::Tab, what: &str) -> String {
+async fn shows(agent: &mut Client, tab: &Tab, what: &str) -> String {
     for _ in 0..200 {
         // A navigation meanwhile refuses the read.
         if let Ok(snapshot) = agent.snapshot(tab).await
@@ -313,4 +327,163 @@ async fn a_session_that_shows_revealed_passwords_still_does() {
     shows(&mut agent, &tab, "Go on").await;
     let next = agent.snapshot(&tab).await.unwrap();
     assert_eq!(next.url, format!("http://hunter22.localhost:{port}/next"));
+}
+
+/// Types the password at `/copied` and has the page copy it.
+async fn copied(agent: &mut Client, port: u16) -> Tab {
+    let page = format!("http://a.localhost:{port}/copied");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&tab, &field, PASSWORD).await.unwrap();
+    agent
+        .click(&tab, &ref_of(&text, "button \"Show\""))
+        .await
+        .unwrap();
+    shows(agent, &tab, "\"Leave\"").await;
+    tab
+}
+
+/// Everything the replies about `tab` say of its address, title and console.
+async fn told(agent: &mut Client, tab: &Tab) -> [String; 4] {
+    let info = agent.tab_info(tab).await.unwrap();
+    let listed = agent.list_tabs().await.unwrap();
+    let here = [Step::Assert {
+        that: Condition::Url("localhost".into()),
+    }];
+    let report = agent.automation().workflow(tab, here).await.unwrap();
+    let console = agent.inspect().console(tab, None).await.unwrap();
+    [
+        format!("{} {} {}", info.url, info.title.text, info.title.origin),
+        format!("{listed:?}"),
+        format!("{:?} {:?}", report.url, report.title),
+        format!("{console:?}"),
+    ]
+}
+
+#[tokio::test]
+async fn replies_about_a_tab_hide_a_password_the_page_copied() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let tab = copied(agent, port).await;
+    let origin = format!("http://a.localhost:{port}");
+    let all = told(agent, &tab).await;
+    assert_eq!(
+        all[0],
+        format!("{origin}/extra/[secret]?q=[secret]#[secret] T [secret] {origin}")
+    );
+    for (reply, shown) in all
+        .iter()
+        .zip(["T [secret]", "T [secret]", "T [secret]", "log [secret]"])
+    {
+        assert!(
+            !reply.contains(PASSWORD) && reply.contains(shown),
+            "{reply}"
+        );
+    }
+
+    // The next page's host holds it, in lowercase, and so does the title the
+    // browser gives a page without one.
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    agent
+        .click(&tab, &ref_of(&text, "link \"Leave\""))
+        .await
+        .unwrap();
+    let text = shows(agent, &tab, "link \"Self\"").await;
+    let host = format!("[secret].localhost:{port}");
+    let all = told(agent, &tab).await;
+    assert_eq!(
+        all[0],
+        format!("http://{host}/untitled {host}/untitled http://{host}")
+    );
+    let requests = agent
+        .inspect()
+        .network(&tab, NetworkFilter::default())
+        .await;
+    let requests = requests.unwrap().requests;
+    let fetched = requests.iter().find(|r| r.url.ends_with("/next")).unwrap();
+    let details = agent
+        .inspect()
+        .request_details(&tab, &fetched.id, None)
+        .await
+        .unwrap();
+    let link = Target::Ref(ref_of(&text, "link \"Self\""));
+    let found = agent.inspect().element(&tab, link, None, None).await;
+    let traffic = [
+        format!("{requests:?}"),
+        format!("{details:?}"),
+        found.unwrap().html,
+    ];
+    for reply in all.iter().chain(&traffic) {
+        assert!(!reply.to_lowercase().contains("hunter22"), "{reply}");
+        assert!(reply.contains(&format!("{host}/")), "{reply}");
+    }
+
+    // Calls still use the tab's real address.
+    let real = [Step::Assert {
+        that: Condition::Url("//hunter22.localhost".into()),
+    }];
+    let report = agent.automation().workflow(&tab, real).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    agent.reload(&tab).await.unwrap();
+    agent.back(&tab).await.unwrap();
+}
+
+/// A browser that sleeps lists its tabs without a page, and loads them again.
+#[tokio::test]
+async fn a_tab_of_a_browser_that_slept_still_hides_its_password() {
+    let service = Service::launch(|cmd| {
+        cmd.args(["--unload-idle-after", "1s", "--engine-sleep-after", "1s"]);
+    })
+    .await;
+    let port = serve().await;
+    let agent = &mut service.workspace().await;
+    let tab = copied(agent, port).await;
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    // A page that got input stays loaded.
+    agent
+        .click(&tab, &ref_of(&text, "link \"Leave\""))
+        .await
+        .unwrap();
+    let host = format!("[secret].localhost:{port}/untitled");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !service.browsers().is_empty() {
+        assert!(Instant::now() < deadline, "the idle browser never slept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let asleep = format!("{:?}", agent.list_tabs().await.unwrap());
+    assert!(service.browsers().is_empty(), "the list woke it");
+    assert!(
+        !asleep.contains("hunter22") && asleep.contains(&host),
+        "{asleep}"
+    );
+
+    let next = agent.snapshot(&tab).await.unwrap();
+    let hidden = format!("http://{host}");
+    assert_eq!(next.url, hidden);
+    assert!(
+        matches!(agent.take_notice(), Some(Notice::Reloaded { url, .. }) if url == hidden),
+        "the notice shows it"
+    );
+    assert_eq!(agent.tab_info(&tab).await.unwrap().url, hidden);
+}
+
+#[tokio::test]
+async fn a_session_that_shows_revealed_passwords_shows_them_about_a_tab() {
+    let (service, port) = (Service::start().await, serve().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let options = WorkspaceOptions::new(WorkspaceEngine::Chromium).show_revealed_passwords();
+    let grant = owner.create_workspace_on(options).await.unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = copied(&mut agent, port).await;
+    for reply in told(&mut agent, &tab).await {
+        assert!(
+            reply.contains(PASSWORD) && !reply.contains("[secret]"),
+            "{reply}"
+        );
+    }
 }

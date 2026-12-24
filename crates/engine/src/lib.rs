@@ -800,8 +800,9 @@ pub struct TabStats {
     pub js_heap_total_bytes: Option<u64>,
 }
 
-/// A context's tabs across an engine sleep ([`Context::carry`]).
-#[derive(Debug, Clone, Default)]
+/// A context's tabs across an engine sleep ([`Context::carry`]). It holds
+/// passwords: kept in memory only, and not `Debug`.
+#[derive(Clone, Default)]
 pub struct Carried {
     /// Each tab, with the number its next ref counts on from.
     pub tabs: Vec<(TabId, TabInfo, u64)>,
@@ -813,6 +814,9 @@ pub struct Carried {
     pub setup: Vec<(TabId, test_setup::Setup)>,
     /// Request rules, in place before their tabs load.
     pub request_rules: Vec<(TabId, request_rules::Rules)>,
+    /// What the tabs' password fields held: their addresses and titles can
+    /// still show it.
+    pub passwords: Vec<(TabId, passwords::Passwords)>,
     /// The number the next tab id counts on from.
     pub next_tab: u64,
     /// The context's cookies and site storage, so its logins survive.
@@ -2323,9 +2327,9 @@ pub trait Context: Send + Sync + 'static {
     }
 
     /// The values the tab's password fields held since it opened, for the
-    /// service to hide in what it shows of the tab's traffic and address, and
-    /// in the journal. Empty for an
-    /// engine that does not follow them.
+    /// service to hide in what it shows of the tab's traffic, address, title
+    /// and console, and in the journal. Empty for an engine that does not
+    /// follow them. Never loads a tab.
     fn typed_passwords(&self, tab: &TabId) -> impl Future<Output = Result<Vec<String>>> + Send {
         let _ = tab;
         async { Ok(Vec::new()) }

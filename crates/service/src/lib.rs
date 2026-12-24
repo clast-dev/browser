@@ -3868,11 +3868,21 @@ impl Service {
         if ws.hosted.is_none() && matches!(op, Op::ListTabs | Op::Usage) {
             let b = ws.binding.lock().await;
             if b.context.is_none() {
-                let tabs = b
+                let mut tabs = b
                     .asleep
                     .as_ref()
                     .map(|c| c.tabs.clone())
                     .unwrap_or_default();
+                if matches!(op, Op::ListTabs) && Self::hides_passwords(ws, access) {
+                    let held = b.asleep.iter().flat_map(|c| &c.passwords);
+                    let held: HashMap<_, _> = held.map(|(tab, held)| (tab, held)).collect();
+                    for (tab, info, _) in &mut tabs {
+                        if let Some(held) = held.get(tab) {
+                            let (url, title) = (&mut info.url, &mut info.title);
+                            secrets::hide_page(&held.values(), None, url, title);
+                        }
+                    }
+                }
                 let epoch = b.epoch;
                 drop(b);
                 let reply = match op {
@@ -4008,7 +4018,7 @@ impl Service {
         // The operation itself reloads an unloaded tab (or the description
         // before it does); tell the client that its page state is gone.
         dispatched.reached.store(true, Ordering::Relaxed);
-        let (result, reload) = clast_browser_engine::reporting_reload(async {
+        let (result, mut reload) = clast_browser_engine::reporting_reload(async {
             // Before the change, which can close the tab, and after it, which
             // can be what fills a field.
             let journaled = tab_of(&mut op).map(|tab| TabId(tab.clone()));
@@ -4143,6 +4153,17 @@ impl Service {
                 name,
             });
             mark_tab(ws, tab, grant, marks::Use::Opened);
+        }
+        if let (Some(url), Some(client)) = (&mut reload, &page)
+            && Self::hides_passwords(ws, access)
+            && let Some(tab) = engine_tab(client, epoch)
+        {
+            let known = ws.events.tab_secrets.typed(client);
+            match context.typed_passwords(&TabId(tab)).await {
+                Ok(passwords) => secrets::hide_address(&passwords, known.as_deref(), url),
+                // Closed since: its address says nothing now.
+                Err(_) => reload = None,
+            }
         }
         let reloaded = page
             .zip(reload)
@@ -4396,7 +4417,18 @@ impl Service {
                 truncated: read.truncated,
             })
             .collect();
-        let info = ws.tab_info(&tab).await.ok();
+        let mut info = ws.tab_info(&tab).await.ok();
+        if Self::hides_passwords(entry, access)
+            && let Some(i) = &mut info
+        {
+            match ws.typed_passwords(&tab).await {
+                Ok(passwords) => {
+                    let known = entry.events.tab_secrets.typed(&client);
+                    secrets::hide_page(&passwords, known.as_deref(), &mut i.url, &mut i.title);
+                }
+                Err(_) => info = None,
+            }
+        }
         let evidence = self.capture(entry, ws, epoch, &tab, redactor.clone()).await;
         let report = WorkflowReport {
             passed: ran.passed,
@@ -4482,7 +4514,12 @@ impl Service {
             }
             Op::TabInfo { tab } => {
                 let tab = TabId(tab);
-                let info = ws.tab_info(&tab).await.map_err(fail)?;
+                let mut info = ws.tab_info(&tab).await.map_err(fail)?;
+                // The owner's is the watch window's ([`Self::watch_url`]).
+                if Self::hides_passwords(entry, access) && *access != Access::Owner {
+                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                    secrets::hide_page(&passwords, None, &mut info.url, &mut info.title);
+                }
                 Ok(Reply::TabInfo {
                     title: self.untrusted(&info.url, info.title),
                     url: info.url,
@@ -4493,11 +4530,17 @@ impl Service {
                 })
             }
             Op::ListTabs => {
-                let tabs = ws.list_tabs().await.map_err(fail)?;
-                let mut tabs: Vec<_> = tabs
-                    .into_iter()
-                    .map(|(tab, info)| self.tab_entry(entry, epoch, tab, info))
-                    .collect();
+                let mut tabs = Vec::new();
+                for (tab, mut info) in ws.list_tabs().await.map_err(fail)? {
+                    if Self::hides_passwords(entry, access) {
+                        // One that closed meanwhile is not listed.
+                        let Ok(passwords) = ws.typed_passwords(&tab).await else {
+                            continue;
+                        };
+                        secrets::hide_page(&passwords, None, &mut info.url, &mut info.title);
+                    }
+                    tabs.push(self.tab_entry(entry, epoch, tab, info));
+                }
                 mark_crashed(&**ws, &mut tabs).await;
                 Ok(Reply::Tabs { tabs })
             }
@@ -4797,7 +4840,11 @@ impl Service {
                 // Read before the change, so no error follows a fill that
                 // ran. A fill that saw its document change fails stale, so
                 // this is the readback's origin.
-                let url = ws.tab_info(&tab).await.map_err(fail)?.url;
+                let mut url = ws.tab_info(&tab).await.map_err(fail)?.url;
+                if Self::hides_passwords(entry, access) {
+                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                    secrets::hide_address(&passwords, None, &mut url);
+                }
                 let value = ws.fill(&tab, &r#ref, &text).await.map_err(fail)?;
                 Ok(Reply::Filled {
                     value: self.untrusted(&url, value),
@@ -4817,7 +4864,11 @@ impl Service {
                     .await?;
                 let tab = TabId(tab);
                 // Read before the change, as for a fill.
-                let url = ws.tab_info(&tab).await.map_err(fail)?.url;
+                let mut url = ws.tab_info(&tab).await.map_err(fail)?.url;
+                if Self::hides_passwords(entry, access) {
+                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                    secrets::hide_address(&passwords, None, &mut url);
+                }
                 let selected = ws
                     .select_option(&tab, &r#ref, &option)
                     .await
@@ -5005,7 +5056,9 @@ impl Service {
                 Ok(screenshot_reply(shot))
             }
             Op::Console { tab, min_level } => {
-                let all = ws.console(&TabId(tab)).await.map_err(fail)?;
+                let client = client_tab(tab.clone(), epoch);
+                let tab = TabId(tab);
+                let all = ws.console(&tab).await.map_err(fail)?;
                 let min = min_level.unwrap_or(Level::Debug);
                 let messages = all
                     .entries
@@ -5018,10 +5071,16 @@ impl Service {
                         url: m.url,
                     })
                     .collect();
-                Ok(Reply::Console(ConsoleLog {
+                let mut reply = Reply::Console(ConsoleLog {
                     messages,
                     missed_events: all.missed_events,
-                }))
+                });
+                if Self::hides_passwords(entry, access) {
+                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                    let secrets = &entry.events.tab_secrets;
+                    secrets.hide(&client, &passwords, &mut reply);
+                }
+                Ok(reply)
             }
             Op::Network {
                 tab,
@@ -6321,6 +6380,12 @@ impl Service {
             frozen += tabs.len();
         }
         frozen
+    }
+
+    /// Whether a reply on this access hides what a tab's password fields held.
+    /// Not from the person's app: its window shows the pages as they are.
+    fn hides_passwords(ws: &WorkspaceEntry<Ctx<DynContext>>, access: &Access) -> bool {
+        !ws.show_revealed_passwords && *access != Access::Host
     }
 
     /// One tab as `list_tabs` answers it, before its id gets the epoch.
