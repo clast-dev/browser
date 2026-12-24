@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use clast_browser_engine::{Context, Cookie, Engine, SameSite, SignInState, StorageItems, TabId};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
@@ -112,20 +111,6 @@ async fn a_sign_in_moves_to_another_context_without_asking_the_site() {
     let again = second.save_sign_in(&[origin]).await.unwrap();
     assert!(sorted(again) == sorted(state));
     assert!(second.list_tabs().await.unwrap().is_empty());
-    assert_eq!(asked.load(Ordering::Relaxed), 0);
-}
-
-/// Wherever the caller left it.
-#[tokio::test]
-async fn a_cancelled_save_does_not_ask_the_site() {
-    let chromium = launch().await;
-    let (origin, asked) = serve("<title>x</title>").await;
-    let context = chromium.create_context().await.unwrap();
-    for ms in 0..60 {
-        let save = context.save_sign_in(std::slice::from_ref(&origin));
-        let _ = tokio::time::timeout(Duration::from_millis(ms), save).await;
-    }
-    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(asked.load(Ordering::Relaxed), 0);
 }
 

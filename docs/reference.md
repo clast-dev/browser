@@ -1278,9 +1278,9 @@ workspace as it was when:
 Should the browser crash or fail to take back what it wrote, the workspace may
 hold a part: every later call that uses the browser fails and says to end it.
 
-A client that hangs up while the browser still starts leaves nothing restored;
-after that, the restore goes on without it. Opening a tab or saving waits for a
-restore. A restore itself waits for no other call: while a tab opens or a save
+A client that hangs up before the restore has the browser leaves nothing
+restored; after that, the restore goes on without it. Opening a tab or saving
+waits for a restore. A restore itself waits for no other call: while a tab opens or a save
 runs in the workspace, it answers `busy`. An id that expired, was deleted or
 never existed answers `unknown_signin`.
 

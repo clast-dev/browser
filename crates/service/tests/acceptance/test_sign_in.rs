@@ -34,10 +34,11 @@ async fn login_site() -> String {
                     );
                     page = format!("<script>localStorage.setItem('name', '{NAME}')</script>");
                 } else if request.contains(&format!("sid={SESSION}")) {
-                    page = "<button></button><p id=scripts></p><script>
+                    page = "<button></button><button id=device></button><p id=scripts></p><script>
                         document.querySelector('button').textContent =
-                          'Account of ' + localStorage.getItem('name') +
-                          ' on ' + document.cookie;
+                          'Account of ' + localStorage.getItem('name');
+                        document.querySelector('#device').textContent =
+                          'On ' + document.cookie;
                         document.querySelector('#scripts').textContent =
                           'Scripts see sid: ' + document.cookie.includes('sid=');
                         </script>"
@@ -97,8 +98,8 @@ fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
     found
 }
 
-/// Clicks the button that shows the stored name and a cookie. The journal
-/// keeps the click without either.
+/// Clicks the buttons that show the stored name and a cookie, each alone: one
+/// value hides all of a label. The journal keeps the clicks without either.
 async fn click_account(
     ws: &mut Client,
     tab: &clast_browser_sdk::Tab,
@@ -106,12 +107,12 @@ async fn click_account(
     grant: &WorkspaceGrant,
 ) {
     let shown = ws.snapshot(tab).await.unwrap().content.text;
-    let button = shown.lines().find(|l| l.contains("Account of")).unwrap();
-    assert!(button.contains(NAME) && button.contains(DEVICE), "{shown}");
-    ws.click(tab, &ref_of(&shown, "Account of")).await.unwrap();
+    for label in [format!("Account of {NAME}"), format!("On device={DEVICE}")] {
+        ws.click(tab, &ref_of(&shown, &label)).await.unwrap();
+    }
     let journal = owner.automation().journal_show(&grant.workspace, None);
     let events = format!("{:?}", journal.await.unwrap().0);
-    assert!(events.contains("click"), "{events}");
+    assert_eq!(events.matches("click").count(), 2, "{events}");
     for secret in [SESSION, DEVICE, NAME] {
         assert!(!events.contains(secret), "{events}");
     }
