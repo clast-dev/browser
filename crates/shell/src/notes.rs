@@ -452,6 +452,7 @@ impl NotesFrame {
     /// The next click on the tab's page picks an element.
     pub(crate) fn picking(&self, tab: &Tab) -> bool {
         self.annotations.get(&tab.0).is_some_and(Annotation::armed)
+            && self.picker(tab) != Some(&PickerState::Cancelling)
     }
 
     #[cfg(any(target_os = "macos", test))]

@@ -2,6 +2,12 @@
 //! the editor show, and the worker that serves them, started by the first
 //! Annotate or once the Notes panel shows.
 
+use gpui::{div, prelude::*};
+use gpui_component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+
 use super::*;
 use crate::macos::notes::NotesUi;
 use crate::watched_notes::{self, Command as NotesCommand, Done};
@@ -31,6 +37,35 @@ pub(in crate::macos) struct NotesStart {
     tab: Tab,
     slot: Arc<FrameSlot>,
     commands: mpsc::UnboundedReceiver<NotesCommand>,
+    saving: Vec<oneshot::Receiver<()>>,
+}
+
+/// Words of notes whose watch ended before they were added.
+#[derive(Default)]
+pub(in crate::macos) struct Unfinished {
+    /// Being saved as private drafts, by the watch they come from.
+    saving: Vec<(Arc<FrameSlot>, Lost)>,
+    /// What a new watch waits for before it lists the notes.
+    waits: Vec<oneshot::Receiver<()>>,
+    /// Not saved: shown until the person dismisses them.
+    pub(in crate::macos) lost: Vec<Lost>,
+}
+
+#[derive(Clone)]
+pub(in crate::macos) struct Lost {
+    /// The address of the page they were written on.
+    pub(in crate::macos) page: String,
+    pub(in crate::macos) text: String,
+}
+
+impl Unfinished {
+    /// The watch of `slot` is through: what it did not save is lost.
+    fn ended(&mut self, slot: &Arc<FrameSlot>) {
+        let lost = self
+            .saving
+            .extract_if(.., |(from, _)| Arc::ptr_eq(from, slot));
+        self.lost.extend(lost.map(|(_, lost)| lost));
+    }
 }
 
 impl WatchedNotes {
@@ -54,7 +89,13 @@ impl NotesStart {
         let endpoint = endpoint.clone();
         let (session, tab, commands) = (self.session, self.tab, self.commands);
         tokio::spawn(watched_notes::run(
-            endpoint, session, tab, commands, updates, wrap,
+            endpoint,
+            session,
+            tab,
+            commands,
+            self.saving,
+            updates,
+            wrap,
         ));
     }
 }
@@ -206,7 +247,9 @@ impl Shell {
             return true;
         }
         let (commands, received) = mpsc::unbounded_channel();
+        let saving = std::mem::take(&mut self.unfinished.waits);
         let start = NotesStart {
+            saving,
             session: watch.session.clone(),
             tab: watch.tab.clone(),
             slot: watch.slot.clone(),
@@ -222,10 +265,21 @@ impl Shell {
         update: watched_notes::Update,
         cx: &mut Context<Self>,
     ) {
-        if update.done == Done::NotKept {
-            self.error = update.error;
-            cx.notify();
+        if update.done == Done::Kept {
+            let saving = &mut self.unfinished.saving;
+            saving.retain(|(from, _)| !Arc::ptr_eq(from, slot));
             return;
+        }
+        if update.done == Done::Ended {
+            // Its editor goes with it, if the watch still runs.
+            let watching = self.watching.as_ref();
+            if watching.is_some_and(|watch| Arc::ptr_eq(&watch.slot, slot))
+                && let Some(words) = self.unfinished_note()
+            {
+                self.unfinished.lost.push(words);
+            }
+            self.unfinished.ended(slot);
+            cx.notify();
         }
         let Some(watch) = &mut self.watching else {
             return;
@@ -252,18 +306,92 @@ impl Shell {
         cx.notify();
     }
 
+    /// The words in the watched tab's note editor.
+    fn unfinished_note(&self) -> Option<Lost> {
+        let watch = self.watching.as_ref()?;
+        let editor = watch.notes.ui.editors.get(&watch.tab.0)?;
+        Some(Lost {
+            page: self.watched_url().unwrap_or_default().to_owned(),
+            text: editor.unfinished()?,
+        })
+    }
+
     /// Keeps the words of an unfinished note as a private draft: the watch
     /// that holds them is about to end.
-    pub(super) fn keep_unfinished_note(&self) {
+    pub(in crate::macos) fn keep_unfinished_note(&mut self) {
+        let Some(words) = self.unfinished_note() else {
+            return;
+        };
         let Some(watch) = &self.watching else {
             return;
         };
-        let editor = watch.notes.ui.editors.get(&watch.tab.0);
-        if let Some(text) = editor.and_then(|editor| editor.unfinished())
-            && let Some(commands) = &watch.notes.commands
-        {
-            let _ = commands.send(NotesCommand::Keep(text));
+        let slot = watch.slot.clone();
+        let (saved, wait) = oneshot::channel();
+        let text = words.text.clone();
+        let commands = watch.notes.commands.as_ref();
+        let sent = commands.is_some_and(|commands| {
+            let keep = NotesCommand::Keep { text, saved };
+            commands.send(keep).is_ok()
+        });
+        self.unfinished.saving.push((slot.clone(), words));
+        self.unfinished.waits.push(wait);
+        if !sent {
+            self.unfinished.ended(&slot);
         }
+    }
+
+    /// The words of notes that could not be saved, until dismissed.
+    pub(in crate::macos) fn lost_notes(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.unfinished.lost.is_empty() {
+            return None;
+        }
+        let rows = self
+            .unfinished
+            .lost
+            .iter()
+            .enumerate()
+            .map(|(index, lost)| {
+                let text = lost.text.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "Your note on {} was not saved: {}",
+                        lost.page, lost.text
+                    )))
+                    .child(
+                        Button::new(("copy-lost-note", index))
+                            .small()
+                            .outline()
+                            .label("Copy")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    text.clone(),
+                                ));
+                            }),
+                    )
+                    .child(
+                        Button::new(("dismiss-lost-note", index))
+                            .small()
+                            .ghost()
+                            .label("Dismiss")
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.unfinished.lost.remove(index);
+                                cx.notify();
+                            })),
+                    )
+            });
+        let theme = cx.theme();
+        Some(
+            div()
+                .text_sm()
+                .text_color(theme.danger)
+                .bg(theme.muted)
+                .children(rows.collect::<Vec<_>>()),
+        )
     }
 
     /// Where the pointer in the frame goes while the person annotates.

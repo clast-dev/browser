@@ -366,7 +366,11 @@ impl Shell {
 
     pub(super) fn notes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let notes = self.notes_frame().notes();
-        let active = self.notes_frame().active().map(|entry| {
+        // A watched tab that closed is not the one the notes moved on to.
+        let shown = self.notes_tab();
+        let active = self.notes_frame().active();
+        let active = active.filter(|entry| shown.as_ref() == Some(&entry.tab));
+        let active = active.map(|entry| {
             let title = if entry.title.is_empty() {
                 entry.url.clone()
             } else {

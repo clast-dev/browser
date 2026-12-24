@@ -304,6 +304,7 @@ pub(super) async fn check(
         token: None,
         host_token: None,
     };
+    let owner = endpoint.clone();
     let (session, tab, mut agent) = runtime
         .spawn(async move {
             let mut owner = endpoint.driver().await.unwrap();
@@ -377,7 +378,17 @@ pub(super) async fn check(
         .await
         .unwrap();
     finish_review(cx, window, shell, &view, state, "chromium").await;
-    super::watched_notes::check(cx, window, shell, &view, (&session, &tab), agent, runtime).await;
+    super::watched_notes::check(
+        cx,
+        window,
+        shell,
+        &view,
+        (&session, &tab),
+        agent,
+        owner,
+        runtime,
+    )
+    .await;
     cx.update_entity(shell, |shell, cx| shell.stop_watching(cx));
     wait_for(cx, "the local page to remount", |cx| mounted(cx, window)).await;
     wait_for_next_frame(cx, window).await;

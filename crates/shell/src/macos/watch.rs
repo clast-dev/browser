@@ -48,7 +48,7 @@ use crate::watched_input::Composer;
 // The loop that shows and drives a watched tab is the kit's (#525); the
 // shell keeps its names for what goes in and comes out of it.
 use self::notes::Pointer;
-pub(super) use self::notes::{NotesStart, WatchedNotes};
+pub(super) use self::notes::{NotesStart, Unfinished, WatchedNotes};
 pub(super) use clast_browser_kit::tab_control::sdk::drive_failed;
 use clast_browser_kit::tab_control::sdk::{Driver, Watched};
 use clast_browser_kit::tab_control::{self, CopyDone, Window as _};
@@ -1023,6 +1023,7 @@ impl Shell {
             }
             WatchUpdate::Ended(message) => {
                 self.recording.stop();
+                self.keep_unfinished_note();
                 self.watching = None;
                 popup::dismiss();
                 self.error = Some(message);

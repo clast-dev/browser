@@ -813,6 +813,7 @@ pub struct Shell {
     sessions: SessionsUi,
     /// The headless tab shown live in the page area, if any (#9).
     watching: Option<Watching>,
+    unfinished: watch::Unfinished,
     /// The backstage tab shown live in the page area, if any (#23).
     showing: Option<Showing>,
     /// The offer to save the login the person just used on a tab (#102).
@@ -1049,6 +1050,7 @@ impl Shell {
                 ..SessionsUi::default()
             },
             watching: None,
+            unfinished: watch::Unfinished::default(),
             showing: None,
             save_offer: None,
             fill_offers: Vec::new(),
@@ -1362,6 +1364,7 @@ impl Shell {
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
         if self.personal_tab().is_none() {
+            self.keep_unfinished_note();
             self.watching = None;
             self.watch_view.clear();
         }
@@ -2863,6 +2866,7 @@ impl Render for Shell {
                                 }),
                         )
                     })
+                    .children(self.lost_notes(cx))
                     .when_some(self.notice.clone(), |frame, notice| {
                         frame.child(
                             div()

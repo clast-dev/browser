@@ -4500,6 +4500,12 @@ impl Service {
             } => Some(*request_revision),
             _ => None,
         };
+        // To an agent a draft of the person's is like no note at all.
+        if !access.writes_for_person()
+            && let Some(note) = named_note(&op)
+        {
+            lock(&entry.notes).check_sent(epoch, note)?;
+        }
         match op {
             Op::CreateWorkspace { .. }
             | Op::CreatePrivateWorkspace { .. }
@@ -5630,6 +5636,7 @@ impl Service {
                 TabId(tab),
                 note_ids,
                 outline,
+                access.writes_for_person(),
             )
             .await
             .map_err(Failure::from),
@@ -9714,6 +9721,24 @@ fn note_changed(note: &Note) -> Event {
     }
 }
 
+/// The note a request names.
+fn named_note(op: &Op) -> Option<&str> {
+    match op {
+        Op::NoteEdit { note, .. }
+        | Op::NoteReply { note, .. }
+        | Op::NoteFollowUp { note, .. }
+        | Op::NoteAck { note }
+        | Op::NoteAckAt { note, .. }
+        | Op::NoteAnswer { note, .. }
+        | Op::NoteAnswerAt { note, .. }
+        | Op::NoteResolve { note }
+        | Op::NoteReopen { note }
+        | Op::NoteImage { note, .. }
+        | Op::NoteRoundImage { note, .. } => Some(note),
+        _ => None,
+    }
+}
+
 async fn set_note_markers<C: Context>(
     ws: &C,
     notes: &std::sync::Mutex<notes::Notes>,
@@ -9721,6 +9746,7 @@ async fn set_note_markers<C: Context>(
     tab: TabId,
     mut ids: Vec<String>,
     outline: Option<MarkerOutline>,
+    person: bool,
 ) -> Result<Reply, ErrorBody> {
     if let Some(MarkerOutline::Note { note, .. }) = &outline
         && !ids.contains(note)
@@ -9738,7 +9764,7 @@ async fn set_note_markers<C: Context>(
     let targets: Vec<_> = {
         let mut notes = lock(notes);
         ids.iter()
-            .filter_map(|id| Some((id.clone(), notes.marker(epoch, id, &tab.0)?)))
+            .filter_map(|id| Some((id.clone(), notes.marker(epoch, id, &tab.0, person)?)))
             .collect()
     };
     let picked = match &outline {

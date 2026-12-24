@@ -170,10 +170,7 @@ struct Entry {
 impl Entry {
     fn check_draft_access(&self, host: bool) -> Result<(), ErrorBody> {
         if self.host_draft && !host {
-            return Err(ErrorBody {
-                code: ErrorCode::UnknownNote,
-                message: format!("no note {} in this workspace", self.note.note),
-            });
+            return Err(unknown(&self.note.note));
         }
         Ok(())
     }
@@ -555,12 +552,7 @@ impl Notes {
         self.items
             .iter_mut()
             .find(|e| e.note.note == id)
-            .ok_or_else(|| ErrorBody {
-                code: ErrorCode::UnknownNote,
-                message: format!(
-                    "no note {id} in this workspace: it expired with the browser context, or is another workspace's"
-                ),
-            })
+            .ok_or_else(|| unknown(id))
     }
 
     /// The client tab of a note, for the reload notice of its answer.
@@ -621,9 +613,22 @@ impl Notes {
         })
     }
 
-    pub(crate) fn marker(&mut self, epoch: u32, id: &str, tab: &str) -> Option<Anchor> {
+    /// `person` as `host` for [`Self::list`].
+    pub(crate) fn marker(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        tab: &str,
+        person: bool,
+    ) -> Option<Anchor> {
         let entry = self.entry(epoch, id).ok()?;
+        entry.check_draft_access(person).ok()?;
         (entry.tab == tab).then(|| entry.anchor())
+    }
+
+    /// Fails for a draft of the person's as for a note that does not exist.
+    pub(crate) fn check_sent(&mut self, epoch: u32, id: &str) -> Result<(), ErrorBody> {
+        self.entry(epoch, id)?.check_draft_access(false)
     }
 
     /// Records an answer and its capture, unless the note changed since
@@ -691,6 +696,15 @@ impl Notes {
                 NoteImage::Answer => format!("note {id} has no answer capture"),
             },
         })
+    }
+}
+
+fn unknown(id: &str) -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::UnknownNote,
+        message: format!(
+            "no note {id} in this workspace: it expired with the browser context, or is another workspace's"
+        ),
     }
 }
 

@@ -1,14 +1,14 @@
 //! Annotate on a watched agent tab: the person's keys and clicks go through
 //! the fixture window, the pick happens in the agent's Chromium.
 
-use clast_browser_sdk::{Client, NoteStatus, Tab};
+use clast_browser_sdk::{Client, Endpoint, NoteStatus, Tab};
 use clast_browser_shell::{PickerState, Shell};
 use gpui::{AppContext as _, AsyncApp, Entity};
 use objc2::{MainThreadOnly as _, rc::Retained};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSView};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-use super::recording_clip::{click_button, watched_view};
+use super::recording_clip::{button_frame, click_button, watched_view};
 use super::{
     ShellWindow, capture, capture_note_state, click, field_editor, key, key_event, wait_for,
     wait_for_next_frame,
@@ -42,6 +42,7 @@ pub(super) async fn check(
     view: &NSView,
     (session, tab): (&str, &Tab),
     mut agent: Client,
+    endpoint: Endpoint,
     runtime: &tokio::runtime::Runtime,
 ) {
     let native = view.window().unwrap();
@@ -238,5 +239,33 @@ pub(super) async fn check(
     })
     .await;
     click_button(cx, window, view, "Hide notes").await;
+
+    // The session ends under an unfinished note: its words stay in the window.
+    click_button(cx, window, view, "Annotate").await;
+    wait_for(cx, "a last watched pick", |cx| {
+        (picker(cx) == Some(PickerState::Picking)).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    click_at([0.5, 0.5]);
+    wait_for(cx, "the editor of the last note", |_| editing()).await;
+    key(&native, "w", 13, NSEventModifierFlags::empty());
+    let ended = session.to_owned();
+    runtime
+        .spawn(async move { endpoint.end_session(&ended).await.unwrap() })
+        .await
+        .unwrap();
+    let title = NSString::from_str("Dismiss");
+    let content = native.contentView().unwrap();
+    wait_for(cx, "the window shows the words it could not save", |_| {
+        button_frame(&content, &title)
+    })
+    .await;
+    capture_note_state(cx, &native, "watched-note-not-saved").await;
+    click_button(cx, window, view, "Dismiss").await;
+    wait_for(cx, "dismissing removes them", |_| {
+        button_frame(&content, &title).is_none().then_some(())
+    })
+    .await;
     println!("ok native_watched_chromium_annotate_move_undo_send");
 }
