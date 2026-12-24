@@ -18,6 +18,8 @@ const TOO_LARGE: &str =
     "result or thrown value is too large; the limit is 16384 UTF-16 code units of JSON";
 const BAD_RESULT: &str = "result is not JSON-serializable";
 const PROBE_TIME: Duration = Duration::from_millis(100);
+/// The least time the page gets to say that its script ended.
+const ANSWER_TIME: Duration = Duration::from_millis(500);
 const CLEANUP_TIME: Duration = Duration::from_secs(3);
 const DISCARD_TIME: Duration = Duration::from_secs(5);
 /// How long Chromium gets to report the crash of a stuck page.
@@ -409,6 +411,7 @@ pub(super) async fn free_renderer(
     let cdp = &engine.cdp;
     let session = Some(tab.session.as_str());
     let deadline = Instant::now() + within;
+    let mut asked = false;
     loop {
         // A page that commits another document or shows a dialog is not stuck,
         // and nothing runs in one that crashed.
@@ -430,14 +433,22 @@ pub(super) async fn free_renderer(
             return true;
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || !may() {
+        // Asked once in any case: with a page in an endless loop, this process
+        // can get no time to run for longer than `within`.
+        if (asked && left.is_zero()) || !may() {
             return false;
         }
+        asked = true;
         // Chromium passes this on also during a load, and answers once it
         // has ended the code that runs. It never does while it formats a
         // thrown error whose getter does not return.
         let ended = cdp
-            .call_within(session, "Runtime.terminateExecution", json!({}), left)
+            .call_within(
+                session,
+                "Runtime.terminateExecution",
+                json!({}),
+                left.max(ANSWER_TIME),
+            )
             .await;
         if loading && ended.is_ok() {
             return true;
