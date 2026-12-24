@@ -160,6 +160,10 @@ pub(super) struct Ui {
 }
 
 impl Ui {
+    pub(super) fn status(&self) -> &str {
+        &self.status
+    }
+
     pub(super) fn recording_local(&self) -> bool {
         !self.watched && self.stop.is_some()
     }
@@ -245,9 +249,11 @@ impl Shell {
         let button = Button::new("pick-clip")
             .ghost()
             .size(theme::ui(sidebar::TOOLBAR_BUTTON))
-            .icon(IconName::SquareMousePointer)
+            .icon(IconName::Video)
             .accessibility_label("Pick element to record")
-            .disabled(watch.driving || !self.recording.status.is_empty())
+            .disabled(
+                watch.driving || self.annotating_watched() || !self.recording.status.is_empty(),
+            )
             .on_click(cx.listener(|shell, _, _, cx| {
                 if let Some(watch) = &shell.watching {
                     shell.begin_clip(watch.tab.clone(), Some(watch.session.clone()), None, cx);
