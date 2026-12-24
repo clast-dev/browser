@@ -1038,7 +1038,12 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         None => {
             let joined = match endpoint.ensure_service().await {
                 Ok(_) => join::shell_token(&endpoint, "clast-browser").await?,
-                Err(e @ Error::Binary(_)) => return Err(e.into()),
+                Err(e)
+                    if matches!(e, Error::Binary(_))
+                        || e.code() == Some(clast_browser_sdk::ErrorCode::ServiceOutdated) =>
+                {
+                    return Err(e.into());
+                }
                 Err(_) => None,
             };
             joined.ok_or_else(|| {

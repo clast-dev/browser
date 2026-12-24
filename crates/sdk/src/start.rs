@@ -143,7 +143,7 @@ impl Status {
 }
 
 fn outdated(status: &Status) -> Error {
-    let why = if status.sessions.is_empty() {
+    let why = if status.sessions.is_empty() || status.protocol_min > NEWEST_PROTOCOL {
         "and it is newer than this client; update the client".to_owned()
     } else {
         format!(
