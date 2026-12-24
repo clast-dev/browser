@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
 use clast_browser_engine::{DriveInput, Driven, EngineError, Result, TabId, popup};
+use futures_util::FutureExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -184,6 +185,25 @@ struct Armed {
     late: Option<String>,
 }
 
+/// Disarms what an input leaves armed, once it is over: a frame that has not
+/// answered yet, or every document when a dialog or the caller's deadline cut
+/// the input short. A document that is still busy handles this after what it
+/// was sent before, the input included, so nobody waits for it.
+struct Disarm<'a>(&'a FirefoxContext, &'a str);
+
+impl Drop for Disarm<'_> {
+    fn drop(&mut self) {
+        let Self(tab, context) = self;
+        let armed = tab.set_armed(context, Vec::new());
+        if tokio::runtime::Handle::try_current().is_ok() {
+            for document in armed {
+                // The first poll sends it, ahead of any later input.
+                let _ = tab.read::<Value>(&document, popup::DISARM).now_or_never();
+            }
+        }
+    }
+}
+
 impl FirefoxContext {
     pub(crate) async fn drive_input(
         &self,
@@ -219,17 +239,13 @@ impl FirefoxContext {
             });
         }
         let sent = self.page(context, |page| page.sent)?;
+        let _disarm = Disarm(self, context);
         let driven = self
             .unless_dialog(context, self.send_input(context, input, popups))
             .await;
         let Err(EngineError::DialogOpened(dialog)) = driven else {
             return driven;
         };
-        let armed = self.set_armed(context, Vec::new());
-        for document in armed {
-            let disarm = self.read::<Value>(&document, popup::DISARM);
-            let _ = tokio::time::timeout(FRAME_WITHIN, disarm).await;
-        }
         // The page's own dialog came before the release was sent, so the
         // button is still down.
         if matches!(input, D::Up { .. }) && self.page(context, |page| page.sent)? == sent {
@@ -615,7 +631,7 @@ impl FirefoxContext {
         while let Some((document, place)) = next.take() {
             let at = json!(at.map(|at| place.point(at)));
             let call = format!("({})({id}, {fresh}, {keys}, {at})", popup::ARM);
-            // Noted first, for a dialog that cuts this short.
+            // Noted first, for [`Disarm`].
             let mut documents: Vec<_> = armed.iter().map(|(d, _)| d.clone()).collect();
             documents.push(document.clone());
             self.set_armed(context, documents);
@@ -637,8 +653,8 @@ impl FirefoxContext {
             if let Some(at) = frame
                 && armed.len() < MAX_FRAME_DEPTH
             {
-                let frame = self.armed_frame(&document).await;
-                next = frame.map(|frame| (frame, place.inner(at)));
+                let frame = tokio::time::timeout_at(deadline, self.armed_frame(&document)).await;
+                next = frame.ok().flatten().map(|frame| (frame, place.inner(at)));
             }
         }
         Armed { armed, late }
@@ -681,13 +697,9 @@ impl FirefoxContext {
         let mut opened = None;
         // The input went to the last one, which may handle it only after
         // Firefox answered: a frame of another site has its own process.
-        if let Some(document) = late {
-            // It is armed once it answers again, and then gets the input. This
-            // runs after both, and nobody waits for it: disarmed before the
-            // input, it would open a menu nobody sees.
-            let disarm = self.read::<Value>(&document, popup::DISARM);
-            let _ = tokio::time::timeout(Duration::ZERO, disarm).await;
-        } else if let Some((document, _)) = armed.last() {
+        if late.is_none()
+            && let Some((document, _)) = armed.last()
+        {
             let reached = async {
                 while matches!(self.read(document, popup::SEEN).await, Ok(false)) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -705,7 +717,9 @@ impl FirefoxContext {
                 opened = Some(popup);
             }
         }
-        self.set_armed(context, Vec::new());
+        // [`Disarm`] sees to a late one after the input: disarmed before it, the
+        // frame would open a menu nobody sees.
+        self.set_armed(context, late.into_iter().collect());
         sent?;
         Ok(opened.map_or(Driven::Done, Driven::Popup))
     }

@@ -181,7 +181,7 @@ pub async fn popups_in_frames_are_the_windows_to_show<C: Context>(context: &C) {
     }
 }
 
-/// A frame that answers too late to be armed for an input keeps none of its
+/// A frame that answers only after an input was given up keeps none of its
 /// popups closed for the next one, which may be an agent's.
 pub async fn a_busy_frame_is_not_left_armed<C: Context>(context: &C) {
     let port = serve().await;
@@ -210,10 +210,11 @@ pub async fn a_busy_frame_is_not_left_armed<C: Context>(context: &C) {
         );
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    // The frame has the focus and cannot be armed in time for this key.
+    // The frame has the focus and cannot be armed before this key's caller
+    // gives up, as a host does at its call's deadline.
     let arrow = DriveInput::Key("ArrowDown".parse().unwrap());
     let arrow = context.drive_popups(&tab, &arrow);
-    let _ = tokio::time::timeout(Duration::from_secs(5), arrow).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), arrow).await;
     while title().await != "done" {
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(std::time::Instant::now() < deadline, "the frame stays busy");
@@ -239,20 +240,26 @@ pub async fn a_menu_pressed_in_a_busy_frame_opens_later<C: Context>(context: &C)
         at: [128.0, 118.0],
         count: 1,
     };
-    context.drive(&tab, &hold).await.unwrap();
-    while title().await != "holds" {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the frame is not busy"
-        );
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let menu = [128.0, 198.0];
-    click(context, &tab, menu).await;
-    while title().await == "holds" {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        assert!(std::time::Instant::now() < deadline, "the frame stays busy");
+    loop {
+        context.drive(&tab, &hold).await.unwrap();
+        while title().await != "holds" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the frame is not busy"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let opened = click(context, &tab, menu).await;
+        while title().await == "holds" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(std::time::Instant::now() < deadline, "the frame stays busy");
+        }
+        // A menu it answered means that the press came after the hold.
+        if opened.is_none() {
+            break;
+        }
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let opened = click(context, &tab, menu).await;
