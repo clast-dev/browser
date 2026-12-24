@@ -4,6 +4,7 @@
 //! `socket_activation.rs` stays separate for inherited sockets and real service-manager units.
 
 mod accessibility;
+mod browser_app;
 mod captures;
 mod certificate_hosts;
 mod closed_output;
