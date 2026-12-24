@@ -174,7 +174,7 @@ fn save_using(
                 .open(target)?,
         );
         let complete = copied.as_ref().map_or(source.as_path(), |file| file.path());
-        result = fs::rename(complete, target);
+        result = going().and_then(|()| fs::rename(complete, target));
         if result.is_err() && fs::symlink_metadata(target).is_ok_and(|file| file.len() == 0) {
             fs::remove_file(target)?;
         }

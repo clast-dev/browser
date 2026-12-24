@@ -166,10 +166,16 @@ impl Broker {
         if state.stream.is_none() {
             return;
         }
-        if state.notices.len() == EVENT_BUFFER {
-            state.notices.pop_front();
+        let notice = (tab.clone(), activity, outcome);
+        // A page can try again and again: the agent hears of a refusal once.
+        let repeated = matches!(outcome, FileOutcome::NoApp | FileOutcome::Refused)
+            && state.notices.contains(&notice);
+        if !repeated {
+            if state.notices.len() == EVENT_BUFFER {
+                state.notices.pop_front();
+            }
+            state.notices.push_back(notice);
         }
-        state.notices.push_back((tab.clone(), activity, outcome));
         drop(state);
         events.send(Event::FileActivity {
             tab,
@@ -717,6 +723,24 @@ mod tests {
         drop(first);
         drop(second);
         assert!(events.apps.notice("t1").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_page_that_keeps_trying_leaves_the_agent_one_notice() {
+        let events = Stream::new();
+        let sink = Broker::bind(&events, 0);
+        let tab = TabId("t1".into());
+        for _ in 0..3 {
+            let want = AppWant::Files { multiple: false };
+            assert!(sink.request(&tab, "null".into(), want, &[]).is_none());
+        }
+        assert!(events.apps.notice("t1").is_some());
+        assert!(events.apps.notice("t1").is_none());
+        for _ in 0..2 {
+            sink.report(&tab, FileActivity::Download, FileOutcome::Finished);
+        }
+        assert!(events.apps.notice("t1").is_some());
+        assert!(events.apps.notice("t1").is_some());
     }
 
     #[tokio::test(start_paused = true)]

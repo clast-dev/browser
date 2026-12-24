@@ -360,6 +360,26 @@ async fn chromium_chooses_files_in_an_out_of_process_frame_and_expires_a_downloa
         }
     );
 
+    // The answer for a page that its frame has left must not reach the next.
+    click(&mut agent, &tab, "Pick a file").await;
+    let (id, source, _, _) = request(&mut app).await;
+    assert_eq!(source, tab.0);
+    click(&mut agent, &tab, "Load this page again").await;
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: id,
+            reason: AppRequestEnd::Cancelled
+        }
+    );
+    let late = AppAnswer::Files {
+        paths: vec![path(&selection)],
+    };
+    assert_eq!(
+        app.answer(id, late).await.unwrap_err().code(),
+        Some(ErrorCode::UnknownRequest)
+    );
+
     click(&mut agent, &tab, "Pick opaque file").await;
     let (id, _, origin, want) = request(&mut app).await;
     assert_eq!(origin, "null");

@@ -2091,6 +2091,9 @@ pub fn describe_notice(notice: &Notice) -> String {
                 _ => "file request",
             };
             let outcome = match outcome {
+                FileOutcome::NoApp if activity == "file picker" => {
+                    "was refused because no app was attached; an upload to the file input still works"
+                }
                 FileOutcome::NoApp => "was refused because no app was attached",
                 FileOutcome::Refused => "was refused",
                 FileOutcome::Timeout => "timed out",
