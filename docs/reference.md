@@ -200,10 +200,11 @@ Limits:
 - `--max-loaded-tabs N` caps each workspace at N loaded tabs (no cap by
   default). Opening a tab, or reloading an unloaded one, past the cap first
   unloads the workspace's least recently used tab that no call is using, as
-  idle unloading does. When every loaded tab is in use, the call fails with
-  `over_budget`. `Client::usage` reports loaded and unloaded tabs and the
-  cap. The cap counts tabs, not bytes: an unloaded tab holds no page in the
-  browser, while the memory of a loaded one depends on its page.
+  idle unloading does. When every loaded tab stays in use for half a second,
+  the call fails with `over_budget`. `Client::usage` reports loaded and
+  unloaded tabs and the cap. The cap counts tabs, not bytes: an unloaded tab
+  holds no page in the browser, while the memory of a loaded one depends on
+  its page.
 - The daemon starts without Chromium and answers at once. The first call
   that needs a page starts it; sessions, settings, and a new workspace's
   tabs and usage never do. When Chromium is not installed yet, that call
