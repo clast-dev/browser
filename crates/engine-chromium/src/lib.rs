@@ -747,9 +747,9 @@ mod shared {
         /// that opens a popup and closes before a scan still names it. Never
         /// locked across an await.
         pub(crate) attached: std::sync::Mutex<Option<Vec<Attached>>>,
-        /// The tab being traced, and what each tab there was since the trace
-        /// started held. Never locked across an await.
-        pub(crate) traced: std::sync::Mutex<Option<(TabId, Vec<evidence::Held>)>>,
+        /// What each tab there was since a trace started held, by the traced
+        /// tab's id. Never locked across an await.
+        pub(crate) traced: std::sync::Mutex<HashMap<String, Vec<evidence::Held>>>,
         pub(crate) certificates: Arc<certificates::Certificates>,
     }
 
@@ -1524,7 +1524,7 @@ impl Shared {
     fn tab_closed(&self, tab: &TabId, reason: CloseReason) {
         self.openers_lock().remove(&tab.0);
         // Its trace ends with it.
-        self.traced_lock().take_if(|(id, _)| id == tab);
+        self.traced_lock().remove(&tab.0);
         self.lifecycle.emit(tab, TabLifecycleEvent::Closed(reason));
         self.emit(tab, TabEventKind::Closed);
     }
@@ -1533,7 +1533,7 @@ impl Shared {
         self.openers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn traced_lock(&self) -> std::sync::MutexGuard<'_, Option<(TabId, Vec<evidence::Held>)>> {
+    fn traced_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<evidence::Held>>> {
         self.traced.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -2672,9 +2672,6 @@ impl Shared {
             let held = held(&tab.log);
             attached.push((target.to_owned(), id.clone(), tab.session.clone(), held));
         }
-        if let Some((_, tabs)) = &mut *self.traced_lock() {
-            tabs.push(held(&tab.log));
-        }
         let [report_passwords, watch_passwords, mark_passwords] = password_setup();
         let mut setup = vec![
             ("Page.enable", json!({})),
@@ -3008,8 +3005,8 @@ impl Shared {
         let asked = Instant::now();
         let ended = self.call_any(tab, "Tracing.end", json!({})).await;
         tab.tracing.store(false, Ordering::Relaxed);
-        let traced = self.traced_lock().take();
         ended?;
+        let traced = self.traced_lock().remove(&tab.id.0);
         // A lagged channel may have dropped the completion event; tracing has
         // stopped either way, so a new trace can start after this timeout.
         let stream = tokio::time::timeout(
@@ -3027,7 +3024,7 @@ impl Shared {
         let out = out.to_owned();
         tokio::task::spawn_blocking(move || {
             let (kept, mut summary) = trace::process(&raw).map_err(EngineError::Engine)?;
-            let tabs = traced.into_iter().flat_map(|(_, tabs)| tabs);
+            let tabs = traced.into_iter().flatten();
             let values: std::collections::BTreeSet<_> =
                 tabs.flat_map(|tab| tab.read().values()).collect();
             summary.passwords = values
@@ -5077,6 +5074,9 @@ impl ChromiumContext {
         // Announced under the registry lock: no close can come first.
         let mut registry = self.tabs.lock().await;
         registry.insert(id.0.clone(), Slot::Live(tab.clone()));
+        for tabs in self.traced_lock().values_mut() {
+            tabs.push(held(&tab.log));
+        }
         if let Some((opener, _)) = opener {
             self.openers_lock().insert(id.0.clone(), opener);
         }
@@ -7215,6 +7215,17 @@ impl Context for ChromiumContext {
             .trace_call
             .try_lock()
             .map_err(|_| EngineError::Busy("a trace call is in progress on this tab".into()))?;
+        // Before the trace starts: a tab can close, or this call be dropped,
+        // before the reply. One that runs on this tab keeps its own.
+        let first = !tab.tracing.load(Ordering::Relaxed);
+        if first {
+            let tabs = self.tabs.lock().await;
+            let logs = tabs.values().map(|slot| match slot {
+                Slot::Live(t) => held(&t.log),
+                Slot::Unloaded(p) => held(&p.log),
+            });
+            self.traced_lock().insert(tab.id.0.clone(), logs.collect());
+        }
         // A trace is browser-wide: one that starts after its call was
         // dropped or timed out would block every other trace with no tab
         // marked as tracing. Only a start that succeeded is ended, and its
@@ -7243,6 +7254,9 @@ impl Context for ChromiumContext {
             )
             .await
             .map_err(engine);
+        if first && started.is_err() {
+            self.traced_lock().remove(&tab.id.0);
+        }
         started.map_err(|e| match e {
             // Chromium runs one trace in the whole browser.
             EngineError::Engine(m) if m.contains("already been started") => EngineError::Busy(
@@ -7250,13 +7264,6 @@ impl Context for ChromiumContext {
             ),
             e => e,
         })?;
-        let tabs = self.tabs.lock().await;
-        let logs = tabs.values().map(|slot| match slot {
-            Slot::Live(t) => held(&t.log),
-            Slot::Unloaded(p) => held(&p.log),
-        });
-        *self.traced_lock() = Some((tab.id.clone(), logs.collect()));
-        drop(tabs);
         tab.tracing.store(true, Ordering::Relaxed);
         Ok(())
     }

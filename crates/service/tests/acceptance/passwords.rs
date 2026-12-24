@@ -12,7 +12,8 @@ use clast_browser_sdk::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    Service, agent_session, journaling, journaling_service, opened, pick_result, ref_of, save_all,
+    Service, agent_session, events_until, journaling, journaling_service, opened, pick_result,
+    ref_of, save_all,
 };
 
 const PASSWORD: &str = "Hunter22";
@@ -786,8 +787,12 @@ async fn a_trace_hides_a_password_of_another_tab_of_its_site() {
     (agent.recording().chromium_trace_start(&traced).await).unwrap();
     agent.click(&twin, &work).await.unwrap();
     shows(agent, &twin, "Worked").await;
-    // Its work stays in the trace.
+    // Its work stays in the trace, which a stop on another tab does not end.
     agent.close_tab(&twin).await.unwrap();
+    let other = agent.open_tab(None).await.unwrap();
+    let start = agent.recording().chromium_trace_start(&other).await;
+    assert_eq!(start.unwrap_err().code(), Some(ErrorCode::Busy));
+    (agent.recording().chromium_trace_stop(&other).await).unwrap_err();
     let summary = agent.recording().chromium_trace_stop(&traced).await;
     let shown = format!("{:?}", summary.unwrap());
     assert!(shown.contains("/working?q=[secret]"), "{shown}");
@@ -927,7 +932,8 @@ async fn a_session_that_shows_revealed_passwords_shows_them_in_dialogs_and_notes
 #[tokio::test]
 async fn the_first_page_of_an_opened_tab_hides_its_password() {
     let (service, port) = (Service::start().await, serve().await);
-    let agent = &mut service.workspace().await;
+    let (mut agent, mut events) = service.subscribed().await;
+    let agent = &mut agent;
     let page = format!("http://a.localhost:{port}/telling");
     let tab = agent.open_tab(Some(&page)).await.unwrap();
     for (button, host) in [("Twin", "a"), ("Stranger", "b")] {
@@ -944,8 +950,9 @@ async fn the_first_page_of_an_opened_tab_hides_its_password() {
         let field = ref_of(&text, "textbox \"Code\"");
         agent.fill(&opened, &field, PASSWORD).await.unwrap();
         press(agent, &opened, "Name").await.unwrap();
-        // The title comes from a script in the page too.
-        shows(agent, &opened, "Named").await;
+        // A script in the page tells of the title: events show it as it is.
+        let named = |e: &Event| matches!(e, Event::TitleChanged { tab, title, .. } if *tab == opened.0 && title.text == "T Hunter22");
+        events_until(&mut events, named).await;
         let info = agent.tab_info(&opened).await.unwrap();
         assert_eq!(info.title.text, "T [secret]", "{host}");
         press(agent, &opened, "Go").await.unwrap();
