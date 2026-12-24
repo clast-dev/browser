@@ -7,6 +7,8 @@
 //! The overlay's host element is in the page's DOM: page code can remove it,
 //! which ends the pick at the overlay's next event.
 
+use std::time::Duration;
+
 use clast_browser_engine::{
     Bounds, EngineError, MAX_ANCHOR, Result, TabEventKind, TabId, anchor_expression,
     from_page_json, picker_expression,
@@ -15,11 +17,12 @@ use futures_util::FutureExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::drive::FRAME_WITHIN;
 use crate::{CALL, FirefoxContext, Page, SANDBOX, dom_function, engine, lock};
 
 /// The BiDi channel the overlay reports through.
 pub(crate) const CHANNEL: &str = "clast-pick";
+/// How long a cancel waits for the page to remove the overlay.
+const REMOVED_WITHIN: Duration = Duration::from_millis(250);
 
 /// Called with the pick's id, the shared scripts and the channel. The overlay
 /// prevents a press, so its mouse events never come, which a person's input
@@ -254,7 +257,7 @@ impl FirefoxContext {
         let Some(id) = ended else { return Ok(()) };
         self.changes.notify_one();
         let removed = self.remove_overlay(context, id);
-        let _ = tokio::time::timeout(FRAME_WITHIN, removed).await;
+        let _ = tokio::time::timeout(REMOVED_WITHIN, removed).await;
         Ok(())
     }
 
@@ -335,7 +338,7 @@ mod tests {
 
     /// What Firefox is asked next.
     async fn next(calls: &mut mpsc::UnboundedReceiver<Value>) -> Value {
-        let within = std::time::Duration::from_secs(10);
+        let within = Duration::from_secs(10);
         let call = tokio::time::timeout(within, calls.recv()).await;
         call.expect("a call in time").unwrap()
     }
@@ -412,7 +415,7 @@ mod tests {
         started.unwrap();
         say.send(commit.clone()).unwrap();
         while running() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let ends = context.pick_ends(&tab).unwrap();
         assert!(
