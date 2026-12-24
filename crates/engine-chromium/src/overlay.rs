@@ -182,9 +182,17 @@ impl Shared {
         for marker in markers.iter().filter(|marker| !marker.note.is_empty()) {
             if placed.drawn.contains(&marker.r#ref) {
                 placement.drawn.push(marker.note.clone());
-            } else if placed.hidden.contains(&marker.r#ref)
-                || self.connected_in_frame(tab, &marker.r#ref).await?
-            {
+                continue;
+            }
+            let hidden = placed.hidden.contains(&marker.r#ref) || {
+                let framed = self.connected_in_frame(tab, &marker.r#ref).await;
+                // The page can go meanwhile, which also fails the check.
+                if tab.revision.get() != revision {
+                    return Err(stale());
+                }
+                framed?
+            };
+            if hidden {
                 placement.hidden.push(marker.note.clone());
             }
         }

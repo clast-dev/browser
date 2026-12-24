@@ -2848,8 +2848,9 @@ in a native view and clears them on navigation. See
 [view hosting](view-hosting.md) for geometry limits and compatibility.
 
 Chromium draws the badges in the page, on a [feature overlay](#feature-overlays)
-layer of their own. A watch and Chromium recordings and traces show them.
-Screenshots, note captures included, leave them out. A page script can see
+layer of their own. A watch and Chromium recordings show them. Screenshots,
+note captures included, leave them out: while one is taken, the badges can
+blink in a recording or in the watch of a tab you control. A page script can see
 that an overlay exists but not read it. A note inside a frame counts as
 `hidden`. Chromium sends no `note_anchor_lost`, so set the markers again
 after the page changed. Firefox answers `unsupported`.
