@@ -13,6 +13,8 @@ mod clip;
 #[cfg(unix)]
 #[path = "acceptance/crash.rs"]
 mod crash;
+#[path = "acceptance/device.rs"]
+mod device;
 #[path = "acceptance/file_activity.rs"]
 mod file_activity;
 #[path = "acceptance/frames.rs"]

@@ -148,6 +148,22 @@ async fn emulate_media_is_unsupported_without_an_engine_capability() {
 }
 
 #[tokio::test]
+async fn emulate_device_is_unsupported_without_an_engine_capability() {
+    use clast_browser_sdk::DeviceEmulation;
+
+    within(async {
+        let env = start().await;
+        let client = connect(&env, &env.token).await;
+        let phone = client.emulate_device(&env.tab, Some("phone"), DeviceEmulation::default());
+        assert_eq!(
+            phone.await.unwrap_err().code(),
+            Some(ErrorCode::Unsupported)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn sdk_workspace_overlaps_calls_events_and_binary_screenshots() {
     within(async {
         let env = start().await;

@@ -1,0 +1,38 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Touch</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  button { display: block; width: 240px; height: 60px; margin: 10px; }
+  #list { width: 300px; height: 200px; margin: 10px; overflow: auto; }
+  #list button { height: 1200px; margin: 0; }
+</style>
+<!-- Only a finger works the first button. -->
+<button id="only">Touch only</button>
+<div id="list"><button>Long row</button></div>
+<p id="state"></p>
+<p id="log"></p>
+<p id="agent"></p>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const log = [];
+  let taps = 0;
+  const show = () => {
+    $("state").textContent = `taps ${taps}, list at ${Math.round($("list").scrollTop)}`;
+    $("log").textContent = `events: ${log.join(" ")}.`;
+  };
+  $("only").addEventListener("touchend", () => { taps += 1; show(); });
+  $("list").addEventListener("scroll", show);
+  const names = ["pointerdown", "pointerup", "pointercancel", "touchstart", "touchend", "touchcancel", "click"];
+  for (const name of names) {
+    addEventListener(name, (e) => {
+      log.push(e.pointerType ? `${name}/${e.pointerType}` : name);
+      show();
+    }, true);
+  }
+  const hint = navigator.userAgentData?.mobile ? "mobile hint" : "no mobile hint";
+  $("agent").textContent =
+    `page: ${navigator.userAgent} (${hint}), ${navigator.maxTouchPoints} touch points, ` +
+    `touch events ${"ontouchstart" in window}, ${innerWidth} wide.`;
+  show();
+</script>

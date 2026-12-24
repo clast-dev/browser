@@ -335,10 +335,13 @@ impl Press {
     pub fn of(method: &str, params: &Value) -> Self {
         let opens = asks_for_tab(params) || held_with(params) & SHIFT != 0;
         let (mouse, key) = ("Input.dispatchMouseEvent", "Input.dispatchKeyEvent");
+        let touch = crate::touch::METHOD;
         match params["type"].as_str() {
             Some("mouseReleased") if opens && method == mouse => Self::Opens(mouse),
             Some("keyUp") if opens && method == key && params["key"] == "Enter" => Self::Opens(key),
+            Some("touchEnd") if opens && method == touch => Self::Opens(touch),
             Some("mousePressed") if method == mouse => Self::Begins,
+            Some("touchStart") if method == touch => Self::Begins,
             Some("rawKeyDown" | "keyDown") if method == key => Self::Begins,
             _ => Self::Neither,
         }
@@ -366,14 +369,14 @@ impl Gesture {
         );
         let behind = asks_for_tab(params) && held_with(params) & SHIFT == 0;
         *self = match (method, params["type"].as_str(), *self) {
-            ("Input.dispatchMouseEvent", Some("mousePressed"), _) => {
-                Self::Fresh(Instant::now(), behind)
-            }
+            ("Input.dispatchMouseEvent", Some("mousePressed"), _)
+            | (crate::touch::METHOD, Some("touchStart"), _) => Self::Fresh(Instant::now(), behind),
             ("Input.dispatchKeyEvent", Some("rawKeyDown" | "keyDown"), _) if !modifier => {
                 Self::Fresh(Instant::now(), behind)
             }
             // The keys held then are the click's.
-            ("Input.dispatchMouseEvent", Some("mouseReleased"), Self::Fresh(..)) => {
+            ("Input.dispatchMouseEvent", Some("mouseReleased"), Self::Fresh(..))
+            | (crate::touch::METHOD, Some("touchEnd"), Self::Fresh(..)) => {
                 Self::Fresh(Instant::now(), behind)
             }
             ("Input.dispatchKeyEvent", Some("char" | "keyUp"), Self::Fresh(_, behind))
@@ -381,7 +384,12 @@ impl Gesture {
             {
                 Self::Fresh(Instant::now(), behind)
             }
-            ("Input.dispatchMouseEvent" | "Input.dispatchKeyEvent", _, same) => same,
+            (crate::touch::METHOD, Some("touchCancel"), Self::Fresh(..)) => Self::None,
+            (
+                "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | crate::touch::METHOD,
+                _,
+                same,
+            ) => same,
             // Text, say, for which Chromium allows a popup of its own.
             (_, _, Self::Linked(_)) => Self::None,
             (_, _, same) => same,
@@ -2364,12 +2372,18 @@ pub(crate) mod tests {
             let params = json!({ "type": kind, "modifiers": held });
             ("Input.dispatchKeyEvent", params)
         };
+        let touch = |kind: &str, held: u8| {
+            let at = (kind != "touchEnd").then_some([1., 1.]);
+            (crate::touch::METHOD, crate::touch::event(kind, at, held))
+        };
         let platform = if cfg!(target_os = "macos") {
             META
         } else {
             CONTROL
         };
         for (press, release, behind) in [
+            (touch("touchStart", 0), touch("touchEnd", platform), true),
+            (touch("touchStart", SHIFT), touch("touchEnd", SHIFT), false),
             (
                 mouse("mousePressed", "left", 0),
                 mouse("mouseReleased", "left", 0),
