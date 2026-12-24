@@ -212,6 +212,8 @@ struct Tracked {
     show_late: bool,
     /// Requests under way whose body a rule replaced.
     replaced: request_rules::Replaced,
+    /// The session ended.
+    detached: bool,
 }
 
 /// The page that `session` belongs to: its own session, or that of one of
@@ -466,6 +468,7 @@ impl Cdp {
             bypass_late: false,
             show_late: false,
             replaced: HashMap::new(),
+            detached: false,
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
@@ -516,6 +519,14 @@ pub struct Revision {
 impl Revision {
     pub fn get(&self) -> u64 {
         self.value.load(Ordering::Relaxed)
+    }
+
+    /// Whether the session ended: its page is gone, or another inspector took
+    /// it over.
+    pub fn detached(&self) -> bool {
+        lock(&self.revisions)
+            .get(&self.session)
+            .is_some_and(|page| page.detached)
     }
 
     /// Has the page take what waits in an unloaded tab, in place of its own.
@@ -1124,6 +1135,10 @@ fn read_loop(
                 && session.is_none()
                 && let Some(gone) = params.get("sessionId").and_then(Value::as_str)
             {
+                // First, for a call that this fails may ask at once.
+                if let Some(tracked) = lock(&revisions).get_mut(gone) {
+                    tracked.detached = true;
+                }
                 fail_session(&pending, gone);
             }
             if let Some(session) = &session {
@@ -2232,12 +2247,24 @@ mod tests {
 
     /// #705: a page that closes itself can take its reply with it; its
     /// calls fail when its session detaches, other sessions' calls wait on.
+    /// A call that this wakes finds the session marked as ended.
     #[tokio::test]
     async fn a_detached_session_fails_its_calls_at_once() {
+        struct Asks(Revision, AtomicBool);
+        impl std::task::Wake for Asks {
+            fn wake(self: Arc<Self>) {
+                self.1.store(self.0.detached(), Ordering::Relaxed);
+            }
+        }
         let (cdp, _sent, events) = detached_cdp(Duration::from_secs(30));
+        let tab = cdp.track_revision("S1", "T1", 1, Arc::default());
+        assert!(!tab.detached());
+        let asks = Arc::new(Asks(tab, AtomicBool::default()));
         let mut closing = Box::pin(cdp.call(Some("S1"), "Input.dispatchMouseEvent", json!({})));
         let mut other = Box::pin(cdp.call(Some("S2"), "Runtime.evaluate", json!({})));
-        assert!(futures_poll(&mut closing).is_none());
+        let waker = std::task::Waker::from(asks.clone());
+        let mut woken = std::task::Context::from_waker(&waker);
+        assert!(closing.as_mut().poll(&mut woken).is_pending());
         assert!(futures_poll(&mut other).is_none());
         let detach = json!({
             "method": "Target.detachedFromTarget",
@@ -2253,6 +2280,7 @@ mod tests {
             cdp.revisions.clone(),
             Weak::new(),
         );
+        assert!(asks.1.load(Ordering::Relaxed), "woken before the mark");
         let err = closing.await.unwrap_err();
         assert!(err.detached && !err.timed_out && !err.exited, "{err:?}");
         assert!(err.message.starts_with("Input.dispatchMouseEvent: "));

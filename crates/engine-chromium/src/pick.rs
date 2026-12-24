@@ -89,7 +89,7 @@ impl crate::Shared {
         // Starts and cancels of one tab take turns, so a cancel never lands
         // between the state being published and the overlay being there.
         let _gate = tab.pick_gate.lock().await;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         if lock(&tab).is_some() {
             return Err(EngineError::Busy(
                 "a pick is already running on this tab".into(),

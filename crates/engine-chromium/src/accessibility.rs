@@ -228,7 +228,7 @@ impl Shared {
         tab: &TabId,
     ) -> Result<AccessibilityReport> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let revision = tab.revision.get();
         let (documents, gone) =
             tokio::join!(self.documents(&tab, false), self.gone_documents(&tab));
