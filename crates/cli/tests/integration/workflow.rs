@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 #[path = "../../../../tests/support/processes.rs"]
-mod processes;
+pub(crate) mod processes;
 
 pub(crate) struct Browser {
     daemon: Child,

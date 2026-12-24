@@ -63,6 +63,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 mod activation;
+mod admission;
 mod baselines;
 mod claims;
 pub mod daemon;
@@ -82,6 +83,7 @@ mod lease;
 mod saved;
 mod usage;
 
+pub use admission::{MemoryReading, SessionLimits};
 pub use install::{Installer, Progress};
 mod marks;
 mod notes;
@@ -273,6 +275,8 @@ pub struct Service {
     spaces: spaces::Spaces,
     /// Site sign-in requests to the profile host, and the approvals made.
     signins: signin::Signins,
+    /// The limits on agent sessions, and who waits for a place.
+    admission: Arc<admission::Admission>,
     join_timeout: std::sync::Mutex<Duration>,
     share_code_ttl: std::sync::Mutex<Duration>,
     /// How long a "this time" grant sits unheld, and lasts at most.
@@ -514,8 +518,8 @@ impl Drop for StartupGuard<'_> {
     }
 }
 
-/// Removes a service-hosted workspace whose start did not finish, unless
-/// disarmed once it did.
+/// Removes a workspace no client heard of, one whose start did not finish
+/// or whose request was cancelled before its reply, unless disarmed.
 struct Unstarted(Option<Box<dyn FnOnce() + Send>>);
 
 impl Unstarted {
@@ -1136,6 +1140,7 @@ impl Service {
             profile: profile::Profile::default(),
             spaces,
             signins: signin::Signins::default(),
+            admission: Arc::default(),
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             share_code_ttl: std::sync::Mutex::new(pairing::SHARE_CODE_TTL),
             this_time: std::sync::Mutex::new((pairing::THIS_TIME_IDLE, pairing::THIS_TIME_MAX)),
@@ -1275,6 +1280,7 @@ impl Service {
     /// to go: for a daemon about to delete their profiles. A session ending
     /// meanwhile holds its slot's lock until its browser is gone.
     pub async fn close_browsers(&self) {
+        self.admission.close();
         let slots = {
             let browsers = lock(&self.browsers);
             self.browsers_closed.store(true, Ordering::SeqCst);
@@ -3099,10 +3105,34 @@ impl Service {
         let Ok(Reply::Workspace { token, .. } | Reply::Resumed { token, .. }) = result else {
             return None;
         };
-        match self.grants.read().await.get(&digest(token)) {
+        // Dropped here, a new workspace would keep running, and keep its
+        // place, with nobody who knows its tokens. One made for a session
+        // key stays: its key resumes it, and may have already.
+        let unheard = matches!(result, Ok(Reply::Workspace { .. })).then(|| {
+            let (service, token) = (self.me.clone(), digest(token));
+            Unstarted(Some(Box::new(move || {
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return;
+                };
+                runtime.spawn(async move {
+                    if let Some(service) = service.upgrade()
+                        && let Some(Grant::Workspace(w, _)) =
+                            service.grants.read().await.get(&token)
+                        && w.session.key().is_none()
+                    {
+                        service.begin_end(w);
+                    }
+                });
+            })))
+        });
+        let identity = match self.grants.read().await.get(&digest(token)) {
             Some(Grant::Workspace(w, _)) => Some(self.workspace_identity(w)),
             _ => None,
+        };
+        if let Some(unheard) = unheard {
+            unheard.disarm();
         }
+        identity
     }
 
     /// A reply's identity in `w`, for a call on `tab` (or the tab the reply
@@ -3233,6 +3263,7 @@ impl Service {
                     engine,
                     provenance,
                     session_key,
+                    wait_ms,
                     show_revealed_passwords,
                 },
             ) => {
@@ -3242,6 +3273,7 @@ impl Service {
                     session_key,
                     show_revealed_passwords.unwrap_or_default(),
                     false,
+                    wait_ms,
                 );
                 return (created.await, None);
             }
@@ -3250,6 +3282,7 @@ impl Service {
                 Op::CreatePrivateWorkspace {
                     engine,
                     session_key,
+                    wait_ms,
                 },
             ) => {
                 let created = self.create_keyed_workspace(
@@ -3258,9 +3291,11 @@ impl Service {
                     session_key,
                     false,
                     true,
+                    wait_ms,
                 );
                 return (created.await, None);
             }
+            (Grant::Owner, Op::ListWaiting) => return (Ok(self.waiting_sessions()), None),
             (Grant::Owner, Op::ResumeSession { session_key }) => {
                 let resumed = resume(
                     &mut *self.grants.write().await,
@@ -3535,6 +3570,7 @@ impl Service {
             (
                 Grant::Workspace(..),
                 Op::ListSessions
+                | Op::ListWaiting
                 | Op::ListSessionTabs { .. }
                 | Op::WorkspaceCapabilities { session: Some(_) }
                 | Op::EndSession { .. }
@@ -4376,6 +4412,7 @@ impl Service {
             | Op::Settings
             | Op::Stats
             | Op::ListSessions
+            | Op::ListWaiting
             | Op::ListSessionTabs { .. }
             | Op::WorkspaceCapabilities { .. }
             | Op::Watch { .. }
@@ -6418,7 +6455,7 @@ impl Service {
         engine: Option<WorkspaceEngine>,
         provenance: Option<Provenance>,
     ) -> Result<Reply, ErrorBody> {
-        self.create_keyed_workspace(engine, provenance, None, false, false)
+        self.create_keyed_workspace(engine, provenance, None, false, false, None)
             .await
     }
 
@@ -6429,8 +6466,9 @@ impl Service {
         session_key: Option<String>,
         show_revealed_passwords: bool,
         private_test: bool,
+        wait_ms: Option<u64>,
     ) -> Result<Reply, ErrorBody> {
-        let _active = Active::enter(&self.activity);
+        let wait = admission::session_wait(wait_ms)?;
         if private_test && engine == Some(WorkspaceEngine::Hosted) {
             let refused = "a private test workspace is the service's own, never hosted by an app";
             return Err(err(ErrorCode::BadRequest, refused));
@@ -6438,27 +6476,43 @@ impl Service {
         let key = session_key
             .as_deref()
             .map(|key| private_key(key, private_test.then_some(engine)));
-        // A keyed workspace is looked up and made under one write lock, so
-        // two harness processes with the same key share one session.
-        let mut keyed = None;
-        if let Some(key) = &key {
-            if engine == Some(WorkspaceEngine::Hosted) {
-                let refused =
-                    "a session key names an agent's own workspace, which is not hosted by an app";
-                return Err(err(ErrorCode::BadRequest, refused));
-            }
-            let mut grants = self.grants.write().await;
-            if let Some((reply, startup)) = resume(&mut grants, key, private_test) {
-                drop(grants);
-                started(startup).await?;
-                return Ok(reply);
-            }
-            keyed = Some(grants);
+        if key.is_some() && engine == Some(WorkspaceEngine::Hosted) {
+            let refused =
+                "a session key names an agent's own workspace, which is not hosted by an app";
+            return Err(err(ErrorCode::BadRequest, refused));
         }
         let engine = resolve_workspace_engine(
             engine.or_else(|| self.saved_agent_engine()),
             self.prefer_webkit,
         );
+        let limited = engine != WorkspaceEngine::Hosted && self.admission.limited();
+        let mut place = None;
+        // A keyed workspace is looked up and made under one write lock, so
+        // two harness processes with the same key share one session. The
+        // lock is not held while a request waits for its place, so the
+        // look is repeated once it has one.
+        let (keyed, _active) = loop {
+            let active = Active::enter(&self.activity);
+            let mut keyed = None;
+            if let Some(key) = &key {
+                let mut grants = self.grants.write().await;
+                if let Some((reply, startup)) = resume(&mut grants, key, private_test) {
+                    drop(grants);
+                    drop(place);
+                    started(startup).await?;
+                    return Ok(reply);
+                }
+                keyed = Some(grants);
+            }
+            if !limited || place.is_some() {
+                break (keyed, active);
+            }
+            drop((keyed, active));
+            self.can_run(engine)?;
+            place = self
+                .take_place(key.as_ref().map(|key| (key, private_test)), wait)
+                .await?;
+        };
         let events = Stream::new();
         let tabs = Arc::new(std::sync::Mutex::new(tab_lifecycle::Tabs::default()));
         let (binding, hosted) = match engine {
@@ -6474,23 +6528,8 @@ impl Service {
                 };
                 (binding, None)
             }
-            kind @ (WorkspaceEngine::Hosted
-            | WorkspaceEngine::Firefox
-            | WorkspaceEngine::Webkit) => {
-                if kind == WorkspaceEngine::Firefox
-                    && !(cfg!(target_os = "linux") && lock(&self.firefox).is_some())
-                {
-                    let why = "Firefox workspaces run on Linux, in a service that can start one";
-                    return Err(err(ErrorCode::Unsupported, why));
-                }
-                if kind == WorkspaceEngine::Webkit && lock(&self.webkit).is_none() {
-                    let why = if cfg!(target_os = "macos") {
-                        "this service cannot locate the Mac app"
-                    } else {
-                        "WebKit workspaces require macOS"
-                    };
-                    return Err(webkit_unavailable(ErrorCode::Unsupported, why));
-                }
+            WorkspaceEngine::Hosted | WorkspaceEngine::Firefox | WorkspaceEngine::Webkit => {
+                self.can_run(engine)?;
                 let (binding, context) = self.hosted_binding(&events, &tabs);
                 (binding, Some(context))
             }
@@ -6542,6 +6581,9 @@ impl Service {
             digest(&host_token),
             Grant::Workspace(entry.clone(), Access::Host),
         );
+        // The grants list it now. Freed under their lock, so that no other
+        // request counts it twice.
+        drop(place);
         drop(grants);
         if service_host(engine) {
             // Also when this call is dropped mid-start (its client hung
@@ -6549,15 +6591,13 @@ impl Service {
             let unstarted = {
                 let (service, ws) = (self.me.clone(), entry.clone());
                 Unstarted(Some(Box::new(move || {
-                    lock(&ws.host_process).take();
                     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                        lock(&ws.host_process).take();
                         return;
                     };
                     runtime.spawn(async move {
                         if let Some(service) = service.upgrade() {
-                            service.grants.write().await.retain(
-                                |_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, &ws)),
-                            );
+                            service.never_was(&ws).await;
                             service.forget_store(&ws).await;
                         }
                     });
@@ -6587,11 +6627,7 @@ impl Service {
             guard.finish(started.clone());
             if let Err(e) = started {
                 // Nothing reached the client: the workspace never was.
-                self.grants
-                    .write()
-                    .await
-                    .retain(|_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, &entry)));
-                lock(&entry.host_process).take();
+                self.never_was(&entry).await;
                 // An app the handoff reached may have opened the store.
                 if let Some(service) = self.me.upgrade() {
                     let ws = entry.clone();
@@ -6608,6 +6644,37 @@ impl Service {
             token,
             host_token,
         })
+    }
+
+    /// Removes a workspace whose start failed and ends its host. Its place
+    /// goes from the grants to the host under one lock, so nobody counts it
+    /// twice.
+    async fn never_was(&self, ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>) {
+        let mut grants = self.grants.write().await;
+        grants.retain(|_, g| !matches!(g, Grant::Workspace(w, _) if Arc::ptr_eq(w, ws)));
+        let place = admission::for_agents(ws).then(|| self.admission.hold(ws));
+        self.end_host(ws, place);
+    }
+
+    /// Whether this service can make workspaces on `engine`.
+    fn can_run(&self, engine: WorkspaceEngine) -> Result<(), ErrorBody> {
+        match engine {
+            WorkspaceEngine::Firefox
+                if !(cfg!(target_os = "linux") && lock(&self.firefox).is_some()) =>
+            {
+                let why = "Firefox workspaces run on Linux, in a service that can start one";
+                Err(err(ErrorCode::Unsupported, why))
+            }
+            WorkspaceEngine::Webkit if lock(&self.webkit).is_none() => {
+                let why = if cfg!(target_os = "macos") {
+                    "this service cannot locate the Mac app"
+                } else {
+                    "WebKit workspaces require macOS"
+                };
+                Err(webkit_unavailable(ErrorCode::Unsupported, why))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn saved_agent_engine(&self) -> Option<WorkspaceEngine> {
@@ -6740,14 +6807,15 @@ impl Service {
             .map_err(|e| err(ErrorCode::Engine, &format!("start the Firefox host: {e}")))?;
         {
             let mut slot = lock(&ws.host_process);
-            // Closing the session takes the process from this same slot.
+            // Closing the session takes the process from this same slot. If
+            // that was before now, the failed start does ([`Self::end_host`]).
+            *slot = Some(process);
             if ws.session.is_closed() {
                 return Err(err(
                     ErrorCode::HostUnavailable,
                     "the Firefox workspace closed during startup",
                 ));
             }
-            *slot = Some(process);
         }
         let pid =
             firefox_host::wait_for_start(output, &hosted, &exited, firefox_host::ATTACH_WITHIN)
@@ -7157,9 +7225,14 @@ impl Service {
     /// The end of an `ending` session: its tokens go, its open connections
     /// close, then its tabs and context.
     async fn close_session(&self, ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>) {
+        // Closed, it no longer counts, but its place frees only once its
+        // browser is gone. Both under one lock, as when it was made.
+        let grants = self.grants.write().await;
+        let place = admission::counts(ws).then(|| self.admission.hold(ws));
         if !ws.session.close() {
             return;
         }
+        drop(grants);
         self.signins.closed(&ws.id);
         // Before its tabs close, which would be kept as a space with none.
         self.delete_space(ws);
@@ -7202,7 +7275,7 @@ impl Service {
         self.end_own_browser(ws).await;
         ws.session.hang_up();
         // Stops the host process, and so Firefox, of a Firefox workspace.
-        lock(&ws.host_process).take();
+        self.end_host(ws, place);
         // No handoff begins now the session is closed.
         self.forget_store(ws).await;
     }
@@ -9982,6 +10055,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
+        | Op::ListWaiting
         | Op::ListSessionTabs { .. }
         | Op::WorkspaceCapabilities { .. }
         | Op::Watch { .. }
@@ -10102,6 +10176,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
+        | Op::ListWaiting
         | Op::ListSessionTabs { .. }
         | Op::WorkspaceCapabilities { .. }
         | Op::Watch { .. } | Op::WatchClip { .. }
@@ -10204,6 +10279,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
+        | Op::ListWaiting
         | Op::ListSessionTabs { .. }
         | Op::WorkspaceCapabilities { .. }
         | Op::Watch { .. }
@@ -10440,6 +10516,20 @@ fn private_key(key: &str, private: Option<Option<WorkspaceEngine>>) -> [u8; 32] 
     }
 }
 
+/// The workspace [`resume`] answers with: not one that failed to start, and
+/// a private test workspace only as one (#610).
+fn resumable<W>(
+    grants: &HashMap<[u8; 32], Grant<W>>,
+    key: &[u8; 32],
+    private_test: bool,
+) -> Option<Arc<WorkspaceEntry<W>>> {
+    workspaces(grants).into_iter().find(|w| {
+        w.session.resumable(key)
+            && w.private_test == private_test
+            && !matches!(*w.startup.borrow(), Some(Err(_)))
+    })
+}
+
 /// The active or settled workspace made for session key digest `key`, with
 /// one more agent token (#926); `None` when there is none. Earlier tokens
 /// keep working, so a process of the same harness session that is still
@@ -10449,13 +10539,7 @@ fn resume<W>(
     key: &[u8; 32],
     private_test: bool,
 ) -> Option<(Reply, tokio::sync::watch::Receiver<Startup>)> {
-    // A workspace that failed to start is not resumable, and a private test
-    // workspace resumes only as one (#610).
-    let entry = workspaces(grants).into_iter().find(|w| {
-        w.session.resumable(key)
-            && w.private_test == private_test
-            && !matches!(*w.startup.borrow(), Some(Err(_)))
-    })?;
+    let entry = resumable(grants, key, private_test)?;
     let startup = entry.startup.subscribe();
     let token = random_hex();
     let workspace = entry.id.clone();
