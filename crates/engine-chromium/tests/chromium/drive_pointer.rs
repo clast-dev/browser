@@ -396,6 +396,41 @@ async fn input_after_a_link_to_a_silent_server_is_not_held() {
     }
 }
 
+/// #647: Chromium answers a stop before the page hears of it. A page that was
+/// busy then took the click first, and the stop ended the load it started.
+#[tokio::test]
+async fn a_click_right_after_a_stop_still_opens_its_link() {
+    use std::time::Duration;
+    let origin = silent_server().await;
+    let (_chromium, context, tab) = open().await;
+    let page = format!(
+        "data:text/html,<a id=link href='{origin}/silent' \
+         onclick='setTimeout(() => {{ const end = Date.now() %2B 700; \
+         while (Date.now() < end); }}, 100)'>go</a><script>link.focus()</script>"
+    );
+    context.navigate(&tab, &page).await.unwrap();
+    // One event: a click's three leave the stop room to come between.
+    let click = DriveInput::Key("Enter".parse().unwrap());
+    for agent in [false, true] {
+        context.drive(&tab, &click).await.unwrap();
+        until_opening(&context, &tab, true).await;
+        // The page is busy by now, and still is when the click comes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if agent {
+            context.stop(&tab).await.unwrap();
+        } else {
+            context.drive(&tab, &DriveInput::Stop).await.unwrap();
+        }
+        until_opening(&context, &tab, false).await;
+        context.drive(&tab, &click).await.unwrap();
+        // Long enough for a late stop to end the load.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(context.opening(&tab).await.unwrap(), "agent: {agent}");
+        context.drive(&tab, &DriveInput::Stop).await.unwrap();
+        until_opening(&context, &tab, false).await;
+    }
+}
+
 /// #496: an address that answers no page (204) while the page before still
 /// streams ends the wait for another page, and the page's own loading
 /// shows until its stream ends.

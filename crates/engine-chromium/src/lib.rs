@@ -1049,6 +1049,7 @@ struct Tab {
     /// that work outliving its call (a chord's key events) keeps holding it.
     busy: Arc<Mutex<()>>,
     loading: navigation::Loading,
+    stops: navigation::Stops,
     /// Console and network evidence, filled by the pipe reader for as long
     /// as `revision` lives.
     log: Arc<std::sync::Mutex<evidence::Log>>,
@@ -2114,11 +2115,17 @@ impl Shared {
         Ok(())
     }
 
-    /// A call on the tab's page, [`Shared::unless_dialog`].
+    /// A call on the tab's page, [`Shared::unless_dialog`]. Input waits until
+    /// the page has heard of every stop before it ([`navigation::Stops`]).
     async fn call(&self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
-        let sent = self.cdp.call(Some(&tab.session), method, params);
-        self.unless_dialog(tab, async { sent.await.map_err(engine) })
-            .await
+        self.unless_dialog(tab, async {
+            if method.starts_with("Input.") {
+                tab.stops.heard().await;
+            }
+            let sent = self.cdp.call(Some(&tab.session), method, params);
+            sent.await.map_err(engine)
+        })
+        .await
     }
 
     /// A call a dialog does not cut short, as it does [`Shared::call`]: the
@@ -2338,6 +2345,7 @@ impl Shared {
             page_script: Arc::default(),
             page_script_stuck: std::sync::Mutex::default(),
             loading: navigation::Loading::default(),
+            stops: navigation::Stops::default(),
             log,
             last_used: std::sync::Mutex::new(Instant::now()),
             input_at: AtomicU64::new(u64::MAX),
@@ -2611,6 +2619,12 @@ impl Shared {
         driven: bool,
         within: Option<(Arc<Tab>, String, Element)>,
     ) -> Result<()> {
+        // As in [`Shared::call`], which these keys do not go through.
+        self.unless_dialog(tab, async {
+            tab.stops.heard().await;
+            Ok(())
+        })
+        .await?;
         let mut shown = tab.revision.dialog();
         // Before anything is sent: a key a blocked page took would act when
         // the dialog is answered, after the caller was told it did not run.

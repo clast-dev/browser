@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use clast_browser_engine::{EngineError, Result};
 use serde_json::{Value, json};
-use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Notify, watch};
 
 use super::{NAVIGATION_TIMEOUT, Shared, Tab, Undo};
 
@@ -14,6 +14,8 @@ const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 const QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long a load waits for a page that came up hidden to be shown.
 const SHOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long input waits for a busy page to hear of a stop.
+const STOP_HEARD_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 const LOAD_STOPPED: &str = "load stopped";
 const LOAD_CRASHED: &str = "the page crashed before it loaded; try again";
 
@@ -114,6 +116,32 @@ impl Loading {
             loading: self,
             stopped,
         }
+    }
+}
+
+/// How many stops the page has not heard of yet. Chromium answers a stop
+/// before it tells the page, and a page takes the input it has first: the
+/// stop then ended the load a click just started (#647).
+#[derive(Default)]
+pub(super) struct Stops(Arc<watch::Sender<usize>>);
+
+impl Stops {
+    fn sent(&self) -> UnheardStop {
+        self.0.send_modify(|unheard| *unheard += 1);
+        UnheardStop(self.0.clone())
+    }
+
+    /// Resolves once the page has heard of every stop.
+    pub(super) async fn heard(&self) {
+        let _ = self.0.subscribe().wait_for(|unheard| *unheard == 0).await;
+    }
+}
+
+struct UnheardStop(Arc<watch::Sender<usize>>);
+
+impl Drop for UnheardStop {
+    fn drop(&mut self) {
+        self.0.send_modify(|unheard| *unheard -= 1);
     }
 }
 
@@ -285,7 +313,22 @@ impl Shared {
     pub(super) async fn stop_tab(&self, page: Option<&Tab>, loading: &Loading) -> Result<()> {
         let loading = loading.current().clone();
         if let Some(page) = page {
+            let unheard = page.stops.sent();
             self.call(page, "Page.stopLoading", json!({})).await?;
+            // The page answers this after it has heard of the stop. Not
+            // waited for here: another address must get through to a page
+            // that is stuck in script.
+            let (cdp, session) = (self.cdp.clone(), page.session.clone());
+            tokio::spawn(async move {
+                let answer = cdp.call_within(
+                    Some(&session),
+                    "Page.getFrameTree",
+                    json!({}),
+                    STOP_HEARD_WITHIN,
+                );
+                let _ = answer.await;
+                drop(unheard);
+            });
         }
         if let Some(loading) = loading {
             loading.notify_one();
