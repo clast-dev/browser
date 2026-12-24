@@ -206,19 +206,25 @@ const CONNECTED_CHECK: &str = "function () {
 
 /// Finds draggable and password elements in the document and its open
 /// shadow roots. The AX tree cannot identify revealed passwords on its
-/// own, so use the isolated-world marks that protect fill readback.
+/// own, so use the isolated-world marks that protect fill readback. A form
+/// control named `matches` hides its form's method, here too, so the reads go
+/// through the prototypes.
 const SNAPSHOT_ELEMENTS: &str = "(showRevealedPasswords) => {
+    const shadowOf = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get;
     const passwords = globalThis.__clastPasswordFields;
     const elements = {};
     let next = 0;
-    const within = (root) => {
-        for (const e of root.querySelectorAll('*')) {
+    const within = (root, proto) => {
+        for (const e of proto.querySelectorAll.call(root, '*')) {
             passwords.mark(e);
-            if (e.matches('[draggable=true i]')) elements['draggable' + next++] = e;
-            if (e.shadowRoot) within(e.shadowRoot);
+            if (Element.prototype.matches.call(e, '[draggable=true i]')) {
+                elements['draggable' + next++] = e;
+            }
+            const shadow = shadowOf.call(e);
+            if (shadow) within(shadow, ShadowRoot.prototype);
         }
     };
-    within(document);
+    within(document, Document.prototype);
     for (const ref of passwords.refs) {
         const field = ref.deref();
         if (!field) passwords.refs.delete(ref);
@@ -3841,9 +3847,17 @@ impl Shared {
     }
 
     /// Types `text` where the focus is in the document of `element`: a handler
-    /// can have moved it to another one.
-    async fn insert_text(&self, tab: &Tab, r: &str, element: &Element, text: &str) -> Result<()> {
-        self.focus_reaches(tab, r, element).await?;
+    /// can have moved it to another one. Without a ref, wherever it is.
+    async fn insert_text(
+        &self,
+        tab: &Tab,
+        r: Option<&str>,
+        element: &Element,
+        text: &str,
+    ) -> Result<()> {
+        if let Some(r) = r {
+            self.focus_reaches(tab, r, element).await?;
+        }
         let session = Some(element.session(tab));
         self.frame_call(tab, session, "Input.insertText", json!({ "text": text }))
             .await
@@ -3945,7 +3959,7 @@ impl Shared {
             self.documents(&tab, show_revealed_passwords),
             self.gone_documents(&tab),
         );
-        let (mut documents, frames) = read?;
+        let (mut documents, frames, left) = read?;
         // A navigation between these calls would pair refs with the wrong
         // document; refuse rather than hand out refs that point nowhere.
         if tab.revision.get() != revision {
@@ -3975,15 +3989,24 @@ impl Shared {
                     };
                     frames.iter().position(same)
                 };
+                let through = element.outwards();
+                let left = |e: &&Element| document(e).is_some_and(|i| left.contains(&i));
                 let read = document(element);
-                // The innermost frame element around it whose document was
-                // read: that document leaves out a frame it hides.
-                let unread = read.is_none()
-                    && element.outwards()[1..].iter().find_map(|frame| {
-                        let around = &documents[document(frame)?];
-                        Some(around.frames.contains_key(&frame.node))
-                    }) != Some(false);
-                if unread {
+                // The frame elements around it whose document was read, the
+                // innermost first: that document leaves out a frame it hides.
+                let mut around = through[1..].iter().filter_map(|frame| {
+                    let around = &documents[document(frame)?];
+                    Some(around.frames.get(&frame.node))
+                });
+                let shown = match read {
+                    Some(_) => around.find(|shown| *shown == Some(&None)).flatten(),
+                    None => around.next().flatten(),
+                };
+                // Without its own document, what is shown is another one.
+                if matches!(shown, Some(Some(_))) || through.iter().any(left) {
+                    return Err(EngineError::StaleRef(r.to_string()));
+                }
+                if shown.is_some() {
                     return Err(EngineError::Engine(format!(
                         "the frame of {r} could not be read; retry"
                     )));
@@ -4062,6 +4085,13 @@ impl Shared {
         }
         let elements = async {
             let found = found?;
+            if let Some(thrown) = found.get("exceptionDetails") {
+                let why = thrown.pointer("/exception/description");
+                let why = why.and_then(Value::as_str).unwrap_or("no reason given");
+                return Err(EngineError::Engine(format!(
+                    "the snapshot script failed: {why}"
+                )));
+            }
             if found["result"]["subtype"] == "null" {
                 return Ok((HashMap::new(), HashSet::new()));
             }
@@ -6500,7 +6530,7 @@ impl Context for ChromiumContext {
         let element = self.input_element(&tab, r).await?;
         tab.mark_input();
         self.focus_for_input(&tab, r, &element).await?;
-        self.insert_text(&tab, r, &element, text).await
+        self.insert_text(&tab, Some(r), &element, text).await
     }
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
@@ -6514,9 +6544,7 @@ impl Context for ChromiumContext {
         if let Some(r) = r {
             let element = self.input_element(&tab, r).await?;
             self.focus_for_input(&tab, r, &element).await?;
-            if element.frame.is_some() {
-                within = Some((tab.0.clone(), r.to_owned(), element));
-            }
+            within = Some((tab.0.clone(), r.to_owned(), element));
         } else {
             self.hear_stops(&tab, &tab.session).await?;
         }
@@ -6631,7 +6659,7 @@ impl Context for ChromiumContext {
                 self.on_isolated(&tab, &object, FILL_CLEAR, json!([]))
                     .await?;
             } else {
-                self.insert_text(&tab, r, &element, text).await?;
+                self.insert_text(&tab, Some(r), &element, text).await?;
             }
             // A password field's value never leaves the page, also when the
             // page cancelled the edit and the field still holds the person's
@@ -6727,8 +6755,7 @@ impl Context for ChromiumContext {
         // A paste the page handled itself inserts nothing more, as in a
         // browser; neither does one with nothing in it.
         if answer == "insert" && !text.is_empty() {
-            self.insert_text(&tab, r.unwrap_or_default(), &element, text)
-                .await?;
+            self.insert_text(&tab, r, &element, text).await?;
             // Inserted text commits a composition; a cancelled paste
             // leaves it open.
             tab.composing.store(false, Ordering::Relaxed);

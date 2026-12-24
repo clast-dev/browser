@@ -36,6 +36,19 @@ fn form(name: &str, more: &str) -> String {
     )
 }
 
+/// Puts a frame and a field in the document or in a shadow root, and moves
+/// the focus from the page's own field to one of them.
+const DIVE: &str = "<div id=host></div><script>
+    const [tree, target, on] = location.search.slice(1).split('-');
+    const root = tree === 'document' ? host : host.attachShadow({ mode: tree });
+    root.innerHTML = '<iframe title=Below src=/below></iframe><input aria-label=Beside>';
+    field.addEventListener(on, (event) => {
+        if (event.key && event.key !== 'Control') return;
+        const inner = root.firstChild.contentDocument;
+        (target === 'below' ? inner.querySelector('input') : root.lastChild).focus();
+    });
+</script>";
+
 /// `localhost` and `127.0.0.1` are different sites.
 async fn serve() -> (u16, Sent) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -140,6 +153,21 @@ async fn serve() -> (u16, Sent) {
                             &(cover.to_owned() + &frame("Thief", &format!("/thief?{on}"))),
                         )
                     }
+                    // `/dive?TREE-TARGET-EVENT` moves the focus on from its
+                    // field; `/around?...` has that page in a frame.
+                    path if path.starts_with("/around?") => {
+                        frame("Dive", &path.replacen("around", "dive", 1))
+                    }
+                    path if path.starts_with("/dive?") => form("Dive", DIVE),
+                    "/below" => form("Below", ""),
+                    // The image names a property of the document, too.
+                    "/clobbered" => "<img name=querySelectorAll src=data:,>\
+                         <form draggable=true><b role=none draggable=true>Drag me</b>\
+                         <input name=matches aria-label=matches>\
+                         <input name=querySelectorAll aria-label=querySelectorAll>\
+                         <input name=shadowRoot aria-label=shadowRoot>\
+                         <input type=password aria-label=Code value=hunter2></form>"
+                        .to_owned(),
                     "/inline" => "<iframe title=Inline srcdoc='<p>x</p>'></iframe>\
                          <iframe title=Sandboxed sandbox srcdoc='<p>x</p>'></iframe>"
                         .to_owned(),
@@ -735,4 +763,101 @@ async fn frames_never_hold_up_or_flood_a_snapshot() {
     let text = snapshot_when(&context, &tab, |text| tiny(text) >= 64).await;
     assert_eq!(tiny(&text), 64, "{text}");
     assert_eq!(text.matches("[frame unread]").count(), 6, "{text}");
+}
+
+/// #655: what a call types is for its element's document, also when the page
+/// moves the focus on.
+#[tokio::test]
+async fn text_never_goes_into_a_frame_below_the_control() {
+    tokio::join!(stays_above(false), stays_above(true));
+}
+
+async fn stays_above(isolated: bool) {
+    let (port, _) = serve().await;
+    let (_chromium, context) = launch(isolated).await;
+    let context = &context;
+    let case = async |place: &str, tree: &str, target: &str, act: &str| {
+        let on = if act == "press" { "keydown" } else { "focus" };
+        let case = format!("{isolated} {place} {tree} {target} {act}");
+        let url = format!("http://127.0.0.1:{port}/{place}?{tree}-{target}-{on}");
+        let tab = context.open_tab(Some(&url)).await.unwrap();
+        let mut text = String::new();
+        until("the frame shows", async || {
+            text = snapshot(context, &tab).await;
+            text.contains("- document \"Below\"")
+        })
+        .await;
+        let field = reference(&text, "Dive", "textbox \"Name\"");
+        let done = match act {
+            "type" => context.type_text(&tab, &field, "secret").await,
+            "paste" => context.paste(&tab, Some(&field), "secret").await,
+            _ => {
+                let chord = "Control+b".parse().unwrap();
+                context.press(&tab, Some(&field), &chord).await
+            }
+        };
+        let text = snapshot(context, &tab).await;
+        if target == "below" {
+            let refused = matches!(done, Err(EngineError::NotInteractable(..)));
+            assert!(refused, "{case}: {done:?}");
+            assert_eq!(heard(&text, "Below"), "", "{case}\n{text}");
+            assert!(!text.contains("secret"), "{case}\n{text}");
+        } else {
+            done.unwrap();
+            let beside = document(&text, "Dive")
+                .into_iter()
+                .find(|l| l.contains("\"Beside\""));
+            let filled = beside.is_some_and(|l| l.contains("secret"));
+            assert_eq!(filled, act != "press", "{case}\n{text}");
+        }
+        context.close_tab(&tab).await.unwrap();
+    };
+    let cases = ["dive", "around"].into_iter().flat_map(|place| {
+        ["document", "open", "closed"].map(|tree| {
+            let case = &case;
+            async move {
+                for act in ["type", "paste", "press"] {
+                    case(place, tree, "below", act).await;
+                }
+                case(place, tree, "beside", "type").await;
+                case(place, tree, "beside", "press").await;
+            }
+        })
+    });
+    futures_util::future::join_all(cases).await;
+
+    // A ref to the frame itself is for what the frame shows.
+    let url = format!("http://127.0.0.1:{port}/dive?document-none-none");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    until("the frame shows", async || {
+        snapshot(context, &tab)
+            .await
+            .contains("- document \"Below\"")
+    })
+    .await;
+    let text = snapshot(context, &tab).await;
+    let inner = reference(&text, "Below", "textbox \"Name\"");
+    context.type_text(&tab, &inner, "a").await.unwrap();
+    let frame = context.locate(&tab, "iframe").await.unwrap().unwrap().r#ref;
+    context.type_text(&tab, &frame, "b").await.unwrap();
+    let text = snapshot(context, &tab).await;
+    assert!(text.contains(": \"ab\""), "{isolated}\n{text}");
+}
+
+/// #684: a form control hides its form's property of the same name.
+#[tokio::test]
+async fn controls_named_like_dom_methods_do_not_break_a_snapshot() {
+    let (port, _) = serve().await;
+    let (_chromium, context) = launch(false).await;
+    let url = format!("http://127.0.0.1:{port}/clobbered");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let text = snapshot(&context, &tab).await;
+    for name in ["matches", "querySelectorAll", "shadowRoot"] {
+        let line = text.lines().find(|l| l.contains(&format!("\"{name}\"")));
+        assert!(line.is_some_and(|l| l.contains("[ref=")), "{name}\n{text}");
+    }
+    let drag = text.lines().find(|l| l.contains("Drag me")).unwrap();
+    assert!(drag.contains("[draggable]"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+    assert_eq!(text.matches("[secret]").count(), 1, "{text}");
 }
