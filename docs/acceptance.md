@@ -78,7 +78,7 @@ merging, including changes from dependency updates.
 
 | Journey | Start | Success signal | Test | Service check | Paths |
 | --- | --- | --- | --- | --- | --- |
-| Recover a tab whose page crashed | Open a page and a popup from it in a Chromium workspace, then kill their renderer process | A snapshot, a screenshot and a click on either tab fail within a second with `page_crashed`, and the tab list says which pages crashed. Navigating or reloading a tab clears it for that tab alone. | `a_crashed_tab_and_its_popup_say_so_until_they_load_a_page`, `a_crashed_tab_says_so_until_it_loads_a_page` | Do the same over MCP and with the CLI, then read `tabs` before and after a navigation. | `crates/engine-chromium/src/cdp.rs`, `crates/engine-chromium/src/navigation.rs`, `crates/service/src/lib.rs`, `crates/mcp/`, `crates/cli/` |
+| Recover a tab whose page crashed | Open a page and a popup from it in a Chromium workspace, then kill their renderer process | A snapshot, a screenshot, a click and, in a private test workspace, a page script on either tab fail within a second with `page_crashed`, and the tab list says which pages crashed. Navigating or reloading a tab clears it for that tab alone. | `a_crashed_tab_and_its_popup_say_so_until_they_load_a_page`, `a_page_script_running_at_the_crash_names_it`, `a_crashed_tab_says_so_until_it_loads_a_page` | Do the same over MCP and with the CLI, then read `tabs` before and after a navigation. | `crates/engine-chromium/src/cdp.rs`, `crates/engine-chromium/src/navigation.rs`, `crates/service/src/lib.rs`, `crates/mcp/`, `crates/cli/` |
 
 ## Service on Windows
 
