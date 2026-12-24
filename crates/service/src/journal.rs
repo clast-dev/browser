@@ -1032,13 +1032,14 @@ fn scrub(
     secrets: Option<&secrets::Redactor>,
     passwords: &[String],
 ) {
-    // One typed as an address has it, in lowercase, in ASCII and without spaces
-    // around it, has a variable that is found there.
-    let as_typed = |p: &String| {
-        secrets::host_forms(p).all(|form| values.typed(&form)) && secrets::norm(p) == *p
-    };
-    let untyped = passwords.iter().filter(|p| !as_typed(p));
-    let untyped = secrets::Redactor::held(untyped).and_then(|r| r.for_host());
+    // One typed as an address has it, in lowercase and without spaces around
+    // it, has a variable that is found there, but not where a host encodes it.
+    let untyped = passwords.iter().flat_map(|p| {
+        let spaced = secrets::norm(p) != *p;
+        secrets::host_forms(p).filter(move |form| spaced || !values.typed(form))
+    });
+    let untyped: Vec<_> = untyped.collect();
+    let untyped = secrets::Redactor::held(untyped.iter()).and_then(|r| r.for_host());
     let secrets_there = secrets.and_then(|s| s.for_address());
     let hidden = secrets::Redactor::combined(secrets_there.iter().chain(&untyped).map(|r| &**r));
     // A host is lowercase, however a value was typed.
@@ -1699,7 +1700,11 @@ mod tests {
         assert_eq!(event.url.as_deref(), Some(SECRET_MARK));
         let line = serde_json::to_string(&event).unwrap();
         assert!(!line.contains("bcher22"), "{line}");
-        assert!(event.target.unwrap().frame.is_some());
+        assert!(event.target.as_ref().unwrap().frame.is_some());
+        // Elsewhere in an address it is its variable.
+        event.url = Some("http://a.test/?q=bücher22".into());
+        scrub(&mut event, &values, None, &["bücher22".into()]);
+        assert_eq!(event.url.as_deref(), Some("http://a.test/?q={value_1}"));
     }
 
     #[test]

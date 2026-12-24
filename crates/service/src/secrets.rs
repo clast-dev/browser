@@ -584,11 +584,15 @@ fn is_address(title: &str, url: &str) -> bool {
     };
     let scheme = &url[..host.start];
     let shown = title.strip_prefix(scheme).unwrap_or(title);
-    let site = |url: &str| {
-        let url = url::Url::parse(url).ok()?;
-        Some((url.host()?.to_owned(), url.port()))
+    let (Ok(url), Ok(shown)) = (
+        url::Url::parse(url),
+        url::Url::parse(&format!("{scheme}{shown}")),
+    ) else {
+        return false;
     };
-    site(url).is_some_and(|there| site(&format!("{scheme}{shown}")) == Some(there))
+    // A title such as `Write to me@a.test` reads as a login.
+    let login = !shown.username().is_empty() || shown.password().is_some();
+    !login && shown.host() == url.host() && shown.port() == url.port()
 }
 
 fn shown_values(passwords: &[String], known: Option<&Redactor>) -> Option<Arc<Redactor>> {
@@ -1303,6 +1307,11 @@ mod tests {
                 ["https://[secret].test/?q=[secret]", "[secret]"],
             ),
             (
+                "Password",
+                ["http://a.test/", "Reset your password - help@a.test"],
+                ["http://a.test/", "Reset your password - help@a.test"],
+            ),
+            (
                 "BÜCHER22",
                 ["https://xn--bcher22-n2a.test:81/", "bücher22.test:81"],
                 ["https://[secret].test:81/", "[secret].test:81"],
@@ -1380,8 +1389,8 @@ mod tests {
         }
     }
 
-    /// 64 is the most secrets a workflow names, and 256 the most passwords
-    /// a tab keeps.
+    /// Several workflows typed secrets in the tab, and it keeps up to 256
+    /// passwords.
     #[test]
     fn a_text_is_hidden_when_what_is_left_of_the_secrets_takes_too_long_to_find() {
         let long = |i| format!("{i:04}{}", "a".repeat(4092));
