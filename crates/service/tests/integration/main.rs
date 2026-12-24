@@ -5,6 +5,7 @@
 //! one without a line.
 
 mod admission;
+mod browser_app;
 mod deprecated;
 mod drive;
 mod fake_engine;
@@ -32,6 +33,7 @@ mod spaces;
 mod stats;
 mod takeover;
 mod test_sign_in;
+mod unwritten_reply;
 // The Mac app starts these stand-ins, which are shell scripts.
 #[cfg(unix)]
 mod webkit;

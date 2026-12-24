@@ -83,6 +83,9 @@ impl<E: Engine> ErasedEngine for E {
     }
 }
 
+// Clippy names a method that is missing here. It would compile and run the
+// trait's default, never the engine's own.
+#[deny(clippy::missing_trait_methods)]
 impl Engine for DynEngine {
     type Context = DynContext;
 
@@ -113,6 +116,9 @@ impl Engine for DynEngine {
     fn process_stats(&self) -> impl Future<Output = Result<Vec<ProcessStats>>> + Send {
         self.engine.process_stats()
     }
+
+    /// Does nothing: [`DynEngine::forget_cookies_fn`] has the wrapped engine's.
+    fn forget_cookies(_data: &mut SiteData, _keys: &[CookieKey]) {}
 }
 
 /// A [`Context`] of any engine, with its type erased.
@@ -157,6 +163,7 @@ macro_rules! erased {
 
 macro_rules! forwarded {
     ($a:lifetime $(fn $name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
+        #[deny(clippy::missing_trait_methods)]
         impl Context for DynContext {
             fn observe_tabs(&self, observer: TabObserver) {
                 self.0.observe_tabs(observer);
@@ -186,7 +193,7 @@ macro_rules! forwarded {
 /// Each async method of [`Context`], handed to the macro `$then` with `$a`
 /// as the lifetime of its references. A method left out here would fall
 /// back to the trait's default on [`DynContext`] and never reach the
-/// engine's own.
+/// engine's own, so Clippy refuses that (`missing_trait_methods`).
 macro_rules! context_methods {
     ($then:ident, $a:lifetime) => { $then! { $a
     fn open_tab(url: Option<&$a str>) -> Result<TabId>;

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clast_browser_os::{files::create_private_dir, local};
+use clast_browser_sdk::host::AppRequest;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
@@ -143,32 +144,20 @@ impl Request {
     }
 
     fn parse(line: &str) -> Option<Self> {
-        let word = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric());
-        let store = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
         match line.trim_end() {
             "open window" => Some(Request::Open { activate: false }),
             "open activate" => Some(Request::Open { activate: true }),
-            "open" => Some(Request::OpenForAgent),
             "background" => Some(Request::Background),
-            line => {
-                if let Some(s) = line.strip_prefix("forget ") {
-                    return store(s).then(|| Request::Forget {
-                        store: s.to_owned(),
-                        removal: Removal::default(),
-                    });
-                }
-                let mut words = line.strip_prefix("host ")?.split(' ');
-                let token = words.next().filter(|t| word(t))?;
-                let s = match words.next() {
-                    None => None,
-                    Some(s) if store(s) => Some(s.to_owned()),
-                    Some(_) => return None,
-                };
-                words.next().is_none().then(|| Request::Host {
-                    token: token.to_owned(),
-                    store: s,
-                })
-            }
+            // The service's own, as any other browser app gets them.
+            line => match line.parse().ok()? {
+                AppRequest::Open => Some(Request::OpenForAgent),
+                AppRequest::Host { token, store } => Some(Request::Host { token, store }),
+                AppRequest::Forget { store } => Some(Request::Forget {
+                    store,
+                    removal: Removal::default(),
+                }),
+                _ => None,
+            },
         }
     }
 }

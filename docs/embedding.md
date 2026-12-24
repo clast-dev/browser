@@ -1,6 +1,6 @@
 # Use the browser in your harness
 
-There are three ways in. All of them talk to the `clast-browser` program, so
+There are four ways in. All of them talk to the `clast-browser` program, so
 [install it](../README.md#try-it-headless) first.
 
 | You want | Use |
@@ -8,6 +8,7 @@ There are three ways in. All of them talk to the `clast-browser` program, so
 | An agent that can browse | [MCP](#mcp) |
 | Your own code that drives a page | [The Rust SDK](#rust) |
 | Something that works beside an agent in its tabs, such as a bug reporter | [A feature](#a-feature) |
+| Your own app as the window agents work in | [The visible browser](#be-the-visible-browser) |
 
 ## MCP
 
@@ -116,3 +117,34 @@ an agent reads the bug through the feature's own MCP server.
 The service removes a feature's drawing when its last connection ends. The
 person can revoke the grant at any time.
 [What each grant may do](reference.md#joining-by-approval) is in the reference.
+
+## Be the visible browser
+
+When an agent wants a window the person can see, the service opens Clast
+Browser. Your app can take that place, with no Clast Browser installed. It uses
+the SDK with the `browser` feature.
+
+1. Take the service's requests with `host::AppListener` on a socket of your own.
+   On `Open`, accept, then show a window:
+   - Connect with the owner token (`endpoint.for_person()`) and make a workspace
+     with `WorkspaceOptions::new(WorkspaceEngine::Hosted)`.
+   - Connect as its host with `host::Host::connect` and the workspace's host
+     token, and run the calls it sends on your page views.
+   - Offer the window with `client.browser().set_joinable(Some("My app"))`, and
+     answer each `Event::JoinRequested` with `answer_join` once the person
+     decided.
+2. On macOS, also take `Host` and `Forget`: you then host the WebKit workspaces
+   that agents use without a window. If you refuse `Host`, they get an error and
+   have to ask for Chromium.
+3. Let the person choose your app, with a button that calls
+   `client.browser().set_app(..)` or in a terminal:
+
+   ```sh
+   clast-browser app set --socket ~/.my-app/requests.sock /opt/my-app/my-app
+   ```
+
+   Do not register your app without asking. `clast-browser app reset` goes back.
+
+The [`sdk::host` documentation](../crates/sdk/src/host.rs) has the request loop,
+and [the reference](reference.md#another-app-as-the-visible-browser) has the
+protocol, including what happens to workspaces the previous app hosted.

@@ -530,7 +530,7 @@ async fn kept(
         match sent.await {
             Ok(v) => Ok(Kept::Value(v)),
             Err(e) if e.timed_out => Ok(Kept::Late),
-            Err(e) if e.exited || e.detached || e.crashed => Err(engine(e)),
+            Err(e) if e.exited || e.detached || e.crashed || e.stuck => Err(engine(e)),
             Err(_) => Ok(Kept::Gone),
         }
     };

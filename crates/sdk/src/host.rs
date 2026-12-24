@@ -21,6 +21,45 @@
 //! agents and the app's own client reach its tabs with the same token on
 //! ordinary connections. One host at a time: a second gets
 //! [`ErrorCode::HostTaken`](crate::ErrorCode::HostTaken).
+//!
+//! # Be the visible browser
+//!
+//! Clast Browser is the app the service opens when an agent wants a window
+//! the person can see, and the app that hosts WebKit workspaces. Another app
+//! takes its place once the person registered it, with
+//! `clast-browser app set --socket SOCKET PROGRAM [ARG...]` or with a button
+//! in the app that calls [`Browser::set_app`](crate::Browser::set_app)
+//! (feature `browser`). The service then starts that program when nothing
+//! answers on its socket, with `CLAST_BROWSER_SOCKET` and
+//! `CLAST_BROWSER_STATE_DIR` set as [`Endpoint`](crate::Endpoint) reads them,
+//! and sends its requests there:
+//!
+//! ```no_run
+//! # async fn demo(socket: &str, service: &str) -> Result<(), clast_browser_sdk::Error> {
+//! use clast_browser_sdk::host::{AppListener, AppRequest, Host};
+//! let mut requests = AppListener::bind(socket)?;
+//! loop {
+//!     let call = requests.next().await;
+//!     match call.request.clone() {
+//!         // Open a window with a workspace agents may ask to join.
+//!         AppRequest::Open => call.accept().await?,
+//!         AppRequest::Host { token, store } => {
+//!             call.accept().await?;
+//!             // Keep the site data in `store`, and serve these calls.
+//!             let (calls, sender) = Host::connect(service, &token, "webkit", &["open"]).await?;
+//! #           let _ = (calls, sender, store);
+//!         }
+//!         // Say that the data is gone only once it is.
+//!         AppRequest::Forget { store } => call.refuse().await?,
+//!         _ => call.refuse().await?,
+//!     }
+//! }
+//! # }
+//! ```
+
+mod app;
+
+pub use app::{AppCall, AppListener, AppRequest, BrowserApp, UnknownRequest};
 
 use std::path::Path;
 use std::sync::Arc;

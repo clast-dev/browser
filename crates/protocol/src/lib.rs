@@ -1902,6 +1902,16 @@ pub enum Op {
     },
     /// Host only. The session machine's local development servers.
     ListDevServers,
+    /// Owner only: the registered browser app, as [`Reply::BrowserApp`].
+    GetBrowserApp,
+    /// Owner only: from now on `app` shows the agents' visible windows and
+    /// hosts new WebKit workspaces; `None` goes back to Clast Browser. Kept
+    /// across restarts of the service. A workspace stays with the app that
+    /// holds its site data. A program that does not exist, or a path that is
+    /// not absolute, is [`ErrorCode::BadRequest`].
+    SetBrowserApp {
+        app: Option<BrowserApp>,
+    },
     /// Owner only: a [`SessionState::Settled`] session is active again. Its
     /// tabs load their last URLs on their next use, with the cookies and
     /// storage they had; unsaved form input is gone. An agent connecting
@@ -2672,9 +2682,10 @@ pub enum Op {
     /// Pairing only: the workspaces a person lets agents ask to join, most
     /// recently focused first, and whether any host app is connected.
     ListJoinable,
-    /// Pairing only: asks the Mac app to show a window without activating
-    /// it. [`Reply::Done`] acknowledges the request before the window is
-    /// ready. A service without a Mac app answers [`ErrorCode::Unsupported`].
+    /// Pairing only: asks the Mac app, or the registered one
+    /// ([`Op::SetBrowserApp`]), to show a window without activating it.
+    /// [`Reply::Done`] acknowledges the request before the window is ready.
+    /// A service with neither answers [`ErrorCode::Unsupported`].
     OpenBrowser,
     /// Pairing only: asks the person to let `name` join `workspace`. The
     /// reply waits for the answer: [`Reply::Joined`] with a grant token on
@@ -3192,6 +3203,20 @@ pub struct JournalTarget {
     /// targets with the same ref and revision are the same element.
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
+}
+
+/// An app that takes Clast Browser's place as the visible browser
+/// ([`Op::SetBrowserApp`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserApp {
+    /// The absolute path of the program, started when nothing answers on
+    /// `socket`. In a macOS bundle it is the file in `Contents/MacOS`.
+    pub program: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// The absolute path of the socket where the app takes the service's
+    /// requests. On Windows it names a pipe.
+    pub socket: std::path::PathBuf,
 }
 
 /// A workspace as [`Op::ListSessions`] reports it.
@@ -4991,6 +5016,11 @@ pub enum Reply {
     },
     DevServers {
         projects: Vec<DevServerProject>,
+    },
+    /// Answers [`Op::GetBrowserApp`]; no `app` is Clast Browser.
+    BrowserApp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<BrowserApp>,
     },
 }
 
@@ -7100,6 +7130,16 @@ mod tests {
         assert_eq!(line, r#"{"op":"open_browser"}"#);
         let decoded: Op = serde_json::from_str(&line).unwrap();
         assert!(matches!(decoded, Op::OpenBrowser));
+        let app = BrowserApp {
+            program: "/opt/app".into(),
+            args: vec!["--quiet".into()],
+            socket: "/run/app.sock".into(),
+        };
+        let line = serde_json::to_string(&Op::SetBrowserApp { app: Some(app) }).unwrap();
+        assert_eq!(
+            line,
+            r#"{"op":"set_browser_app","app":{"program":"/opt/app","args":["--quiet"],"socket":"/run/app.sock"}}"#
+        );
         let join = Op::RequestJoin {
             workspace: "w1".into(),
             name: "agent".into(),

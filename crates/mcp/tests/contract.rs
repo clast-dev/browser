@@ -847,6 +847,33 @@ async fn mcp_default_mints_headless_quietly_and_visible_explains_unsupported() {
     assert_eq!(visible.ok("tabs", json!({})).await, "no open tabs");
 }
 
+/// #532: the agent hears that the registered app is the problem, and what
+/// the person can do about it.
+#[tokio::test]
+async fn mcp_visible_names_a_registered_app_that_is_gone() {
+    let mut fixture = PairingFixture::start().await;
+    let program = fixture.state.path().join("other-app");
+    std::fs::write(&program, "").unwrap();
+    let app = fixture.state.path().join("no-app");
+    fixture
+        .service
+        .set_webkit_host(app, fixture.socket.clone(), None);
+    let app = clast_browser_sdk::host::BrowserApp {
+        socket: program.with_extension("sock"),
+        program: program.clone(),
+        args: Vec::new(),
+    };
+    fixture.owner.browser().set_app(Some(app)).await.unwrap();
+    std::fs::remove_file(&program).unwrap();
+
+    let mut visible = Mcp::start_configured(fixture.state.path(), None, Some("visible")).await;
+    let said = visible.ok("tabs", json!({})).await;
+    let program = program.display().to_string();
+    assert!(said.contains(&program), "{said}");
+    assert!(said.contains("clast-browser app reset"), "{said}");
+    assert!(said.ends_with("Working in a headless workspace.\nno open tabs"));
+}
+
 #[tokio::test]
 async fn mcp_saved_engine_applies_to_a_new_workspace_after_resume_and_join() {
     let mut fixture = PairingFixture::start().await;

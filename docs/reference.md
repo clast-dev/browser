@@ -176,7 +176,10 @@ Limits:
   service starts, or 1280x720 without a screen.
 - Each browser call has a deadline (`CLAST_BROWSER_CDP_TIMEOUT_MS`, default
   30 s). A page stuck in script fails with `timeout` instead of hanging its
-  client.
+  client. In Chromium, `navigate`, back, forward, reload and a person's
+  address free such a page: if it does not answer for a second, the script
+  that runs is ended before the tab leaves. That holds also when the answer
+  turns out to be a download or no page, and the tab stays where it is.
 - A tab no call has used for 60 seconds is frozen (`--freeze-after 30s`, or
   `off`): its page stops running timers, animation frames and scripts, so
   an idle tab stops using CPU, but it keeps its page state. The next call
@@ -409,9 +412,11 @@ one that does not wait never goes ahead of one already in line. After
 `wait_ms` the answer is `over_budget` with the last reason. A client leaves
 the line by hanging up or, on a protocol 4 connection, by cancelling the
 request. When the service stops, requests in line end at once, with `engine`
-or a closed connection. A service from before these limits ignores `wait_ms`
-and starts the session. `list_waiting` (owner only) and the CLI show who
-waits, first to last:
+or a closed connection. A client that hangs up before the service has written
+the answer leaves no session behind, unless it sent a `session_key`. On
+Windows an answer that is still in the pipe counts as written. A service from
+before these limits ignores `wait_ms` and starts the session. `list_waiting`
+(owner only) and the CLI show who waits, first to last:
 
 ```sh
 clast-browser sessions waiting      # since (Unix milliseconds) and reason
@@ -1122,14 +1127,17 @@ cleanup.
 If the page stays busy for the whole time limit before the script can start,
 the script does not run and the page keeps working, for example on a
 calculation an earlier script began: try again. Code that never ends then
-keeps the tab busy: close the tab.
+keeps the tab busy: navigate or close the tab.
 Chromium cannot stop every script: a thrown error whose `name` getter never
-returns is one. The call then times out after up to 8 more seconds, and the
+returns is one. The call then takes about 10 seconds longer, a little more
+with popups, and times out, and the
 service unloads the page. Its state is lost and the next command loads it
-again. A recording, trace, live view or other call on the tab can keep the
-page loaded and stuck. The error says so: end that and run a script again, or
-close the tab. A page that shares the process, such as a popup or its
-opener, can hang or crash: navigate that tab to load a page again, or close it.
+again. A recording, trace, live view or other call on the tab holds that up,
+and the error says so. Until it ends, commands that need the page fail at
+once with `page_crashed`, or with `timeout` if the page was leaving for
+another one. Once it ends, the service unloads the page. A page that shares
+the process, as a popup of the same origin does, crashes too: navigate that
+tab to load a page again, or close it.
 If the script opens a [dialog](#dialogs), the reply is `dialog_open`
 without the script's value. The rest of the script runs once the dialog is
 answered, also when a person who took the tab over answers it.
@@ -3165,6 +3173,61 @@ Only a "Clear browsing data" action removes data from the profile; Settings has
 none yet, so nothing does. Persistent stores need macOS 14; before it the role
 is not taken and each window keeps its own store.
 
+### Another app as the visible browser
+
+When an agent wants a window the person can see (`open_browser`), or a new
+WebKit workspace needs a host, the service asks Clast Browser, which it finds
+beside its own program. The person can put another app in that place:
+
+```sh
+clast-browser app set --socket ~/.my-app/requests.sock /opt/my-app/my-app --quiet
+clast-browser app show     # the program, its arguments and its socket
+clast-browser app reset    # Clast Browser again
+```
+
+An app can offer the same as a button: `set_browser_app{app}` and
+`get_browser_app` (SDK: `client.browser().set_app(..)` and `app()`, feature
+`browser`). They need the owner token; any other connection gets `forbidden`,
+and an unattended run cannot use the command. The program and the socket are
+absolute paths, and the program must exist, else `bad_request`. Name the program
+file of a macOS app, in `Contents/MacOS`. The choice is kept in
+`browser-app.json` in the state directory.
+
+The socket says which app it is. Give each app one of its own. An app that
+moved registers again with the same socket and its new path, and keeps its
+workspaces and site data.
+
+The service connects to the socket, sends one line and reads one:
+
+| Request | The app | Answer |
+| --- | --- | --- |
+| `open` | Shows a window with a workspace an agent can ask to join, without taking the focus | `ok` |
+| `host TOKEN [STORE]` | Connects as the host of this WebKit workspace within 60 s, out of sight, with its site data in `STORE` | `ok` |
+| `forget STORE` | Deletes that site data | `gone` once it is deleted, `kept` if it could not be |
+
+Any other answer refuses the request, and the service does not ask again. When
+nothing answers `open` or `host`, it starts the program with its arguments, sets
+`CLAST_BROWSER_SOCKET` and `CLAST_BROWSER_STATE_DIR`, and sends the line again for
+up to 20 s. It never starts an app for `forget`: a store that no app removed, or
+that it `kept`, comes up again when the app next takes a WebKit workspace. The
+app outlives the service, so it should connect again when the service comes
+back.
+The SDK's `host::AppListener` does the listening;
+[the embedding guide](embedding.md#be-the-visible-browser) has the steps.
+
+On Linux and Windows a registered app gets only `open`: WebKit workspaces need
+macOS.
+
+Site data stays in the app that stored it. A workspace, or a project's own
+space, therefore stays with the app that hosted it first, also after another one
+is registered or the choice is reset. Only that app is asked to host it again or
+to delete its data. If that app is gone, end the workspace, or delete the space,
+to start again in the new one.
+
+If the app does not run and its program is missing, `open_browser` and new WebKit
+workspaces fail with its path and the two commands that fix it. The service does
+not fall back to Clast Browser on its own.
+
 #### Site sign-in for a headless workspace
 
 A headless workspace starts signed out, and so does a [project's own
@@ -3352,9 +3415,10 @@ these calls:
   last focus time), most recently focused first, and whether any host app is
   connected. A connected host that lists nothing means the person has not
   allowed joining.
-- `open_browser`: asks the Mac app to open a window without taking focus.
+- `open_browser`: asks the Mac app, or [the app registered in its
+  place](#another-app-as-the-visible-browser), to open a window without taking focus.
   The reply acknowledges the request. The window advertises itself through
-  `list_joinable` once ready. Without the Mac app, the service replies
+  `list_joinable` once ready. With neither, the service replies
   `unsupported`.
 - `request_join{workspace, name, project?}`: with auto-allow, returns a grant
   token at once; otherwise waits for the person's answer. A grant token comes
@@ -3554,7 +3618,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `note_create`, `note_send`, `note_edit`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `set_note_markers` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
-| `create_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage` | Forbidden. |
+| `create_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage`, `get_browser_app`, `set_browser_app` | Forbidden. |
 
 The agent column covers the workspace token, a resumed token and an
 approved grant. A pairing connection lists joinable workspaces, opens

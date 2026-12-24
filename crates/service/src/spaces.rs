@@ -4,7 +4,7 @@
 //! at once; only the person's delete removes one.
 
 use clast_browser_os::files::Private as _;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -74,6 +74,12 @@ struct Kept {
     /// end with the service, so the next one deletes those it finds here.
     #[serde(default)]
     workspaces: Vec<String>,
+    /// The socket of the registered app that holds a store, by store
+    /// ([`crate::browser_app`]). The Mac app holds
+    /// those with no entry. No other app can open or delete a store: each
+    /// has its own in its own container.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    apps: BTreeMap<String, PathBuf>,
 }
 
 impl Kept {
@@ -81,11 +87,20 @@ impl Kept {
     fn discard(&mut self, store: String) {
         self.deleted.push(Deleted { store, told: false });
     }
+
+    fn held_by(&mut self, store: &str, app: Option<&Path>) {
+        if let Some(app) = app {
+            self.apps.insert(store.to_owned(), app.to_owned());
+        }
+    }
 }
 
 #[derive(Default)]
 struct State {
     kept: Kept,
+    /// Stores of deleted spaces that are still closing: an app may be opening
+    /// one, so none is told to remove it yet.
+    closing: BTreeSet<String>,
     /// The last write failed: the next change writes it too.
     unwritten: bool,
     /// The file could be neither read nor set aside, so nothing is written
@@ -158,15 +173,19 @@ impl Spaces {
         lock(&self.state).kept.last_id
     }
 
-    /// Keeps a new space, or fails and keeps nothing of it.
-    pub(crate) fn add(&self, space: Space) -> io::Result<()> {
+    /// Keeps a new space, held by the registered `app`, or fails and keeps
+    /// nothing of it.
+    pub(crate) fn add(&self, space: Space, app: Option<&Path>) -> io::Result<()> {
         let store = space.store.clone();
         let added = self.change(|kept| {
             kept.last_id = kept.last_id.max(space.id);
             kept.spaces.push(space);
+            kept.held_by(&store, app);
         });
         if added.is_err() {
-            lock(&self.state).kept.spaces.retain(|s| s.store != store);
+            let kept = &mut lock(&self.state).kept;
+            kept.spaces.retain(|s| s.store != store);
+            kept.apps.remove(&store);
         }
         added
     }
@@ -198,10 +217,24 @@ impl Spaces {
         })
     }
 
-    /// Keeps the store of a WebKit workspace that is no space, before an app
-    /// opens it.
-    pub(crate) fn add_workspace(&self, store: &str) -> io::Result<()> {
-        self.change(|kept| kept.workspaces.push(store.to_owned()))
+    /// Keeps the store of a WebKit workspace that is no space, before the
+    /// registered `app` or the Mac app opens it.
+    pub(crate) fn add_workspace(&self, store: &str, app: Option<&Path>) -> io::Result<()> {
+        self.change(|kept| {
+            kept.workspaces.push(store.to_owned());
+            kept.held_by(store, app);
+        })
+    }
+
+    /// The socket of the registered app that holds `store`; `None` for the
+    /// Mac app.
+    fn app_of(&self, store: &str) -> Option<PathBuf> {
+        lock(&self.state).kept.apps.get(store).cloned()
+    }
+
+    /// The deleted space in `store` is closed, after any handoff.
+    pub(crate) fn closed(&self, store: &str) {
+        lock(&self.state).closing.remove(store);
     }
 
     /// The workspace in `store` ended: an app still has to remove its site
@@ -223,8 +256,10 @@ impl Spaces {
         if state.unwritten {
             return Vec::new();
         }
-        let due = state.kept.deleted.iter().filter(|d| new_app || !d.told);
-        due.map(|d| d.store.clone()).collect()
+        let due = state.kept.deleted.iter();
+        due.filter(|d| (new_app || !d.told) && !state.closing.contains(&d.store))
+            .map(|d| d.store.clone())
+            .collect()
     }
 
     /// An app removed `store`, or could not (`removed` false).
@@ -232,6 +267,7 @@ impl Spaces {
         self.change(|kept| {
             if removed {
                 kept.deleted.retain(|d| d.store != store);
+                kept.apps.remove(store);
             }
             for deleted in kept.deleted.iter_mut().filter(|d| d.store == store) {
                 deleted.told = true;
@@ -428,7 +464,8 @@ impl Service {
         };
         // Kept first: a space whose store no file names loses its logins
         // with this service.
-        self.spaces.add(space.clone()).map_err(|e| not_kept(&e))?;
+        let added = self.spaces.add(space.clone(), self.app.socket().as_deref());
+        added.map_err(|e| not_kept(&e))?;
         Ok(self.list_space(grants, space))
     }
 
@@ -448,6 +485,7 @@ impl Service {
         let entry = Arc::new(WorkspaceEntry {
             hosted: Some(hosted),
             service_host: true,
+            app: self.spaces.app_of(&space.store),
             webkit_store: Some(space.store),
             space: Some(space.project),
             ..self.new_entry(space.id, events, tabs, binding, session)
@@ -572,24 +610,42 @@ impl Service {
     /// Takes `ws`, which the person deleted, out of what the next service
     /// finds; nothing unless it is a space.
     pub(crate) fn delete_space(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) {
-        if let (Some(project), Some(store)) = (&ws.space, &ws.webkit_store)
-            && let Err(e) = self.spaces.delete(store)
-        {
+        let (Some(project), Some(store)) = (&ws.space, &ws.webkit_store) else {
+            return;
+        };
+        lock(&self.spaces.state).closing.insert(store.clone());
+        if let Err(e) = self.spaces.delete(store) {
             eprintln!("clast-browserd: {project}'s space was not deleted from the disk: {e}");
         }
     }
 
-    /// Tells the running app to remove the site data of deleted spaces and
-    /// ended workspaces. With none running it stays due until one registers
-    /// as the profile host (`new_app`).
+    /// Tells each running app to remove the site data it holds of deleted
+    /// spaces and ended workspaces. While an app does not run, its part stays
+    /// due until one registers as the profile host (`new_app`) or a
+    /// registered app takes a workspace ([`Service::forget_held_by`]).
     pub(crate) async fn forget_deleted(&self, new_app: bool) {
-        let launcher = lock(&self.webkit).clone();
-        let Some(launcher) = launcher else { return };
+        self.forget_due(new_app, |_| true).await;
+    }
+
+    /// The registered app on socket `app` runs now: tells it of the stores it
+    /// still holds, also of those it could not remove before.
+    pub(crate) async fn forget_held_by(&self, app: &Path) {
+        self.forget_due(true, |held| held == Some(app)).await;
+    }
+
+    async fn forget_due(&self, new_app: bool, by: impl Fn(Option<&Path>) -> bool) {
         let _one = self.spaces.telling.lock().await;
         if self.spaces.flush().is_err() {
             return;
         }
         for store in self.spaces.to_forget(new_app) {
+            let app = self.spaces.app_of(&store);
+            if !by(app.as_deref()) {
+                continue;
+            }
+            let Some(launcher) = self.launcher(app.as_deref()) else {
+                continue;
+            };
             let Some(removed) = launcher.forget(&store).await else {
                 continue;
             };
@@ -661,8 +717,8 @@ mod tests {
     fn spaces_are_read_back_and_a_deleted_one_stays_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let spaces = Spaces::load(dir.path());
-        spaces.add(space("/a", "1")).unwrap();
-        spaces.add(space("/b", "2")).unwrap();
+        spaces.add(space("/a", "1"), None).unwrap();
+        spaces.add(space("/b", "2"), None).unwrap();
         #[cfg(unix)]
         {
             let file = std::fs::metadata(dir.path().join(FILE)).unwrap();
@@ -698,9 +754,9 @@ mod tests {
         let old = r#"{"spaces":[],"deleted":[],"last_id":0}"#;
         std::fs::write(dir.path().join(FILE), old).unwrap();
         let spaces = Spaces::load(dir.path());
-        spaces.add(space("/a", "1")).unwrap();
-        spaces.add_workspace("ended").unwrap();
-        spaces.add_workspace("left").unwrap();
+        spaces.add(space("/a", "1"), None).unwrap();
+        spaces.add_workspace("ended", None).unwrap();
+        spaces.add_workspace("left", None).unwrap();
         spaces.end_workspace("ended").unwrap();
         // A failed start ends it twice.
         spaces.end_workspace("ended").unwrap();
@@ -716,18 +772,48 @@ mod tests {
         );
     }
 
+    /// Only the app that made a store can delete it, so the next service
+    /// still knows which one that was, until the store is gone.
+    #[test]
+    fn a_store_stays_with_the_app_that_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Some(Path::new("/a/app.sock"));
+        let spaces = Spaces::load(dir.path());
+        spaces.add(space("/a", "1"), app).unwrap();
+        spaces.add(space("/b", "2"), None).unwrap();
+        spaces.add_workspace("left", app).unwrap();
+
+        let next = Spaces::load(dir.path());
+        assert_eq!(next.app_of("1").as_deref(), app);
+        assert_eq!(next.app_of("2"), None);
+        assert_eq!(next.to_forget(false), ["left"]);
+        next.told("left", false).unwrap();
+        assert_eq!(next.app_of("left").as_deref(), app);
+        next.told("left", true).unwrap();
+        assert_eq!(next.app_of("left"), None);
+        next.delete("1").unwrap();
+        assert_eq!(next.app_of("1").as_deref(), app, "still to remove");
+
+        // While its space closes, an app may still be opening it.
+        assert_eq!(next.to_forget(false), ["1"]);
+        lock(&next.state).closing.insert("1".into());
+        assert!(next.to_forget(true).is_empty());
+        next.closed("1");
+        assert_eq!(next.to_forget(false), ["1"]);
+    }
+
     /// While the directory cannot be written a new space is refused, and a
     /// delete holds and is written with the next change.
     #[test]
     fn a_failed_write_brings_no_deleted_space_back() {
         let dir = tempfile::tempdir().unwrap();
         let spaces = Spaces::load(dir.path());
-        spaces.add(space("/a", "1")).unwrap();
+        spaces.add(space("/a", "1"), None).unwrap();
         let blocked = dir.path().join("spaces.json.tmp");
         std::fs::create_dir(&blocked).unwrap();
         assert!(spaces.delete("1").is_err());
         assert!(spaces.to_forget(true).is_empty(), "not written yet");
-        assert!(spaces.add(space("/b", "2")).is_err());
+        assert!(spaces.add(space("/b", "2"), None).is_err());
         assert!(spaces.all().is_empty());
         std::fs::remove_dir(&blocked).unwrap();
         spaces.flush().unwrap();
@@ -746,7 +832,7 @@ mod tests {
         assert!(past > 1_000_000_000_000, "{past}");
         let spaces = Spaces::load(dir.path());
         assert_eq!(spaces.last_workspace(), past);
-        spaces.add(space("/a", "1")).unwrap();
+        spaces.add(space("/a", "1"), None).unwrap();
         let aside = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -772,7 +858,7 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         // Root writes to a read-only directory.
         if lock(&stuck.state).unreadable {
-            assert!(stuck.add(space("/b", "2")).is_err());
+            assert!(stuck.add(space("/b", "2"), None).is_err());
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "oops");
         }
     }
