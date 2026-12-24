@@ -2086,8 +2086,8 @@ rectangle covering the change as `x y width height` from the top left.
 Completed comparisons exit 0. Comparison errors exit 1.
 
 The images must be the same size. Comparison uses exact 8-bit RGBA values.
-Each file can be up to 512 MiB and 65,536 pixels per side. It accepts still,
-noninterlaced PNGs. When pixels change, `--diff` writes a private PNG at a new
+Each file can be up to 512 MiB, 65,536 pixels per side and 536,870,912 pixels
+in total. It accepts still, noninterlaced PNGs. When pixels change, `--diff` writes a private PNG at a new
 path. It shows changed pixels in pink and the rest in light gray.
 
 In MCP, `screenshot` with `save: true` returns the path and size instead of

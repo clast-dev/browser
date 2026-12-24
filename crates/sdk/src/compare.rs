@@ -6,9 +6,10 @@ use std::io::{self, BufReader, Read, Seek, Take, Write};
 use std::path::Path;
 
 // A Chromium capture can be 16384 CSS px on either side at up to 4x.
-// Admit those dimensions while capping compressed input independently.
 const MAX_SIDE: u32 = 65_536;
-const MAX_PIXELS: u64 = (MAX_SIDE as u64) * (MAX_SIDE as u64);
+// A page 8192 px wide at that height. A few MiB of PNG can claim far more,
+// and would keep the decoder busy for minutes.
+const MAX_PIXELS: u64 = 8192 * MAX_SIDE as u64;
 const MAX_MIB: u64 = 512;
 const MAX_BYTES: u64 = MAX_MIB * 1024 * 1024;
 const CHANGED: [u8; 3] = [255, 0, 96];
@@ -140,7 +141,13 @@ fn rows<'a>(file: &'a mut File, path: &Path) -> io::Result<Rows<'a>> {
     if header.width > MAX_SIDE || header.height > MAX_SIDE {
         return Err(file_error(
             path,
-            format_args!("dimensions exceed {MAX_SIDE} px per side ({MAX_PIXELS} pixels)"),
+            format_args!("dimensions exceed {MAX_SIDE} px per side"),
+        ));
+    }
+    if u64::from(header.width) * u64::from(header.height) > MAX_PIXELS {
+        return Err(file_error(
+            path,
+            format_args!("the image exceeds {MAX_PIXELS} pixels"),
         ));
     }
     let reader = decoder.read_info().map_err(|e| file_error(path, e))?;
@@ -351,6 +358,10 @@ mod tests {
             .write_header()
             .unwrap();
         assert!(error(&after).contains("65536 px"));
+        png::Encoder::new(File::create(&after).unwrap(), MAX_SIDE, 8193)
+            .write_header()
+            .unwrap();
+        assert!(error(&after).contains("536870912 pixels"));
 
         // A 1x1 RGB IHDR with Adam7 interlacing.
         fs::write(
