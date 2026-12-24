@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clast_browser_engine::geometry::{
     Answer, FRAME, Frame, GEOMETRY, SETTLE_TRIES, answer_error, interpolate, script,
 };
-use clast_browser_engine::{EngineError, PointFrame, Pointer, Refusal, Result, from_page_json};
+use clast_browser_engine::{
+    EngineError, PointFrame, Pointer, Refusal, Result, TabId, from_page_json,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::frames::Element;
-use crate::{Shared, Tab, Undo, engine, keys, lock_button, lock_held};
+use crate::{ChromiumContext, Shared, Tab, Undo, engine, keys, lock_button, lock_held};
 
 fn refused(r: &str, refusal: Refusal, detail: String) -> EngineError {
     clast_browser_engine::geometry::refused(r, refusal, detail, "cdp")
@@ -95,7 +97,7 @@ const OBSERVE: &str = "function () {
 /// One reading of [`OBSERVE`].
 #[derive(Deserialize)]
 pub(crate) struct Observed {
-    frame: Frame,
+    pub(crate) frame: Frame,
     pub(crate) content: [f64; 4],
     pub(crate) dpr: f64,
     pub(crate) viewport: [f64; 2],
@@ -118,7 +120,164 @@ impl Observed {
     }
 }
 
+/// What [`ChromiumContext::place`] read: the points in the viewport, the
+/// element's frame and the document both belong to.
+pub struct Placed {
+    pub points: Vec<[f64; 2]>,
+    pub frame: Frame,
+    pub revision: u64,
+}
+
+/// One mouse event at a viewport point, for [`ChromiumContext::mouse`].
+#[derive(Debug, Clone, Copy)]
+pub enum Mouse {
+    Move([f64; 2]),
+    /// Presses the left button.
+    Down([f64; 2]),
+    /// Releases it.
+    Up([f64; 2]),
+    /// The point, then the wheel's deltas.
+    Wheel([f64; 2], [f64; 2]),
+}
+
+impl ChromiumContext {
+    /// Sends one event of an agent's gesture, with the keys it holds down.
+    /// A button left down is released by [`Context::release_keys`].
+    ///
+    /// [`Context::release_keys`]: clast_browser_engine::Context::release_keys
+    pub async fn mouse(&self, tab: &TabId, event: Mouse) -> Result<()> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.turn().await?;
+        if !matches!(event, Mouse::Up(_)) {
+            self.hear_stops(&tab, &tab.session).await?;
+        }
+        let _capture = tab.capture.lock().await;
+        tab.mark_input();
+        let modifiers = keys::modifiers(&lock_held(&tab));
+        let send = |params: Value| self.call(&tab, "Input.dispatchMouseEvent", params);
+        match event {
+            Mouse::Move(at) => {
+                let down = {
+                    let mut button = lock_button(&tab);
+                    button.at = at;
+                    button.down
+                };
+                // Chromium starts an HTML drag only on a move that names the
+                // button.
+                let (button, buttons) = if down { ("left", 1) } else { ("none", 0) };
+                send(json!({
+                    "type": "mouseMoved", "x": at[0], "y": at[1],
+                    "button": button, "buttons": buttons, "modifiers": modifiers,
+                }))
+                .await
+                .map(drop)
+            }
+            Mouse::Down(at) => {
+                // Recorded before the press: a call dropped midway still
+                // gets the button released with the keys.
+                *lock_button(&tab) = Button { down: true, at };
+                let pressed = send(json!({
+                    "type": "mousePressed", "x": at[0], "y": at[1], "button": "left",
+                    "buttons": 1, "clickCount": 1, "modifiers": modifiers,
+                }))
+                .await;
+                if pressed.is_err() {
+                    let _ = self.release_button(&tab).await;
+                }
+                pressed.map(drop)
+            }
+            Mouse::Up(at) => {
+                *lock_button(&tab) = Button { down: true, at };
+                self.release_button(&tab).await
+            }
+            Mouse::Wheel(at, [dx, dy]) => send(json!({
+                "type": "mouseWheel", "x": at[0], "y": at[1],
+                "deltaX": dx, "deltaY": dy, "modifiers": modifiers,
+            }))
+            .await
+            .map(drop),
+        }
+    }
+
+    /// Whether a gesture left the button down in `tab`.
+    pub async fn button_held(&self, tab: &TabId) -> Result<bool> {
+        Ok(lock_button(&*self.tab(tab).await?).down)
+    }
+
+    /// Maps `points` in the frame of the element behind `r` to viewport
+    /// points and checks that the pointer reaches each. With `scroll` it
+    /// brings them (with no points, the element) into view first. For a host
+    /// that sends the mouse events itself ([`ChromiumContext::mouse`]).
+    pub async fn place(
+        &self,
+        tab: &TabId,
+        r: &str,
+        points: &[[f64; 2]],
+        frame: PointFrame,
+        scroll: bool,
+    ) -> Result<Placed> {
+        let tab = self.tab(tab).await?;
+        let _busy = tab.turn().await?;
+        let element = self
+            .page_element(&tab, r)
+            .await
+            .map_err(EngineError::before_input)?;
+        let geometry = |place: bool| json!([points, frame.border, frame.frac, place]);
+        if scroll && points.is_empty() {
+            let target = json!({ "backendNodeId": element.node });
+            let scroll = "DOM.scrollIntoViewIfNeeded";
+            self.on_element(&tab, r, &tab.session, scroll, target)
+                .await?;
+        } else if scroll {
+            self.reveal(&tab, r, &element, geometry(false)).await?;
+        }
+        let revision = tab.revision.get();
+        let (points, frame) = if points.is_empty() {
+            (Vec::new(), self.frame(&tab, r, &element).await?)
+        } else {
+            let placed = self
+                .run(&tab, r, &element, GEOMETRY, geometry(true))
+                .await?;
+            let frame = placed
+                .frame
+                .ok_or_else(|| EngineError::Engine("placement without a frame".into()))?;
+            (placed.points, frame)
+        };
+        // A navigation since the ref was resolved makes it stale here.
+        self.element(&tab, r)
+            .await
+            .map_err(EngineError::before_input)?;
+        Ok(Placed {
+            points,
+            frame,
+            revision,
+        })
+    }
+}
+
 impl Shared {
+    /// Scrolls the smallest rectangle holding every point of `geometry`
+    /// into view.
+    async fn reveal(&self, tab: &Tab, r: &str, element: &Element, geometry: Value) -> Result<()> {
+        let offsets = self.run(tab, r, element, GEOMETRY, geometry).await?.points;
+        // In the border box.
+        let (mut left, mut top, mut right, mut bottom) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for [x, y] in &offsets {
+            (left, top) = (left.min(*x), top.min(*y));
+            (right, bottom) = (right.max(*x), bottom.max(*y));
+        }
+        let rect = json!({ "x": left, "y": top, "width": (right - left).max(1.0), "height": (bottom - top).max(1.0) });
+        self.on_element(
+            tab,
+            r,
+            &tab.session,
+            "DOM.scrollIntoViewIfNeeded",
+            json!({ "backendNodeId": element.node, "rect": rect }),
+        )
+        .await
+        .map(drop)
+    }
+
     /// [`clast_browser_engine::Context::pointer`] on a loaded tab whose
     /// `busy` lock the caller holds.
     pub(crate) async fn point(
@@ -174,25 +333,7 @@ impl Shared {
             }
         };
         let geometry = |place: bool| json!([points, frame.border, frame.frac, place]);
-        let offsets = self
-            .run(tab, r, &element, GEOMETRY, geometry(false))
-            .await?
-            .points;
-        // The smallest rectangle holding every point, in the border box.
-        let (mut left, mut top, mut right, mut bottom) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for [x, y] in &offsets {
-            (left, top) = (left.min(*x), top.min(*y));
-            (right, bottom) = (right.max(*x), bottom.max(*y));
-        }
-        let rect = json!({ "x": left, "y": top, "width": (right - left).max(1.0), "height": (bottom - top).max(1.0) });
-        self.on_element(
-            tab,
-            r,
-            &tab.session,
-            "DOM.scrollIntoViewIfNeeded",
-            json!({ "backendNodeId": element.node, "rect": rect }),
-        )
-        .await?;
+        self.reveal(tab, r, &element, geometry(false)).await?;
         // Scrolling can change the layout (a scroll handler resizing the
         // element): map the points again, and place them, hit-test them and
         // read the frame they rest on in that same run.

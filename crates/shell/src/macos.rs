@@ -1092,6 +1092,28 @@ impl Shell {
         &self.frame
     }
 
+    /// The notice, unless it is one for the strip above a personal page.
+    fn notice_bar(&self) -> Option<String> {
+        self.notice.clone().filter(|_| !self.notice_in_strip())
+    }
+
+    /// The strip above a page that is not one of the window's own.
+    fn strip(&self) -> Option<String> {
+        let Some(watch) = &self.watching else {
+            return self.showing.as_ref().map(|s| s.banner.clone());
+        };
+        let personal = self.personal_tab();
+        let access = personal.and_then(|tab| self.personal.access(tab));
+        let has = access.map(|access| match access.held {
+            true => crate::PERSONAL_HELD,
+            false => crate::PERSONAL_SHARED,
+        });
+        let said = (watch.waiting.as_deref())
+            .or(self.personal_notice())
+            .or(has);
+        Some(said.unwrap_or(&watch.banner).to_owned())
+    }
+
     /// The line above the page, for native checks.
     #[doc(hidden)]
     pub fn notice(&self) -> Option<&str> {
@@ -1356,6 +1378,8 @@ impl Shell {
         self.agent_tabs = AgentTabs::default();
         self.workspace = None;
         self.sessions.list = None;
+        // A restarted service gives their ids to other sessions.
+        self.personal.workspaces.clear();
         self.sessions.stats = None;
         if self.usage_focus.contains_focused(window, cx) {
             self.focus.focus(window, cx);
@@ -2867,7 +2891,7 @@ impl Render for Shell {
                         )
                     })
                     .children(self.lost_notes(cx))
-                    .when_some(self.notice.clone(), |frame, notice| {
+                    .when_some(self.notice_bar(), |frame, notice| {
                         frame.child(
                             div()
                                 .px_4()
@@ -2888,64 +2912,66 @@ impl Render for Shell {
                                 .child(message),
                         )
                     })
-                    .when_some(
-                        self.watching
-                            .as_ref()
-                            .map(|w| w.banner.clone())
-                            .or_else(|| self.showing.as_ref().map(|s| s.banner.clone())),
-                        |frame, banner| {
-                            frame.child(
-                                div()
-                                    .id("watch-banner")
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .px_4()
-                                    .py_1()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(div().truncate().child(banner))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap_1()
-                                            .when(chromium.is_none() && self.driving(), |buttons| {
-                                                buttons.child(
-                                                    Button::new("hand-back-watched")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .label("Hand back")
-                                                        .on_click(cx.listener(
-                                                            |shell, _, _, cx| {
-                                                                shell.hand_back_watched(cx);
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            .child(
-                                                Button::new("stop-watching")
+                    .when_some(self.strip(), |frame, banner| {
+                        let full = banner.clone();
+                        frame.child(
+                            div()
+                                .id("watch-banner")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_4()
+                                .py_1()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    div()
+                                        .id("watch-banner-text")
+                                        .truncate()
+                                        .tooltip(move |window, cx| {
+                                            let place = sidebar_hint::Place::Toolbar;
+                                            sidebar_hint::build(&full, None, place, window, cx)
+                                        })
+                                        .child(banner),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .when(chromium.is_none() && self.driving(), |buttons| {
+                                            buttons.child(
+                                                Button::new("hand-back-watched")
                                                     .ghost()
                                                     .xsmall()
-                                                    .label(
-                                                        if chromium.is_some()
-                                                            && self.frame.active().is_none()
-                                                        {
-                                                            "New WebKit tab"
-                                                        } else if chromium.is_some() {
-                                                            "Back to workspace"
-                                                        } else {
-                                                            "Stop watching"
-                                                        },
-                                                    )
+                                                    .label("Hand back")
                                                     .on_click(cx.listener(|shell, _, _, cx| {
-                                                        shell.leave_watch(cx);
+                                                        shell.hand_back_watched(cx);
                                                     })),
-                                            ),
-                                    ),
-                            )
-                        },
-                    )
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("stop-watching")
+                                                .ghost()
+                                                .xsmall()
+                                                .label(
+                                                    if chromium.is_some()
+                                                        && self.frame.active().is_none()
+                                                    {
+                                                        "New WebKit tab"
+                                                    } else if chromium.is_some() {
+                                                        "Back to workspace"
+                                                    } else {
+                                                        "Stop watching"
+                                                    },
+                                                )
+                                                .on_click(cx.listener(|shell, _, _, cx| {
+                                                    shell.leave_watch(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
                     .children(self.save_offer_bar(cx))
                     .children(self.fill_offer_bar(cx))
                     .when(
@@ -3137,7 +3163,8 @@ fn open_window(
     // The personal profile belongs to the window, across service restarts.
     let personal = {
         let _entered = runtime.enter();
-        personal::start(preferences.clone(), updates.clone())
+        let service = endpoint.as_ref().ok().cloned();
+        personal::start(preferences.clone(), service, updates.clone())
     };
     cx.spawn(async move |_| {
         let mut reopen = Reopen::default();

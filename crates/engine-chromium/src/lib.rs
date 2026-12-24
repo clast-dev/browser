@@ -15,6 +15,7 @@ mod overlay;
 mod page_script;
 mod pick;
 mod pointer;
+pub use pointer::{Mouse, Placed};
 mod recording;
 mod release;
 mod request_rules;
@@ -38,6 +39,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::certificate_hosts::CertificateHostChange;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
+use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::hidden::Hidden;
 use clast_browser_engine::request_rules::{RuleChange, Rules};
 use clast_browser_engine::test_setup::SetupChange;
@@ -4777,8 +4779,8 @@ impl PageDiscovery {
                     return;
                 }
                 Ok(_) => {}
-                Err(RecvError::Lagged(_)) => return,
-                Err(RecvError::Closed) => return std::future::pending().await,
+                // Closed: the browser is gone.
+                Err(RecvError::Lagged(_) | RecvError::Closed) => return,
             }
         }
     }
@@ -4836,6 +4838,16 @@ impl ChromiumContext {
             tab.restyled.notify_one();
         }
         Ok(())
+    }
+
+    /// [`Context::screenshot`] with the frame of the element it maps onto,
+    /// for a host that sends both on.
+    pub async fn screenshot_with_frame(
+        &self,
+        tab: &TabId,
+        area: &Area,
+    ) -> Result<(Screenshot, Option<Frame>)> {
+        self.capture(tab, area, false).await
     }
 
     pub async fn discover_pages(&self) -> Result<PageDiscovery> {
@@ -5530,7 +5542,13 @@ impl ChromiumContext {
     }
 
     /// PNG of `area`. Only a frame for the person watching has their `notes`.
-    async fn capture(&self, tab: &TabId, area: &Area, notes: bool) -> Result<Screenshot> {
+    /// The screenshot, and the frame of the element it maps onto.
+    async fn capture(
+        &self,
+        tab: &TabId,
+        area: &Area,
+        notes: bool,
+    ) -> Result<(Screenshot, Option<Frame>)> {
         use clast_browser_engine::CaptureGeometry;
 
         let tab = self.tab(tab).await?;
@@ -5571,7 +5589,10 @@ impl ChromiumContext {
                 Some((0.0, 0.0, size("width")?, size("height")?))
             }
             Area::Element(r) => Some(self.element_box(&tab, r).await?),
-            Area::Recording(r) => return self.recording_frame(&tab, r, revision).await,
+            Area::Recording(r) => {
+                let shot = self.recording_frame(&tab, r, revision).await?;
+                return Ok((shot, None));
+            }
         };
         // An element is captured at CSS scale, so its pixels line up with
         // the points `pointer` takes; the page and viewport at device scale.
@@ -5620,6 +5641,7 @@ impl ChromiumContext {
         let png = base64::engine::general_purpose::STANDARD
             .decode(str_field(&shot, "data")?)
             .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))?;
+        let mut frame = None;
         let element = match (area, observed) {
             // A turned or scaled element's image is the box around it, not
             // its frame: no mapping to hand out.
@@ -5659,6 +5681,7 @@ impl ChromiumContext {
                         scale: before.dpr / before.dpr.max(0.1),
                     });
                 }
+                frame = Some(before.frame);
                 Some(ElementShot {
                     pointer: None,
                     scale: 1.0,
@@ -5673,12 +5696,13 @@ impl ChromiumContext {
             }
             _ => None,
         };
-        Ok(Screenshot {
+        let shot = Screenshot {
             png,
             revision,
             element,
             geometry,
-        })
+        };
+        Ok((shot, frame))
     }
 }
 
@@ -7153,11 +7177,11 @@ impl Context for ChromiumContext {
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
-        self.capture(tab, area, false).await
+        Ok(self.capture(tab, area, false).await?.0)
     }
 
     async fn watch_frame(&self, tab: &TabId) -> Result<Screenshot> {
-        self.capture(tab, &Area::Viewport, true).await
+        Ok(self.capture(tab, &Area::Viewport, true).await?.0)
     }
 
     async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {

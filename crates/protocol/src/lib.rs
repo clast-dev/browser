@@ -1786,6 +1786,13 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_revealed_passwords: Option<bool>,
     },
+    /// Owner only: a `hosted` workspace for tabs the app lends to the service,
+    /// answered like [`Op::CreateWorkspace`] (#566). The tabs stay the app's
+    /// own: ending the workspace leaves them open. It ends at once when its
+    /// host's connection does, and takes no other host after. A separate
+    /// operation, so a service from before it refuses it instead of making a
+    /// workspace that closes its tabs.
+    CreateLentWorkspace {},
     /// Owner only: a private test workspace for an unattended client
     /// (#610), answered like [`Op::CreateWorkspace`] (`mcp_auto`, so it ends
     /// once settled for a while). Never hosted; its agents can never ask for
@@ -6926,6 +6933,10 @@ mod tests {
             r#"{"op":"create_private_workspace","engine":"chromium","session_key":"k","wait_ms":1500}"#
         );
         assert_eq!(serde_json::from_str::<Op>(&line).unwrap(), private);
+        let line = r#"{"op":"create_lent_workspace"}"#;
+        let lent = Op::CreateLentWorkspace {};
+        assert_eq!(serde_json::to_string(&lent).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Op>(line).unwrap(), lent);
         let hello = ClientMessage::PrivateHello {
             protocol: PROTOCOL_VERSION,
             token: "t".into(),

@@ -127,10 +127,9 @@ console and **Evidence done** in the tab.
   prompt governs sharing with agents and isn't an OS security boundary.
   [Joining by approval](reference.md#joining-by-approval)
 - **One tab** hands a single tab to an agent that never joined your window.
-  Right-click a WebKit tab in the Mac app's sidebar and choose **Copy for
-  Agent**, then paste into the agent. Your own Chromium tabs don't offer it
-  yet. The text holds `/clast-browser claim <code>` and a
-  sentence for agents without that command. The code works once, expires
+  Right-click a tab in the Mac app's sidebar, WebKit or Chromium, and choose
+  **Copy for Agent**, then paste into the agent. The text holds
+  `/clast-browser claim <code>` and a sentence for agents without that command. The code works once, expires
   after 10 minutes, and copying again replaces an unused one. The agent
   sees and controls that tab and the tabs it opens from then on, never your
   other tabs. The tab keeps your sign-ins, so the agent could open another
