@@ -4000,7 +4000,7 @@ impl<E: Engine> Service<E> {
             mark_tab(ws, tab, grant, marks::Use::Opened);
         }
         if let (Some(url), Some(client)) = (&mut reload, &page)
-            && !ws.show_revealed_passwords
+            && Self::hides_passwords(ws, access)
             && let Some(tab) = engine_tab(client, epoch)
         {
             let known = ws.events.tab_secrets.typed(client);
@@ -4241,7 +4241,7 @@ impl<E: Engine> Service<E> {
             })
             .collect();
         let mut info = ws.tab_info(&tab).await.ok();
-        if !entry.show_revealed_passwords
+        if Self::hides_passwords(entry, access)
             && let Some(i) = &mut info
         {
             match ws.typed_passwords(&tab).await {
@@ -4337,7 +4337,8 @@ impl<E: Engine> Service<E> {
             Op::TabInfo { tab } => {
                 let tab = TabId(tab);
                 let mut info = ws.tab_info(&tab).await.map_err(fail)?;
-                if Self::hides_passwords(entry, access) {
+                // The owner's is the watch window's ([`Self::watch_url`]).
+                if Self::hides_passwords(entry, access) && *access != Access::Owner {
                     let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                     secrets::hide_page(&passwords, None, &mut info.url, &mut info.title);
                 }
@@ -4762,7 +4763,7 @@ impl<E: Engine> Service<E> {
                     messages,
                     missed_events: all.missed_events,
                 });
-                if !entry.show_revealed_passwords {
+                if Self::hides_passwords(entry, access) {
                     let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                     let secrets = &entry.events.tab_secrets;
                     secrets.hide(&client, &passwords, &mut reply);
@@ -6065,9 +6066,9 @@ impl<E: Engine> Service<E> {
     }
 
     /// Whether a reply on this access hides what a tab's password fields held.
-    /// Not from the person: their window shows the pages as they are.
+    /// Not from the person's app: its window shows the pages as they are.
     fn hides_passwords(ws: &WorkspaceEntry<Ctx<E::Context>>, access: &Access) -> bool {
-        !ws.show_revealed_passwords && !matches!(access, Access::Host | Access::Owner)
+        !ws.show_revealed_passwords && *access != Access::Host
     }
 
     /// One tab as `list_tabs` answers it, before its id gets the epoch.

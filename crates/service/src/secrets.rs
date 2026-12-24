@@ -41,6 +41,7 @@ pub(crate) const MIN_CREDENTIAL_BYTES: usize = 8;
 /// at 256 UTF-16 units, surrounding text included), so a start of a value of
 /// [`MIN_CUT`] characters or more that ends a quoted string, a parameter, a
 /// line (extracts) or the text, is redacted too.
+#[derive(Clone)]
 pub(crate) struct Redactor {
     values: Vec<Value>,
     /// Values by their first bytes, [`HEAD`] or all of a shorter one, so that
@@ -55,9 +56,7 @@ pub(crate) struct Redactor {
     /// one is all of a parameter or a string.
     whole: HashMap<String, Matching>,
     whole_lengths: Vec<usize>,
-    /// The values as a host has them, for the hosts of the URLs in a text
-    /// ([`Tabs::known`]). In all of it, the password `Password` would take an
-    /// ordinary word with it.
+    /// The values as a host has them ([`Self::and_hosts`]).
     hosts: Option<Arc<Self>>,
 }
 
@@ -174,6 +173,14 @@ impl Redactor {
         let lowercase = self.for_host();
         let lowercase = lowercase.iter().flat_map(|r| r.values.iter().cloned());
         Self::of(values.chain(lowercase))
+    }
+
+    /// The values also in lowercase in the hosts of the URLs in a text. In all
+    /// of it, the password `Password` would take an ordinary word with it.
+    fn and_hosts(mut self: Arc<Self>) -> Arc<Self> {
+        let hosts = self.for_host();
+        Arc::make_mut(&mut self).hosts = hosts;
+        self
     }
 
     /// The values also as an engine leaves them once it hid `passwords` in
@@ -436,7 +443,8 @@ impl Redactor {
             Reply::NetworkMessages(m) => crate::traffic::each_message(m, &mut |s| self.str(s)),
             Reply::ResponseBody(body) => body.text.iter_mut().for_each(|t| self.untrusted(t)),
             Reply::RequestDetails(d) => {
-                crate::traffic::each_string(d, &mut |s| self.str(s));
+                // First, or a shorter value hidden in it leaves the rest of a
+                // longer one.
                 let headers = (d.steps.iter_mut()).flat_map(|s| &mut s.request_headers);
                 let named = |name: &str| [":authority", "host"].contains(&name);
                 for header in headers.filter(|h| named(&h.name.to_ascii_lowercase())) {
@@ -444,6 +452,7 @@ impl Redactor {
                         hosts.str(&mut header.value);
                     }
                 }
+                crate::traffic::each_string(d, &mut |s| self.str(s));
             }
             _ => {}
         }
@@ -487,17 +496,27 @@ pub(crate) fn hide_page(
     let Some(all) = shown_values(passwords, known) else {
         return;
     };
-    // A browser shows a page without a title by its address.
-    let address = hosts(url)
-        .next()
-        .is_some_and(|host| title.contains(&url[host]));
     let in_address = all.for_address();
-    let for_title = if address { &in_address } else { &Some(all) };
+    let for_title = if is_address(title, url) {
+        &in_address
+    } else {
+        &Some(all.and_hosts())
+    };
     for (values, text) in [(for_title, title), (&in_address, url)] {
         if let Some(values) = values {
             values.str(text);
         }
     }
+}
+
+/// Whether `title` is what a browser shows for the page at `url` when it has
+/// none: its address, mostly without the scheme and never with a login.
+fn is_address(title: &str, url: &str) -> bool {
+    let shown = title.split_once("://").map_or(title, |(_, rest)| rest);
+    let host = hosts(url).next().map(|host| &url[host]);
+    let host = host.map(|host| host.rsplit_once('@').map_or(host, |(_, host)| host));
+    let rest = host.and_then(|host| shown.strip_prefix(host));
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
 }
 
 fn shown_values(passwords: &[String], known: Option<&Redactor>) -> Option<Arc<Redactor>> {
@@ -506,11 +525,12 @@ fn shown_values(passwords: &[String], known: Option<&Redactor>) -> Option<Arc<Re
 }
 
 /// Where the hosts of the URLs in `s` are, with a login and a port. A page's
-/// comments and paths have `//` too, so only one after a scheme counts.
+/// comments and paths have `//` too, so only one after a scheme counts. A host
+/// can have a `'` in it.
 fn hosts(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     s.match_indices("://").filter_map(|(at, mark)| {
         let start = at + mark.len();
-        let ends = |c: char| c.is_whitespace() || "/?#\\\"'`<>".contains(c);
+        let ends = |c: char| c.is_whitespace() || "/?#\\\"`<>".contains(c);
         let end = s[start..].find(ends).map_or(s.len(), |len| start + len);
         (start < end).then_some(start..end)
     })
@@ -779,12 +799,8 @@ impl Tabs {
     pub(crate) fn known(&self, tab: &str, passwords: &[String]) -> Option<Arc<Redactor>> {
         let fields = Redactor::passwords(passwords);
         let typed = self.typed(tab);
-        let mut all = Redactor::combined(fields.iter().chain(&typed).map(|r| &**r))?;
-        let hosts = all.for_host();
-        if let Some(all) = Arc::get_mut(&mut all) {
-            all.hosts = hosts;
-        }
-        Some(all)
+        let all = Redactor::combined(fields.iter().chain(&typed).map(|r| &**r));
+        all.map(|all| all.and_hosts())
     }
 
     /// The values secret workflows typed in `tab`, for any answer about it
@@ -1140,12 +1156,32 @@ mod tests {
                 "/go?to=http%3A%2F%2Fhunter22.test%2Fhunter22",
                 "/go?to=http%3A%2F%2F[secret].test%2Fhunter22",
             ),
+            ("http://it'hunter22.test/", "http://it'[secret].test/"),
             ("hunter22 //hunter22 ://", "hunter22 //hunter22 ://"),
         ] {
             let mut s = text.to_owned();
             known.str(&mut s);
             assert_eq!(s, shown);
         }
+
+        // A shorter one hidden first would leave the end of the longer one.
+        let details = serde_json::json!({
+            "id": "r1", "origin": "", "nonce": "", "resource_type": "Fetch",
+            "timing": {}, "steps": [{
+                "method": "GET", "url": "http://hunter22.test/", "path": "/",
+                "request_headers": [{ "name": "Host", "value": "hunter22.test" }],
+            }],
+        });
+        let details = serde_json::from_value(details).unwrap();
+        let mut reply = Reply::RequestDetails(Box::new(details));
+        let held = ["hunter".to_owned(), "Hunter22".to_owned()];
+        Tabs::default().hide("t1", &held, &mut reply);
+        let Reply::RequestDetails(details) = reply else {
+            unreachable!()
+        };
+        let step = &details.steps[0];
+        assert_eq!(step.request_headers[0].value, "[secret].test");
+        assert_eq!(step.url, "http://[secret].test/");
     }
 
     #[test]
@@ -1169,8 +1205,13 @@ mod tests {
             ),
             (
                 "Password",
-                ["http://a.test/", "Your password"],
-                ["http://a.test/", "Your password"],
+                ["http://a.test/", "a.test: your password"],
+                ["http://a.test/", "a.test: your password"],
+            ),
+            (
+                "Hunter22",
+                ["http://a.test/", "Go to http://hunter22.test/"],
+                ["http://a.test/", "Go to http://[secret].test/"],
             ),
             (
                 "12",
