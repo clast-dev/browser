@@ -16,7 +16,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-clast-browser-sdk = { workspace = true, features = ["automation", "browser", "inspect", "recording", "signin", "unstable-notes"] }
+clast-browser-sdk = { workspace = true, features = ["automation", "browser", "compare", "inspect", "recording", "signin", "unstable-notes"] }
 base64.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
