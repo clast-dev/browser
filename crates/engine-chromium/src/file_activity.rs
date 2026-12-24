@@ -572,19 +572,6 @@ impl Actor {
             .filter(|_| root.as_ref().is_none_or(|root| !root.shown))
             .and_then(|frame| self.popups.get(frame));
         let from = if let Some(from) = opener {
-            if self.closes.load(Ordering::Acquire) {
-                let cdp = self.cdp.clone();
-                let target = json!({ "targetId": frame });
-                tokio::spawn(async move {
-                    // Not one that came to show a page before it was known.
-                    let info = cdp.call(None, "Target.getTargetInfo", target.clone());
-                    let info = info.await.unwrap_or_default();
-                    let url = info.pointer("/targetInfo/url").and_then(Value::as_str);
-                    if matches!(url, Some("" | "about:blank")) {
-                        cdp.send_and_forget(None, "Target.closeTarget", target);
-                    }
-                });
-            }
             Some(from.clone())
         } else if let Some(root) = &root {
             Some(
@@ -597,32 +584,43 @@ impl Actor {
                 .map(|doc| doc.source.clone())
                 .or_else(|| session.and_then(|session| self.session(session)))
         };
-        let Some(from) = from else { return };
+        let Some(mut from) = from else { return };
+        // Empty, or with a page that this has not heard of yet.
+        let unknown = opener.is_some() || (root.is_some() && document.is_none());
+        let tab =
+            (frame.filter(|_| unknown && self.closes.load(Ordering::Acquire))).map(|target| {
+                NewTab {
+                    cdp: self.cdp.clone(),
+                    roots: self.roots.clone(),
+                    target: target.to_owned(),
+                }
+            });
         if self.seen.len() == RECENT_DOWNLOADS {
             self.seen.pop_front();
         }
         self.seen.push_back(guid.to_owned());
         let opening = root.is_some_and(|root| root.opening);
-        let answer = match (attached, allowed && !opening) {
-            (true, true) => self.apps.request(
-                &from.tab,
-                from.origin,
-                AppWant::Download {
-                    url: p["url"].as_str().unwrap_or_default().into(),
-                    filename: p["suggestedFilename"].as_str().unwrap_or_default().into(),
-                },
-                &from.passwords.read().values(),
-            ),
-            _ => {
-                let outcome = if attached || opening {
-                    FileOutcome::Refused
-                } else {
-                    FileOutcome::NoApp
-                };
-                self.apps
-                    .report(&from.tab, FileActivity::Download, outcome, None);
-                None
-            }
+        let asks = attached && allowed && !opening;
+        if !asks {
+            let outcome = if attached || opening {
+                FileOutcome::Refused
+            } else {
+                FileOutcome::NoApp
+            };
+            self.apps
+                .report(&from.tab, FileActivity::Download, outcome, None);
+        }
+        let want = AppWant::Download {
+            url: p["url"].as_str().unwrap_or_default().into(),
+            filename: p["suggestedFilename"].as_str().unwrap_or_default().into(),
+        };
+        let ask = |apps: &dyn AppRequests, from: &Source, want| {
+            let passwords = from.passwords.read().values();
+            apps.request(&from.tab, from.origin.clone(), want, &passwords)
+        };
+        let asked = match &tab {
+            None if asks => ask(&*self.apps, &from, want.clone()),
+            _ => None,
         };
         let Some(staging) = &self.staging else { return };
         let job = Transfer {
@@ -633,11 +631,14 @@ impl Actor {
             guid: guid.to_owned(),
             running: true,
         };
-        let Some(mut answer) = answer else {
-            // Drop asks Chromium to cancel and removes anything already on
-            // disk. Terminal progress also cleans up a racing write.
+        if asked.is_none() && !(asks && tab.is_some()) {
+            // Dropping the job asks Chromium to cancel and removes anything
+            // already on disk. Terminal progress also cleans up a racing write.
+            if let Some(tab) = tab {
+                tokio::spawn(async move { tab.settle(&mut from).await });
+            }
             return;
-        };
+        }
         let (progress, terminal) = watch::channel(Progress::Running);
         self.downloads.insert(guid.to_owned(), progress);
         let (apps, open, active) = (self.apps.clone(), self.open.clone(), self.active.clone());
@@ -646,7 +647,16 @@ impl Actor {
         self.work.spawn(async move {
             let _active = active;
             let guid = job.guid.clone();
-            if let Some(outcome) = job.finish(&mut answer, terminal, open).await {
+            let asked = match tab {
+                Some(tab) => {
+                    tab.settle(&mut from).await;
+                    ask(&*apps, &from, want)
+                }
+                None => asked,
+            };
+            if let Some(mut answer) = asked
+                && let Some(outcome) = job.finish(&mut answer, terminal, open).await
+            {
                 let request = Some(answer.request());
                 apps.report(&from.tab, FileActivity::Download, outcome, request);
             }
@@ -677,6 +687,33 @@ impl Actor {
                     json!({ "browserContextId": self.context, "guid": guid }),
                 );
             }
+        }
+    }
+}
+
+/// A new tab that began a download before its page was known.
+struct NewTab {
+    cdp: Arc<Cdp>,
+    roots: Arc<Mutex<HashMap<String, Root>>>,
+    target: String,
+}
+
+impl NewTab {
+    /// Closes it if it is empty. If it came to show a page after all, that
+    /// page asks and not the one that opened it: `from` gets its origin.
+    async fn settle(self, from: &mut Source) {
+        let target = json!({ "targetId": self.target });
+        let info = self.cdp.call(None, "Target.getTargetInfo", target.clone());
+        let info = info.await.unwrap_or_default();
+        match info.pointer("/targetInfo/url").and_then(Value::as_str) {
+            None => {}
+            Some("" | "about:blank") => {
+                let used = |root: &Root| root.frame == self.target && root.shown;
+                if !lock(&self.roots).values().any(used) {
+                    (self.cdp).send_and_forget(None, "Target.closeTarget", target);
+                }
+            }
+            Some(url) => from.origin = security_origin(&json!(url)),
         }
     }
 }

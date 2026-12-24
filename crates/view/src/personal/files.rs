@@ -297,6 +297,7 @@ mod tests {
     /// a new tab for `/late`, which has to be told to go on after a few bytes.
     /// A click on `/fills` writes the link into a new blank tab, and one on
     /// `/opens` opens a tab that closes itself soon after its link is used.
+    /// `/goes?ORIGIN` links to a page there that downloads as soon as it shows.
     async fn site() -> (String, Arc<Notify>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -326,6 +327,11 @@ mod tests {
                             body = opens(format!(
                                 "window.open('').document.body.innerHTML=`{link}`.replace('/report', location.origin + '/report')"
                             ));
+                        } else if let Some(there) = request.strip_prefix("GET /goes?") {
+                            let there = there.split(' ').next().unwrap();
+                            body = opens(format!("window.open('{there}/auto')"));
+                        } else if request.starts_with("GET /auto ") {
+                            body = "<title>auto</title><script>location='/report'</script>".into();
                         } else if request.starts_with("GET /opens ") {
                             body = opens("window.open('/closes')".into());
                         } else if request.starts_with("GET /closes ") {
@@ -712,6 +718,22 @@ mod tests {
         };
         assert_eq!(ended, FileEvent::Ended(request.id));
         assert!(browser.context_for(&tab).is_some(), "its opener stays");
+        browser.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_download_names_the_page_that_began_it_and_not_its_opener() {
+        let state = tempfile::tempdir().unwrap();
+        let ((origin, _rest), (other, _more)) = (site().await, site().await);
+        let mut browser = Personal::new(state.path().into());
+        let (_answers, mut events) = browser.answer_files();
+        let tab = browser.open().await.unwrap();
+        let context = browser.context_for(&tab).unwrap().clone();
+        let page = format!("{origin}/goes?{other}");
+        context.navigate(&tab, &page).await.unwrap();
+        let new = open_from(&mut browser, &tab).await;
+        assert_eq!(asked(&mut events).await.origin, other);
+        title(&browser, &new, "auto").await;
         browser.shutdown().await;
     }
 }

@@ -77,8 +77,10 @@ impl PersonalContext {
     }
 
     fn person_acts(&self, tab: &TabId, input: &DriveInput) {
-        use DriveInput::{Click, Down, Key, Text};
-        if matches!(input, Click { .. } | Down { .. } | Key(_) | Text(_)) {
+        use DriveInput::{Copy, Move, Scale, Up, Wheel};
+        // What only looks, or ends what began before, may come at any time.
+        let looks = matches!(input, Move { .. } | Wheel(..) | Scale(_) | Copy { .. });
+        if !looks && !matches!(input, Up { .. }) {
             self.acts(tab, false);
         }
     }

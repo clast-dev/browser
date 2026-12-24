@@ -107,6 +107,15 @@ impl Files {
         self.0.retain(|item| item.request.id != id);
     }
 
+    /// Where running downloads go.
+    fn taken(&self) -> Vec<PathBuf> {
+        let saving = self.0.iter().filter_map(|item| match &item.state {
+            State::Saving(path) => path.clone(),
+            _ => None,
+        });
+        saving.collect()
+    }
+
     /// Whether `tab` has a question that waits for the person.
     pub(super) fn asks(&self, tab: &Tab) -> bool {
         let mut of_tab = self.0.iter().filter(|item| item.tab() == tab.0);
@@ -260,7 +269,10 @@ impl Shell {
     ) {
         match choice {
             Choice::Panel => self.ask_with_panel(id, window, cx),
-            Choice::Save => self.save_to_downloads(id, cx),
+            Choice::Save => match downloads() {
+                Some(folder) => self.save_into(id, folder, cx),
+                None => self.error = Some("Home folder unavailable".into()),
+            },
             Choice::No => {
                 if let Some(item) = self.personal.files.item(id) {
                     item.answers.answer(id, AppAnswer::Refuse);
@@ -271,11 +283,8 @@ impl Shell {
         cx.notify();
     }
 
-    fn save_to_downloads(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(folder) = downloads() else {
-            self.error = Some("Home folder unavailable".into());
-            return;
-        };
+    /// Saves the download in `folder`, under a name that is free there.
+    fn save_into(&mut self, id: u64, folder: PathBuf, cx: &mut Context<Self>) {
         let Some(name) = self
             .personal
             .files
@@ -284,12 +293,7 @@ impl Shell {
         else {
             return;
         };
-        let taken: Vec<PathBuf> = (self.personal.files.0.iter())
-            .filter_map(|item| match &item.state {
-                State::Saving(path) => path.clone(),
-                _ => None,
-            })
-            .collect();
+        let taken = self.personal.files.taken();
         if let Some(item) = self.personal.files.item(id) {
             // The tab may close before the name is found.
             item.answers.want(id);
@@ -297,13 +301,20 @@ impl Shell {
         }
         // macOS may ask the person about the folder first, which takes as
         // long as they do.
+        let place = folder.clone();
         let free = cx.background_executor().spawn(async move {
-            let _ = std::fs::create_dir_all(&folder);
-            free_name(&folder, &name, &taken)
+            let _ = std::fs::create_dir_all(&place);
+            free_name(&place, &name, &taken)
         });
         cx.spawn(async move |shell, cx| {
             let path = free.await;
-            let _ = shell.update(cx, |shell, cx| shell.save_file(id, path, false, cx));
+            let _ = shell.update(cx, |shell, cx| {
+                // Another download may have got the name meanwhile.
+                match shell.personal.files.taken().contains(&path) {
+                    true => shell.save_into(id, folder, cx),
+                    false => shell.save_file(id, path, false, cx),
+                }
+            });
         })
         .detach();
     }
@@ -637,5 +648,33 @@ mod tests {
             assert_eq!(line.as_deref(), Some("shop.example asks for files."));
         });
         done.unwrap();
+    }
+
+    #[gpui::test]
+    fn two_downloads_of_one_name_saved_at_once_get_two_names(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let state = tempfile::tempdir().unwrap();
+        let (answers, _events) = Personal::new(state.path().into()).answer_files();
+        let folder = state.path().join("Downloads");
+        let saving = window.update(cx, |shell, window, cx| {
+            for id in [1, 2] {
+                let event = Reply::File(download(id, "t1", "a.pdf"), answers.clone());
+                shell.personal_reply(event, window, cx);
+            }
+            for id in [1, 2] {
+                shell.save_into(id, folder.clone(), cx);
+            }
+        });
+        saving.unwrap();
+        cx.run_until_parked();
+        let taken = window.update(cx, |shell, _, _| shell.personal.files.taken());
+        let mut taken = taken.unwrap();
+        taken.sort();
+        assert_eq!(taken, [folder.join("a (2).pdf"), folder.join("a.pdf")]);
     }
 }
