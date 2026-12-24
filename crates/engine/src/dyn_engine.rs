@@ -278,6 +278,7 @@ macro_rules! context_methods {
     fn usage() -> Result<Usage>;
     fn tab_stats() -> Result<Vec<(TabId, TabStats)>>;
     fn locate(tab: &$a TabId, selector: &$a str) -> Result<Option<Located>>;
+    fn frame_of(tab: &$a TabId, r: &$a str) -> Result<Option<String>>;
     fn is_visible(tab: &$a TabId, r: &$a str) -> Result<bool>;
     fn describe(tab: &$a TabId, r: &$a str) -> Result<Described>;
     fn inspect(
