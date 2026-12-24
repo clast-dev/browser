@@ -210,7 +210,8 @@ pub(crate) async fn probe_past_exit(socket: &Path) -> Result<Probe> {
 }
 
 /// Sends `message` and reads one answer; `None` when it is nothing this
-/// client can read. A service answers everything, so no answer is an error.
+/// client can read. A service answers everything with a line, so less than
+/// one is an error.
 async fn round_trip(stream: Stream, message: &ClientMessage) -> Result<Option<ServerMessage>> {
     let (read, mut write) = stream.into_split();
     let mut line = serde_json::to_string(message).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -220,8 +221,8 @@ async fn round_trip(stream: Stream, message: &ClientMessage) -> Result<Option<Se
     let mut reader = BufReader::new(read);
     let read = reader.read_line(&mut answer);
     match tokio::time::timeout(PROBE_TIMEOUT, read).await {
-        Ok(Ok(0)) => Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
-        Ok(Ok(_)) => Ok(serde_json::from_str(&answer).ok()),
+        Ok(Ok(_)) if answer.ends_with('\n') => Ok(serde_json::from_str(&answer).ok()),
+        Ok(Ok(_)) => Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
         Ok(Err(e)) => Err(e.into()),
         Err(_) => Err(Error::Protocol(
             "the browser service did not answer a status request".into(),
