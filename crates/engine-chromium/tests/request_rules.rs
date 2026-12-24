@@ -314,6 +314,17 @@ impl Page {
         }
     }
 
+    /// The tab's documents that did not load, and why. Only soon after they
+    /// came: their polls push them out of the list.
+    async fn unloaded(&self, tab: &TabId) -> Vec<String> {
+        let requests = self.context.network(tab).await.unwrap().entries;
+        let documents = requests.iter().filter(|r| r.resource_type == "Document");
+        documents
+            .filter(|r| r.status.is_none())
+            .map(|r| format!("{}: {:?}", r.url, r.failure))
+            .collect()
+    }
+
     /// The requests that `/polls` pages sent after `from` and the server got,
     /// however late.
     fn polls_since(&self, from: u128) -> usize {
@@ -858,9 +869,17 @@ async fn first_rules_while_documents_come(isolate_sites: bool) {
         let from = now();
         // Time for more of each document's requests.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let mocked = page.mocked(&tab, documents).await;
+        let mocked = async {
+            let mocked = page.mocked(&tab, documents);
+            let Ok(all) = tokio::time::timeout(Duration::from_secs(1), mocked).await else {
+                let unloaded = page.unloaded(&tab).await;
+                return (page.mocked(&tab, documents).await, unloaded);
+            };
+            (all, Vec::new())
+        };
+        let (mocked, unloaded) = mocked.await;
         assert_eq!(page.polls_since(from), 0, "/{path} after {wait} ms");
-        assert_eq!(mocked, documents, "/{path} after {wait} ms");
+        assert_eq!(mocked, documents, "/{path} after {wait} ms: {unloaded:?}");
         page.context.close_tab(&tab).await.unwrap();
     }
 }
