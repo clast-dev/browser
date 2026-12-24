@@ -150,16 +150,17 @@ impl Png {
 /// Which tab grants a note was sent to.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sent {
-    /// When the person last sent it, by [`Notes::sends`]; 0 for a draft.
+    /// When the person last sent it to every agent that has the tab, by
+    /// [`Notes::sends`]; 0 if they never did.
     at: u64,
-    /// Set if it went with a code: only to the claim made then.
+    /// The claim whose code it last went with, by the same count.
     with: Option<u64>,
 }
 
 impl Sent {
     /// Whether it went to the grant that has what was sent after `sends`.
     pub(crate) fn reaches(self, sends: u64) -> bool {
-        self.at > sends && self.with.is_none_or(|with| with == sends)
+        self.at > sends || self.with == Some(sends)
     }
 }
 
@@ -410,21 +411,22 @@ impl Notes {
     pub(crate) fn send(&mut self, epoch: u32, tab: Option<&str>, host: bool) -> Vec<Note> {
         self.at(epoch);
         let which = |e: &Entry| (host || !e.host_draft) && tab.is_none_or(|tab| e.note.tab == tab);
-        self.open_drafts(None, which)
+        self.sends += 1;
+        let sent = Sent {
+            at: self.sends,
+            with: None,
+        };
+        self.open_drafts(sent, which)
     }
 
-    fn open_drafts(&mut self, with: Option<u64>, which: impl Fn(&Entry) -> bool) -> Vec<Note> {
-        self.sends += 1;
+    fn open_drafts(&mut self, sent: Sent, which: impl Fn(&Entry) -> bool) -> Vec<Note> {
         self.items
             .iter_mut()
             .filter(|e| e.note.status == NoteStatus::Draft && which(e))
             .map(|e| {
                 e.note.status = NoteStatus::Open;
                 e.host_draft = false;
-                e.sent = Sent {
-                    at: self.sends,
-                    with,
-                };
+                e.sent = sent;
                 e.advance_request();
                 e.note.clone()
             })
@@ -447,21 +449,26 @@ impl Notes {
         handover
     }
 
-    /// Sends the drafts of `handover`, and its waiting notes again to the
-    /// claimant. No other agent that has the tab gets a draft of it. Returns how much was sent before, for
-    /// [`Self::sent_on`], and the drafts it opened. A note of an older
-    /// browser context, or one that moved on since, stays as it is.
+    /// Sends the drafts of `handover`, and its waiting notes again, to the
+    /// claimant and to no other agent that has the tab. Returns how much was
+    /// sent before, for [`Self::sent_on`], and the drafts it opened. A note of
+    /// an older browser context, or one that moved on since, stays as it is.
     pub(crate) fn hand_over(&mut self, handover: &Handover) -> (u64, Vec<Note>) {
         let before = self.sends;
+        // Each claim has a number of its own.
+        self.sends += 1;
         if self.epoch != handover.epoch {
             return (before, Vec::new());
         }
         let named = |e: &Entry| handover.notes.contains(&e.note.note);
-        let opened = self.open_drafts(Some(before), named);
+        let sent = Sent {
+            at: 0,
+            with: Some(before),
+        };
+        let opened = self.open_drafts(sent, named);
         for e in &mut self.items {
             if e.note.status == NoteStatus::Open && named(e) {
-                e.sent.at = self.sends;
-                e.sent.with = e.sent.with.and(Some(before));
+                e.sent.with = Some(before);
             }
         }
         (before, opened)
@@ -561,10 +568,14 @@ impl Notes {
         Ok((note, publish))
     }
 
-    /// The person sent note `id` once more, by an edit, a reply or a reopen.
+    /// The person sent note `id` once more, by an edit, a reply or a reopen:
+    /// to those it went to.
     fn sent_again(&mut self, epoch: u32, id: &str) -> Result<(), ErrorBody> {
         let sends = self.sends + 1;
-        self.entry(epoch, id)?.sent.at = sends;
+        let sent = &mut self.entry(epoch, id)?.sent;
+        if sent.at > 0 {
+            sent.at = sends;
+        }
         self.sends = sends;
         Ok(())
     }
@@ -1284,6 +1295,41 @@ mod tests {
         );
         let err = notes.image(0, &n.note, NoteImage::Pinned).unwrap_err();
         assert_eq!(err.code, ErrorCode::NoteState);
+    }
+
+    #[test]
+    fn a_code_hands_notes_to_its_claimant_alone() {
+        let mut notes = Notes::default();
+        let listed = |notes: &mut Notes, claim: u64| {
+            let listed = notes.list(0, false, false, |_, sent| sent.reaches(claim));
+            listed.into_iter().map(|n| n.note).collect::<Vec<_>>()
+        };
+        let sent = draft(&mut notes, 0).note;
+        notes.send(0, None, true);
+        // This one also has the tab, and claims after that.
+        let (other, _) = notes.hand_over(&Handover::default());
+        let private = draft(&mut notes, 0).note;
+        let handover = notes.handover("t1");
+        assert_eq!(handover.drafts, 1);
+        let (claimant, opened) = notes.hand_over(&handover);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(listed(&mut notes, claimant), [&*sent, &*private]);
+        assert!(listed(&mut notes, other).is_empty());
+
+        // An edit goes to those the note went to.
+        let revision = opened[0].request_revision.unwrap();
+        notes
+            .edit(0, &private, revision, "larger".into(), true)
+            .unwrap();
+        assert!(notes.sent_on(&private, claimant).is_some());
+        assert!(notes.sent_on(&private, other).is_none());
+
+        // The next claim takes the place of the last.
+        let (next, _) = notes.hand_over(&notes.handover("t1"));
+        assert_eq!(listed(&mut notes, next), [&*sent, &*private]);
+        assert!(listed(&mut notes, claimant).is_empty());
+        // Even one with no notes shares no number with another.
+        assert_ne!(notes.hand_over(&Handover::default()).0, next);
     }
 
     /// The person's app gets the notes as they are kept.

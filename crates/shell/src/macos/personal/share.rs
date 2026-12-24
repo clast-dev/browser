@@ -115,7 +115,12 @@ impl Relays {
     pub(super) async fn end(&mut self) {
         if let Some(Running { commands, task, .. }) = self.running.take() {
             drop(commands);
-            let _ = tokio::time::timeout(END_WITHIN, task).await;
+            let abort = task.abort_handle();
+            if tokio::time::timeout(END_WITHIN, task).await.is_err() {
+                // Or it could speak up beside the next one. Its workspace
+                // ends with its connection.
+                abort.abort();
+            }
         }
     }
 }

@@ -160,28 +160,9 @@ fn is_web(url: &str) -> bool {
 }
 
 /// Whether only an agent asks for `call`, and it changes the page. The
-/// person's notes run on this host too.
+/// person's notes run on this host too, and drive the page.
 fn acts(call: &HostOp) -> bool {
-    matches!(
-        call,
-        HostOp::CloseTab
-            | HostOp::Navigate { .. }
-            | HostOp::SetViewport { .. }
-            | HostOp::Back
-            | HostOp::Forward
-            | HostOp::Reload
-            | HostOp::Click { .. }
-            | HostOp::Type { .. }
-            | HostOp::Press { .. }
-            | HostOp::KeyDown { .. }
-            | HostOp::KeyUp { .. }
-            | HostOp::Fill { .. }
-            | HostOp::SelectOption { .. }
-            | HostOp::Paste { .. }
-            | HostOp::Upload { .. }
-            | HostOp::AnswerDialog { .. }
-            | HostOp::Mouse { .. }
-    )
+    call.mutates() && !matches!(call, HostOp::Drive { .. })
 }
 
 fn unknown(tab: &str) -> EngineError {
@@ -522,18 +503,15 @@ impl Shared {
     }
 
     async fn relay(&self, TabEvent { tab: page, kind }: TabEvent) -> Result<()> {
+        if matches!(kind, TabEventKind::Closed) {
+            locked(&self.others).remove(&page);
+        }
         if !self.serves(&page) {
-            match kind {
-                TabEventKind::Opened => {
-                    self.adopt(&page).await?;
-                    if !self.serves(&page) {
-                        locked(&self.others).insert(page);
-                    }
+            if matches!(kind, TabEventKind::Opened) {
+                self.adopt(&page).await?;
+                if !self.serves(&page) {
+                    locked(&self.others).insert(page);
                 }
-                TabEventKind::Closed => {
-                    locked(&self.others).remove(&page);
-                }
-                _ => {}
             }
             return Ok(());
         }
@@ -734,20 +712,22 @@ impl Shared {
         let (shared, tab) = (self.clone(), page.clone());
         let free = move || {
             let Some(page) = &tab else { return Ok(()) };
-            match shared.with(page, |known| {
-                (known.held, known.lost != lost || known.reach.is_empty())
-            }) {
+            // The tab may stay served for its notes or for another agent,
+            // whose own call can try again.
+            let free = |known: &mut Page| {
+                let shared = known.lost == lost && !known.reach.is_empty();
+                (known.held, shared)
+            };
+            match shared.with(page, free) {
                 Some((true, _)) => {
                     let refused = "a person took over this tab";
                     Err(EngineError::UnderHumanControl(refused.into()))
                 }
-                // Its agent lost the tab, which may stay served for its
-                // notes or for another agent.
-                Some((_, true)) | None => {
-                    let refused = "the tab is not shared any more";
+                Some((false, true)) => Ok(()),
+                _ => {
+                    let refused = "an agent lost this tab before the call could start";
                     Err(EngineError::Engine(refused.into()))
                 }
-                Some((false, false)) => Ok(()),
             }
         };
         let ran = async {
