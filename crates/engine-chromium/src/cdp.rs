@@ -69,8 +69,8 @@ impl CdpError {
         Self {
             stuck: true,
             ..Self::new(
-                "the page is stuck in a script; end a recording, trace or live view of the tab, \
-                 or close it",
+                "the page is stuck in a script; close the tab, or end a recording, trace or live \
+                 view that holds it",
             )
         }
     }

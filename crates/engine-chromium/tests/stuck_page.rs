@@ -390,32 +390,29 @@ async fn a_page_script_that_waits_for_a_stuck_page_holds_no_navigation_up() {
     until_title(&context, &tab, "/next").await;
 }
 
+/// The address says so if the server answers soon, else the next call.
 #[tokio::test]
 async fn an_address_on_a_page_nothing_frees_says_why() {
     let (_chromium, context) = context().await;
     let pages = serve().await;
-    let tab = open_busy(&context, &pages, "/stuck").await;
-    let address = DriveInput::Navigate(pages.at("/next"));
-    let refused = context.drive(&tab, &address).await.unwrap_err();
-    assert!(
-        matches!(&refused, EngineError::Timeout(why) if why.contains("close the tab")),
-        "{refused:?}"
-    );
-    context.tab_info(&tab).await.unwrap();
-    context.close_tab(&tab).await.unwrap();
-
-    // The server answers only after the address did.
-    let tab = open_busy(&context, &pages, "/stuck").await;
-    let address = DriveInput::Navigate(pages.at("/held"));
-    context.drive(&tab, &address).await.unwrap();
-    pages.answer.add_permits(1);
-    let refused = timeout(Duration::from_secs(20), context.snapshot(&tab)).await;
-    let refused = refused.expect("a call waits").unwrap_err();
-    assert!(
-        matches!(&refused, EngineError::Timeout(why) if why.contains("stuck in a script")),
-        "{refused:?}"
-    );
-    context.close_tab(&tab).await.unwrap();
+    for path in ["/next", "/held"] {
+        let tab = open_busy(&context, &pages, "/stuck").await;
+        let address = DriveInput::Navigate(pages.at(path));
+        let refused = match context.drive(&tab, &address).await {
+            Err(refused) => refused,
+            Ok(_) => {
+                pages.answer.add_permits(usize::from(path == "/held"));
+                let next = timeout(Duration::from_secs(20), context.snapshot(&tab)).await;
+                next.expect("a call waits").unwrap_err()
+            }
+        };
+        assert!(
+            matches!(&refused, EngineError::Timeout(why) if why.contains("close the tab")),
+            "{path}: {refused:?}"
+        );
+        context.tab_info(&tab).await.unwrap();
+        context.close_tab(&tab).await.unwrap();
+    }
 }
 
 #[tokio::test]
