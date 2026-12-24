@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use clast_browser_engine::{
@@ -54,7 +54,40 @@ pub struct Log {
     exchanges: VecDeque<Exchange>,
     questions: VecDeque<Question>,
     /// Filled by the pipe reader ([`crate::cdp`]), which never falls behind.
-    pub passwords: Arc<Mutex<Passwords>>,
+    pub passwords: Held,
+}
+
+/// What the password fields of a tab held, the same for each clone.
+#[derive(Clone, Default)]
+pub struct Held {
+    pub own: Arc<Mutex<Passwords>>,
+    /// Those of the tab whose page opened this one. Shared, as a page can also
+    /// send a tab it opened earlier what is typed later.
+    opener: Arc<OnceLock<Arc<Mutex<Passwords>>>>,
+}
+
+impl Held {
+    pub fn read(&self) -> Passwords {
+        let mut held = lock(&self.own).clone();
+        if let Some(opener) = self.opener.get() {
+            held.restore(lock(opener).clone());
+        }
+        held
+    }
+
+    /// The page of the tab that held `opener` opened this one. What that one's
+    /// own opener held is copied, so that a chain of them keeps no more.
+    pub fn opened_by(&self, opener: &Self) {
+        if let Some(earlier) = opener.opener.get() {
+            let earlier = lock(earlier).clone();
+            lock(&self.own).restore(earlier);
+        }
+        let _ = self.opener.set(opener.own.clone());
+    }
+}
+
+fn lock(held: &Mutex<Passwords>) -> std::sync::MutexGuard<'_, Passwords> {
+    held.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Random, so that no point of an earlier record, also of an earlier run of
