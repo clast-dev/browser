@@ -277,14 +277,9 @@ pub(crate) struct Notes {
 #[derive(Default)]
 pub(crate) struct Handover {
     epoch: u32,
-    drafts: Vec<String>,
-    waiting: Vec<String>,
-}
-
-impl Handover {
-    pub(crate) fn drafts(&self) -> u64 {
-        self.drafts.len() as u64
-    }
+    notes: Vec<String>,
+    /// How many of them were drafts then.
+    pub(crate) drafts: u64,
 }
 
 /// What an answer needs to find the note's element again.
@@ -375,16 +370,17 @@ impl Notes {
     /// The notes of the client tab `tab` that a code hands over: its drafts
     /// of now, and what was sent there and no agent took on.
     pub(crate) fn handover(&self, tab: &str) -> Handover {
-        let ids = |status| {
-            let on_tab = |e: &&Entry| e.note.status == status && e.note.tab == tab;
-            let notes = self.items.iter().filter(on_tab);
-            notes.map(|e| e.note.note.clone()).collect()
-        };
-        Handover {
+        let mut handover = Handover {
             epoch: self.epoch,
-            drafts: ids(NoteStatus::Draft),
-            waiting: ids(NoteStatus::Open),
+            ..Handover::default()
+        };
+        for note in self.items.iter().map(|e| &e.note).filter(|n| n.tab == tab) {
+            if matches!(note.status, NoteStatus::Draft | NoteStatus::Open) {
+                handover.notes.push(note.note.clone());
+                handover.drafts += u64::from(note.status == NoteStatus::Draft);
+            }
         }
+        handover
     }
 
     /// Sends the drafts of `handover`, and its waiting notes again to the
@@ -396,9 +392,9 @@ impl Notes {
         if self.epoch != handover.epoch {
             return (before, Vec::new());
         }
-        let opened = self.open_drafts(|e| handover.drafts.contains(&e.note.note));
+        let opened = self.open_drafts(|e| handover.notes.contains(&e.note.note));
         for e in &mut self.items {
-            if e.note.status == NoteStatus::Open && handover.waiting.contains(&e.note.note) {
+            if e.note.status == NoteStatus::Open && handover.notes.contains(&e.note.note) {
                 e.sent = self.sends;
             }
         }

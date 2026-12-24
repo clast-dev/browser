@@ -1745,6 +1745,25 @@ async fn a_new_agent_gets_the_tabs_notes_with_the_code(
     )
     .await;
     capture_note_state(cx, &native, "notes-send-without-an-agent").await;
+    // The menu's button stays in a narrow window.
+    let size = content.bounds().size;
+    native.setContentSize(NSSize::new(480., size.height));
+    let arrow = NSString::from_str("More ways to send notes");
+    wait_for(cx, "the menu's button inside the narrow window", |_| {
+        let (button, window) = (
+            recording_clip::button_frame(&content, &arrow)?,
+            native.frame(),
+        );
+        let right = button.origin.x + button.size.width;
+        (window.size.width < 500.
+            && button.size.width > 15.
+            && right <= window.origin.x + window.size.width)
+            .then_some(())
+    })
+    .await;
+    capture_note_state(cx, &native, "notes-send-narrow").await;
+    native.setContentSize(size);
+    wait_for_next_frame(cx, window).await;
 
     let mut clipboard = Clipboard::save();
     clipboard.write("");

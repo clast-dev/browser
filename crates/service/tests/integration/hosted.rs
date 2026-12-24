@@ -1220,12 +1220,14 @@ async fn a_code_hands_over_notes_nobody_took_on() {
     let tab = window.open_tab(url).await.unwrap();
     let waiting = draft(&mut host, &tab, "nobody took this on").await;
     host.notes().send_notes().await.unwrap();
+    let copied = draft(&mut host, &tab, "copied, then sent").await;
     let share = host.browser().share_tab_with_notes(&tab).await.unwrap();
-    assert_eq!(share.notes, 0, "it is no draft any more");
+    assert_eq!(share.notes, 1, "the first is no draft any more");
+    host.notes().send_notes().await.unwrap();
     let mut agent = Client::claim_tab(&env.socket, &share.code).await.unwrap();
     let listed = agent.notes().list_notes(false).await.unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].note, waiting);
+    let ids: Vec<_> = listed.into_iter().map(|n| n.note).collect();
+    assert_eq!(ids, [waiting, copied]);
 }
 
 /// #567: a code that ends unclaimed leaves the notes private.

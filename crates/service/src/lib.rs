@@ -8375,7 +8375,7 @@ impl Service {
                 } else {
                     notes::Handover::default()
                 };
-                let drafts = notes.then(|| handover.drafts());
+                let drafts = notes.then_some(handover.drafts);
                 let ttl = *lock(&self.share_code_ttl);
                 let code = random_hex();
                 let _opening = lock(&ws.events.host_opening);

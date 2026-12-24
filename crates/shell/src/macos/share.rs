@@ -306,6 +306,8 @@ impl Shell {
                 }
                 if claimed {
                     self.code_claimed();
+                } else {
+                    self.share_ended();
                 }
             }
             ShareReply::Stopped(tab) => self.drop_share_notice(Some(&tab)),
@@ -353,10 +355,10 @@ impl Shell {
         }
     }
 
-    /// Takes down what the agent of `tab` can do once its grant ended.
-    pub(super) fn share_ended(&mut self, tab: &Tab) {
+    /// Takes down what the tab's agent can do once its grant ended.
+    pub(super) fn share_ended(&mut self) {
         if self.notice.as_deref() == Some(SHARE_CLAIMED) {
-            self.drop_share_notice(Some(tab));
+            self.drop_share_notice(None);
         }
     }
 

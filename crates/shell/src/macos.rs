@@ -1776,6 +1776,13 @@ impl Shell {
                     PairingUpdate::Requested { request, .. } => Some(*request),
                     _ => None,
                 };
+                // The person may have revoked the tab's agent in the list.
+                if let PairingUpdate::Grants(grants) = &update
+                    && let Some(tab) = &self.share_notice_tab
+                    && !crate::shares_tab(grants, tab)
+                {
+                    self.share_ended();
+                }
                 if let Some(error) = self.pairing.update(update) {
                     self.error = Some(error);
                 }
@@ -1981,7 +1988,7 @@ impl Shell {
                 row.is_some_and(|row| row.agent.is_some())
             };
             if agent(&self.frame) && !agent(&frame) {
-                self.share_ended(&tab);
+                self.share_ended();
             }
         }
         self.frame = frame;

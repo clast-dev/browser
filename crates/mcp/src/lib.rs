@@ -1629,13 +1629,14 @@ impl Session {
         let Role::Tab { tab, .. } = client.role() else {
             return Err(Error::Protocol("expected a tab grant".into()));
         };
+        let shared = tab.clone();
         let mut text = format!(
             "claimed tab {tab}: you can read and act in it and in tabs it opens, not in the person's other tabs. It keeps the person's sign-ins, so act there only as they asked. Access ends when they stop sharing or close the tab."
         );
         // The claim stands whether or not its notes can be read now.
         match client.notes().list_notes(false).await {
             Ok(notes) => {
-                if let Some(waiting) = waiting_notes(&notes) {
+                if let Some(waiting) = waiting_notes(&notes, &shared) {
                     text.push_str(&format!(
                         "\n\n{waiting}\n\nTake each on with note_ack before acting, then reply with note_answer."
                     ));
@@ -2654,12 +2655,12 @@ fn note_text(n: &Note) -> String {
     text
 }
 
-/// The notes of `notes` that wait for an agent, for the answer to a claimed
-/// tab code; `None` without any.
-pub fn waiting_notes(notes: &[Note]) -> Option<String> {
+/// The notes of `notes` that wait for an agent on `tab`, for the answer to its
+/// claimed code; `None` without any.
+pub fn waiting_notes(notes: &[Note], tab: &str) -> Option<String> {
     let waiting: Vec<_> = notes
         .iter()
-        .filter(|n| n.status == NoteStatus::Open)
+        .filter(|n| n.status == NoteStatus::Open && n.tab == tab)
         .map(note_with_history)
         .collect();
     let count = match waiting.len() {

@@ -1,11 +1,13 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
 use gpui::{
-    AppContext as _, ClickEvent, Context, Div, Entity, FocusHandle, Focusable as _, Image,
-    ImageFormat, ObjectFit, SharedString, Stateful, StyledImage as _, Subscription, Window, div,
-    img, prelude::*,
+    AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Focusable as _, Image, ImageFormat,
+    ObjectFit, SharedString, Stateful, StyledImage as _, Subscription, Window, div, img,
+    prelude::*,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -370,6 +372,9 @@ impl Shell {
             .child(
                 div()
                     .flex()
+                    // In a narrow window the buttons go below the title.
+                    .flex_wrap()
+                    .gap_2()
                     .justify_between()
                     .items_center()
                     .p_3()
@@ -436,11 +441,17 @@ impl Shell {
         let main = handover.main();
         let (label, enabled) = handover.item(main);
         let menu = handover.clone();
+        let arrow = Rc::new(Cell::new(Bounds::default()));
+        let painted = arrow.clone();
         div()
             .flex()
+            .max_w_full()
             .gap_1()
             .child(
                 Button::new("send-notes")
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .overflow_hidden()
                     .accessibility_id("send-notes")
                     .small()
                     .label(label)
@@ -450,31 +461,36 @@ impl Shell {
                     })),
             )
             .child(
-                Button::new("send-notes-menu")
-                    .accessibility_id("send-notes-menu")
-                    .small()
-                    .icon(IconName::ChevronDown)
-                    .accessibility_label("More ways to send notes")
-                    .disabled(!HandoverWay::ALL.iter().any(|way| menu.item(*way).1))
-                    .on_click(cx.listener(move |shell, click: &ClickEvent, window, cx| {
-                        let items = HandoverWay::ALL.map(|way| menu.item(way)).to_vec();
-                        let menu = menu.clone();
-                        // Its right edge stays at the button's.
-                        let at = match click {
-                            ClickEvent::Keyboard(key) => key.bounds.bottom_right(),
-                            _ => click.position(),
-                        };
-                        shell.show_menu(
-                            items,
-                            at,
-                            Corner::TopRight,
-                            window,
-                            cx,
-                            move |shell, index, cx| {
-                                shell.hand_over_notes(&menu, HandoverWay::ALL[index], cx);
-                            },
-                        );
-                    })),
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(
+                        gpui::canvas(move |bounds, _, _| painted.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .child(
+                        Button::new("send-notes-menu")
+                            .accessibility_id("send-notes-menu")
+                            .small()
+                            .icon(IconName::ChevronDown)
+                            .accessibility_label("More ways to send notes")
+                            .disabled(!HandoverWay::ALL.iter().any(|way| menu.item(*way).1))
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                let items = HandoverWay::ALL.map(|way| menu.item(way)).to_vec();
+                                let menu = menu.clone();
+                                shell.show_menu(
+                                    items,
+                                    arrow.get().bottom_right(),
+                                    Corner::TopRight,
+                                    window,
+                                    cx,
+                                    move |shell, index, cx| {
+                                        shell.hand_over_notes(&menu, HandoverWay::ALL[index], cx);
+                                    },
+                                );
+                            })),
+                    ),
             )
     }
 

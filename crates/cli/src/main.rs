@@ -985,14 +985,16 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         // On stderr: stdout is evaluated by the shell.
         let notes = async {
             let mut agent = Client::connect(&endpoint.socket, &grant.token).await?;
-            agent.notes().list_notes(false).await
+            let tab = match agent.role() {
+                clast_browser_sdk::Role::Tab { tab, .. } => tab.clone(),
+                _ => return Err(Error::Protocol("expected a tab grant".into())),
+            };
+            let notes = agent.notes().list_notes(false).await?;
+            Ok(clast_browser_mcp::waiting_notes(&notes, &tab))
         };
         match notes.await {
-            Ok(notes) => {
-                if let Some(waiting) = clast_browser_mcp::waiting_notes(&notes) {
-                    terminal::write_error(&(terminal::visible(&waiting) + "\n"));
-                }
-            }
+            Ok(Some(waiting)) => terminal::write_error(&(terminal::visible(&waiting) + "\n")),
+            Ok(None) => {}
             Err(e) => eprintln!("the tab's notes could not be read: {e}"),
         }
         return Ok(());
