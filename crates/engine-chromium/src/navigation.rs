@@ -6,6 +6,7 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::{NAVIGATION_TIMEOUT, Shared, Tab, Undo};
+use crate::evidence::Log;
 
 const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// How long a person's address bar waits to hear that a load failed.
@@ -145,22 +146,47 @@ enum Navigation<'a> {
 
 /// Why `Page.navigate` loaded no page, from its `reply`. One stopped for its
 /// certificate reads as aborted there.
-fn load_error(tab: &Tab, reply: &Value) -> Option<String> {
+async fn load_error(tab: &Tab, reply: &Value) -> Option<String> {
     let error = reply.get("errorText")?.as_str()?;
-    let log = tab.log.lock().unwrap_or_else(|e| e.into_inner());
-    let refused = reply["loaderId"]
-        .as_str()
-        .filter(|_| error == "net::ERR_ABORTED")
-        .and_then(|loader| log.refused_certificate(loader));
-    Some(refused.unwrap_or(error).to_owned())
+    if let Some(loader) = reply["loaderId"].as_str()
+        && error == "net::ERR_ABORTED"
+    {
+        certificate_answered(&tab.log, loader).await;
+        let log = tab.log.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(refused) = log.refused_certificate(loader) {
+            return Some(refused.to_owned());
+        }
+    }
+    Some(error.to_owned())
+}
+
+/// Waits until no certificate question about this request is open: Chromium
+/// can abort the request first, and only the answer tells why. Each question
+/// gets one, also when the tab is gone.
+async fn certificate_answered(log: &Mutex<Log>, request: &str) {
+    let open = || {
+        let log = log.lock().unwrap_or_else(|e| e.into_inner());
+        log.asks_certificate(request)
+    };
+    while open() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 /// The URL and certificate error of the tab's document whose
 /// `Network.loadingFailed` has `params`, if that is what ended it and it
 /// was asked for after `since`.
-fn refused_document(tab: &Tab, params: &Value, since: TrafficPoint) -> Option<(String, String)> {
+async fn refused_document(
+    tab: &Tab,
+    params: &Value,
+    since: TrafficPoint,
+) -> Option<(String, String)> {
+    let request = params["requestId"].as_str()?;
+    if params["type"] == "Document" {
+        certificate_answered(&tab.log, request).await;
+    }
     let log = tab.log.lock().unwrap_or_else(|e| e.into_inner());
-    log.refused_document(params["requestId"].as_str()?, &tab.target, since)
+    log.refused_document(request, &tab.target, since)
 }
 
 impl Shared {
@@ -226,11 +252,14 @@ impl Shared {
     /// Starts a person's load of `url`, as [`Shared::step_history`] starts
     /// their move through the history.
     pub(super) async fn start_load(&self, tab: &Tab, url: &str) -> Result<()> {
-        let go = self.leave_page(tab, "Page.navigate", json!({ "url": url }));
-        let Ok(reply) = tokio::time::timeout(QUICK_FAILURE, go).await else {
+        let go = async {
+            let go = self.leave_page(tab, "Page.navigate", json!({ "url": url }));
+            Ok(load_error(tab, &go.await?).await)
+        };
+        let Ok(error) = tokio::time::timeout(QUICK_FAILURE, go).await else {
             return Ok(());
         };
-        match load_error(tab, &reply?).as_deref() {
+        match error?.as_deref() {
             // No page to show (a 204, a download): the page stays, as in a
             // browser.
             None | Some("net::ERR_ABORTED") => Ok(()),
@@ -340,7 +369,7 @@ impl Shared {
             let reply = self.call(tab, method, params).await?;
             let mut loader = None;
             if let Navigation::Url(url) = navigation {
-                if let Some(err) = load_error(tab, &reply) {
+                if let Some(err) = load_error(tab, &reply).await {
                     return Err(EngineError::NavigationFailed(format!("{url}: {err}")));
                 }
                 loader = reply
@@ -390,11 +419,10 @@ impl Shared {
                 match event.method.as_str() {
                     // It commits no error page, so nothing else ends a reload
                     // or a step. The reply names a URL's own failure above.
-                    "Network.loadingFailed"
-                        if loader.is_none()
-                            && let Some((url, err)) = refused_document(tab, p, since) =>
-                    {
-                        return Err(EngineError::NavigationFailed(format!("{url}: {err}")));
+                    "Network.loadingFailed" if loader.is_none() => {
+                        if let Some((url, err)) = refused_document(tab, p, since).await {
+                            return Err(EngineError::NavigationFailed(format!("{url}: {err}")));
+                        }
                     }
                     "Page.frameStartedLoading" if in_main(p) => main_loading = true,
                     "Page.frameNavigated" if p.pointer("/frame/parentId").is_none() => {
@@ -480,6 +508,34 @@ mod tests {
             };
             dropped.on(method, &params, "T", loader)
         })
+    }
+
+    #[tokio::test]
+    async fn an_aborted_load_waits_for_the_answer_about_its_certificate() {
+        const URL: &str = "https://localhost:8443/";
+        let log = Mutex::new(Log::default());
+        let since = log.lock().unwrap().now();
+        let question = json!({"eventId": 1, "requestURL": URL});
+        let sent = json!({
+            "requestId": "d", "type": "Document", "frameId": "T", "request": {"url": URL}
+        });
+        let failed = json!({"requestId": "d", "errorText": "net::ERR_ABORTED"});
+        for (event, params) in [
+            ("Network.requestWillBeSent", &sent),
+            ("Security.certificateError", &question),
+            ("Network.loadingFailed", &failed),
+        ] {
+            log.lock().unwrap().record(event, params);
+        }
+        let mut waits = std::pin::pin!(certificate_answered(&log, "d"));
+        let soon = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, &mut waits).await.is_err());
+        log.lock().unwrap().drop_certificate(&question);
+        waits.await;
+        let (_, why) = (log.lock().unwrap().refused_document("d", "T", since)).unwrap();
+        assert!(why.contains("load it again"), "{why}");
+        // Nothing was asked about this one.
+        certificate_answered(&log, "other").await;
     }
 
     #[test]

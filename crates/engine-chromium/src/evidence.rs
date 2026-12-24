@@ -421,6 +421,13 @@ impl Log {
         }
     }
 
+    /// Whether a question about this request has no answer yet.
+    pub fn asks_certificate(&self, id: &str) -> bool {
+        let latest = self.requests.iter().rev().find(|e| e.request.id == id);
+        let asks = |q: &Question, e: &Entry| q.ends.is_none() && q.waiting.contains(&e.number);
+        latest.is_some_and(|e| self.questions.iter().any(|q| asks(q, e)))
+    }
+
     fn open_question(&self, p: &Value) -> Option<usize> {
         let (event, url) = (p.get("eventId")?.as_i64()?, asked_url(p));
         let open = |q: &Question| q.ends.is_none() && q.event == event && q.url == url;

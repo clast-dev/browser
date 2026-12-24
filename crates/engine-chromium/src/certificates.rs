@@ -62,12 +62,13 @@ fn changed(
 }
 
 /// Sends one command to `session`, again while a navigation swaps the page's
-/// renderer: Chromium answers "Not attached to an active page" meanwhile.
+/// renderer: Chromium answers "Not attached to an active page" meanwhile, on
+/// a loaded machine for more than half a second.
 async fn tell(cdp: &Cdp, session: &str, method: &str, params: &Value) -> Result<(), CdpError> {
     let mut tries = 0;
     loop {
         match cdp.call(Some(session), method, params.clone()).await {
-            Err(e) if e.message.contains("Not attached") && tries < 20 => {
+            Err(e) if e.message.contains("Not attached") && tries < 200 => {
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
