@@ -5,7 +5,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["browser", "ipc"]
+categories = ["os"]
+include = ["src/**", "README.md", "LICENSE", "NOTICE"]
+publish = true
 
 [lib]
 doctest = false
