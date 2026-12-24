@@ -79,12 +79,29 @@ const FOCUSED: &str = "function () {
     return this.getRootNode().activeElement === this ? 'ok' : 'elsewhere';
 }";
 
-/// Run on an element: whether the focus of its document is not in a frame.
-const FOCUS_STAYS: &str = "function () {
-    let at = document.activeElement;
-    while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
-    return ['IFRAME', 'FRAME'].includes(at?.tagName) ? 'elsewhere' : 'ok';
+/// Run on an element, or on a closed shadow root: the element with the focus
+/// in its document, or in that root, as far as open shadow roots lead. An
+/// image named `activeElement` hides the document's own, hence the prototypes.
+const ACTIVE: &str = "function () {
+    const getter = (proto, name) => {
+        const get = Object.getOwnPropertyDescriptor(proto, name).get;
+        return (node) => get.call(node);
+    };
+    const inRoot = getter(ShadowRoot.prototype, 'activeElement');
+    const shadowOf = getter(Element.prototype, 'shadowRoot');
+    let at = this instanceof ShadowRoot
+        ? inRoot(this)
+        : getter(Document.prototype, 'activeElement')(document);
+    for (let root; at && (root = shadowOf(at));) {
+        const inner = inRoot(root);
+        if (!inner) break;
+        at = inner;
+    }
+    return at;
 }";
+
+/// The elements that can show another document.
+const FRAME_OWNERS: [&str; 4] = ["iframe", "frame", "object", "embed"];
 
 /// A document a frame shows.
 #[derive(Debug)]
@@ -220,12 +237,17 @@ impl Shared {
 
     /// The page's document and those of its frames, each with the frame it
     /// is in. A frame that cannot be read, or that navigates meanwhile, is
-    /// left out and marked in the document around it.
+    /// left out and marked in the document around it. Last, which of them
+    /// their frame no longer showed after all were read.
     pub(crate) async fn documents(
         &self,
         tab: &Tab,
         show_revealed_passwords: bool,
-    ) -> Result<(Vec<Document>, Vec<Option<Arc<FrameDocument>>>)> {
+    ) -> Result<(
+        Vec<Document>,
+        Vec<Option<Arc<FrameDocument>>>,
+        HashSet<usize>,
+    )> {
         let mut documents = vec![
             self.document(tab, &Element::from(0), show_revealed_passwords)
                 .await?,
@@ -275,12 +297,16 @@ impl Shared {
             match frame {
                 Some(frame) => tokio::time::timeout(READ_WITHIN, self.shows(tab, frame))
                     .await
-                    .is_ok_and(|shown| shown.unwrap_or(false)),
-                None => true,
+                    .map_or(None, Result::ok),
+                None => Some(true),
             }
         });
+        let mut gone = HashSet::new();
         for (i, shown) in join_all(shown).await.into_iter().enumerate() {
-            if !shown {
+            if shown == Some(false) {
+                gone.insert(i);
+            }
+            if shown != Some(true) {
                 for frame in documents[around[i]].frames.values_mut() {
                     if *frame == Some(i) {
                         *frame = None;
@@ -288,7 +314,7 @@ impl Shared {
                 }
             }
         }
-        Ok((documents, frames))
+        Ok((documents, frames, gone))
     }
 
     /// The document the frame `element` shows.
@@ -396,38 +422,85 @@ impl Shared {
         })
     }
 
-    /// Waits until the focus is in the document of `element`'s frame, so that
-    /// a key or text does not go to another one. Where in it is the page's
-    /// choice, as for an element outside a frame.
+    /// Waits until the focus is in the document of `element`, so that a key or
+    /// text does not go to another one. Where in it is the page's choice.
     pub(crate) async fn focus_reaches(&self, tab: &Tab, r: &str, element: &Element) -> Result<()> {
-        let group = "clast-focus";
         let deadline = Instant::now() + REACH_WITHIN;
-        let mut checks = Vec::new();
-        let mut inner = element;
-        while let Some(frame) = &inner.frame {
-            if checks.is_empty() {
-                checks.push((element, FOCUS_STAYS));
+        let wait = async |why: &str| {
+            if Instant::now() >= deadline {
+                return Err(EngineError::NotInteractable(r.to_owned(), why.into()));
             }
-            checks.push((&frame.element, FOCUSED));
-            inner = &frame.element;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(())
+        };
+        let group = "clast-focus";
+        let stays = async {
+            while self.focus_below(tab, r, element, group).await? {
+                wait("the focus is in a frame below it").await?;
+            }
+            Ok(())
         }
-        for (element, check) in checks {
+        .await;
+        self.release(tab, element, group).await;
+        stays?;
+        for frame in &element.outwards()[1..] {
             let holds = async {
-                let object = self.isolated_element(tab, r, element, group).await?;
-                while self.on_isolated(tab, &object, check, json!([])).await? != "ok" {
-                    if Instant::now() >= deadline {
-                        let why = "the focus is not in its frame";
-                        return Err(EngineError::NotInteractable(r.to_owned(), why.into()));
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                let object = self.isolated_element(tab, r, frame, group).await?;
+                while self.on_isolated(tab, &object, FOCUSED, json!([])).await? != "ok" {
+                    wait("the focus is not in its frame").await?;
                 }
                 Ok(())
             }
             .await;
-            self.release(tab, element, group).await;
+            self.release(tab, frame, group).await;
             holds?;
         }
         Ok(())
+    }
+
+    /// Whether the focus of `element`'s document is in a frame of it. Not for
+    /// a frame element of the page itself: its text is for what it shows.
+    async fn focus_below(
+        &self,
+        tab: &Tab,
+        r: &str,
+        element: &Element,
+        group: &str,
+    ) -> Result<bool> {
+        let mut within = element.clone();
+        loop {
+            let object = self.isolated_element(tab, r, &within, group).await?;
+            let session = Some(object.session.as_str());
+            let active = json!({
+                "objectId": object.id,
+                "functionDeclaration": ACTIVE,
+                "objectGroup": group,
+            });
+            let active = self
+                .frame_call(tab, session, "Runtime.callFunctionOn", active)
+                .await?;
+            let Some(active) = active["result"]["objectId"].as_str() else {
+                return Ok(false);
+            };
+            let node = json!({ "objectId": active, "depth": 0 });
+            let node = self
+                .frame_call(tab, session, "DOM.describeNode", node)
+                .await?;
+            let node = &node["node"];
+            let owner = node["localName"].as_str().unwrap_or_default();
+            if FRAME_OWNERS.contains(&owner) && node["frameId"].is_string() {
+                return Ok(element.frame.is_some() || node["backendNodeId"] != element.node);
+            }
+            // A script cannot look into a closed root from outside.
+            let closed = node["shadowRoots"].as_array().and_then(|roots| {
+                let root = roots.iter().find(|r| r["shadowRootType"] == "closed")?;
+                root["backendNodeId"].as_i64()
+            });
+            let Some(closed) = closed else {
+                return Ok(false);
+            };
+            within.node = closed;
+        }
     }
 
     /// The loader ids of the frame documents refs name that are gone.
@@ -602,8 +675,12 @@ fn visible([left, top, right, bottom]: [f64; 4], [width, height]: [f64; 2]) -> O
 
 #[cfg(test)]
 mod tests {
+    use clast_browser_engine::{Context, Engine};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Semaphore;
+
     use super::*;
-    use crate::Refs;
+    use crate::{Chromium, LaunchOptions, Refs, default_cache_dir, ensure_chrome};
 
     fn within(loader: &str, node: i64) -> Element {
         Element {
@@ -631,5 +708,180 @@ mod tests {
         assert_eq!(refs.resolve("e1").unwrap().node, 5);
         assert_eq!(refs.resolve("e3").unwrap().loader(), Some("L2"));
         assert_eq!((refs.by_ref.len(), refs.by_node.len()), (2, 2));
+    }
+
+    /// Serves `page`. `/told?WHAT` is answered once `/wait` was asked for,
+    /// that once `/arrived` was, and any other `/told` never.
+    async fn serve(page: fn(&str) -> &'static str, what: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let [told, arrived] = [(); 2].map(|()| Arc::new(Semaphore::new(0)));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (told, arrived) = (told.clone(), arrived.clone());
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                    let path = request.split(' ').nth(1).unwrap_or_default();
+                    match path.split_once('?').unwrap_or((path, "")) {
+                        ("/told", asked) if asked != what => std::future::pending().await,
+                        ("/told", _) => told.acquire().await.unwrap().forget(),
+                        ("/wait", _) => {
+                            told.add_permits(1);
+                            arrived.acquire().await.unwrap().forget();
+                        }
+                        ("/arrived", _) => arrived.add_permits(1),
+                        _ => {}
+                    }
+                    let body = page(path).replace("PORT", &port.to_string());
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close";
+                    let length = body.len();
+                    let reply = format!("{head}\r\ncontent-length: {length}\r\n\r\n{body}");
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+
+    /// #656: `Trap`, two frames down in a renderer of its own, is read after
+    /// the frames beside those around it. Its read has one of them navigate or
+    /// hang, and ends once that happened, so before the last check.
+    #[tokio::test]
+    async fn a_root_whose_frame_left_during_the_snapshot_is_stale() {
+        const ASK: &str = "const ask = (path) => { const r = new XMLHttpRequest();\
+            r.open('GET', path, false); r.send(); };";
+        let page = |path: &str| match path {
+            "/" => {
+                "<iframe title=Moves src=/moves></iframe>\
+                 <iframe title=Hangs src=http://hangs.localhost:PORT/hangs></iframe>\
+                 <iframe title=Outer src=/outer></iframe>"
+            }
+            "/moves" => {
+                "<button>Moves</button><iframe title=In src=/in></iframe>\
+                 <script>fetch('/told?move').then(() => location = '/next')</script>"
+            }
+            "/in" => "<button>In</button>",
+            "/next" => "<button>Next</button><script>fetch('/arrived')</script>",
+            "/hangs" => {
+                "<button>Hangs</button><script>fetch('/told?hang').then(() => {\
+                 const r = new XMLHttpRequest(); r.open('GET', '/arrived', false); r.send();\
+                 for (const end = Date.now() + 5000; Date.now() < end;); })</script>"
+            }
+            "/outer" => "<iframe title=Middle src=/middle></iframe>",
+            "/middle" => "<iframe title=Trap src=http://trap.localhost:PORT/trap></iframe>",
+            "/trap" => {
+                "<button>Trap</button>\
+                 <iframe title=Deep src=http://127.0.0.1:PORT/deep></iframe>"
+            }
+            "/deep" => {
+                "<button>Deep</button>\
+                 <script>fetch('/told?deep').then(() => location = '/next')</script>"
+            }
+            _ => "",
+        };
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            isolate_sites: true,
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = &chromium.create_context().await.unwrap();
+        let root = async |name: &str, what: &'static str| {
+            let port = serve(page, what).await;
+            let url = format!("http://127.0.0.1:{port}/");
+            let tab = context.open_tab(Some(&url)).await.unwrap();
+            let named = |text: &str, name: &str| {
+                let (_, rest) = text.split_once(&format!("- button \"{name}\" [ref="))?;
+                Some(rest.split_once(']')?.0.to_owned())
+            };
+            let ready = async {
+                loop {
+                    let text = context.snapshot(&tab).await.unwrap().text;
+                    let all =
+                        ["Moves", "In", "Hangs", "Trap", "Deep"].map(|name| named(&text, name));
+                    if all.iter().all(Option::is_some) {
+                        return named(&text, name).zip(named(&text, "Trap")).unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            };
+            let ready = tokio::time::timeout(Duration::from_secs(20), ready).await;
+            let (root, trap) = ready.expect("every frame shows");
+            let page = context.tab(&tab).await.unwrap();
+            if what == "hide" {
+                let hide = "document.querySelector('iframe').contentDocument\
+                            .querySelector('iframe').style.display = 'none'";
+                context.in_world(&page, hide).await.unwrap();
+            } else {
+                let trap = context.element(&page, &trap).await.unwrap();
+                let arm = json!({
+                    "expression": format!(
+                        "{ASK} const {{ refs }} = __clastPasswordFields;\
+                         Object.defineProperty(__clastPasswordFields, 'refs', {{ get() {{\
+                             ask('/wait'); return refs; }} }})"
+                    ),
+                    "contextId": context.world_of(&page, &trap).await.unwrap(),
+                });
+                let session = Some(trap.session(&page));
+                let armed = context.frame_call(&page, session, "Runtime.evaluate", arm);
+                let armed = armed.await.unwrap();
+                assert!(armed.get("exceptionDetails").is_none(), "{armed}");
+            }
+            let started = Instant::now();
+            let read = context.snapshot_root(&tab, &root).await;
+            (read.map(|part| part.text), started.elapsed())
+        };
+        // One after the other: the tabs share their renderers. A snapshot this
+        // slow gave up on `Trap` before the others acted.
+        let in_time = async |name: &str, what: &'static str, within: Duration| {
+            for _ in 0..5 {
+                let (read, took) = root(name, what).await;
+                if took < within {
+                    return read;
+                }
+            }
+            panic!("{name}: every snapshot was too slow");
+        };
+        let moved = in_time("Moves", "move", READ_WITHIN).await;
+        let below = in_time("In", "move", READ_WITHIN).await;
+        // Another document is read in its frame, after `Trap`.
+        let replaced = in_time("Deep", "deep", READ_WITHIN).await;
+        // Its last check waits as long as the read of `Trap` may.
+        let hung = in_time("Hangs", "hang", READ_WITHIN * 2).await;
+        assert!(matches!(moved, Err(EngineError::StaleRef(_))), "{moved:?}");
+        assert!(matches!(below, Err(EngineError::StaleRef(_))), "{below:?}");
+        let stale = matches!(replaced, Err(EngineError::StaleRef(_)));
+        assert!(stale, "{replaced:?}");
+        assert_eq!(root("In", "hide").await.0.unwrap(), "");
+        let retry = matches!(&hung, Err(EngineError::Engine(why)) if why.ends_with("; retry"));
+        assert!(retry, "{hung:?}");
+    }
+
+    /// #684: the script's own error, not that its reply has no object.
+    #[tokio::test]
+    async fn a_failed_snapshot_script_says_why() {
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        let tab = context.open_tab(Some("data:text/html,<p>x")).await.unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let broken = "__clastPasswordFields.mark = () => { throw new Error('broken') }";
+        context.in_world(&page, broken).await.unwrap();
+        let why = context.snapshot(&tab).await.unwrap_err().to_string();
+        assert!(why.contains("snapshot script failed"), "{why}");
+        assert!(why.contains("broken"), "{why}");
     }
 }
