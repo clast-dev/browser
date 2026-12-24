@@ -61,8 +61,28 @@ impl PersonalContext {
 
     /// An agent put files in an input of `tab`, whose question may be open.
     fn uploaded(&self, tab: &TabId) {
-        if let Some(Asking(desk, _)) = &self.2 {
-            desk.uploaded(tab);
+        if let Some(Asking(desk, number)) = &self.2 {
+            desk.uploaded(*number, tab);
+        }
+    }
+
+    /// Who acts in `tab` now, so who a file picker that opens is for.
+    fn acts(&self, tab: &TabId, agent: bool) {
+        if let Some(Asking(desk, number)) = &self.2 {
+            desk.acts(*number, tab, agent);
+        }
+    }
+
+    fn person_acts(&self, tab: &TabId, input: &DriveInput) {
+        use DriveInput::{Click, Down, Key, Text};
+        if matches!(input, Click { .. } | Down { .. } | Key(_) | Text(_)) {
+            self.acts(tab, false);
+        }
+    }
+
+    fn closed(&self, tab: &TabId) {
+        if let Some(Asking(desk, number)) = &self.2 {
+            desk.closed(*number, tab);
         }
     }
 
@@ -135,10 +155,12 @@ impl PersonalContext {
     }
 
     pub async fn drive(&self, tab: &TabId, input: &DriveInput) -> EngineResult<Driven> {
+        self.person_acts(tab, input);
         self.0.drive(tab, input).await
     }
 
     pub async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> EngineResult<Driven> {
+        self.person_acts(tab, input);
         self.0.drive_popups(tab, input).await
     }
 }
@@ -200,7 +222,7 @@ impl Personal {
         let opened = tabs.difference(&running.tabs).cloned().collect();
         let closed: Vec<TabId> = running.tabs.difference(&tabs).cloned().collect();
         for tab in &closed {
-            running.closed(tab);
+            running.context_for(tab).closed(tab);
         }
         running.tabs = tabs;
         self.end_unused().await;
@@ -302,7 +324,7 @@ impl Personal {
             if !running.engine.exited() {
                 closed.map_err(|error| error.to_string())?;
             }
-            running.closed(tab);
+            running.context_for(tab).closed(tab);
             running.tabs.remove(tab);
             for session in &mut running.isolated {
                 session.tabs.remove(tab);
@@ -348,12 +370,7 @@ impl Running {
         .await
         .map_err(|error| error.to_string())?;
         let context = match engine.create_context().await {
-            Ok(context) => {
-                // A crash leaves its unfinished downloads in the profile,
-                // which is this process's alone by now.
-                let _ = std::fs::remove_dir_all(profile.join("download-staging"));
-                Arc::new(PersonalContext::new(context, desk.as_ref()))
-            }
+            Ok(context) => Arc::new(PersonalContext::new(context, desk.as_ref())),
             Err(error) => {
                 engine.close().await;
                 return Err(error.to_string());
@@ -378,12 +395,6 @@ impl Running {
         })
     }
 
-    fn closed(&self, tab: &TabId) {
-        if let Some(desk) = &self.desk {
-            desk.closed(tab);
-        }
-    }
-
     fn context_for(&self, tab: &TabId) -> &Arc<PersonalContext> {
         self.isolated
             .iter()
@@ -398,10 +409,12 @@ impl Running {
                 .isolated_context()
                 .await
                 .map_err(|e| e.to_string())?;
-            let discovery = context.discover_pages().await.map_err(|e| e.to_string())?;
-            let tab = context.open_tab(None).await.map_err(|e| e.to_string())?;
+            // Before the tab: its page gets the file handling as it opens.
+            let context = Arc::new(PersonalContext::new(context, self.desk.as_ref()));
+            let discovery = (context.0.discover_pages().await).map_err(|e| e.to_string())?;
+            let tab = (context.0.open_tab(None).await).map_err(|e| e.to_string())?;
             self.isolated.push(Session {
-                context: Arc::new(PersonalContext::new(context, self.desk.as_ref())),
+                context,
                 discovery,
                 tabs: HashSet::from([tab.clone()]),
             });

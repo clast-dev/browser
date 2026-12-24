@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -66,8 +67,7 @@ pub(super) async fn ask(
         let paths: Vec<String> = (urls.iter())
             .filter_map(|url| url.path().map(|path| path.to_string()))
             .collect();
-        // The panel has asked before it takes the name of a file there is.
-        let replace = saving && paths.iter().any(|path| Path::new(path).is_file());
+        let replace = saving && paths.iter().any(|path| agreed_to_replace(Path::new(path)));
         let _ = chosen.send(Chosen { paths, replace });
     });
     panel.beginSheetModalForWindow_completionHandler(&window, &done);
@@ -81,6 +81,14 @@ pub(super) async fn ask(
             None
         }
     }
+}
+
+/// The panel asks before it takes the name of a file that is there. One that
+/// came just now came after that, and the person knows nothing of it.
+fn agreed_to_replace(path: &Path) -> bool {
+    let created = path.symlink_metadata().and_then(|file| file.created());
+    let age = created.ok().and_then(|created| created.elapsed().ok());
+    age.is_some_and(|age| age > Duration::from_secs(1))
 }
 
 pub(super) fn url(path: &Path) -> Option<Retained<NSURL>> {

@@ -864,15 +864,35 @@ impl<'a> Input<'a> {
             .await
             .ok()?;
         let id = element["object"]["objectId"].as_str()?.to_owned();
-        Some(Self { cdp, session, id })
+        let input = Self { cdp, session, id };
+        // Only this isolated world sees the property.
+        input
+            .run("function () { this.clastFilesBefore = this.files; }")
+            .await;
+        Some(input)
+    }
+
+    async fn run(&self, function: &str) {
+        let call = json!({
+            "objectId": self.id,
+            "functionDeclaration": function,
+            "returnByValue": true,
+        });
+        let _ = (self.cdp)
+            .call(Some(self.session), "Runtime.callFunctionOn", call)
+            .await;
     }
 
     async fn cancel(&self) {
-        let _ = self.cdp.call(Some(self.session), "Runtime.callFunctionOn", json!({
-            "objectId": self.id,
-            "functionDeclaration": "function () { this.dispatchEvent(new Event('cancel', { bubbles: true })); }",
-            "returnByValue": true,
-        })).await;
+        // Files that came another way meanwhile, by an agent's upload, are
+        // the page's answer: a cancel after them could make it drop them.
+        self.run(
+            "function () { \
+                if (this.files !== this.clastFilesBefore) return; \
+                this.dispatchEvent(new Event('cancel', { bubbles: true })); \
+            }",
+        )
+        .await;
     }
 }
 

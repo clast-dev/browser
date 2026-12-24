@@ -165,19 +165,14 @@ impl Shell {
         match event {
             FileEvent::Asked(request) => {
                 let id = request.id;
-                let picker = matches!(request.want, AppWant::Files { .. });
-                let tab = Tab(request.tab.0.clone());
-                // An agent that acts in the tab may have clicked the input,
-                // and brings its files itself.
-                let agent = self.personal.access(&tab).is_some_and(|a| !a.held);
-                let shown = self.personal_tab() == Some(&tab);
+                let panel = self.wants_panel(&request);
                 let state = State::Asking;
                 self.personal.files.0.push(Item {
                     request,
                     answers,
                     state,
                 });
-                if picker && shown && !agent {
+                if panel {
                     self.ask_with_panel(id, window, cx);
                 }
             }
@@ -192,10 +187,26 @@ impl Shell {
                 };
                 if saved {
                     self.drop_saved_later(id, cx);
+                } else {
+                    // One failure a tab is enough to read and to dismiss.
+                    let tab = item.request.tab.clone();
+                    self.personal.files.0.retain(|item| {
+                        let failed = matches!(item.state, State::Failed);
+                        !failed || item.request.id == id || item.request.tab != tab
+                    });
                 }
             }
         }
         cx.notify();
+    }
+
+    /// Whether the system's panel opens for `request` by itself: only for the
+    /// person's own click in the tab they see. An agent brings its files.
+    fn wants_panel(&self, request: &FileRequest) -> bool {
+        let shown = self
+            .personal_tab()
+            .is_some_and(|tab| tab.0 == request.tab.0);
+        shown && !request.by_agent && matches!(request.want, AppWant::Files { .. })
     }
 
     /// The item the line above the page is about, and how many of its tab
@@ -203,16 +214,17 @@ impl Shell {
     fn shown_file(&self) -> Option<(&Item, usize)> {
         let shown = self.personal_tab()?;
         let items = &self.personal.files.0;
-        let here = |item: &&Item| {
-            item.tab() == shown.0 || !self.personal.tabs.iter().any(|p| p.tab.0 == item.tab())
-        };
-        let mut open = items.iter().filter(here).filter(|item| item.open());
+        let own = |item: &&Item| item.tab() == shown.0;
+        let here =
+            |item: &&Item| own(item) || !self.personal.tabs.iter().any(|p| p.tab.0 == item.tab());
+        let mut open = items.iter().filter(own).filter(|item| item.open());
         if let Some(first) = open.next() {
             return Some((first, open.count() + 1));
         }
         let done = |item: &&Item| !matches!(item.state, State::Saving(_));
-        let last = items.iter().rev().filter(here).find(done);
-        Some((last.or_else(|| items.iter().rev().find(here))?, 0))
+        let over = |item: &&Item| here(item) && !item.open();
+        let last = items.iter().rev().filter(over).find(done);
+        Some((last.or_else(|| items.iter().rev().find(over))?, 0))
     }
 
     /// Takes the word of a saved file down once it was there to be read.
@@ -497,6 +509,7 @@ mod tests {
             tab: TabId(tab.into()),
             origin: "https://shop.example".into(),
             want,
+            by_agent: false,
         })
     }
 
@@ -583,23 +596,21 @@ mod tests {
                 shell.personal.tabs.push(Page::new(id.clone()));
             }
             shell.select_personal(tab.clone(), window, cx);
-            let access = Access {
-                held: false,
-                agent: None,
-            };
-            let shared = Shared {
-                claimed: true,
-                pages: [(tab.clone(), access)].into(),
-            };
-            let state = Reply::Share(tab.clone(), ShareReply::State(shared));
-            shell.personal_reply(state, window, cx);
-            for (id, tab, multiple) in [(1, "t1", false), (2, "t2", true)] {
-                let event = asked(id, tab, AppWant::Files { multiple });
+            for (id, tab, by_agent, panel) in [
+                (1, "t1", false, true),
+                (2, "t1", true, false),
+                (3, "t2", false, false),
+            ] {
+                let want = AppWant::Files { multiple: id == 3 };
+                let FileEvent::Asked(mut request) = asked(id, tab, want) else {
+                    unreachable!()
+                };
+                request.by_agent = by_agent;
+                assert_eq!(shell.wants_panel(&request), panel, "{id}");
+                let event = FileEvent::Asked(request);
                 shell.personal_reply(Reply::File(event, answers.clone()), window, cx);
             }
-            for item in &shell.personal.files.0 {
-                assert!(matches!(item.state, State::Asking), "{}", item.request.id);
-            }
+            shell.answer_file(1, Choice::No, window, cx);
             let line = shell.file_line();
             assert_eq!(line.as_deref(), Some("shop.example asks for a file."));
             shell.select_personal(other, window, cx);

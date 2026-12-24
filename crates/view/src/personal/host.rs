@@ -733,6 +733,9 @@ impl Shared {
         let ran = async {
             if acts(&call.call) {
                 free()?;
+                if let Some(page) = &page {
+                    self.context.acts(page, true);
+                }
             }
             checking_start(free.clone(), self.run(&call, page.as_ref())).await
         };

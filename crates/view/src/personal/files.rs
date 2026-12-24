@@ -2,7 +2,7 @@
 //! Chromium tabs (#533). The service has no part in it, also for a tab that
 //! an agent has: only the person says where a file goes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -25,6 +25,8 @@ pub struct FileRequest {
     /// The origin of the document that asked, `null` for an opaque one.
     pub origin: String,
     pub want: AppWant,
+    /// An agent, not the person, acted in the tab last.
+    pub by_agent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,8 +52,18 @@ impl FileAnswers {
 
 pub(super) struct Desk {
     events: mpsc::UnboundedSender<FileEvent>,
-    open: Mutex<HashMap<u64, Open>>,
+    state: Mutex<State>,
     next: AtomicU64,
+}
+
+/// Events go out under its lock, so they come in the order things happened.
+#[derive(Default)]
+struct State {
+    open: HashMap<u64, Open>,
+    /// A download can still come from a tab that closed.
+    closed: HashSet<(u64, TabId)>,
+    /// The tabs in which an agent acted last.
+    agents: HashSet<(u64, TabId)>,
 }
 
 struct Open {
@@ -68,14 +80,14 @@ impl Desk {
         let (events, received) = mpsc::unbounded_channel();
         let desk = Self {
             events,
-            open: Mutex::default(),
+            state: Mutex::default(),
             next: AtomicU64::new(1),
         };
         (Arc::new(desk), received)
     }
 
-    fn open(&self) -> MutexGuard<'_, HashMap<u64, Open>> {
-        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn number(&self) -> u64 {
@@ -98,52 +110,66 @@ impl Desk {
     }
 
     fn answer(&self, request: u64, answer: AppAnswer) -> bool {
-        let mut open = self.open();
-        let Some(asked) = open.get_mut(&request) else {
+        let mut state = self.state();
+        let Some(asked) = state.open.get_mut(&request) else {
             return false;
         };
         let Some(sender) = asked.answer.take() else {
             return false;
         };
         if !matches!(answer, AppAnswer::Save { .. }) {
-            open.remove(&request);
+            state.open.remove(&request);
         }
         sender.send(answer).is_ok()
     }
 
     /// Ends the open requests that match. A download that runs goes on.
-    fn end(&self, matches: impl Fn(&Open) -> bool) {
-        let ended = self
-            .open()
+    fn end(&self, state: &mut State, matches: impl Fn(&Open) -> bool) {
+        let ended = (state.open)
             .extract_if(|_, asked| asked.answer.is_some() && matches(asked))
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>();
+            .map(|(id, _)| id);
         for id in ended {
             self.tell(FileEvent::Ended(id));
         }
     }
 
-    /// The tab closed.
-    pub(super) fn closed(&self, tab: &TabId) {
-        self.end(|asked| &asked.tab == tab);
+    pub(super) fn closed(&self, context: u64, tab: &TabId) {
+        let mut state = self.state();
+        state.closed.insert((context, tab.clone()));
+        self.end(&mut state, |asked| {
+            asked.context == context && &asked.tab == tab
+        });
     }
 
-    /// The files of `tab`'s input came another way.
-    pub(super) fn uploaded(&self, tab: &TabId) {
-        self.end(|asked| &asked.tab == tab && asked.want == FileActivity::FilePicker);
+    /// The files of an input in `tab` came another way.
+    pub(super) fn uploaded(&self, context: u64, tab: &TabId) {
+        self.end(&mut self.state(), |asked| {
+            let picker = asked.want == FileActivity::FilePicker;
+            picker && asked.context == context && &asked.tab == tab
+        });
+    }
+
+    /// Who acts in `tab` now.
+    pub(super) fn acts(&self, context: u64, tab: &TabId, agent: bool) {
+        let tab = (context, tab.clone());
+        let agents = &mut self.state().agents;
+        match agent {
+            true => agents.insert(tab),
+            false => agents.remove(&tab),
+        };
     }
 
     /// Whether a file of `context` is still on its way to where the person
     /// wants it.
     pub(super) fn saving(&self, context: u64) -> bool {
-        let open = self.open();
-        open.values()
-            .any(|asked| asked.context == context && asked.answer.is_none())
+        let state = self.state();
+        (state.open.values()).any(|asked| asked.context == context && asked.answer.is_none())
     }
 
     /// The engine is done with `request`, whatever became of it.
     fn gone(&self, request: u64) -> bool {
-        let Some(asked) = self.open().remove(&request) else {
+        let mut state = self.state();
+        let Some(asked) = state.open.remove(&request) else {
             return false;
         };
         self.tell(match asked.want {
@@ -177,25 +203,26 @@ impl AppRequests for Sink {
         }
         let (answer, answered) = oneshot::channel();
         let id = self.desk.number();
-        {
-            let mut open = self.desk.open();
-            let of_tab = |asked: &&Open| &asked.tab == tab && asked.answer.is_some();
-            if open.values().filter(of_tab).count() >= MAX_OPEN {
-                return None;
-            }
-            let asked = Open {
-                tab: tab.clone(),
-                context: self.context,
-                want: want.activity(),
-                answer: Some(answer),
-            };
-            open.insert(id, asked);
+        let mut state = self.desk.state();
+        let key = (self.context, tab.clone());
+        let of_tab =
+            |asked: &&Open| (asked.context, &asked.tab) == (key.0, tab) && asked.answer.is_some();
+        if state.closed.contains(&key) || state.open.values().filter(of_tab).count() >= MAX_OPEN {
+            return None;
         }
+        let asked = Open {
+            tab: tab.clone(),
+            context: self.context,
+            want: want.activity(),
+            answer: Some(answer),
+        };
+        state.open.insert(id, asked);
         self.desk.tell(FileEvent::Asked(FileRequest {
             id,
             tab: tab.clone(),
             origin,
             want,
+            by_agent: state.agents.contains(&key),
         }));
         let desk = self.desk.clone();
         Some(AppDecision::new(id, answered, move || desk.gone(id)))
@@ -207,7 +234,10 @@ impl AppRequests for Sink {
     /// closed tab.
     fn cancel(&self, tab: Option<&TabId>) {
         if tab.is_none() {
-            self.desk.end(|asked| asked.context == self.context);
+            let mut state = self.desk.state();
+            (self.desk).end(&mut state, |asked| asked.context == self.context);
+            state.closed.retain(|(context, _)| *context != self.context);
+            state.agents.retain(|(context, _)| *context != self.context);
         }
     }
 
@@ -215,7 +245,8 @@ impl AppRequests for Sink {
         let Some(request) = request.filter(|_| want == FileActivity::Download) else {
             return;
         };
-        if self.desk.open().remove(&request).is_some() {
+        let mut state = self.desk.state();
+        if state.open.remove(&request).is_some() {
             let saved = outcome == FileOutcome::Finished;
             self.desk.tell(FileEvent::Saved(request, saved));
         }
@@ -227,6 +258,7 @@ impl AppRequests for Sink {
 mod tests {
     use super::*;
     use crate::personal::{DriveInput, Personal};
+    use clast_browser_engine::Context as _;
     use clast_browser_sdk::SecretValue;
     use std::path::Path;
     use std::time::Duration;
@@ -310,6 +342,11 @@ mod tests {
         ] {
             context.drive(tab, &input).await.unwrap();
         }
+    }
+
+    async fn click_as_agent(context: &crate::personal::PersonalContext, tab: &TabId) {
+        let input = context.0.locate(tab, "input").await.unwrap().unwrap();
+        context.0.click(tab, &input.r#ref).await.unwrap();
     }
 
     async fn title(browser: &Personal, tab: &TabId, wanted: &str) {
@@ -408,6 +445,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_isolated_tab_asks_too() {
+        let (state, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (origin, rest) = site().await;
+        let mut browser = Personal::new(state.path().into());
+        let (answers, mut events) = browser.answer_files();
+        let tab = browser.open_isolated().await.unwrap();
+        let context = browser.context_for(&tab).unwrap().clone();
+        context.navigate(&tab, &origin).await.unwrap();
+        context.set_view(&tab, [800., 600.], 1.).await.unwrap();
+        click(&browser, &tab, 450.).await;
+        let request = asked(&mut events).await;
+        assert!(answers.answer(request.id, AppAnswer::Refuse));
+        title(&browser, &tab, "cancelled").await;
+        click(&browser, &tab, 40.).await;
+        let request = asked(&mut events).await;
+        let file = folder.path().join("report.bin");
+        assert!(answers.answer(request.id, save(&file)));
+        drop(context);
+        browser.close(&tab).await.unwrap();
+        rest.notify_one();
+        assert_eq!(next(&mut events).await, FileEvent::Saved(request.id, true));
+        browser.end_unused().await;
+        assert!(browser.running.is_none());
+    }
+
+    #[test]
+    fn a_page_asks_no_more_than_four_times_and_never_after_its_tab_closed() {
+        let (desk, mut events) = Desk::new();
+        let (sink, context) = desk.sink();
+        let tab = TabId("t1".into());
+        let ask = || {
+            let (url, filename) = (String::new(), "../a\u{202e}.txt".into());
+            let want = AppWant::Download { url, filename };
+            sink.request(&tab, "null".into(), want, &[])
+        };
+        let asked: Vec<_> = (0..MAX_OPEN).map(|_| ask().expect("a question")).collect();
+        assert!(ask().is_none(), "one too many");
+        desk.closed(context, &tab);
+        assert!(ask().is_none(), "the tab is gone");
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            told.push(event);
+        }
+        let (first, last) = told.split_at(MAX_OPEN);
+        assert!(first.iter().all(|event| matches!(event,
+            FileEvent::Asked(FileRequest { want: AppWant::Download { filename, .. }, .. })
+                if filename == "..a.txt")));
+        assert_eq!(last.len(), MAX_OPEN);
+        assert!(
+            last.iter()
+                .all(|event| matches!(event, FileEvent::Ended(_)))
+        );
+        drop(asked);
+        assert!(events.try_recv().is_err(), "each ends once");
+    }
+
+    #[tokio::test]
     async fn chosen_files_reach_the_page_and_a_no_cancels() {
         let (state, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (origin, _rest) = site().await;
@@ -437,9 +531,27 @@ mod tests {
         assert!(answers.answer(request.id, files));
         title(&browser, &tab, "one.txt,two.txt").await;
 
+        // An agent's upload is an answer too, and no cancel follows it.
+        context.acts(&tab, true);
+        click_as_agent(&context, &tab).await;
+        let request = asked(&mut events).await;
+        assert!(request.by_agent);
+        let input = context.0.locate(&tab, "input").await.unwrap().unwrap();
+        let file = clast_browser_engine::UploadFile {
+            name: "three.txt".into(),
+            mime: "text/plain".into(),
+            bytes: b"three".to_vec().into(),
+        };
+        context.0.upload(&tab, &input.r#ref, &[file]).await.unwrap();
+        context.uploaded(&tab);
+        assert_eq!(next(&mut events).await, FileEvent::Ended(request.id));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        title(&browser, &tab, "three.txt").await;
+
         // The next document must not get the files of this one.
         click(&browser, &tab, 450.).await;
         let request = asked(&mut events).await;
+        assert!(!request.by_agent, "the person acted last");
         context
             .navigate(&tab, &format!("{origin}/next"))
             .await

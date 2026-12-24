@@ -56,12 +56,12 @@ opens the system's panel. **Don't Save** leaves no file. The download runs
 while the question waits, in a private folder that is emptied afterwards.
 
 - A page that asks for a file opens the system's panel. If the tab is not on
-  show, or an agent acts in it, the line has **Choose File…** instead, and a
+  show, or an agent's click asked, the line has **Choose File…** instead, and a
   mark on the tab's row says that it waits for you.
 - The question stays when the page goes on to another one. A file picker ends
   with its page, and both end with the tab.
 - A download you said yes to goes on when you close the tab, also the last
-  one. It stops when you quit the app.
+  one. It stops when you close the window or quit the app.
 - A tab can have four open questions. More are refused.
 - An agent that has the tab cannot answer for you and is not told how you
   answered. It can upload files itself, which takes the question away.
