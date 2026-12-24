@@ -1903,9 +1903,9 @@ impl Shared {
         let mut registry = self.tabs.lock().await;
         // The page can go after the browser was asked about it. Its watcher
         // may have found the tab parked then and never looks again. Without
-        // its session the page is of no use, even if it is still there
-        // because another inspector took it over: the close stands.
-        if !gone && tab.revision.detached() {
+        // its session a page that was asked to close is of no use, even if it
+        // is still there because another inspector took it over.
+        if !gone && last.is_some() && tab.revision.detached() {
             let target = json!({ "targetId": tab.target });
             self.cdp.send_and_forget(None, "Target.closeTarget", target);
             gone = true;
@@ -5116,7 +5116,12 @@ impl ChromiumContext {
             return Ok(Driven::Done);
         }
         let tab = self.tab(tab).await?;
-        let busy = tab.turn().await?;
+        let busy = match input {
+            DriveInput::Up { .. } | DriveInput::Compose { .. } => {
+                tab.busy.clone().lock_owned().await
+            }
+            _ => tab.turn().await?,
+        };
         let loads = match input {
             DriveInput::Click { .. }
             | DriveInput::Down { .. }
@@ -10827,16 +10832,61 @@ mod tests {
         assert_eq!(context.tab_info(&a).await.unwrap().title, "seen=v");
     }
 
-    /// A hand back that waits while a close is under way still takes the refs:
-    /// the close can fail, and the page is there with them.
+    /// A page that could not be read was not asked to close either. It stays,
+    /// also when another inspector ended its session.
     #[tokio::test]
-    async fn refs_are_forgotten_while_the_tab_closes() {
+    async fn an_unload_that_read_nothing_closes_no_page() {
         let (_chromium, context) = launched().await;
+        let a = context.open_tab(None).await.unwrap();
+        let target = context.tab(&a).await.unwrap().target.clone();
+        let lock: Arc<Mutex<()>> = Arc::default();
+        let tab = context
+            .park(&a.0, &target, Duration::ZERO, false, &lock)
+            .await
+            .expect("no call uses it");
+        let session = json!({ "sessionId": tab.session });
+        (context.cdp)
+            .call(None, "Target.detachFromTarget", session)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !tab.revision.detached() {
+            assert!(Instant::now() < deadline, "the session never ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!context.settle_unload(&a.0, tab, &lock, None, false).await);
+        assert!(context.slot(&a, Slot::holds_page).await.unwrap());
+        assert!(context.live_targets().await.unwrap().contains_key(&target));
+    }
+
+    /// A hand back that waits while a close is under way still takes the refs
+    /// and lets go of the mouse: the close can fail, and the page is there.
+    #[tokio::test]
+    async fn refs_and_the_mouse_are_let_go_while_the_tab_closes() {
+        let (_chromium, context) = capped_context(1).await;
         let url = "data:text/html,<button>Go</button>";
         let a = context.open_tab(Some(url)).await.unwrap();
         assert!(context.snapshot(&a).await.unwrap().text.contains("e1"));
+        let at = [300.0, 300.0];
+        let down = DriveInput::Down { at, count: 1 };
+        context.drive(&a, &down).await.unwrap();
         let tab = context.tab(&a).await.unwrap();
+        assert!(tab.pressed.load(Ordering::Relaxed));
+        let turn = tab.turn().await.unwrap();
+        let up = tokio::spawn({
+            let (context, a) = (context.clone(), a.clone());
+            async move { context.drive(&a, &DriveInput::Up { at, count: 1 }).await }
+        });
+        // This one, the registry's and the release's.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&tab.0) < 3 {
+            assert!(Instant::now() < deadline, "the release never got the tab");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         tab.closing.store(true, Ordering::Relaxed);
+        drop(turn);
+        up.await.unwrap().unwrap();
+        assert!(!tab.pressed.load(Ordering::Relaxed));
         context.forget_refs(&a).await.unwrap();
         tab.closing.store(false, Ordering::Relaxed);
         let click = context.click(&a, "e1").await;
