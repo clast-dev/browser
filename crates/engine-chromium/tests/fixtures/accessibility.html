@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title></title>
+	</head>
+	<body>
+		<h1>Checkout</h1>
+		<p>Each control below lacks a name until Repair is clicked.</p>
+		<button id="repair">Repair</button>
+
+		<button id="pay"><svg width="16" height="16"><path d="M0 8h16" /></svg></button>
+		<input id="card" value="4111 1111" />
+		<select id="country"><option>Austria</option></select>
+		<input id="day" type="date" />
+		<input id="terms" type="checkbox" />
+		<img id="map" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="40" height="40" />
+		<a id="help" href="#help"><img alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="20" height="20" /></a>
+		<div id="tab" role="tab" tabindex="0"></div>
+		<iframe id="terms-frame" srcdoc="<button></button><button>Close</button>"></iframe>
+
+		<!-- These pass: decorative, labelled, or hidden from everyone. -->
+		<img id="line" alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="40" height="4" />
+		<img alt="" draggable="true" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="40" height="4" />
+		<label>Name <input value="Ada" /></label>
+		<label>Password <input type="password" value="hunter2" /></label>
+		<button hidden></button>
+		<button aria-hidden="true" tabindex="-1"></button>
+
+		<script>
+			const names = {
+				pay: 'Pay', card: 'Card number', country: 'Country', day: 'Delivery day',
+				terms: 'Accept the terms', help: 'Help', tab: 'Summary',
+			};
+			document.querySelector('#repair').onclick = () => {
+				document.title = 'Checkout';
+				for (const [id, name] of Object.entries(names)) {
+					document.getElementById(id).setAttribute('aria-label', name);
+				}
+				document.querySelector('#map').alt = 'Map of the shop';
+				const frame = document.querySelector('#terms-frame');
+				frame.title = 'Terms';
+				frame.contentDocument.querySelector('button').textContent = 'Print';
+			};
+		</script>
+	</body>
+</html>

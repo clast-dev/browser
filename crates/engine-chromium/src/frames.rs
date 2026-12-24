@@ -25,7 +25,7 @@ const MAX_FRAMES: usize = 64;
 
 /// How long a snapshot waits for one frame: a renderer that does not answer
 /// leaves its frame unread, not the page.
-const READ_WITHIN: Duration = Duration::from_secs(2);
+pub(crate) const READ_WITHIN: Duration = Duration::from_secs(2);
 
 /// How long focus and the pointer get to reach a frame. The browser process
 /// passes both on to a frame with a renderer of its own.
@@ -107,6 +107,11 @@ pub(crate) struct Element {
 }
 
 impl FrameDocument {
+    /// Chromium's id of the frame, which its next documents keep.
+    pub(crate) fn id(&self) -> &str {
+        &self.frame
+    }
+
     pub(crate) fn loader(&self) -> &str {
         &self.loader
     }

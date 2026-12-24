@@ -206,6 +206,8 @@ async fn a_crashed_tab_and_its_popup_say_so_until_they_load_a_page() {
             assert!(context.crashed(tab).await.unwrap());
             crashed(context.screenshot(tab, &Area::Viewport).await.map(drop));
             crashed(context.press(tab, None, &"a".parse().unwrap()).await);
+            let script = context.run_page_script(tab, "1", Duration::from_secs(5));
+            crashed(script.await.map(drop));
             assert_eq!(context.tab_info(tab).await.unwrap().url, url);
         })
         .await
@@ -226,6 +228,31 @@ async fn a_crashed_tab_and_its_popup_say_so_until_they_load_a_page() {
     past_the_crash(async || context.reload(&popup).await).await;
     assert!(!context.crashed(&popup).await.unwrap());
     context.snapshot(&popup).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_page_script_running_at_the_crash_names_it() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let limit = Duration::from_secs(20);
+    let source = "document.title = 'running'; await new Promise(() => {})";
+    let script = context.run_page_script(&tab, source, limit);
+    let kill = async {
+        while context.tab_info(&tab).await.unwrap().title != "running" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        kill_renderers(&chromium);
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(script, kill).0
+    })
+    .await
+    .expect("the script waits for its limit");
+    assert!(matches!(ended, Err(EngineError::PageCrashed)), "{ended:?}");
+    past_the_crash(async || context.navigate(&tab, &url).await).await;
+    context.run_page_script(&tab, "1", limit).await.unwrap();
 }
 
 #[tokio::test]

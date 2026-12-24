@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 use clast_browser_engine::certificate_hosts::CertificateHostChange;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
-    AnchorMatch, Area, Carried, CertificateHosts, Changes, Chord, ConsoleMessage, Context, Cookie,
-    CookieCopy, CookieKey, Described, Dialog, DriveInput, Driven, FrameStream, HeldKey,
-    InspectOptions, InspectTarget, Inspected, Located, LoginBinding, MarkerPlacement, MarkerTarget,
-    MediaFeatures, Messages, NetworkRequest, OverlayItem, OverlayPlacement, PageScriptValue,
-    PageScripts, PageSnapshot, PointFrame, Pointer, Recorded, Recording, RequestDetails,
-    ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption, TabEvent, TabId, TabInfo,
-    TabObserver, TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage,
-    Viewport,
+    AccessibilityReport, AnchorMatch, Area, Carried, CertificateHosts, Changes, Chord,
+    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DriveInput, Driven,
+    FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
+    MarkerPlacement, MarkerTarget, MediaFeatures, Messages, NetworkRequest, OverlayItem,
+    OverlayPlacement, PageScriptValue, PageScripts, PageSnapshot, PointFrame, Pointer, Recorded,
+    Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption,
+    TabEvent, TabId, TabInfo, TabObserver, TabStats, TestSetup, TraceSummary, Traffic,
+    TrafficPoint, UploadFile, Usage, Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -127,6 +127,7 @@ impl<C: Context> Context for Ctx<C> {
         describe(tab: &TabId, r: &str) -> Described;
         frame_of(tab: &TabId, r: &str) -> Option<String>;
         inspect(tab: &TabId, target: &InspectTarget, options: &InspectOptions) -> Option<Inspected>;
+        check_accessibility(tab: &TabId) -> AccessibilityReport;
         live_selector_count(tab: &TabId, selector: &str, origin: &str) -> Option<u32>;
         hold_live_tab(tab: &TabId) -> Option<Box<dyn Send>>;
         forget_refs(tab: &TabId) -> ();

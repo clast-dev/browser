@@ -300,6 +300,7 @@ macro_rules! context_methods {
         target: &$a InspectTarget,
         options: &$a InspectOptions
     ) -> Result<Option<Inspected>>;
+    fn check_accessibility(tab: &$a TabId) -> Result<AccessibilityReport>;
     fn live_selector_count(
         tab: &$a TabId,
         selector: &$a str,

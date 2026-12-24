@@ -101,6 +101,10 @@ use clast_browser_os::local::{ReadHalf, Stream, WriteHalf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub use clast_browser_protocol::WatchedDialog;
+pub use clast_browser_protocol::{
+    AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
+    AccessibilitySkipReason, MAX_ACCESSIBILITY_ITEMS,
+};
 pub use clast_browser_protocol::{AgentMark, TabAgent};
 pub use clast_browser_protocol::{AnchorLookup, ElementAnchor};
 pub use clast_browser_protocol::{
@@ -2255,6 +2259,56 @@ pub fn describe_inspected(i: &Inspected) -> String {
         ""
     };
     format!("{place}{}{cut}", text.marked())
+}
+
+/// What an accessibility check found, starting with whether the check is
+/// complete. The MCP adapter and the CLI both print it.
+pub fn describe_accessibility(report: &AccessibilityReport) -> String {
+    let problems = report.findings.len() as u64 + report.findings_omitted;
+    let mut out = vec![format!(
+        "{}: {problems} problems in {} elements checked",
+        if report.complete {
+            "complete"
+        } else {
+            "incomplete"
+        },
+        report.checked
+    )];
+    let place = |r: &Option<String>, in_frame: bool| {
+        let r = r.as_ref().map(|r| format!(" [ref={r}]"));
+        r.unwrap_or_default() + if in_frame { " in a frame" } else { "" }
+    };
+    for f in &report.findings {
+        // Chromium's own name for the page.
+        let role = match &*f.role {
+            "RootWebArea" => "page",
+            role => role,
+        };
+        out.push(format!(
+            "- {}: {role}{}: {}",
+            f.rule.name(),
+            place(&f.r#ref, f.in_frame),
+            f.rule.explain()
+        ));
+    }
+    if report.findings_omitted > 0 {
+        out.push(format!("... {} more problems", report.findings_omitted));
+    }
+    for s in &report.skipped {
+        let place = place(&s.r#ref, s.in_frame);
+        out.push(format!("not checked: {}{place}", s.reason.explain()));
+    }
+    if report.skipped_omitted > 0 {
+        out.push(format!(
+            "not checked: {} more parts",
+            report.skipped_omitted
+        ));
+    }
+    out.push(
+        "These rules find missing names only. Check by hand: whether names fit, contrast, keyboard use, focus, headings, language, captions and hidden content."
+            .into(),
+    );
+    out.join("\n")
 }
 
 /// A request's details, all of it between untrusted-content markers: the
