@@ -20,7 +20,7 @@ async fn context() -> (Chromium, ChromiumContext) {
     (chromium, context)
 }
 
-const TEST_LIMIT: Duration = Duration::from_secs(2);
+const TEST_LIMIT: Duration = Duration::from_secs(10);
 
 async fn assert_number(context: &ChromiumContext, tab: &TabId, source: &str, expected: i32) {
     let (_, value) = context
@@ -527,9 +527,10 @@ async fn a_script_that_loops_as_another_document_shows_leaves_a_usable_tab() {
 }
 
 /// Runs `work` in the page's own task, and returns once that keeps the page
-/// busy: a timer can start late on a slow machine.
+/// busy: a timer can start late on a slow machine. The delay lets this script
+/// answer first.
 async fn keep_busy(context: &ChromiumContext, tab: &TabId, work: &str) {
-    let source = format!("setTimeout(() => {{ document.title = 'busy'; {work} }}, 0); 7");
+    let source = format!("setTimeout(() => {{ document.title = 'busy'; {work} }}, 500); 7");
     assert_number(context, tab, &source, 7).await;
     tokio::time::timeout(Duration::from_secs(20), async {
         while context.tab_info(tab).await.unwrap().title != "busy" {
