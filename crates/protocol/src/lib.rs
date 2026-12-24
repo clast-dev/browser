@@ -4712,6 +4712,10 @@ pub enum Reply {
         revision: u64,
         can_go_back: bool,
         can_go_forward: bool,
+        /// The tab's page crashed and the tab has loaded none since: calls
+        /// that need the page fail with [`ErrorCode::PageCrashed`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        crashed: bool,
     },
     Tabs {
         tabs: Vec<TabEntry>,
@@ -5638,6 +5642,10 @@ pub struct TabEntry {
     /// before #534.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opener: Option<String>,
+    /// The tab's page crashed and the tab has loaded none since: calls
+    /// that need the page fail with [`ErrorCode::PageCrashed`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crashed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -5783,6 +5791,9 @@ pub enum ErrorCode {
     /// and their recent ids answer `tab_closed`. The call after it runs in a new
     /// browser.
     BrowserCrashed,
+    /// The tab's page crashed, before the call or while it ran; a change may
+    /// have run in part. The tab stays: navigate it to load a page.
+    PageCrashed,
     /// The service is downloading its browser, which it does on the first
     /// call that needs one. The message says how far it got; the call did
     /// not run. Retry in a few seconds.
@@ -6478,10 +6489,13 @@ mod tests {
             revision: 3,
             can_go_back: true,
             can_go_forward: false,
+            crashed: false,
         })
         .unwrap();
         assert_eq!(info["revision"], 3);
         assert_eq!(info["can_go_back"], true);
+        // As an older service, which cannot tell, answers.
+        assert!(info.get("crashed").is_none(), "{info}");
         let shot = serde_json::to_value(Reply::Screenshot {
             png_base64: String::new(),
             revision: 3,
@@ -7299,6 +7313,7 @@ mod tests {
             (ErrorCode::PickerActive, "picker_active"),
             (ErrorCode::ViewNotMounted, "view_not_mounted"),
             (ErrorCode::Interrupted, "interrupted"),
+            (ErrorCode::PageCrashed, "page_crashed"),
         ] {
             let json = format!(r#""{name}""#);
             assert_eq!(serde_json::to_string(&code).unwrap(), json);

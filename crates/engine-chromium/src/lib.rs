@@ -130,6 +130,8 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a screencast waits to start while a navigation swaps the page's
 /// renderer. A stalled machine takes seconds for that swap (#608).
 const SCREENCAST_WAIT: Duration = Duration::from_secs(5);
+/// How long [`Shared::found_crashed`] waits for the page or its crash.
+const CRASH_REPORT_WAIT: Duration = Duration::from_millis(500);
 /// How long the stop of a recording waits for its first picture.
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(1);
 
@@ -2059,7 +2061,9 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        if *frozen || picking || !unused_but(tab, idle, 1) {
+        // A page that crashed runs nothing to stop.
+        let crashed = self.cdp.crashed(&tab.session);
+        if *frozen || picking || crashed || !unused_but(tab, idle, 1) {
             return Ok(false);
         }
         // Marked first: a freeze whose reply times out may still reach the
@@ -2089,9 +2093,16 @@ impl Shared {
         self.call_any(tab, "Page.setWebLifecycleState", active)
             .await?;
         let shown = json!({ "enabled": true });
-        self.call_any(tab, "Emulation.setFocusEmulationEnabled", shown)
-            .await?;
-        *frozen = false;
+        match self
+            .call_any(tab, "Emulation.setFocusEmulationEnabled", shown)
+            .await
+        {
+            Ok(_) => *frozen = false,
+            // No page to show. The call that loads one must get through, and
+            // shows that page, which comes up hidden, once it is there.
+            Err(EngineError::PageCrashed) => {}
+            Err(e) => return Err(e),
+        }
         Ok(())
     }
 
@@ -2961,12 +2972,31 @@ impl Shared {
         Ok(())
     }
 
+    /// Whether the page crashed, also when Chromium has yet to report it: a
+    /// call the page must answer waits for that report. A page too busy to
+    /// answer in time did not.
+    async fn found_crashed(&self, tab: &Tab) -> bool {
+        let asked = json!({ "expression": "0" });
+        let session = Some(tab.session.as_str());
+        let alive = self
+            .cdp
+            .call_within(session, "Runtime.evaluate", asked, CRASH_REPORT_WAIT);
+        alive.await.is_err_and(|e| e.crashed)
+    }
+
     /// [`Context::change_setup`] on a loaded tab.
     async fn apply_setup(
         &self,
         tab: &Tab,
         change: SetupChange,
     ) -> Result<std::result::Result<TestSetup, String>> {
+        refuse_open(&tab.revision.dialog())?;
+        // Chromium drops the commands of a page that crashed, but still runs
+        // its scripts in the next one: the state must not change either.
+        if self.found_crashed(tab).await {
+            return Err(EngineError::PageCrashed);
+        }
+        // Asked after that wait: a person can have taken the tab meanwhile.
         refuse_open(&tab.revision.dialog())?;
         clast_browser_engine::may_start()?;
         // The state changes first: the page can report an item before the
@@ -3576,6 +3606,11 @@ impl Shared {
             return Err(EngineError::Engine(
                 "page navigated during snapshot; retry".into(),
             ));
+        }
+        // A frame that crashed alone is left out; without the page's own
+        // renderer what was read is gone as well.
+        if self.cdp.crashed(&tab.session) {
+            return Err(EngineError::PageCrashed);
         }
         let mut values = Hidden::default();
         if !show_revealed_passwords {
@@ -4710,7 +4745,11 @@ impl ChromiumContext {
                 // Under a dialog the release is sent once it closes, never
                 // dropped: the button would stay down in the page.
                 let released = self.release_input(&tab, mouse, release).await;
-                if matches!(released, Ok(()) | Err(EngineError::DialogOpened(_))) {
+                // Nor does a page that crashed hold it.
+                if matches!(
+                    released,
+                    Ok(()) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed)
+                ) {
                     tab.pressed.store(false, Ordering::Relaxed);
                     tab.restyled.notify_one();
                 }
@@ -6205,6 +6244,14 @@ impl Context for ChromiumContext {
         .await
     }
 
+    async fn crashed(&self, tab: &TabId) -> Result<bool> {
+        self.slot(tab, |slot| match slot {
+            Slot::Live(t) => self.cdp.crashed(&t.session),
+            Slot::Unloaded(_) => false,
+        })
+        .await
+    }
+
     async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
         // An unloaded tab has no page, so no dialog.
         self.slot(tab, |slot| match slot {
@@ -6327,7 +6374,14 @@ impl Context for ChromiumContext {
                 _ => EngineError::Engine("page navigated during screenshot; retry".into()),
             });
         }
-        let shot = shot.expect("the page is still the one captured")?;
+        let shot = match shot.expect("the page is still the one captured") {
+            // A capture can fail just before Chromium reports the crash that
+            // ended it.
+            Err(EngineError::Engine(_)) if self.found_crashed(&tab).await => {
+                return Err(EngineError::PageCrashed);
+            }
+            shot => shot?,
+        };
         let png = base64::engine::general_purpose::STANDARD
             .decode(str_field(&shot, "data")?)
             .map_err(|e| EngineError::Engine(format!("screenshot data: {e}")))?;
@@ -6479,7 +6533,7 @@ impl Context for ChromiumContext {
                 sent.await.map_err(|e| {
                     if e.message.contains("No resource with given identifier") {
                         unknown()
-                    } else if e.timed_out || e.exited {
+                    } else if e.timed_out || e.exited || e.crashed {
                         engine(e)
                     } else {
                         // Recorded, but still loading, too large to keep, or
@@ -7277,7 +7331,7 @@ fn in_page(r: &str, element: Element) -> Result<Element> {
 
 /// A node removed from its document is a stale ref, not an engine fault.
 fn element_error(r: &str, e: CdpError) -> EngineError {
-    if e.timed_out || e.exited {
+    if e.timed_out || e.exited || e.crashed {
         engine(e)
     } else if e.message.contains("No node") || e.message.contains("node with given id") {
         EngineError::StaleRef(r.to_owned())
@@ -7291,6 +7345,8 @@ fn element_error(r: &str, e: CdpError) -> EngineError {
 fn engine(e: CdpError) -> EngineError {
     if e.exited {
         EngineError::Crashed(e.message)
+    } else if e.crashed {
+        EngineError::PageCrashed
     } else if e.timed_out {
         EngineError::Timeout(e.message)
     } else {
