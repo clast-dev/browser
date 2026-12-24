@@ -31,6 +31,7 @@ psl = "=2.1.267"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+similar = { version = "=3.3.0", default-features = false, features = ["std"] }
 tokio.workspace = true
 url.workspace = true
 

@@ -16,6 +16,7 @@ mod receipts;
 mod replay;
 mod sessions;
 mod site_signin;
+mod snapshot_since;
 mod test_setup;
 mod usage;
 mod workflow;

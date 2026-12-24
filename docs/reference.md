@@ -1215,6 +1215,60 @@ options, `clast-browser snapshot TAB --ref|--selector|--depth|--interactive|--ma
 The reply's `omitted` counts the lines the scope left out of the root's
 subtree.
 
+#### Only what changed
+
+`since` returns the changes since an earlier snapshot instead of the whole tree
+(`SnapshotScope::since`, MCP `snapshot`'s `since`,
+`clast-browser snapshot TAB --since start|BASELINE`). The first call passes
+`start` and gets the whole snapshot with a `baseline`. A later call passes that
+baseline and gets the changes with a baseline of their own:
+
+```text
+$ clast-browser snapshot t1 --since 33c419ce
+url: https://shop.example/cart
+changes: -3 +1 lines, a unified diff without context. Lines not shown are unchanged, refs included. A ref on a - line and on no + line is gone from this snapshot.
+baseline: a74144f9
+@@ -8,1 +8,1 @@ main
+-    - button "Send" [ref=e5]
++    - button "Send" [disabled] [ref=e5]
+@@ -30,2 +29,0 @@ list "Cart"
+-      - listitem
+-        - button "Remove tea" [ref=e15]
+```
+
+(The untrusted-content markers around the diff are left out here.)
+
+- It is a unified diff without context lines. Line numbers count the lines of the
+  two snapshots. The text after the second `@@`, if any, is the element around
+  the change, and for one without a name also the first control in it, such as
+  `listitem with link "Green tea"`.
+- A line it does not name is as before, with the same ref. A ref that only `-`
+  lines name is gone from the snapshot. An element replaced by one that looks
+  the same shows as a `-` and a `+` line with different refs.
+- An unchanged page answers `no changes in what this snapshot covers` and keeps
+  the baseline: with `interactive` or `depth`, other lines may have changed. Any
+  number of calls can name the same baseline, for example after a lost reply.
+
+When a baseline does not serve, the reply is a plain snapshot and says why
+(`Snapshot::compared`). A `ref` or selector that names nothing any more fails as
+it does without `since`.
+
+| Reason | What happened |
+| --- | --- |
+| `unknown_baseline` | It expired, or is of another tab or client |
+| `navigated` | The tab shows another document, so every earlier ref is stale |
+| `other_scope` | It was taken with other options |
+| `truncated` | `max_items`, or the engine's own limit on WebKit and Firefox, cut lines off the end. The reply has no baseline: narrow it with `depth`, `interactive` or an element instead |
+| `too_large` | The snapshot has more than 8 MiB of text. The reply has no baseline |
+| `password` | It hides a password that the baseline may show: the tab's password fields held something new, or other lines of the page are masked now, also ones the options leave out |
+| `shorter` | The whole snapshot is shorter than its changes |
+
+A workspace keeps the 32 baselines used last and at most 8 MiB of their text, in
+memory. They end with their tab, and when its browser exits or sleeps. The
+person's app, each grant and the workspace's own token have baselines of their
+own. A service from before this option answers with the whole snapshot and names
+no baseline.
+
 ### HTML and selectors
 
 A snapshot has no tags, classes or attributes. `inspect` (SDK, feature

@@ -63,6 +63,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 mod activation;
+mod baselines;
 mod claims;
 pub mod daemon;
 mod decoded;
@@ -414,6 +415,19 @@ enum Access {
 }
 
 impl Access {
+    /// Which of a workspace's clients this is: its grant, the person's app, or
+    /// none for the workspace's own token.
+    fn client(&self) -> Option<&str> {
+        match self {
+            Self::Paired(grant)
+            | Self::Feature(grant)
+            | Self::App(grant)
+            | Self::Tab { grant, .. } => Some(grant),
+            Self::Host => Some("host"),
+            Self::Agent | Self::Resumed | Self::Owner => None,
+        }
+    }
+
     fn overlay_grant(&self) -> Option<&str> {
         match self {
             Self::Feature(grant) | Self::App(grant) => Some(grant),
@@ -776,6 +790,8 @@ struct Stream {
     /// What its tabs hold of secret workflows. Here so a tab's close, or
     /// its browser's exit, releases them as the stream records it.
     tab_secrets: secrets::Tabs,
+    /// Snapshots of its tabs to compare later ones with.
+    baselines: baselines::Baselines,
     journal: journal::Session,
     brief: std::sync::Mutex<site_brief::Observations>,
     brief_transition: tokio::sync::Mutex<()>,
@@ -798,6 +814,7 @@ impl Stream {
             marks: marks::Marks::default(),
             secrets: secrets::Live::default(),
             tab_secrets: secrets::Tabs::default(),
+            baselines: baselines::Baselines::default(),
             journal: journal::Session::default(),
             brief: std::sync::Mutex::default(),
             brief_transition: tokio::sync::Mutex::default(),
@@ -824,6 +841,7 @@ impl Stream {
         }
         if let Event::TabClosed { tab } = &event {
             self.tab_secrets.close(tab);
+            self.baselines.close(tab);
             self.journal.close(tab);
             self.human.close_tab(tab);
             self.marks.close(tab);
@@ -861,6 +879,8 @@ impl Stream {
         if *feeding == Some(generation) {
             *feeding = None;
             self.asleep.store(true, Ordering::Relaxed);
+            // Its pages load again, as other documents.
+            self.baselines.clear();
         }
     }
 
@@ -878,6 +898,7 @@ impl Stream {
         self.pickers.clear();
         lock(&self.brief).browser_ended();
         self.tab_secrets.clear();
+        self.baselines.clear();
         self.journal.clear();
         self.human.clear();
         self.marks.clear();
@@ -4552,7 +4573,7 @@ impl Service {
                 ws.stop(&TabId(tab)).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
-            Op::Snapshot { tab, scope } => {
+            Op::Snapshot { tab, mut scope } => {
                 let tab = TabId(tab);
                 let root = match &scope.root {
                     None => None,
@@ -4568,6 +4589,10 @@ impl Service {
                         })?)
                     }
                 };
+                let before = match scope.since {
+                    Some(_) => ws.typed_passwords(&tab).await.map_err(fail)?,
+                    None => Vec::new(),
+                };
                 let snap = match (entry.show_revealed_passwords, root.as_deref()) {
                     (true, root) => ws.snapshot_with_revealed_passwords(&tab, root).await,
                     (false, Some(r)) => ws.snapshot_root(&tab, r).await,
@@ -4582,17 +4607,44 @@ impl Service {
                         .journal
                         .snapshot(&client, &snap, root.is_some());
                 }
-                let (text, omitted) = scope::apply(&snap.text, &scope);
+                let scoped = scope::apply(&snap.text, &scope);
+                let omitted = scoped.omitted;
                 let mut url = snap.url;
+                let mut passwords = Vec::new();
                 if !entry.show_revealed_passwords {
-                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
+                    passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                     secrets::hide_address(&passwords, None, &mut url);
                 }
+                let answer = match scope.since.take() {
+                    None => baselines::Answer {
+                        text: scoped.text,
+                        baseline: None,
+                        compared: None,
+                    },
+                    Some(since) => {
+                        let of = baselines::Shown {
+                            client: access.client().map(str::to_owned),
+                            tab: client_tab(tab.0, epoch),
+                            scope,
+                            revision: snap.revision,
+                        };
+                        let events = entry.events.clone();
+                        let comparing = tokio::task::spawn_blocking(move || {
+                            let hidden = baselines::hidden([&before, &passwords], &snap.text);
+                            events.baselines.answer(&since, of, scoped, hidden)
+                        });
+                        comparing.await.map_err(|e| {
+                            err(ErrorCode::Engine, &format!("comparing snapshots: {e}"))
+                        })?
+                    }
+                };
                 Ok(Reply::Snapshot(Snapshot {
-                    content: self.untrusted(&url, text),
+                    content: self.untrusted(&url, answer.text),
                     url,
                     revision: snap.revision,
                     omitted,
+                    baseline: answer.baseline,
+                    compared: answer.compared,
                 }))
             }
             Op::Inspect {
@@ -6046,6 +6098,8 @@ impl Service {
                 url,
                 revision: snap.revision,
                 omitted: 0,
+                baseline: None,
+                compared: None,
             });
             // Redacting a large snapshot takes a while: off the runtime's
             // threads and within the deadline, or the snapshot is not kept.
