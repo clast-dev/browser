@@ -35,7 +35,10 @@ use clast_browser_sdk::{
 use clast_browser_sdk::{Compared, describe_compared};
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
-use clast_browser_sdk::{MessageFilter, describe_messages, describe_network, describe_request};
+use clast_browser_sdk::{
+    MessageFilter, REQUEST_RULE_FORM, RequestRule, describe_messages, describe_network,
+    describe_request, describe_request_rules,
+};
 use clast_browser_sdk::{
     PAGE_SCRIPT_DEFAULT_TIMEOUT_MS, PAGE_SCRIPT_MAX_TIMEOUT_MS, PAGE_SCRIPT_MIN_TIMEOUT_MS,
 };
@@ -525,6 +528,14 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         {
             Err("a list takes no action id".to_owned())
         }
+        Some(_)
+            if name == "request_rules"
+                && ["add", "remove", "clear"]
+                    .iter()
+                    .all(|change| rest.get(change).is_none()) =>
+        {
+            Err("action goes with add, remove or clear".to_owned())
+        }
         None if name == "inspect" && rest.get("ref").or(rest.get("selector")).is_none() => {
             Err("inspect needs a ref or a selector".to_owned())
         }
@@ -563,6 +574,8 @@ enum Kind {
     OneOf(&'static [&'static str]),
     /// A list of workflow steps.
     Steps,
+    /// One request rule.
+    Rule,
     /// Workflow secrets: an object of strings.
     Secrets,
     /// What a tab's next documents start with, or a cookie.
@@ -593,6 +606,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "navigate",
     "set_viewport",
     "emulate_media",
+    "request_rules",
     "run_page_script",
     "click",
     "type",
@@ -717,6 +731,12 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("remove", Kind::Str, false),
             ("clear", Kind::Bool, false),
         ],
+        "request_rules" => &[
+            TAB,
+            ("add", Kind::Rule, false),
+            ("remove", Kind::Str, false),
+            ("clear", Kind::Bool, false),
+        ],
         "workflow" => &[
             TAB,
             ("steps", Kind::Steps, true),
@@ -784,6 +804,17 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
                     .map_err(|why| format!("argument {key}: {why}"))?;
                 true
             }
+            // The parser's own words could quote a header or a body.
+            Kind::Rule => {
+                let rule = serde_json::from_value::<RequestRule>(value.clone());
+                let checked = rule
+                    .map_err(|_| format!("argument {key} must be {REQUEST_RULE_FORM}"))?
+                    .checked();
+                if let Err(why) = checked {
+                    return Err(format!("argument {key}: {why}"));
+                }
+                true
+            }
             Kind::Gesture => {
                 if let Err(e) = serde_json::from_value::<Gesture>(value.clone()) {
                     return Err(format!("argument {key}: {e}"));
@@ -800,7 +831,9 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
                 Kind::OneOf(allowed) => format!("one of {}", allowed.join(", ")),
                 Kind::Strs => "a non-empty list of strings".to_owned(),
                 Kind::Secrets => "an object of strings".to_owned(),
-                Kind::Steps | Kind::Setup | Kind::Gesture => unreachable!("reported above"),
+                Kind::Steps | Kind::Setup | Kind::Rule | Kind::Gesture => {
+                    unreachable!("reported above")
+                }
             };
             return Err(format!("argument {key} must be {wanted}"));
         }
@@ -1988,6 +2021,22 @@ impl Session {
                 };
                 vec![text_item(set.to_owned() + &describe_test_setup(&changed?))]
             }
+            "request_rules" => {
+                let automation = c.automation();
+                let changed = if let Some(rule) = args.get("add") {
+                    let rule = serde_json::from_value(rule.clone())
+                        .map_err(|_| Error::Protocol(REQUEST_RULE_FORM.into()))?;
+                    automation.add_request_rule(&tab, rule).await
+                } else if let Some(id) = args.get("remove").and_then(Value::as_str) {
+                    automation.remove_request_rules(&tab, Some(id)).await
+                } else if args.get("clear") == Some(&Value::Bool(true)) {
+                    automation.remove_request_rules(&tab, None).await
+                } else {
+                    automation.list_request_rules(&tab).await
+                };
+                main.capture(c);
+                vec![text_item(describe_request_rules(&changed?))]
+            }
             "tabs" => {
                 let tabs = c.list_tabs().await;
                 main.capture(c);
@@ -2745,6 +2794,7 @@ const HELP_TOPICS: &[&str] = &[
     "run_page_script",
     "test_setup",
     "captures",
+    "request_rules",
 ];
 
 /// Most `tools/list` may weigh, as the compact JSON this server sends.
@@ -2755,9 +2805,10 @@ const HELP_TOPICS: &[&str] = &[
 /// since `site_brief` (#204), 16.5 KiB since `set_viewport` (#612),
 /// 17 KiB since `emulate_media` (#613), 17.5 KiB since `test_setup` (#618),
 /// 18 KiB since `run_page_script` (#615), 18.5 KiB since
-/// `accessibility` (#626), 19 KiB since `compare_screenshots` (#625).
+/// `accessibility` (#626), 19 KiB since `compare_screenshots` (#625),
+/// 19.5 KiB since `request_rules` (#617).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 19 * 1024;
+const TOOLS_BUDGET: usize = 19 * 1024 + 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -2788,6 +2839,7 @@ fn help(topic: &str) -> Option<String> {
             "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
         ),
         "test_setup" => "test_setup gives a tab what its next page starts with, before that page's first script, only in a private test workspace (an MCP server started with --unattended) on Chromium. Open a tab without a URL, add the items, then navigate. With only tab it lists what waits. add takes one item:\n\n{\"cookie\":{\"origin\":\"http://127.0.0.1:3000\",\"name\":\"sid\",\"value\":\"V\"}} sets a cookie at once for the whole workspace, so the first request carries it; optional domain, path, secure, http_only, same_site (strict, lax or none) and expires (seconds since 1970; in the past deletes the cookie). {\"local_storage\":{\"origin\":\"http://127.0.0.1:3000\",\"items\":{\"theme\":\"dark\"}}} and the same with session_storage are written once, into the tab's next page on that origin, over keys it has. {\"script\":{\"source\":\"window.ready = true\",\"origin\":\"http://127.0.0.1:3000\"}} runs as the body of a function in each new page of the tab, on every origin without origin, until removed. Nothing is written or run in frames and popups; what they share with the page by the browser's own rules, they share as always.\n\nItems apply in the order they were added. Scripts and unwritten storage are listed with an id such as s1: remove takes one, clear:true all; storage a page has, a cookie or a page a script ran in stays as it is. A script that does not parse is refused with the line; one that throws while it starts shows failed in the list and its message in console. An unloaded tab is not loaded for any of this. Lists show origins, storage keys and source sizes, never values or sources. Page code can read all of this, so use test credentials.".to_owned(),
+        "request_rules" => "request_rules answers, stops or changes requests of one tab, only in a private test workspace (an MCP server started with --unattended) on Chromium. With only tab it lists the rules in the order they are tried, with how many requests each was chosen for: matched 0 means that none fit or a newer rule took them. add takes one rule:\n\n{\"url\":\"*/api/users\",\"method\":\"GET\",\"action\":{\"mock\":{\"status\":503,\"headers\":{\"content-type\":\"application/json\"},\"body\":\"{}\"}}} answers the page itself; {\"url\":\"*.png\",\"action\":\"block\"} fails the request; {\"url\":\"http://127.0.0.1:3000/save\",\"method\":\"POST\",\"action\":{\"modify\":{\"set_headers\":{\"x-test\":\"1\"},\"remove_headers\":[\"x-old\"],\"body\":\"{}\"}}} changes what the server gets. url is the whole http or https URL without its fragment; * stands for any text and ? is itself, so */api/users leaves out /api/users?page=1 and */api/users* takes both. method is optional and its case does not matter. A body is text. A modify rule names its origin without *, and with a body also its method. Cookies and headers only the browser sets cannot be changed.\n\nA rule applies to requests sent after it is added: for those of a page's first load, open a tab without a URL, add the rule, then navigate. The newest rule that matches applies, alone. Rules stay until remove (a rule's id) or clear, reach no other tab, and cover the page, its frames and its dedicated workers, not WebSockets, shared workers or CORS preflights. Each request of a redirect is matched on its own, and one that would carry a rule's body to another origin fails, unless it is a keepalive fetch or a beacon that outlives its tab or frame. A mocked answer to another origin needs CORS headers as a real one does. A frame from another site with its own process can send requests past the rules as it or its page goes away, or just after it navigates to the page's own site; so can a page that sends a beacon and closes itself at once. While a tab has rules its service workers are bypassed.".to_owned(),
         "viewport" => format!(
             "set_viewport sets one tab's CSS size and device pixel ratio, as the page sees them and a viewport screenshot has them (CSS size times ratio); other tabs keep theirs, and touch and the user agent do not change. viewport is a preset name, WIDTHxHEIGHT with an optional @RATIO (sides 1 to 8192 CSS and 1 to 8192 device pixels, ratio above 0 and at most 4, default 1; such as 412x915@2.625), or reset for automatic sizing. A workflow step takes {{\"step\":\"set_viewport\",\"preset\":P}}, {{...,\"width\":W,\"height\":H,\"scale\":S}} or {{...,\"reset\":true}}. An unknown preset, a mix of these or a size out of range is bad_request and nothing is resized; an engine without it answers unsupported.\n\nPresets:\n{}",
             viewport_presets()
@@ -2904,6 +2956,7 @@ fn tools() -> Value {
             }), &["name"]),
         },
         { "name": "test_setup", "description": "Give a tab cookies, web storage or a script before its next page starts, in a private test workspace. add is {cookie: {origin, name, value}}, {local_storage or session_storage: {origin, items}} or {script: {source}}. Without add, remove or clear: list what waits. browser_help test_setup.", "inputSchema": schema(json!({ "tab": tab, "add": { "type": "object" }, "remove": string, "clear": { "type": "boolean" } }), &["tab"]) },
+        { "name": "request_rules", "description": "Mock, block or modify a tab's requests, in a private test workspace. Without add, remove or clear: list the rules. browser_help request_rules.", "inputSchema": schema(json!({ "tab": tab, "add": { "type": "object", "required": ["url", "action"] }, "remove": string, "clear": { "type": "boolean" } }), &["tab"]) },
         { "name": "evidence", "description": "A snapshot or screenshot a workflow captured, by its handle.", "inputSchema": schema(json!({ "handle": string }), &["handle"]) },
         { "name": "receipt", "description": "What became of a change sent with this action id, should its reply be lost. See browser_help actions.", "inputSchema": schema(json!({ "action": string }), &["action"]) },
         { "name": "notes", "description": "Note history. See browser_help notes.", "inputSchema": schema(json!({}), &[]) },

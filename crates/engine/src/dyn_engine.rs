@@ -202,6 +202,10 @@ macro_rules! context_methods {
         timeout: Duration
     ) -> Result<(String, PageScriptValue)>;
     fn wait_page_script_idle(tab: &$a TabId) -> Result<()>;
+    fn change_request_rules(
+        tab: &$a TabId,
+        change: crate::request_rules::RuleChange
+    ) -> Result<std::result::Result<RequestRules, String>>;
     fn change_setup(
         tab: &$a TabId,
         change: crate::test_setup::SetupChange

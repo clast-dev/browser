@@ -13,6 +13,7 @@ mod notes_watch;
 mod one_binary;
 mod receipts;
 mod replay;
+mod request_rules;
 mod session_limits;
 mod sessions;
 mod site_signin;

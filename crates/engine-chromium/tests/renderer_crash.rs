@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use clast_browser_engine::request_rules::RuleChange;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{Area, Context, DriveInput, Engine, EngineError, TabId};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
@@ -46,13 +47,32 @@ async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
                 if head[..n].starts_with(b"GET /visible") {
                     visible.fetch_add(1, Ordering::Relaxed);
                 }
-                let body = if head[..n].starts_with(b"GET /shown") {
+                let mut kind = "text/html";
+                let body = if head[..n].starts_with(b"GET /worker.js") {
+                    kind = "text/javascript";
+                    "onactivate = (e) => e.waitUntil(clients.claim());
+                     onfetch = (e) => { if (e.request.url.endsWith('/answer'))
+                         e.respondWith(new Response('from the worker')); }"
+                } else if head[..n].starts_with(b"GET /answer") {
+                    "from the server"
+                } else if head[..n].starts_with(b"GET /worked") {
+                    "<title>-</title><script>(async () => {
+                         if (!localStorage.worker) {
+                             const taken = new Promise((done) =>
+                                 navigator.serviceWorker.oncontrollerchange = done);
+                             await navigator.serviceWorker.register('/worker.js');
+                             await taken;
+                             localStorage.worker = true;
+                         }
+                         document.title = await (await fetch('/answer')).text();
+                     })()</script>"
+                } else if head[..n].starts_with(b"GET /shown") {
                     "<title>here</title><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible'))()</script>"
                 } else {
                     "<title>here</title><h1>still</h1><a href=/ target=_blank rel=opener>open</a>"
                 };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(reply.as_bytes()).await;
@@ -328,6 +348,86 @@ async fn a_startup_script_outlives_a_crash_until_it_is_removed() {
     assert_eq!(title().await, "script");
     change(SetupChange::Remove(None)).await.unwrap().unwrap();
     assert_eq!(title().await, "here");
+}
+
+/// #617: rules outlive a crash, and a crashed tab holds up no change of them
+/// and no close.
+#[tokio::test]
+async fn request_rules_outlive_a_crash() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let change = async |change| {
+        let changed = context.change_request_rules(&tab, change);
+        let changed = tokio::time::timeout(Duration::from_secs(5), changed).await;
+        changed.expect("the change still waits after 5 s")
+    };
+    let mock = || {
+        let action = serde_json::json!({ "mock": {
+            "status": 200, "headers": { "content-type": "text/html" }, "body": "<title>mocked</title>",
+        } });
+        let rule = serde_json::json!({ "url": "*/mocked", "action": action });
+        RuleChange::Add(serde_json::from_value(rule).unwrap())
+    };
+    let title = async |url: &str| {
+        past_the_crash(async || context.navigate(&tab, url).await).await;
+        context.tab_info(&tab).await.unwrap().title
+    };
+    kill_renderers(&chromium);
+    let added = change(mock()).await;
+    assert!(matches!(added, Err(EngineError::PageCrashed)), "{added:?}");
+    let listed = change(RuleChange::List).await.unwrap().unwrap();
+    assert!(listed.rules.is_empty(), "a failed add adds nothing");
+    let mocked = format!("{url}mocked");
+    assert_eq!(title(&mocked).await, "here");
+
+    change(mock()).await.unwrap().unwrap();
+    kill_renderers(&chromium);
+    crash_reported().await;
+    assert_eq!(title(&mocked).await, "mocked");
+    kill_renderers(&chromium);
+    crash_reported().await;
+    let closed = within_two_seconds(context.close_tab(&tab)).await;
+    closed.unwrap();
+}
+
+/// #617: a service worker answers again once the rules are gone, also when
+/// they went while the page had crashed.
+#[tokio::test]
+async fn rules_cleared_on_a_crashed_tab_let_its_service_worker_answer() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/worked", serve().await);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let answer = async || {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let title = context.tab_info(&tab).await.unwrap().title;
+            if title != "-" || tokio::time::Instant::now() > deadline {
+                return title;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let load = async || past_the_crash(async || context.navigate(&tab, &url).await).await;
+    assert_eq!(answer().await, "from the worker");
+    let rule = serde_json::json!({ "url": "*/never", "action": "block" });
+    let add = RuleChange::Add(serde_json::from_value(rule).unwrap());
+    let change = async |change| {
+        let changed = context.change_request_rules(&tab, change).await;
+        changed.unwrap().unwrap()
+    };
+    change(add).await;
+    load().await;
+    assert_eq!(answer().await, "from the server");
+    kill_renderers(&chromium);
+    crash_reported().await;
+    change(RuleChange::Remove(None)).await;
+    // The first page back may ask before its renderer hears of the change.
+    load().await;
+    load().await;
+    assert_eq!(answer().await, "from the worker");
 }
 
 /// A tab is woken before each call, also the one that loads a page again.

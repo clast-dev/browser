@@ -60,6 +60,8 @@ this repository existed; its full history is in `git log`.
   (Chromium), with credentials as `[redacted]`.
 - `accessibility` finds images, controls, fields, links and frames without an
   accessible name, and says what it could not check (Chromium).
+- `request_rules` mocks, blocks or changes the requests of one tab in a private
+  test workspace (Chromium).
 - `inspect` shows an element's HTML and the CSS selectors that find it, the most
   stable first, with their match counts (Chromium and WebKit).
 - `site_brief` summarizes a Chromium or hosted WebKit session's pages,

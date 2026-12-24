@@ -107,6 +107,8 @@ pub(super) fn action_kind(op: &Op) -> Option<&'static str> {
         Op::RunPageScript { .. } => "run_page_script",
         Op::AddTestSetup { .. } => "add_test_setup",
         Op::RemoveTestSetup { .. } => "remove_test_setup",
+        Op::AddRequestRule { .. } => "add_request_rule",
+        Op::RemoveRequestRules { .. } => "remove_request_rules",
         Op::Back { .. } => "back",
         Op::Forward { .. } => "forward",
         Op::Reload { .. } => "reload",

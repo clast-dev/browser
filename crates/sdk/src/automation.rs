@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Client, JournalCursor, JournalDay, JournalEvent, Op, PageScriptResult, Receipt, Reply, Result,
-    Screenshot, SecretValue, SetupItem, Snapshot, Tab, TestSetup, WorkflowReport, WorkflowStep,
-    unexpected,
+    Client, JournalCursor, JournalDay, JournalEvent, Op, PageScriptResult, Receipt, Reply,
+    RequestRule, RequestRules, Result, Screenshot, SecretValue, SetupItem, Snapshot, Tab,
+    TestSetup, WorkflowReport, WorkflowStep, unexpected,
 };
 
 impl Client {
@@ -128,6 +128,36 @@ impl Automation<'_> {
     async fn test_setup(self, op: Op) -> Result<TestSetup> {
         match self.0.request(op).await? {
             Reply::TestSetup(setup) => Ok(setup),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Answers, stops or changes the tab's requests that match `rule`, tried
+    /// before the rules the tab has. It stays until removed, and reaches no
+    /// other tab. Only in a private test workspace
+    /// ([`WorkspaceOptions::private_test`](crate::WorkspaceOptions::private_test));
+    /// Chromium only.
+    pub async fn add_request_rule(self, tab: &Tab, rule: RequestRule) -> Result<RequestRules> {
+        let tab = tab.0.clone();
+        self.request_rules(Op::AddRequestRule { tab, rule }).await
+    }
+
+    /// Removes the rule `id`, or with `None` all the tab has.
+    pub async fn remove_request_rules(self, tab: &Tab, id: Option<&str>) -> Result<RequestRules> {
+        let (tab, id) = (tab.0.clone(), id.map(str::to_owned));
+        self.request_rules(Op::RemoveRequestRules { tab, id }).await
+    }
+
+    /// The tab's request rules, in the order they are tried, with how many
+    /// requests each applied to.
+    pub async fn list_request_rules(self, tab: &Tab) -> Result<RequestRules> {
+        let tab = tab.0.clone();
+        self.request_rules(Op::ListRequestRules { tab }).await
+    }
+
+    async fn request_rules(self, op: Op) -> Result<RequestRules> {
+        match self.0.request(op).await? {
+            Reply::RequestRules(rules) => Ok(rules),
             other => Err(unexpected(other)),
         }
     }
