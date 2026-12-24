@@ -172,7 +172,7 @@ try:
     check("the agent is refused while the person drives", code and "UnderHumanControl" in refused, refused)
     key("f5")
     wait("the reload is in the history", visited)
-    time.sleep(2)
+    time.sleep(3)
     wait("the page is back", marker)
 
     click_page(220, 78)
@@ -195,6 +195,8 @@ try:
     if frame == "app":
         swaymsg('[app_id="clast-browser"]', "resize set 720 520, move absolute position 0 0")
         time.sleep(1.5)
+        # Sway places the frame without its shadow, so only the border is left.
+        edge = 0 if version == "base" else 1
         capture("6-smaller")
         click_page(220, 78)
         key("end", "x")
@@ -226,6 +228,15 @@ try:
         key("ctrl-a", "bsp")
         time.sleep(1)
         check("the visit is still kept", visited())
+        if frame == "app":
+            swaymsg('[app_id="clast-browser"]', "resize set 420 260, move absolute position 0 0")
+            time.sleep(1.5)
+            text("watch")
+            time.sleep(1)
+            capture("10b-history-smallest")
+            key("ctrl-a", "bsp")
+            swaymsg('[app_id="clast-browser"]', "resize set 720 520, move absolute position 0 0")
+            time.sleep(1.5)
         key("tab", "enter")
         time.sleep(1.5)
         check("the keys clear the last hour", not visited())
