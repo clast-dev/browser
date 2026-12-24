@@ -2577,6 +2577,13 @@ confirms the end. The stop still returns the captured trace. When Chromium
 took 5 s or more to end it, the summary says how long (`slow_end_ms`); a very
 large trace can take that long too.
 
+A page process that starts during the trace joins it on its own, sometimes only
+after its page has loaded. The stop therefore lets the trace go on for 0.1 s
+when a page loaded during it. If a process still had not joined, as on a busy
+machine, the summary says so (`incomplete`): that page's events are missing, and
+`load` is empty instead of showing the page before. Trace again and stop a
+little later.
+
 ## Recordings
 
 Run `clast-browser record TAB start`, act on the tab, then run

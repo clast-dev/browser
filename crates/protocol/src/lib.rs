@@ -5180,6 +5180,12 @@ pub struct TraceSummary {
     /// very large trace can take as long.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slow_end_ms: Option<f64>,
+    /// The trace has no events of a page process that started during it: the
+    /// trace ended before that process had joined. What the summary says is of
+    /// the other processes, such as the page before. `load` is empty when the
+    /// missing process is the main frame's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     /// Path of the raw trace (Chrome trace event JSON) on the service's
     /// machine, readable by the service's user only. The service keeps each
     /// workspace's newest traces and deletes older ones.

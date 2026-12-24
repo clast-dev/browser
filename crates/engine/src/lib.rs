@@ -1233,6 +1233,9 @@ pub struct TraceSummary {
     /// ready, when that was at least as long as it waits for a process that
     /// never confirms the end.
     pub slow_end_ms: Option<f64>,
+    /// The trace has no events of a page process that started during it: the
+    /// trace ended before that process had joined.
+    pub incomplete: bool,
 }
 
 pub const MAX_LONG_TASKS: usize = 10;

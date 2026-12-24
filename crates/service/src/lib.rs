@@ -6502,6 +6502,7 @@ impl Service {
                 })
                 .collect(),
             slow_end_ms: s.slow_end_ms,
+            incomplete: s.incomplete,
             file: file.display().to_string(),
         }
     }
