@@ -68,7 +68,8 @@ fn ask(path: &str) -> String {
 }
 
 /// Serves pages titled by their path. The script of `/loop` never ends, nor
-/// can Chromium end that of `/stuck`. `/empty` is no page.
+/// can Chromium end that of `/stuck`. `/loading` never finishes loading, and
+/// `/empty` is no page.
 async fn serve() -> Pages {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pages = Pages {
@@ -90,8 +91,12 @@ async fn serve() -> Pages {
                     "/stuck" => format!("{} {STUCK}", ask("/looping")),
                     _ => String::new(),
                 };
+                let rest = match path {
+                    "/loading" => "<img src=/never>",
+                    _ => "",
+                };
                 let body = format!(
-                    "<title>{path}</title><a href=/popup target=_blank rel=opener>open</a>
+                    "<title>{path}</title>{rest}<a href=/popup target=_blank rel=opener>open</a>
                      <script>onload = () => setTimeout(() => {{ {script} }}, 100)</script>"
                 );
                 let status = match path {
@@ -103,6 +108,9 @@ async fn serve() -> Pages {
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
+                if path == "/never" {
+                    return std::future::pending().await;
+                }
                 if path == "/held" {
                     busy.add_permits(1);
                     answer.acquire().await.unwrap().forget();
@@ -395,6 +403,19 @@ async fn an_address_on_a_page_nothing_frees_says_why() {
     );
     context.tab_info(&tab).await.unwrap();
     context.close_tab(&tab).await.unwrap();
+
+    // The server answers only after the address did.
+    let tab = open_busy(&context, &pages, "/stuck").await;
+    let address = DriveInput::Navigate(pages.at("/held"));
+    context.drive(&tab, &address).await.unwrap();
+    pages.answer.add_permits(1);
+    let refused = timeout(Duration::from_secs(20), context.snapshot(&tab)).await;
+    let refused = refused.expect("a call waits").unwrap_err();
+    assert!(
+        matches!(&refused, EngineError::Timeout(why) if why.contains("stuck in a script")),
+        "{refused:?}"
+    );
+    context.close_tab(&tab).await.unwrap();
 }
 
 #[tokio::test]
@@ -451,9 +472,13 @@ async fn a_takeover_while_a_busy_page_is_asked_keeps_it() {
     assert!(matches!(asked, Err(EngineError::Timeout(_))), "{asked:?}");
     assert_eq!(context.tab_info(&tab).await.unwrap().url, pages.at("/loop"));
 
-    // One that answers after the person took the tab.
-    let first = pages.at("/first");
-    let tab = context.open_tab(Some(&first)).await.unwrap();
+    // One that answers after the person took the tab. What it still loads is
+    // not the agent's to stop.
+    let loading = pages.at("/loading");
+    let tab = context.open_tab(None).await.unwrap();
+    let address = DriveInput::Navigate(loading.clone());
+    context.drive(&tab, &address).await.unwrap();
+    until_title(&context, &tab, "/loading").await;
     let busy = format!("setTimeout(() => {{ {} }})", ask("/held"));
     context
         .run_page_script(&tab, &busy, Duration::from_secs(20))
@@ -466,5 +491,7 @@ async fn a_takeover_while_a_busy_page_is_asked_keeps_it() {
         matches!(refused, EngineError::UnderHumanControl(_)),
         "{refused:?}"
     );
-    assert_eq!(context.snapshot(&tab).await.unwrap().url, first);
+    // Answered after a stop, had one been sent.
+    assert_eq!(context.snapshot(&tab).await.unwrap().url, loading);
+    assert!(context.loading(&tab).await.unwrap(), "its load was stopped");
 }

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -41,6 +41,15 @@ pub(super) async fn turn(engine: &Arc<Shared>, id: &TabId) -> Result<(InUse, Own
     }
 }
 
+/// Marks that a page script was sent, until dropped: before the turn goes on.
+struct Sent(Arc<AtomicBool>);
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Runs with the tab's [`turn`] held until it returns.
 pub(super) async fn run(
     engine: Arc<Shared>,
@@ -52,14 +61,11 @@ pub(super) async fn run(
     mut reply: oneshot::Sender<Result<(String, PageScriptValue)>>,
 ) {
     let revision = tab.revision.get();
-    if *stuck(&tab) == Some(revision) {
+    let left_stuck = stuck(&tab).clone();
+    if let Some(page) = left_stuck.filter(|page| page.revision == revision) {
         // An unload that something else held up, such as a recording.
         let target = tab.target.clone();
         drop(tab);
-        let page = StuckPage {
-            revision,
-            url: "about:blank".into(),
-        };
         let end = discard(&engine, &id, &target, &page).await;
         let _ = reply.send(Err(unstoppable(end)));
         return;
@@ -79,8 +85,7 @@ pub(super) async fn run(
         }
     };
     let page = OnceLock::new();
-    let sent = &tab.page_script_sent;
-    sent.store(false, Ordering::Relaxed);
+    let sent = Sent(tab.page_script_sent.clone());
     let evaluate = async {
         let (url, _) = engine.target_info(&tab.target).await?;
         let _ = page.set(url.clone());
@@ -95,7 +100,7 @@ pub(super) async fn run(
             .await
             .map_err(call_error)?;
         check.run()?;
-        sent.store(true, Ordering::Relaxed);
+        sent.0.store(true, Ordering::Relaxed);
         let value = evaluate(&engine, &tab.session, &source, timeout).await?;
         Ok((url, value))
     };
@@ -120,7 +125,7 @@ pub(super) async fn run(
         }
     };
     // Nothing to stop: what keeps the page busy can be its own work.
-    if !sent.load(Ordering::Relaxed) {
+    if !sent.0.load(Ordering::Relaxed) {
         if let Some(result) = result {
             let _ = reply.send(result.map_err(|error| match error {
                 EngineError::Timeout(_) => never_ran(),
@@ -134,11 +139,11 @@ pub(super) async fn run(
         result
     } else {
         let target = tab.target.clone();
-        *stuck(&tab) = Some(revision);
         let page = StuckPage {
             revision,
             url: page.into_inner().unwrap_or_else(|| "about:blank".into()),
         };
+        *stuck(&tab) = Some(page.clone());
         end_renderer(&engine, &tab, &page).await;
         drop(tab);
         let end = discard(&engine, &id, &target, &page).await;
@@ -463,8 +468,7 @@ async fn end_renderer(engine: &Shared, tab: &Tab, stuck: &StuckPage) {
     }
     // Chromium holds the command back once the page's next document waits for
     // the renderer (#687). A page that shares it still takes the command.
-    for beside in engine.sharing_renderer(tab, &stuck.url).await {
-        let shown = beside.revision.get();
+    for (beside, shown) in engine.sharing_renderer(tab, &stuck.url).await {
         if !answers(engine, &beside, CRASH_TIME).await && same() && beside.revision.get() == shown {
             crash(&beside);
             if crash_reported(engine, tab).await {
@@ -490,8 +494,15 @@ impl Shared {
     /// The other loaded tabs whose page has `url`'s origin and can reach, or
     /// be reached by, `tab`'s page as its popup or opener: Chromium keeps such
     /// pages in one renderer. A popup loaded again after an unload cannot, and
-    /// has its own.
-    async fn sharing_renderer(&self, tab: &Tab, url: &str) -> Vec<InUse> {
+    /// has its own. With the revision each had before it was looked at.
+    async fn sharing_renderer(&self, tab: &Tab, url: &str) -> Vec<(InUse, u64)> {
+        let registry = self.tabs.lock().await;
+        let live = registry.values().filter_map(|slot| match slot {
+            Slot::Live(other) => Some((InUse(other.clone()), other.revision.get())),
+            Slot::Unloaded(_) => None,
+        });
+        let mut live: Vec<_> = live.collect();
+        drop(registry);
         let (Some(origin), Ok(targets)) = (
             site_data::origin(url),
             self.cdp.call(None, "Target.getTargets", json!({})).await,
@@ -528,14 +539,8 @@ impl Shared {
             .filter_map(|t| t["targetId"].as_str())
             .filter(|t| family.contains(t))
             .collect();
-        let registry = self.tabs.lock().await;
-        let live = registry.values().filter_map(|slot| match slot {
-            Slot::Live(other) if shares.contains(other.target.as_str()) => {
-                Some(InUse(other.clone()))
-            }
-            _ => None,
-        });
-        live.collect()
+        live.retain(|(other, _)| shares.contains(other.target.as_str()));
+        live
     }
 }
 
@@ -597,8 +602,8 @@ async fn discard_later(engine: Weak<Shared>, id: TabId, target: String, stuck: S
     }
 }
 
-/// The revision whose page a page script left stuck.
-fn stuck(tab: &InUse) -> std::sync::MutexGuard<'_, Option<u64>> {
+/// The page that a page script left stuck.
+fn stuck(tab: &InUse) -> std::sync::MutexGuard<'_, Option<StuckPage>> {
     tab.page_script_stuck
         .lock()
         .unwrap_or_else(|e| e.into_inner())

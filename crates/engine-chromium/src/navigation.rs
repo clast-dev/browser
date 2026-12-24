@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{NAVIGATION_TIMEOUT, Shared, Tab, Undo, page_script};
+use super::{InUse, NAVIGATION_TIMEOUT, Shared, Tab, Undo, page_script};
 use crate::evidence::Log;
 
 const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -231,6 +231,22 @@ async fn refused_document(
     log.refused_document(request, &tab.target, since)
 }
 
+/// Whether the document on its way comes to wait for the page of `revision`,
+/// which is stuck. Calls that need the page then fail at once.
+async fn blocked_by_page(engine: Arc<Shared>, tab: Arc<Tab>, revision: u64) -> bool {
+    let same = || tab.revision.get() == revision;
+    while same() && tab.revision.opening() {
+        // It tries for as long as a page usually takes to give way.
+        let history = engine.history(&tab).await;
+        if matches!(history, Err(EngineError::Engine(m)) if m.contains("Not attached")) {
+            engine.cdp.hold_stuck(&tab.session, same);
+            return same();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
 impl Shared {
     /// Ends a script that keeps the page busy before another document takes its
     /// place. Chromium can put that into the same renderer, and passes the page
@@ -262,32 +278,30 @@ impl Shared {
     }
 
     /// Runs `leave`, a person's way to another document, after
-    /// [`Shared::free_page`]. Fails if that could not free the page and the
-    /// document now waits for it.
+    /// [`Shared::free_page`]. If that could not free the page, fails once the
+    /// document waits for it, or has later calls fail if it comes to that
+    /// after [`QUICK_FAILURE`].
     pub(super) async fn leave_freed(
-        &self,
-        tab: &Tab,
+        self: &Arc<Self>,
+        tab: &InUse,
         leave: impl Future<Output = Result<()>>,
     ) -> Result<()> {
-        let freed = self.free_page(tab).await?;
         let revision = tab.revision.get();
+        let freed = self.free_page(tab).await?;
         leave.await?;
         if freed {
             return Ok(());
         }
-        let deadline = tokio::time::Instant::now() + QUICK_FAILURE;
-        while tab.revision.get() == revision && tab.revision.opening() {
-            if tokio::time::Instant::now() >= deadline {
-                return match self.history(tab).await {
-                    Err(EngineError::Engine(m)) if m.contains("Not attached") => {
-                        Err(EngineError::Timeout(format!("the next page{NO_WAY}")))
-                    }
-                    _ => Ok(()),
-                };
+        let blocked = blocked_by_page(self.clone(), tab.0.clone(), revision);
+        let mut blocked = Box::pin(tokio::time::timeout(NAVIGATION_TIMEOUT, blocked));
+        match tokio::time::timeout(QUICK_FAILURE, &mut blocked).await {
+            Ok(Ok(true)) => Err(EngineError::Timeout(format!("the next page{NO_WAY}"))),
+            Ok(_) => Ok(()),
+            Err(_) => {
+                tokio::spawn(blocked);
+                Ok(())
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        Ok(())
     }
 
     pub(super) async fn history(&self, tab: &Tab) -> Result<History> {
@@ -503,6 +517,9 @@ impl Shared {
         // The main frame's id is the target's, also once its renderer died
         // and nothing could answer for the page.
         let in_main = |p: &Value| p["frameId"] == tab.target.as_str();
+        // Stops the load when dropped, once there is one.
+        let stop = Mutex::new(None);
+        let lock_stop = || stop.lock().unwrap_or_else(|e| e.into_inner());
         let run = async {
             if leaves {
                 self.free_page(tab).await?;
@@ -510,6 +527,11 @@ impl Shared {
                 // asked, also if it answered.
                 clast_browser_engine::may_start()?;
             }
+            // Only now: what loads in the tab before is not this call's.
+            *lock_stop() = Some(GiveUp {
+                stop: Undo::new(&self.cdp, tab, "Page.stopLoading", json!({})),
+                sent: SentStop(&tab.stops),
+            });
             let mut events = self.cdp.subscribe();
             let since = tab.log.lock().unwrap_or_else(|e| e.into_inner()).now();
             let reply = self.call(tab, method, params).await?;
@@ -612,29 +634,30 @@ impl Shared {
         // even if the browser is still waiting for a response.
         let mut shown = tab.revision.dialog();
         crate::refuse_open(&shown)?;
-        let stop = GiveUp {
-            stop: Undo::new(&self.cdp, tab, "Page.stopLoading", json!({})),
-            sent: SentStop(&tab.stops),
+        let disarm = || {
+            if let Some(stop) = lock_stop().take() {
+                stop.disarm();
+            }
         };
         // A stop that came while the load was preparing wins before its
         // command is sent.
         tokio::select! {
             biased;
             _ = wait.stopped.notified() => {
-                stop.disarm();
+                disarm();
                 Err(EngineError::NavigationFailed(LOAD_STOPPED.into()))
             }
             // A `beforeunload` dialog holds the load until it is answered:
             // the load goes on or ends with the answer, so it is not
             // stopped here.
             dialog = crate::blocked(&mut shown) => {
-                stop.disarm();
+                disarm();
                 Err(EngineError::DialogOpened(dialog))
             }
             result = tokio::time::timeout(NAVIGATION_TIMEOUT, run) => {
                 let result = result.map_err(|_| timeout())?;
                 if matches!(result, Ok(()) | Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_))) {
-                    stop.disarm();
+                    disarm();
                 }
                 result
             }
