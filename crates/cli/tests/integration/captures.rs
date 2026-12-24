@@ -265,6 +265,20 @@ async fn screenshot_conflict_is_refused_offline_and_compare_accepts_native_paths
         .await
         .unwrap();
     assert_error(out, 2, "--full-page");
+    for flag in ["--full-page", "--ref"] {
+        let out = command()
+            .args(["screenshot", "t1", flag])
+            .output()
+            .await
+            .unwrap();
+        assert_error(out, 2, "usage:");
+    }
+    let out = command()
+        .args(["screenshot", "t1", "./--full-page"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
     for (path, data) in [(&before, [0, 0]), (&after, [0, 255])] {
         let mut png = png::Encoder::new(std::fs::File::create(path).unwrap(), 2, 1)
             .write_header()
@@ -287,6 +301,23 @@ async fn screenshot_conflict_is_refused_offline_and_compare_accepts_native_paths
     assert_eq!(value(text, "proportion: "), "0.5");
     assert_eq!(value(text, "rectangle: "), "1 0 1 1");
     assert_eq!(decode(&diff).0, (2, 1));
+    let missing_parent = dir.path().join("nodir/x.png");
+    let out = command()
+        .arg("compare-screenshots")
+        .arg(&before)
+        .arg(&after)
+        .arg("--diff")
+        .arg(&missing_parent)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains(&format!("{missing_parent:?}")), "{err}");
+    assert!(
+        !err.contains(".capture-write-") && !err.contains(".diff-"),
+        "{err}"
+    );
     assert!(!dir.path().join("absent").exists());
     let control = dir.path().join("missing\u{1b}[2J.png");
     let out = command()

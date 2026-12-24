@@ -3445,6 +3445,36 @@ async fn element_and_full_page_screenshots() {
 }
 
 #[tokio::test]
+async fn capture_errors_and_failed_retention_keep_the_mcp_connection() {
+    let browser = browser().await;
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({})).await;
+    let shot = json!({"tab": "t1", "save": true});
+    mcp.ok("screenshot", shot.clone()).await;
+    let captures = browser.state.path().join("captures");
+    let lock = captures.join("retention.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(lock).unwrap();
+
+    let key = json!({"tab": "t1", "key": "Shift"});
+    mcp.ok("key_down", key.clone()).await;
+    let saved = mcp.ok("screenshot", shot.clone()).await;
+    let path = saved
+        .lines()
+        .find_map(|line| line.strip_prefix("file: "))
+        .unwrap();
+    assert!(Path::new(path).is_file(), "{saved}");
+
+    std::fs::rename(&captures, captures.with_extension("old")).unwrap();
+    std::fs::write(captures, []).unwrap();
+    let error = mcp.err("screenshot", shot).await;
+    assert!(error.starts_with("engine:"), "{error}");
+    let held = mcp.err("key_down", key.clone()).await;
+    assert!(held.contains("already held"), "{held}");
+    mcp.ok("key_up", key).await;
+}
+
+#[tokio::test]
 async fn a_trace_names_the_long_task() {
     let (browser, base) = (browser().await, fixtures().await);
     let mut mcp = Mcp::start(browser.state.path()).await;

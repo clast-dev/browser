@@ -53,6 +53,8 @@ mod automation;
 #[cfg(feature = "browser")]
 mod browser;
 #[cfg(feature = "compare")]
+mod capture_store;
+#[cfg(feature = "compare")]
 mod compare;
 mod endpoint;
 pub mod host;
@@ -76,6 +78,8 @@ pub use anchors::Anchors;
 pub use automation::{Automation, Evidence, SavedWorkflow};
 #[cfg(feature = "browser")]
 pub use browser::Browser;
+#[cfg(feature = "compare")]
+pub use capture_store::{CaptureStore, SavedDifference, SavedScreenshot};
 pub use clast_browser_protocol::settings;
 pub use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,

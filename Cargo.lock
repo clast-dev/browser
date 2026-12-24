@@ -1127,7 +1127,6 @@ dependencies = [
  "clast-browser-os",
  "clast-browser-sdk",
  "clast-browser-service",
- "png 0.18.1",
  "serde_json",
  "tempfile",
  "tokio",

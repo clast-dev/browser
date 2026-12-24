@@ -2708,8 +2708,9 @@ fn help(topic: &str) -> Option<String> {
             "run_saved replays a workflow saved from the journal (clast-browser journal save), by name, in this workspace. It is owner only: it works for a server that acts with the person's owner token and fails with forbidden for one given CLAST_BROWSER_TOKEN, a workspace token. vars gives each value_N and url_N of the saved workflow its text (url_N stands for a recorded navigation's URL when journal.full_urls was off; clast-browser journal save lists them); secrets gives each secret_N its value (at most {MAX_SECRETS}, shown as {SECRET_MARK}). A variable left out fails the step that needs it. tab names the tab to run on; without it a new tab opens, named in the result. It returns what workflow returns for the replay; when a step failed it also returns the snapshot taken then, so you can decide whether to repair the run or record it again. It takes no action id: the replay runs on another connection than the workspace's, so receipt could not find it. {UNTRUSTED_NOTE}"
         ),
         "captures" => format!(
-            "screenshot with save:true returns a path and size. compare_screenshots reads two local PNG paths and compares exact 8-bit RGBA pixels. Its rectangle is x y width height in pixels, from the top left. A difference PNG uses pink for changes and light gray for the rest. The newest {} screenshots and differences together are kept under the state directory. A difference is sent inline at up to {} KiB and {} pixels. Larger differences return a path only.",
-            captures::KEEP,
+            "screenshot with save:true returns a path and size. compare_screenshots reads two local PNG paths and compares exact 8-bit RGBA pixels. Its rectangle is x y width height in pixels, from the top left. A difference PNG uses pink for changes and light gray for the rest. All workspaces on the same state directory share the newest {} saved screenshots and the newest {} differences. A difference is sent inline at up to {} KiB and {} pixels. Larger differences return a path only.",
+            clast_browser_sdk::CaptureStore::SCREENSHOTS_KEPT,
+            clast_browser_sdk::CaptureStore::DIFFERENCES_KEPT,
             captures::INLINE_BYTES / 1024,
             captures::INLINE_PIXELS,
         ),

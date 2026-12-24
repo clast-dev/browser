@@ -255,6 +255,12 @@ async fn verbs() -> ExitCode {
     };
     // These arguments are native paths and need not be UTF-8.
     let file = match raw.as_slice() {
+        [verb, _, path, ..]
+            if verb == "screenshot" && (path == "--full-page" || path == "--ref") =>
+        {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
         [verb, _, path, ..] if verb == "screenshot" => Some(PathBuf::from(path)),
         [verb, flag, path, ..] if verb == "workflow" && flag == "--file" => {
             Some(PathBuf::from(path))

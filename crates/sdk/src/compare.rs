@@ -65,6 +65,14 @@ pub fn compare_screenshots(
     after: &Path,
     diff: Option<&Path>,
 ) -> io::Result<ScreenshotComparison> {
+    compare_with_output(before, after, diff).map(|(result, _)| result)
+}
+
+pub(crate) fn compare_with_output(
+    before: &Path,
+    after: &Path,
+    diff: Option<&Path>,
+) -> io::Result<(ScreenshotComparison, Option<File>)> {
     let mut a = open(before)?;
     let mut b = open(after)?;
     if let Some(path) = diff {
@@ -76,29 +84,29 @@ pub fn compare_screenshots(
     }
     let result = compare((&mut a, before), (&mut b, after), None)?;
     let Some(path) = diff.filter(|_| result.changed_pixels > 0) else {
-        return Ok(result);
+        return Ok((result, None));
     };
 
     // Validate before creating an output. Reuse the open files for the pass
     // that renders the difference, so a path replacement cannot swap inputs.
     a.rewind().map_err(|e| file_error(before, e))?;
     b.rewind().map_err(|e| file_error(after, e))?;
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let mut temp = tempfile::Builder::new()
-        .prefix(".diff-")
-        .tempfile_in(dir.unwrap_or_else(|| Path::new(".")))
-        .map_err(|e| file_error(path, e))?;
-    clast_browser_os::files::check_private(temp.as_file()).map_err(|e| file_error(path, e))?;
+    let mut temp = crate::capture_store::temporary_file(path)?;
     let result = compare(
         (&mut a, before),
         (&mut b, after),
         Some((temp.as_file_mut(), path)),
     )?;
-    if result.changed_pixels > 0 {
-        temp.persist_noclobber(path)
-            .map_err(|e| file_error(path, e.error))?;
+    if result.changed_pixels == 0 {
+        return Ok((result, None));
     }
-    Ok(result)
+    temp.as_file_mut()
+        .rewind()
+        .map_err(|e| file_error(path, e))?;
+    let file = temp
+        .persist_noclobber(path)
+        .map_err(|e| file_error(path, e.error))?;
+    Ok((result, Some(file)))
 }
 
 fn file_error(path: &Path, reason: impl fmt::Display) -> io::Error {
