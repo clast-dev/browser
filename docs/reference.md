@@ -758,7 +758,8 @@ workspace](#site-sign-in-for-a-headless-workspace)). `claim_shared_tab{code}`
 works in the one tab a person shared (see [An agent in a shared
 tab](#an-agent-in-a-shared-tab)). `test_setup` gives a tab cookies, web
 storage and scripts before its page starts, in a private test workspace (see
-[Test setup](#test-setup)). The evidence
+[Test setup](#test-setup)). `request_rules` mocks, blocks or changes a
+tab's requests there too (see [Rules for requests](#rules-for-requests)). The evidence
 tools are `console`,
 `network`, `network_messages`, `request` and `response_body` (see
 [Requests](#requests)), `scripts` (see [Scripts](#scripts)),
@@ -1983,7 +1984,7 @@ it (SDK: `Client::set_action(new_action_id())` before the call); `receipt`
 (SDK: `Client::automation().receipt`, feature `automation`) looks it up from any connection of the workspace.
 Changes are the ops that need a lease (navigate, history moves, stop, click,
 type, press, fill, select, paste, upload, pointer, keys, dialog answers,
-pick start and cancel), plus `open_tab` and `workflow`. Any other op with an
+request rules, pick start and cancel), plus `open_tab` and `workflow`. Any other op with an
 id is a `bad_request`. An id is 1 to 64 ASCII letters, digits, `-` or `_`;
 use 128 random bits. The MCP server's change tools take an optional
 `action` argument and its `receipt` tool looks one up; the CLI takes a
@@ -2139,6 +2140,95 @@ The list never leaves something out silently:
 - A cursor of another tab, or from before the tab's browser slept or restarted,
   answers `unknown_cursor`. So does an action that has no receipt any more or ran
   in another tab.
+
+### Rules for requests
+
+A rule answers, stops or changes the requests of one tab that match it:
+
+```sh
+clast-browser request-rules t1 add '{"url":"*/api/users","action":{"mock":{"status":503,"body":"down"}}}'
+clast-browser request-rules t1 add '{"url":"*.png","action":"block"}'
+clast-browser request-rules t1 add - < save-rule.json   # keeps a token off the command line
+clast-browser request-rules t1                          # r3  modify  POST http://127.0.0.1:3000/save ...
+clast-browser request-rules t1 remove r3
+clast-browser request-rules t1 clear
+```
+
+```json
+{
+  "url": "http://127.0.0.1:3000/save",
+  "method": "POST",
+  "action": {
+    "modify": {
+      "set_headers": { "x-test": "1" },
+      "remove_headers": ["x-old"],
+      "body": "{}"
+    }
+  }
+}
+```
+
+MCP's `request_rules{tab, add, remove, clear}` takes the same rule, an id or
+`"clear": true`, and lists the rules without any of them. A change takes an
+[action id](#action-receipts) in both, a list does not. The SDK has
+`automation().add_request_rule`, `remove_request_rules` and
+`list_request_rules`; the operations are `add_request_rule`,
+`remove_request_rules` and `list_request_rules`.
+
+- **Where:** only in a [private test workspace](#unattended-runs), else
+  `forbidden`. Chromium only: an engine without the `request_rules` capability
+  answers `unsupported`.
+- **Match:** `url` is the whole `http` or `https` URL without its fragment. `*`
+  stands for any text, also none, and `?` is itself. `method` is optional, its
+  case does not matter. The newest rule that matches applies, alone; every other
+  request goes on as usual. A rule applies to requests sent after it was added:
+  for those of a page's first load, open a tab without a URL, add the rule, then
+  navigate. The list's `matched` counts the requests a rule was chosen for.
+- **Actions:** `mock` answers with a status from 200 to 599, headers and a text
+  body. `block` fails the request with `ERR_BLOCKED_BY_CLIENT`, which `network`
+  lists as `failed (inspector)`. `modify` sets or removes headers or replaces the
+  body. A `modify` rule names its origin without `*`, so it changes no request to
+  a server it does not name, and with a body also its method.
+- **Lifetime:** rules belong to the tab, not to its page: they stay through
+  navigations, an idle unload and a browser sleep until removed, and reach no
+  other tab, popups included. A change to an unloaded tab does not load it.
+  Before a tab with rules is closed or unloaded its page is left for a blank
+  one, a question whether to leave answered with yes, so that the last requests
+  of the page (`sendBeacon`) meet the rules too. A page that does not leave
+  within 3 seconds closes as it is, and on a loaded machine Chromium may still
+  let one go. A page that sends such a request and closes itself at once gets it
+  past them.
+- **The first rule** of a tab waits for a page or frame that is about to show,
+  so that it applies there too. When a page stays too busy for that, the call
+  fails with `timeout` and adds nothing.
+- **Reach:** the page, its frames and its dedicated workers. WebSockets, shared
+  workers and CORS preflights are not covered. Where a frame from another site
+  has a process of its own, it can send requests past the rules in two short
+  moments: as it is removed or its page is left or closed, and just after it
+  navigates to the page's own site. Chromium holds no requests of it then. While
+  a tab has rules all its requests bypass service workers, which could answer
+  before a rule does: one that no rule matches then reaches the server instead
+  of a worker's cache. A page loaded or a dedicated worker started meanwhile goes
+  on passing them by until the page loads again. So can the first page after a
+  crash when the rules went while the page had crashed.
+- **Redirects:** each request of a redirect is matched on its own URL. Headers a
+  rule set do not follow to the next one. A replaced body does when the redirect
+  keeps the method, but only within the rule's origin: a redirect that would send
+  it to another one fails. That holds while the tab is open and the frame that
+  sent the request is there. Chromium lets a `keepalive` fetch or a beacon outlive
+  them and then follows its redirects unchecked, so put no credential in a body
+  whose server may redirect elsewhere.
+- **Cross-origin mocks** need the CORS headers a real answer would.
+- **Refused** with `bad_request` before anything applies: another scheme, a user
+  name or fragment in the URL, cookies and other headers only the browser sets
+  (`host`, `origin`, `content-length`, `sec-*`, ...), a header value over 4 KiB,
+  a body over 256 KiB, and more than 32 rules on a tab.
+
+Replies about rules show header names and body sizes, never values, and the
+journal records only that a rule was added or removed. A request's details show
+the headers as they were sent and the body as the page gave it. Credentials are
+hidden there as always, by the names of headers and fields: a token under a name
+that does not say so shows, whether the page or a rule set it.
 
 ### WebSocket and event stream messages
 

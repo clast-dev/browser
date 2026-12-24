@@ -179,6 +179,8 @@ pub(crate) fn mutates(op: &Op) -> bool {
             | Op::EmulateMedia { .. }
             | Op::AddTestSetup { .. }
             | Op::RemoveTestSetup { .. }
+            | Op::AddRequestRule { .. }
+            | Op::RemoveRequestRules { .. }
             | Op::Back { .. }
             | Op::Forward { .. }
             | Op::Reload { .. }

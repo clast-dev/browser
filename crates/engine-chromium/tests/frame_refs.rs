@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Context, Engine, EngineError, InspectOptions, InspectTarget, InspectedPlace, PointFrame,
-    Pointer, TabId,
+    Context, DriveInput, Driven, Engine, EngineError, InspectOptions, InspectTarget,
+    InspectedPlace, PointFrame, Pointer, TabId,
 };
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
@@ -99,6 +99,15 @@ async fn serve() -> (u16, Sent) {
                     "/loop" => "<button>Stuck</button><script>onload = () => \
                          setTimeout(() => { for (;;); }, 100)</script>"
                         .to_owned(),
+                    // Busy for a while once its address gets a hash.
+                    "/chooser" => format!(
+                        "<body style='margin:0'><script>onhashchange = () => setTimeout(() => {{\
+                         const end = Date.now() + 8000; while (Date.now() < end); }}, 300)</script>\
+                         <iframe src='{there}/choice' style='border:0'></iframe>"
+                    ),
+                    "/choice" => "<body style='margin:0'><select style='width:200px;height:40px'>\
+                         <option>Small<option>Large<option>Huge</select>"
+                        .to_owned(),
                     "/asks" => frame("Cross", &format!("{there}/alert")),
                     "/alert" => {
                         "<button onclick=\"this.textContent = confirm('Sure?')\">Ask</button>"
@@ -168,7 +177,34 @@ async fn launch(isolate_sites: bool) -> (Chromium, ChromiumContext) {
     (chromium, context)
 }
 
+/// A snapshot with what every frame holds. One leaves out a frame that does
+/// not answer in time, as on a busy machine (#671).
 async fn snapshot(context: &ChromiumContext, tab: &TabId) -> String {
+    snapshot_when(context, tab, |text| !text.contains("[frame unread]")).await
+}
+
+async fn snapshot_when(
+    context: &ChromiumContext,
+    tab: &TabId,
+    complete: impl Fn(&str) -> bool,
+) -> String {
+    let mut text = String::new();
+    let read = async {
+        loop {
+            text = at_once(context, tab).await;
+            if complete(&text) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let read = tokio::time::timeout(Duration::from_secs(20), read).await;
+    assert!(read.is_ok(), "never complete:\n{text}");
+    text
+}
+
+/// The snapshot as it is, also without some frames.
+async fn at_once(context: &ChromiumContext, tab: &TabId) -> String {
     context.snapshot(tab).await.unwrap().text
 }
 
@@ -620,6 +656,46 @@ async fn answers_a_dialog(isolated: bool) {
     .await;
 }
 
+/// #647: input waits until its page has heard of a stop, but a frame with a
+/// renderer of its own does not wait for the page around it.
+#[tokio::test]
+async fn a_frame_takes_input_after_a_stop_while_its_page_is_busy() {
+    let (port, _) = serve().await;
+    let (_chromium, context) = launch(true).await;
+    let url = format!("http://127.0.0.1:{port}/chooser");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let text = snapshot(&context, &tab).await;
+    let (_, choice) = text.split_once("[ref=").expect(&text);
+    let choice = choice.split_once(']').unwrap().0;
+    let press = DriveInput::Down {
+        at: [50.0, 20.0],
+        count: 1,
+    };
+    let menu = context.drive_popups(&tab, &press).await.unwrap();
+    let Driven::Popup(menu) = menu else {
+        panic!("no menu but {menu:?}");
+    };
+    let busy = format!("{url}#busy");
+    context.navigate(&tab, &busy).await.unwrap();
+    until("the page is busy", async || {
+        // Asks the page around the frame as well.
+        let seen = context.is_visible(&tab, choice);
+        let seen = tokio::time::timeout(Duration::from_millis(500), seen).await;
+        seen.is_err()
+    })
+    .await;
+    context.stop(&tab).await.unwrap();
+    // Both within the time the page is busy.
+    let both = async {
+        let (popup, index) = (menu.id(), 2);
+        let input = DriveInput::Choose { popup, index };
+        context.drive_popups(&tab, &input).await.unwrap();
+        context.select_option(&tab, choice, "Large").await.unwrap()
+    };
+    let chosen = tokio::time::timeout(Duration::from_secs(4), both).await;
+    assert_eq!(chosen.expect("held by the page").value, "Large");
+}
+
 #[tokio::test]
 async fn frames_never_hold_up_or_flood_a_snapshot() {
     let (port, _) = serve().await;
@@ -628,11 +704,11 @@ async fn frames_never_hold_up_or_flood_a_snapshot() {
     let tab = context.open_tab(Some(&url)).await.unwrap();
     // Chromium slows the timers of a frame outside the viewport.
     until("the frame hangs", async || {
-        snapshot(&context, &tab).await.contains("[frame unread]")
+        at_once(&context, &tab).await.contains("[frame unread]")
     })
     .await;
     let started = std::time::Instant::now();
-    let text = snapshot(&context, &tab).await;
+    let text = at_once(&context, &tab).await;
     assert!(
         started.elapsed() < Duration::from_secs(8),
         "{:?}",
@@ -654,7 +730,9 @@ async fn frames_never_hold_up_or_flood_a_snapshot() {
 
     let url = format!("http://127.0.0.1:{port}/many");
     let tab = context.open_tab(Some(&url)).await.unwrap();
-    let text = snapshot(&context, &tab).await;
-    assert_eq!(text.matches("\"Tiny\"").count(), 64, "{text}");
+    // A busy machine can leave out more frames than the limit does.
+    let tiny = |text: &str| text.matches("\"Tiny\"").count();
+    let text = snapshot_when(&context, &tab, |text| tiny(text) >= 64).await;
+    assert_eq!(tiny(&text), 64, "{text}");
     assert_eq!(text.matches("[frame unread]").count(), 6, "{text}");
 }

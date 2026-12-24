@@ -1236,6 +1236,7 @@ async fn lists_the_tools() {
             "workflow",
             "run_saved",
             "test_setup",
+            "request_rules",
             "evidence",
             "receipt",
             "notes",

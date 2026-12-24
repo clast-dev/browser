@@ -82,6 +82,15 @@ impl Active {
         self.waiting().cloned().collect()
     }
 
+    /// The page is left for one that gets no item. Answers its scripts, which
+    /// must go.
+    pub fn leave(&mut self) -> Vec<String> {
+        self.scripts
+            .drain()
+            .flat_map(|(_, scripts)| scripts)
+            .collect()
+    }
+
     /// That page is the tab's now.
     pub fn restored(&mut self) {
         for id in self.restored.take().unwrap_or_default() {

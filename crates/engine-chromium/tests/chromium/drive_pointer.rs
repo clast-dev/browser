@@ -396,6 +396,147 @@ async fn input_after_a_link_to_a_silent_server_is_not_held() {
     }
 }
 
+/// #647: Chromium answers a stop before the page hears of it. A page that was
+/// busy then took the input first, and the stop ended the load it started.
+#[tokio::test]
+async fn input_right_after_a_stop_still_opens_its_page() {
+    use std::time::Duration;
+    let server = gated_server().await;
+    let (_chromium, context, tab) = open().await;
+    let silent = format!("{}/silent", server.origin);
+    for (stop, focus) in [
+        // First: a stop left over from another case would hide its own.
+        ("load given up", "link"),
+        ("person", "link"),
+        ("agent", "link"),
+        ("person", "field"),
+    ] {
+        let page = format!("{}/page?{focus}", server.origin);
+        context.navigate(&tab, &page).await.unwrap();
+        // One event opens the page: the three of a click leave the stop room
+        // to come between them.
+        let input = |text: &str| match focus {
+            "link" => DriveInput::Key("Enter".parse().unwrap()),
+            _ => DriveInput::Compose {
+                text: text.into(),
+                selection: None,
+            },
+        };
+        if stop != "load given up" {
+            context.drive(&tab, &input("a")).await.unwrap();
+            until_opening(&context, &tab, true).await;
+        }
+        server.open.send_replace(false);
+        let mut held = server.held.subscribe();
+        let held = held.wait_for(|held| *held);
+        let held = tokio::time::timeout(Duration::from_secs(10), held)
+            .await
+            .is_ok();
+        assert!(held, "{stop} {focus}: the page never asked for the gate");
+        // The page is stuck in script from here on, until the gate opens.
+        let mut asked = server.silent.subscribe();
+        let before = *asked.borrow_and_update();
+        match stop {
+            "person" => drop(context.drive(&tab, &DriveInput::Stop).await.unwrap()),
+            "agent" => context.stop(&tab).await.unwrap(),
+            _ => tokio::select! {
+                loaded = context.navigate(&tab, &silent) => panic!("{loaded:?}"),
+                () = async {
+                    asked.wait_for(|n| *n > before).await.unwrap();
+                    until_opening(&context, &tab, true).await;
+                } => {}
+            },
+        }
+        until_opening(&context, &tab, false).await;
+        let before = *asked.borrow_and_update();
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            server.open.send_replace(true);
+        };
+        let again = input("ab");
+        tokio::join!(context.drive(&tab, &again), release)
+            .0
+            .unwrap();
+        let requested = asked.wait_for(|n| *n > before);
+        // Kept, the answer would hold up the server's next request.
+        let requested = tokio::time::timeout(Duration::from_secs(5), requested)
+            .await
+            .is_ok();
+        assert!(requested, "{stop} {focus}: never requested");
+        // Long enough for a late stop to end the load.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let opening = context.opening(&tab).await.unwrap();
+        assert!(opening, "{stop} {focus}: the load ended");
+        context.drive(&tab, &DriveInput::Stop).await.unwrap();
+        until_opening(&context, &tab, false).await;
+    }
+}
+
+struct Gated {
+    origin: String,
+    /// Closed, the next request to `/gate` waits: the page's script with it.
+    open: tokio::sync::watch::Sender<bool>,
+    /// A request waits at the gate.
+    held: tokio::sync::watch::Sender<bool>,
+    /// Requests for `/silent`, which gets no answer.
+    silent: tokio::sync::watch::Sender<usize>,
+}
+
+/// Serves a page whose script asks for the gate over and over, and waits for
+/// each answer. Its link, and any text in its field, open `/silent`.
+async fn gated_server() -> std::sync::Arc<Gated> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::watch;
+    const PAGE: &str = "<!doctype html><a id=link href='/silent'>go</a>\
+        <input id=field oninput=\"location = '/silent'\"><script>\
+        document.getElementById(location.search.slice(1)).focus();\
+        setInterval(() => { const gate = new XMLHttpRequest();\
+        gate.open('GET', '/gate', false); gate.send(); }, 50)</script>";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = std::sync::Arc::new(Gated {
+        origin: format!("http://{}", listener.local_addr().unwrap()),
+        open: watch::channel(true).0,
+        held: watch::channel(false).0,
+        silent: watch::channel(0).0,
+    });
+    let served = server.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let served = served.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                let request = &request[..read];
+                if request.starts_with(b"GET /silent ") {
+                    served.silent.send_modify(|n| *n += 1);
+                    // Until Chromium hangs up.
+                    let _ = socket.read(&mut [0; 1]).await;
+                    return;
+                }
+                if request.starts_with(b"GET /gate ") {
+                    let mut open = served.open.subscribe();
+                    let waits = !*open.borrow_and_update();
+                    if waits {
+                        served.held.send_replace(true);
+                        let _ = open.wait_for(|open| *open).await;
+                        served.held.send_replace(false);
+                    }
+                }
+                let body = if request.starts_with(b"GET /page") {
+                    PAGE
+                } else {
+                    ""
+                };
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncache-control: no-store\r\nconnection: close";
+                let length = body.len();
+                let answer = format!("{head}\r\ncontent-length: {length}\r\n\r\n{body}");
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    server
+}
+
 /// #496: an address that answers no page (204) while the page before still
 /// streams ends the wait for another page, and the page's own loading
 /// shows until its stream ends.

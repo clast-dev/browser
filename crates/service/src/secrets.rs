@@ -482,6 +482,13 @@ impl Redactor {
                 crate::traffic::each_listed(r, &mut |s| self.str(s));
             }),
             Reply::NetworkMessages(m) => crate::traffic::each_message(m, &mut |s| self.str(s)),
+            Reply::RequestRules(rules) => {
+                for r in &mut rules.rules {
+                    let names = r.set_headers.iter_mut().chain(&mut r.remove_headers);
+                    let chosen = names.chain(&mut r.method).chain([&mut r.url]);
+                    chosen.for_each(|s| self.str(s));
+                }
+            }
             Reply::ResponseBody(body) => body.text.iter_mut().for_each(|t| self.untrusted(t)),
             Reply::RequestDetails(d) => {
                 // First, or a shorter value hidden in it leaves the rest of a

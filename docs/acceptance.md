@@ -28,6 +28,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Emulate CSS media preferences for one tab | Open `media-preferences.html` in two Chromium tabs | CSS and change events follow each override. A reload sees the values in the first script. Clearing restores defaults. | `chromium_emulates_media_independently_per_tab`, `media_overrides_survive_unloading_and_context_replacement`, `emulate_media_is_unsupported_without_an_engine_capability` | Set color and motion separately using `media` or `emulate_media`. Check the fixture's CSS and event readout, reload and check the first script. Compare the sibling. Send an invalid value and check both settings, then clear the overrides. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/service/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/`, `fixtures/media-preferences.html` |
 
+## Request rules
+
+| Journey | Start | Success signal | Test | Real check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Mock, block or change a test tab's requests | Open two tabs in a private test workspace on a local fixture that logs its requests | The page sees the mocked status, header and body, and the blocked image fails; neither reaches the server. The changed POST does, with its new header and body. The other tab and unmatched requests go on. After `clear` all do. | `crates/engine-chromium/tests/request_rules.rs`, `only_a_private_test_workspace_takes_rules`, `the_cli_and_mcp_change_the_same_rules` | Make a workspace with `clast-browser workspace --unattended`, add the rules with `request-rules` and compare the page with the server's log. In an ordinary workspace the same command answers `forbidden`. | `crates/engine-chromium/src/request_rules.rs`, `crates/engine/src/request_rules.rs`, `crates/protocol/src/request_rules.rs` |
+
 ## Private page scripts
 
 | Journey | Start | Success signal | Test | Service check | Paths |

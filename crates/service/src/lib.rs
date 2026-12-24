@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use clast_browser_engine::request_rules::RuleChange;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
     BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, DynContext, DynEngine,
@@ -3700,6 +3701,19 @@ impl Service {
             );
             return (Err(denied), None);
         }
+        if !ws.private_test
+            && matches!(
+                op,
+                Op::AddRequestRule { .. }
+                    | Op::RemoveRequestRules { .. }
+                    | Op::ListRequestRules { .. }
+            )
+        {
+            let denied = forbidden(
+                "requests can be changed only in a private test workspace; start one with `clast-browser mcp --unattended` or `clast-browser workspace --unattended`",
+            );
+            return (Err(denied), None);
+        }
         // Nobody joins it and none of its tabs is shared (#610).
         if ws.private_test
             && matches!(
@@ -3762,6 +3776,12 @@ impl Service {
         if let Op::AddTestSetup { item, .. } = &mut op {
             match item.clone().checked() {
                 Ok(checked) => *item = checked,
+                Err(why) => return (Err(err(ErrorCode::BadRequest, &why)), None),
+            }
+        }
+        if let Op::AddRequestRule { rule, .. } = &mut op {
+            match traffic::sent_form(rule.clone()) {
+                Ok(checked) => *rule = checked,
                 Err(why) => return (Err(err(ErrorCode::BadRequest, &why)), None),
             }
         }
@@ -4149,6 +4169,28 @@ impl Service {
             .zip(reload)
             .map(|(tab, url)| Notice::Reloaded { tab, url });
         (result, restarted.or(reloaded))
+    }
+
+    /// Changes or lists the tab's request rules. The reply hides what is known
+    /// to be secret in the tab, as replies about its traffic do.
+    async fn request_rules(
+        &self,
+        entry: &WorkspaceEntry<Ctx<DynContext>>,
+        ws: &Ctx<DynContext>,
+        (tab, client): (&TabId, &str),
+        change: RuleChange,
+    ) -> Result<Reply, Failure> {
+        let changed = ws.change_request_rules(tab, change).await.map_err(fail)?;
+        let rules = changed.map_err(|why| err(ErrorCode::BadRequest, &why))?;
+        let passwords = ws.typed_passwords(tab).await.map_err(fail)?;
+        let known = (&entry.events.tab_secrets, client);
+        let reply = Reply::RequestRules(rules);
+        Ok(traffic::show(
+            reply,
+            known,
+            passwords,
+            &traffic::Asked::default(),
+        ))
     }
 
     /// The point a request's `since` names in `tab`: a cursor's, or where an
@@ -4615,6 +4657,23 @@ impl Service {
             Op::ListTestSetup { tab } => {
                 let listed = ws.change_setup(&TabId(tab), SetupChange::List).await;
                 Ok(setup_reply(listed.map_err(fail)?)?)
+            }
+            Op::AddRequestRule { tab, rule } => {
+                let client = client_tab(tab.clone(), epoch);
+                let tab = (&TabId(tab), &*client);
+                self.request_rules(entry, ws, tab, RuleChange::Add(rule))
+                    .await
+            }
+            Op::RemoveRequestRules { tab, id } => {
+                let client = client_tab(tab.clone(), epoch);
+                let tab = (&TabId(tab), &*client);
+                self.request_rules(entry, ws, tab, RuleChange::Remove(id))
+                    .await
+            }
+            Op::ListRequestRules { tab } => {
+                let client = client_tab(tab.clone(), epoch);
+                let tab = (&TabId(tab), &*client);
+                self.request_rules(entry, ws, tab, RuleChange::List).await
             }
             Op::Back { tab } => {
                 ws.back(&TabId(tab)).await.map_err(fail)?;
@@ -10031,6 +10090,9 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::AddTestSetup { tab, .. }
         | Op::RemoveTestSetup { tab, .. }
         | Op::ListTestSetup { tab }
+        | Op::AddRequestRule { tab, .. }
+        | Op::RemoveRequestRules { tab, .. }
+        | Op::ListRequestRules { tab }
         | Op::Back { tab }
         | Op::Forward { tab }
         | Op::Reload { tab }
@@ -10235,6 +10297,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ListTestSetup { .. }
         | Op::RemoveTestSetup { .. }
         | Op::AddTestSetup { .. }
+        | Op::AddRequestRule { .. }
+        | Op::RemoveRequestRules { .. }
+        | Op::ListRequestRules { .. }
         | Op::SetOverlay { .. }
         | Op::ClearOverlay { .. }
         // An unloaded tab has no dialog to answer, and is not loaded for one.
@@ -10361,6 +10426,9 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::RunPageScript { .. } => Capability::RunPageScript,
         Op::AddTestSetup { .. } | Op::RemoveTestSetup { .. } | Op::ListTestSetup { .. } => {
             Capability::TestSetup
+        }
+        Op::AddRequestRule { .. } | Op::RemoveRequestRules { .. } | Op::ListRequestRules { .. } => {
+            Capability::RequestRules
         }
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History
