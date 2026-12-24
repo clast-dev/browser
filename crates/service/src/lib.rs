@@ -3738,7 +3738,7 @@ impl<E: Engine> Service<E> {
                     .as_ref()
                     .map(|c| c.tabs.clone())
                     .unwrap_or_default();
-                if Self::hides_passwords(ws, access) {
+                if matches!(op, Op::ListTabs) && Self::hides_passwords(ws, access) {
                     let held = b.asleep.iter().flat_map(|c| &c.passwords);
                     let held: HashMap<_, _> = held.map(|(tab, held)| (tab, held)).collect();
                     for (tab, info, _) in &mut tabs {

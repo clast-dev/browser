@@ -530,8 +530,10 @@ pub(crate) fn hide_page(
 /// Whether `title` is what a browser shows for the page at `url` when it has
 /// none: its address, mostly without the scheme and never with a login.
 fn is_address(title: &str, url: &str) -> bool {
-    let shown = title.split_once("://").map_or(title, |(_, rest)| rest);
-    let host = hosts(url).next().map(|host| &url[host]);
+    let host = hosts(url).next();
+    let scheme = host.as_ref().map_or("", |host| &url[..host.start]);
+    let shown = title.strip_prefix(scheme).unwrap_or(title);
+    let host = host.map(|host| &url[host]);
     let host = host.map(|host| host.rsplit_once('@').map_or(host, |(_, host)| host));
     let rest = host.and_then(|host| shown.strip_prefix(host));
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
@@ -543,11 +545,12 @@ fn shown_values(passwords: &[String], known: Option<&Redactor>) -> Option<Arc<Re
 }
 
 /// Where the hosts of the URLs in `s` are, with a login and a port. A page's
-/// comments and paths have `//` too, so only one after a scheme counts. A host
-/// can have a `'` in it.
+/// comments and paths have `//` too, so only one after a scheme counts, or one
+/// that starts the text, as a link or a header can. A host can have a `'` in it.
 fn hosts(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    s.match_indices("://").filter_map(|(at, mark)| {
-        let start = at + mark.len();
+    let relative = s.starts_with("//").then_some(2);
+    let absolute = s.match_indices("://").map(|(at, mark)| at + mark.len());
+    relative.into_iter().chain(absolute).filter_map(|start| {
         let ends = |c: char| c.is_whitespace() || "/?#\\\"`<>".contains(c);
         let end = s[start..].find(ends).map_or(s.len(), |len| start + len);
         (start < end).then_some(start..end)
@@ -1185,6 +1188,7 @@ mod tests {
                 "/go?to=http%3A%2F%2F[secret].test%2Fhunter22",
             ),
             ("http://it'hunter22.test/", "http://it'[secret].test/"),
+            ("//hunter22.test/hunter22", "//[secret].test/hunter22"),
             ("hunter22 //hunter22 ://", "hunter22 //hunter22 ://"),
         ] {
             let mut s = text.to_owned();
@@ -1225,6 +1229,17 @@ mod tests {
                 "Hunter22",
                 ["http://hunter22.test/x", "hunter22.test/x"],
                 ["http://[secret].test/x", "[secret].test/x"],
+            ),
+            (
+                "Hunter22",
+                [
+                    "https://hunter22.test/http://b.test/",
+                    "hunter22.test/http://b.test/",
+                ],
+                [
+                    "https://[secret].test/http://b.test/",
+                    "[secret].test/http://b.test/",
+                ],
             ),
             (
                 "Password1",

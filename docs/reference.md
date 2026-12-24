@@ -2715,8 +2715,9 @@ text or parameter. The journal hides the same values, also ones no call typed.
 A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
 use the tab's real address. Tab info, tab lists, workflow reports and the notice
-that a tab was loaded again hide the same values in URLs and titles; events, the
-watch window and the history show the page as it is. For test accounts,
+that a tab was loaded again, also as an event, hide the same values in URLs and
+titles; the other events, the watch window and the history show the page as it
+is. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
 in snapshot, console and tab replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit

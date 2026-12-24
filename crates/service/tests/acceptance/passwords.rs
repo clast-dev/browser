@@ -481,6 +481,9 @@ async fn a_session_that_shows_revealed_passwords_shows_them_about_a_tab() {
         .unwrap();
     let tab = copied(&mut agent, port).await;
     for reply in told(&mut agent, &tab).await {
-        assert!(reply.contains(PASSWORD), "{reply}");
+        assert!(
+            reply.contains(PASSWORD) && !reply.contains("[secret]"),
+            "{reply}"
+        );
     }
 }
