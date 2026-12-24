@@ -8,13 +8,13 @@
 use std::time::Duration;
 
 use clast_browser_sdk::{Endpoint, SessionInfo, Tab};
-use gpui::{AnyWindowHandle, App, AppContext, QuitMode, SvgRenderer, SystemNotification};
+use gpui::{AnyWindowHandle, App, QuitMode, SvgRenderer, SystemNotification};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 use super::home::HomeWindow;
 use super::strip::{canonical, clean, cut};
-use super::{Link, WatchWindow, window_options};
+use super::{Link, WatchWindow, replace_view, rooted, shown, window_options};
 use crate::alerts::{About, Alert, Alerts, Permission, Step, open_requests};
 use crate::instance::Request;
 use crate::sessions::POLL_EVERY;
@@ -208,14 +208,15 @@ impl Background {
         });
         let shown = self.window.update(cx, |root, window, cx| {
             if let Some((session, tab)) = target.clone() {
-                match root.downcast::<WatchWindow>() {
-                    Ok(view) => view.update(cx, |view, cx| {
+                match shown::<WatchWindow>(root, cx) {
+                    Some(view) => view.update(cx, |view, cx| {
                         view.leave_for(Some((session, tab)), window, cx);
                     }),
-                    Err(_) => {
+                    None => {
                         let link = self.link(session);
-                        window
-                            .replace_root(cx, |window, cx| WatchWindow::new(link, tab, window, cx));
+                        replace_view(window, cx, |window, cx| {
+                            WatchWindow::new(link, tab, window, cx)
+                        });
                     }
                 }
             }
@@ -229,7 +230,9 @@ impl Background {
             Some((session, tab)) => {
                 let link = self.link(session);
                 cx.open_window(options, |window, cx| {
-                    cx.new(|cx| WatchWindow::new(link, tab, window, cx))
+                    rooted(window, cx, |window, cx| {
+                        WatchWindow::new(link, tab, window, cx)
+                    })
                 })
                 .map(Into::into)
             }
@@ -237,7 +240,9 @@ impl Background {
                 let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
                 let svg = self.svg.clone();
                 cx.open_window(options, |window, cx| {
-                    cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, None, window, cx))
+                    rooted(window, cx, |window, cx| {
+                        HomeWindow::new(endpoint, tasks, svg, None, window, cx)
+                    })
                 })
                 .map(Into::into)
             }

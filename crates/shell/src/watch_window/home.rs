@@ -16,9 +16,10 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::strip::{canonical, clean, cut, next_poll};
-use super::{Link, WatchWindow, connect_driver, scrollbar};
+use super::{Link, REM, WatchWindow, connect_driver, replace_view, scrollbar};
 use crate::sessions::groups;
 use crate::status::reason;
+use crate::ui::RAW_KEYS;
 use crate::watched_input::connection_message;
 
 /// Longer texts an agent wrote end in an ellipsis.
@@ -285,7 +286,9 @@ impl HomeWindow {
             svg: self.svg.clone(),
         };
         let tab = Tab(tab.to_owned());
-        window.replace_root(cx, |window, cx| WatchWindow::new(link, tab, window, cx));
+        replace_view(window, cx, |window, cx| {
+            WatchWindow::new(link, tab, window, cx)
+        });
     }
 
     fn row(&self, entry: &Entry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -354,7 +357,8 @@ impl HomeWindow {
 }
 
 impl Render for HomeWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(REM);
         let message = match &self.listing {
             None => Some("Connecting…".to_owned()),
             Some(Err(message)) => Some(message.clone()),
@@ -367,6 +371,7 @@ impl Render for HomeWindow {
             .flex_col()
             .bg(rgb(0x10151d))
             .text_color(rgb(0xf1f5f9))
+            .key_context(RAW_KEYS)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .child(

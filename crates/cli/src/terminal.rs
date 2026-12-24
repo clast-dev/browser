@@ -4,11 +4,55 @@
 //! ones in the whole crate, so a new command is covered as well.
 
 use std::fmt::Write as _;
+use std::io::{ErrorKind, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CLOSED: AtomicBool = AtomicBool::new(false);
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Whether standard output takes no more: its reader closed the pipe, as
+/// `head` and `grep -q` do once they have what they want, or a write failed.
+pub(crate) fn closed() -> bool {
+    CLOSED.load(Ordering::Relaxed)
+}
+
+/// Whether a write failed for another reason than a reader that left.
+pub(crate) fn failed() -> bool {
+    FAILED.load(Ordering::Relaxed)
+}
+
+/// Writes to standard output. Once it takes no more, the rest is dropped and
+/// the command goes on, to do its work and clean up. A reader that left is no
+/// failure; `main` makes any other one the exit code.
+pub(crate) fn write(text: &str) {
+    if closed() {
+        return;
+    }
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Ok(()) => {}
+        Err(e) => {
+            CLOSED.store(true, Ordering::Relaxed);
+            if e.kind() != ErrorKind::BrokenPipe {
+                FAILED.store(true, Ordering::Relaxed);
+                write_error(&format!("clast-browser: writing the output failed: {e}\n"));
+            }
+        }
+    }
+}
+
+/// Writes to standard error. A failure has nowhere to show but the exit code.
+pub(crate) fn write_error(text: &str) {
+    if let Err(e) = std::io::stderr().write_all(text.as_bytes())
+        && e.kind() != ErrorKind::BrokenPipe
+    {
+        FAILED.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Keep the serialized values intact while escaping terminal controls that
 /// JSON permits unescaped, such as the one-character CSI (U+009B).
 pub(crate) fn print_json(json: &str) {
-    std::println!("{}", escape_json_controls(json));
+    write(&(escape_json_controls(json) + "\n"));
 }
 
 pub(crate) fn escape_json_controls(json: &str) -> String {
@@ -45,22 +89,22 @@ pub(crate) fn visible(text: &str) -> String {
 
 macro_rules! print {
     ($($arg:tt)*) => {
-        ::std::print!("{}", $crate::terminal::visible(&format!($($arg)*)))
+        $crate::terminal::write(&$crate::terminal::visible(&format!($($arg)*)))
     };
 }
 
 macro_rules! println {
     () => {
-        ::std::println!()
+        $crate::terminal::write("\n")
     };
     ($($arg:tt)*) => {
-        ::std::println!("{}", $crate::terminal::visible(&format!($($arg)*)))
+        $crate::terminal::write(&($crate::terminal::visible(&format!($($arg)*)) + "\n"))
     };
 }
 
 macro_rules! eprintln {
     ($($arg:tt)*) => {
-        ::std::eprintln!("{}", $crate::terminal::visible(&format!($($arg)*)))
+        $crate::terminal::write_error(&($crate::terminal::visible(&format!($($arg)*)) + "\n"))
     };
 }
 

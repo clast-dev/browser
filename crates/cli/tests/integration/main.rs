@@ -6,6 +6,7 @@
 mod accessibility;
 mod captures;
 mod certificate_hosts;
+mod closed_output;
 mod config;
 mod control_characters;
 mod fill_login;
