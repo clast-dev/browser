@@ -331,8 +331,8 @@ async fn page_script_bounds_replies_and_interrupts_on_navigation() {
 }
 
 /// Serves `/` at once, and other paths once `answer` is notified: `/slow` as a
-/// page and `/empty` as a 204. `asked` counts the requests for those, and
-/// `busy` the ones for `/busy`.
+/// page, `/empty` as a 204 and `/hold`. `asked` counts the requests for the
+/// first two, and `busy` the ones for `/busy`.
 struct SlowPages {
     base: String,
     asked: Arc<tokio::sync::Semaphore>,
@@ -377,6 +377,8 @@ async fn slow_pages() -> SlowPages {
                     } else {
                         if request.starts_with("GET /busy ") {
                             busy.add_permits(1);
+                        } else if request.starts_with("GET /hold ") {
+                            answer.acquire().await.unwrap().forget();
                         }
                         page("first")
                     };
@@ -436,8 +438,9 @@ async fn page_script_is_refused_while_another_document_loads() {
 }
 
 /// Defines `signal()`, which returns once the server has seen `/busy`.
-const SIGNAL: &str = "const signal = () => { const request = new XMLHttpRequest(); \
-                      request.open('GET', '/busy', false); request.send(); };";
+const SIGNAL: &str = "const signal = (path = '/busy') => { \
+                      const request = new XMLHttpRequest(); \
+                      request.open('GET', path, false); request.send(); };";
 
 /// Runs `script`, whose `signal()` blocks the page until the server has seen
 /// it. The tab then navigates to `path`, which answers once the script ended.
@@ -540,6 +543,10 @@ async fn keep_busy(context: &ChromiumContext, tab: &TabId, pages: &SlowPages, wo
         .forget();
 }
 
+/// Keeps the page busy until `answer` is notified. It waits for the server: a
+/// loop until some time can end before a slow machine runs the test on.
+const HOLD: &str = "signal('/hold'); document.title = 'page done'";
+
 /// The page's title once the page can answer.
 async fn assert_title(context: &ChromiumContext, tab: &TabId, expected: &str) {
     let title = context
@@ -558,13 +565,7 @@ async fn an_ended_call_leaves_no_script_queued_behind_a_busy_page() {
     let pages = slow_pages().await;
     let (_chromium, context) = context().await;
     let tab = context.open_tab(Some(&pages.base)).await.unwrap();
-    keep_busy(
-        &context,
-        &tab,
-        &pages,
-        "const end = Date.now() + 3000; while (Date.now() < end); document.title = 'page done'",
-    )
-    .await;
+    keep_busy(&context, &tab, &pages, HOLD).await;
     let late = "const end = Date.now() + 300; while (Date.now() < end); document.title = 'late'";
     let error = context
         .run_page_script(&tab, late, Duration::from_millis(200))
@@ -572,6 +573,7 @@ async fn an_ended_call_leaves_no_script_queued_behind_a_busy_page() {
         .unwrap_err();
     assert!(matches!(error, EngineError::Timeout(_)), "{error}");
     context.wait_page_script_idle(&tab).await.unwrap();
+    pages.answer.add_permits(1);
     assert_title(&context, &tab, "page done").await;
 }
 
@@ -580,19 +582,14 @@ async fn a_busy_page_keeps_its_own_work_when_a_script_cannot_start() {
     let pages = slow_pages().await;
     let (_chromium, context) = context().await;
     let tab = context.open_tab(Some(&pages.base)).await.unwrap();
-    keep_busy(
-        &context,
-        &tab,
-        &pages,
-        "const end = Date.now() + 3000; while (Date.now() < end); document.title = 'page done'",
-    )
-    .await;
+    keep_busy(&context, &tab, &pages, HOLD).await;
     let error = context
         .run_page_script(&tab, "document.title = 'late'", Duration::from_millis(120))
         .await
         .unwrap_err()
         .to_string();
     assert!(error.contains("the script did not run"), "{error}");
+    pages.answer.add_permits(1);
     assert_title(&context, &tab, "page done").await;
 }
 
