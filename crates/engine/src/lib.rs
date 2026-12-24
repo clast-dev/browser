@@ -1909,6 +1909,12 @@ pub trait Context: Send + Sync + 'static {
         area: &Area,
     ) -> impl Future<Output = Result<Screenshot>> + Send;
 
+    /// The viewport as the person watching the tab sees it, with their note
+    /// markers. [`Context::screenshot`] leaves those out.
+    fn watch_frame(&self, tab: &TabId) -> impl Future<Output = Result<Screenshot>> + Send {
+        self.screenshot(tab, &Area::Viewport)
+    }
+
     /// Capture the viewport when the note's element is gone. Engines can
     /// measure framing here without slowing down ordinary screenshots.
     fn note_viewport(&self, tab: &TabId) -> impl Future<Output = Result<Screenshot>> + Send {
