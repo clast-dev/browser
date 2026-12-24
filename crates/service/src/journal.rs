@@ -659,6 +659,8 @@ impl Pending {
                 "set_viewport"
             }
             Op::EmulateMedia { .. } => "emulate_media",
+            Op::AddCertificateHost { .. } => "add_certificate_host",
+            Op::RemoveCertificateHosts { .. } => "remove_certificate_hosts",
             Op::RunPageScript { .. } => "run_page_script",
             // Its values and source can be credentials.
             Op::AddTestSetup { .. } => "add_test_setup",

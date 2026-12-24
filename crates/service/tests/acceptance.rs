@@ -6,6 +6,8 @@
 //! This suite keeps its own executable because its TCP listener probe
 //! checks the test process's file descriptors.
 
+#[path = "acceptance/certificate_hosts.rs"]
+mod certificate_hosts;
 #[path = "acceptance/clip.rs"]
 mod clip;
 #[cfg(unix)]

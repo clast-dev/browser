@@ -24,6 +24,11 @@ impl Browser {
         Self::start_on(WorkspaceOptions::new(WorkspaceEngine::Chromium)).await
     }
 
+    pub(crate) async fn start_private() -> Self {
+        let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
+        Self::start_on(options.private_test()).await
+    }
+
     pub(crate) async fn start_on(options: WorkspaceOptions) -> Self {
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");

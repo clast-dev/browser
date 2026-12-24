@@ -28,6 +28,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Emulate CSS media preferences for one tab | Open `media-preferences.html` in two Chromium tabs | CSS and change events follow each override. A reload sees the values in the first script. Clearing restores defaults. | `chromium_emulates_media_independently_per_tab`, `media_overrides_survive_unloading_and_context_replacement`, `emulate_media_is_unsupported_without_an_engine_capability` | Set color and motion separately using `media` or `emulate_media`. Check the fixture's CSS and event readout, reload and check the first script. Compare the sibling. Send an invalid value and check both settings, then clear the overrides. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/service/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/`, `fixtures/media-preferences.html` |
 
+## Self-signed certificates on local hosts
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Open a local HTTPS server in a private test workspace | Two HTTPS servers with self-signed certificates and an unattended workspace | Both fail with `ERR_CERT_AUTHORITY_INVALID`. After `certificate-hosts add localhost` that host loads. The other one fails, also behind a redirect, and so does a second workspace. After `clear` and a new connection it fails again. | `only_the_accepted_host_of_one_context_loads`, `a_reload_ends_when_its_certificate_is_refused`, `popups_and_restored_tabs_keep_the_accepted_hosts`, `a_private_test_workspace_accepts_one_local_hosts_certificate`, `the_cli_accepts_a_local_hosts_certificate_and_drops_it` | Do the same with `openssl s_server` or another local server, then try `*.localhost` and a LAN address, and `certificate-hosts` in an ordinary workspace. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/service/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/` |
+
 ## Request rules
 
 | Journey | Start | Success signal | Test | Real check | Paths |

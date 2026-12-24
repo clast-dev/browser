@@ -196,6 +196,9 @@ macro_rules! context_methods {
     fn navigate(tab: &$a TabId, url: &$a str) -> Result<()>;
     fn set_viewport(tab: &$a TabId, viewport: Option<Viewport>) -> Result<()>;
     fn emulate_media(tab: &$a TabId, features: MediaFeatures) -> Result<()>;
+    fn change_certificate_hosts(
+        change: crate::certificate_hosts::CertificateHostChange
+    ) -> Result<std::result::Result<crate::CertificateHosts, String>>;
     fn run_page_script(
         tab: &$a TabId,
         source: &$a str,

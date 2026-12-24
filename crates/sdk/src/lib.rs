@@ -130,7 +130,7 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 pub use clast_browser_protocol::{
-    Capability, ColorScheme, MediaFeatures, Op, ReducedMotion, Reply, Viewport,
+    Capability, CertificateHosts, ColorScheme, MediaFeatures, Op, ReducedMotion, Reply, Viewport,
     WorkspaceCapabilities,
 };
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
@@ -2159,6 +2159,23 @@ pub fn describe_network(log: &NetworkLog) -> String {
     }
     lines.extend(log.cursor.as_ref().map(|c| format!("cursor: {c}")));
     lines.join("\n")
+}
+
+/// The hosts whose self-signed certificates a workspace accepts, one a line.
+/// `removed` adds what a removal leaves open. The MCP adapter and the CLI
+/// both print it.
+pub fn describe_certificate_hosts(hosts: &CertificateHosts, removed: bool) -> String {
+    let mut out = String::new();
+    for host in &hosts.hosts {
+        out.push_str(&format!("{host}\n"));
+    }
+    if hosts.hosts.is_empty() {
+        out.push_str("no certificate hosts\n");
+    }
+    if removed {
+        out.push_str("connections already open stay usable until they close\n");
+    }
+    out
 }
 
 /// A tab's request rules as text, in the order they are tried: id, what it

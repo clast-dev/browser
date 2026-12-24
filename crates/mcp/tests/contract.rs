@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+#[path = "../../../tests/support/https.rs"]
+mod https;
 #[path = "../../../tests/support/site_brief.rs"]
 mod shop;
 
@@ -1223,6 +1225,7 @@ async fn lists_the_tools() {
             "tabs",
             "set_viewport",
             "emulate_media",
+            "certificate_hosts",
             "run_page_script",
             "close",
             "console",
@@ -1623,6 +1626,48 @@ async fn emulate_media_changes_the_preferences_seen_on_navigation() {
 }
 
 #[tokio::test]
+async fn certificate_hosts_open_a_local_https_page_only_when_unattended() {
+    let (browser, port) = (browser().await, https::serve().await);
+    let url = format!("https://localhost:{port}/");
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    let refused = mcp
+        .err("certificate_hosts", json!({"add": "localhost"}))
+        .await;
+    assert!(refused.starts_with("forbidden: "), "{refused}");
+    assert!(refused.contains("--unattended"), "{refused}");
+
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env_remove("CLAST_BROWSER_TOKEN")
+            .env_remove("CLAST_BROWSER_SOCKET")
+            .env_remove("T3CODE_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env("CLAST_BROWSER_STATE_DIR", browser.state.path())
+            .env("CLAST_BROWSER_UNATTENDED", "1");
+    })
+    .await;
+    let untrusted = "ERR_CERT_AUTHORITY_INVALID";
+    let failed = mcp.err("open", json!({"url": url})).await;
+    assert!(failed.contains(untrusted), "{failed}");
+    let added = mcp
+        .ok(
+            "certificate_hosts",
+            json!({"add": "localhost", "action": "add-host"}),
+        )
+        .await;
+    assert_eq!(added.trim(), "localhost");
+    let opened = mcp.ok("open", json!({"url": url})).await;
+    assert!(opened.contains("Secure"), "{opened}");
+    let receipt = mcp.ok("receipt", json!({"action": "add-host"})).await;
+    assert!(receipt.contains("done"), "{receipt}");
+
+    let removed = mcp.ok("certificate_hosts", json!({"clear": true})).await;
+    assert!(removed.contains("already open"), "{removed}");
+    let failed = mcp.err("open", json!({"url": url})).await;
+    assert!(failed.contains(untrusted), "{failed}");
+}
+
+#[tokio::test]
 async fn bad_calls_are_tool_errors() {
     let browser = browser().await;
     let mut mcp = Mcp::start(browser.state.path()).await;
@@ -1754,6 +1799,10 @@ async fn bad_calls_never_reach_the_service() {
         (
             "emulate_media",
             json!({ "tab": "t1", "action": "empty-media" }),
+        ),
+        (
+            "certificate_hosts",
+            json!({ "add": "localhost", "clear": true }),
         ),
         (
             "emulate_media",

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod accessibility;
 mod capability;
+mod certificate_hosts;
 mod request_rules;
 pub mod settings;
 mod site_brief;
@@ -25,6 +26,7 @@ pub use accessibility::{
     AccessibilitySkipReason, MAX_ACCESSIBILITY_ITEMS,
 };
 pub use capability::Capability;
+pub use certificate_hosts::{CertificateHosts, MAX_CERTIFICATE_HOSTS};
 pub use request_rules::{
     MAX_REQUEST_RULES, MAX_RULE_BODY, MAX_RULE_HEADER_VALUE, MAX_RULE_HEADERS, MAX_RULE_URL,
     MockResponse, ModifyRequest, REQUEST_RULE_FORM, RequestAction, RequestRule, RequestRules,
@@ -1943,6 +1945,21 @@ pub enum Op {
         #[serde(flatten)]
         features: MediaFeatures,
     },
+    /// Accepts self-signed certificates of `host`, on any port, in this
+    /// workspace: this machine's own, named exactly, over loopback. Only in
+    /// a private test workspace: elsewhere [`ErrorCode::Forbidden`]. The
+    /// reply is [`Reply::CertificateHosts`].
+    AddCertificateHost {
+        host: String,
+    },
+    /// Stops accepting them for `host`, or for every host. A connection
+    /// that is still open stays usable until it closes.
+    RemoveCertificateHosts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    /// The hosts whose self-signed certificates this workspace accepts.
+    ListCertificateHosts,
     /// Adds what the tab's next documents start with ([`SetupItem`]), or
     /// sets a cookie in the workspace. Only in a private test workspace:
     /// elsewhere [`ErrorCode::Forbidden`]. The reply is
@@ -4882,6 +4899,7 @@ pub enum Reply {
     ResponseBody(ResponseBody),
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
+    CertificateHosts(CertificateHosts),
     PageScript(PageScriptResult),
     TestSetup(TestSetup),
     RequestRules(RequestRules),

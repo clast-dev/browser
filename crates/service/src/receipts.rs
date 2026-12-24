@@ -325,9 +325,11 @@ pub(crate) fn takes_action(op: &Op) -> bool {
         || matches!(
             op,
             Op::OpenTab { .. }
-                | Op::RunPageScript { .. }
                 | Op::Workflow { .. }
                 | Op::RunSaved { .. }
+                | Op::AddCertificateHost { .. }
+                | Op::RemoveCertificateHosts { .. }
+                | Op::RunPageScript { .. }
         )
 }
 
