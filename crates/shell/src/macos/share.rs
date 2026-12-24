@@ -265,6 +265,13 @@ impl Shell {
                 self.share_notice_tab = Some(tab);
             }
             ShareReply::Agents(agents) => {
+                if self
+                    .share_notice_tab
+                    .as_ref()
+                    .is_some_and(|tab| shares_tab(&agents, tab))
+                {
+                    self.code_claimed();
+                }
                 if let Some(sharing) = self.sharing.as_mut().filter(|s| s.watching) {
                     sharing.agents = Some(agents);
                 }
@@ -288,6 +295,17 @@ impl Shell {
         }
         if named {
             self.share_notice_tab = None;
+        }
+    }
+
+    /// The copied code is spent: only the warning about what its agent can do
+    /// still holds.
+    fn code_claimed(&mut self) {
+        match self.notice.as_deref() {
+            Some(notice) if notice.starts_with(SHARE_WARNING) => {
+                self.notice = Some(SHARE_WARNING.into());
+            }
+            _ => self.drop_share_notice(None),
         }
     }
 

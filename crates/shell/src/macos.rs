@@ -1081,6 +1081,12 @@ impl Shell {
         &self.frame
     }
 
+    /// The line above the page, for native checks.
+    #[doc(hidden)]
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     /// The question the save offer asks, for native checks.
     #[doc(hidden)]
     pub fn save_offer(&self) -> Option<String> {
