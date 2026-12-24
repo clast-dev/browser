@@ -1452,7 +1452,7 @@ mod tests {
                 .unwrap();
             let events = person.subscribe().await.unwrap();
             let mut frame = Frame::default();
-            frame.replace_tabs(agent.list_tabs().await.unwrap());
+            frame.tabs.replace(agent.list_tabs().await.unwrap());
             let claims = clast_browser_sdk::NoteClaims::open(agent, "Example agent")
                 .await
                 .unwrap();
@@ -1492,13 +1492,14 @@ mod tests {
                     shell.update(Update::Changed(frame.clone()), window, cx);
                     let tabs = shell.frame().tabs();
                     let claimed = tabs.iter().find(|row| row.tab == first).unwrap();
-                    let other = tabs.iter().find(|row| row.tab == second).unwrap();
-                    assert_eq!(claimed.notes_holder.as_deref(), holder);
+                    let notes = shell.frame().notes();
+                    assert_eq!(notes.holder(&first), holder);
                     assert_eq!(
-                        sidebar::tab_tooltip(claimed, &"Page".into(), false),
+                        sidebar::tab_tooltip(claimed, notes.holder(&first), &"Page".into(), false),
                         tooltip
                     );
-                    assert!(other.notes_holder.is_none());
+                    assert!(tabs.iter().any(|row| row.tab == second));
+                    assert!(notes.holder(&second).is_none());
                 })
                 .unwrap();
         }

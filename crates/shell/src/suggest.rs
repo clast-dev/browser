@@ -8,7 +8,7 @@ pub use clast_browser_kit::suggest::{
 };
 use clast_browser_sdk::{HistoryEntry, Tab};
 
-use crate::FrameTab;
+use crate::TabRow;
 use crate::address_prefix::Prefix;
 use crate::search_engines::Engines;
 use crate::settings_search::{self, Entry};
@@ -18,7 +18,7 @@ pub type Suggestion = kit::Suggestion<&'static Entry>;
 /// See [`kit::merge`].
 pub fn merge(
     text: &str,
-    tabs: &[FrameTab],
+    tabs: &[TabRow],
     active: Option<&Tab>,
     history: &[HistoryEntry],
     remote: &[String],
@@ -82,20 +82,11 @@ mod tests {
         }
     }
 
-    fn tab(id: &str, url: &str, title: &str) -> FrameTab {
-        FrameTab {
-            tab: Tab(id.into()),
-            url: url.into(),
-            title: title.into(),
-            can_go_back: false,
-            can_go_forward: false,
-            loading: false,
-            held_by_you: false,
-            notes_holder: None,
-            agent: None,
-            browser_loading: false,
-            navigation_error: None,
-        }
+    fn tab(id: &str, url: &str, title: &str) -> TabRow {
+        let mut tab = TabRow::new(Tab(id.into()));
+        tab.url = url.into();
+        tab.title = title.into();
+        tab
     }
 
     fn urls(suggestions: &[Suggestion]) -> Vec<&str> {

@@ -31,8 +31,6 @@ pub use macos::{
     export_site_cookies, host_workspace, open_browser, open_settings, open_shell,
     open_shell_with_idle_timeout, run_app,
 };
-#[cfg(any(target_os = "macos", test))]
-mod sleep;
 pub mod status;
 pub mod suggest;
 // The Linux and Windows window takes the screens over one by one.
@@ -50,19 +48,19 @@ pub mod watch_window;
 #[cfg(any(target_os = "macos", test))]
 mod window_frame;
 
-use std::collections::HashMap;
 use std::path::Path;
 
+pub use clast_browser_kit::tabs::TabRow;
+use clast_browser_kit::tabs::{Load, TabEvent, TabSession, Tabs};
 use clast_browser_sdk::{
-    Client, DevServerProject, Endpoint, Error, ErrorCode, Event, LoadState, Note, Notice, Result,
-    Role, Subscription, Tab, TabAgent, TabSummary, Usage,
+    Client, DevServerProject, Endpoint, Event, LoadState, Note, Result, Role, Tab, Usage,
 };
 
 #[cfg(any(test, target_os = "macos"))]
 mod cursor_preview;
 mod notes;
 pub use notes::{NotesAction, NotesFrame, PickerState};
-use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
+use tokio::task::JoinSet;
 
 /// A user intent. Tab-specific actions keep the id the user acted on, even
 /// if a workspace event changes the selection while the action is queued.
@@ -84,48 +82,6 @@ pub enum Action {
     Notes(NotesAction),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrameTab {
-    pub tab: Tab,
-    pub url: String,
-    pub title: String,
-    pub can_go_back: bool,
-    pub can_go_forward: bool,
-    pub loading: bool,
-    pub held_by_you: bool,
-    /// The agent that claimed this tab's notes, by the name it gave.
-    pub notes_holder: Option<String>,
-    /// The joined agent that opened this tab or last acted in it.
-    pub agent: Option<TabAgent>,
-    browser_loading: bool,
-    pub navigation_error: Option<String>,
-}
-
-impl FrameTab {
-    fn set_browser_loading(&mut self, loading: bool) {
-        self.browser_loading = loading;
-        self.loading = loading;
-    }
-}
-
-impl From<TabSummary> for FrameTab {
-    fn from(tab: TabSummary) -> Self {
-        Self {
-            tab: tab.tab,
-            url: tab.url,
-            title: tab.title.text,
-            can_go_back: tab.can_go_back,
-            can_go_forward: tab.can_go_forward,
-            loading: false,
-            held_by_you: false,
-            notes_holder: tab.notes_claimed_by,
-            agent: tab.agent,
-            browser_loading: false,
-            navigation_error: None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum DevServers {
     #[default]
@@ -134,21 +90,13 @@ pub enum DevServers {
     Unavailable,
 }
 
+/// What the window draws: the tabs with what this app keeps beside them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
-    tabs: Vec<FrameTab>,
-    active: Option<Tab>,
-    browser_exit: Option<bool>,
+    tabs: Tabs,
     notes: NotesFrame,
-    reloaded: Option<String>,
     usage: Option<Usage>,
     dev_servers: DevServers,
-    /// Holders of tabs whose claim arrived before their `tab_opened`: the
-    /// service sends a claim directly, but tab events through the engine's
-    /// forwarder (Codex on #839).
-    early_holders: HashMap<String, String>,
-    /// As `early_holders`, for the agent that opened the tab.
-    early_agents: HashMap<String, TabAgent>,
 }
 
 impl Frame {
@@ -160,14 +108,14 @@ impl Frame {
     /// on (#950): the panel offers to go back there instead of reporting
     /// its element missing.
     pub fn note_elsewhere(&self, note: &Note) -> bool {
-        self.tabs
+        self.tabs()
             .iter()
             .find(|tab| tab.tab.0 == note.tab)
             .is_some_and(|tab| !clast_browser_sdk::same_page(&tab.url, &note.url))
     }
 
-    pub fn tabs(&self) -> &[FrameTab] {
-        &self.tabs
+    pub fn tabs(&self) -> &[TabRow] {
+        self.tabs.tabs()
     }
 
     /// The workspace's loaded and unloaded tab counts, once the service reported them.
@@ -175,15 +123,12 @@ impl Frame {
         self.usage.as_ref()
     }
 
-    pub fn active(&self) -> Option<&FrameTab> {
-        self.tabs
-            .iter()
-            .find(|tab| Some(&tab.tab) == self.active.as_ref())
+    pub fn active(&self) -> Option<&TabRow> {
+        self.tabs.active()
     }
 
     pub fn shows_new_tab(&self) -> bool {
-        self.active()
-            .is_some_and(|tab| tab.url == "about:blank" && !tab.loading)
+        self.tabs.shows_new_tab()
     }
 
     pub fn dev_servers(&self) -> &DevServers {
@@ -202,15 +147,8 @@ impl Frame {
         Some(Action::Submit(tab.tab.clone(), entry.url.clone()))
     }
 
-    #[cfg(target_os = "macos")]
-    fn active_reloaded(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|tab| Some(&tab.0) == self.reloaded.as_ref())
-    }
-
     pub fn browser_exit_message(&self) -> Option<&'static str> {
-        self.browser_exit.map(|crashed| {
+        self.tabs.browser_exit().map(|crashed| {
             if crashed {
                 "The browser crashed. Open a new tab to continue."
             } else {
@@ -219,187 +157,15 @@ impl Frame {
         })
     }
 
-    fn tab_mut(&mut self, id: &str) -> Option<&mut FrameTab> {
-        self.tabs.iter_mut().find(|tab| tab.tab.0 == id)
-    }
-
+    #[cfg(test)]
     fn opened(&mut self, tab: Tab) {
-        self.browser_exit = None;
-        if self.tab_mut(&tab.0).is_none() {
-            self.tabs.push(FrameTab {
-                tab: tab.clone(),
-                url: "about:blank".into(),
-                title: String::new(),
-                can_go_back: false,
-                can_go_forward: false,
-                loading: false,
-                held_by_you: false,
-                notes_holder: self.early_holders.remove(&tab.0),
-                agent: self.early_agents.remove(&tab.0),
-                browser_loading: false,
-                navigation_error: None,
-            });
-        }
-        self.active.get_or_insert(tab);
+        self.tabs.opened(tab);
     }
 
-    fn closed(&mut self, id: &str) {
-        self.early_holders.remove(id);
-        self.early_agents.remove(id);
-        if let Some(index) = self.tabs.iter().position(|tab| tab.tab.0 == id) {
-            let removed = self.tabs.remove(index);
-            if self.active.as_ref() == Some(&removed.tab) {
-                self.active = self
-                    .tabs
-                    .get(index)
-                    .or_else(|| self.tabs.last())
-                    .map(|tab| tab.tab.clone());
-            }
-        }
-    }
-
-    fn replace_tabs(&mut self, tabs: Vec<TabSummary>) {
-        // The listing carries every holder and agent.
-        self.early_holders.clear();
-        self.early_agents.clear();
-        if !tabs.is_empty() {
-            self.browser_exit = None;
-        }
-        let previous = std::mem::take(&mut self.tabs);
-        self.tabs = tabs
-            .into_iter()
-            .map(|summary| {
-                let mut tab = FrameTab::from(summary);
-                if let Some(old) = previous.iter().find(|old| old.tab == tab.tab) {
-                    tab.loading = old.loading;
-                    tab.held_by_you = old.held_by_you;
-                    tab.browser_loading = old.browser_loading;
-                    tab.navigation_error.clone_from(&old.navigation_error);
-                }
-                tab
-            })
-            .collect();
-        if self.active().is_none() {
-            self.active = self.tabs.first().map(|tab| tab.tab.clone());
-        }
-    }
-
+    #[cfg(test)]
     fn apply(&mut self, event: &Event) {
-        match event {
-            Event::TabOpened { tab, .. } => self.opened(Tab(tab.clone())),
-            Event::TabClosed { tab } => self.closed(tab),
-            Event::NavigationStarted { tab, .. } => {
-                if self.reloaded.as_ref() == Some(tab) {
-                    self.reloaded = None;
-                }
-                if let Some(tab) = self.tab_mut(tab) {
-                    tab.set_browser_loading(true);
-                }
-            }
-            Event::NavigationCommitted { tab, url } => {
-                if let Some(tab) = self.tab_mut(tab) {
-                    tab.url.clone_from(url);
-                    tab.navigation_error = None;
-                }
-            }
-            Event::LoadState { tab, state } => {
-                if let Some(tab) = self.tab_mut(tab) {
-                    tab.set_browser_loading(*state != LoadState::Complete);
-                }
-            }
-            Event::NavigationFailed { tab, .. } => {
-                if let Some(tab) = self.tab_mut(tab) {
-                    tab.set_browser_loading(false);
-                }
-            }
-            Event::UrlChanged { tab, url } => {
-                if let Some(tab) = self.tab_mut(tab) {
-                    tab.url.clone_from(url);
-                }
-            }
-            Event::TitleChanged { tab, title, .. } => {
-                if let Some(tab) = self.tab_mut(tab) {
-                    tab.title.clone_from(&title.text);
-                }
-            }
-            Event::NotesClaimed { tab: id, holder } => {
-                if let Some(tab) = self.tab_mut(id) {
-                    tab.notes_holder.clone_from(holder);
-                } else if let Some(holder) = holder {
-                    self.early_holders.insert(id.clone(), holder.clone());
-                } else {
-                    self.early_holders.remove(id);
-                }
-            }
-            Event::TabAgent { tab: id, agent } => {
-                if let Some(tab) = self.tab_mut(id) {
-                    tab.agent.clone_from(agent);
-                } else if let Some(agent) = agent {
-                    self.early_agents.insert(id.clone(), agent.clone());
-                } else {
-                    self.early_agents.remove(id);
-                }
-            }
-            Event::BrowserExited { crashed } => {
-                self.early_holders.clear();
-                self.early_agents.clear();
-                self.tabs.clear();
-                self.active = None;
-                self.browser_exit = Some(*crashed);
-            }
-            Event::Notice {
-                notice: Notice::Reloaded { tab, .. },
-            } if self.active.as_ref().is_some_and(|active| active.0 == *tab) => {
-                self.reloaded = Some(tab.clone());
-            }
-            _ => {}
-        }
-    }
-}
-
-enum Navigation {
-    Wake,
-    Submit(String),
-    Back,
-    Forward,
-    Reload,
-}
-
-impl Navigation {
-    async fn run(self, client: &mut Client, tab: &Tab) -> Result<()> {
-        match self {
-            // A read wakes the page without issuing another navigation.
-            Self::Wake => client.snapshot(tab).await.map(|_| ()),
-            Self::Submit(url) => client.navigate(tab, &url).await,
-            Self::Back => client.back(tab).await,
-            Self::Forward => client.forward(tab).await,
-            Self::Reload => client.reload(tab).await,
-        }
-    }
-}
-
-type LoadResult = std::result::Result<(), String>;
-type LoadCompletion = std::result::Result<(Id, LoadResult), JoinError>;
-
-fn finish_load(
-    frame: &mut Frame,
-    handles: &mut HashMap<String, AbortHandle>,
-    result: LoadCompletion,
-) {
-    let (id, error) = match result {
-        Ok((id, result)) => (id, result.err()),
-        Err(error) if error.is_cancelled() => return,
-        Err(error) => (error.id(), Some(format!("Navigation task failed: {error}"))),
-    };
-    let Some((tab, _)) = handles.iter().find(|(_, handle)| handle.id() == id) else {
-        // The tab closed or this load was superseded.
-        return;
-    };
-    let tab = tab.clone();
-    handles.remove(&tab);
-    if let Some(tab) = frame.tab_mut(&tab) {
-        tab.loading = tab.browser_loading;
-        tab.navigation_error = error;
+        self.tabs.apply(event);
+        self.notes.apply_claim_event(event);
     }
 }
 
@@ -411,69 +177,54 @@ pub enum SessionEvent {
     DevServersChanged,
 }
 
-/// The window's request connection, subscription and in-flight navigation.
+/// The window's tabs with this app's notes, tab counts and dev servers.
 /// The GUI renders the frame after dispatching an action or receiving an event.
 pub struct Session {
-    requests: Client,
-    events: Subscription,
-    endpoint: Endpoint,
-    token: String,
-    frame: Frame,
-    loads: JoinSet<LoadResult>,
-    load_handles: HashMap<String, AbortHandle>,
+    tabs: TabSession,
+    notes: NotesFrame,
+    usage: Option<Usage>,
+    dev_servers: DevServers,
     markers: notes::MarkerSync,
     captures: notes::CaptureFetch,
     dev_server_scan: JoinSet<Result<Vec<DevServerProject>>>,
-    #[cfg(target_os = "macos")]
-    host: Option<std::sync::Arc<clast_browser_view::AppKitHost>>,
 }
 
 impl Session {
     /// Connects as the person ([`Endpoint::person_token`]).
     pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
-        let token = endpoint.person_token().await?;
-        let events = subscribe(endpoint, &token).await?;
-        let mut requests = Client::connect(&endpoint.socket, &token).await?;
-        let mut frame = Frame::default();
-        let tabs = match requests.list_tabs().await {
-            Err(error) if error.code() == Some(ErrorCode::BrowserCrashed) => {
-                // A crash before subscription may only be reported by this receipt.
-                frame.apply(&Event::BrowserExited { crashed: true });
-                requests.list_tabs().await?
-            }
-            result => result?,
-        };
-        frame.replace_tabs(tabs);
-        frame.usage = Some(requests.usage().await?);
+        let (mut tabs, listing) = TabSession::connect(endpoint).await?;
+        let usage = tabs.requests().usage().await?;
+        let mut notes = NotesFrame::default();
+        notes.list_claims(&listing);
         let mut session = Self {
-            requests,
-            events,
-            endpoint: endpoint.clone(),
-            token,
-            frame,
-            loads: JoinSet::new(),
-            load_handles: HashMap::new(),
+            tabs,
+            notes,
+            usage: Some(usage),
+            dev_servers: DevServers::default(),
             markers: notes::MarkerSync::new(),
             captures: notes::CaptureFetch::new(),
             dev_server_scan: JoinSet::new(),
-            #[cfg(target_os = "macos")]
-            host: None,
         };
-        if session.frame.shows_new_tab() {
+        if session.tabs().shows_new_tab() {
             session.refresh_dev_servers();
         }
         session.refresh_notes().await;
         Ok(session)
     }
 
-    pub fn frame(&self) -> &Frame {
-        &self.frame
+    /// The open tabs, without the copy [`Self::frame`] makes.
+    pub fn tabs(&self) -> &Tabs {
+        self.tabs.tabs()
     }
 
-    /// The window's host connection, for a call that must not wait behind
-    /// this session's queued actions.
-    pub fn host_access(&self) -> (std::path::PathBuf, String) {
-        (self.endpoint.socket.clone(), self.token.clone())
+    /// Everything the window draws, as it is now.
+    pub fn frame(&self) -> Frame {
+        Frame {
+            tabs: self.tabs().clone(),
+            notes: self.notes.clone(),
+            usage: self.usage.clone(),
+            dev_servers: self.dev_servers.clone(),
+        }
     }
 
     pub async fn act(&mut self, action: Action) -> std::result::Result<(), ActionError> {
@@ -482,83 +233,28 @@ impl Session {
             Action::Open | Action::OpenUrl(_) | Action::Select(_) | Action::Close(_)
         );
         match action {
-            Action::Open | Action::OpenUrl(_) => {
-                let load = match &action {
-                    Action::OpenUrl(address) => Some(navigation_url(address)?),
-                    _ => None,
-                };
-                let tab = match self.requests.open_tab(None).await {
-                    // The first call after a crash can be the workspace's
-                    // crash receipt. The service accepts a new tab after it.
-                    Err(error) if error.code() == Some(ErrorCode::BrowserCrashed) => {
-                        self.requests.open_tab(None).await?
-                    }
-                    result => result?,
-                };
-                self.frame.opened(tab.clone());
-                self.frame.active = Some(tab.clone());
-                match load {
-                    Some(url) => self.start_load(tab, Navigation::Submit(url)).await?,
-                    None => self.refresh_dev_servers(),
-                }
+            Action::Open => {
+                self.tabs.open(None).await?;
+                self.refresh_dev_servers();
             }
+            Action::OpenUrl(address) => self.tabs.open(Some(navigation_url(&address)?)).await?,
             Action::Select(tab) => {
-                // Selection is local to the window. Confirm the tab still
-                // exists on the service; metadata continues to come from events.
-                self.refresh_history(&tab).await?;
-                self.frame.reloaded = None;
-                self.frame.active = Some(tab);
-                if self.frame.shows_new_tab() && self.frame.dev_servers == DevServers::Loading {
-                    self.refresh_dev_servers();
-                }
+                self.tabs.select(tab).await?;
+                self.discover_dev_servers();
             }
-            Action::Wake(tab) => {
-                // `loading` clears on load events while the load task still
-                // runs, so the handle map decides whether a load is in flight.
-                if self.frame.active.as_ref() == Some(&tab)
-                    && self.frame.active().is_some_and(|tab| !tab.loading)
-                    && !self.load_handles.contains_key(&tab.0)
-                {
-                    self.start_load(tab, Navigation::Wake).await?;
-                }
-            }
-            Action::Close(tab) => {
-                #[cfg(target_os = "macos")]
-                if self.host.is_some()
-                    && self
-                        .frame
-                        .tab_mut(&tab.0)
-                        .is_some_and(|tab| tab.held_by_you)
-                {
-                    // The host queues Close behind local navigation.
-                    self.cancel_load(&tab.0);
-                }
-                self.requests.close_tab(&tab).await?;
-                self.cancel_load(&tab.0);
-            }
+            Action::Wake(tab) => self.tabs.wake(tab).await?,
+            Action::Close(tab) => self.tabs.close(&tab).await?,
             Action::Submit(tab, address) => {
-                self.start_load(tab, Navigation::Submit(navigation_url(&address)?))
+                self.tabs
+                    .load(tab, Load::Address(navigation_url(&address)?))
                     .await?;
             }
-            Action::Back(tab) => self.start_load(tab, Navigation::Back).await?,
-            Action::Forward(tab) => self.start_load(tab, Navigation::Forward).await?,
-            Action::Reload(tab) => self.start_load(tab, Navigation::Reload).await?,
-            Action::Stop(tab) => self.stop_load(&tab).await?,
-            Action::TakeControl(tab) => {
-                self.requests.browser().take_over(&tab).await?;
-                if let Some(tab) = self.frame.tab_mut(&tab.0) {
-                    tab.held_by_you = true;
-                }
-            }
-            Action::HandBack(tab) => {
-                if self.load_handles.contains_key(&tab.0) {
-                    self.stop_load(&tab).await?;
-                }
-                self.requests.browser().hand_back(&tab).await?;
-                if let Some(tab) = self.frame.tab_mut(&tab.0) {
-                    tab.held_by_you = false;
-                }
-            }
+            Action::Back(tab) => self.tabs.load(tab, Load::Back).await?,
+            Action::Forward(tab) => self.tabs.load(tab, Load::Forward).await?,
+            Action::Reload(tab) => self.tabs.load(tab, Load::Reload).await?,
+            Action::Stop(tab) => self.tabs.stop(&tab).await?,
+            Action::TakeControl(tab) => self.tabs.take_control(&tab).await?,
+            Action::HandBack(tab) => self.tabs.hand_back(&tab).await?,
             Action::Notes(action) => self.act_on_notes(action).await?,
         }
         if active_may_change {
@@ -570,16 +266,24 @@ impl Session {
         Ok(())
     }
 
+    /// Scans for the new-tab page once it shows and no scan has finished.
+    fn discover_dev_servers(&mut self) {
+        if self.tabs().shows_new_tab() && self.dev_servers == DevServers::Loading {
+            self.refresh_dev_servers();
+        }
+    }
+
     fn refresh_dev_servers(&mut self) {
-        if !matches!(self.requests.role(), Role::Host { .. }) || !self.dev_server_scan.is_empty() {
+        if !matches!(self.tabs.requests().role(), Role::Host { .. })
+            || !self.dev_server_scan.is_empty()
+        {
             return;
         }
         // Keep usable results on screen while the next scan runs.
-        if !matches!(self.frame.dev_servers, DevServers::Available(_)) {
-            self.frame.dev_servers = DevServers::Loading;
+        if !matches!(self.dev_servers, DevServers::Available(_)) {
+            self.dev_servers = DevServers::Loading;
         }
-        let socket = self.endpoint.socket.clone();
-        let token = self.token.clone();
+        let (socket, token) = self.tabs.access();
         self.dev_server_scan.spawn(async move {
             Client::connect(socket, &token)
                 .await?
@@ -600,115 +304,7 @@ impl Session {
     /// sleeps or wakes. The window calls it after publishing the change, so
     /// the extra request never delays the chrome.
     pub async fn refresh_usage(&mut self) -> Result<()> {
-        self.frame.usage = Some(self.requests.usage().await?);
-        Ok(())
-    }
-
-    async fn start_load(&mut self, tab: Tab, navigation: Navigation) -> Result<()> {
-        let Some(frame_tab) = self.frame.tab_mut(&tab.0) else {
-            return Ok(());
-        };
-        let held = frame_tab.held_by_you && !matches!(navigation, Navigation::Wake);
-        #[cfg(target_os = "macos")]
-        let local = self.host.clone().filter(|_| held);
-        #[cfg(target_os = "macos")]
-        let can_navigate_locally = local.is_some();
-        #[cfg(not(target_os = "macos"))]
-        let can_navigate_locally = false;
-        if held && !can_navigate_locally {
-            // Only this connection may mutate the leased tab, and it can
-            // serve Stop only after an SDK navigation returns.
-            frame_tab.navigation_error =
-                Some("Hand back control to navigate this tab without a native view.".into());
-            return Ok(());
-        }
-        // Some hosted engines support Navigate without the History capability
-        // required by Stop. Let their navigation request decide what can run.
-        if !matches!(navigation, Navigation::Wake) {
-            match self.stop_load(&tab).await {
-                Err(error) if error.code() == Some(ErrorCode::Unsupported) => {}
-                result => result?,
-            }
-        }
-        let Some(frame_tab) = self.frame.tab_mut(&tab.0) else {
-            return Ok(());
-        };
-        frame_tab.loading = true;
-        frame_tab.navigation_error = None;
-        let socket = self.endpoint.socket.clone();
-        let token = self.token.clone();
-        let id = tab.0.clone();
-        let handle = self.loads.spawn(async move {
-            #[cfg(target_os = "macos")]
-            if let Some(host) = local {
-                use clast_browser_view::ViewNavigation;
-
-                let action = match navigation {
-                    Navigation::Submit(url) => ViewNavigation::Address(url),
-                    Navigation::Back => ViewNavigation::Back,
-                    Navigation::Forward => ViewNavigation::Forward,
-                    Navigation::Reload => ViewNavigation::Reload,
-                    Navigation::Wake => unreachable!(),
-                };
-                // Keep the lease connection available for Stop while WebKit loads.
-                if host.last_look(&tab).is_some() {
-                    let mut client = Client::connect(&socket, &token)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    client.snapshot(&tab).await.map_err(|e| e.to_string())?;
-                }
-                return host
-                    .navigate_view(&tab, action)
-                    .await
-                    .map_err(|e| e.to_string());
-            }
-            // A Client serves one request at a time. Keep the frame's
-            // request connection free for tab controls and event handling.
-            let mut client = Client::connect(&socket, &token)
-                .await
-                .map_err(|e| e.to_string())?;
-            navigation
-                .run(&mut client, &tab)
-                .await
-                .map_err(|e| e.to_string())
-        });
-        self.load_handles.insert(id, handle);
-        Ok(())
-    }
-
-    fn cancel_load(&mut self, tab: &str) -> Option<Id> {
-        let handle = self.load_handles.remove(tab)?;
-        handle.abort();
-        Some(handle.id())
-    }
-
-    async fn stop_load(&mut self, tab: &Tab) -> Result<()> {
-        if let Some(id) = self.cancel_load(&tab.0) {
-            // Let the cancelled task close its socket before sending Stop
-            // on the window's separate request connection.
-            while let Some(completed) = self.loads.join_next_with_id().await {
-                if completed.as_ref().map_or_else(JoinError::id, |(id, _)| *id) == id {
-                    break;
-                }
-                finish_load(&mut self.frame, &mut self.load_handles, completed);
-            }
-            if let Some(tab) = self.frame.tab_mut(&tab.0) {
-                tab.loading = tab.browser_loading;
-            }
-        }
-        // A peer may be navigating even if its start event hasn't arrived.
-        match self.requests.stop(tab).await {
-            // A peer may have closed the tab before its TabClosed event arrived.
-            Err(error)
-                if matches!(
-                    error.code(),
-                    Some(ErrorCode::UnknownTab | ErrorCode::TabClosed)
-                ) => {}
-            result => result?,
-        }
-        if let Some(tab) = self.frame.tab_mut(&tab.0) {
-            tab.set_browser_loading(false);
-        }
+        self.usage = Some(self.tabs.requests().usage().await?);
         Ok(())
     }
 
@@ -717,14 +313,13 @@ impl Session {
     pub async fn recv(&mut self) -> Result<SessionEvent> {
         loop {
             tokio::select! {
-                event = self.events.next() => return event?
-                    .map(SessionEvent::Browser)
-                    .ok_or_else(|| Error::Protocol(watched_input::SERVICE_STOPPED.into())),
-                completed = self.loads.join_next_with_id(), if !self.loads.is_empty() => {
-                    finish_load(&mut self.frame, &mut self.load_handles, completed.expect("nonempty navigation set"));
-                    self.start_markers();
-                    return Ok(SessionEvent::NavigationFinished);
-                }
+                event = self.tabs.recv() => match event? {
+                    TabEvent::Browser(event) => return Ok(SessionEvent::Browser(event)),
+                    TabEvent::LoadFinished => {
+                        self.start_markers();
+                        return Ok(SessionEvent::NavigationFinished);
+                    }
+                },
                 () = tokio::time::sleep_until(self.markers.retry_at().unwrap_or_else(tokio::time::Instant::now)),
                     if self.markers.retry_at().is_some() => {
                     self.markers.retry_due();
@@ -742,7 +337,7 @@ impl Session {
                     return Ok(SessionEvent::NoteImagesChanged);
                 }
                 completed = self.dev_server_scan.join_next(), if !self.dev_server_scan.is_empty() => {
-                    self.frame.dev_servers = match completed {
+                    self.dev_servers = match completed {
                         Some(Ok(Ok(projects))) => DevServers::Available(projects),
                         _ => DevServers::Unavailable,
                     };
@@ -752,54 +347,21 @@ impl Session {
         }
     }
 
-    /// Apply a received event. History flags are read in response to
-    /// history-changing events since those events do not carry the flags.
+    /// Apply a received event.
     pub async fn apply_event(&mut self, event: &Event) -> Result<()> {
-        let cancel = self.frame.notes.apply_picker_event(event);
+        let cancel = self.notes.apply_picker_event(event);
         if let Event::Picked { tab, .. } | Event::PickCancelled { tab } = event {
             self.rearm_annotation(&Tab(tab.clone())).await?;
         }
-        self.frame.apply(event);
-        match event {
-            Event::Lagged { .. } => {
-                self.events = subscribe(&self.endpoint, &self.token).await?;
-                self.frame.replace_tabs(self.requests.list_tabs().await?);
-                self.load_handles.retain(|id, handle| {
-                    let exists = self.frame.tabs().iter().any(|tab| &tab.tab.0 == id);
-                    if !exists {
-                        handle.abort();
-                    }
-                    exists
-                });
-            }
-            Event::TabClosed { tab } => {
-                self.cancel_load(tab);
-            }
-            Event::BrowserExited { .. } => {
-                self.loads.abort_all();
-                self.load_handles.clear();
-            }
-            Event::NavigationCommitted { tab, .. }
-            | Event::UrlChanged { tab, .. }
-            | Event::LoadState {
-                tab,
-                state: LoadState::Complete,
-            } => {
-                if let Err(error) = self.refresh_history(&Tab(tab.clone())).await
-                    && !matches!(error, Error::Service(_))
-                {
-                    return Err(error);
-                }
-            }
-            _ => {}
+        self.notes.apply_claim_event(event);
+        if let Some(listing) = self.tabs.apply(event).await? {
+            self.notes.list_claims(&listing);
         }
         // An agent's open_tab, or a close that leaves a blank tab active,
         // shows the new-tab page without any shell action.
-        if self.frame.shows_new_tab() && self.frame.dev_servers == DevServers::Loading {
-            self.refresh_dev_servers();
-        }
+        self.discover_dev_servers();
         for tab in cancel {
-            let _ = self.requests.pick_cancel(&tab).await;
+            let _ = self.tabs.requests().pick_cancel(&tab).await;
         }
         match event {
             Event::NoteChanged {
@@ -807,7 +369,7 @@ impl Session {
                 status: clast_browser_sdk::NoteStatus::Answered,
                 ..
             } => {
-                self.frame.notes.invalidate_capture(note);
+                self.notes.invalidate_capture(note);
                 self.refresh_notes().await;
             }
             Event::Lagged { .. } | Event::BrowserExited { .. } => {
@@ -816,7 +378,7 @@ impl Session {
             }
             Event::NoteChanged { .. } | Event::NoteLocked { .. } => self.refresh_notes().await,
             Event::TabClosed { tab } => {
-                self.frame.notes.closed(tab);
+                self.notes.closed(tab);
                 self.markers.set_asleep(&Tab(tab.clone()), false);
                 self.schedule_markers();
             }
@@ -832,10 +394,9 @@ impl Session {
                 tab,
                 state: LoadState::Complete,
             } if self
-                .frame
-                .active
-                .as_ref()
-                .is_some_and(|active| active.0 == *tab) =>
+                .tabs()
+                .active()
+                .is_some_and(|active| active.tab.0 == *tab) =>
             {
                 self.schedule_markers();
             }
@@ -848,33 +409,23 @@ impl Session {
 
     /// Shows a tab the frame knows, with no service round trip, so an
     /// agent's `select_tab` commits right where its deadline was checked.
-    /// History flags come from later events. False when the tab is gone.
+    /// False when the tab is gone.
     #[cfg(target_os = "macos")]
     pub(crate) fn select_now(&mut self, tab: &Tab) -> bool {
-        if self.frame.tab_mut(&tab.0).is_none() {
-            return false;
+        let selected = self.tabs.select_now(tab);
+        if selected {
+            self.schedule_markers();
         }
-        self.frame.reloaded = None;
-        self.frame.active = Some(tab.clone());
-        self.schedule_markers();
-        true
+        selected
     }
 
-    async fn refresh_history(&mut self, id: &Tab) -> Result<()> {
-        let info = self.requests.tab_info(id).await?;
-        if let Some(tab) = self.frame.tab_mut(&id.0) {
-            tab.can_go_back = info.can_go_back;
-            tab.can_go_forward = info.can_go_forward;
-        }
+    /// See [`TabSession::relist`].
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn relist(&mut self) -> Result<()> {
+        let listing = self.tabs.relist().await?;
+        self.notes.list_claims(&listing);
         Ok(())
     }
-}
-
-async fn subscribe(endpoint: &Endpoint, token: &str) -> Result<Subscription> {
-    Client::connect(&endpoint.socket, token)
-        .await?
-        .subscribe()
-        .await
 }
 
 /// The sidebar footer's summary of [`Client::usage`].
@@ -925,11 +476,15 @@ pub fn shares_tab(grants: &[clast_browser_sdk::GrantEntry], tab: &Tab) -> bool {
 }
 
 /// Whether an agent of `grants` would get a note sent on the window's tab
-/// `row`: one connected to the window, or the one that holds the tab, which
-/// may connect only for each command.
-pub fn reads_notes(grants: &[clast_browser_sdk::GrantEntry], row: &FrameTab) -> bool {
+/// `row`: the `holder` of its notes, one connected to the window, or the one
+/// that holds the tab, which may connect only for each command.
+pub fn reads_notes(
+    grants: &[clast_browser_sdk::GrantEntry],
+    row: &TabRow,
+    holder: Option<&str>,
+) -> bool {
     let acts = |grant: &str| row.agent.as_ref().is_some_and(|agent| agent.grant == grant);
-    row.notes_holder.is_some()
+    holder.is_some()
         || shares_tab(grants, &row.tab)
         || grants.iter().filter(|grant| !grant.own_space).any(|grant| {
             grant.connected
@@ -1024,127 +579,11 @@ pub fn save_interface_size(state_dir: &Path, percent: u32) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::{
-        Event, Frame, HashMap, INTERFACE_SIZES, JoinSet, LoadState, SHARE_COPIED, SHARE_WARNING,
-        Tab, TabAgent, Usage, finish_load, interface_size, navigation_url, reads_notes,
-        save_interface_size, save_share_warned, save_sidebar_collapsed, save_sidebar_width,
-        share_notice, share_text, share_warned, shares_tab, sidebar_collapsed, sidebar_width,
-        usage_label,
+        Event, Frame, INTERFACE_SIZES, SHARE_COPIED, SHARE_WARNING, Tab, TabRow, Usage,
+        interface_size, navigation_url, reads_notes, save_interface_size, save_share_warned,
+        save_sidebar_collapsed, save_sidebar_width, share_notice, share_text, share_warned,
+        shares_tab, sidebar_collapsed, sidebar_width, usage_label,
     };
-
-    #[test]
-    fn browser_loading_events_update_only_their_tab() {
-        let mut frame = Frame::default();
-        let active = Tab("active".into());
-        let background = Tab("background".into());
-        frame.opened(active);
-        frame.opened(background.clone());
-
-        for (state, loading) in [
-            (LoadState::Loading, true),
-            (LoadState::Interactive, true),
-            (LoadState::Complete, false),
-        ] {
-            frame.apply(&Event::LoadState {
-                tab: background.0.clone(),
-                state,
-            });
-            assert_eq!(frame.tabs()[1].loading, loading, "{state:?}");
-            assert!(!frame.active().unwrap().loading);
-        }
-
-        let url = "https://example.com/".to_owned();
-        frame.apply(&Event::NavigationStarted {
-            tab: background.0.clone(),
-            url: url.clone(),
-        });
-        assert!(frame.tabs()[1].loading);
-        frame.apply(&Event::NavigationFailed {
-            tab: background.0,
-            url,
-        });
-        assert!(!frame.tabs()[1].loading);
-        assert!(frame.tabs()[1].navigation_error.is_none());
-    }
-
-    #[tokio::test]
-    async fn panicked_load_only_fails_its_own_tab() {
-        let mut frame = Frame::default();
-        for id in ["healthy", "panicked"] {
-            frame.opened(Tab(id.into()));
-            frame.tab_mut(id).unwrap().loading = true;
-        }
-        let mut tasks = JoinSet::new();
-        let healthy = tasks.spawn(std::future::pending());
-        let panicked = tasks.spawn(async { panic!("injected navigation panic") });
-        let mut handles =
-            HashMap::from([("healthy".into(), healthy), ("panicked".into(), panicked)]);
-
-        finish_load(
-            &mut frame,
-            &mut handles,
-            tasks.join_next_with_id().await.unwrap(),
-        );
-
-        assert!(frame.active().unwrap().loading);
-        assert!(frame.active().unwrap().navigation_error.is_none());
-        assert_eq!(handles.len(), 1);
-        let failed = frame.tab_mut("panicked").unwrap();
-        assert!(!failed.loading);
-        assert!(
-            failed
-                .navigation_error
-                .as_deref()
-                .unwrap()
-                .contains("injected navigation panic")
-        );
-    }
-
-    #[test]
-    fn a_joined_agents_mark_follows_its_tab() {
-        let event = |tab: &str, grant: Option<&str>| Event::TabAgent {
-            tab: tab.into(),
-            agent: grant.map(|grant| TabAgent {
-                grant: grant.into(),
-                name: "Claude Code".into(),
-                mark: clast_browser_sdk::AgentMark {
-                    color: 1,
-                    glyph: "CC".into(),
-                },
-            }),
-        };
-        let grant = |frame: &Frame, tab: usize| {
-            let agent = frame.tabs()[tab].agent.as_ref();
-            agent.map(|agent| agent.grant.clone())
-        };
-        let opened = |tab: &str| Event::TabOpened {
-            tab: tab.into(),
-            identity: None,
-        };
-        let mut frame = Frame::default();
-        frame.apply(&opened("yours"));
-        // The mark of a tab's opener can arrive before its `tab_opened`.
-        frame.apply(&event("agents", Some("g1")));
-        assert_eq!(frame.tabs().len(), 1, "a mark never opens a tab");
-        frame.apply(&opened("agents"));
-        assert_eq!(grant(&frame, 0), None);
-        assert_eq!(grant(&frame, 1).as_deref(), Some("g1"));
-        frame.apply(&event("agents", Some("g2")));
-        assert_eq!(grant(&frame, 1).as_deref(), Some("g2"));
-        frame.apply(&event("agents", None));
-        assert_eq!(grant(&frame, 1), None);
-        // One whose grant ends, or whose tab closes, before the open.
-        for end in [
-            event("gone", None),
-            Event::TabClosed { tab: "gone".into() },
-            Event::BrowserExited { crashed: false },
-        ] {
-            frame.apply(&event("gone", Some("g1")));
-            frame.apply(&end);
-            frame.apply(&opened("gone"));
-            assert_eq!(frame.tabs().last().unwrap().agent, None, "{end:?}");
-            frame.apply(&Event::TabClosed { tab: "gone".into() });
-        }
-    }
 
     #[test]
     fn notes_claims_follow_their_tab() {
@@ -1156,11 +595,15 @@ mod tests {
             tab: "claimed".into(),
             holder: holder.map(Into::into),
         };
+        let holder = |frame: &Frame, tab: usize| {
+            let holder = frame.notes().holder(&frame.tabs()[tab].tab);
+            holder.map(str::to_owned)
+        };
         frame.apply(&claim(Some("Claude Code")));
-        assert_eq!(frame.tabs()[0].notes_holder.as_deref(), Some("Claude Code"));
-        assert_eq!(frame.tabs()[1].notes_holder, None);
+        assert_eq!(holder(&frame, 0).as_deref(), Some("Claude Code"));
+        assert_eq!(holder(&frame, 1), None);
         frame.apply(&claim(None));
-        assert_eq!(frame.tabs()[0].notes_holder, None);
+        assert_eq!(holder(&frame, 0), None);
         // A claim can arrive before its tab's `tab_opened` (Codex on #839).
         frame.apply(&Event::NotesClaimed {
             tab: "early".into(),
@@ -1171,7 +614,7 @@ mod tests {
             tab: "early".into(),
             identity: None,
         });
-        assert_eq!(frame.tabs()[2].notes_holder.as_deref(), Some("agent"));
+        assert_eq!(holder(&frame, 2).as_deref(), Some("agent"));
         // One that ends, or whose tab closes, before the open is dropped.
         for end in [
             Event::NotesClaimed {
@@ -1189,51 +632,9 @@ mod tests {
                 tab: "gone".into(),
                 identity: None,
             });
-            assert_eq!(frame.tabs()[3].notes_holder, None, "{end:?}");
+            assert_eq!(holder(&frame, 3), None, "{end:?}");
             frame.apply(&Event::TabClosed { tab: "gone".into() });
         }
-    }
-
-    #[test]
-    fn navigation_commit_clears_only_its_tabs_error() {
-        let mut frame = Frame::default();
-        for id in ["active", "background"] {
-            frame.opened(Tab(id.into()));
-            frame.tab_mut(id).unwrap().navigation_error = Some("Earlier failure".into());
-        }
-
-        frame.apply(&Event::NavigationCommitted {
-            tab: "background".into(),
-            url: "https://example.com/".into(),
-        });
-
-        assert_eq!(
-            frame.active().unwrap().navigation_error.as_deref(),
-            Some("Earlier failure")
-        );
-        let background = frame.tab_mut("background").unwrap();
-        assert_eq!(background.url, "https://example.com/");
-        assert!(background.navigation_error.is_none());
-    }
-
-    #[test]
-    fn navigation_commit_does_not_imply_a_load_is_in_progress() {
-        let mut frame = Frame::default();
-        let tab = Tab("hosted".into());
-        frame.opened(tab.clone());
-        let commit = Event::NavigationCommitted {
-            tab: tab.0.clone(),
-            url: "https://example.com/".into(),
-        };
-
-        frame.apply(&commit);
-        assert!(!frame.active().unwrap().loading);
-        frame.apply(&Event::NavigationStarted {
-            tab: tab.0,
-            url: "https://example.com/next".into(),
-        });
-        frame.apply(&commit);
-        assert!(frame.active().unwrap().loading);
     }
 
     #[test]
@@ -1332,15 +733,9 @@ mod tests {
 
     #[test]
     fn only_an_agent_that_gets_a_sent_note_counts() {
-        use clast_browser_sdk::{AgentMark, GrantEntry, JoinRole};
-        let mut frame = Frame::default();
-        frame.apply(&Event::TabOpened {
-            tab: "t1".into(),
-            identity: None,
-        });
-        let row = |holder: Option<&str>, agent: Option<&str>| {
-            let mut row = frame.tabs()[0].clone();
-            row.notes_holder = holder.map(str::to_owned);
+        use clast_browser_sdk::{AgentMark, GrantEntry, JoinRole, TabAgent};
+        let row = |agent: Option<&str>| {
+            let mut row = TabRow::new(Tab("t1".into()));
             row.agent = agent.map(|grant| TabAgent {
                 grant: grant.into(),
                 name: "agent".into(),
@@ -1368,10 +763,10 @@ mod tests {
             connected,
             ..joined.clone()
         };
-        let plain = row(None, None);
-        assert!(!reads_notes(&[], &plain));
-        assert!(reads_notes(&[], &row(Some("agent"), None)));
-        assert!(reads_notes(std::slice::from_ref(&joined), &plain));
+        let plain = row(None);
+        assert!(!reads_notes(&[], &plain, None));
+        assert!(reads_notes(&[], &plain, Some("agent")));
+        assert!(reads_notes(std::slice::from_ref(&joined), &plain, None));
         // The approval outlives the agent, and a space has its own tabs.
         for other in [
             GrantEntry {
@@ -1387,14 +782,15 @@ mod tests {
                 ..joined.clone()
             },
         ] {
-            assert!(!reads_notes(&[other], &plain));
+            assert!(!reads_notes(&[other], &plain, None));
         }
         // The CLI holds a shared tab without a connection between commands.
-        assert!(reads_notes(&[tab_grant("t1", false)], &plain));
-        assert!(!reads_notes(&[tab_grant("t2", true)], &plain));
+        assert!(reads_notes(&[tab_grant("t1", false)], &plain, None));
+        assert!(!reads_notes(&[tab_grant("t2", true)], &plain, None));
         assert!(reads_notes(
             &[tab_grant("t2", true)],
-            &row(None, Some("g1"))
+            &row(Some("g1")),
+            None
         ));
     }
 
