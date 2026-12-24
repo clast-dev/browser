@@ -46,17 +46,26 @@ To uninstall, quit the app and run `brew uninstall --cask local/clast/clast-brow
 
 ### Linux prerequisites
 
-All three Linux methods require x86_64 and glibc 2.39 or newer. The Bash
-installer and npm packer use GNU coreutils and tar.
+All three Linux methods require x86_64 and glibc 2.34 or newer. Older
+nightlies need glibc 2.35, and the Bash installer says so. It and the npm
+packer use GNU coreutils and tar.
 
 The service downloads its own Chromium but uses the system's libraries. A
-desktop usually has them. On a server, install them first. For Ubuntu 24.04:
+desktop usually has them. On a server, install them first. For Ubuntu 24.04
+(on Ubuntu 22.04 and Debian 12, leave out each `t64`):
 
 ```sh
 sudo apt-get update
 sudo apt-get install --no-install-recommends libasound2t64 libatk1.0-0t64 \
   libatk-bridge2.0-0t64 libatspi2.0-0t64 libgbm1 libnss3 libxcomposite1 \
-  libxdamage1 libxfixes3 libxrandr2
+  libxdamage1 libxfixes3 libxkbcommon0 libxrandr2
+```
+
+For RHEL 9 and its rebuilds:
+
+```sh
+sudo dnf install alsa-lib atk at-spi2-atk at-spi2-core libXcomposite \
+  libXdamage libXfixes libXrandr libxkbcommon mesa-libgbm nss
 ```
 
 Ubuntu 24.04 also blocks the user namespaces that Chromium's sandbox needs.
@@ -200,9 +209,10 @@ extended attributes, and with them the signature of the shell script
 `codesign --verify`. A Mach-O login launcher would remove that limit.
 
 Both download their pinned browser engine on first start; no engine ships in
-an asset. The Linux binaries link the glibc of the Ubuntu 24.04 runner (2.39),
-which the run's summary names. Linux arm64 and a standalone macOS CLI are not built
-yet: neither has a native test run behind it.
+an asset. The Linux binaries are built in an AlmaLinux 9 container, so they run
+on glibc 2.34 and newer; `scripts/release-package.sh` checks that. Linux arm64
+and a standalone macOS CLI are not built yet: neither has a native test run
+behind it.
 
 ## Channels
 
@@ -310,6 +320,10 @@ Run the packaging locally the same way:
 scripts/release-package.sh macos 0.1.0-local dist   # on an Apple silicon Mac
 scripts/release-package.sh linux 0.1.0-local dist   # on x86_64 Linux
 ```
+
+On a Linux with a newer glibc than 2.34 the script builds and then fails its
+glibc check. Run it in the container that the `linux` job in
+`.github/workflows/release.yml` names, after that job's `dnf install`.
 
 ## Signing secrets (release channel)
 

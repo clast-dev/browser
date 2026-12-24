@@ -53,8 +53,8 @@ case $mode in
   --brew-cask) asset=Clast-Browser-$version-macos-arm64.zip ;;
   ''|--npm-pack|--brew-formula)
     [[ $(uname -sm) == 'Linux x86_64' ]] || fail "requires x86_64 Linux"
-    libc=$(getconf GNU_LIBC_VERSION) || fail "requires glibc 2.39 or newer"
-    [[ $(printf '%s\n' 'glibc 2.39' "$libc" | sort -V | head -1) == 'glibc 2.39' ]] || fail "requires glibc 2.39 or newer"
+    libc=$(getconf GNU_LIBC_VERSION) || fail "requires glibc 2.34 or newer"
+    [[ $(printf '%s\n' 'glibc 2.34' "$libc" | sort -V | head -1) == 'glibc 2.34' ]] || fail "requires glibc 2.34 or newer"
     asset=clast-browser-$version-linux-x86_64.tar.gz
     ;;
   *) fail "$usage" ;;
@@ -130,7 +130,7 @@ for file in "${files[@]}"; do
   [[ -f $file && -s $file && ! -L $file ]] || fail "invalid or missing $file"
 done
 # An alpha or release also names its commit, as in 0.1.0-alpha.1+1a4e7b2.
-built=$(./clast-browser --version)
+built=$(./clast-browser --version) || fail "$tag does not run here; older nightlies need glibc 2.35"
 [[ ${built%%+*} == "$version" ]] || fail "unexpected build"
 # Archives from before the Linux window hold only the command.
 window=
