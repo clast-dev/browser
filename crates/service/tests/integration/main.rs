@@ -5,6 +5,7 @@
 //! one without a line.
 
 mod admission;
+mod browser_app;
 mod deprecated;
 mod drive;
 mod fake_engine;

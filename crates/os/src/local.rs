@@ -25,6 +25,11 @@ mod system {
         Ok(listener)
     }
 
+    /// Whether both paths name one connection.
+    pub fn same(a: &Path, b: &Path) -> bool {
+        a == b
+    }
+
     /// Whether something listens at `path`.
     pub fn answers(path: &Path) -> bool {
         std::os::unix::net::UnixStream::connect(path).is_ok()
@@ -78,6 +83,11 @@ mod system {
         let hash = Sha256::digest(path.as_bytes());
         let hash: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
         Ok(format!(r"\\.\pipe\clast-browser-{hash}").into())
+    }
+
+    /// Whether both paths name one connection.
+    pub fn same(a: &Path, b: &Path) -> bool {
+        matches!((pipe_name(a), pipe_name(b)), (Ok(a), Ok(b)) if a == b)
     }
 
     #[cfg(test)]
@@ -243,7 +253,7 @@ mod system {
     }
 }
 
-pub use system::{Listener, ReadHalf, Stream, WriteHalf, answers, listen, peer_pid};
+pub use system::{Listener, ReadHalf, Stream, WriteHalf, answers, listen, peer_pid, same};
 
 #[cfg(test)]
 mod tests {

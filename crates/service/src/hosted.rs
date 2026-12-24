@@ -45,6 +45,9 @@ macro_rules! forward {
     };
 }
 
+// Clippy names a method that is missing here. It would compile and run the
+// trait's default, never the engine's own.
+#[deny(clippy::missing_trait_methods)]
 impl<C: Context> Context for Ctx<C> {
     fn observe_tabs(&self, observer: TabObserver) {
         match self {

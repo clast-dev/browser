@@ -2,6 +2,7 @@
 //! and settings, letting agents, features and apps in, and watching or
 //! driving their tabs.
 
+use crate::host::BrowserApp;
 use crate::{
     Client, DevServerProject, DriveInput, Error, ErrorBody, ErrorCode, GrantEntry, HistoryEntry,
     JoinGrant, JoinRole, JoinScope, Op, Popup, ProfileHost, Reply, Result, Screenshot, SessionInfo,
@@ -183,6 +184,22 @@ impl Browser<'_> {
             Reply::Settings { settings } => Ok(settings),
             other => Err(unexpected(other)),
         }
+    }
+
+    /// Owner only: the app registered as the visible browser; `None` when it
+    /// is Clast Browser.
+    pub async fn app(self) -> Result<Option<BrowserApp>> {
+        match self.0.request(Op::GetBrowserApp).await? {
+            Reply::BrowserApp { app } => Ok(app),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Owner only: registers `app` as the visible browser, or Clast Browser
+    /// again with `None` ([`crate::host`], "Be the visible browser"). Only
+    /// do this when the person chose it, for example with a button.
+    pub async fn set_app(self, app: Option<BrowserApp>) -> Result<()> {
+        self.0.done(Op::SetBrowserApp { app }).await
     }
 
     /// Owner only: every workspace.

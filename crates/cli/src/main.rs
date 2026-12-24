@@ -172,6 +172,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clast_browser_sdk::describe_compared;
+use clast_browser_sdk::host::BrowserApp;
 use clast_browser_sdk::{
     Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, JoinRole,
     MediaFeatures, Origin, Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit,
@@ -248,6 +249,9 @@ const USAGE: &str = concat!(
     "config set KEY VALUE | ",
     "install-service | ",
     "uninstall-service | ",
+    "app show | ",
+    "app set --socket SOCKET PROGRAM [ARG...] | ",
+    "app reset | ",
     "stats | ",
     "sessions list | ",
     "sessions waiting | ",
@@ -479,6 +483,8 @@ fn valid(args: &[&str]) -> bool {
             | ["config", "set", _, _]
             | ["install-service"]
             | ["uninstall-service"]
+            | ["app", "show" | "reset"]
+            | ["app", "set", "--socket", _, _, ..]
             | ["sessions", "list" | "waiting"]
             | ["sessions", "tabs", _]
             | ["stats"]
@@ -969,14 +975,19 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         return Ok(());
     }
     // Unattended (#610): these act outside a private test workspace (a
-    // replay with the owner token, a person's notes, a shared tab).
+    // replay with the owner token, a person's notes, a shared tab, the app
+    // that shows windows to the person).
     let unattended = clast_browser_sdk::unattended_from_env();
-    if unattended && matches!(args, ["run", ..] | ["notes", ..] | ["claim", ..]) {
+    if unattended && matches!(args, ["run" | "notes" | "claim" | "app", ..]) {
         return Err(Error::Protocol(format!(
             "an unattended run works only in a private test workspace, so `{}` is not available; unset CLAST_BROWSER_UNATTENDED to use it",
             args[0]
         ))
         .into());
+    }
+    if args.first() == Some(&"app") {
+        endpoint.ensure_service().await?;
+        return browser_app(&endpoint, args).await;
     }
     if args.first() == Some(&"run") {
         return replay(&endpoint, args).await;
@@ -1574,6 +1585,42 @@ async fn unattended_token(
             }
         }
     }
+}
+
+/// `app show|set|reset`: the program the service opens as the visible
+/// browser (#532). Running `set` is the person's choice of it.
+async fn browser_app(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
+    let mut owner = endpoint.for_person().await?;
+    match args {
+        ["app", "set", "--socket", socket, program, args @ ..] => {
+            let absolute = |path: &str| std::path::absolute(path).map_err(Error::Io);
+            let app = BrowserApp {
+                program: absolute(program)?,
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+                socket: absolute(socket)?,
+            };
+            owner.browser().set_app(Some(app.clone())).await?;
+            eprintln!(
+                "clast-browser: {} is the visible browser now; it also hosts new WebKit workspaces",
+                app.program.display()
+            );
+        }
+        ["app", "reset"] => {
+            owner.browser().set_app(None).await?;
+            eprintln!("clast-browser: Clast Browser is the visible browser again");
+        }
+        _ => match owner.browser().app().await? {
+            Some(app) => {
+                println!("program\t{}", app.program.display());
+                for arg in app.args {
+                    println!("arg\t{}", arg.escape_debug());
+                }
+                println!("socket\t{}", app.socket.display());
+            }
+            None => println!("Clast Browser (default)"),
+        },
+    }
+    Ok(())
 }
 
 /// Session commands use the owner token.
