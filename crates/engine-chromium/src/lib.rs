@@ -5004,6 +5004,12 @@ impl ChromiumContext {
             self.hear_stops(&tab, &tab.session).await?;
         }
         tab.mark_input();
+        if matches!(
+            input,
+            DriveInput::Back | DriveInput::Forward | DriveInput::Navigate(_) | DriveInput::Reload
+        ) {
+            self.show_next_page(&tab.0).await;
+        }
         let mouse = "Input.dispatchMouseEvent";
         match input {
             DriveInput::Click { at: [x, y], count } => {
@@ -5147,6 +5153,11 @@ impl ChromiumContext {
                     // is sent once the dialog closes, never dropped.
                     Err(EngineError::DialogOpen(_)) if text.is_empty() => {
                         self.after_dialog(&tab, method, compose);
+                    }
+                    // Nor does a page that crashed hold it.
+                    Err(EngineError::PageCrashed) if text.is_empty() => {
+                        tab.composing.store(false, Ordering::Relaxed);
+                        return Err(EngineError::PageCrashed);
                     }
                     // The page's dialog opened once the composition was
                     // in: it is open, and a hand back must cancel it.

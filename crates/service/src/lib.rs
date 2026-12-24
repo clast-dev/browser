@@ -9081,7 +9081,10 @@ async fn settle<C: Context>(
             )
             .await
         {
-            Ok(_) | Err(EngineError::DialogOpened(_)) => open.composing = false,
+            // A page that crashed holds nothing: the engine forgets it too.
+            Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed) => {
+                open.composing = false;
+            }
             Err(e) if gone(&e) => {
                 *open = Open::default();
                 return Ok(());
@@ -9098,7 +9101,9 @@ async fn settle<C: Context>(
                 pressed: true,
             };
             match ws.drive(id, &away).await {
-                Ok(_) | Err(EngineError::DialogOpened(_)) => open.pressed = Some(RELEASE_AT),
+                Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed) => {
+                    open.pressed = Some(RELEASE_AT);
+                }
                 Err(e) if gone(&e) => {
                     *open = Open::default();
                     return Ok(());
@@ -9114,7 +9119,9 @@ async fn settle<C: Context>(
             count: 0,
         };
         match ws.drive(id, &up).await {
-            Ok(_) | Err(EngineError::DialogOpened(_)) => open.pressed = None,
+            Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed) => {
+                open.pressed = None;
+            }
             Err(e) if gone(&e) => {
                 *open = Open::default();
                 return Ok(());

@@ -241,6 +241,39 @@ impl Shared {
         }
     }
 
+    /// Has the page that loads next shown once it is there. One that follows a
+    /// frozen page that crashed comes up hidden ([`Shared::thaw`]), and a
+    /// person's load does not wait for it, as [`Shared::load`] does.
+    pub(super) async fn show_next_page(self: &Arc<Self>, tab: &Arc<Tab>) {
+        if !*tab.frozen.lock().await {
+            return;
+        }
+        let mut events = self.cdp.subscribe();
+        let session = tab.session.clone();
+        // Weak: the wait must not count as a use of the tab.
+        let (this, tab) = (Arc::downgrade(self), Arc::downgrade(tab));
+        tokio::spawn(tokio::time::timeout(NAVIGATION_TIMEOUT, async move {
+            loop {
+                match events.recv().await {
+                    Ok(e)
+                        if e.session.as_deref() == Some(&session)
+                            && e.method == "Page.frameNavigated"
+                            && e.params.pointer("/frame/parentId").is_none() =>
+                    {
+                        break;
+                    }
+                    Ok(_) => {}
+                    // The page can be there already: showing it does no harm.
+                    Err(RecvError::Lagged(_)) => break,
+                    Err(RecvError::Closed) => return,
+                }
+            }
+            if let (Some(this), Some(tab)) = (this.upgrade(), tab.upgrade()) {
+                let _ = this.thaw(&tab).await;
+            }
+        }));
+    }
+
     /// Starts a person's load of `url`, as [`Shared::step_history`] starts
     /// their move through the history.
     pub(super) async fn start_load(&self, tab: &Tab, url: &str) -> Result<()> {

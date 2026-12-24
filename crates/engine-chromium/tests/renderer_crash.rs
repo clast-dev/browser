@@ -26,7 +26,9 @@ async fn launch() -> Chromium {
 }
 
 /// Serves a page that paints once, `/slow` only after 300 ms, and at `/shown`
-/// one that asks for `/visible` whenever it is shown.
+/// one that asks for `/visible` whenever it is shown, as does `/shown-loading`,
+/// which never finishes loading. Each asks anew: a step through the history
+/// takes a request it made before from the cache.
 async fn serve() -> u16 {
     serve_counting(Arc::default()).await
 }
@@ -43,6 +45,9 @@ async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
                 let n = stream.read(&mut head).await.unwrap_or(0);
                 if head[..n].starts_with(b"GET /slow") {
                     tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                if head[..n].starts_with(b"GET /never") {
+                    return std::future::pending().await;
                 }
                 if head[..n].starts_with(b"GET /visible") {
                     visible.fetch_add(1, Ordering::Relaxed);
@@ -66,8 +71,10 @@ async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
                          }
                          document.title = await (await fetch('/answer')).text();
                      })()</script>"
+                } else if head[..n].starts_with(b"GET /shown-loading") {
+                    "<img src=/never><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible?' + Math.random()))()</script>"
                 } else if head[..n].starts_with(b"GET /shown") {
-                    "<title>here</title><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible'))()</script>"
+                    "<title>here</title><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible?' + Math.random()))()</script>"
                 } else {
                     "<title>here</title><h1>still</h1><a href=/ target=_blank rel=opener>open</a>"
                 };
@@ -462,6 +469,56 @@ async fn a_frozen_tab_that_crashed_loads_a_page() {
         past_the_crash(async || context.navigate(&tab, &url).await).await;
         // Without another call, which would show it too.
         shown(before + 2).await;
+        context.close_tab(&tab).await.unwrap();
+    }
+}
+
+/// #680: a person's navigation does not wait for the page, which must show
+/// all the same.
+#[tokio::test]
+async fn a_persons_load_shows_the_page_after_a_frozen_one_crashed() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let visible = Arc::<AtomicUsize>::default();
+    let port = serve_counting(visible.clone()).await;
+    let url = |page: &str| format!("http://127.0.0.1:{port}/{page}");
+    let shown = async |times: usize, input: &DriveInput| {
+        let asked = async {
+            while visible.load(Ordering::Relaxed) < times {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), asked)
+            .await
+            .unwrap_or_else(|_| panic!("the page stays hidden after {input:?}"));
+    };
+    for input in [
+        DriveInput::Navigate(url("shown?typed")),
+        DriveInput::Navigate(url("shown-loading")),
+        DriveInput::Reload,
+        DriveInput::Back,
+        DriveInput::Forward,
+    ] {
+        let mut seen = visible.load(Ordering::Relaxed);
+        let tab = context.open_tab(Some(&url("shown?first"))).await.unwrap();
+        context.navigate(&tab, &url("shown?second")).await.unwrap();
+        seen += 2;
+        if input == DriveInput::Forward {
+            context.back(&tab).await.unwrap();
+            seen += 1;
+        }
+        shown(seen, &input).await;
+        let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
+        assert_eq!(frozen, std::slice::from_ref(&tab));
+        kill_renderers(&chromium);
+        while !context.crashed(&tab).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        within_two_seconds(async { context.drive(&tab, &input).await.map(drop) })
+            .await
+            .unwrap();
+        // Without another call, which would show it too.
+        shown(seen + 1, &input).await;
         context.close_tab(&tab).await.unwrap();
     }
 }
