@@ -27,7 +27,7 @@ use super::history_buttons::Direction;
 use super::page_slot::{self, FILL};
 use super::watch::{InputMonitor, drive_failed};
 use super::{Shell, theme};
-use crate::{Frame, FrameTab};
+use crate::{TabRow, Tabs};
 
 /// The wait before asking again for the shown tab's address.
 const FOLLOW_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -43,7 +43,7 @@ pub(super) struct Showing {
     monitor: Option<InputMonitor>,
     _control: Task<()>,
     /// The tab's address and load state; `None` until the service told them.
-    pub(super) page: Option<FrameTab>,
+    pub(super) page: Option<TabRow>,
     _follow: Task<()>,
 }
 
@@ -53,16 +53,16 @@ async fn follow(
     socket: PathBuf,
     token: String,
     tab: Tab,
-    page: watch::Sender<Option<FrameTab>>,
+    page: watch::Sender<Option<TabRow>>,
 ) -> Infallible {
     let read = async || -> clast_browser_sdk::Result<()> {
         // Subscribed first, so no change falls between the list and the events.
         let mut events = Client::connect(&socket, &token).await?.subscribe().await?;
         let mut requests = Client::connect(&socket, &token).await?;
-        let mut frame = Frame::default();
-        frame.replace_tabs(requests.list_tabs().await?);
+        let mut tabs = Tabs::default();
+        tabs.replace(requests.list_tabs().await?);
         loop {
-            let now = frame.tabs().iter().find(|t| t.tab == tab);
+            let now = tabs.get(&tab);
             page.send_if_modified(|page| {
                 let changed = page.as_ref() != now;
                 if changed {
@@ -71,9 +71,9 @@ async fn follow(
                 changed
             });
             match events.next().await? {
-                Some(Event::Lagged { .. }) => frame.replace_tabs(requests.list_tabs().await?),
+                Some(Event::Lagged { .. }) => tabs.replace(requests.list_tabs().await?),
                 Some(event) => {
-                    frame.apply(&event);
+                    tabs.apply(&event);
                     // These events do not say where the history leads now.
                     if let Event::NavigationCommitted { tab: moved, .. }
                     | Event::UrlChanged { tab: moved, .. }
@@ -85,7 +85,7 @@ async fn follow(
                     {
                         match requests.tab_info(&tab).await {
                             Ok(info) => {
-                                if let Some(shown) = frame.tab_mut(moved) {
+                                if let Some(shown) = tabs.tab_mut(moved) {
                                     shown.can_go_back = info.can_go_back;
                                     shown.can_go_forward = info.can_go_forward;
                                 }

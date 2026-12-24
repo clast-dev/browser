@@ -962,7 +962,7 @@ mod tests {
                     tab: "t2".into(),
                     identity: None,
                 });
-                frame.active = Some(Tab("t2".into()));
+                frame.tabs.select(&Tab("t2".into()));
                 shell.update(Update::Selected(frame), window, cx);
             })
             .unwrap();

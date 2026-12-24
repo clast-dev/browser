@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::page_slot::{self, FILL};
 use super::show::Showing;
 use super::{Command, Shell, Update, popup};
-use crate::FrameTab;
+use crate::TabRow;
 use crate::drive::{
     Modifiers, PageCursor, ViewEvent, ViewFocus, ViewInput, page_point, page_point_clamped,
 };
@@ -932,7 +932,7 @@ impl Shell {
 
     /// The window's own selected tab while its page is on screen, not a
     /// watched one.
-    pub fn own_page(&self) -> Option<&FrameTab> {
+    pub fn own_page(&self) -> Option<&TabRow> {
         self.frame
             .active()
             .filter(|_| self.watched().is_none() && self.home.is_none())

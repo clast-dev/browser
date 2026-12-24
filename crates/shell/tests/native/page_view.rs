@@ -3028,12 +3028,9 @@ async fn claimed_notes_show_their_holder(
         let tab = tab.clone();
         move |cx: &mut AsyncApp| {
             cx.read_entity(shell, |shell, _| {
-                shell
-                    .frame()
-                    .tabs()
-                    .iter()
-                    .any(|row| row.tab == tab && row.notes_holder.as_deref() == want)
-                    .then_some(())
+                let frame = shell.frame();
+                let open = frame.tabs().iter().any(|row| row.tab == tab);
+                (open && frame.notes().holder(&tab) == want).then_some(())
             })
         }
     };

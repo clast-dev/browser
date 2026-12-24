@@ -39,7 +39,7 @@ impl Request {
             return;
         }
         let endpoint = endpoint.clone();
-        let token = session.token.clone();
+        let (_, token) = session.tabs.access();
         tokio::spawn(async move {
             let mut clip = Clip::default();
             let reason = tokio::select! {

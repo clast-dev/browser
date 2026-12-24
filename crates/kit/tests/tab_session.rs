@@ -1,0 +1,394 @@
+//! The tab session against a scripted service: no window, no browser.
+#![cfg(unix)]
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use clast_browser_kit::tabs::{HostFuture, Load, MaySleep, PageHost, TabEvent, TabSession, Tabs};
+use clast_browser_sdk::{Endpoint, Event, Tab};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
+
+/// A service with a list of tabs. It answers every request, reports a tab
+/// that opens or closes, and keeps what it was asked.
+struct Service {
+    endpoint: Endpoint,
+    state: Arc<Mutex<State>>,
+    _dir: tempfile::TempDir,
+}
+
+#[derive(Default)]
+struct State {
+    tabs: Vec<(String, String)>,
+    opened: usize,
+    asked: Vec<Value>,
+    subscribers: Vec<mpsc::UnboundedSender<Option<Value>>>,
+    /// Navigations wait until the session gives them up.
+    hold_navigation: bool,
+    /// The tabs whose held navigation the session gave up.
+    abandoned: Vec<String>,
+}
+
+impl State {
+    fn event(&mut self, event: Value) {
+        self.subscribers
+            .retain(|events| events.send(Some(event.clone())).is_ok());
+    }
+
+    fn answer(&mut self, op: &Value) -> Value {
+        self.asked.push(op.clone());
+        let tab = op["tab"].as_str().unwrap_or_default().to_owned();
+        let known = self.tabs.iter().any(|(id, _)| *id == tab);
+        match op["op"].as_str().unwrap() {
+            "list_tabs" => {
+                let tabs: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .map(|(id, url)| {
+                        json!({"tab": id, "url": url, "revision": 1,
+                            "can_go_back": false, "can_go_forward": false,
+                            "title": {"origin": url, "nonce": "n", "text": ""}})
+                    })
+                    .collect();
+                json!({"ok": {"kind": "tabs", "tabs": tabs}})
+            }
+            "open_tab" => {
+                self.opened += 1;
+                let id = format!("t{}", self.opened);
+                self.tabs.push((id.clone(), "about:blank".into()));
+                self.event(json!({"kind": "tab_opened", "tab": id}));
+                json!({"ok": {"kind": "tab", "tab": id}})
+            }
+            _ if !known => json!({"err": {"code": "unknown_tab", "message": "no such tab"}}),
+            "close_tab" => {
+                self.tabs.retain(|(id, _)| *id != tab);
+                self.event(json!({"kind": "tab_closed", "tab": tab}));
+                json!({"ok": {"kind": "done"}})
+            }
+            "tab_info" => json!({"ok": {"kind": "tab_info", "tab": tab, "url": "about:blank",
+                "revision": 1, "can_go_back": true, "can_go_forward": false,
+                "title": {"origin": "", "nonce": "n", "text": ""}}}),
+            _ => json!({"ok": {"kind": "done"}}),
+        }
+    }
+}
+
+async fn send(stream: &mut OwnedWriteHalf, message: Value) -> bool {
+    let line = format!("{message}\n");
+    stream.write_all(line.as_bytes()).await.is_ok()
+}
+
+async fn serve(
+    mut lines: tokio::io::Lines<BufReader<OwnedReadHalf>>,
+    mut stream: OwnedWriteHalf,
+    state: Arc<Mutex<State>>,
+) {
+    let mut next = async || -> Option<Value> {
+        let line = lines.next_line().await.ok()??;
+        Some(serde_json::from_str(&line).unwrap())
+    };
+    let Some(hello) = next().await else { return };
+    assert_eq!(hello["type"], "hello");
+    let role = json!({"kind": "host", "workspace": "w1"});
+    send(&mut stream, json!({"type": "welcome", "role": role})).await;
+    while let Some(request) = next().await {
+        let op = &request["op"];
+        let reply =
+            |result: Value| json!({"type": "response", "id": request["id"], "result": result});
+        if op["op"] == "subscribe" {
+            let (sender, mut events) = mpsc::unbounded_channel();
+            {
+                let mut state = state.lock().unwrap();
+                state.asked.push(op.clone());
+                state.subscribers.push(sender);
+            }
+            send(&mut stream, reply(json!({"ok": {"kind": "done"}}))).await;
+            while let Some(Some(event)) = events.recv().await {
+                if !send(&mut stream, json!({"type": "event", "event": event})).await {
+                    return;
+                }
+            }
+            return;
+        }
+        let held = op["op"] == "navigate" && state.lock().unwrap().hold_navigation;
+        let result = state.lock().unwrap().answer(op);
+        if held {
+            assert!(next().await.is_none());
+            let tab = op["tab"].as_str().unwrap().to_owned();
+            state.lock().unwrap().abandoned.push(tab);
+            return;
+        }
+        send(&mut stream, reply(result)).await;
+    }
+}
+
+impl Service {
+    fn start(tabs: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("browser.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let state = Arc::new(Mutex::new(State {
+            tabs: tabs
+                .iter()
+                .map(|id| ((*id).to_owned(), format!("https://{id}.test/")))
+                .collect(),
+            ..State::default()
+        }));
+        let shared = state.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, write) = UnixStream::into_split(stream);
+                let lines = BufReader::new(read).lines();
+                tokio::spawn(serve(lines, write, shared.clone()));
+            }
+        });
+        Self {
+            endpoint: Endpoint {
+                socket,
+                state_dir: None,
+                token: None,
+                host_token: Some("person".into()),
+            },
+            state,
+            _dir: dir,
+        }
+    }
+
+    async fn connect(&self) -> TabSession {
+        TabSession::connect(&self.endpoint).await.unwrap().0
+    }
+
+    fn event(&self, event: Value) {
+        self.state.lock().unwrap().event(event);
+    }
+
+    fn asked(&self, op: &str) -> usize {
+        let state = self.state.lock().unwrap();
+        state.asked.iter().filter(|asked| asked["op"] == op).count()
+    }
+
+    /// Starts a load in each tab that the service holds.
+    async fn hold_loads(&self, session: &mut TabSession, tabs: &[&str]) {
+        self.state.lock().unwrap().hold_navigation = true;
+        for tab in tabs {
+            let load = Load::Address("https://slow.test/".into());
+            session.load(Tab((*tab).into()), load).await.unwrap();
+        }
+        self.wait("the loads to arrive", || {
+            self.asked("navigate") == tabs.len()
+        })
+        .await;
+    }
+
+    async fn abandons(&self, tabs: &[&str]) {
+        self.wait("the loads to be given up", || {
+            self.state.lock().unwrap().abandoned == tabs
+        })
+        .await;
+    }
+
+    async fn wait(&self, what: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// Runs the session as a window does until `ready`.
+async fn until(session: &mut TabSession, mut ready: impl FnMut(&Tabs) -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready(session.tabs()) {
+            if let TabEvent::Browser(event) = session.recv().await.unwrap() {
+                session.apply(&event).await.unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the tabs stayed {:?}", session.tabs()));
+}
+
+fn ids(tabs: &Tabs) -> Vec<&str> {
+    tabs.tabs().iter().map(|tab| tab.tab.0.as_str()).collect()
+}
+
+fn shown(tabs: &Tabs) -> Option<&str> {
+    tabs.active().map(|tab| tab.tab.0.as_str())
+}
+
+#[tokio::test]
+async fn tabs_open_get_selected_and_close() {
+    let service = Service::start(&["a"]);
+    let mut session = service.connect().await;
+    assert_eq!(
+        (ids(session.tabs()), shown(session.tabs())),
+        (vec!["a"], Some("a"))
+    );
+
+    session.open(None).await.unwrap();
+    assert_eq!(shown(session.tabs()), Some("t1"), "a new tab is shown");
+    assert!(session.tabs().shows_new_tab());
+
+    session.select(Tab("a".into())).await.unwrap();
+    assert_eq!(shown(session.tabs()), Some("a"));
+    assert!(session.tabs().active().unwrap().can_go_back);
+    let gone = session.select(Tab("gone".into())).await;
+    assert!(gone.is_err());
+    assert_eq!(
+        shown(session.tabs()),
+        Some("a"),
+        "a failed select changes nothing"
+    );
+
+    // An agent's tab arrives as an event and does not take the window.
+    service.event(json!({"kind": "tab_opened", "tab": "agent"}));
+    until(&mut session, |tabs| tabs.tabs().len() == 3).await;
+    assert_eq!(shown(session.tabs()), Some("a"));
+
+    session.close(&Tab("a".into())).await.unwrap();
+    until(&mut session, |tabs| tabs.tabs().len() == 2).await;
+    assert_eq!(
+        (ids(session.tabs()), shown(session.tabs())),
+        (vec!["t1", "agent"], Some("t1"))
+    );
+}
+
+#[tokio::test]
+async fn missed_events_are_made_up_from_the_services_list() {
+    let service = Service::start(&["closed", "kept"]);
+    let mut session = service.connect().await;
+    service.hold_loads(&mut session, &["closed", "kept"]).await;
+    session.select_now(&Tab("kept".into()));
+
+    // The service drops what a slow subscriber did not read. The old stream
+    // stays open and says no more.
+    let _old = {
+        let mut state = service.state.lock().unwrap();
+        state.tabs = vec![
+            ("kept".into(), "https://moved.test/".into()),
+            ("new".into(), "https://new.test/".into()),
+        ];
+        state.event(json!({"kind": "lagged", "missed": 7}));
+        std::mem::take(&mut state.subscribers)
+    };
+    until(&mut session, |tabs| ids(tabs) == ["kept", "new"]).await;
+    let kept = session.tabs().active().unwrap();
+    assert_eq!(
+        (kept.tab.0.as_str(), kept.url.as_str()),
+        ("kept", "https://moved.test/")
+    );
+    assert!(kept.loading, "its own load still runs");
+    service.abandons(&["closed"]).await;
+
+    // Events come again, on a new subscription.
+    service.event(json!({"kind": "tab_closed", "tab": "new"}));
+    until(&mut session, |tabs| ids(tabs) == ["kept"]).await;
+}
+
+#[tokio::test]
+async fn a_lost_connection_ends_the_wait_and_keeps_the_tabs() {
+    let service = Service::start(&["a", "b"]);
+    let mut session = service.connect().await;
+    for events in service.state.lock().unwrap().subscribers.drain(..) {
+        events.send(None).unwrap();
+    }
+    let lost = tokio::time::timeout(Duration::from_secs(5), session.recv()).await;
+    assert!(lost.expect("the wait must end").is_err());
+    assert_eq!(
+        ids(session.tabs()),
+        ["a", "b"],
+        "the window can open them again"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_ends_a_load_the_service_holds() {
+    let service = Service::start(&["a"]);
+    let mut session = service.connect().await;
+    service.state.lock().unwrap().hold_navigation = true;
+    let tab = Tab("a".into());
+    let load = Load::Address("https://slow.test/".into());
+    session.load(tab.clone(), load).await.unwrap();
+    assert!(session.tabs().active().unwrap().loading);
+    tokio::time::timeout(Duration::from_secs(5), session.stop(&tab))
+        .await
+        .expect("a stop must not wait for the page")
+        .unwrap();
+    let stopped = session.tabs().active().unwrap();
+    assert!(!stopped.loading);
+    assert_eq!(stopped.navigation_error, None);
+}
+
+/// An app's own views: loads are recorded and never end by themselves.
+#[derive(Default)]
+struct Views(Mutex<Vec<(String, Load)>>);
+
+impl PageHost for Views {
+    fn asleep(&self, _: &Tab) -> bool {
+        false
+    }
+
+    fn navigate<'a>(&'a self, tab: &'a Tab, load: Load) -> HostFuture<'a, Result<(), String>> {
+        self.0.lock().unwrap().push((tab.0.clone(), load));
+        Box::pin(async { Err("The page refused.".into()) })
+    }
+
+    fn sleep_if_idle<'a>(&'a self, _: &'a Tab, _: Instant, _: MaySleep) -> HostFuture<'a, ()> {
+        unreachable!("no sweep runs here")
+    }
+}
+
+#[tokio::test]
+async fn a_tab_the_person_holds_loads_in_the_apps_own_view() {
+    let service = Service::start(&["a"]);
+    let mut session = service.connect().await;
+    let tab = Tab("a".into());
+    session.take_control(&tab).await.unwrap();
+
+    session.load(tab.clone(), Load::Reload).await.unwrap();
+    let error = session.tabs().active().unwrap().navigation_error.clone();
+    assert!(
+        error.unwrap().contains("Hand back control"),
+        "no view of its own"
+    );
+
+    let views = Arc::new(Views::default());
+    session.set_host(views.clone());
+    session.load(tab.clone(), Load::Back).await.unwrap();
+    until(&mut session, |tabs| !tabs.active().unwrap().loading).await;
+    let error = session.tabs().active().unwrap().navigation_error.clone();
+    assert_eq!(error.as_deref(), Some("The page refused."));
+    assert_eq!(*views.0.lock().unwrap(), [("a".to_owned(), Load::Back)]);
+
+    session.hand_back(&tab).await.unwrap();
+    session.load(tab, Load::Reload).await.unwrap();
+    until(&mut session, |tabs| !tabs.active().unwrap().loading).await;
+    assert_eq!(
+        views.0.lock().unwrap().len(),
+        1,
+        "the service loads it again"
+    );
+    assert_eq!(service.asked("reload"), 1);
+}
+
+#[tokio::test]
+async fn a_browsers_exit_ends_its_loads_and_a_new_tab_starts_over() {
+    let service = Service::start(&["a"]);
+    let mut session = service.connect().await;
+    service.hold_loads(&mut session, &["a"]).await;
+    session
+        .apply(&Event::BrowserExited { crashed: true })
+        .await
+        .unwrap();
+    service.abandons(&["a"]).await;
+    assert!(session.tabs().tabs().is_empty());
+    assert_eq!(session.tabs().browser_exit(), Some(true));
+
+    session.open(None).await.unwrap();
+    assert_eq!(shown(session.tabs()), Some("t1"));
+    assert_eq!(session.tabs().browser_exit(), None);
+}
