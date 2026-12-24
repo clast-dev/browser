@@ -26,11 +26,11 @@ const FRAME_WITHIN: Duration = Duration::from_millis(250);
 /// [`FRAME_WITHIN`], and a [`popup::TAKE`] cut short still runs there and loses
 /// the popup.
 const ARMED_WITHIN: Duration = Duration::from_secs(2);
-/// How long the mouse waits for all the documents it goes to to be armed. A
-/// frame that was busy can handle a mouse event before a script sent to it
-/// earlier, and a menu that opens in a frame not armed takes every later press.
-/// Firefox has the mouse wait for a busy frame anyway. A host gives a call 30
-/// seconds, which leaves time to send a release.
+/// How long after its input began the mouse waits for the documents it goes to
+/// to be armed. A frame that was busy can handle a mouse event before a script
+/// sent to it earlier, and a menu that opens in a frame not armed takes every
+/// later press. Firefox has the mouse wait for a busy frame anyway. A host gives
+/// a call 30 seconds, which leaves time to send a release.
 const MOUSE_ARMED_WITHIN: Duration = Duration::from_secs(20);
 /// How many documents of other origins an input is followed through.
 const MAX_FRAME_DEPTH: usize = 8;
@@ -262,6 +262,7 @@ impl FirefoxContext {
     }
 
     async fn send_input(&self, context: &str, input: &DriveInput, popups: bool) -> Result<Driven> {
+        let mouse_by = Instant::now() + MOUSE_ARMED_WITHIN;
         let goes_on = matches!(
             input,
             DriveInput::Compose { .. }
@@ -277,7 +278,9 @@ impl FirefoxContext {
             DriveInput::Down { at, .. } => {
                 self.front(context).await?;
                 self.set_pressed(context, Some(*at));
-                let armed = self.arm(context, popups, true, Some(*at)).await?;
+                let armed = self
+                    .arm(context, popups, true, Some((*at, mouse_by)))
+                    .await?;
                 let pressed = self.mouse(context, *at, &[button("pointerDown", 0)]).await;
                 return self.taken(context, armed, pressed).await;
             }
@@ -300,7 +303,9 @@ impl FirefoxContext {
                 if second {
                     self.each_document(context, NOTE_CLICK).await;
                 }
-                let armed = self.arm(context, popups, false, Some(*at)).await?;
+                let armed = self
+                    .arm(context, popups, false, Some((*at, mouse_by)))
+                    .await?;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
                 if second {
                     self.each_document(context, DOUBLE_CLICK).await;
@@ -312,7 +317,9 @@ impl FirefoxContext {
                 if *count == 2 {
                     self.each_document(context, NOTE_CLICK).await;
                 }
-                let armed = self.arm(context, popups, true, Some(*at)).await?;
+                let armed = self
+                    .arm(context, popups, true, Some((*at, mouse_by)))
+                    .await?;
                 let click = [button("pointerDown", 0), button("pointerUp", 0)];
                 let clicked = self.mouse(context, *at, &click).await;
                 if *count == 2 {
@@ -620,15 +627,15 @@ impl FirefoxContext {
     }
 
     /// With `popups`, keeps the popups the next input would open closed
-    /// ([`popup::ARM`]) until [`Self::taken`]; `at` is where a press or
-    /// release goes, and `fresh` is for a press, which fails when a document it
-    /// goes to is not armed in time.
+    /// ([`popup::ARM`]) until [`Self::taken`]; `mouse` is where a press or
+    /// release goes and until when it waits, and `fresh` is for a press, which
+    /// fails when a document it goes to is not armed by then.
     async fn arm(
         &self,
         context: &str,
         popups: bool,
         fresh: bool,
-        at: Option<[f64; 2]>,
+        mouse: Option<([f64; 2], Instant)>,
     ) -> Result<Armed> {
         let mut armed = Vec::new();
         let mut late = None;
@@ -640,7 +647,7 @@ impl FirefoxContext {
         }
         let id = popup::next_id();
         let keys = json!(popup::MENU_KEYS);
-        let mouse_by = at.map(|_| Instant::now() + MOUSE_ARMED_WITHIN);
+        let (at, mouse_by) = mouse.unzip();
         let refused = || {
             let why = format!("the page took no press within {MOUSE_ARMED_WITHIN:?}");
             EngineError::Timeout(why)
