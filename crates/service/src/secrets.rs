@@ -33,6 +33,10 @@ const MIN_PASSWORD: usize = 4;
 // tokens. Eight bytes is also the minimum for learning unnamed cookies.
 pub(crate) const MIN_CREDENTIAL_BYTES: usize = 8;
 
+/// The same for a value of a test setup, which can be a PIN that the page
+/// shows right after a word.
+const MIN_SETUP_BYTES: usize = 4;
+
 /// The values one workflow's results must not show. Each value is also
 /// matched as snapshots render it: with whitespace runs collapsed and
 /// trimmed, and JSON-escaped, as they quote names and values; as a form
@@ -78,6 +82,7 @@ enum Matching {
     /// it is all of the text.
     Held,
     Credential,
+    Setup,
 }
 
 impl Matching {
@@ -124,6 +129,15 @@ impl Redactor {
         Self::of(values.flat_map(|v| written(v)).map(|text| Value {
             text,
             matching: Matching::Held,
+        }))
+    }
+
+    /// For what test setup gave a page. One shorter than [`MIN_SETUP_BYTES`],
+    /// such as `2` or `en`, counts only where no letter or digit touches it.
+    pub(crate) fn setup<'a>(values: impl Iterator<Item = &'a String>) -> Option<Arc<Self>> {
+        Self::of(values.flat_map(|v| written(v)).map(|text| Value {
+            text,
+            matching: Matching::Setup,
         }))
     }
 
@@ -327,9 +341,13 @@ impl Redactor {
                     if !work.spend(LOOKUP + end - at) {
                         return found;
                     }
-                    if *matching == Matching::Credential {
+                    if matches!(matching, Matching::Credential | Matching::Setup) {
+                        let (anywhere, joins): (_, &[u8]) = match matching {
+                            Matching::Credential => (MIN_CREDENTIAL_BYTES, b"_-"),
+                            _ => (MIN_SETUP_BYTES, b""),
+                        };
                         if end - at != text.len()
-                            || (text.len() < MIN_CREDENTIAL_BYTES && !whole_token(b, at, end))
+                            || (text.len() < anywhere && !whole_token(b, at, end, joins))
                         {
                             continue;
                         }
@@ -458,7 +476,7 @@ impl Redactor {
         }
     }
 
-    fn event(&self, e: &mut Event) {
+    pub(crate) fn event(&self, e: &mut Event) {
         match e {
             Event::NavigationStarted { url, .. }
             | Event::NavigationCommitted { url, .. }
@@ -536,8 +554,9 @@ fn hosts(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-fn whole_token(bytes: &[u8], at: usize, end: usize) -> bool {
-    let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+/// Whether neither a letter, a digit nor one of `joins` touches the bytes.
+fn whole_token(bytes: &[u8], at: usize, end: usize, joins: &[u8]) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || joins.contains(b);
     !at.checked_sub(1)
         .and_then(|i| bytes.get(i))
         .is_some_and(word)
@@ -1094,6 +1113,15 @@ mod tests {
         let before = s.clone();
         r.str(&mut s);
         assert_eq!(s, before, "ordinary text stays");
+    }
+
+    #[test]
+    fn a_setup_value_is_hidden_beside_a_letter_unless_it_is_tiny() {
+        let values = ["482913".to_owned(), "2".to_owned()];
+        let r = Redactor::setup(values.iter()).unwrap();
+        let mut text = "PIN482913x, page2, step 2".to_owned();
+        r.str(&mut text);
+        assert_eq!(text, "PIN[secret]x, page2, step [secret]");
     }
 
     #[test]

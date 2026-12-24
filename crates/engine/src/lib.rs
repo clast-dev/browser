@@ -21,10 +21,12 @@ mod keys;
 mod page_json;
 pub mod passwords;
 pub mod popup;
+pub mod test_setup;
 
 pub use clast_browser_protocol::{
-    AnchorMatch, Capability, ColorScheme, MediaFeatures, OverlayItem, OverlayPlacement,
-    ReducedMotion, Viewport,
+    AnchorMatch, Capability, ColorScheme, CookieSameSite, MediaFeatures, OverlayItem,
+    OverlayPlacement, ReducedMotion, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup,
+    Viewport,
 };
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
@@ -796,6 +798,8 @@ pub struct Carried {
     pub viewports: Vec<(TabId, Viewport)>,
     /// Media overrides to restore before their tabs load.
     pub media: Vec<(TabId, MediaFeatures)>,
+    /// Test setup that still waits, to give to their pages before they load.
+    pub setup: Vec<(TabId, test_setup::Setup)>,
     /// What the tabs' password fields held: their addresses and titles can
     /// still show it.
     pub passwords: Vec<(TabId, passwords::Passwords)>,
@@ -1491,6 +1495,18 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, features);
         async { Err(EngineError::Unsupported(Capability::EmulateMedia)) }
+    }
+
+    /// Changes or lists what waits for the tab's next documents, or sets a
+    /// cookie in the context. The inner error is why a change was refused:
+    /// it then changed nothing.
+    fn change_setup(
+        &self,
+        tab: &TabId,
+        change: test_setup::SetupChange,
+    ) -> impl Future<Output = Result<std::result::Result<TestSetup, String>>> + Send {
+        let _ = (tab, change);
+        async { Err(EngineError::Unsupported(Capability::TestSetup)) }
     }
 
     /// Goes to the previous history entry and waits for the page.
