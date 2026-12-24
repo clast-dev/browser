@@ -190,8 +190,9 @@ async fn read(mut stream: local::Stream) -> Option<AppCall> {
     Some(AppCall { request, stream })
 }
 
-/// One [`AppRequest`] and the connection its answer goes to. Dropped without
-/// an answer, it counts as refused.
+/// One [`AppRequest`] and the connection its answer goes to. Answer it with
+/// [`Self::accept`] or [`Self::refuse`]: when it is only dropped, the service
+/// takes the app for gone, starts it and asks again.
 #[derive(Debug)]
 pub struct AppCall {
     pub request: AppRequest,

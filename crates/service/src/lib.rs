@@ -32,7 +32,6 @@ use clast_browser_engine::{
     Refusal, TabId, TabInfo, TrafficPoint,
 };
 use clast_browser_os::local::{self, Listener, ReadHalf, WriteHalf};
-use clast_browser_protocol::BrowserApp;
 use clast_browser_protocol::settings::{self, Key, Setting};
 use clast_browser_protocol::{AnchorLookup, AnchorMatch, ElementAnchor};
 use clast_browser_protocol::{
@@ -713,9 +712,10 @@ struct WorkspaceEntry<C> {
     /// A WebKit workspace's persistent store in the Mac app (32 hex
     /// digits): its cookies and site storage outlive any one app process.
     webkit_store: Option<String>,
-    /// The registered app that holds that store, `None` for the Mac app. It
-    /// hosts this workspace also after another app was registered.
-    app: Option<BrowserApp>,
+    /// The socket of the registered app that holds that store, `None` for the
+    /// Mac app. It hosts this workspace also after another app was
+    /// registered.
+    app: Option<PathBuf>,
     /// The project whose own space this is ([`spaces`]).
     space: Option<String>,
     /// Held while the Mac app is handed a WebKit workspace again, so
@@ -763,6 +763,12 @@ impl Recorded {
 }
 
 impl<C> WorkspaceEntry<C> {
+    /// Whether its app keeps its site data across runs, which it then has to
+    /// be told to delete. A registered app decides that itself, on any macOS.
+    fn keeps_store(&self) -> bool {
+        self.app.is_some() || webkit_host::persistent_stores()
+    }
+
     /// Whether the session must not settle now: a person controls or
     /// watches one of its tabs, one of its tabs is being recorded, or its
     /// agent waits for the person (#911).
@@ -6887,7 +6893,7 @@ impl Service {
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
             app: (engine == WorkspaceEngine::Webkit)
-                .then(|| self.app.get())
+                .then(|| self.app.socket())
                 .flatten(),
             startup: tokio::sync::watch::channel(match engine {
                 WorkspaceEngine::Firefox | WorkspaceEngine::Webkit => None,
@@ -6935,9 +6941,9 @@ impl Service {
                 // Held from here: an end meanwhile forgets the store only
                 // after the handoff.
                 let one = entry.rehosting.clone().lock_owned().await;
-                if webkit_host::persistent_stores()
+                if entry.keeps_store()
                     && let Some(store) = &entry.webkit_store
-                    && let Err(e) = self.spaces.add_workspace(store, entry.app.as_ref())
+                    && let Err(e) = self.spaces.add_workspace(store, entry.app.as_deref())
                 {
                     eprintln!(
                         "clast-browserd: a WebKit workspace's store may outlive this service: {e}"
@@ -7160,7 +7166,7 @@ impl Service {
         ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
         host_token: &str,
     ) -> Result<(), ErrorBody> {
-        let launcher = self.launcher(ws.app.as_ref());
+        let launcher = self.launcher(ws.app.as_deref());
         let (Some(launcher), Some(hosted)) = (launcher, ws.hosted.clone()) else {
             return Err(webkit_unavailable(
                 ErrorCode::Unsupported,
@@ -7262,8 +7268,8 @@ impl Service {
         };
         let _handoffs = ws.rehosting.lock().await;
         self.spaces.closed(store);
-        let listed = ws.space.is_some()
-            || webkit_host::persistent_stores() && self.spaces.end_workspace(store).is_ok();
+        let listed =
+            ws.space.is_some() || ws.keeps_store() && self.spaces.end_workspace(store).is_ok();
         if listed {
             if let Some(service) = self.me.upgrade() {
                 tokio::spawn(async move { service.forget_deleted(false).await });
@@ -7272,7 +7278,7 @@ impl Service {
         }
         // Not written down, but no later service opens this store: the
         // running app can remove it now.
-        let launcher = self.launcher(ws.app.as_ref());
+        let launcher = self.launcher(ws.app.as_deref());
         if let Some(launcher) = launcher {
             let store = store.clone();
             tokio::spawn(async move { launcher.forget(&store).await });
@@ -8338,9 +8344,9 @@ impl Service {
         let all = workspaces(&*self.grants.read().await);
         match op {
             Op::OpenBrowser => {
-                let app = self.app.get();
+                let app = self.app.socket();
                 let launcher = self
-                    .launcher(app.as_ref())
+                    .launcher(app.as_deref())
                     // A registered app that is missing says so itself.
                     .filter(|l| app.is_some() || cfg!(target_os = "macos") && l.app.is_file())
                     .ok_or_else(|| {

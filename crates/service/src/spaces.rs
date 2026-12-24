@@ -13,8 +13,8 @@ use std::time::Duration;
 use clast_browser_engine::{Context as _, CookieKey, DynContext};
 use clast_browser_engine_hosted::{key_of_wire, wire_key};
 use clast_browser_protocol::{
-    BrowserApp, ErrorBody, ErrorCode, Event, GrantEntry, JoinScope, Provenance, Reply,
-    SessionIdentity, SiteCookieKey,
+    ErrorBody, ErrorCode, Event, GrantEntry, JoinScope, Provenance, Reply, SessionIdentity,
+    SiteCookieKey,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -74,11 +74,12 @@ struct Kept {
     /// end with the service, so the next one deletes those it finds here.
     #[serde(default)]
     workspaces: Vec<String>,
-    /// The registered app that holds a store, by store. The Mac app holds
+    /// The socket of the registered app that holds a store, by store
+    /// ([`crate::browser_app`]). The Mac app holds
     /// those with no entry. No other app can open or delete a store: each
     /// has its own in its own container.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    apps: BTreeMap<String, BrowserApp>,
+    apps: BTreeMap<String, PathBuf>,
 }
 
 impl Kept {
@@ -87,9 +88,9 @@ impl Kept {
         self.deleted.push(Deleted { store, told: false });
     }
 
-    fn held_by(&mut self, store: &str, app: Option<&BrowserApp>) {
+    fn held_by(&mut self, store: &str, app: Option<&Path>) {
         if let Some(app) = app {
-            self.apps.insert(store.to_owned(), app.clone());
+            self.apps.insert(store.to_owned(), app.to_owned());
         }
     }
 }
@@ -174,7 +175,7 @@ impl Spaces {
 
     /// Keeps a new space, held by the registered `app`, or fails and keeps
     /// nothing of it.
-    pub(crate) fn add(&self, space: Space, app: Option<&BrowserApp>) -> io::Result<()> {
+    pub(crate) fn add(&self, space: Space, app: Option<&Path>) -> io::Result<()> {
         let store = space.store.clone();
         let added = self.change(|kept| {
             kept.last_id = kept.last_id.max(space.id);
@@ -218,37 +219,17 @@ impl Spaces {
 
     /// Keeps the store of a WebKit workspace that is no space, before the
     /// registered `app` or the Mac app opens it.
-    pub(crate) fn add_workspace(&self, store: &str, app: Option<&BrowserApp>) -> io::Result<()> {
+    pub(crate) fn add_workspace(&self, store: &str, app: Option<&Path>) -> io::Result<()> {
         self.change(|kept| {
             kept.workspaces.push(store.to_owned());
             kept.held_by(store, app);
         })
     }
 
-    /// The registered app that holds `store`; `None` for the Mac app.
-    fn app_of(&self, store: &str) -> Option<BrowserApp> {
+    /// The socket of the registered app that holds `store`; `None` for the
+    /// Mac app.
+    fn app_of(&self, store: &str) -> Option<PathBuf> {
         lock(&self.state).kept.apps.get(store).cloned()
-    }
-
-    /// The app that holds a store and listens on `socket`.
-    pub(crate) fn app_on(&self, socket: &Path) -> Option<BrowserApp> {
-        let state = lock(&self.state);
-        state
-            .kept
-            .apps
-            .values()
-            .find(|a| a.socket == socket)
-            .cloned()
-    }
-
-    /// `app` was registered: its program may have moved since it took the
-    /// stores it holds. The socket says that it is the same app.
-    pub(crate) fn app_moved(&self, app: &BrowserApp) -> io::Result<()> {
-        self.change(|kept| {
-            for held in kept.apps.values_mut().filter(|a| a.socket == app.socket) {
-                *held = app.clone();
-            }
-        })
     }
 
     /// The deleted space in `store` is closed, after any handoff.
@@ -483,7 +464,7 @@ impl Service {
         };
         // Kept first: a space whose store no file names loses its logins
         // with this service.
-        let added = self.spaces.add(space.clone(), self.app.get().as_ref());
+        let added = self.spaces.add(space.clone(), self.app.socket().as_deref());
         added.map_err(|e| not_kept(&e))?;
         Ok(self.list_space(grants, space))
     }
@@ -646,24 +627,23 @@ impl Service {
         self.forget_due(new_app, |_| true).await;
     }
 
-    /// The registered `app` runs now: tells it of the stores it still holds,
-    /// also of those it could not remove before.
-    pub(crate) async fn forget_held_by(&self, app: &BrowserApp) {
-        self.forget_due(true, |held| held.is_some_and(|h| h.socket == app.socket))
-            .await;
+    /// The registered app on socket `app` runs now: tells it of the stores it
+    /// still holds, also of those it could not remove before.
+    pub(crate) async fn forget_held_by(&self, app: &Path) {
+        self.forget_due(true, |held| held == Some(app)).await;
     }
 
-    async fn forget_due(&self, new_app: bool, by: impl Fn(Option<&BrowserApp>) -> bool) {
+    async fn forget_due(&self, new_app: bool, by: impl Fn(Option<&Path>) -> bool) {
         let _one = self.spaces.telling.lock().await;
         if self.spaces.flush().is_err() {
             return;
         }
         for store in self.spaces.to_forget(new_app) {
             let app = self.spaces.app_of(&store);
-            if !by(app.as_ref()) {
+            if !by(app.as_deref()) {
                 continue;
             }
-            let Some(launcher) = self.launcher(app.as_ref()) else {
+            let Some(launcher) = self.launcher(app.as_deref()) else {
                 continue;
             };
             let Some(removed) = launcher.forget(&store).await else {
@@ -797,26 +777,22 @@ mod tests {
     #[test]
     fn a_store_stays_with_the_app_that_holds_it() {
         let dir = tempfile::tempdir().unwrap();
-        let app = BrowserApp {
-            program: "/a/app".into(),
-            args: Vec::new(),
-            socket: "/a/app.sock".into(),
-        };
+        let app = Some(Path::new("/a/app.sock"));
         let spaces = Spaces::load(dir.path());
-        spaces.add(space("/a", "1"), Some(&app)).unwrap();
+        spaces.add(space("/a", "1"), app).unwrap();
         spaces.add(space("/b", "2"), None).unwrap();
-        spaces.add_workspace("left", Some(&app)).unwrap();
+        spaces.add_workspace("left", app).unwrap();
 
         let next = Spaces::load(dir.path());
-        assert_eq!(next.app_of("1").as_ref(), Some(&app));
+        assert_eq!(next.app_of("1").as_deref(), app);
         assert_eq!(next.app_of("2"), None);
         assert_eq!(next.to_forget(false), ["left"]);
         next.told("left", false).unwrap();
-        assert_eq!(next.app_of("left").as_ref(), Some(&app));
+        assert_eq!(next.app_of("left").as_deref(), app);
         next.told("left", true).unwrap();
         assert_eq!(next.app_of("left"), None);
         next.delete("1").unwrap();
-        assert_eq!(next.app_of("1").as_ref(), Some(&app), "still to remove");
+        assert_eq!(next.app_of("1").as_deref(), app, "still to remove");
 
         // While its space closes, an app may still be opening it.
         assert_eq!(next.to_forget(false), ["1"]);
