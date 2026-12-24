@@ -5873,16 +5873,17 @@ impl ChromiumContext {
             params["captureBeyondViewport"] = json!(true);
         }
         let left = || tab.revision.get() != revision;
-        let settled = self.settle_notes(&tab, notes).await?;
         // Chromium sizes the page for a clip and then puts back the size it
-        // had, over one set meanwhile.
+        // had, over one set meanwhile. Taken before the note markers: a resize
+        // waits for a viewport's capture, and that one for the markers.
         let sizing = match clip {
             Some(_) => Some(tab.sizing.lock().await),
             None => None,
         };
+        let settled = self.settle_notes(&tab, notes).await?;
         let shot = unless_left(left, self.call(&tab, "Page.captureScreenshot", params)).await;
-        drop(sizing);
         drop(settled);
+        drop(sizing);
         if left() {
             return Err(match area {
                 Area::Element(r) => EngineError::StaleRef(r.clone()),

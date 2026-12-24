@@ -561,3 +561,41 @@ async fn a_view_size_set_during_an_elements_screenshot_stays() {
         assert_eq!(title, format!("{}x{}", size[0], size[1]), "round {round}");
     }
 }
+
+/// Each waits for something another one can hold: a resize for the picture of
+/// the whole page, that one for the note markers, and an element's for the size.
+#[tokio::test]
+async fn screenshots_and_view_sizes_at_once_all_end() {
+    use clast_browser_engine::Area;
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let page = "data:text/html,<button>Size</button>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&tab).await.unwrap().text;
+    let button = button.split("[ref=").nth(1).unwrap();
+    let element = Area::Element(button.split(']').next().unwrap().to_owned());
+    let until = Instant::now() + Duration::from_secs(4);
+    // A resize can make a capture ask for another try.
+    let clipped = async {
+        while Instant::now() < until {
+            let _ = context.screenshot(&tab, &element).await;
+        }
+    };
+    let whole = async || {
+        while Instant::now() < until {
+            let _ = context.screenshot(&tab, &Area::Viewport).await;
+        }
+    };
+    let resized = async {
+        for height in (500..700).cycle() {
+            if Instant::now() >= until {
+                break;
+            }
+            let size = [700.0, f64::from(height)];
+            context.set_view(&tab, size, 2.0).await.unwrap();
+        }
+    };
+    let all = async { tokio::join!(clipped, whole(), whole(), resized) };
+    let ended = tokio::time::timeout(Duration::from_secs(14), all).await;
+    ended.expect("no call waits for another for ever");
+}
