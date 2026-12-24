@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{Area, Context, DriveInput, Engine, EngineError, TabId};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -273,6 +274,33 @@ async fn a_drag_cut_off_by_a_crash_holds_no_button() {
     assert!(matches!(up, Err(EngineError::PageCrashed)), "{up:?}");
     past_the_crash(async || context.navigate(&tab, &url).await).await;
     context.screenshot(&tab, &Area::Viewport).await.unwrap();
+}
+
+/// Chromium runs a script it was given before the crash in the next page too,
+/// so one that could not be removed stays listed.
+#[tokio::test]
+async fn a_startup_script_outlives_a_crash_until_it_is_removed() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let source = "addEventListener('load', () => document.title = 'script')";
+    let item = serde_json::json!({ "script": { "source": source } });
+    let add = SetupChange::Add(serde_json::from_value(item).unwrap());
+    let change = async |change| context.change_setup(&tab, change).await;
+    change(add).await.unwrap().unwrap();
+    let title = async || {
+        past_the_crash(async || context.navigate(&tab, &url).await).await;
+        context.tab_info(&tab).await.unwrap().title
+    };
+    kill_renderers(&chromium);
+    let removed = change(SetupChange::Remove(None)).await;
+    assert!(matches!(removed, Err(EngineError::PageCrashed)));
+    let listed = change(SetupChange::List).await.unwrap().unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(title().await, "script");
+    change(SetupChange::Remove(None)).await.unwrap().unwrap();
+    assert_eq!(title().await, "here");
 }
 
 /// A tab is woken before each call, also the one that loads a page again.

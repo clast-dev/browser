@@ -129,7 +129,7 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a screencast waits to start while a navigation swaps the page's
 /// renderer. A stalled machine takes seconds for that swap (#608).
 const SCREENCAST_WAIT: Duration = Duration::from_secs(5);
-/// How long a failed screenshot waits to hear that its page crashed.
+/// How long [`Shared::found_crashed`] waits for the page or its crash.
 const CRASH_REPORT_WAIT: Duration = Duration::from_millis(500);
 /// How long the stop of a recording waits for its first picture.
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(1);
@@ -2961,6 +2961,18 @@ impl Shared {
         Ok(())
     }
 
+    /// Whether the page crashed, also when Chromium has yet to report it: a
+    /// call the page must answer waits for that report. A page too busy to
+    /// answer in time did not.
+    async fn found_crashed(&self, tab: &Tab) -> bool {
+        let asked = json!({ "expression": "0" });
+        let session = Some(tab.session.as_str());
+        let alive = self
+            .cdp
+            .call_within(session, "Runtime.evaluate", asked, CRASH_REPORT_WAIT);
+        alive.await.is_err_and(|e| e.crashed)
+    }
+
     /// [`Context::change_setup`] on a loaded tab.
     async fn apply_setup(
         &self,
@@ -2969,6 +2981,11 @@ impl Shared {
     ) -> Result<std::result::Result<TestSetup, String>> {
         refuse_open(&tab.revision.dialog())?;
         clast_browser_engine::may_start()?;
+        // Chromium drops the commands of a page that crashed, but still runs
+        // its scripts in the next one: the state must not change either.
+        if self.found_crashed(tab).await {
+            return Err(EngineError::PageCrashed);
+        }
         // The state changes first: the page can report an item before the
         // browser's reply, and a lost reply must not bring one back.
         let changed = tab.revision.setup().change(&change);
@@ -6336,18 +6353,9 @@ impl Context for ChromiumContext {
         }
         let shot = match shot.expect("the page is still the one captured") {
             // A capture can fail just before Chromium reports the crash that
-            // ended it. A call the page must answer then waits for that report.
-            Err(e @ EngineError::Engine(_)) => {
-                let asked = json!({ "expression": "0" });
-                let session = Some(tab.session.as_str());
-                let alive = self
-                    .cdp
-                    .call_within(session, "Runtime.evaluate", asked, CRASH_REPORT_WAIT)
-                    .await;
-                return Err(match alive {
-                    Err(e) if e.crashed => EngineError::PageCrashed,
-                    _ => e,
-                });
+            // ended it.
+            Err(EngineError::Engine(_)) if self.found_crashed(&tab).await => {
+                return Err(EngineError::PageCrashed);
             }
             shot => shot?,
         };
