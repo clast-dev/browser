@@ -2226,12 +2226,16 @@ sent, so one the cache still has can read 304. Chromium does not report the
 answer to one that came without the network, from the cache, a service worker, a
 `blob:` or a `data:` URL. Its entry follows the worker instead:
 
-- `200` once the script loaded and its first run ended, with or without an
-  error in it. It is `pending` until then. A service worker's answer with another
-  status from 201 to 299 reads 200 too.
-- `failed` when the worker ended without a report that the script ran. That is
-  what a script that did not load looks like, such as a 404 from the cache. A
-  worker that closes in its first moments can look the same.
+- One from a `blob:` or a `data:` URL reads `200` as soon as the worker has it.
+- One from the cache or a service worker reads `200` once its first run ended,
+  with or without an error in it, and is `pending` until then. A service worker's
+  answer with another status from 201 to 299 reads 200 too.
+- It reads `failed` when the worker ended without a report that the script ran.
+  That is what a script that did not load looks like, such as a 404 from the
+  cache. A worker that ends in its first moments can look the same.
+
+A script stays `pending` when the page ended its worker, or left, before the
+script arrived: Chromium does not report that.
 
 While a tab has request rules, a script that the cache checked with the server
 reads 200, not 304. When a rule or the cache answers with a redirect, the entry

@@ -829,6 +829,16 @@ impl Log {
         }
     }
 
+    /// Notes that the worker whose script this request is for has its answer.
+    /// That can be an error, but a `blob:` or `data:` URL has none to give: one
+    /// that cannot be read starts no worker.
+    pub fn worker_started(&mut self, id: &str) {
+        let url = self.latest(id).map(|e| e.request.url.as_str());
+        if url.is_some_and(|url| url.starts_with("blob:") || url.starts_with("data:")) {
+            self.worker_ran(id);
+        }
+    }
+
     /// Notes that the worker whose script this request is for ran it, or found
     /// an error in it. Without an answer on the wire it came from the cache, a service worker, a
     /// `blob:` or a `data:` URL. Chromium takes only a script that came with a
@@ -1511,6 +1521,14 @@ mod tests {
         };
         for id in ["ran", "ended", "both", "late", "gone", "wire", "failed"] {
             log.record("Network.requestWillBeSent", &worker(id));
+            log.worker_started(id);
+        }
+        for (id, url) in [("blob", "blob:http://a/1"), ("data", "data:,1")] {
+            let mut own = worker(id);
+            own["request"]["url"] = url.into();
+            log.record("Network.requestWillBeSent", &own);
+            log.worker_started(id);
+            log.worker_ended(id);
         }
         let wire = |id: &str| {
             json!({"requestId": id, "statusCode": 404,
@@ -1539,6 +1557,8 @@ mod tests {
             (Some(404), None),
             (Some(404), None),
             (Some(404), Some("net::ERR_FAILED")),
+            (Some(200), None),
+            (Some(200), None),
         ];
         assert_eq!(listed, expected);
         for r in &entries {

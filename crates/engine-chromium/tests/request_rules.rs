@@ -781,6 +781,22 @@ async fn a_workers_script_from_no_server_is_listed_by_what_its_worker_did() {
             }
         }
     }
+
+    // One that ends in its first moments has run all the same.
+    let before = page.context.network(&page.tab).await.unwrap().entries.len();
+    let short = "const url = URL.createObjectURL(new Blob(['postMessage(0)']));
+        for (let i = 0; i < 100; i++) {
+            const worker = new Worker(url);
+            await heard(worker);
+            worker.terminate();
+        }
+        return 'all ran'";
+    assert_eq!(page.run(short).await, "all ran");
+    let requests = page.context.network(&page.tab).await.unwrap().entries;
+    assert_eq!(requests.len(), before + 100);
+    let wrong = requests[before..].iter().find(|r| r.status != Some(200));
+    assert!(wrong.is_none(), "{wrong:?}");
+
     let asked = |path| page.requests(path).len();
     let asked = ["/kept.js", "/lost.js", "/made.js", "/unmade.js"].map(asked);
     assert_eq!(asked, [3, 3, 0, 0], "once a stage, then from the cache");

@@ -1735,6 +1735,7 @@ fn frame_event(
             if params["targetInfo"]["type"] == "worker" {
                 // A worker has the id of the request for its script.
                 page.workers.insert(attached.to_owned(), frame.to_owned());
+                lock(&page.log).worker_started(frame);
                 if page.holding {
                     setup.extend([request_rules::report(), follow_frames(true)]);
                 }
