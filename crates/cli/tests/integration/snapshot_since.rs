@@ -38,7 +38,9 @@ async fn the_cli_and_mcp_share_a_baseline() {
     let id = baseline(&first);
     for same in [cli(&browser, &id).await, mcp(&browser, &id).await] {
         assert!(
-            same.contains(&format!("no changes\nbaseline: {id}")),
+            same.contains(&format!(
+                "no changes in what this snapshot covers\nbaseline: {id}"
+            )),
             "{same}"
         );
         assert!(!same.contains("untrusted-page-content"), "{same}");

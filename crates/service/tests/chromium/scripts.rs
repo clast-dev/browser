@@ -20,6 +20,7 @@ const CREDENTIALS: &[&str] = &[
 pub(crate) struct Service {
     child: Child,
     state: tempfile::TempDir,
+    host_token: String,
     pub(crate) client: Client,
 }
 
@@ -44,20 +45,27 @@ impl Service {
             assert!(Instant::now() < deadline, "clast-browserd did not start");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let client = Self::client_of(state.path()).await;
+        let (client, host_token) = Self::client_of(state.path()).await;
         Self {
             child,
             state,
+            host_token,
             client,
         }
     }
 
     /// A client of a workspace of its own.
     pub(crate) async fn another_client(&self) -> Client {
-        Self::client_of(self.state.path()).await
+        Self::client_of(self.state.path()).await.0
     }
 
-    async fn client_of(state: &std::path::Path) -> Client {
+    /// The person's app in the first client's workspace.
+    pub(crate) async fn app(&self) -> Client {
+        let socket = self.state.path().join("browser.sock");
+        Client::connect(&socket, &self.host_token).await.unwrap()
+    }
+
+    async fn client_of(state: &std::path::Path) -> (Client, String) {
         let socket = state.join("browser.sock");
         let owner = std::fs::read_to_string(state.join("state/owner-token")).unwrap();
         let mut owner = Client::connect(&socket, &owner).await.unwrap();
@@ -65,7 +73,8 @@ impl Service {
             .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
             .await
             .unwrap();
-        Client::connect(&socket, &grant.token).await.unwrap()
+        let client = Client::connect(&socket, &grant.token).await.unwrap();
+        (client, grant.host_token)
     }
 }
 

@@ -14,23 +14,30 @@ fn page() -> String {
     ))
 }
 
-/// `old` with the hunks of `changes` applied, each line checked against it.
+/// `old` with the hunks of `changes` applied, each number and removed line
+/// checked against it.
 fn apply(old: &str, changes: &str) -> String {
     let old: Vec<&str> = old.lines().collect();
     let (mut out, mut at) = (Vec::new(), 0);
-    for line in changes.lines() {
-        if let Some(hunk) = line.strip_prefix("@@ -") {
-            let (start, count) = hunk.split(' ').next().unwrap().split_once(',').unwrap();
-            let (start, count): (usize, usize) = (start.parse().unwrap(), count.parse().unwrap());
-            let start = if count == 0 { start } else { start - 1 };
-            out.extend(&old[at..start]);
-            at = start;
-        } else if let Some(gone) = line.strip_prefix('-') {
-            assert_eq!(old[at], gone);
-            at += 1;
-        } else {
-            out.push(line.strip_prefix('+').unwrap());
+    let mut lines = changes.lines().peekable();
+    while let Some(line) = lines.next() {
+        let ranges = line.strip_prefix("@@ -").expect(line);
+        let (ranges, _) = ranges.split_once(" @@").unwrap();
+        let (was, is) = ranges.split_once(" +").unwrap();
+        let [(from, gone), (to, come)] = [was, is].map(|range| {
+            let (start, count) = range.split_once(',').unwrap();
+            let count: usize = count.parse().unwrap();
+            (start.parse::<usize>().unwrap() - count.min(1), count)
+        });
+        out.extend(&old[at..from]);
+        assert_eq!(out.len(), to, "{line}");
+        for removed in &old[from..from + gone] {
+            assert_eq!(lines.next().unwrap().strip_prefix('-'), Some(*removed));
         }
+        for _ in 0..come {
+            out.push(lines.next().unwrap().strip_prefix('+').unwrap());
+        }
+        at = from + gone;
     }
     out.extend(&old[at..]);
     out.into_iter().map(|line| format!("{line}\n")).collect()
@@ -88,23 +95,13 @@ async fn the_changes_turn_the_baseline_into_the_page() {
         }
         let changes = since(client, &tab, &scope, &first_id).await;
         let text = &changes.content.text;
-        let fresh = client.snapshot_scoped(&tab, scope.clone()).await.unwrap();
-        assert_eq!(apply(&first, text), fresh.content.text, "{text}");
-        assert!(
-            text.len() * 20 < fresh.content.text.len(),
-            "{} of {} bytes: {text}",
-            text.len(),
-            fresh.content.text.len()
-        );
-
         // The disabled button, and the same text on another element.
         assert!(text.contains("\"Send\" [disabled]"), "{text}");
         let again = text.lines().filter(|l| l.contains("\"Cancel 150\""));
         assert_eq!(again.count(), 2, "{text}");
-        for gone in [dropped, swapped] {
+        for gone in [&dropped, &swapped] {
             assert!(text.contains(&format!("[ref={gone}]")), "{text}");
-            assert!(!fresh.content.text.contains(&format!("[ref={gone}]")));
-            let refused = client.click(&tab, &gone).await.unwrap_err();
+            let refused = client.click(&tab, gone).await.unwrap_err();
             // Detached, or gone already.
             let code = refused.code().unwrap();
             assert!(
@@ -112,17 +109,31 @@ async fn the_changes_turn_the_baseline_into_the_page() {
                 "{refused}"
             );
         }
+        let fresh = client.snapshot_scoped(&tab, scope.clone()).await.unwrap();
+        let fresh = fresh.content.text;
+        assert_eq!(apply(&first, text), fresh, "{text}");
+        assert!(
+            text.len() * 20 < fresh.len(),
+            "{} of {} bytes: {text}",
+            text.len(),
+            fresh.len()
+        );
+        assert!(!fresh.contains(&format!("[ref={dropped}]")));
+        assert!(!fresh.contains(&format!("[ref={swapped}]")));
 
-        // A ref only the changes named works; the next changes start there.
-        let added = ref_of(text, "Cancel new\"");
-        client.click(&tab, &added).await.unwrap();
+        // The next changes start where these ended.
         let id = changes.baseline.unwrap();
+        let after = client.snapshot(&tab).await.unwrap().content.text;
+        assert!(!after.contains("Cancelled new"), "no refused click counts");
+        client
+            .click(&tab, &ref_of(text, "Cancel new\""))
+            .await
+            .unwrap();
+        let after = client.snapshot(&tab).await.unwrap().content.text;
+        assert!(after.contains("\"Cancelled new\""), "{after}");
         let next = since(client, &tab, &scope, &id).await;
         let now = client.snapshot_scoped(&tab, scope.clone()).await.unwrap();
-        assert_eq!(
-            apply(&fresh.content.text, &next.content.text),
-            now.content.text
-        );
+        assert_eq!(apply(&fresh, &next.content.text), now.content.text);
         // The first baseline is still there for a client that lost a reply.
         let replay = since(client, &tab, &scope, &first_id).await;
         assert_eq!(apply(&first, &replay.content.text), now.content.text);
@@ -132,7 +143,7 @@ async fn the_changes_turn_the_baseline_into_the_page() {
 #[tokio::test]
 async fn a_baseline_serves_one_page_scope_tab_and_client() {
     let mut service = Service::start().await;
-    let mut other = service.another_client().await;
+    let (mut other, mut app) = (service.another_client().await, service.app().await);
     let client = &mut service.client;
     let all = SnapshotScope::default();
     let tab = client.open_tab(Some(&page())).await.unwrap();
@@ -167,6 +178,8 @@ async fn a_baseline_serves_one_page_scope_tab_and_client() {
     assert_eq!(theirs, tab, "each workspace counts its own tabs");
     let stranger = since(&mut other, &theirs, &all, &id).await;
     assert_eq!(whole(&stranger), Some(WholeReason::UnknownBaseline));
+    let from_app = since(&mut app, &tab, &all, &id).await;
+    assert_eq!(whole(&from_app), Some(WholeReason::UnknownBaseline));
 
     client.reload(&tab).await.unwrap();
     let after = since(client, &tab, &all, &id).await;
@@ -180,4 +193,33 @@ async fn a_baseline_serves_one_page_scope_tab_and_client() {
     let expired = since(client, &tab, &all, &same.baseline.unwrap()).await;
     assert_eq!(whole(&expired), Some(WholeReason::UnknownBaseline));
     assert!(expired.content.text.contains("\"Cancel 200\""));
+}
+
+#[tokio::test]
+async fn a_password_learned_since_never_shows_in_the_changes() {
+    let mut service = Service::start().await;
+    let client = &mut service.client;
+    // The first is too short to hide inside a longer text.
+    for password in ["12", "Hunter22"] {
+        let rows = "<p>row</p>".repeat(30);
+        let page = format!(
+            "data:text/html,<p id=copy>{password}</p>\
+             <button onclick=\"copy.remove()\">Go</button>\
+             <input type=password aria-label=Code>{rows}"
+        );
+        let tab = client.open_tab(Some(&page)).await.unwrap();
+        let all = SnapshotScope::default();
+        let first = since(client, &tab, &all, SNAPSHOT_START).await;
+        let text = &first.content.text;
+        assert!(text.contains(password), "{text}");
+        let field = ref_of(text, "\"Code\"");
+        client.fill(&tab, &field, password).await.unwrap();
+        client.click(&tab, &ref_of(text, "\"Go\"")).await.unwrap();
+        let after = since(client, &tab, &all, &first.baseline.unwrap()).await;
+        assert_eq!(whole(&after), Some(WholeReason::Password));
+        let text = after.content.text.to_lowercase();
+        assert!(!text.contains(&password.to_lowercase()), "{text}");
+        let same = since(client, &tab, &all, &after.baseline.unwrap()).await;
+        assert_eq!(same.content.text, "");
+    }
 }

@@ -2187,39 +2187,48 @@ pub fn describe_messages(m: &NetworkMessages) -> String {
     lines.join("\n")
 }
 
-/// What a reply to [`SnapshotScope::since`] holds and the baseline for the next
-/// one, as lines before its content. The MCP adapter and the CLI both print it.
+/// What the reply to a snapshot with [`SnapshotScope::since`] holds and the
+/// baseline for the next one, as lines before its content. The MCP adapter and
+/// the CLI both print it.
 pub fn describe_compared(s: &Snapshot) -> String {
     let content = match s.compared {
-        None => None,
+        None if s.baseline.is_none() => {
+            "whole snapshot, no baseline: this service is too old for since".to_owned()
+        }
+        None => "whole snapshot".to_owned(),
         Some(Compared::Changes {
             removed: 0,
             added: 0,
-        }) => Some("no changes".to_owned()),
-        Some(Compared::Changes { removed, added }) => Some(format!(
-            "changes: -{removed} +{added} lines, as a unified diff; every other line is as before, with its ref"
-        )),
-        Some(Compared::Whole { reason }) => Some(format!(
-            "whole snapshot: {}",
-            match reason {
-                WholeReason::UnknownBaseline =>
-                    "that baseline expired, or is of another tab or client",
-                WholeReason::Navigated => "the page navigated, so every earlier ref is stale",
-                WholeReason::OtherScope => "that baseline has other options",
-                WholeReason::Truncated =>
-                    "the item limit cut it, so it cannot be compared; use depth, interactive or a ref to make it smaller",
-                WholeReason::TooLarge => "it is too large to compare",
-                WholeReason::Shorter => "it is shorter than its changes",
-                WholeReason::Unknown => "it could not be compared",
+        }) => "no changes in what this snapshot covers".to_owned(),
+        Some(Compared::Changes { removed, added }) => format!(
+            "changes: -{removed} +{added} lines, a unified diff without context. Lines not shown are unchanged, refs included. A ref on a - line and on no + line is gone."
+        ),
+        Some(Compared::Whole { reason }) => match reason {
+            WholeReason::UnknownBaseline => {
+                "whole snapshot: that baseline expired, or is of another tab or client"
             }
-        )),
+            WholeReason::Navigated => {
+                "whole snapshot: the page navigated, so every earlier ref is stale"
+            }
+            WholeReason::OtherScope => "whole snapshot: that baseline has other options",
+            WholeReason::Truncated => {
+                "not compared, no baseline: this snapshot is cut at its item limit, not whole. Raise the limit, or narrow it with depth, interactive or an element"
+            }
+            WholeReason::TooLarge => "whole snapshot, no baseline: it is too large to compare",
+            WholeReason::Password => {
+                "whole snapshot: it hides a password that the baseline may show"
+            }
+            WholeReason::Shorter => "whole snapshot: it is shorter than its changes",
+            WholeReason::Unknown => "whole snapshot: it could not be compared",
+        }
+        .to_owned(),
         Some(Compared::Unknown) => {
-            Some("the service compared this in a way this version does not know".to_owned())
+            "the service compared this in a way this version does not know".to_owned()
         }
     };
-    let baseline = s.baseline.as_ref().map(|id| format!("baseline: {id}"));
-    let lines = content.into_iter().chain(baseline);
-    lines.map(|line| line + "\n").collect()
+    let baseline = s.baseline.as_ref();
+    let baseline = baseline.map_or(String::new(), |id| format!("baseline: {id}\n"));
+    format!("{content}\n{baseline}")
 }
 
 /// An inspected element: its selectors, then its HTML, between

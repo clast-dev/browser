@@ -932,9 +932,12 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             }
             ["snapshot", t, options @ ..] => {
                 let scope = scope(options).expect("checked by valid()");
+                let asked = scope.since.is_some();
                 let snap = c.snapshot_scoped(&tab(t), scope).await?;
                 println!("url: {}", snap.url);
-                print!("{}", describe_compared(&snap));
+                if asked {
+                    print!("{}", describe_compared(&snap));
+                }
                 if snap.omitted > 0 {
                     println!("omitted: {} lines", snap.omitted);
                 }

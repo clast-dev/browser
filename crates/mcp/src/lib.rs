@@ -1727,6 +1727,7 @@ impl Session {
                     max_items: count("max_items"),
                     since: args.get("since").map(|_| arg("since").to_owned()),
                 };
+                let asked = scope.since.is_some();
                 let snap = c.snapshot_scoped(&tab, scope).await;
                 main.capture(c);
                 let snap = snap?;
@@ -1737,7 +1738,10 @@ impl Session {
                          interactive, or pass the ref of a line marked [+N] (children cut by depth)\n"
                     ),
                 };
-                let compared = describe_compared(&snap);
+                let compared = match asked {
+                    true => describe_compared(&snap),
+                    false => String::new(),
+                };
                 let content = match snap.compared {
                     Some(Compared::Changes {
                         removed: 0,
@@ -2866,7 +2870,7 @@ fn tools() -> Value {
                 "depth": { "type": "integer", "minimum": 0 },
                 "interactive": { "type": "boolean", "description": "Only elements with a ref." },
                 "max_items": { "type": "integer", "minimum": 0 },
-                "since": { "type": "string", "description": "\"start\" or a reply's baseline: only what changed since." },
+                "since": { "type": "string", "description": "\"start\": the whole snapshot and a baseline id. That id: only the lines changed since." },
             }), &["tab"]),
         },
         { "name": "inspect", "description": "An element's HTML and stable CSS selectors with match counts, by ref or selector. One marked unique works as a workflow selector.", "inputSchema": tab_ref(json!({ "selector": string, "depth": { "type": "integer", "minimum": 0 }, "max_bytes": { "type": "integer", "minimum": 0 } }), &["tab"]) },

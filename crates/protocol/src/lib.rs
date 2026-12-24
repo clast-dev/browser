@@ -5700,8 +5700,7 @@ pub enum Compared {
     /// no change. Line numbers count the lines of the two whole snapshots,
     /// and a hunk's heading is the line that contains it. A line that is not
     /// there kept its ref; the ref of a `-` line without the same ref on a
-    /// `+` line is gone from the snapshot. A password the tab learned after
-    /// the baseline shows as `[secret]` in a `-` line.
+    /// `+` line is gone from the snapshot.
     Changes { removed: u64, added: u64 },
     /// The whole snapshot, which replaces the baseline.
     Whole { reason: WholeReason },
@@ -5719,11 +5718,13 @@ pub enum WholeReason {
     Navigated,
     /// The baseline has another scope.
     OtherScope,
-    /// `max_items` cut lines off the end, so changes would name lines that
-    /// only moved past it.
+    /// Not whole: `max_items` or the engine cut lines off the end, so changes
+    /// would name lines that only moved past it.
     Truncated,
     /// The snapshot is too large to keep.
     TooLarge,
+    /// It hides a password that the baseline may show.
+    Password,
     /// The whole snapshot is shorter than its changes.
     Shorter,
     #[serde(other)]

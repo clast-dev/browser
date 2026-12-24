@@ -414,14 +414,16 @@ enum Access {
 }
 
 impl Access {
-    /// The grant a client was let in with; none for the workspace's own token.
-    fn grant(&self) -> Option<&str> {
+    /// Which of a workspace's clients this is: its grant, the person's app, or
+    /// none for the workspace's own token.
+    fn client(&self) -> Option<&str> {
         match self {
             Self::Paired(grant)
             | Self::Feature(grant)
             | Self::App(grant)
             | Self::Tab { grant, .. } => Some(grant),
-            Self::Agent | Self::Resumed | Self::Host | Self::Owner => None,
+            Self::Host => Some("host"),
+            Self::Agent | Self::Resumed | Self::Owner => None,
         }
     }
 
@@ -876,6 +878,8 @@ impl Stream {
         if *feeding == Some(generation) {
             *feeding = None;
             self.asleep.store(true, Ordering::Relaxed);
+            // Its pages load again, as other documents.
+            self.baselines.clear();
         }
     }
 
@@ -4594,14 +4598,18 @@ impl Service {
                     },
                     Some(since) => {
                         let of = baselines::Shown {
-                            grant: access.grant().map(str::to_owned),
+                            client: access.client().map(str::to_owned),
                             tab: client_tab(tab.0, epoch),
                             scope,
                             revision: snap.revision,
                         };
-                        let hide = secrets::Redactor::held(passwords.iter());
-                        let baselines = &entry.events.baselines;
-                        baselines.answer(&since, of, scoped, hide.as_deref())
+                        let events = entry.events.clone();
+                        let comparing = tokio::task::spawn_blocking(move || {
+                            events.baselines.answer(&since, of, scoped, passwords)
+                        });
+                        comparing.await.map_err(|e| {
+                            err(ErrorCode::Engine, &format!("comparing snapshots: {e}"))
+                        })?
                     }
                 };
                 Ok(Reply::Snapshot(Snapshot {
