@@ -806,6 +806,14 @@ struct Parked {
 /// A page's sessionStorage items and the top-level origin they belong to.
 type SessionStorage = (String, Vec<(String, String)>);
 
+/// What an unload read from a tab's page before it closed it.
+struct LastShown {
+    url: String,
+    title: String,
+    revision: u64,
+    session_storage: Option<SessionStorage>,
+}
+
 /// How long the scripts of a page that is given up may still run. What one
 /// that is cut off writes after that may be written again.
 const GIVE_UP_WITHIN: Duration = Duration::from_secs(10);
@@ -1063,6 +1071,7 @@ async fn discard_trace(cdp: Arc<Cdp>, session: String) {
 }
 
 struct Tab {
+    id: TabId,
     target: String,
     session: String,
     revision: cdp::Revision,
@@ -1075,6 +1084,7 @@ struct Tab {
     frame_worlds: std::sync::Mutex<FrameWorlds>,
     /// Serializes client navigations, snapshots and actions. Shared so
     /// that work outliving its call (a chord's key events) keeps holding it.
+    /// Taken with [`Tab::turn`] only.
     busy: Arc<Mutex<()>>,
     loading: navigation::Loading,
     stops: navigation::Stops,
@@ -1272,6 +1282,22 @@ fn lock_button(tab: &Tab) -> std::sync::MutexGuard<'_, pointer::Button> {
 impl Tab {
     fn touch(&self) {
         *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    /// The tab's `busy` lock. A call that waited for it while the tab closed
+    /// fails: the page it would find is the blank one of [`Shared::leave_held`].
+    async fn turn(&self) -> Result<OwnedMutexGuard<()>> {
+        let turn = self.busy.clone().lock_owned().await;
+        self.still_open()?;
+        Ok(turn)
+    }
+
+    fn still_open(&self) -> Result<()> {
+        let open = *self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if !open || self.closing.load(Ordering::Relaxed) {
+            return Err(EngineError::UnknownTab(self.id.0.clone()));
+        }
+        Ok(())
     }
 
     /// Input is about to reach the page. Recorded against the revision
@@ -1537,7 +1563,7 @@ impl Shared {
             .live_tab(tab)
             .await?
             .ok_or_else(|| EngineError::NavigationFailed("no history entry".into()))?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         self.traverse(&tab, offset).await
     }
 
@@ -1763,107 +1789,146 @@ impl Shared {
     }
 
     async fn unload_now(&self, id: &str, target: &str, idle: Duration, by_timer: bool) -> bool {
-        // Shown while it is parked; refreshed below once no call can
-        // change the page.
-        let Ok((url, title)) = self.target_info(target).await else {
-            return false;
-        };
         let restoring: Arc<Mutex<()>> = Arc::default();
         let _held = restoring.clone().lock_owned().await;
-        let mut tab = {
-            let mut registry = self.tabs.lock().await;
-            if !matches!(registry.get(id), Some(Slot::Live(t))
-                if t.target == target && unused(t, idle) && !(by_timer && t.touched()))
-            {
-                return false;
-            }
-            let Some(Slot::Live(tab)) = registry.remove(id) else {
-                return false;
-            };
-            // One reference, checked under the lock: nobody else holds it.
-            let mut tab = match Arc::try_unwrap(tab) {
-                Ok(tab) => tab,
-                Err(shared) => {
-                    registry.insert(id.to_owned(), Slot::Live(shared));
-                    return false;
-                }
-            };
-            let parked = Parked {
-                info: TabInfo {
-                    url,
-                    title,
-                    revision: tab.revision.get(),
-                    can_go_back: false,
-                    can_go_forward: false,
-                    opener: None,
-                },
-                refs: std::mem::take(tab.refs.get_mut()),
-                log: tab.log.clone(),
-                restoring: restoring.clone(),
-                restoring_page: Weak::new(),
-                loading: Arc::default(),
-                closing: true,
-                session_storage: None,
-                viewport: tab.sizing.get_mut().explicit,
-                media: *tab.media.get_mut().unwrap_or_else(|e| e.into_inner()),
-                setup: tab.revision.shared_setup(),
-                rules: tab.revision.shared_rules(),
-            };
-            registry.insert(id.to_owned(), Slot::Unloaded(Box::new(parked)));
-            tab
+        let Some(mut tab) = self.park(id, target, idle, by_timer, &restoring).await else {
+            return false;
         };
         self.settle_pick_on_unload(&mut tab, &TabId(id.to_owned()))
             .await;
         // Read while no call can change the page: what it shows now.
-        let info = self.target_info(target).await;
-        let session_storage = match &info {
-            Ok((url, _)) => self.session_storage(&tab, url).await,
+        let last = match self.target_info(target).await {
+            Ok((url, title)) => Some(LastShown {
+                session_storage: self.session_storage(&tab, &url).await,
+                url,
+                title,
+                revision: tab.revision.get(),
+            }),
             Err(_) => None,
         };
-        let revision = tab.revision.get();
-        let left = match &info {
-            Ok(_) => self.leave_held(&tab).await,
-            Err(_) => None,
+        let left = match &last {
+            Some(_) => self.leave_held(&tab).await,
+            None => None,
         };
-        let closed = match &info {
-            Ok(_) => self
+        let closed = match &last {
+            Some(_) => self
                 .cdp
                 .call(None, "Target.closeTarget", json!({ "targetId": target }))
                 .await
                 .is_ok(),
-            Err(_) => false,
+            None => false,
         };
         // A close can take effect although its reply failed.
-        let gone = closed
-            || self
-                .live_targets()
-                .await
-                .is_ok_and(|l| !l.contains_key(target));
+        let gone = closed || self.target_gone(target).await;
         // Before the registry is locked, for no other tab waits on this one's
         // page; its own calls wait for the restore lock.
         if !gone && let Some(url) = left {
             self.come_back(&tab, &url).await;
         }
+        self.settle_unload(id, tab, &restoring, last, gone).await
+    }
+
+    /// Takes the tab out of the registry if no call uses it and leaves it
+    /// parked there as still closing, until [`Self::settle_unload`].
+    async fn park(
+        &self,
+        id: &str,
+        target: &str,
+        idle: Duration,
+        by_timer: bool,
+        restoring: &Arc<Mutex<()>>,
+    ) -> Option<Tab> {
+        // Shown while it is parked; refreshed once no call can change the
+        // page.
+        let (url, title) = self.target_info(target).await.ok()?;
         let mut registry = self.tabs.lock().await;
+        if !matches!(registry.get(id), Some(Slot::Live(t))
+            if t.target == target && unused(t, idle) && !(by_timer && t.touched()))
+        {
+            return None;
+        }
+        let Some(Slot::Live(tab)) = registry.remove(id) else {
+            return None;
+        };
+        // One reference, checked under the lock: nobody else holds it.
+        let mut tab = match Arc::try_unwrap(tab) {
+            Ok(tab) => tab,
+            Err(shared) => {
+                registry.insert(id.to_owned(), Slot::Live(shared));
+                return None;
+            }
+        };
+        let parked = Parked {
+            info: TabInfo {
+                url,
+                title,
+                revision: tab.revision.get(),
+                can_go_back: false,
+                can_go_forward: false,
+                opener: None,
+            },
+            refs: std::mem::take(tab.refs.get_mut()),
+            log: tab.log.clone(),
+            restoring: restoring.clone(),
+            restoring_page: Weak::new(),
+            loading: Arc::default(),
+            closing: true,
+            session_storage: None,
+            viewport: tab.sizing.get_mut().explicit,
+            media: *tab.media.get_mut().unwrap_or_else(|e| e.into_inner()),
+            setup: tab.revision.shared_setup(),
+            rules: tab.revision.shared_rules(),
+        };
+        registry.insert(id.to_owned(), Slot::Unloaded(Box::new(parked)));
+        Some(tab)
+    }
+
+    /// Whether the browser says that it has no page `target` any more.
+    async fn target_gone(&self, target: &str) -> bool {
+        self.live_targets()
+            .await
+            .is_ok_and(|live| !live.contains_key(target))
+    }
+
+    /// Ends the unload of a tab that [`Self::park`] took out: it stays
+    /// unloaded if its page is `gone`, else it is back as it was. Returns
+    /// whether it unloaded.
+    async fn settle_unload(
+        &self,
+        id: &str,
+        mut tab: Tab,
+        restoring: &Arc<Mutex<()>>,
+        last: Option<LastShown>,
+        mut gone: bool,
+    ) -> bool {
+        let mut registry = self.tabs.lock().await;
+        // The page can go after the browser was asked about it. Its
+        // watcher found the tab parked then and never looks again. Asked anew,
+        // for another inspector ends the session of a page that stays.
+        if !gone && tab.revision.detached() {
+            drop(registry);
+            gone = self.target_gone(&tab.target).await;
+            registry = self.tabs.lock().await;
+        }
         if gone {
             // Its page is gone: its watcher sends nothing more, also not
             // after a close of the parked tab (round 3 on #673), which
             // needs this registry lock.
             *tab.open.lock().unwrap_or_else(|e| e.into_inner()) = false;
         }
-        let ours = matches!(registry.get(id), Some(Slot::Unloaded(p)) if Arc::ptr_eq(&p.restoring, &restoring));
-        match (ours, gone, info) {
-            (true, true, Ok((url, title))) => {
+        let ours = matches!(registry.get(id), Some(Slot::Unloaded(p)) if Arc::ptr_eq(&p.restoring, restoring));
+        match (ours, gone, last) {
+            (true, true, Some(last)) => {
                 if let Some(Slot::Unloaded(p)) = registry.get_mut(id) {
-                    p.info.url = url;
-                    p.info.title = title;
-                    p.info.revision = revision;
+                    p.info.url = last.url;
+                    p.info.title = last.title;
+                    p.info.revision = last.revision;
                     p.closing = false;
-                    p.session_storage = session_storage;
+                    p.session_storage = last.session_storage;
                 }
                 true
             }
-            (true, true, Err(_)) => {
+            (true, true, None) => {
                 // The page went away on its own before it could be read:
                 // nothing to reload, like a page that closed itself.
                 registry.remove(id);
@@ -1882,7 +1947,7 @@ impl Shared {
                 // Closed by its client meanwhile: its page must go too.
                 drop(registry);
                 if !gone {
-                    self.close_target(target).await;
+                    self.close_target(&tab.target).await;
                 }
                 false
             }
@@ -2501,6 +2566,7 @@ impl Shared {
         let (answering, ask) =
             certificates::Answering::start(&self.cdp, &self.certificates, &session, &log);
         let tab = Tab {
+            id: id.clone(),
             target: target.to_owned(),
             open,
             leaving,
@@ -2623,7 +2689,7 @@ impl Shared {
         gone: &AtomicBool,
     ) -> Result<()> {
         let left = || EngineError::Engine("the upload's caller went away".into());
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let revision = tab.revision.get();
         let mut element = self.element(tab, r).await?;
         if self.hear_stops(tab, element.session(tab)).await? {
@@ -3710,7 +3776,7 @@ impl Shared {
         thrown: impl FnOnce() -> EngineError,
     ) -> Result<LocateMatch<Located>> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let revision = tab.revision.get();
         let group = "clast-locate";
         let found = async {
@@ -3955,7 +4021,7 @@ impl Shared {
         show_revealed_passwords: bool,
     ) -> Result<PageSnapshot> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let revision = tab.revision.get();
         let root = match root {
             Some(r) => Some((r, self.element(&tab, r).await?)),
@@ -5002,7 +5068,7 @@ impl ChromiumContext {
             // Sent again if the one on its way had gone out: a second
             // release of a button that is up does nothing. A page that asks
             // before leaving gets it once that is answered.
-            let _busy = live.busy.lock().await;
+            let _busy = live.turn().await?;
             self.after_dialog(&live, method, params);
             match input {
                 D::Up { .. } => live.pressed.store(false, Ordering::Relaxed),
@@ -5047,7 +5113,7 @@ impl ChromiumContext {
             return Ok(Driven::Done);
         }
         let tab = self.tab(tab).await?;
-        let busy = Arc::clone(&tab.busy).lock_owned().await;
+        let busy = tab.turn().await?;
         let loads = match input {
             DriveInput::Click { .. }
             | DriveInput::Down { .. }
@@ -5285,12 +5351,13 @@ impl ChromiumContext {
         // in between would move the box.
         let _busy = match area {
             Area::Viewport => None,
-            _ => Some(tab.busy.lock().await),
+            _ => Some(tab.turn().await?),
         };
         // A clipped screenshot temporarily changes the compositor's origin.
         // Never sample the viewport during that override or a live drag.
         let _viewport = if matches!(area, Area::Viewport) {
             let guard = tab.capture.lock().await;
+            tab.still_open()?;
             if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
                 return Err(EngineError::CannotCapture("pointer button held".into()));
             }
@@ -5699,7 +5766,7 @@ impl Context for ChromiumContext {
             tab: id.clone(),
         };
         let loaded = async {
-            let _busy = tab.busy.lock().await;
+            let _busy = tab.turn().await?;
             self.navigate_tab(&tab, url).await?;
             // Going back must not reach the blank page it started on.
             self.forget_initial_blank(&tab).await
@@ -5877,7 +5944,7 @@ impl Context for ChromiumContext {
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
         clast_browser_engine::may_start()?;
         let (tab, restored) = self.loaded(tab, true).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         // Restoring already replaced the page: a refusal here would leave
         // the tab blank.
         if !restored {
@@ -5896,7 +5963,7 @@ impl Context for ChromiumContext {
     async fn set_viewport(&self, tab: &TabId, viewport: Option<Viewport>) -> Result<()> {
         clast_browser_engine::may_start()?;
         let tab = self.tab(tab).await?;
-        let busy = tab.busy.clone().lock_owned().await;
+        let busy = tab.turn().await?;
         let engine = self.0.clone();
         let check = clast_browser_engine::StartCheck::current();
         // CDP can apply an override after its caller cancels. Keep the tab's
@@ -5916,7 +5983,7 @@ impl Context for ChromiumContext {
     async fn emulate_media(&self, tab: &TabId, features: MediaFeatures) -> Result<()> {
         clast_browser_engine::may_start()?;
         let tab = self.tab(tab).await?;
-        let busy = tab.busy.clone().lock_owned().await;
+        let busy = tab.turn().await?;
         let engine = self.0.clone();
         let check = clast_browser_engine::StartCheck::current();
         // Keep the tab's turn and record the confirmed values if the caller leaves.
@@ -6086,7 +6153,7 @@ impl Context for ChromiumContext {
                 return Ok(changed.map(|(listed, _)| listed));
             }
         };
-        let busy = tab.busy.clone().lock_owned().await;
+        let busy = tab.turn().await?;
         let engine = self.0.clone();
         let check = clast_browser_engine::StartCheck::current();
         // Its own task: a caller that goes away leaves no change half made.
@@ -6112,7 +6179,7 @@ impl Context for ChromiumContext {
         if restored {
             return Ok(());
         }
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         clast_browser_engine::may_start()?;
         self.reload_tab(&tab).await
     }
@@ -6151,7 +6218,7 @@ impl Context for ChromiumContext {
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let element = self.input_element(&tab, r).await?;
         tab.mark_input();
         if element.frame.is_some() {
@@ -6205,7 +6272,7 @@ impl Context for ChromiumContext {
         frame: PointFrame,
     ) -> Result<()> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         if !matches!(pointer, Pointer::Up(_)) {
             self.hear_stops(&tab, &tab.session).await?;
         }
@@ -6305,7 +6372,7 @@ impl Context for ChromiumContext {
         let Some(tab) = self.live_tab(tab).await? else {
             return Err(overlay::stale());
         };
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         self.place_overlay(&tab, layer, revision, items).await
     }
 
@@ -6313,7 +6380,7 @@ impl Context for ChromiumContext {
         let Some(tab) = self.live_tab(tab).await? else {
             return Ok(());
         };
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let Some((_, world)) = *tab.world.lock().await else {
             return Ok(());
         };
@@ -6332,7 +6399,7 @@ impl Context for ChromiumContext {
                 _ => Err(overlay::stale()),
             };
         };
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         self.place_notes(&tab, revision, markers).await
     }
 
@@ -6354,14 +6421,14 @@ impl Context for ChromiumContext {
             None => return Err(EngineError::UnknownTab(tab.0.clone())),
         };
         // After the tab's running call, which may resolve its ref again.
-        let _busy = live.busy.lock().await;
+        let _busy = live.turn().await?;
         live.refs.lock().await.forget();
         Ok(())
     }
 
     async fn is_visible(&self, tab: &TabId, r: &str) -> Result<bool> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let revision = tab.revision.get();
         let element = self.element(&tab, r).await?;
         let group = "clast-visible";
@@ -6388,7 +6455,7 @@ impl Context for ChromiumContext {
 
     async fn describe(&self, tab: &TabId, r: &str) -> Result<Described> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let revision = tab.revision.get();
         let element = self.element(&tab, r).await?;
         let group = "clast-describe";
@@ -6426,7 +6493,7 @@ impl Context for ChromiumContext {
         options: &InspectOptions,
     ) -> Result<Option<Inspected>> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let revision = tab.revision.get();
         let (script, options) = (inspect_expression(), options.arguments());
         let mut framed = false;
@@ -6513,7 +6580,7 @@ impl Context for ChromiumContext {
         else {
             return Ok(None);
         };
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         if *tab.frozen.lock().await {
             return Ok(None);
         }
@@ -6533,7 +6600,7 @@ impl Context for ChromiumContext {
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let element = self.input_element(&tab, r).await?;
         tab.mark_input();
         self.focus_for_input(&tab, r, &element).await?;
@@ -6542,7 +6609,7 @@ impl Context for ChromiumContext {
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
         let tab = self.tab(tab).await?;
-        let busy = Arc::clone(&tab.busy).lock_owned().await;
+        let busy = tab.turn().await?;
         // The service checks this too; a combination that slipped past it
         // is refused here rather than sent.
         key.check_held(keys::modifiers(&lock_held(&tab)))
@@ -6561,7 +6628,7 @@ impl Context for ChromiumContext {
 
     async fn key_down(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         self.hear_stops(&tab, &tab.session).await?;
         tab.mark_input();
         // Recorded first: a call dropped midway still gets the key released.
@@ -6592,7 +6659,7 @@ impl Context for ChromiumContext {
 
     async fn key_up(&self, tab: &TabId, key: &HeldKey) -> Result<()> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let modifiers = {
             let mut held = lock_held(&tab);
             held.retain(|k| k != key);
@@ -6611,7 +6678,11 @@ impl Context for ChromiumContext {
             Err(EngineError::UnknownTab(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
-        let _busy = tab.busy.lock().await;
+        let _busy = match tab.turn().await {
+            Ok(turn) => turn,
+            Err(EngineError::UnknownTab(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         let mut failed = None;
         // The button went down after the keys, so it goes up first, where
         // the pointer is, with the modifiers still held.
@@ -6641,7 +6712,7 @@ impl Context for ChromiumContext {
 
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let revision = tab.revision.get();
         let element = self.input_element(&tab, r).await?;
         tab.mark_input();
@@ -6687,7 +6758,7 @@ impl Context for ChromiumContext {
 
     async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let revision = tab.revision.get();
         let element = self.input_element(&tab, r).await?;
         tab.mark_input();
@@ -6718,7 +6789,7 @@ impl Context for ChromiumContext {
 
     async fn paste(&self, tab: &TabId, r: Option<&str>, text: &str) -> Result<()> {
         let tab = self.tab(tab).await?;
-        let _busy = tab.busy.lock().await;
+        let _busy = tab.turn().await?;
         let revision = tab.revision.get();
         let (element, answer) = match r {
             Some(r) => {
@@ -10688,6 +10759,105 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// A close that failed can still take effect after the browser was
+    /// asked whether the page is there. The tab stays unloaded, not loaded
+    /// without a page.
+    #[tokio::test]
+    async fn a_page_that_goes_as_its_unload_fails_leaves_the_tab_unloaded() {
+        let (_chromium, context) = launched().await;
+        let url = "data:text/html,<title>kept</title>";
+        let a = context.open_tab(Some(url)).await.unwrap();
+        let target = context.tab(&a).await.unwrap().target.clone();
+        let lock: Arc<Mutex<()>> = Arc::default();
+        let held = lock.clone().lock_owned().await;
+        let tab = context
+            .park(&a.0, &target, Duration::ZERO, false, &lock)
+            .await
+            .expect("no call uses it");
+        let last = LastShown {
+            url: url.into(),
+            title: "kept".into(),
+            revision: tab.revision.get(),
+            session_storage: None,
+        };
+        let mut events = context.events.subscribe();
+
+        // The browser said that the page is there. Now it goes.
+        context.close_target(&target).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(tab.revision.detached() && context.target_gone(&target).await) {
+            assert!(Instant::now() < deadline, "the page never went");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let unloaded = context
+            .settle_unload(&a.0, tab, &lock, Some(last), false)
+            .await;
+        drop(held);
+
+        assert!(unloaded);
+        assert!(!context.slot(&a, Slot::holds_page).await.unwrap());
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event.kind, TabEventKind::Closed), "{event:?}");
+        }
+        context.snapshot(&a).await.unwrap();
+        assert_eq!(context.tab_info(&a).await.unwrap().title, "kept");
+    }
+
+    /// A call that waits for its turn while the tab closes fails like any
+    /// call on a closed tab. It must not describe the blank page that a tab
+    /// with request rules is left on first (review of #645).
+    #[tokio::test]
+    async fn a_call_waiting_while_its_tab_closes_finds_no_tab() {
+        let (_chromium, context) = capped_context(2).await;
+        let url = "data:text/html,<title>kept</title>";
+        let a = context.open_tab(Some(url)).await.unwrap();
+        let rule = json!({ "url": "http://nowhere.test/*", "action": "block" });
+        let rule = RuleChange::Add(serde_json::from_value(rule).unwrap());
+        context
+            .change_request_rules(&a, rule)
+            .await
+            .unwrap()
+            .unwrap();
+        let tab = context.tab(&a).await.unwrap();
+        let turn = tab.turn().await.unwrap();
+        let shot = tab.capture.lock().await;
+        let snapshot = tokio::spawn({
+            let (context, a) = (context.clone(), a.clone());
+            async move { context.snapshot(&a).await.map(|_| ()) }
+        });
+        let screenshot = tokio::spawn({
+            let (context, a) = (context.clone(), a.clone());
+            async move { context.screenshot(&a, &Area::Viewport).await.map(|_| ()) }
+        });
+        // This one, the registry's and one of each call.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&tab.0) < 4 {
+            assert!(Instant::now() < deadline, "the calls never got the tab");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let closing = tokio::spawn({
+            let (context, a) = (context.clone(), a.clone());
+            async move { context.close_tab(&a).await }
+        });
+        while !tab.leaving.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "the page was never left");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop((turn, shot));
+        for call in [snapshot, screenshot] {
+            let answer = call.await.unwrap();
+            assert!(
+                matches!(&answer, Err(EngineError::UnknownTab(id)) if *id == a.0),
+                "{answer:?}"
+            );
+        }
+        closing.await.unwrap().unwrap();
+        // Closed for good, also for one that still holds it.
+        let late = tab.turn().await.map(drop);
+        assert!(matches!(late, Err(EngineError::UnknownTab(_))), "{late:?}");
     }
 
     /// Closing a tab whose unload is still closing its page waits for that

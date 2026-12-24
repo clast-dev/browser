@@ -212,6 +212,8 @@ struct Tracked {
     show_late: bool,
     /// Requests under way whose body a rule replaced.
     replaced: request_rules::Replaced,
+    /// The session ended.
+    detached: bool,
 }
 
 /// The page that `session` belongs to: its own session, or that of one of
@@ -466,6 +468,7 @@ impl Cdp {
             bypass_late: false,
             show_late: false,
             replaced: HashMap::new(),
+            detached: false,
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
@@ -516,6 +519,14 @@ pub struct Revision {
 impl Revision {
     pub fn get(&self) -> u64 {
         self.value.load(Ordering::Relaxed)
+    }
+
+    /// Whether the session ended: its page is gone, or another inspector took
+    /// it over.
+    pub fn detached(&self) -> bool {
+        lock(&self.revisions)
+            .get(&self.session)
+            .is_some_and(|page| page.detached)
     }
 
     /// Has the page take what waits in an unloaded tab, in place of its own.
@@ -1190,8 +1201,9 @@ fn read_loop(
                 _ => None,
             };
             if let Some(ended) = ended
-                && let Some(tracked) = lock(&revisions).get(ended)
+                && let Some(tracked) = lock(&revisions).get_mut(ended)
             {
+                tracked.detached |= method != "Inspector.targetCrashed";
                 tracked.dialog.send_replace(None);
                 tracked.opening.send_replace(None);
                 tracked.loading.store(false, Ordering::Relaxed);
