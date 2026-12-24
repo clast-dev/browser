@@ -6,7 +6,7 @@ use gpui::{
     ClipboardItem, Context, CursorStyle, Keystroke, Pixels, Window, div, prelude::*, px, rgb,
 };
 
-use super::{Command, WatchWindow, line_field};
+use super::{Command, WatchWindow, content_width, line_field};
 use crate::search::{search_engine, submission_url};
 use crate::watched_input::Composer;
 use crate::watched_input::dialogs::{LineEdit, visible_char};
@@ -257,7 +257,7 @@ impl WatchWindow {
                         }))
                 })
         });
-        let width = window.viewport_size().width - PADDING * 2. - (BUTTON + GAP) * 3.;
+        let width = content_width(window) - PADDING * 2. - (BUTTON + GAP) * 3.;
         let field = match self.address_bar.edit().filter(|_| enabled) {
             Some(edit) => line_field(self, edit, width, window, cx).into_any_element(),
             None => {

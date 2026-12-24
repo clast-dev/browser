@@ -266,13 +266,16 @@ async fn an_old_service_with_sessions_is_not_restarted_and_the_client_hears_why(
         json!({ "type": "status", "protocol_min": 1, "protocol_max": 1, "build": "old", "sessions": ["w1", "w2"] }),
         json!({ "type": "stopping" }),
     );
-    let out = run(state, &daemon, &["sessions", "list"]).await;
-    assert!(!out.status.success(), "{}", text(&out));
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("ServiceOutdated") && err.contains("w1, w2"),
-        "{err}"
-    );
+    // `tabs` has no token, and would otherwise be told to set one.
+    for verb in [&["sessions", "list"][..], &["tabs"]] {
+        let out = run(state, &daemon, verb).await;
+        assert!(!out.status.success(), "{}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("ServiceOutdated") && err.contains("w1, w2"),
+            "{err}"
+        );
+    }
     assert!(
         !types(&seen).contains(&"stop".to_owned()),
         "never asked to stop"
@@ -303,6 +306,18 @@ async fn an_old_service_without_sessions_is_replaced() {
     assert_eq!(stop["token"], "old-owner");
     assert_eq!(starts(state, ""), 1, "started its own: {}", log(state));
     exits_unused(state).await;
+}
+
+/// #530: a command without a token names the missing binary, not the token.
+#[tokio::test]
+async fn a_missing_daemon_is_named_without_a_token() {
+    let dir = state_dir();
+    let daemon = dir.path().join("clast-browser");
+    let out = run(dir.path(), &daemon, &["tabs"]).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(daemon.to_str().unwrap()), "{err}");
+    assert!(err.contains("CLAST_BROWSERD"), "{err}");
 }
 
 /// #518: a service that exits closes its socket first and holds its locks

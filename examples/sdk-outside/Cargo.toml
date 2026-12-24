@@ -1,5 +1,6 @@
 # A project outside the workspace that uses the SDK as another app would:
-# default features only, its own lock file (#535). CI builds and runs it.
+# default features only, its own lock file (#535), and a newer tokio than the
+# workspace pins (#530). CI builds and runs it against the packaged crates.
 [package]
 name = "sdk-outside"
 version = "0.0.0"
@@ -8,10 +9,17 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-clast-browser-sdk = { path = "../../crates/sdk" }
-tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
+clast-browser-sdk = "0.1.0"
+tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 
 [workspace]
+
+# The crates as crates.io would serve them; `scripts/package-sdk.sh` puts them
+# there.
+[patch.crates-io]
+clast-browser-os = { path = "../../target/sdk/clast-browser-os" }
+clast-browser-protocol = { path = "../../target/sdk/clast-browser-protocol" }
+clast-browser-sdk = { path = "../../target/sdk/clast-browser-sdk" }

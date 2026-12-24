@@ -87,6 +87,8 @@ is still downloading. Retry once it finishes.
 
 - [Feature guide and examples](docs/guide.md) for notes, takeover, repeatable
   checks, debugging, and sharing access with an agent.
+- [Use the browser in your harness](docs/embedding.md) with MCP or the Rust
+  SDK, or write a feature that works beside an agent.
 - [Technical reference](docs/reference.md) for the CLI, MCP, SDK, service
   configuration, and engine details.
 - [Release assets and installation details](docs/releases.md) for the Mac app

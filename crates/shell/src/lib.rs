@@ -27,7 +27,7 @@ pub mod settings;
 pub mod settings_search;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Authenticate, EndpointSource, LoginFillPrompt, LoginStore, Shell, ShellAssets, StatusMenu,
+    Authenticate, EndpointSource, LoginFillPrompt, LoginStore, Shell, StatusMenu,
     export_site_cookies, host_workspace, open_browser, open_settings, open_shell,
     open_shell_with_idle_timeout, run_app,
 };
@@ -35,6 +35,15 @@ pub use macos::{
 mod sleep;
 pub mod status;
 pub mod suggest;
+// The Linux and Windows window takes the screens over one by one.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "only the Mac window draws the other screens")
+)]
+mod ui;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use ui::ShellAssets;
 pub mod update;
 #[cfg(any(target_os = "linux", windows))]
 pub mod watch_window;

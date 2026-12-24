@@ -191,6 +191,22 @@ async fn run_without_a_session_uses_a_workspace_of_its_own_and_ends_it() {
         2,
         "{out}"
     );
+    // Also with a full disk behind its output.
+    #[cfg(target_os = "linux")]
+    {
+        let full = std::fs::File::options().write(true).open("/dev/full");
+        let status = tokio::process::Command::new(env!("CARGO_BIN_EXE_clast-browser"))
+            .args(["run", "fine"])
+            .env_clear()
+            .env("CLAST_BROWSER_STATE_DIR", state)
+            .env("CLAST_BROWSER_TOKEN", &token)
+            .stdout(full.unwrap())
+            .status();
+        assert_eq!(status.await.unwrap().code(), Some(1));
+        let (_, out, _) = run(state, &token, &["sessions", "list"]).await;
+        let ending = out.lines().filter(|l| l.contains("\tending\t")).count();
+        assert_eq!(ending, 3, "{out}");
+    }
     // A tab names a workspace that exists.
     let (code, _, _) = run(state, &token, &["run", "fine", "--tab", "t1"]).await;
     assert_eq!(code, 2);

@@ -355,3 +355,39 @@ uses `blacksmith-6vcpu-macos-15` (Apple M4). The Linux build uses
 `blacksmith-4vcpu-ubuntu-2404`. Blacksmith bills per runner type beyond its
 monthly free minutes; a macOS build takes roughly 15–25 minutes. The nightly
 builds only on days when `main` has a new green commit.
+
+## Publish the SDK crates
+
+`clast-browser-protocol`, `clast-browser-os` and `clast-browser-sdk` go to
+crates.io together, by hand, from a maintainer's account that owns them. The
+release workflow does not publish them. CI packages them on every pull request
+and builds two outside projects from the packages.
+
+1. Set the version in `Cargo.toml`: `[workspace.package]`, and the two exact
+   `clast-browser-*` versions under `[workspace.dependencies]`. Set it for
+   `clast-browser-sdk` in the manifests of both `examples/` too. A published
+   version cannot be replaced. Raise each range under
+   `[workspace.dependencies]` to the version in `Cargo.lock`: CI tests no
+   older one. Then update the lock files:
+
+   ```sh
+   cargo update --workspace
+   scripts/package-sdk.sh --allow-dirty
+   cargo update --workspace --manifest-path examples/sdk-outside/Cargo.toml
+   cargo update --workspace --manifest-path examples/bug-reporter/Cargo.toml
+   ```
+
+2. From a clean checkout of a `main` commit whose CI passed, check the
+   packages and look at what would go out:
+
+   ```sh
+   scripts/package-sdk.sh
+   cargo publish --dry-run -p clast-browser-protocol -p clast-browser-os -p clast-browser-sdk
+   ```
+
+3. Run `cargo login`, then the same command without `--dry-run`. Cargo
+   publishes them in the right order. If it stops halfway, the ones already
+   there stay: run it again with only the missing `-p` options.
+4. In a new project on another machine, run `cargo add clast-browser-sdk` and
+   build it. After the first publish, remove the git dependency note from
+   [the guide](embedding.md#rust).
