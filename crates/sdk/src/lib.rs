@@ -153,6 +153,10 @@ pub use clast_browser_protocol::{
     MAX_ACTION_ID, MAX_RECEIPTS, RECEIPT_TTL_MS, Receipt, ReceiptState,
 };
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
+pub use clast_browser_protocol::{
+    PAGE_SCRIPT_DEFAULT_TIMEOUT_MS, PAGE_SCRIPT_MAX_TIMEOUT_MS, PAGE_SCRIPT_MIN_TIMEOUT_MS,
+    PageScriptOutcome, PageScriptResult,
+};
 pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
 pub use clast_browser_protocol::{
     SETUP_ITEM_FORM, SetupCookie, SetupInfo, SetupItem, SetupKind, SetupScript, SetupStorage,
@@ -780,7 +784,7 @@ impl Client {
     }
 
     /// The notice the last request's response carried, such as
-    /// [`Notice::Reloaded`] when the tab had been unloaded while idle and
+    /// [`Notice::Reloaded`] when the tab had been unloaded and
     /// lost its page state. Cleared by every request and by this call.
     pub fn take_notice(&mut self) -> Option<Notice> {
         self.notice.take()
@@ -2039,7 +2043,7 @@ pub(crate) fn private_refusal(e: Error) -> Error {
 pub fn describe_notice(notice: &Notice) -> String {
     match notice {
         Notice::Reloaded { tab, url } => format!(
-            "notice: tab {tab} had been unloaded while idle and was loaded again at {url}. Its form input, scroll position, script state and history are gone, and refs from earlier snapshots are stale."
+            "notice: tab {tab} had been unloaded and was loaded again at {url}. Its form input, scroll position, script state and history are gone, and refs from earlier snapshots are stale."
         ),
         Notice::Restarted => "notice: the browser had exited while every workspace was idle and was started again for this call. All earlier tabs, cookies and storage are gone.".to_owned(),
         Notice::Unknown => "notice: the service sent a notice this version does not understand; take a snapshot or list tabs to check the state.".to_owned(),

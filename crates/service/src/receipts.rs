@@ -324,7 +324,10 @@ pub(crate) fn takes_action(op: &Op) -> bool {
     crate::lease::mutates(op)
         || matches!(
             op,
-            Op::OpenTab { .. } | Op::Workflow { .. } | Op::RunSaved { .. }
+            Op::OpenTab { .. }
+                | Op::RunPageScript { .. }
+                | Op::Workflow { .. }
+                | Op::RunSaved { .. }
         )
 }
 

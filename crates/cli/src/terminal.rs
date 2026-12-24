@@ -8,6 +8,10 @@ use std::fmt::Write as _;
 /// Keep the serialized values intact while escaping terminal controls that
 /// JSON permits unescaped, such as the one-character CSI (U+009B).
 pub(crate) fn print_json(json: &str) {
+    std::println!("{}", escape_json_controls(json));
+}
+
+pub(crate) fn escape_json_controls(json: &str) -> String {
     let mut safe = String::with_capacity(json.len());
     for c in json.chars() {
         if c.is_control() {
@@ -16,7 +20,7 @@ pub(crate) fn print_json(json: &str) {
             safe.push(c);
         }
     }
-    std::println!("{safe}");
+    safe
 }
 
 /// `text` with each control character but tabs and line breaks (`\n`,
