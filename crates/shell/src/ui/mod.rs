@@ -1,0 +1,119 @@
+//! What the windows on macOS, Linux and Windows draw from one source (#537).
+//!
+//! Nothing here may depend on the system or on one of the windows;
+//! `tests/shared_ui.rs` checks that.
+
+pub(crate) mod theme;
+
+use gpui::{App, KeyBinding, NoAction, SharedString};
+
+// The default asset source embeds only the component library's own icons.
+gpui_kit_assets::icon_assets!(
+    HeaderIcons,
+    [
+        ALargeSmall,
+        Activity,
+        Bot,
+        CircleArrowDown,
+        Download,
+        Hand,
+        House,
+        KeyRound,
+        Lock,
+        MousePointer2,
+        PanelsTopLeft,
+        RotateCcw,
+        ScrollText,
+        Server,
+        SquareMousePointer,
+        StickyNote,
+        Users,
+        Video
+    ]
+);
+
+/// The component icons plus the ones the shell's header adds. Register it
+/// with the application instead of `gpui_kit_assets::Assets`.
+pub struct ShellAssets;
+
+impl gpui::AssetSource for ShellAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = HeaderIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit_assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit_assets::Assets.list(path)?;
+        paths.extend(HeaderIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+/// The key context of a view that takes every key itself, as one that sends
+/// them to a web page does. The component library's window root binds Tab,
+/// Shift-Tab and Copy, and a binding goes before a view's `on_key_down`.
+pub(crate) const RAW_KEYS: &str = "RawKeys";
+
+/// Sets the component library up in the shell's colors. Call it once, before
+/// the first window.
+pub(crate) fn init(cx: &mut App) {
+    gpui_component::init(cx);
+    theme::install(cx);
+    cx.bind_keys(
+        ["tab", "shift-tab", "ctrl-c", "cmd-c"]
+            .map(|keys| KeyBinding::new(keys, NoAction, Some(RAW_KEYS))),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        Context, FocusHandle, IntoElement, KeyDownEvent, Render, TestAppContext, Window, div,
+        prelude::*,
+    };
+    use gpui_component::Root;
+
+    use super::*;
+
+    struct Page {
+        focus: FocusHandle,
+        keys: Vec<String>,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .key_context(RAW_KEYS)
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(|page, event: &KeyDownEvent, _, _| {
+                    page.keys.push(event.keystroke.key.clone());
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn a_view_that_takes_raw_keys_gets_the_ones_the_root_binds(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut page = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                Page {
+                    focus,
+                    keys: Vec::new(),
+                }
+            });
+            page = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        window.simulate_keystrokes("tab shift-tab ctrl-c cmd-c a");
+        let keys = window.read(|cx| page.unwrap().read(cx).keys.clone());
+        assert_eq!(keys, ["tab", "tab", "c", "c", "a"]);
+    }
+}

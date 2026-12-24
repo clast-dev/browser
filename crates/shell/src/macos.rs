@@ -96,6 +96,7 @@ use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::search_engines::Engines;
 use crate::sleep::IdleTabs;
+use crate::ui;
 use crate::watched_input::disconnect_message;
 use crate::{
     AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, NotesAction,
@@ -127,52 +128,6 @@ actions!(
         Quit
     ]
 );
-
-// The default asset source embeds only the component library's own icons.
-gpui_kit_assets::icon_assets!(
-    HeaderIcons,
-    [
-        ALargeSmall,
-        Activity,
-        Bot,
-        CircleArrowDown,
-        Download,
-        Hand,
-        House,
-        KeyRound,
-        Lock,
-        MousePointer2,
-        PanelsTopLeft,
-        RotateCcw,
-        ScrollText,
-        Server,
-        SquareMousePointer,
-        StickyNote,
-        Users,
-        Video
-    ]
-);
-
-/// The component icons plus the ones the shell's header adds. Register it
-/// with the application instead of `gpui_kit_assets::Assets`.
-pub struct ShellAssets;
-
-impl gpui::AssetSource for ShellAssets {
-    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        if let Some(bytes) = HeaderIcons.load(path)? {
-            return Ok(Some(bytes));
-        }
-        gpui_kit_assets::Assets.load(path)
-    }
-
-    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        let mut paths = gpui_kit_assets::Assets.list(path)?;
-        paths.extend(HeaderIcons.list(path)?);
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
-    }
-}
 
 /// The margin between the window's frame and the page's rounded card.
 const PAGE_INSET: f32 = 8.;
@@ -3202,8 +3157,7 @@ struct Installed(tokio::runtime::Handle);
 impl gpui::Global for Installed {}
 
 fn install(cx: &mut gpui::App) {
-    gpui_component::init(cx);
-    theme::install(cx);
+    ui::init(cx);
     bind_keys(cx);
     install_menus(cx, false);
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -3982,7 +3936,7 @@ mod tests {
             IconName::StickyNote,
         ] {
             assert!(
-                matches!(ShellAssets.load(&icon.path()), Ok(Some(_))),
+                matches!(ui::ShellAssets.load(&icon.path()), Ok(Some(_))),
                 "{icon:?} is not embedded"
             );
         }

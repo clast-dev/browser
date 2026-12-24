@@ -15,12 +15,14 @@ use clast_browser_sdk::{
     Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab,
 };
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle,
-    SharedString, SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations,
-    WindowOptions, canvas, div, fill, img, point, prelude::*, px, rgb, size,
+    AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage,
+    ScrollDelta, ScrollHandle, SharedString, SvgRenderer, Task, UTF16Selection, Window,
+    WindowBounds, WindowDecorations, WindowOptions, canvas, div, fill, img, point, prelude::*, px,
+    rgb, size,
 };
+use gpui_component::Root;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
@@ -39,6 +41,7 @@ use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
 use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, Step, Update};
 
 use crate::instance::{Claim, Request, claim};
+use crate::ui::{self, RAW_KEYS, ShellAssets};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
     dialog_origin, prompt_for, visible_char,
@@ -49,6 +52,10 @@ use crate::watched_input::{
 
 const BAR: Pixels = px(42.0);
 const DIALOG_LINE_HEIGHT: Pixels = px(20.);
+
+/// The rem this window's own views are laid out for. The component library's
+/// root sets the smaller one of the shared screens before each frame.
+const REM: Pixels = px(16.);
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
@@ -97,7 +104,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = gpui_platform::linux(gpui::WindowingModes::WAYLAND);
     #[cfg(windows)]
     let app = gpui_platform::application();
-    app.run(move |cx| {
+    app.with_assets(ShellAssets).run(move |cx| {
+        ui::init(cx);
         cx.set_app_identity("clast-browser", "Clast Browser");
         let svg = cx.svg_renderer();
         let options = window_options(cx);
@@ -110,7 +118,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     svg,
                 };
                 cx.open_window(options, move |window, cx| {
-                    cx.new(|cx| WatchWindow::new(link, tab, window, cx))
+                    rooted(window, cx, |window, cx| {
+                        WatchWindow::new(link, tab, window, cx)
+                    })
                 })
                 .map(drop)
             }
@@ -118,7 +128,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let home = (endpoint.clone(), tasks.clone(), svg.clone());
                 cx.open_window(options, move |window, cx| {
                     let (endpoint, tasks, svg) = home;
-                    cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, None, window, cx))
+                    rooted(window, cx, |window, cx| {
+                        HomeWindow::new(endpoint, tasks, svg, None, window, cx)
+                    })
                 })
                 .map(|window| {
                     if let Some(launches) = launches {
@@ -162,6 +174,34 @@ fn window_options(cx: &App) -> WindowOptions {
         window_decorations: Some(WindowDecorations::Server),
         ..Default::default()
     }
+}
+
+/// A view in the root the shared components need.
+fn rooted<V: Render>(
+    window: &mut Window,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
+) -> Entity<Root> {
+    let view = cx.new(|cx| build(window, cx));
+    cx.new(|cx| Root::new(view, window, cx))
+}
+
+/// Shows another view in the window.
+fn replace_view<V: Render>(
+    window: &mut Window,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
+) {
+    window.replace_root(cx, |window, cx| {
+        let view = cx.new(|cx| build(window, cx));
+        Root::new(view, window, cx)
+    });
+}
+
+/// The view `root` shows, if it is a `V`.
+fn shown<V: Render>(root: AnyView, cx: &App) -> Option<Entity<V>> {
+    let root = root.downcast::<Root>().ok()?;
+    root.read(cx).view().clone().downcast().ok()
 }
 
 /// What reaches the tabs of one session.
@@ -737,10 +777,12 @@ impl WatchWindow {
                         tasks,
                         svg,
                     };
-                    window.replace_root(cx, |window, cx| WatchWindow::new(link, tab, window, cx));
+                    replace_view(window, cx, |window, cx| {
+                        WatchWindow::new(link, tab, window, cx)
+                    });
                 } else {
                     let left = Some(self.link.session.clone());
-                    window.replace_root(cx, |window, cx| {
+                    replace_view(window, cx, |window, cx| {
                         HomeWindow::new(endpoint, tasks, svg, left, window, cx)
                     });
                 }
@@ -1483,6 +1525,7 @@ impl EntityInputHandler for WatchWindow {
 
 impl Render for WatchWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(REM);
         let driving = self.control.driving;
         let label = if driving { "Hand back" } else { "Take control" };
         let ended = self.ended.is_some();
@@ -1631,6 +1674,7 @@ impl Render for WatchWindow {
             .flex()
             .flex_col()
             .bg(rgb(0x10151d))
+            .key_context(RAW_KEYS)
             .track_focus(&self.focus)
             .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, _| {
                 view.dialog_input.key_up(&event.keystroke.key);
