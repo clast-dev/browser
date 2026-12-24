@@ -526,16 +526,44 @@ async fn a_script_that_loops_as_another_document_shows_leaves_a_usable_tab() {
     }
 }
 
+/// Runs `work` in the page's own task, and returns once that keeps the page
+/// busy: a timer can start late on a slow machine.
+async fn keep_busy(context: &ChromiumContext, tab: &TabId, work: &str) {
+    let source = format!("setTimeout(() => {{ document.title = 'busy'; {work} }}, 0); 7");
+    assert_number(context, tab, &source, 7).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while context.tab_info(tab).await.unwrap().title != "busy" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the page gets busy");
+}
+
+/// The page's title once the page can answer.
+async fn assert_title(context: &ChromiumContext, tab: &TabId, expected: &str) {
+    let title = context
+        .run_page_script(tab, "document.title", Duration::from_secs(20))
+        .await
+        .unwrap()
+        .1;
+    assert!(
+        matches!(&title, PageScriptValue::Returned(title) if title == expected),
+        "{title:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_ended_call_leaves_no_script_queued_behind_a_busy_page() {
     let pages = slow_pages().await;
     let (_chromium, context) = context().await;
     let tab = context.open_tab(Some(&pages.base)).await.unwrap();
-    // The page's own task keeps the renderer from the script for a while.
-    let busy = "setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end); \
-                document.title = 'page done'; }, 50); 1";
-    assert_number(&context, &tab, busy, 1).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    keep_busy(
+        &context,
+        &tab,
+        "const end = Date.now() + 3000; while (Date.now() < end); document.title = 'page done'",
+    )
+    .await;
     let late = "const end = Date.now() + 300; while (Date.now() < end); document.title = 'late'";
     let error = context
         .run_page_script(&tab, late, Duration::from_millis(200))
@@ -543,8 +571,7 @@ async fn an_ended_call_leaves_no_script_queued_behind_a_busy_page() {
         .unwrap_err();
     assert!(matches!(error, EngineError::Timeout(_)), "{error}");
     context.wait_page_script_idle(&tab).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_ne!(context.tab_info(&tab).await.unwrap().title, "late");
+    assert_title(&context, &tab, "page done").await;
 }
 
 #[tokio::test]
@@ -554,26 +581,19 @@ async fn a_busy_page_keeps_its_own_work_when_a_script_cannot_start() {
         .open_tab(Some("data:text/html,<title>first</title>"))
         .await
         .unwrap();
-    let work = "setTimeout(() => { const end = Date.now() + 4000; while (Date.now() < end); \
-                document.title = 'page done'; }, 100); 7";
-    assert_number(&context, &tab, work, 7).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    keep_busy(
+        &context,
+        &tab,
+        "const end = Date.now() + 3000; while (Date.now() < end); document.title = 'page done'",
+    )
+    .await;
     let error = context
         .run_page_script(&tab, "document.title = 'late'", Duration::from_millis(120))
         .await
         .unwrap_err()
         .to_string();
     assert!(error.contains("the script did not run"), "{error}");
-    // Its own work ends the page's busy time, so this waits for it.
-    let title = context
-        .run_page_script(&tab, "document.title", Duration::from_secs(20))
-        .await
-        .unwrap()
-        .1;
-    assert!(
-        matches!(&title, PageScriptValue::Returned(title) if title == "page done"),
-        "{title:?}"
-    );
+    assert_title(&context, &tab, "page done").await;
 }
 
 #[tokio::test]
@@ -606,14 +626,7 @@ async fn closing_the_tab_ends_leftover_code_that_never_ends() {
     let (_chromium, context) = context().await;
     let page = "data:text/html,<title>first</title>";
     let tab = context.open_tab(Some(page)).await.unwrap();
-    assert_number(
-        &context,
-        &tab,
-        "setTimeout(() => { for (;;) {} }, 100); 7",
-        7,
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    keep_busy(&context, &tab, "for (;;) {}").await;
     let error = context
         .run_page_script(&tab, "7", Duration::from_millis(200))
         .await
