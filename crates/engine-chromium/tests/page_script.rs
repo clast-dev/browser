@@ -35,7 +35,8 @@ async fn assert_number(context: &ChromiumContext, tab: &TabId, source: &str, exp
 #[tokio::test]
 async fn an_error_shows_in_the_reply_or_in_the_console_not_in_both() {
     let (_chromium, context) = context().await;
-    let tab = context.open_tab(None).await.unwrap();
+    let page = "data:text/html,<script>window.saved = new Error('replied')</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
     for source in [
         "setTimeout(() => { throw new Error('late') }, 100); 1",
         "Promise.reject(new Error('stray')); 1",
@@ -47,6 +48,7 @@ async fn an_error_shows_in_the_reply_or_in_the_console_not_in_both() {
     for source in [
         "throw new Error('replied')",
         "Promise.reject(new Error('replied'))",
+        "Promise.reject(saved)",
         "(async () => { throw new Error('replied') })()",
         "new Promise((_, no) => setTimeout(() => no(new Error('replied')), 150))",
     ] {

@@ -2098,7 +2098,8 @@ redacted as the reply was for a workflow with secrets.
 
 `console` returns what a tab logged since it opened, oldest first: `console`
 calls with their level, uncaught exceptions and unhandled promise rejections.
-An error the page handles with `preventDefault` is left out. A tab keeps its
+An error the page handles with `preventDefault` is left out, and in Chromium a
+rejection that is handled later goes again. A tab keeps its
 newest 1000 messages, each cut to 8 KiB, across navigations and while it is
 unloaded. A browser or app that restarts begins a new log. `min_level` leaves out the levels below it.
 

@@ -38,7 +38,7 @@ const MESSAGE_COST: usize = 128;
 #[derive(Default)]
 pub struct Log {
     id: LogId,
-    /// With the id Chromium may take a page script's exception back by.
+    /// With the id Chromium takes an exception back by.
     console: VecDeque<(Option<i64>, ConsoleMessage)>,
     requests: VecDeque<Entry>,
     /// Documents, requests and messages seen so far.
@@ -554,20 +554,13 @@ impl Log {
             }
             "Runtime.exceptionThrown" => {
                 let d = p.get("exceptionDetails").unwrap_or(&Value::Null);
-                // A rejection can arrive before the reader of a page script's
-                // result handles it. Chromium takes it back once that does.
-                let source = Some(crate::page_script::SOURCE_URL);
-                let ours = str_at(d, "/url") == source
-                    || d.pointer("/stackTrace/callFrames")
-                        .and_then(Value::as_array)
-                        .is_some_and(|frames| {
-                            frames.iter().any(|frame| str_at(frame, "/url") == source)
-                        });
                 self.push_console(Level::Error, &thrown_text(d), str_at(d, "/url"));
-                if ours && let Some((id, _)) = self.console.back_mut() {
+                if let Some((id, _)) = self.console.back_mut() {
                     *id = d.get("exceptionId").and_then(Value::as_i64);
                 }
             }
+            // Something handles the rejection after all, such as the reader of
+            // a page script's result, which reports it in the reply.
             "Runtime.exceptionRevoked" => {
                 let id = p.get("exceptionId").and_then(Value::as_i64);
                 self.console.retain(|(of, _)| of.is_none() || *of != id);
@@ -1428,20 +1421,16 @@ mod tests {
 
     /// A new process can use the id of an exception from before again.
     #[test]
-    fn only_a_page_scripts_exception_of_this_process_is_taken_back() {
+    fn a_rejection_handled_late_leaves_the_console() {
         let mut log = Log::default();
-        let thrown = |id: i64, url: &str| json!({"exceptionDetails": {"exceptionId": id, "text": "Uncaught", "url": url}});
+        let thrown = |id: i64| json!({"exceptionDetails": {"exceptionId": id, "text": "Uncaught"}});
         let revoked = json!({"exceptionId": 1});
-        let ours = crate::page_script::SOURCE_URL;
         let count = |log: &Log| log.console().entries.len();
-        log.record("Runtime.exceptionThrown", &thrown(1, "http://a/"));
-        log.record("Runtime.exceptionRevoked", &revoked);
-        assert_eq!(count(&log), 1, "the page's own");
-        log.record("Runtime.exceptionThrown", &thrown(1, ours));
-        assert_eq!(count(&log), 2);
+        log.record("Runtime.exceptionThrown", &thrown(1));
+        log.record("Runtime.exceptionThrown", &thrown(2));
         log.record("Runtime.exceptionRevoked", &revoked);
         assert_eq!(count(&log), 1);
-        log.record("Runtime.exceptionThrown", &thrown(1, ours));
+        log.record("Runtime.exceptionThrown", &thrown(1));
         log.record("Runtime.executionContextsCleared", &json!({}));
         log.record("Runtime.exceptionRevoked", &revoked);
         assert_eq!(count(&log), 2, "from before");
