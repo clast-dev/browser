@@ -16,11 +16,12 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use tokio::sync::oneshot;
 
-use super::history::{HistoryCommand, HistoryReply};
+use super::history::HistoryReply;
 use super::page_slot::{chrome_has_focus, chrome_view, round_corners, slot_frame};
 use super::theme::{native_color, set_layer_color};
 use super::{Command, Installed, Shell, sessions::unix_ms, submitted_address, theme};
 use crate::address_prefix::{self, Prefix};
+use crate::history::Change;
 use crate::search_engines::{Engine, Engines};
 use crate::settings;
 use crate::settings_search::Target;
@@ -253,7 +254,7 @@ impl Shell {
                 let (reply, entries) = oneshot::channel();
                 if actions
                     .send(Command::History {
-                        op: HistoryCommand::List,
+                        change: Change::None,
                         text: Some(query),
                         reply: HistoryReply::Suggestions(reply),
                     })

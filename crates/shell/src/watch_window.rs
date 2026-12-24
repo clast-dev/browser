@@ -28,6 +28,7 @@ use tokio::time::timeout;
 
 mod address;
 mod background;
+mod history;
 mod home;
 mod popup;
 mod strip;
@@ -106,6 +107,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = gpui_platform::application();
     app.with_assets(ShellAssets).run(move |cx| {
         ui::init(cx);
+        history::bind_keys(cx);
         cx.set_app_identity("clast-browser", "Clast Browser");
         let svg = cx.svg_renderer();
         let options = window_options(cx);

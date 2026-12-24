@@ -1,8 +1,6 @@
 //! The sidebar's Browser sessions section: the service's session list for
 //! the person, with End, Undo and Revive.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use clast_browser_avatar::{GRID, Ink, Shape};
 use clast_browser_sdk::{AgentMark, Endpoint, SessionInfo, Stats, Tab};
 use gpui::{Context, SharedString, div, prelude::*};
@@ -102,11 +100,7 @@ pub(super) struct SessionsUi {
     pub(super) undoing: Option<(String, u64)>,
 }
 
-pub(super) fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+pub(super) use crate::sessions::unix_ms;
 
 impl Shell {
     pub fn toggle_sessions(&mut self, cx: &mut Context<Self>) {

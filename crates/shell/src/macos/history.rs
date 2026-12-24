@@ -1,39 +1,25 @@
-//! The History view: the person's browsing history in place of the page,
-//! searchable by title and address, with Delete per entry and Clear for the
-//! last hour, day, week or everything. Entries an agent made carry its mark.
+//! History in the Mac window: opening and closing the shared view, its place
+//! in the toolbar and over the page, and its commands to the service.
 
 use clast_browser_sdk::HistoryEntry;
-use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Window, div, prelude::*, px};
-use gpui_component::{
-    Disableable as _, Icon, Placement, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
-};
-use gpui_kit_assets::IconName;
+use gpui::{AnyElement, Context, Entity, Subscription, Window, div, prelude::*, px};
 
-use super::sessions::unix_ms;
 use super::{Command, Shell, Update, sidebar, theme};
-use crate::history::{self, Range, Row};
-
-pub(super) enum HistoryCommand {
-    /// Read the list again.
-    List,
-    Delete(String),
-    /// Remove the visits at or after the time, or all of them.
-    Clear(Option<u64>),
-}
+use crate::history::{self, Change};
+use crate::sessions::unix_ms;
+use crate::ui::history::{Back, HistoryEvent, HistoryView};
 
 pub(super) enum HistoryReply {
     View,
     Suggestions(tokio::sync::oneshot::Sender<Vec<HistoryEntry>>),
 }
 
-/// Answers one History command on the connection to the service: runs
-/// `op`, reads the history for `text` and hands it to `reply`. `false`
+/// Answers one History command on the connection to the service: makes
+/// `change`, reads the history for `text` and hands it to `reply`. `false`
 /// once the window is gone.
 pub(super) async fn answer(
     endpoint: &clast_browser_sdk::Endpoint,
-    op: HistoryCommand,
+    change: Change,
     text: Option<String>,
     reply: HistoryReply,
     updates: &tokio::sync::mpsc::Sender<Update>,
@@ -41,7 +27,9 @@ pub(super) async fn answer(
     if matches!(&reply, HistoryReply::Suggestions(reply) if reply.is_closed()) {
         return true;
     }
-    let entries = run(endpoint, op, text.as_deref()).await;
+    let entries = history::change(endpoint, change, text.as_deref())
+        .await
+        .map_err(|error| error.to_string());
     match reply {
         HistoryReply::View => updates.send(Update::History(entries)).await.is_ok(),
         HistoryReply::Suggestions(reply) => {
@@ -51,41 +39,14 @@ pub(super) async fn answer(
     }
 }
 
-/// Runs `op` with the owner token, then reads the history for `text`.
-async fn run(
-    endpoint: &clast_browser_sdk::Endpoint,
-    op: HistoryCommand,
-    text: Option<&str>,
-) -> Result<Vec<HistoryEntry>, String> {
-    let read = async {
-        let mut owner = endpoint.journal().await?;
-        match op {
-            HistoryCommand::List => {}
-            HistoryCommand::Delete(id) => owner.browser().history_delete(&[id]).await?,
-            HistoryCommand::Clear(since) => owner.browser().history_clear(since).await?,
-        }
-        owner.browser().history(text, Some(history::LIMIT)).await
-    };
-    read.await.map_err(|error| error.to_string())
-}
-
 pub(super) struct HistoryUi {
-    search: Entity<InputState>,
-    /// The last list the service gave; `None` until one arrives.
-    rows: Option<Vec<Row>>,
-    /// The last change or read failed; the shell's error says why.
-    failed: bool,
+    view: Entity<HistoryView>,
     _subscription: Subscription,
 }
 
 impl Shell {
     pub fn history_open(&self) -> bool {
         self.history.is_some()
-    }
-
-    /// The listed entries, as the view draws them.
-    pub fn history_rows(&self) -> Option<Vec<Row>> {
-        self.history.as_ref()?.rows.clone()
     }
 
     /// Opens the History view, or closes it when it is open.
@@ -98,60 +59,43 @@ impl Shell {
         self.usage.open = false;
         self.stop_watching(cx);
         self.settings = None;
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search history"));
-        let subscription = cx.subscribe_in(&search, window, |shell, _, event, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                shell.refresh_history(cx);
-            }
-        });
+        let back = Back {
+            label: "Back to tabs",
+            shortcut: "⌘Y",
+        };
+        let view = cx.new(|cx| HistoryView::new(back, window, cx));
+        let subscription =
+            cx.subscribe_in(&view, window, |shell, _, event, window, cx| match event {
+                HistoryEvent::Ask(change, text) => {
+                    shell.ask_history(change.clone(), text.clone(), cx);
+                }
+                HistoryEvent::Close => shell.toggle_history(window, cx),
+            });
         self.history = Some(HistoryUi {
-            search,
-            rows: None,
-            failed: false,
+            view,
             _subscription: subscription,
         });
         self.refresh_history(cx);
         cx.notify();
     }
 
-    /// Searches title and address for `text`.
-    pub fn search_history(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ui) = &self.history else {
-            return;
-        };
-        ui.search
-            .update(cx, |state, cx| state.set_value(text.to_owned(), window, cx));
-        self.refresh_history(cx);
+    /// Reads the list again for the current search; nothing while closed.
+    pub(super) fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(ui) = &self.history {
+            ui.view.update(cx, |view, cx| view.ask(Change::None, cx));
+        }
     }
 
-    pub fn delete_history_entry(&mut self, id: String, cx: &mut Context<Self>) {
-        self.history_command(HistoryCommand::Delete(id), cx);
-    }
-
-    pub fn clear_history(&mut self, range: Range, cx: &mut Context<Self>) {
-        let now = unix_ms();
-        let since = range.since(now);
-        if let Some(dir) = &self.preferences
-            && let Err(error) = crate::search_engines::forget_found(dir, since, now)
+    fn ask_history(&mut self, change: Change, text: Option<String>, cx: &mut Context<Self>) {
+        if let Change::Clear(since) = change
+            && let Some(dir) = &self.preferences
+            && let Err(error) = crate::search_engines::forget_found(dir, since, unix_ms())
         {
             self.error = Some(error);
         }
-        self.history_command(HistoryCommand::Clear(since), cx);
-    }
-
-    /// Reads the list again for the current search; nothing while closed.
-    pub(super) fn refresh_history(&mut self, cx: &mut Context<Self>) {
-        self.history_command(HistoryCommand::List, cx);
-    }
-
-    fn history_command(&mut self, op: HistoryCommand, cx: &mut Context<Self>) {
-        let Some(ui) = &self.history else {
-            return;
-        };
-        let text = history::query(ui.search.read(cx).value().as_ref());
         self.send(
             Command::History {
-                op,
+                change,
                 text,
                 reply: HistoryReply::View,
             },
@@ -159,35 +103,34 @@ impl Shell {
         );
     }
 
-    /// Shows the list, or on a failed change or read keeps the rows shown
-    /// so the person can retry, and says what failed.
+    /// Hands the view its list, or says what failed.
     pub(super) fn set_history(
         &mut self,
         entries: Result<Vec<HistoryEntry>, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(ui) = &mut self.history else {
+        let Some(ui) = &self.history else {
             return;
         };
-        match entries {
-            Ok(entries) => {
-                ui.rows = Some(history::rows(&entries, unix_ms()));
-                ui.failed = false;
-            }
-            Err(error) => {
-                ui.failed = true;
-                self.error = Some(format!("History: {error}"));
-            }
+        ui.view
+            .update(cx, |view, cx| view.show(entries.as_deref().ok(), cx));
+        if let Err(error) = entries {
+            self.error = Some(format!("History: {error}"));
         }
         cx.notify();
     }
 
-    /// The header strip in place of the address bar: the search field and
-    /// the Clear ranges.
+    /// The header strip in place of the address bar, with the view's
+    /// controls.
     pub(super) fn history_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let Some(ui) = &self.history else {
             return div().into_any_element();
         };
+        let ready = self.can_act();
+        let toolbar = ui.view.update(cx, |view, cx| {
+            view.ready = ready;
+            view.toolbar(cx).into_any_element()
+        });
         self.window_drag_area("history-toolbar", cx)
             .h(theme::ui(sidebar::TOOLBAR_HEIGHT))
             .flex()
@@ -200,137 +143,19 @@ impl Shell {
             .border_b_1()
             .border_color(theme::LINE)
             .child(self.sidebar_button(cx))
-            .child(div().text_color(theme::FG_3).child("History"))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&ui.search)
-                        .bg(theme::SURFACE)
-                        .border_color(theme::LINE)
-                        .rounded(theme::RADIUS_SM)
-                        .prefix(Icon::new(IconName::Search).xsmall().text_color(theme::FG_3)),
-                ),
-            )
-            .child(div().text_color(theme::FG_3).child("Clear"))
-            .children(Range::ALL.map(|range| {
-                Button::new(SharedString::from(format!("clear-{range:?}")))
-                    .ghost()
-                    .small()
-                    .label(range.label())
-                    .disabled(!self.can_act())
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.clear_history(range, cx)))
-            }))
-            .child(
-                Button::new("close-history")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Close)
-                    .tooltip("Back to tabs (⌘Y)")
-                    .tooltip_placement(Placement::Bottom)
-                    .accessibility_label("Back to tabs")
-                    .on_click(cx.listener(|shell, _, window, cx| shell.toggle_history(window, cx))),
-            )
+            .child(toolbar)
             .into_any_element()
     }
 
     /// The entries, over the hidden page.
-    pub(super) fn history_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(ui) = &self.history else {
-            return div().into_any_element();
-        };
-        let note = |text: &str| {
-            div()
-                .px(theme::ui(28.))
-                .py(theme::ui(24.))
-                .text_color(theme::FG_2)
-                .child(text.to_owned())
-        };
-        let body = match &ui.rows {
-            None if ui.failed => note("Could not read history.").into_any_element(),
-            None => note("Reading history…").into_any_element(),
-            Some(rows) if rows.is_empty() => note("No history to show.").into_any_element(),
-            Some(rows) => div()
-                .flex()
-                .flex_col()
-                .children(rows.iter().map(|row| self.history_row(row, cx)))
-                .into_any_element(),
-        };
+    pub(super) fn history_page(&self) -> AnyElement {
         div()
-            .id("history-page")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .rounded(theme::RADIUS_MD)
-            .bg(theme::SURFACE)
-            .overflow_y_scroll()
-            .child(body)
+            .children(self.history.as_ref().map(|ui| ui.view.clone()))
             .into_any_element()
-    }
-
-    fn history_row(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let id = row.id.clone();
-        div()
-            .flex()
-            .items_center()
-            .gap(theme::ui(10.))
-            .px(theme::ui(20.))
-            .py(theme::ui(6.))
-            .border_b_1()
-            .border_color(theme::LINE)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(theme::FG)
-                            .child(row.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(theme::ui(theme::TEXT_XS))
-                            .text_color(theme::FG_3)
-                            .child(row.url.clone()),
-                    ),
-            )
-            .children(row.agent.clone().map(|agent| {
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(theme::ui(4.))
-                    .px(theme::ui(6.))
-                    .rounded(theme::RADIUS_XS)
-                    .bg(theme::SURFACE_3)
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::INFO)
-                    .child(Icon::new(IconName::Bot).size(theme::ui(12.)))
-                    .child(agent)
-            }))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::FG_3)
-                    .child(row.when.clone()),
-            )
-            .child(
-                Button::new(SharedString::from(format!("delete-{}", row.id)))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip("Delete from history")
-                    .tooltip_placement(Placement::Left)
-                    .accessibility_label(format!("Delete {}", row.title))
-                    .disabled(!self.can_act())
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.delete_history_entry(id.clone(), cx);
-                    })),
-            )
     }
 }
 
@@ -348,6 +173,7 @@ mod tests {
     use super::daemon;
     use super::*;
     use crate::Frame;
+    use crate::history::{Range, Row};
 
     const MINUTE: u64 = 60_000;
     const DAY: u64 = 24 * 60 * MINUTE;
@@ -396,8 +222,13 @@ mod tests {
                 let Ok(command) = self.commands.try_recv() else {
                     return;
                 };
-                if let Command::History { op, text, reply } = command {
-                    let answered = answer(&self.endpoint, op, text, reply, &self.updates);
+                if let Command::History {
+                    change,
+                    text,
+                    reply,
+                } = command
+                {
+                    let answered = answer(&self.endpoint, change, text, reply, &self.updates);
                     assert!(self.runtime.block_on(answered), "the window is open");
                 }
             }
@@ -434,16 +265,23 @@ mod tests {
         fn kept(&self) -> Vec<String> {
             let entries = self
                 .runtime
-                .block_on(run(&self.endpoint, HistoryCommand::List, None))
+                .block_on(history::change(&self.endpoint, Change::None, None))
                 .unwrap();
             entries.into_iter().map(|entry| entry.url).collect()
         }
     }
 
-    fn rows(cx: &mut TestAppContext, window: WindowHandle<Shell>) -> Option<Vec<Row>> {
+    fn view(cx: &mut TestAppContext, window: WindowHandle<Shell>) -> Entity<HistoryView> {
         window
-            .update(cx, |shell, _, _| shell.history_rows())
+            .update(cx, |shell, _, _| {
+                shell.history.as_ref().unwrap().view.clone()
+            })
             .unwrap()
+    }
+
+    fn rows(cx: &mut TestAppContext, window: WindowHandle<Shell>) -> Option<Vec<Row>> {
+        let view = view(cx, window);
+        cx.read(|cx| view.read(cx).rows().map(<[Row]>::to_vec))
     }
 
     fn shown(cx: &mut TestAppContext, window: WindowHandle<Shell>) -> Option<Vec<String>> {
@@ -544,19 +382,22 @@ mod tests {
             ("no-such-page", &[]),
             ("", &all),
         ] {
+            let view = view(cx, window);
             window
-                .update(cx, |shell, window, cx| {
-                    shell.search_history(text, window, cx)
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.search().update(cx, |state, cx| {
+                            state.set_value(text.to_owned(), window, cx);
+                        });
+                        view.ask(Change::None, cx);
+                    });
                 })
                 .unwrap();
             connection.shows(cx, window, expected, text);
         }
 
-        window
-            .update(cx, |shell, _, cx| {
-                shell.delete_history_entry("h2".into(), cx)
-            })
-            .unwrap();
+        let view = view(cx, window);
+        view.update(cx, |view, cx| view.ask(Change::Delete("h2".into()), cx));
         let left = [one, three, hours, days, weeks];
         connection.shows(cx, window, &left, "deleted");
         assert_eq!(service.kept(), left);
@@ -568,9 +409,9 @@ mod tests {
             (Range::Week, &[weeks]),
             (Range::All, &[]),
         ] {
-            window
-                .update(cx, |shell, _, cx| shell.clear_history(range, cx))
-                .unwrap();
+            view.update(cx, |view, cx| {
+                view.ask(Change::Clear(range.since(unix_ms())), cx);
+            });
             connection.shows(cx, window, kept, &format!("{range:?} in the view"));
             assert_eq!(service.kept(), kept, "{range:?} in the service");
         }
