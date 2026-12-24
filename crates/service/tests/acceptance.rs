@@ -21,6 +21,8 @@ mod page_script;
 mod passwords;
 #[path = "../../../tests/support/processes.rs"]
 mod processes;
+#[path = "acceptance/request_rules.rs"]
+mod request_rules;
 #[path = "acceptance/test_setup.rs"]
 mod test_setup;
 mod viewport;

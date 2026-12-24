@@ -161,8 +161,9 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{MAX_SECRET_BYTES, MAX_SECRETS, SECRET_MARK, SecretValue, Text};
 pub use clast_browser_protocol::{MAX_SESSION_WAIT, WaitingSession};
 pub use clast_browser_protocol::{
-    PAGE_SCRIPT_DEFAULT_TIMEOUT_MS, PAGE_SCRIPT_MAX_TIMEOUT_MS, PAGE_SCRIPT_MIN_TIMEOUT_MS,
-    PageScriptOutcome, PageScriptResult,
+    MockResponse, ModifyRequest, PAGE_SCRIPT_DEFAULT_TIMEOUT_MS, PAGE_SCRIPT_MAX_TIMEOUT_MS,
+    PAGE_SCRIPT_MIN_TIMEOUT_MS, PageScriptOutcome, PageScriptResult, REQUEST_RULE_FORM,
+    RequestAction, RequestRule, RequestRules, RuleInfo, RuleKind,
 };
 pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
 pub use clast_browser_protocol::{
@@ -2173,6 +2174,40 @@ pub fn describe_certificate_hosts(hosts: &CertificateHosts, removed: bool) -> St
     }
     if removed {
         out.push_str("connections already open stay usable until they close\n");
+    }
+    out
+}
+
+/// A tab's request rules as text, in the order they are tried: id, what it
+/// does, method, URL, the headers it names and how many requests it applied
+/// to. The MCP adapter and the CLI both print it.
+pub fn describe_request_rules(rules: &RequestRules) -> String {
+    let mut out = String::new();
+    if let Some(added) = &rules.added {
+        out.push_str(&format!("added {added}\n"));
+    }
+    if rules.rules.is_empty() {
+        out.push_str("no request rules\n");
+    }
+    for r in &rules.rules {
+        let what = match (r.kind, r.status) {
+            (RuleKind::Mock, Some(status)) => format!("mock {status}"),
+            (RuleKind::Mock, None) => "mock".into(),
+            (RuleKind::Block, _) => "block".into(),
+            (RuleKind::Modify, _) => "modify".into(),
+            (RuleKind::Unknown, _) => "unknown".into(),
+        };
+        let method = r.method.as_deref().unwrap_or("any");
+        out.push_str(&format!("{}  {what}  {method} {}", r.id, r.url));
+        for (names, label) in [(&r.set_headers, "headers"), (&r.remove_headers, "removes")] {
+            if !names.is_empty() {
+                out.push_str(&format!("  {label}: {}", names.join(", ")));
+            }
+        }
+        if let Some(bytes) = r.body_bytes {
+            out.push_str(&format!("  body: {bytes} bytes"));
+        }
+        out.push_str(&format!("  matched: {}\n", r.matched));
     }
     out
 }

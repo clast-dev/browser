@@ -34,6 +34,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Open a local HTTPS server in a private test workspace | Two HTTPS servers with self-signed certificates and an unattended workspace | Both fail with `ERR_CERT_AUTHORITY_INVALID`. After `certificate-hosts add localhost` that host loads. The other one fails, also behind a redirect, and so does a second workspace. After `clear` and a new connection it fails again. | `only_the_accepted_host_of_one_context_loads`, `a_reload_ends_when_its_certificate_is_refused`, `popups_and_restored_tabs_keep_the_accepted_hosts`, `a_private_test_workspace_accepts_one_local_hosts_certificate`, `the_cli_accepts_a_local_hosts_certificate_and_drops_it` | Do the same with `openssl s_server` or another local server, then try `*.localhost` and a LAN address, and `certificate-hosts` in an ordinary workspace. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/service/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/` |
 
+## Request rules
+
+| Journey | Start | Success signal | Test | Real check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Mock, block or change a test tab's requests | Open two tabs in a private test workspace on a local fixture that logs its requests | The page sees the mocked status, header and body, and the blocked image fails; neither reaches the server. The changed POST does, with its new header and body. The other tab and unmatched requests go on. After `clear` all do. | `crates/engine-chromium/tests/request_rules.rs`, `only_a_private_test_workspace_takes_rules`, `the_cli_and_mcp_change_the_same_rules` | Make a workspace with `clast-browser workspace --unattended`, add the rules with `request-rules` and compare the page with the server's log. In an ordinary workspace the same command answers `forbidden`. | `crates/engine-chromium/src/request_rules.rs`, `crates/engine/src/request_rules.rs`, `crates/protocol/src/request_rules.rs` |
+
 ## Private page scripts
 
 | Journey | Start | Success signal | Test | Service check | Paths |

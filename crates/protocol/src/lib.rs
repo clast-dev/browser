@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 mod accessibility;
 mod capability;
 mod certificate_hosts;
+mod request_rules;
 pub mod settings;
 mod site_brief;
 mod test_setup;
@@ -26,6 +27,11 @@ pub use accessibility::{
 };
 pub use capability::Capability;
 pub use certificate_hosts::{CertificateHosts, MAX_CERTIFICATE_HOSTS};
+pub use request_rules::{
+    MAX_REQUEST_RULES, MAX_RULE_BODY, MAX_RULE_HEADER_VALUE, MAX_RULE_HEADERS, MAX_RULE_URL,
+    MockResponse, ModifyRequest, REQUEST_RULE_FORM, RequestAction, RequestRule, RequestRules,
+    RuleInfo, RuleKind,
+};
 pub use site_brief::*;
 pub use test_setup::{
     MAX_SETUP_BYTES, MAX_SETUP_ITEMS, SETUP_ITEM_FORM, SetupCookie, SetupInfo, SetupItem,
@@ -2254,6 +2260,25 @@ pub enum Op {
         request: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
+    },
+    /// Adds a rule that answers, stops or changes requests of the tab
+    /// ([`RequestRule`]), tried before those it has. Rules stay until
+    /// removed or the tab closes, and reach no other tab. Only in a private
+    /// test workspace: elsewhere [`ErrorCode::Forbidden`]. The reply is
+    /// [`Reply::RequestRules`].
+    AddRequestRule {
+        tab: String,
+        rule: RequestRule,
+    },
+    /// Removes the rule `id`, or all of the tab's rules.
+    RemoveRequestRules {
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// The tab's request rules, in the order they are tried.
+    ListRequestRules {
+        tab: String,
     },
     /// The scripts of the tab's page: their list, places that match a
     /// search, or part of one's source, as `query` asks. The page is not
@@ -4877,6 +4902,7 @@ pub enum Reply {
     CertificateHosts(CertificateHosts),
     PageScript(PageScriptResult),
     TestSetup(TestSetup),
+    RequestRules(RequestRules),
     SiteBrief(Box<SiteBrief>),
     Inspected(Box<Inspected>),
     Accessibility(Box<AccessibilityReport>),

@@ -12,11 +12,13 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc as std_mpsc};
 use std::time::Duration;
 
 use clast_browser_engine::passwords::{self, Passwords};
+use clast_browser_engine::request_rules::Rules;
 use clast_browser_engine::{Dialog, DialogKind, replace_lone_surrogates};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::evidence::Log;
+use crate::request_rules;
 use crate::test_setup;
 
 #[derive(Debug, Clone)]
@@ -77,6 +79,10 @@ pub type Late = Box<dyn FnOnce(Value) + Send>;
 enum Waiter {
     Caller(oneshot::Sender<Reply>),
     Abandoned(Late),
+    /// Runs if the browser refuses the command.
+    Refused(Box<dyn FnOnce() + Send>),
+    /// Runs once the browser has answered the command.
+    Answered(Box<dyn FnOnce() + Send>),
 }
 
 /// A call waiting for its reply, with the session it was sent on.
@@ -112,7 +118,7 @@ impl Calls {
 fn needs_renderer(method: &str) -> bool {
     let (domain, command) = method.split_once('.').unwrap_or((method, ""));
     match domain {
-        "Browser" | "IO" | "Security" | "Storage" | "Target" | "Tracing" => false,
+        "Browser" | "Fetch" | "IO" | "Security" | "Storage" | "Target" | "Tracing" => false,
         "Page" => !matches!(
             command,
             "getNavigationHistory"
@@ -152,13 +158,36 @@ type Revisions = Arc<Mutex<HashMap<String, Tracked>>>;
 /// The loader of the document the main frame waits for, if it waits.
 type Opening = Arc<watch::Sender<Option<String>>>;
 
+/// Documents that Chromium may not know yet as shown in a page's frames, in the
+/// order they started.
+type Coming = Arc<watch::Sender<Vec<Navigation>>>;
+
+#[derive(Debug, Clone)]
+pub struct Navigation {
+    frame: String,
+    loader: String,
+    /// It may have its way to the network already: it has its answer, or
+    /// nobody would tell.
+    commits: bool,
+    /// The frame's own session went: it shows in its parent's renderer.
+    returns: bool,
+    /// The frame has just got a session of its own, for this document.
+    attaches: bool,
+    /// The session whose renderer says that it shows. The browser may not know.
+    shown: Option<String>,
+}
+
 struct Tracked {
+    session: String,
     /// The main frame's id: the target's.
     main: String,
     revision: Arc<AtomicU64>,
     opening: Opening,
     /// The main frame loads: a document on its way, or the one it shows.
     loading: Arc<AtomicBool>,
+    coming: Coming,
+    /// The browser held and stopped [`request_rules::probe`].
+    probed: Arc<watch::Sender<bool>>,
     dialog: watch::Sender<Option<Shown>>,
     log: Arc<Mutex<Log>>,
     passwords: Arc<Mutex<Passwords>>,
@@ -166,15 +195,31 @@ struct Tracked {
     /// session the browser attached to each.
     frames: HashMap<String, String>,
     setup: Arc<Mutex<test_setup::Active>>,
+    /// The sessions of the page's dedicated workers, only while it holds its
+    /// requests ([`follow_frames`]).
+    workers: HashSet<String>,
+    rules: Arc<Mutex<Rules>>,
+    /// The browser holds the page's requests for its rules, or is about to:
+    /// a frame attached now does too.
+    holding: bool,
+    /// A first rule is on its way: the hold stays although there is none.
+    adding: bool,
+    /// Whether to pass service workers by changed while the page had crashed:
+    /// each renderer that comes back is told.
+    bypass_late: bool,
+    /// Requests under way whose body a rule replaced.
+    replaced: request_rules::Replaced,
 }
 
 /// The page that `session` belongs to: its own session, or that of one of
-/// its frames.
+/// its frames or workers.
 fn page_of<'a>(
     revisions: &'a mut HashMap<String, Tracked>,
     session: &str,
 ) -> Option<&'a mut Tracked> {
-    let owns = |t: &Tracked| t.frames.values().any(|frame| frame == session);
+    let owns = |t: &Tracked| {
+        t.workers.contains(session) || t.frames.values().any(|frame| frame == session)
+    };
     let page = match revisions.contains_key(session) {
         true => session.to_owned(),
         false => revisions.iter().find(|(_, t)| owns(t))?.0.clone(),
@@ -202,6 +247,10 @@ struct Commands {
 impl Commands {
     fn send_and_forget(&self, session: Option<&str>, method: &str, params: Value) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send(id, session, method, params);
+    }
+
+    fn send(&self, id: u64, session: Option<&str>, method: &str, params: Value) {
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
@@ -343,6 +392,15 @@ impl Cdp {
         self.commands.send_and_forget(session, method, params);
     }
 
+    /// Ends the hold on the requests of `session`'s page unless its rules
+    /// need it ([`let_go`]), after a change to them or a failed one.
+    pub fn settle_hold(&self, session: &str) {
+        if let Some(page) = lock(&self.revisions).get_mut(session) {
+            page.adding = false;
+            let_go(page, &self.commands);
+        }
+    }
+
     /// The browser's pipe has closed: no call can succeed any more.
     pub fn exited(&self) -> bool {
         lock(&self.pending).is_none()
@@ -382,24 +440,39 @@ impl Cdp {
         let opening = Opening::new(watch::channel(None).0);
         let loading = Arc::<AtomicBool>::default();
         let setup = Arc::<Mutex<test_setup::Active>>::default();
+        let coming = Coming::default();
+        let probed = Arc::<watch::Sender<bool>>::default();
+        let rules = Arc::<Mutex<Rules>>::default();
         let tracked = Tracked {
+            session: session.to_owned(),
             main: main.to_owned(),
             revision: value.clone(),
             opening: opening.clone(),
             loading: loading.clone(),
+            coming: coming.clone(),
+            probed: probed.clone(),
             dialog,
             log,
             passwords,
             frames: HashMap::new(),
             setup: setup.clone(),
+            workers: HashSet::new(),
+            rules: rules.clone(),
+            holding: false,
+            adding: false,
+            bypass_late: false,
+            replaced: HashMap::new(),
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
             value,
             opening,
             loading,
+            coming,
+            probed,
             shown,
             setup,
+            rules,
             session: session.to_owned(),
             revisions: self.revisions.clone(),
         }
@@ -427,8 +500,11 @@ pub struct Revision {
     value: Arc<AtomicU64>,
     opening: Opening,
     loading: Arc<AtomicBool>,
+    coming: Coming,
+    probed: Arc<watch::Sender<bool>>,
     shown: watch::Receiver<Option<Shown>>,
     setup: Arc<Mutex<test_setup::Active>>,
+    rules: Arc<Mutex<Rules>>,
     session: String,
     revisions: Revisions,
 }
@@ -450,6 +526,18 @@ impl Revision {
         self.setup.clone()
     }
 
+    /// Has the page follow the rules of an unloaded tab, in place of its own.
+    pub fn share_rules(&mut self, rules: Arc<Mutex<Rules>>) {
+        if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
+            tracked.rules = rules.clone();
+        }
+        self.rules = rules;
+    }
+
+    pub fn shared_rules(&self) -> Arc<Mutex<Rules>> {
+        self.rules.clone()
+    }
+
     /// What waits for the tab's next documents. The reader takes out each
     /// storage item as the page reports it written.
     pub fn setup(&self) -> std::sync::MutexGuard<'_, test_setup::Active> {
@@ -461,6 +549,90 @@ impl Revision {
     pub fn frame_session(&self, frame: &str) -> Option<String> {
         let revisions = lock(&self.revisions);
         revisions.get(&self.session)?.frames.get(frame).cloned()
+    }
+
+    /// The sessions of all those frames.
+    pub fn frame_sessions(&self) -> Vec<String> {
+        let revisions = lock(&self.revisions);
+        let tracked = revisions.get(&self.session);
+        tracked.map_or_else(Vec::new, |t| t.frames.values().cloned().collect())
+    }
+
+    /// The sessions of its dedicated workers, while it holds its requests.
+    pub fn worker_sessions(&self) -> Vec<String> {
+        let revisions = lock(&self.revisions);
+        let tracked = revisions.get(&self.session);
+        tracked.map_or_else(Vec::new, |t| t.workers.iter().cloned().collect())
+    }
+
+    /// A first rule is about to be added: frames attached from now on hold
+    /// their requests, until [`Cdp::settle_hold`].
+    pub fn start_hold(&self) {
+        if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
+            tracked.holding = true;
+            tracked.adding = true;
+        }
+    }
+
+    /// The documents that may be about to show in the page's frames, or show
+    /// without the browser knowing.
+    pub fn coming(&self) -> Vec<Navigation> {
+        let mut coming = self.coming.borrow().clone();
+        coming.retain(|navigation| navigation.commits);
+        coming
+    }
+
+    /// Resolves once each of `documents` shows, or never will. Returns the
+    /// loader and the session of those the browser may not know as shown.
+    pub async fn shown(&self, documents: &[Navigation]) -> Vec<(String, String)> {
+        let of_these = |now: &Navigation| documents.iter().any(|n| n.loader == now.loader);
+        let mut coming = self.coming.subscribe();
+        let all = |now: &Vec<Navigation>| !now.iter().any(|n| of_these(n) && n.shown.is_none());
+        let Ok(now) = coming.wait_for(all).await else {
+            return Vec::new();
+        };
+        let shown = |n: &Navigation| Some((n.loader.clone(), n.shown.clone()?));
+        now.iter()
+            .filter(|n| of_these(n))
+            .filter_map(shown)
+            .collect()
+    }
+
+    /// The page is about to make one, not the one of an earlier try.
+    pub fn expect_probe(&self) {
+        self.probed.send_replace(false);
+    }
+
+    /// Resolves once the browser held and stopped the page's
+    /// [`request_rules::probe`].
+    pub async fn probed(&self) {
+        let _ = self.probed.subscribe().wait_for(|held| *held).await;
+    }
+
+    /// The browser knows document `loader` as shown, or it is gone.
+    pub fn known(&self, loader: &str) {
+        end(&self.coming, |navigation| navigation.loader == loader);
+    }
+
+    /// Resolves once it does.
+    pub async fn is_known(&self, loader: &str) {
+        let mut coming = self.coming.subscribe();
+        let gone = |now: &Vec<Navigation>| !now.iter().any(|n| n.loader == loader);
+        let _ = coming.wait_for(gone).await;
+    }
+
+    /// The page crashed before it took [`request_rules::bypass`]: the reader
+    /// sends that once a page is there again.
+    pub fn bypass_later(&self) {
+        if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
+            tracked.bypass_late = true;
+        }
+    }
+
+    /// The tab's request rules. The reader applies them as they are when a
+    /// request comes.
+    pub fn rules(&self) -> std::sync::MutexGuard<'_, Rules> {
+        lock(&self.rules)
     }
 
     /// Whether the main frame is loading another document that has not
@@ -847,12 +1019,16 @@ fn deliver(pending: &Pending, id: u64, result: Reply) {
                 let _ = tx.send(result);
                 None
             }
-            Some(Waiter::Abandoned(on_late)) => result.ok().map(|v| (on_late, v)),
+            Some(Waiter::Abandoned(on_late)) => result
+                .ok()
+                .map(|v| Box::new(move || on_late(v)) as Box<dyn FnOnce() + Send>),
+            Some(Waiter::Refused(instead)) => result.is_err().then_some(instead),
+            Some(Waiter::Answered(then)) => Some(then),
             None => None,
         }
     };
-    if let Some((on_late, value)) = late {
-        on_late(value);
+    if let Some(late) = late {
+        late();
     }
 }
 
@@ -922,6 +1098,7 @@ fn read_loop(
             // the change finds the event in the tab's log.
             if let Some(session) = &session
                 && let Some(tracked) = lock(&revisions).get(session)
+                && !request_rules::is_probe(&params)
             {
                 lock(&tracked.log).record(&method, &params);
             }
@@ -942,8 +1119,14 @@ fn read_loop(
                     _ => {}
                 }
             }
+            if method == "Fetch.requestPaused"
+                && let Some(session) = &session
+            {
+                answer_paused(&revisions, &pending, &commands, session, &params);
+                continue;
+            }
             if let Some(page) = &session
-                && frame_event(&revisions, &commands, page, &method, &params)
+                && frame_event(&revisions, &pending, &commands, page, &method, &params)
             {
                 if let ("Target.detachedFromTarget", Some(gone)) =
                     (method.as_str(), params["sessionId"].as_str())
@@ -1048,16 +1231,263 @@ fn read_loop(
 }
 
 /// Has the browser attach to every frame of a session's page that has a
-/// renderer of its own, now and later.
-pub(crate) fn follow_frames() -> (&'static str, Value) {
+/// renderer of its own, now and later. When `held`, each new one waits until
+/// its requests are. Chromium then stops new workers and worklets too, also ones it
+/// does not attach to, so it attaches to them for [`frame_event`] to start them;
+/// their requests are held with the page's.
+pub(crate) fn follow_frames(held: bool) -> (&'static str, Value) {
+    attach_to(held, held)
+}
+
+/// Ends the wait of [`follow_frames`]. The browser hears of it before the page
+/// does, so it stays attached to workers: one the page still stopped would
+/// otherwise never start.
+fn stop_holding() -> (&'static str, Value) {
+    attach_to(true, false)
+}
+
+fn attach_to(workers: bool, held: bool) -> (&'static str, Value) {
+    let filter = match workers {
+        true => json!([{ "type": "iframe" }, { "type": "worker" }, { "type": "worklet" }]),
+        false => json!([{ "type": "iframe" }]),
+    };
     let params = json!({
         "autoAttach": true,
-        // The page never waits for this process.
-        "waitForDebuggerOnStart": false,
+        // Otherwise the page never waits for this process.
+        "waitForDebuggerOnStart": held,
         "flatten": true,
-        "filter": [{ "type": "iframe" }],
+        "filter": filter,
     });
     ("Target.setAutoAttach", params)
+}
+
+/// Has the browser hold the page's requests no longer, once it has no rule
+/// and no request under way that a redirect could still take elsewhere with a
+/// rule's body. Until then the reader lets every other one go on. A request
+/// that outlives its session, a `keepalive` fetch or a beacon, is out of
+/// reach, and no event marks such a fetch.
+fn let_go(page: &mut Tracked, commands: &Commands) {
+    let idle = page.replaced.is_empty() && lock(&page.rules).is_empty();
+    if !page.holding || page.adding || !idle {
+        return;
+    }
+    page.holding = false;
+    let frames = page.frames.values().map(|frame| (frame, false));
+    for (session, own) in [(&page.session, true)].into_iter().chain(frames) {
+        let hold = request_rules::hold(false, own).into_iter();
+        for (method, params) in hold.chain([stop_holding()]) {
+            commands.send_and_forget(Some(session), method, params);
+        }
+    }
+    for worker in &page.workers {
+        let (method, params) = stop_holding();
+        commands.send_and_forget(Some(worker), method, params);
+    }
+}
+
+/// Answers a request the browser holds for the tab's rules. Here, in the
+/// reader: no lost event, closed tab or slow caller can leave one held.
+fn answer_paused(
+    revisions: &Revisions,
+    pending: &Pending,
+    commands: &Weak<Commands>,
+    session: &str,
+    params: &Value,
+) {
+    let (Some(commands), Some(request)) = (commands.upgrade(), params["requestId"].as_str()) else {
+        return;
+    };
+    if request_rules::is_probe(params) {
+        let stop = json!({ "requestId": request, "errorReason": "BlockedByClient" });
+        let probed = page_of(&mut lock(revisions), session).map(|page| page.probed.clone());
+        // Only then: the target closes next, which lets go what is still held.
+        let stopped = Waiter::Answered(Box::new(move || {
+            if let Some(probed) = probed {
+                probed.send_replace(true);
+            }
+        }));
+        send_from_reader(
+            pending,
+            &commands,
+            session,
+            "Fetch.failRequest",
+            stop,
+            stopped,
+        );
+        return;
+    }
+    let changed = page_of(&mut lock(revisions), session).and_then(|page| {
+        let mut rules = lock(&page.rules);
+        request_rules::answer(&mut rules, &mut page.replaced, session, params)
+    });
+    let Some((method, mut answer)) = changed else {
+        let go_on = json!({ "requestId": request });
+        commands.send_and_forget(Some(session), "Fetch.continueRequest", go_on);
+        return;
+    };
+    answer["requestId"] = json!(request);
+    // An answer the browser does not take leaves the request held. Going on
+    // and failing have nothing in them it could refuse.
+    let fail = json!({ "requestId": request, "errorReason": "Failed" });
+    let (sender, owner) = (Arc::downgrade(&commands), session.to_owned());
+    let instead = move || {
+        if let Some(commands) = sender.upgrade() {
+            commands.send_and_forget(Some(&owner), "Fetch.failRequest", fail);
+        }
+    };
+    let instead = Waiter::Refused(Box::new(instead));
+    send_from_reader(pending, &commands, session, method, answer, instead);
+}
+
+/// Sends a command from the reader, which cannot wait for its answer.
+fn send_from_reader(
+    pending: &Pending,
+    commands: &Commands,
+    session: &str,
+    method: &str,
+    params: Value,
+    waiter: Waiter,
+) {
+    let id = commands.next_id.fetch_add(1, Ordering::Relaxed);
+    if let Some(calls) = lock(pending).as_mut() {
+        let entry = Entry {
+            session: Some(session.to_owned()),
+            in_renderer: needs_renderer(method),
+            waiter,
+        };
+        calls.waiting.insert(id, entry);
+    }
+    commands.send(id, Some(session), method, params);
+}
+
+fn end(coming: &Coming, which: impl Fn(&Navigation) -> bool) {
+    coming.send_if_modified(|coming| {
+        let before = coming.len();
+        coming.retain(|navigation| !which(navigation));
+        coming.len() != before
+    });
+}
+
+/// The renderer of `session` shows the document of `frame`, as Chromium
+/// describes one. Those it overtook never will. A new `page` ends those of the
+/// last one's frames too.
+fn shows(coming: &Coming, session: &str, page: bool, frame: &Value) {
+    let (id, loader) = (frame["id"].as_str(), frame["loaderId"].as_str());
+    coming.send_if_modified(|coming| {
+        let of_frame = |n: &Navigation| Some(n.frame.as_str()) == id;
+        let shown = |n: &Navigation| of_frame(n) && Some(n.loader.as_str()) == loader;
+        let Some(at) = coming.iter().position(shown) else {
+            return false;
+        };
+        coming[at].commits = true;
+        coming[at].shown = Some(session.to_owned());
+        let mut index = 0..;
+        coming.retain(|n| index.next() >= Some(at) || !(page || of_frame(n)));
+        true
+    });
+}
+
+/// Has the browser hold the requests of a document that a frame with its own
+/// renderer brought to `session`'s. Chromium gives such a document a way to the
+/// network that no session holds. It can replace that only once it knows that
+/// the document shows, so after the renderer's next answer
+/// ([`crate::Shared::documents_arrive`]).
+fn hold_returned(
+    revisions: &Revisions,
+    pending: &Pending,
+    commands: &Weak<Commands>,
+    session: &str,
+) {
+    let Some(commands) = commands.upgrade() else {
+        return;
+    };
+    let (sender, page, owner) = (
+        Arc::downgrade(&commands),
+        Arc::downgrade(revisions),
+        session.to_owned(),
+    );
+    let then = move || {
+        let (Some(commands), Some(revisions)) = (sender.upgrade(), page.upgrade()) else {
+            return;
+        };
+        let mut revisions = lock(&revisions);
+        if page_of(&mut revisions, &owner).is_some_and(|page| page.holding) {
+            let (method, params) = request_rules::hold_all();
+            commands.send_and_forget(Some(&owner), method, params);
+        }
+    };
+    let then = Waiter::Answered(Box::new(then));
+    let ask = "Page.getFrameTree";
+    send_from_reader(pending, &commands, session, ask, json!({}), then);
+}
+
+/// Keeps [`Tracked::coming`] by an event of the page's own session (`own`),
+/// or of one of its frames.
+fn follow_navigation(coming: &Coming, session: &str, own: bool, method: &str, params: &Value) {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let is = |value: &Value, text: &str| value.as_str() == Some(text);
+    match method {
+        "Page.frameStartedNavigating" => {
+            let kind = params["navigationType"].as_str();
+            if matches!(kind, Some("sameDocument" | "historySameDocument")) {
+                return;
+            }
+            let answers = params["url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("http"));
+            let navigation = Navigation {
+                frame: text(&params["frameId"]),
+                loader: text(&params["loaderId"]),
+                // A frame's session reports no requests before the first rule.
+                commits: !(own && answers),
+                returns: false,
+                attaches: false,
+                shown: None,
+            };
+            coming.send_modify(|coming| coming.push(navigation));
+        }
+        "Network.responseReceived" => {
+            let request = params["requestId"].as_str();
+            coming.send_if_modified(|coming| {
+                let answered = coming
+                    .iter_mut()
+                    .find(|n| Some(n.loader.as_str()) == request);
+                answered.is_some_and(|navigation| !std::mem::replace(&mut navigation.commits, true))
+            });
+        }
+        // The browser gives a frame the address of its document only once it
+        // shows it. The frame's own session may come too late to say so, and
+        // a script may keep the frame from answering.
+        "Target.attachedToTarget" if params["targetInfo"]["url"] == "" => {
+            let frame = params["targetInfo"]["targetId"].as_str();
+            coming.send_modify(|coming| {
+                let of_frame = coming
+                    .iter_mut()
+                    .filter(|n| Some(n.frame.as_str()) == frame);
+                of_frame.for_each(|navigation| navigation.attaches = true);
+            });
+        }
+        // Chromium may take that session away and give another one then.
+        "Target.attachedToTarget" | "Target.targetInfoChanged" => {
+            if params["targetInfo"]["url"] == "" {
+                return;
+            }
+            let frame = &params["targetInfo"]["targetId"];
+            end(coming, |n| n.attaches && is(frame, &n.frame));
+        }
+        "Page.frameNavigated" => {
+            let frame = &params["frame"];
+            shows(coming, session, own && frame["parentId"].is_null(), frame);
+        }
+        "Network.loadingFailed" => end(coming, |n| is(&params["requestId"], &n.loader)),
+        "Page.frameDetached" if params["reason"] != "swap" => {
+            end(coming, |n| is(&params["frameId"], &n.frame));
+        }
+        // Chromium says so only once nothing is on its way to the frame, also
+        // when a page kept its place (`beforeunload`).
+        "Page.frameStoppedLoading" => end(coming, |n| is(&params["frameId"], &n.frame)),
+        _ => {}
+    }
 }
 
 /// Takes an event about a frame with a renderer of its own; true when nobody
@@ -1065,16 +1495,25 @@ pub(crate) fn follow_frames() -> (&'static str, Value) {
 /// soon as it is attached, as the page's session gives them to the others.
 fn frame_event(
     revisions: &Revisions,
+    pending: &Pending,
     commands: &Weak<Commands>,
     session: &str,
     method: &str,
     params: &Value,
 ) -> bool {
-    let mut revisions = lock(revisions);
-    let own = revisions.contains_key(session);
-    let Some(page) = page_of(&mut revisions, session) else {
+    let mut tracked = lock(revisions);
+    let own = tracked.contains_key(session);
+    let Some(page) = page_of(&mut tracked, session) else {
         return false;
     };
+    if method == "Page.frameNavigated" && page.holding {
+        let shown = params["frame"]["loaderId"].as_str();
+        let returned = |n: &Navigation| n.returns && Some(n.loader.as_str()) == shown;
+        if page.coming.borrow().iter().any(returned) {
+            hold_returned(revisions, pending, commands, session);
+        }
+    }
+    follow_navigation(&page.coming, session, own, method, params);
     match method {
         "Target.attachedToTarget" => {
             let (Some(frame), Some(attached), Some(commands)) = (
@@ -1084,20 +1523,67 @@ fn frame_event(
             ) else {
                 return true;
             };
-            page.frames.insert(frame.to_owned(), attached.to_owned());
-            // The scripts reach later documents only with `Page` enabled, and
-            // bindings report only with `Runtime`.
-            let enable = ["Page.enable", "Runtime.enable"].map(|method| (method, json!({})));
-            let setup = crate::password_setup(true);
-            for (method, params) in enable.into_iter().chain(setup).chain([follow_frames()]) {
+            // It asks for nothing itself: its page loads its modules.
+            if params["targetInfo"]["type"] == "worklet" {
+                let go = "Runtime.runIfWaitingForDebugger";
+                commands.send_and_forget(Some(attached), go, json!({}));
+                return true;
+            }
+            let mut setup = Vec::new();
+            if params["targetInfo"]["type"] == "worker" {
+                page.workers.insert(attached.to_owned());
+                setup.push(request_rules::report());
+                if !lock(&page.rules).is_empty() {
+                    setup.push(request_rules::bypass(true));
+                }
+            } else {
+                page.frames.insert(frame.to_owned(), attached.to_owned());
+                if page.holding {
+                    setup.extend(request_rules::hold(true, false));
+                }
+                if !lock(&page.rules).is_empty() {
+                    setup.push(request_rules::bypass(true));
+                }
+                // The scripts reach later documents only with `Page` enabled, and
+                // bindings report only with `Runtime`.
+                let enable = ["Page.enable", "Runtime.enable"].map(|method| (method, json!({})));
+                setup.extend(enable);
+                setup.extend(crate::password_setup(true));
+            }
+            setup.push(follow_frames(page.holding));
+            // Also when the event says that it does not wait: the browser leaves
+            // the hold before the page does ([`stop_holding`]).
+            setup.push(("Runtime.runIfWaitingForDebugger", json!({})));
+            for (method, params) in setup {
                 commands.send_and_forget(Some(attached), method, params);
             }
             true
         }
         "Target.detachedFromTarget" => {
             let gone = params["sessionId"].as_str();
+            let left = page.frames.iter().find(|(_, s)| Some(s.as_str()) == gone);
+            if let Some((frame, _)) = left {
+                page.coming.send_modify(|coming| {
+                    let of_frame = coming.iter_mut().filter(|n| n.frame == *frame);
+                    of_frame.for_each(|navigation| navigation.returns = true);
+                });
+            }
             page.frames.retain(|_, frame| Some(frame.as_str()) != gone);
+            page.workers.retain(|worker| Some(worker.as_str()) != gone);
+            page.replaced
+                .retain(|_, r| Some(r.session.as_str()) != gone);
+            if let Some(commands) = commands.upgrade() {
+                let_go(page, &commands);
+            }
             true
+        }
+        "Inspector.targetReloadedAfterCrash" if own && page.bypass_late => {
+            // Every time: this renderer may die too before it hears it.
+            if let Some(commands) = commands.upgrade() {
+                let (method, params) = request_rules::bypass(!lock(&page.rules).is_empty());
+                commands.send_and_forget(Some(session), method, params);
+            }
+            false
         }
         "Runtime.bindingCalled" if params["name"] == passwords::BINDING => {
             let report = params["payload"].as_str().unwrap_or_default();
@@ -1116,6 +1602,15 @@ fn frame_event(
                 }
             }
             true
+        }
+        "Network.loadingFinished" | "Network.loadingFailed" => {
+            let request = params["requestId"].as_str().unwrap_or_default();
+            if page.replaced.remove(request).is_some()
+                && let Some(commands) = commands.upgrade()
+            {
+                let_go(page, &commands);
+            }
+            !own
         }
         // Nobody listens to a frame's own session.
         _ => !own,
@@ -1210,6 +1705,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clast_browser_engine::request_rules::RuleChange;
 
     /// A `Cdp` with no browser behind it, and the event sender its reader
     /// would hold.
@@ -1235,6 +1731,300 @@ mod tests {
             revisions: Arc::default(),
         };
         (cdp, sent, events)
+    }
+
+    /// #617: whatever becomes of its tab or its answer, a request the
+    /// browser holds is let go.
+    #[test]
+    fn every_held_request_is_answered() {
+        let (cdp, mut sent, events) = detached_cdp(Duration::from_secs(1));
+        let tab = cdp.track_revision("S1", "F1", 1, Arc::default());
+        let rule = json!({ "url": "http://a/x", "action": { "mock": { "status": 200 } } });
+        let rule = RuleChange::Add(serde_json::from_value(rule).unwrap());
+        tab.rules().change(rule).unwrap();
+        let mut read = |message: Value| {
+            let mut bytes = serde_json::to_vec(&message).unwrap();
+            bytes.push(0);
+            read_loop(
+                BufReader::new(&bytes[..]),
+                cdp.pending.clone(),
+                events.clone(),
+                cdp.routes.clone(),
+                cdp.revisions.clone(),
+                Arc::downgrade(&cdp.commands),
+            );
+            let sent = sent.try_recv().ok()?;
+            let sent: Value = serde_json::from_slice(&sent[..sent.len() - 1]).unwrap();
+            Some((sent["method"].as_str()?.to_owned(), sent))
+        };
+        let paused = |session: &str, url: &str| {
+            let request = json!({ "url": url, "method": "GET", "headers": {} });
+            let params = json!({ "requestId": "R1", "request": request });
+            json!({ "method": "Fetch.requestPaused", "sessionId": session, "params": params })
+        };
+        for other in [paused("S1", "http://a/y"), paused("gone", "http://a/x")] {
+            assert_eq!(read(other).unwrap().0, "Fetch.continueRequest");
+        }
+        // `read_loop` ends by dropping what waits; keep it for the reply.
+        *lock(&cdp.pending) = Some(Calls::default());
+        let message = paused("S1", "http://a/x");
+        let (sender, commands) = (cdp.pending.clone(), Arc::downgrade(&cdp.commands));
+        answer_paused(&cdp.revisions, &sender, &commands, "S1", &message["params"]);
+        let answer: Value = {
+            let sent = sent.try_recv().unwrap();
+            serde_json::from_slice(&sent[..sent.len() - 1]).unwrap()
+        };
+        assert_eq!(answer["method"], "Fetch.fulfillRequest");
+        let refused = CdpError::new("Invalid header");
+        deliver(&cdp.pending, answer["id"].as_u64().unwrap(), Err(refused));
+        let failed: Value = {
+            let sent = sent.try_recv().unwrap();
+            serde_json::from_slice(&sent[..sent.len() - 1]).unwrap()
+        };
+        assert_eq!(failed["method"], "Fetch.failRequest");
+        assert_eq!(failed["params"]["requestId"], "R1");
+    }
+
+    /// #617: a frame that goes while the first rule is on its way does not
+    /// end the hold that rule needs.
+    #[test]
+    fn the_hold_outlasts_a_first_rule_on_its_way() {
+        let (cdp, mut sent, _events) = detached_cdp(Duration::from_secs(1));
+        let tab = cdp.track_revision("S1", "F1", 1, Arc::default());
+        let commands = Arc::downgrade(&cdp.commands);
+        let gone = json!({ "sessionId": "S2" });
+        let frame_goes = || {
+            frame_event(
+                &cdp.revisions,
+                &cdp.pending,
+                &commands,
+                "S1",
+                "Target.detachedFromTarget",
+                &gone,
+            );
+        };
+        tab.start_hold();
+        frame_goes();
+        assert!(sent.try_recv().is_err(), "still held");
+        let rule = json!({ "url": "*", "action": "block" });
+        let rule = RuleChange::Add(serde_json::from_value(rule).unwrap());
+        tab.rules().change(rule).unwrap();
+        cdp.settle_hold("S1");
+        frame_goes();
+        assert!(sent.try_recv().is_err(), "held for the rule");
+        tab.rules().change(RuleChange::Remove(None)).unwrap();
+        cdp.settle_hold("S1");
+        let first = String::from_utf8(sent.try_recv().unwrap()).unwrap();
+        assert!(first.contains("Fetch.disable"), "{first}");
+    }
+
+    /// #617: a document gets its way to the network before it shows. The first
+    /// rule waits for those that may have theirs, wherever they come to show.
+    #[tokio::test]
+    async fn a_first_rule_waits_for_documents_about_to_show() {
+        let (cdp, mut sent, _events) = detached_cdp(Duration::from_secs(1));
+        let tab = cdp.track_revision("S1", "F1", 1, Arc::default());
+        let commands = Arc::downgrade(&cdp.commands);
+        let event = |session: &str, method: &str, params: Value| {
+            frame_event(
+                &cdp.revisions,
+                &cdp.pending,
+                &commands,
+                session,
+                method,
+                &params,
+            );
+        };
+        let starts = |session: &str, frame: &str, loader: &str| {
+            let params = json!({
+                "frameId": frame, "loaderId": loader,
+                "navigationType": "differentDocument", "url": "https://a.test/",
+            });
+            event(session, "Page.frameStartedNavigating", params);
+        };
+        let answered = |loader: &str| {
+            event(
+                "S1",
+                "Network.responseReceived",
+                json!({ "requestId": loader }),
+            );
+        };
+        let shows = |session: &str, frame: &str, loader: &str| {
+            let frame = json!({ "frame": { "id": frame, "loaderId": loader } });
+            event(session, "Page.frameNavigated", frame);
+        };
+        // Whether a first rule waits for one that does not show.
+        let waits = || {
+            let coming = tab.coming();
+            futures_poll(&mut Box::pin(tab.shown(&coming))).is_none()
+        };
+        assert!(!waits(), "nothing comes");
+        // One without its answer yet gets its way with the hold in place.
+        starts("S1", "F1", "L1");
+        assert!(!waits());
+        answered("L1");
+        assert!(waits());
+        // Overtaken, and then the next one shows.
+        starts("S1", "F1", "L2");
+        starts("S1", "F1", "L3");
+        shows("S1", "F1", "L2");
+        answered("L3");
+        assert!(waits());
+        event("S1", "Network.loadingFailed", json!({ "requestId": "L3" }));
+        assert!(!waits(), "no document came");
+        // The browser may know L2 only after the renderer.
+        let coming = tab.coming();
+        let shown = futures_poll(&mut Box::pin(tab.shown(&coming))).unwrap();
+        assert_eq!(shown, [("L2".to_owned(), "S1".to_owned())]);
+        assert!(futures_poll(&mut Box::pin(tab.is_known("L2"))).is_none());
+        event("S1", "Page.frameStoppedLoading", json!({ "frameId": "F1" }));
+        assert!(futures_poll(&mut Box::pin(tab.is_known("L2"))).is_some());
+        assert!(tab.coming().is_empty());
+
+        // The page's session starts it, that of the frame's renderer shows it.
+        starts("S1", "F2", "L4");
+        answered("L4");
+        let frame = json!({
+            "sessionId": "S2",
+            "targetInfo": { "targetId": "F2", "type": "iframe" },
+        });
+        event("S1", "Target.attachedToTarget", frame.clone());
+        event(
+            "S1",
+            "Page.frameDetached",
+            json!({ "frameId": "F2", "reason": "swap" }),
+        );
+        assert!(waits());
+        shows("S2", "F2", "L4");
+        assert!(!waits());
+        // That session tells of no answers.
+        starts("S2", "F2", "L5");
+        assert!(waits());
+        event("S2", "Page.frameStoppedLoading", json!({ "frameId": "F2" }));
+        assert!(!waits());
+        starts("S2", "F2", "L6");
+        event(
+            "S1",
+            "Page.frameDetached",
+            json!({ "frameId": "F2", "reason": "remove" }),
+        );
+        assert!(!waits());
+
+        // A page takes its frames along.
+        starts("S2", "F2", "L7");
+        starts("S1", "F1", "L8");
+        shows("S1", "F1", "L8");
+        assert!(!waits());
+
+        // A frame's document that comes to the page's renderer is held once the
+        // browser has shown it, unless the hold ended meanwhile.
+        while sent.try_recv().is_ok() {}
+        let mut returns = |loader: &str, held: bool| {
+            tab.start_hold();
+            event("S1", "Target.attachedToTarget", frame.clone());
+            starts("S2", "F2", loader);
+            event(
+                "S1",
+                "Target.detachedFromTarget",
+                json!({ "sessionId": "S2" }),
+            );
+            while sent.try_recv().is_ok() {}
+            shows("S1", "F2", loader);
+            let mut next = || {
+                let sent = sent.try_recv().ok()?;
+                serde_json::from_slice::<Value>(&sent[..sent.len() - 1]).ok()
+            };
+            let asked = next().unwrap();
+            assert_eq!(asked["method"], "Page.getFrameTree");
+            assert!(next().is_none(), "too early");
+            if !held {
+                cdp.settle_hold("S1");
+                while next().is_some() {}
+            }
+            deliver(&cdp.pending, asked["id"].as_u64().unwrap(), Ok(json!({})));
+            assert_eq!(next().is_some_and(|c| c["method"] == "Fetch.enable"), held);
+        };
+        returns("L10", true);
+        returns("L11", false);
+
+        // A frame that hangs at once says nothing itself.
+        let info = |url: &str| {
+            json!({
+                "sessionId": "S3",
+                "targetInfo": { "targetId": "F3", "type": "iframe", "url": url },
+            })
+        };
+        starts("S1", "F3", "L12");
+        answered("L12");
+        event("S1", "Target.attachedToTarget", info(""));
+        event("S1", "Target.targetInfoChanged", info(""));
+        assert!(waits());
+        event("S1", "Target.targetInfoChanged", info("https://b.test/"));
+        assert!(!waits());
+
+        starts("S1", "F3", "L13");
+        answered("L13");
+        event("S1", "Target.attachedToTarget", info(""));
+        event(
+            "S1",
+            "Target.detachedFromTarget",
+            json!({ "sessionId": "S3" }),
+        );
+        assert!(waits());
+        event("S1", "Target.attachedToTarget", info("https://b.test/"));
+        assert!(!waits());
+
+        // The page keeps its place: no request, no failure, only the stop.
+        let blank = json!({
+            "frameId": "F1", "loaderId": "L9",
+            "navigationType": "differentDocument", "url": "about:blank",
+        });
+        event("S1", "Page.frameStartedNavigating", blank);
+        let waited = tab.coming();
+        let mut arrived = Box::pin(tab.shown(&waited));
+        assert!(futures_poll(&mut arrived).is_none());
+        event("S1", "Page.frameStoppedLoading", json!({ "frameId": "F1" }));
+        assert!(futures_poll(&mut arrived).is_some());
+    }
+
+    /// #617: the probe reaches no server and shows nowhere.
+    #[tokio::test]
+    async fn a_probe_is_stopped_and_not_recorded() {
+        for stopped in [false, true] {
+            let (cdp, mut sent, events) = detached_cdp(Duration::from_secs(1));
+            let log = Arc::<Mutex<Log>>::default();
+            let tab = cdp.track_revision("S1", "F1", 1, log.clone());
+            let ask = request_rules::probe().1["expression"].to_string();
+            let url = ask.split("\\\"").nth(1).unwrap().to_owned();
+            let request = json!({ "url": url, "method": "GET", "headers": {} });
+            let made = json!({ "requestId": "N1", "type": "Fetch", "timestamp": 1.0,
+                "wallTime": 1.0, "request": request });
+            let held = json!({ "requestId": "R1", "networkId": "N1", "request": request });
+            let event = |method: &str, params: Value| json!({ "sessionId": "S1", "method": method, "params": params });
+            let mut wire = vec![
+                event("Network.requestWillBeSent", made),
+                event("Fetch.requestPaused", held),
+            ];
+            let id = cdp.commands.next_id.load(Ordering::Relaxed);
+            if stopped {
+                wire.push(json!({ "id": id, "result": {} }));
+            }
+            let wire: String = wire.iter().map(|message| format!("{message}\0")).collect();
+            read_loop(
+                std::io::Cursor::new(wire.into_bytes()),
+                cdp.pending.clone(),
+                events,
+                cdp.routes.clone(),
+                cdp.revisions.clone(),
+                Arc::downgrade(&cdp.commands),
+            );
+            let answer = String::from_utf8(sent.try_recv().unwrap()).unwrap();
+            assert!(answer.contains("Fetch.failRequest"), "{answer}");
+            let probed = futures_poll(&mut Box::pin(tab.probed())).is_some();
+            assert_eq!(probed, stopped, "only once the browser has stopped it");
+            let traffic = lock(&log).traffic(None);
+            assert!(!format!("{traffic:?}").contains(".invalid"), "{traffic:?}");
+        }
     }
 
     #[test]

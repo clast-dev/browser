@@ -120,6 +120,9 @@ pub enum Capability {
     /// Accept self-signed certificates of chosen local hosts
     /// (`Context::change_certificate_hosts`).
     LocalCertificates,
+    /// Answer, stop or change a tab's requests by rules
+    /// (`Context::change_request_rules`).
+    RequestRules,
     /// A capability this version of the protocol does not recognize.
     #[serde(other)]
     Unknown,
@@ -174,6 +177,7 @@ impl Capability {
             Capability::Drive => "drive",
             Capability::SiteCookies => "site_cookies",
             Capability::LocalCertificates => "local_certificates",
+            Capability::RequestRules => "request_rules",
             Capability::Unknown => "unknown",
         }
     }

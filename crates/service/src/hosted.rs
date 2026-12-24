@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::certificate_hosts::CertificateHostChange;
+use clast_browser_engine::request_rules::RuleChange;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
     AccessibilityReport, AnchorMatch, Area, Carried, CertificateHosts, Changes, Chord,
@@ -15,9 +16,9 @@ use clast_browser_engine::{
     FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
     MarkerPlacement, MarkerTarget, MediaFeatures, Messages, NetworkRequest, OverlayItem,
     OverlayPlacement, PageScriptValue, PageScripts, PageSnapshot, PointFrame, Pointer, Recorded,
-    Recording, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SelectedOption,
-    TabEvent, TabId, TabInfo, TabObserver, TabStats, TestSetup, TraceSummary, Traffic,
-    TrafficPoint, UploadFile, Usage, Viewport,
+    Recording, RequestDetails, RequestRules, ResponseBody, Result, Screenshot, ScriptQuery,
+    SelectedOption, TabEvent, TabId, TabInfo, TabObserver, TabStats, TestSetup, TraceSummary,
+    Traffic, TrafficPoint, UploadFile, Usage, Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -71,6 +72,7 @@ impl<C: Context> Context for Ctx<C> {
         run_page_script(tab: &TabId, source: &str, timeout: Duration) -> (String, PageScriptValue);
         wait_page_script_idle(tab: &TabId) -> ();
         change_setup(tab: &TabId, change: SetupChange) -> std::result::Result<TestSetup, String>;
+        change_request_rules(tab: &TabId, change: RuleChange) -> std::result::Result<RequestRules, String>;
         back(tab: &TabId) -> ();
         forward(tab: &TabId) -> ();
         reload(tab: &TabId) -> ();

@@ -755,6 +755,9 @@ impl Pending {
             }
             Op::PickStart { .. } => "pick_start",
             Op::PickCancel { .. } => "pick_cancel",
+            // Its headers and body can be credentials.
+            Op::AddRequestRule { .. } => "add_request_rule",
+            Op::RemoveRequestRules { .. } => "remove_request_rules",
             _ => return None,
         };
         if let Some(snapshot) = snapshot.filter(|_| event.target.is_some()) {

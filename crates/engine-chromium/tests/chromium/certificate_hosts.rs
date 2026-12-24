@@ -4,10 +4,12 @@
 use std::time::Duration;
 
 use clast_browser_engine::certificate_hosts::CertificateHostChange::{self, Add, List, Remove};
+use clast_browser_engine::request_rules::RuleChange;
 use clast_browser_engine::{Context, Engine, EngineError, NetworkRequest, TabId};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
+use serde_json::{Value, json};
 
 #[path = "../../../../tests/support/https.rs"]
 mod https;
@@ -186,6 +188,37 @@ async fn a_crashed_tab_takes_a_change_and_loads_the_accepted_host() {
     crash().await;
     assert!(change(&context, Remove(None)).await.is_empty());
     refused(&context, &tab, &ours).await;
+}
+
+/// Request rules (#617) hold a tab's requests before they connect: Chromium
+/// still asks about the certificate, and a mocked response needs none.
+#[tokio::test]
+async fn a_tab_with_request_rules_follows_the_accepted_hosts() {
+    let (chromium, port, other_port) =
+        (launched().await, https::serve().await, https::serve().await);
+    let ours = format!("https://localhost:{port}/");
+    let other = format!("https://127.0.0.1:{other_port}/");
+    let context = chromium.create_context().await.unwrap();
+    change(&context, Add("localhost".into())).await;
+    let tab = context.open_tab(None).await.unwrap();
+    let rule = async |url: &str, action: Value| {
+        let rule = serde_json::from_value(json!({ "url": url, "action": action }));
+        let added = context.change_request_rules(&tab, RuleChange::Add(rule.unwrap()));
+        added.await.unwrap().unwrap();
+    };
+    rule(&format!("{ours}never"), json!("block")).await;
+    context.navigate(&tab, &ours).await.unwrap();
+    titled(&context, &tab, "Secure").await;
+    refused(&context, &tab, &other).await;
+    let fetches = format!("{ours}fetch?{other}");
+    context.navigate(&tab, &fetches).await.unwrap();
+    titled(&context, &tab, "blocked").await;
+
+    let headers = json!({ "access-control-allow-origin": "*" });
+    let mock = json!({ "mock": { "status": 200, "headers": headers } });
+    rule(&other, mock).await;
+    context.navigate(&tab, &fetches).await.unwrap();
+    titled(&context, &tab, "allowed").await;
 }
 
 /// Chromium shows no error page for a certificate it asked about: a reload

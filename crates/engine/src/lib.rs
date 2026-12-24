@@ -21,14 +21,15 @@ mod keys;
 mod page_json;
 pub mod passwords;
 pub mod popup;
+pub mod request_rules;
 pub mod test_setup;
 
 pub use clast_browser_protocol::{
     AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
     AccessibilitySkipReason, AnchorMatch, Capability, CertificateHosts, ColorScheme,
-    CookieSameSite, MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, OverlayItem,
-    OverlayPlacement, ReducedMotion, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup,
-    Viewport,
+    CookieSameSite, MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest,
+    OverlayItem, OverlayPlacement, ReducedMotion, RequestAction, RequestRule, RequestRules,
+    SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -813,6 +814,8 @@ pub struct Carried {
     pub certificate_hosts: Vec<String>,
     /// Test setup that still waits, to give to their pages before they load.
     pub setup: Vec<(TabId, test_setup::Setup)>,
+    /// Request rules, in place before their tabs load.
+    pub request_rules: Vec<(TabId, request_rules::Rules)>,
     /// The number the next tab id counts on from.
     pub next_tab: u64,
     /// The context's cookies and site storage, so its logins survive.
@@ -1509,6 +1512,17 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, features);
         async { Err(EngineError::Unsupported(Capability::EmulateMedia)) }
+    }
+    /// Changes or lists the rules for the tab's requests; the inner error is
+    /// why a change was refused. They stay until removed, also when the tab
+    /// unloads.
+    fn change_request_rules(
+        &self,
+        tab: &TabId,
+        change: request_rules::RuleChange,
+    ) -> impl Future<Output = Result<std::result::Result<RequestRules, String>>> + Send {
+        let _ = (tab, change);
+        async { Err(EngineError::Unsupported(Capability::RequestRules)) }
     }
 
     /// Changes or lists the local hosts whose self-signed certificates the
