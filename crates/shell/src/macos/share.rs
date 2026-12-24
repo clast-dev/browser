@@ -5,14 +5,18 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use clast_browser_sdk::{Client, Error, ErrorCode, Tab};
+use clast_browser_sdk::{Client, Error, ErrorCode, GrantEntry, Tab};
 use gpui::{Context, Pixels, Point, Window};
 use objc2_app_kit::NSPasteboard;
 use tokio::sync::mpsc;
 
 use super::{Shell, Update, copy_token};
-use crate::{SHARE_COPIED, SHARE_WARNING, save_share_warned, share_text, share_warned, shares_tab};
+use crate::{
+    SHARE_COPIED, SHARE_WARNING, reads_notes, save_share_warned, share_notice, share_text,
+    share_warned, shares_tab,
+};
 
 pub(super) enum ShareCommand {
     /// Read whether `tab` is shared, then show its menu at `at`.
@@ -20,8 +24,15 @@ pub(super) enum ShareCommand {
         tab: Tab,
         at: Point<Pixels>,
     },
-    Copy(Tab),
+    /// Copy a code for `tab`; with `notes`, claiming it also sends the
+    /// drafts the tab has now.
+    Copy {
+        tab: Tab,
+        notes: bool,
+    },
     Stop(Tab),
+    /// Report the window's agents now and whenever they change, or stop.
+    WatchAgents(bool),
 }
 
 pub(super) enum ShareReply {
@@ -35,7 +46,10 @@ pub(super) enum ShareReply {
     Copied {
         tab: Tab,
         code: String,
+        /// The drafts that go with it.
+        notes: u64,
     },
+    Agents(Vec<GrantEntry>),
     Stopped(Tab),
     Failed(String),
 }
@@ -44,7 +58,14 @@ pub(super) enum ShareReply {
 pub(super) struct Sharing {
     pub(super) conn: u64,
     commands: mpsc::Sender<ShareCommand>,
+    /// The window's agents, while the Notes panel shows; `None` until read.
+    agents: Option<Vec<GrantEntry>>,
+    watching: bool,
 }
+
+/// How often the agents are read while the Notes panel shows. No event tells
+/// that an agent connected or left.
+const AGENTS_EVERY: Duration = Duration::from_secs(2);
 
 /// Ends the worker with its connection.
 pub(super) struct Worker(tokio::task::JoinHandle<()>);
@@ -66,14 +87,67 @@ pub(super) fn start(
     let (commands, mut received) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         let mut host: Option<Client> = None;
-        while let Some(command) = received.recv().await {
-            let reply = run(&socket, &token, &mut host, command).await;
+        let mut watching = false;
+        let mut reported = None;
+        let mut read = tokio::time::interval(AGENTS_EVERY);
+        read.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let reply = tokio::select! {
+                command = received.recv() => match command {
+                    None => return,
+                    Some(ShareCommand::WatchAgents(on)) => {
+                        watching = on;
+                        reported = None;
+                        read.reset_immediately();
+                        continue;
+                    }
+                    Some(command) => run(&socket, &token, &mut host, command).await,
+                },
+                _ = read.tick(), if watching => {
+                    // Read again at the next tick if the browser did not answer.
+                    let Ok(agents) = agents(&socket, &token, &mut host).await else {
+                        host = None;
+                        continue;
+                    };
+                    if reported.as_ref() == Some(&agents) {
+                        continue;
+                    }
+                    reported = Some(agents.clone());
+                    ShareReply::Agents(agents)
+                }
+            };
             if updates.send(Update::Share(conn, reply)).await.is_err() {
                 return;
             }
         }
     });
-    (Sharing { conn, commands }, Worker(task))
+    let sharing = Sharing {
+        conn,
+        commands,
+        agents: None,
+        watching: false,
+    };
+    (sharing, Worker(task))
+}
+
+async fn connected<'a>(
+    socket: &PathBuf,
+    token: &str,
+    host: &'a mut Option<Client>,
+) -> Result<&'a mut Client, Error> {
+    if host.is_none() {
+        *host = Some(Client::connect(socket, token).await?);
+    }
+    Ok(host.as_mut().expect("connected"))
+}
+
+async fn agents(
+    socket: &PathBuf,
+    token: &str,
+    host: &mut Option<Client>,
+) -> Result<Vec<GrantEntry>, Error> {
+    let host = connected(socket, token, host).await?;
+    host.browser().grants(None).await
 }
 
 async fn run(
@@ -83,19 +157,25 @@ async fn run(
     command: ShareCommand,
 ) -> ShareReply {
     let reply = async {
-        if host.is_none() {
-            *host = Some(Client::connect(socket, token).await?);
-        }
-        let browser = host.as_mut().expect("connected").browser();
+        let browser = connected(socket, token, host).await?.browser();
         Ok::<_, Error>(match command {
             ShareCommand::Menu { tab, at } => {
                 let shared = shares_tab(&browser.grants(None).await?, &tab);
                 ShareReply::Menu { tab, at, shared }
             }
-            ShareCommand::Copy(tab) => {
-                let code = browser.share_tab(&tab).await?.code;
-                ShareReply::Copied { tab, code }
+            ShareCommand::Copy { tab, notes } => {
+                let share = if notes {
+                    browser.share_tab_with_notes(&tab).await?
+                } else {
+                    browser.share_tab(&tab).await?
+                };
+                ShareReply::Copied {
+                    tab,
+                    code: share.code,
+                    notes: share.notes,
+                }
             }
+            ShareCommand::WatchAgents(_) => unreachable!("handled by the worker"),
             ShareCommand::Stop(tab) => {
                 browser.stop_sharing(&tab).await?;
                 ShareReply::Stopped(tab)
@@ -123,6 +203,30 @@ impl Shell {
             .as_ref()
             .filter(|_| self.can_act())
             .map(|sharing| sharing.conn)
+    }
+
+    /// Keeps the worker reading the window's agents while the Notes panel
+    /// shows, and only then.
+    pub(super) fn watch_note_agents(&mut self) {
+        let show = self.notes.visible;
+        if let Some(sharing) = &mut self.sharing
+            && sharing.watching != show
+            && sharing
+                .commands
+                .try_send(ShareCommand::WatchAgents(show))
+                .is_ok()
+        {
+            sharing.watching = show;
+            sharing.agents = None;
+        }
+    }
+
+    /// Whether an agent would get a note sent on `tab`. Until the agents are
+    /// read, one might.
+    pub(super) fn has_note_agent(&self, tab: &Tab) -> bool {
+        let agents = self.sharing.as_ref().and_then(|s| s.agents.as_deref());
+        let row = self.frame.tabs().iter().find(|row| row.tab == *tab);
+        agents.is_none_or(|agents| row.is_some_and(|row| reads_notes(agents, row)))
     }
 
     pub(super) fn send_share(&mut self, command: ShareCommand, cx: &mut Context<Self>) {
@@ -155,10 +259,15 @@ impl Shell {
             ShareReply::Copied { tab, .. } if !self.frame.tabs().iter().any(|r| r.tab == tab) => {
                 return;
             }
-            ShareReply::Copied { tab, code } => {
+            ShareReply::Copied { tab, code, notes } => {
                 copy_token(&NSPasteboard::generalPasteboard(), &share_text(&code));
-                self.notice = Some(self.share_notice().into());
+                self.notice = Some(share_notice(self.share_notice(), notes));
                 self.share_notice_tab = Some(tab);
+            }
+            ShareReply::Agents(agents) => {
+                if let Some(sharing) = self.sharing.as_mut().filter(|s| s.watching) {
+                    sharing.agents = Some(agents);
+                }
             }
             ShareReply::Stopped(tab) => self.drop_share_notice(Some(&tab)),
             ShareReply::Failed(message) => self.error = Some(message),
@@ -173,7 +282,7 @@ impl Shell {
         let showing = self
             .notice
             .as_deref()
-            .is_some_and(|notice| [SHARE_WARNING, SHARE_COPIED].contains(&notice));
+            .is_some_and(|notice| notice.starts_with(SHARE_COPIED));
         if named && showing {
             self.notice = None;
         }

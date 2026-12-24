@@ -267,6 +267,20 @@ pub(crate) struct Notes {
     items: Vec<Entry>,
 }
 
+/// Some of a workspace's drafts, named at one moment and sent later
+/// ([`Notes::drafts_on`], [`Notes::send_drafts`]).
+#[derive(Default)]
+pub(crate) struct Drafts {
+    epoch: u32,
+    notes: Vec<String>,
+}
+
+impl Drafts {
+    pub(crate) fn count(&self) -> u64 {
+        self.notes.len() as u64
+    }
+}
+
 /// What an answer needs to find the note's element again.
 pub(crate) struct Target {
     pub(crate) tab: String,
@@ -333,11 +347,13 @@ impl Notes {
     /// them.
     pub(crate) fn send(&mut self, epoch: u32, tab: Option<&str>, host: bool) -> Vec<Note> {
         self.at(epoch);
+        self.open_drafts(|e| (host || !e.host_draft) && tab.is_none_or(|tab| e.note.tab == tab))
+    }
+
+    fn open_drafts(&mut self, which: impl Fn(&Entry) -> bool) -> Vec<Note> {
         self.items
             .iter_mut()
-            .filter(|e| e.note.status == NoteStatus::Draft)
-            .filter(|e| host || !e.host_draft)
-            .filter(|e| tab.is_none_or(|tab| e.note.tab == tab))
+            .filter(|e| e.note.status == NoteStatus::Draft && which(e))
             .map(|e| {
                 e.note.status = NoteStatus::Open;
                 e.host_draft = false;
@@ -345,6 +361,35 @@ impl Notes {
                 e.note.clone()
             })
             .collect()
+    }
+
+    /// The person's drafts on the client tab `tab` now.
+    pub(crate) fn drafts_on(&self, tab: &str) -> Drafts {
+        let drafts = self
+            .items
+            .iter()
+            .filter(|e| e.note.status == NoteStatus::Draft && e.note.tab == tab);
+        Drafts {
+            epoch: self.epoch,
+            notes: drafts.map(|e| e.note.note.clone()).collect(),
+        }
+    }
+
+    /// Opens those of `drafts` that are still drafts of the same browser
+    /// context; returns them.
+    pub(crate) fn send_drafts(&mut self, drafts: &Drafts) -> Vec<Note> {
+        if self.epoch != drafts.epoch {
+            return Vec::new();
+        }
+        self.open_drafts(|e| drafts.notes.contains(&e.note.note))
+    }
+
+    /// The client tab of note `id`, once the person has sent it.
+    pub(crate) fn sent_on(&self, id: &str) -> Option<&str> {
+        self.items
+            .iter()
+            .find(|e| e.note.note == id && e.note.status != NoteStatus::Draft)
+            .map(|e| e.note.tab.as_str())
     }
 
     pub(crate) fn list(&mut self, epoch: u32, drafts: bool, host: bool) -> Vec<Note> {
@@ -359,11 +404,17 @@ impl Notes {
 
     /// Old readers have no way to detect a later edit. Lock before returning
     /// the text, under the same mutex as the list snapshot.
-    pub(crate) fn deliver_legacy(&mut self, epoch: u32, conn: u64) -> Vec<String> {
+    /// `reaches` tells the client tabs whose notes the reader gets.
+    pub(crate) fn deliver_legacy(
+        &mut self,
+        epoch: u32,
+        conn: u64,
+        reaches: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
         self.at(epoch);
         self.items
             .iter_mut()
-            .filter(|e| e.note.status != NoteStatus::Draft)
+            .filter(|e| e.note.status != NoteStatus::Draft && reaches(&e.note.tab))
             .filter_map(|e| {
                 e.legacy_readers.insert(conn);
                 let already_locked = std::mem::replace(&mut e.note.legacy_locked, true);

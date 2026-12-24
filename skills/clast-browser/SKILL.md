@@ -23,11 +23,12 @@ annotates only Clast Browser tabs.
 ## Work in a shared tab
 
 When the argument is `claim <code>`, or the user pastes a Clast Browser tab
-code, the person chose **Copy for Agent** on one of their tabs.
+code, the person chose **Copy for Agent** for one of their tabs.
 
 1. Call `claim_shared_tab` with the code. It replaces this session's
    workspace with that one tab and asks nothing more. Keep the tab id it
-   returns.
+   returns. The answer also holds the notes the person left there: work on
+   them as in [Handle a note](#handle-a-note).
 2. Call `snapshot` on that tab and report what it shows. Do not `open` a new
    tab: the grant reaches the shared tab and tabs it opens, no others.
 3. The tab keeps the person's sign-ins. Act there only as the user asked.

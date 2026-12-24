@@ -3375,11 +3375,20 @@ provides `Client::claim_tab`, `browser().share_tab` and
 `browser().stop_sharing`; `claim_tab_grant` on a pairing connection returns
 the grant instead of a connection.
 
+With `notes: true`, `share_tab` also names the person's drafts on the tab,
+and the reply counts them in `notes` (SDK: `share_tab_with_notes`). They stay
+private until an agent claims the code: the claim then sends them, as
+`note_send` does. Drafts written after the code was made stay private, and so
+do all of them when the code expires, is replaced or is cancelled. The Notes
+panel's **Copy for Agent** asks for this; the tab menu's does not.
+
 An agent claims a code with the MCP tool `claim_shared_tab{code}`, which
-replaces the server's workspace with the tab grant for every later call, or
+replaces the server's workspace with the tab grant for every later call and
+returns the notes waiting on the tab, or
 with `clast-browser claim [CODE]`, which prints
 `export CLAST_BROWSER_TOKEN=...` for the CLI and keeps nothing; without
-CODE it reads the code from stdin. Neither asks the person. Check the exit
+CODE it reads the code from stdin. The CLI prints the waiting notes on stderr;
+answering them needs the MCP tools. Neither asks the person. Check the exit
 status before using the output, and pass the code on stdin to keep it out of
 the process list: `out=$(printf %s "$CODE" | clast-browser claim) && eval "$out"`.
 Once the grant ends, MCP refuses every later call with `unauthorized`
@@ -3419,7 +3428,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 
 | Tab grant operations | Result |
 | --- | --- |
-| `list_tabs`, `subscribe` | Lists and streams only the shared tab and its descendants. |
+| `list_tabs`, `subscribe`, `note_list` | Lists and streams only the shared tab and its descendants, and the notes the person sent on them. |
 | `tab_info`, `snapshot`, `inspect`, `check_accessibility`, `screenshot`, `picked_anchor`, `lookup_anchor` | Allowed on those tabs, subject to engine capabilities. Recording clips is host-only. |
 | `close_tab`, `navigate`, `set_viewport`, `emulate_media`, `back`, `forward`, `reload`, `stop` | Allowed on those tabs. Closing the shared tab disconnects its grant. |
 | `click`, `type`, `press`, `fill`, `select_option`, `paste`, `upload`, `pointer`, `answer_dialog`, `key_down`, `key_up` | Allowed on those tabs, subject to the normal controls and capabilities. |
@@ -3429,7 +3438,8 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `workflow`, `run_saved`, `receipt`, `evidence` | Forbidden, as is attaching an action ID to a request. |
 | `watch`, `watch_clip`, `takeover`, `hand_back`, `drive`, `drive_end`, `watched_dialog` | Forbidden. |
 | `set_overlay`, `clear_overlay` | Forbidden. |
-| `note_create`, `note_send`, `note_list`, `note_edit`, `note_follow_up`, `note_reply`, `note_round_image`, `note_ack_at`, `note_answer_at`, `set_note_markers`, `note_ack`, `note_answer`, `note_resolve`, `note_reopen`, `note_image`, `note_claims`, `note_claim`, `note_release` | Forbidden. |
+| `note_ack`, `note_ack_at`, `note_answer`, `note_answer_at`, `note_image`, `note_round_image`, `note_claims`, `note_claim`, `note_release` | Allowed for the sent notes of those tabs. |
+| `note_create`, `note_send`, `note_edit`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `set_note_markers` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
 | `create_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage` | Forbidden. |

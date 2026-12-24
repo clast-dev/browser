@@ -914,6 +914,34 @@ pub fn shares_tab(grants: &[clast_browser_sdk::GrantEntry], tab: &Tab) -> bool {
         .any(|grant| !grant.own_space && grant.tab.as_deref() == Some(tab.0.as_str()))
 }
 
+/// Whether an agent of `grants` would get a note sent on the window's tab
+/// `row`: one connected to the window, or the one that holds the tab, which
+/// may connect only for each command.
+pub fn reads_notes(grants: &[clast_browser_sdk::GrantEntry], row: &FrameTab) -> bool {
+    let acts = |grant: &str| row.agent.as_ref().is_some_and(|agent| agent.grant == grant);
+    row.notes_holder.is_some()
+        || shares_tab(grants, &row.tab)
+        || grants.iter().filter(|grant| !grant.own_space).any(|grant| {
+            grant.connected
+                && match grant.role {
+                    clast_browser_sdk::JoinRole::Agent => true,
+                    // It holds the tab that opened this one.
+                    clast_browser_sdk::JoinRole::Tab => acts(&grant.grant),
+                    _ => false,
+                }
+        })
+}
+
+/// `copied`, the notice of a copied code, with what becomes of the `notes`
+/// drafts that go with it.
+pub fn share_notice(copied: &str, notes: u64) -> String {
+    match notes {
+        0 => copied.to_owned(),
+        1 => format!("{copied} Your note stays private until the agent claims the code."),
+        n => format!("{copied} Your {n} notes stay private until the agent claims the code."),
+    }
+}
+
 const SHARE_WARNED_FILE: &str = "shell-share-warned";
 
 /// Whether the person has seen [`SHARE_WARNING`], kept in the service's
@@ -986,10 +1014,11 @@ pub fn save_interface_size(state_dir: &Path, percent: u32) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::{
-        Event, Frame, HashMap, INTERFACE_SIZES, JoinSet, LoadState, Tab, TabAgent, Usage,
-        finish_load, interface_size, navigation_url, save_interface_size, save_share_warned,
-        save_sidebar_collapsed, save_sidebar_width, share_text, share_warned, shares_tab,
-        sidebar_collapsed, sidebar_width, usage_label,
+        Event, Frame, HashMap, INTERFACE_SIZES, JoinSet, LoadState, SHARE_COPIED, SHARE_WARNING,
+        Tab, TabAgent, Usage, finish_load, interface_size, navigation_url, reads_notes,
+        save_interface_size, save_share_warned, save_sidebar_collapsed, save_sidebar_width,
+        share_notice, share_text, share_warned, shares_tab, sidebar_collapsed, sidebar_width,
+        usage_label,
     };
 
     #[test]
@@ -1273,6 +1302,7 @@ mod tests {
             mark: None,
             role: Default::default(),
             tab: tab.map(str::to_owned),
+            connected: false,
         };
         let tab = Tab("t1".into());
         assert!(shares_tab(&[grant(Some("t1"), false)], &tab));
@@ -1284,6 +1314,83 @@ mod tests {
             &[grant(Some("t2"), false), grant(None, false)],
             &tab
         ));
+    }
+
+    #[test]
+    fn only_an_agent_that_gets_a_sent_note_counts() {
+        use clast_browser_sdk::{AgentMark, GrantEntry, JoinRole};
+        let mut frame = Frame::default();
+        frame.apply(&Event::TabOpened {
+            tab: "t1".into(),
+            identity: None,
+        });
+        let row = |holder: Option<&str>, agent: Option<&str>| {
+            let mut row = frame.tabs()[0].clone();
+            row.notes_holder = holder.map(str::to_owned);
+            row.agent = agent.map(|grant| TabAgent {
+                grant: grant.into(),
+                name: "agent".into(),
+                mark: AgentMark {
+                    color: 0,
+                    glyph: "Ag".into(),
+                },
+            });
+            row
+        };
+        let joined = GrantEntry {
+            grant: "g1".into(),
+            name: "agent".into(),
+            project: None,
+            scope: None,
+            own_space: false,
+            mark: None,
+            role: JoinRole::Agent,
+            tab: None,
+            connected: true,
+        };
+        let tab_grant = |tab: &str, connected| GrantEntry {
+            role: JoinRole::Tab,
+            tab: Some(tab.into()),
+            connected,
+            ..joined.clone()
+        };
+        let plain = row(None, None);
+        assert!(!reads_notes(&[], &plain));
+        assert!(reads_notes(&[], &row(Some("agent"), None)));
+        assert!(reads_notes(std::slice::from_ref(&joined), &plain));
+        // The approval outlives the agent, and a space has its own tabs.
+        for other in [
+            GrantEntry {
+                connected: false,
+                ..joined.clone()
+            },
+            GrantEntry {
+                own_space: true,
+                ..joined.clone()
+            },
+            GrantEntry {
+                role: JoinRole::Feature,
+                ..joined.clone()
+            },
+        ] {
+            assert!(!reads_notes(&[other], &plain));
+        }
+        // The CLI holds a shared tab without a connection between commands.
+        assert!(reads_notes(&[tab_grant("t1", false)], &plain));
+        assert!(!reads_notes(&[tab_grant("t2", true)], &plain));
+        assert!(reads_notes(
+            &[tab_grant("t2", true)],
+            &row(None, Some("g1"))
+        ));
+    }
+
+    #[test]
+    fn a_copied_code_says_what_becomes_of_its_notes() {
+        assert_eq!(share_notice(SHARE_COPIED, 0), SHARE_COPIED);
+        assert!(share_notice(SHARE_COPIED, 1).contains("Your note stays private until"));
+        assert!(share_notice(SHARE_WARNING, 2).contains("Your 2 notes stay private until"));
+        // The window takes either notice down by its first words.
+        assert!(SHARE_WARNING.starts_with(SHARE_COPIED));
     }
 
     #[test]

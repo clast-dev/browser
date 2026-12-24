@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
 use gpui::{
-    AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _, Image, ImageFormat,
-    ObjectFit, SharedString, Stateful, StyledImage as _, Subscription, Window, div, img,
-    prelude::*,
+    AppContext as _, ClickEvent, Context, Div, Entity, FocusHandle, Focusable as _, Image,
+    ImageFormat, ObjectFit, SharedString, Stateful, StyledImage as _, Subscription, Window, div,
+    img, prelude::*,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -14,6 +14,8 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
+use super::popup::Corner;
+use super::share::ShareCommand;
 use super::sidebar_hint::{Place, hinted};
 use super::{Shell, focus_chrome, sidebar, theme};
 use crate::notes::RoundCapture;
@@ -91,6 +93,77 @@ fn edit_lock_reason(note: &Note) -> Option<&'static str> {
         Some("Update the browser service to edit this note.")
     } else {
         None
+    }
+}
+
+/// How the person hands a tab's notes to an agent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HandoverWay {
+    /// To the agents that work here.
+    Send,
+    /// With a code for a new agent, which gets the notes when it claims the
+    /// tab.
+    Copy,
+}
+
+impl HandoverWay {
+    const ALL: [Self; 2] = [Self::Send, Self::Copy];
+}
+
+/// The notes of the tab the Notes panel shows, as its Send buttons see them.
+#[derive(Clone)]
+struct Handover {
+    tab: Option<Tab>,
+    conn: Option<u64>,
+    /// An agent would get a sent note.
+    agent: bool,
+    drafts: usize,
+    /// Sent, and no agent took them on yet.
+    waiting: usize,
+    /// The window can act, and no draft of the tab is being edited.
+    ready: bool,
+}
+
+impl Handover {
+    fn of(shell: &Shell, tab: Option<&Tab>, notes: &[&Note]) -> Self {
+        let count = |status| notes.iter().filter(|note| note.status == status).count();
+        let editing = shell.notes.edit.as_ref().is_some_and(|edit| {
+            notes
+                .iter()
+                .any(|note| note.note == edit.note && note.status == NoteStatus::Draft)
+        });
+        Self {
+            tab: tab.cloned(),
+            conn: shell.share_conn(),
+            agent: tab.is_none_or(|tab| shell.has_note_agent(tab)),
+            drafts: count(NoteStatus::Draft),
+            waiting: count(NoteStatus::Open),
+            ready: shell.can_act() && !editing,
+        }
+    }
+
+    /// What the button itself does: nobody receives a Send without an agent.
+    fn main(&self) -> HandoverWay {
+        if self.agent {
+            HandoverWay::Send
+        } else {
+            HandoverWay::Copy
+        }
+    }
+
+    /// The label of `way`, and whether it can be used now.
+    fn item(&self, way: HandoverWay) -> (String, bool) {
+        match way {
+            HandoverWay::Send if self.drafts == 0 => ("Send".to_owned(), false),
+            HandoverWay::Send => (format!("Send {} from this tab", self.drafts), self.ready),
+            HandoverWay::Copy => {
+                let notes = self.drafts + self.waiting > 0;
+                (
+                    "Copy for Agent".to_owned(),
+                    self.ready && self.conn.is_some() && notes,
+                )
+            }
+        }
     }
 }
 
@@ -266,6 +339,7 @@ impl Shell {
             .accessibility_label(label)
             .on_click(cx.listener(|shell, _, _, cx| {
                 shell.notes.visible = !shell.notes.visible;
+                shell.watch_note_agents();
                 cx.notify();
             }));
         hinted("toggle-notes-hint", label, Place::Toolbar, button)
@@ -282,13 +356,7 @@ impl Shell {
             (entry.tab.clone(), title)
         });
         let (on_tab, others) = notes.split(active.as_ref().map(|(tab, _)| tab));
-        let queued = active.as_ref().map_or(0, |(tab, _)| notes.drafts_on(tab));
-        let editing_draft = self.notes.edit.as_ref().is_some_and(|edit| {
-            on_tab
-                .iter()
-                .any(|note| note.note == edit.note && note.status == NoteStatus::Draft)
-        });
-        let send_tab = active.as_ref().map(|(tab, _)| tab.clone());
+        let handover = Handover::of(self, active.as_ref().map(|(tab, _)| tab), &on_tab);
         let theme = cx.theme().clone();
         div()
             .id("notes-panel")
@@ -308,21 +376,7 @@ impl Shell {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(div().font_semibold().child("Notes"))
-                    .child(
-                        Button::new("send-notes")
-                            .small()
-                            .label(if queued == 0 {
-                                "Send".to_owned()
-                            } else {
-                                format!("Send {queued} from this tab")
-                            })
-                            .disabled(!self.can_act() || queued == 0 || editing_draft)
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                if let Some(tab) = send_tab.clone() {
-                                    shell.send(Action::Notes(NotesAction::Send(tab)), cx);
-                                }
-                            })),
-                    ),
+                    .child(self.send_buttons(handover, cx)),
             )
             .when_some(notes.unavailable().map(str::to_owned), |panel, error| {
                 panel.child(
@@ -374,6 +428,64 @@ impl Shell {
                         )
                     }),
             )
+    }
+
+    /// The button that hands the tab's notes to an agent, and the menu with
+    /// both ways to do it.
+    fn send_buttons(&self, handover: Handover, cx: &mut Context<Self>) -> impl IntoElement {
+        let main = handover.main();
+        let (label, enabled) = handover.item(main);
+        let menu = handover.clone();
+        div()
+            .flex()
+            .gap_1()
+            .child(
+                Button::new("send-notes")
+                    .accessibility_id("send-notes")
+                    .small()
+                    .label(label)
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.hand_over_notes(&handover, main, cx);
+                    })),
+            )
+            .child(
+                Button::new("send-notes-menu")
+                    .accessibility_id("send-notes-menu")
+                    .small()
+                    .icon(IconName::ChevronDown)
+                    .accessibility_label("More ways to send notes")
+                    .disabled(!HandoverWay::ALL.iter().any(|way| menu.item(*way).1))
+                    .on_click(cx.listener(move |shell, click: &ClickEvent, window, cx| {
+                        let items = HandoverWay::ALL.map(|way| menu.item(way)).to_vec();
+                        let menu = menu.clone();
+                        shell.show_menu(
+                            items,
+                            click.position(),
+                            Corner::TopRight,
+                            window,
+                            cx,
+                            move |shell, index, cx| {
+                                shell.hand_over_notes(&menu, HandoverWay::ALL[index], cx);
+                            },
+                        );
+                    })),
+            )
+    }
+
+    fn hand_over_notes(&mut self, handover: &Handover, way: HandoverWay, cx: &mut Context<Self>) {
+        // The tab may have closed, or the window reconnected to a workspace
+        // that reuses its id, while the menu was open.
+        let Some(tab) = handover.tab.clone().filter(|tab| {
+            self.share_conn() == handover.conn
+                && self.frame.tabs().iter().any(|row| row.tab == *tab)
+        }) else {
+            return;
+        };
+        match way {
+            HandoverWay::Send => drop(self.send(Action::Notes(NotesAction::Send(tab)), cx)),
+            HandoverWay::Copy => self.send_share(ShareCommand::Copy { tab, notes: true }, cx),
+        }
     }
 
     fn other_tabs_header(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1261,6 +1373,39 @@ mod tests {
         assert!(super::show_returned_slot(Some(2), false, false));
         assert!(!super::show_returned_slot(Some(2), true, false));
         assert!(super::show_returned_slot(Some(2), true, true));
+    }
+
+    #[test]
+    fn the_send_button_offers_copy_for_agent_without_an_agent() {
+        use super::{Handover, HandoverWay};
+        let notes = |agent, drafts, waiting| Handover {
+            tab: Some(clast_browser_sdk::Tab("t1".into())),
+            conn: Some(1),
+            agent,
+            drafts,
+            waiting,
+            ready: true,
+        };
+        let button = |handover: &Handover| handover.item(handover.main());
+        let copy = "Copy for Agent".to_owned();
+
+        assert_eq!(button(&notes(false, 2, 0)), (copy.clone(), true));
+        assert_eq!(
+            button(&notes(true, 2, 0)),
+            ("Send 2 from this tab".into(), true)
+        );
+        // The menu keeps the other way, also for notes nobody received.
+        assert!(notes(false, 2, 0).item(HandoverWay::Send).1);
+        assert!(notes(true, 2, 0).item(HandoverWay::Copy).1);
+        assert!(notes(false, 0, 1).item(HandoverWay::Copy).1);
+
+        assert_eq!(button(&notes(true, 0, 0)), ("Send".into(), false));
+        assert_eq!(button(&notes(false, 0, 0)), (copy.clone(), false));
+        let editing = Handover {
+            ready: false,
+            ..notes(false, 2, 0)
+        };
+        assert_eq!(button(&editing), (copy, false));
     }
 
     #[gpui::test]

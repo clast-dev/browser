@@ -370,12 +370,19 @@ impl Shell {
                 self.can_act() && !self.personal.opening,
             ),
         ];
-        self.show_menu(items, at, window, cx, |shell, index, cx| match index {
-            0 => {
-                shell.open_webkit_tab(cx);
-            }
-            _ => shell.open_personal(cx),
-        });
+        self.show_menu(
+            items,
+            at,
+            popup::Corner::TopLeft,
+            window,
+            cx,
+            |shell, index, cx| match index {
+                0 => {
+                    shell.open_webkit_tab(cx);
+                }
+                _ => shell.open_personal(cx),
+            },
+        );
     }
 
     fn tab_row(&self, tab: &FrameTab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -514,12 +521,13 @@ impl Shell {
         )
     }
 
-    /// Shows a native menu with its top left at `at`, as a GPUI menu would
+    /// Shows a native menu with its `corner` at `at`, as a GPUI menu would
     /// draw under the page; `pick` gets the index the person chose.
-    fn show_menu(
+    pub(super) fn show_menu(
         &self,
         items: Vec<(String, bool)>,
         at: Point<Pixels>,
+        corner: popup::Corner,
         window: &gpui::Window,
         cx: &mut Context<Self>,
         pick: impl FnOnce(&mut Self, usize, &mut Context<Self>) + 'static,
@@ -529,7 +537,7 @@ impl Shell {
         };
         let at = NSPoint::new(f64::from(at.x), f64::from(at.y));
         let (picked, chosen) = oneshot::channel();
-        popup::show_list(items, view.retain(), at, popup::Corner::TopLeft, picked);
+        popup::show_list(items, view.retain(), at, corner, picked);
         cx.spawn(async move |shell, cx| {
             if let Ok(index) = chosen.await {
                 let _ = shell.update(cx, |shell, cx| pick(shell, index, cx));
@@ -561,19 +569,26 @@ impl Shell {
             (label.to_owned(), enabled),
             (share.to_owned(), enabled && conn.is_some()),
         ];
-        self.show_menu(items, at, window, cx, move |shell, index, cx| {
-            // The tab may have closed, or the window reconnected to a
-            // workspace that reuses its id, while the menu was open.
-            if !shell.frame.tabs().iter().any(|row| row.tab == tab) {
-                return;
-            }
-            match index {
-                0 => drop(shell.send(action(tab), cx)),
-                _ if shell.share_conn() != conn => {}
-                _ if shared => shell.send_share(ShareCommand::Stop(tab), cx),
-                _ => shell.send_share(ShareCommand::Copy(tab), cx),
-            }
-        });
+        self.show_menu(
+            items,
+            at,
+            popup::Corner::TopLeft,
+            window,
+            cx,
+            move |shell, index, cx| {
+                // The tab may have closed, or the window reconnected to a
+                // workspace that reuses its id, while the menu was open.
+                if !shell.frame.tabs().iter().any(|row| row.tab == tab) {
+                    return;
+                }
+                match index {
+                    0 => drop(shell.send(action(tab), cx)),
+                    _ if shell.share_conn() != conn => {}
+                    _ if shared => shell.send_share(ShareCommand::Stop(tab), cx),
+                    _ => shell.send_share(ShareCommand::Copy { tab, notes: false }, cx),
+                }
+            },
+        );
     }
 
     fn usage_footer(&self) -> impl IntoElement {

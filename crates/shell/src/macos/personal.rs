@@ -386,6 +386,7 @@ impl Shell {
         self.history = None;
         self.settings = None;
         self.notes.visible = false;
+        self.watch_note_agents();
         self.show_activity(false, cx);
         self.watching = Some(watch);
         self.personal

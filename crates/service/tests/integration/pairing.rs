@@ -2143,14 +2143,12 @@ async fn a_tab_grant_only_lists_reads_acts_on_and_streams_its_tab_tree() {
             code(agent.automation().receipt("fixture-action").await),
             ErrorCode::Forbidden
         );
-        assert_eq!(
-            code(
-                clast_browser_sdk::NoteClaims::open(connect().await, "Fixture")
-                    .await
-                    .map(drop)
-            ),
-            ErrorCode::Forbidden
-        );
+        let mut claims = clast_browser_sdk::NoteClaims::open(connect().await, "Fixture")
+            .await
+            .unwrap();
+        assert_eq!(code(claims.claim(&other).await), ErrorCode::Forbidden);
+        claims.claim(&tab).await.unwrap();
+        drop(claims);
         agent.set_action("fixture-action");
         assert_eq!(
             code(agent.navigate(&tab, "http://fixture.test/action").await),

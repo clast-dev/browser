@@ -385,6 +385,16 @@ impl Clipboard {
         );
         self.last_write = self.board.changeCount();
     }
+
+    /// The text the app under test copied, which goes like the test's own.
+    fn copied(&mut self) -> Option<String> {
+        self.last_write = self.board.changeCount();
+        // SAFETY: as in `write`.
+        let text = self
+            .board
+            .stringForType(unsafe { NSPasteboardTypeString })?;
+        Some(text.to_string())
+    }
 }
 
 impl Drop for Clipboard {
@@ -1357,7 +1367,9 @@ async fn notes_follow_the_active_tab(
     let original = cx.read_entity(shell, |shell, _| {
         shell.frame().notes().pinned_capture(&note).unwrap().clone()
     });
-    click_toolbar(cx, window, &chrome, (right, 68.)).await;
+    // No joined agent is here, so the button itself is Copy for Agent (#567).
+    type_into_next_menu(&native, &[("s", 1)], "Send 1 from this tab");
+    recording_clip::click_button(cx, window, &chrome, "More ways to send notes").await;
     let waiting_revision = wait_for(cx, "sending publishes the draft", |cx| {
         cx.read_entity(shell, |shell, _| {
             let item = shell.frame().notes().items().first()?;
@@ -1690,6 +1702,89 @@ async fn notes_follow_the_active_tab(
     })
     .await;
     println!("ok notes_follow_the_active_tab");
+}
+
+/// #567: with no agent here, the panel's button is Copy for Agent. The code
+/// from its menu hands the tab's draft to a new agent, whose answer shows;
+/// while it holds the tab, the button sends.
+async fn a_new_agent_gets_the_tabs_notes_with_the_code(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let content = native.contentView().unwrap();
+    let button = |title: &str| {
+        let (content, title) = (content.clone(), NSString::from_str(title));
+        move |_: &mut AsyncApp| recording_clip::button_frame(&content, &title).map(drop)
+    };
+    let draft = |cx: &mut AsyncApp| {
+        cx.read_entity(shell, |shell, _| {
+            let notes = shell.frame().notes();
+            let note = notes.items().iter().find(|note| note.text == DRAFT)?;
+            Some((note.note.clone(), note.status))
+        })
+    };
+    const DRAFT: &str = "The heading disappeared";
+    let (note, status) = draft(cx).expect("the notes test left a draft");
+    assert_eq!(status, NoteStatus::Draft);
+    wait_for(
+        cx,
+        "Copy for Agent without an agent",
+        button("Copy for Agent"),
+    )
+    .await;
+    capture_note_state(cx, &native, "notes-send-without-an-agent").await;
+
+    let mut clipboard = Clipboard::save();
+    clipboard.write("");
+    let items = type_into_next_menu(&native, &[("c", 8)], "Copy for Agent");
+    recording_clip::click_button(cx, window, &chrome, "More ways to send notes").await;
+    let text = wait_for(cx, "the copied code", |_| {
+        clipboard.copied().filter(|text| !text.is_empty())
+    })
+    .await;
+    drop(clipboard);
+    // The note history test left drafts too.
+    assert_eq!(items.take(), ["Send 3 from this tab", "Copy for Agent"]);
+    let line = text.lines().next().unwrap();
+    let code = line.strip_prefix("/clast-browser claim ").unwrap();
+    assert_eq!(
+        draft(cx).unwrap().1,
+        NoteStatus::Draft,
+        "copying sends nothing"
+    );
+
+    let (code, sent) = (code.to_owned(), note.clone());
+    let agent = runtime
+        .spawn(async move {
+            let mut agent = Client::claim_tab(&socket, &code).await.unwrap();
+            let notes = agent.notes().list_notes(false).await.unwrap();
+            let item = notes.iter().find(|item| item.note == sent).unwrap();
+            assert_eq!(item.text, DRAFT);
+            let request = item.request_revision.unwrap();
+            let notes = agent.notes();
+            notes.acknowledge_note_at(&sent, request).await.unwrap();
+            let notes = agent.notes();
+            let answer = notes.answer_note_at(&sent, request, "Put it back").await;
+            answer.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the new agent's answer on the card", |cx| {
+        (draft(cx)?.1 == NoteStatus::Answered).then_some(())
+    })
+    .await;
+    wait_for(cx, "Send while an agent holds the tab", button("Send")).await;
+    capture_note_state(cx, &native, "notes-send-with-an-agent").await;
+    drop(agent);
+    println!("ok a_new_agent_gets_the_tabs_notes_with_the_code");
 }
 
 async fn note_captures_open_in_the_viewer(
@@ -4500,6 +4595,8 @@ async fn check_shell_page(
     .await;
     native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
     notes_follow_the_active_tab(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
+    a_new_agent_gets_the_tabs_notes_with_the_code(cx, window, &shell, socket.clone(), runtime)
+        .await;
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
     a_sign_in_offers_to_save_the_login(cx, window, &shell, &fixtures, socket.clone(), runtime)
         .await;

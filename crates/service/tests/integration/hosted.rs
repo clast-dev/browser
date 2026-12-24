@@ -16,9 +16,9 @@ use clast_browser_sdk::host::{
 };
 use clast_browser_sdk::{
     AnchorLookup, Area, BrowserMode, Client, CloseReason, DialogKind, DriveInput, Endpoint, Error,
-    ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline, NetworkFilter, Notice,
-    OverlayItem, ProfileHost, ScriptsQuery, SnapshotScope, Step, Subscription, Tab, Target, Watch,
-    WorkspaceEngine, WorkspaceOptions,
+    ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline, NetworkFilter, NoteImage,
+    NoteStatus, Notice, OverlayItem, ProfileHost, ScriptsQuery, SnapshotScope, Step, Subscription,
+    Tab, Target, Watch, WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -1046,6 +1046,140 @@ async fn an_old_host_cannot_receive_an_anchor_lookup() {
         Some(ErrorCode::Unsupported)
     );
     assert!(client.tab_info(&tab).await.is_ok());
+}
+
+/// Pins the person's draft `text` on the first element of `tab`.
+async fn draft(host: &mut Client, tab: &Tab, text: &str) -> String {
+    let snap = host.snapshot(tab).await.unwrap();
+    let r#ref = ref_of(&snap.content.text);
+    let note = host
+        .notes()
+        .create_note(tab, &r#ref, snap.revision, text, false);
+    note.await.unwrap().note
+}
+
+/// Each note the person sees: its id and status.
+async fn statuses(host: &mut Client) -> Vec<(String, NoteStatus)> {
+    let notes = host.notes().list_notes(true).await.unwrap();
+    notes.into_iter().map(|n| (n.note, n.status)).collect()
+}
+
+/// #567: the claim hands over the drafts the tab had when it was copied, and
+/// its agent works only with that tab's notes.
+#[tokio::test]
+async fn claiming_a_code_sends_its_tabs_notes_and_no_others() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut host = env.client(&env.host_token(&token)).await;
+    let mut window = env.client(&token).await;
+    let url = Some("http://fixture.test/a");
+    let tab = window.open_tab(url).await.unwrap();
+    let other = window.open_tab(url).await.unwrap();
+    let first = draft(&mut host, &tab, "make it blue").await;
+    let second = draft(&mut host, &tab, "and bigger").await;
+    let elsewhere = draft(&mut host, &other, "not for this agent").await;
+
+    let share = host.browser().share_tab_with_notes(&tab).await.unwrap();
+    assert_eq!(share.notes, 2);
+    let later = draft(&mut host, &tab, "written after the copy").await;
+    let all = [&first, &second, &elsewhere, &later].map(|id| (id.clone(), NoteStatus::Draft));
+    assert_eq!(statuses(&mut host).await, all, "copying sends nothing");
+
+    let mut pairing = Client::pair(&env.socket).await.unwrap();
+    let grant = pairing.claim_tab_grant(&share.code).await.unwrap();
+    let mut agent = env.client(&grant.token).await;
+    let mut events = env.client(&grant.token).await.subscribe().await.unwrap();
+    let got = agent.notes().list_notes(true).await.unwrap();
+    let texts: Vec<_> = got.iter().map(|n| (&*n.text, n.status)).collect();
+    assert_eq!(
+        texts,
+        [
+            ("make it blue", NoteStatus::Open),
+            ("and bigger", NoteStatus::Open)
+        ]
+    );
+    assert!(got.iter().all(|n| !n.element.text.is_empty()));
+
+    let request = got[0].request_revision.unwrap();
+    agent
+        .notes()
+        .acknowledge_note_at(&first, request)
+        .await
+        .unwrap();
+    agent
+        .notes()
+        .answer_note_at(&first, request, "Blue now")
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&mut host).await[0],
+        (first.clone(), NoteStatus::Answered)
+    );
+
+    // Notes on another tab, sent or not, and this tab's drafts stay out.
+    let sent = host.notes().send_tab_notes(&other).await.unwrap();
+    let request = sent[0].request_revision.unwrap();
+    for note in [&elsewhere, &later] {
+        for error in [
+            agent.notes().acknowledge_note_at(note, request).await.err(),
+            agent
+                .notes()
+                .answer_note_at(note, request, "Hi")
+                .await
+                .err(),
+            agent
+                .notes()
+                .note_image(note, NoteImage::Pinned)
+                .await
+                .err(),
+        ] {
+            assert_eq!(error.unwrap().code(), Some(ErrorCode::Forbidden), "{note}");
+        }
+    }
+    assert_eq!(agent.notes().list_notes(false).await.unwrap().len(), 2);
+
+    // A later Send reaches it as it does any agent; the other tab's did not.
+    host.notes().send_tab_notes(&tab).await.unwrap();
+    let mut heard = Vec::new();
+    while heard.last() != Some(&later) {
+        let event = next_event(&mut events, |e| matches!(e, Event::NoteChanged { .. })).await;
+        if let Event::NoteChanged { note, .. } = event {
+            heard.push(note);
+        }
+    }
+    assert!(!heard.contains(&elsewhere), "{heard:?}");
+}
+
+/// #567: a code that ends unclaimed leaves the notes private.
+#[tokio::test]
+async fn a_code_nobody_claims_leaves_its_notes_drafts() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut host = env.client(&env.host_token(&token)).await;
+    let mut window = env.client(&token).await;
+    let url = Some("http://fixture.test/a");
+    let tab = window.open_tab(url).await.unwrap();
+    let note = draft(&mut host, &tab, "make it blue").await;
+    let private = [(note, NoteStatus::Draft)];
+
+    env.service.set_share_code_ttl(Duration::ZERO);
+    let expired = host.browser().share_tab_with_notes(&tab).await.unwrap();
+    env.service.set_share_code_ttl(Duration::from_secs(600));
+    let replaced = host.browser().share_tab_with_notes(&tab).await.unwrap();
+    // The tab menu's Copy for Agent hands over no notes.
+    let plain = host.browser().share_tab(&tab).await.unwrap();
+    assert_eq!(plain.notes, 0);
+    for code in [&expired.code, &replaced.code] {
+        let refused = Client::claim_tab(&env.socket, code).await;
+        assert_eq!(refused.err().unwrap().code(), Some(ErrorCode::InvalidCode));
+    }
+    assert_eq!(statuses(&mut host).await, private);
+
+    let mut agent = Client::claim_tab(&env.socket, &plain.code).await.unwrap();
+    assert!(agent.notes().list_notes(true).await.unwrap().is_empty());
+    assert_eq!(statuses(&mut host).await, private);
 }
 
 #[tokio::test]

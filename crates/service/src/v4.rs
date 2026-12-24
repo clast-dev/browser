@@ -204,8 +204,7 @@ impl<'a> Connection<'a> {
 
         match (&op, grant, &action) {
             (Op::Subscribe | Op::NoteClaims { .. }, Grant::Workspace(w, access), None)
-                if service.caps(w).contains(&Capability::Events)
-                    && (matches!(op, Op::Subscribe) || grant.tab_scope().is_none()) =>
+                if service.caps(w).contains(&Capability::Events) =>
             {
                 if !self.stream_room() {
                     return self.refuse(id, stream_limit());
@@ -811,11 +810,13 @@ mod tests {
     async fn a_lagging_tab_subscription_reports_loss_without_a_count() {
         let tabs = Mutex::new(tab_lifecycle::Tabs::default());
         let share = lock(&tabs).share_scope("shared");
+        let notes = Mutex::default();
         let view = EventView {
             host: false,
             tab: Some(TabScope {
                 share: &share,
                 tabs: &tabs,
+                notes: &notes,
             }),
         };
         let (sender, events) = broadcast::channel(1);

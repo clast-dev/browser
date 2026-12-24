@@ -1865,6 +1865,7 @@ impl Shell {
             }
             Update::ShareReady(sharing) => {
                 self.sharing = Some(sharing);
+                self.watch_note_agents();
                 return;
             }
             Update::Share(conn, reply) => return self.share_reply(conn, reply, window, cx),
@@ -1961,6 +1962,7 @@ impl Shell {
             self.close_viewer(window, cx);
         }
         self.notes.sync(&self.frame, &frame, cx);
+        self.watch_note_agents();
         let before: Vec<Tab> = self
             .frame
             .tabs()
