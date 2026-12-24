@@ -4,7 +4,9 @@
 
 use crate::file_url::file_url;
 
-use clast_browser_engine::{Area, Context, DriveInput, Driven, Engine, EngineError, TabId};
+use clast_browser_engine::{
+    Area, Context, DriveInput, Driven, Engine, EngineError, PageScriptValue, TabId, checking_start,
+};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
@@ -345,26 +347,30 @@ async fn a_reload_and_a_stop_wait_for_a_page_that_takes_over() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let asked = Arc::new(AtomicUsize::new(0));
+    const TEN_SECONDS: Duration = Duration::from_secs(10);
+    let (asked, left) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let next_asked = asked.clone();
+    let counts = (asked.clone(), left.clone());
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            let asked = next_asked.clone();
+            let (asked, left) = counts.clone();
             tokio::spawn(async move {
                 let mut request = [0; 4096];
                 let read = socket.read(&mut request).await.unwrap_or(0);
                 let page = if request[..read].starts_with(b"GET /slow ") {
                     "<script>onpagehide = () => {
+                        navigator.sendBeacon('/left');
                         for (const end = Date.now() + 1500; Date.now() < end;);
                     }</script>"
                 } else if request[..read].starts_with(b"GET /next ") {
                     asked.fetch_add(1, Ordering::SeqCst);
                     // Loads until it is stopped.
-                    "<script>setInterval(() => document.title = document.readyState, 20)</script>
-                     <img src=/never>"
+                    "<img src=/never>"
                 } else {
+                    if request[..read].starts_with(b"POST /left ") {
+                        left.fetch_add(1, Ordering::SeqCst);
+                    }
                     return std::future::pending().await;
                 };
                 let reply = format!(
@@ -376,39 +382,74 @@ async fn a_reload_and_a_stop_wait_for_a_page_that_takes_over() {
         }
     });
     let (_chromium, context, tab) = open().await;
-    let shows = async |title: &str| {
-        let shown = async {
+    let until = async |what: &str, done: &dyn Fn() -> bool| {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(TEN_SECONDS, wait)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+    };
+    let next_page_is = async |state: &str| {
+        let reached = async {
             loop {
-                match context.tab_info(&tab).await {
-                    Ok(info) if info.url.ends_with("/next") && info.title == title => break,
+                let ask = context.run_page_script(&tab, "document.readyState", TEN_SECONDS);
+                match ask.await {
+                    Ok((url, PageScriptValue::Returned(is)))
+                        if url.ends_with("/next") && is == state =>
+                    {
+                        break;
+                    }
                     _ => tokio::time::sleep(Duration::from_millis(20)).await,
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), shown)
+        tokio::time::timeout(TEN_SECONDS, reached)
             .await
-            .unwrap_or_else(|_| panic!("the next page never gets {title}"));
+            .unwrap_or_else(|_| panic!("the next page is never {state}"));
     };
-    let next = DriveInput::Navigate(format!("{origin}/next"));
+    // Before that, a reload or a stop would end the load of the next page.
+    let take_over = async || {
+        let before = left.load(Ordering::SeqCst);
+        let slow = format!("{origin}/slow");
+        context.navigate(&tab, &slow).await.unwrap();
+        let next = DriveInput::Navigate(format!("{origin}/next"));
+        context.drive(&tab, &next).await.unwrap();
+        until("the slow page leaves", &|| {
+            left.load(Ordering::SeqCst) > before
+        })
+        .await;
+    };
 
-    context
-        .navigate(&tab, &format!("{origin}/slow"))
-        .await
-        .unwrap();
-    context.drive(&tab, &next).await.unwrap();
+    take_over().await;
     context.drive(&tab, &DriveInput::Reload).await.unwrap();
-    shows("interactive").await;
-    assert_eq!(asked.load(Ordering::SeqCst), 2, "reloaded");
+    until("the next page reloads", &|| {
+        asked.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    next_page_is("interactive").await;
     context.drive(&tab, &DriveInput::Stop).await.unwrap();
 
-    context
-        .navigate(&tab, &format!("{origin}/slow"))
-        .await
-        .unwrap();
-    context.drive(&tab, &next).await.unwrap();
+    take_over().await;
     context.drive(&tab, &DriveInput::Stop).await.unwrap();
-    shows("complete").await;
+    next_page_is("complete").await;
     assert_eq!(asked.load(Ordering::SeqCst), 3);
+
+    // An agent's stop that waits sends nothing once a person took over.
+    take_over().await;
+    let taken = std::time::Instant::now() + Duration::from_millis(300);
+    let check = move || {
+        if std::time::Instant::now() < taken {
+            Ok(())
+        } else {
+            Err(EngineError::Busy("taken over".into()))
+        }
+    };
+    let stop = checking_start(check, context.stop(&tab)).await;
+    assert!(matches!(stop, Err(EngineError::Busy(_))), "{stop:?}");
+    next_page_is("interactive").await;
 }
 
 /// #496: a load the page starts itself, here by a link to a server that

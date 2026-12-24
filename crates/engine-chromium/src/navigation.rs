@@ -466,6 +466,8 @@ impl Shared {
                 if loading.current().as_ref().map(Arc::as_ptr) != found.as_ref().map(Arc::as_ptr) {
                     return Ok(Value::Null);
                 }
+                // A person can have taken the tab over since the last try.
+                clast_browser_engine::may_start()?;
                 self.call(page, "Page.stopLoading", json!({})).await
             };
             past_swap(SWAP_WAIT, stop).await.map_err(still_swapping)?;

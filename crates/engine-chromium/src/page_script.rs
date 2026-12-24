@@ -607,8 +607,8 @@ async fn try_discard(engine: &Arc<Shared>, id: &TabId, target: &str, stuck: &Stu
     }
     let unload = engine.unload(&id.0, target, Duration::ZERO, false, Some(stuck));
     match unload.await {
-        true => Discard::Unloaded,
-        false => Discard::Held,
+        Some(true) => Discard::Unloaded,
+        _ => Discard::Held,
     }
 }
 

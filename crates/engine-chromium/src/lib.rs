@@ -1810,8 +1810,9 @@ impl Shared {
     /// Unloads one tab if no call uses it. The tab is parked first, with
     /// its restore lock held until the close settles: a call that wants it
     /// meanwhile waits on that lock, never on the whole registry. Returns
-    /// whether it unloaded. Runs as its own task: a parked tab is always
-    /// settled, even when the call that started the unload is dropped.
+    /// whether it unloaded, or `None` when a call used it and nothing was
+    /// tried. Runs as its own task: a parked tab is always settled, even when
+    /// the call that started the unload is dropped.
     /// `by_timer` spares a touched tab: only the loaded-tab cap unloads one.
     /// With `stuck`, only while the tab still shows that page.
     async fn unload(
@@ -1821,7 +1822,7 @@ impl Shared {
         idle: Duration,
         by_timer: bool,
         stuck: Option<&page_script::StuckPage>,
-    ) -> bool {
+    ) -> Option<bool> {
         let (this, id, target) = (self.clone(), id.to_owned(), target.to_owned());
         let stuck = stuck.cloned();
         tokio::spawn(async move {
@@ -1829,7 +1830,7 @@ impl Shared {
                 .await
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(Some(false))
     }
 
     async fn unload_now(
@@ -1839,13 +1840,11 @@ impl Shared {
         idle: Duration,
         by_timer: bool,
         stuck: Option<&page_script::StuckPage>,
-    ) -> bool {
+    ) -> Option<bool> {
         let restoring: Arc<Mutex<()>> = Arc::default();
         let _held = restoring.clone().lock_owned().await;
         let parked = self.park(id, target, idle, by_timer, stuck, &restoring);
-        let Some(mut tab) = parked.await else {
-            return false;
-        };
+        let mut tab = parked.await?;
         self.settle_pick_on_unload(&mut tab, &TabId(id.to_owned()))
             .await;
         // Read while no call can change the page: what it shows now.
@@ -1884,7 +1883,7 @@ impl Shared {
         if !gone && let Some(url) = left {
             self.come_back(&tab, &url).await;
         }
-        self.settle_unload(id, tab, &restoring, last, gone).await
+        Some(self.settle_unload(id, tab, &restoring, last, gone).await)
     }
 
     /// [`Shared::target_info`] of a tab that unloads. Chromium names no URL
@@ -2043,7 +2042,8 @@ impl Shared {
     /// after `wait`.
     async fn admit(self: &Arc<Self>, wait: Duration) -> Result<Admission<'_>> {
         let give_up = Instant::now() + wait;
-        let mut tried = std::collections::HashSet::new();
+        // Whether each tab tried can be tried again.
+        let mut tried: HashMap<String, bool> = HashMap::new();
         let mut reconciled = false;
         loop {
             let (max, victim, closing) = {
@@ -2061,7 +2061,7 @@ impl Shared {
                 let victim = registry
                     .iter()
                     .filter_map(|(id, slot)| match slot {
-                        Slot::Live(t) if !tried.contains(id) && unused(t, Duration::ZERO) => {
+                        Slot::Live(t) if !tried.contains_key(id) && unused(t, Duration::ZERO) => {
                             Some((t.idle_for(now), id.clone(), t.target.clone()))
                         }
                         _ => None,
@@ -2092,10 +2092,11 @@ impl Shared {
                         continue;
                     }
                     // A call that took a tab from its unload may be done
-                    // with it by then too.
+                    // with it by then too. A tab whose page did not close is
+                    // left alone.
                     None if Instant::now() < give_up => {
                         tokio::time::sleep(Duration::from_millis(10)).await;
-                        tried.clear();
+                        tried.retain(|_, again| !*again);
                         continue;
                     }
                     None => return Err(EngineError::OverBudget(max)),
@@ -2103,8 +2104,9 @@ impl Shared {
             };
             // Unloaded or not (a call took it meanwhile), another tab is
             // tried first; the count is taken anew.
-            self.unload(&id, &target, Duration::ZERO, false, None).await;
-            tried.insert(id);
+            let unloaded = self.unload(&id, &target, Duration::ZERO, false, None);
+            let in_use = unloaded.await.is_none();
+            tried.insert(id, in_use);
         }
     }
 
@@ -5641,7 +5643,7 @@ impl Context for ChromiumContext {
         idle_tabs.sort_by_key(|(id, _)| tab_number(id));
         let mut unloaded = Vec::new();
         for (id, target) in idle_tabs {
-            if self.unload(&id, &target, idle, true, None).await {
+            if self.unload(&id, &target, idle, true, None).await == Some(true) {
                 unloaded.push(TabId(id));
             }
         }
