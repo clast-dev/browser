@@ -1,0 +1,498 @@
+use super::*;
+use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, hold_chrome};
+use clast_browser_sdk::{
+    AppAnswer, AppHost, AppRequestEnd, AppWant, FileActivity, FileOutcome, SecretValue,
+};
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+const WAIT: Duration = Duration::from_secs(8);
+const FILE_ACTIVITY_PAGE: &str = include_str!("file-activity.html");
+
+async fn activity(events: &mut Subscription, activity: FileActivity, outcome: FileOutcome) {
+    tokio::time::timeout(WAIT, async {
+        while let Some(event) = events.next().await.unwrap() {
+            if matches!(event, Event::FileActivity { activity: got, outcome: ended, .. }
+                if got == activity && ended == outcome)
+            {
+                return;
+            }
+        }
+        panic!("workspace event stream closed");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {activity:?} {outcome:?} event"));
+}
+
+async fn next(app: &mut AppHost) -> Event {
+    tokio::time::timeout(WAIT, app.next())
+        .await
+        .expect("app event timed out")
+        .unwrap()
+        .unwrap()
+}
+
+async fn request(app: &mut AppHost) -> (u64, String, String, AppWant) {
+    loop {
+        match next(app).await {
+            Event::AppRequested {
+                request,
+                tab,
+                origin,
+                want,
+                ..
+            } => return (request, tab, origin, want),
+            Event::AppRequestEnded { .. } => {}
+            other => panic!("unexpected app event: {other:?}"),
+        }
+    }
+}
+
+struct Workspace {
+    agent: Client,
+    app: AppHost,
+    events: Subscription,
+}
+
+async fn workspace(socket: &Path, owner: &str) -> Workspace {
+    let mut owner = Client::connect(socket, owner).await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let app = AppHost::attach(owner, Some(&grant.workspace))
+        .await
+        .unwrap();
+    let agent = Client::connect(socket, &grant.token).await.unwrap();
+    let events = Client::connect(socket, &grant.token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    Workspace { agent, app, events }
+}
+
+async fn click(agent: &mut Client, tab: &Tab, name: &str) {
+    let text = agent.snapshot(tab).await.unwrap().content.text;
+    agent.click(tab, &ref_of(&text, name)).await.unwrap();
+}
+
+fn path(path: &Path) -> SecretValue {
+    SecretValue(path.to_str().unwrap().to_owned())
+}
+
+fn staged_files(dir: &Path) -> Vec<PathBuf> {
+    fn scan(dir: &Path, staged: bool, files: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                scan(
+                    &entry.path(),
+                    staged || entry.file_name() == "download-staging",
+                    files,
+                );
+            } else if staged && kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    scan(dir, false, &mut files);
+    files
+}
+
+async fn until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("condition did not become true");
+}
+
+#[tokio::test]
+async fn chromium_refuses_both_file_requests_without_an_app() {
+    let (service, (base, _, _)) = (Service::start().await, fixture().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/file-activity.html")))
+        .await
+        .unwrap();
+    let snapshot = ws.snapshot(&tab).await.unwrap().content.text;
+    for (name, activity) in [
+        ("Pick a file", FileActivity::FilePicker),
+        ("Download a file", FileActivity::Download),
+    ] {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            ws.click(&tab, &ref_of(&snapshot, name)).await.unwrap();
+            loop {
+                if matches!(events.next().await.unwrap(), Some(Event::FileActivity {
+                    tab: id, activity: got, outcome: FileOutcome::NoApp,
+                }) if id == tab.0 && got == activity)
+                {
+                    break;
+                }
+            }
+            let first = ws.take_notice();
+            ws.snapshot(&tab).await.unwrap();
+            assert!(
+                matches!(first.or_else(|| ws.take_notice()), Some(Notice::FileActivity {
+                activity: got, outcome: FileOutcome::NoApp, ..
+            }) if got == activity)
+            );
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{activity:?} was not refused within one second"));
+    }
+    let text = snapshot_with(&mut ws, &tab, "Picker cancelled").await;
+    assert!(text.contains("Picker cancelled"), "{text}");
+    assert!(staged_files(service.state.path()).is_empty());
+}
+
+#[tokio::test]
+async fn chromium_saves_a_blob_and_cleans_refused_downloads() {
+    let (service, (base, _, _)) = (Service::start().await, fixture().await);
+    let Workspace {
+        mut agent,
+        mut app,
+        mut events,
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/file-activity.html")))
+        .await
+        .unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let chosen = output.path().join("chosen.txt");
+    let staged = || staged_files(service.state.path());
+    for (before, answer, outcome, expected) in [
+        (
+            None,
+            AppAnswer::Save {
+                path: path(&chosen),
+                replace: false,
+            },
+            FileOutcome::Finished,
+            "download bytes",
+        ),
+        (
+            Some("existing bytes"),
+            AppAnswer::Save {
+                path: path(&chosen),
+                replace: false,
+            },
+            FileOutcome::Failed,
+            "existing bytes",
+        ),
+        (
+            None,
+            AppAnswer::Save {
+                path: path(&chosen),
+                replace: true,
+            },
+            FileOutcome::Finished,
+            "download bytes",
+        ),
+        (
+            None,
+            AppAnswer::Refuse,
+            FileOutcome::Refused,
+            "download bytes",
+        ),
+    ] {
+        if let Some(before) = before {
+            std::fs::write(&chosen, before).unwrap();
+        }
+        click(&mut agent, &tab, "Download a file").await;
+        let (id, source, origin, want) = request(&mut app).await;
+        assert_eq!((source, origin), (tab.0.clone(), base.clone()));
+        assert!(
+            matches!(want, AppWant::Download { url, filename, .. }
+            if url == "blob:" && filename == "fixture.txt"),
+            "bad download metadata"
+        );
+        // A decision may come after Chromium has already downloaded the file.
+        until(|| staged().iter().any(|file| file.extension().is_none())).await;
+        app.answer(id, answer).await.unwrap();
+        activity(&mut events, FileActivity::Download, outcome).await;
+        assert_eq!(std::fs::read_to_string(&chosen).unwrap(), expected);
+        until(|| staged().is_empty()).await;
+        if outcome == FileOutcome::Finished
+            && !matches!(agent.take_notice(), Some(Notice::FileActivity { .. }))
+        {
+            agent.snapshot(&tab).await.unwrap();
+            assert!(matches!(
+                agent.take_notice(),
+                Some(Notice::FileActivity { .. })
+            ));
+        }
+        assert!(
+            matches!(next(&mut app).await, Event::AppRequestEnded { request, .. } if request == id)
+        );
+    }
+    click(&mut agent, &tab, "Download a file").await;
+    request(&mut app).await;
+    until(|| !staged().is_empty()).await;
+    app.close().await.unwrap();
+    activity(&mut events, FileActivity::Download, FileOutcome::Refused).await;
+    until(|| staged().is_empty()).await;
+}
+
+async fn fixture() -> (String, String, Arc<Notify>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let release = Arc::new(Notify::new());
+    let grant = release.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let grant = grant.clone();
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let route = raw.split_whitespace().nth(1).unwrap_or("/");
+                if route == "/attachment" || route == "/slow-attachment" {
+                    if stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-disposition: attachment; filename=fixture.bin\r\ncontent-length: 16\r\nconnection: close\r\n\r\nattachment").await.is_err() { return; }
+                    if route == "/slow-attachment" {
+                        grant.notified().await;
+                    }
+                    let _ = stream.write_all(b" bytes").await;
+                    return;
+                }
+                let body = match route {
+                    "/frame" | "/file-activity.html" => FILE_ACTIVITY_PAGE.to_owned(),
+                    "/opaque" => FILE_ACTIVITY_PAGE.replace("Pick a file", "Pick opaque file"),
+                    _ => format!(
+                        "<title>Files</title><a target=_blank href='/slow-attachment'>Open attachment</a>
+                         <iframe title='Other site' src='http://localhost:{port}/frame'></iframe>
+                         <iframe title='Opaque origin' sandbox='allow-scripts' src='/opaque'></iframe>"
+                    ),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        release,
+    )
+}
+
+#[tokio::test]
+async fn chromium_chooses_files_in_an_out_of_process_frame_and_expires_a_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let exe = tokio::task::spawn_blocking(|| hold_chrome(&default_cache_dir()))
+        .await
+        .unwrap()
+        .unwrap();
+    let chromium = Chromium::launch(
+        &exe.exe,
+        &LaunchOptions {
+            isolate_sites: true,
+            profile: Some(profile.clone()),
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let socket = dir.path().join("service.sock");
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
+    let (service, owner) = clast_browser_service::Service::new(chromium, dir.path().join("files"));
+    service.set_end_grace(Duration::ZERO);
+    let serving = tokio::spawn(service.clone().serve(listener));
+    let (base, frame, release) = fixture().await;
+    let Workspace {
+        mut agent,
+        mut app,
+        mut events,
+    } = workspace(&socket, &owner).await;
+    let tab = agent.open_tab(Some(&base)).await.unwrap();
+    click(&mut agent, &tab, "Pick a file").await;
+    let (id, source, origin, want) = request(&mut app).await;
+    assert_eq!(
+        (source, origin, want),
+        (
+            tab.0.clone(),
+            frame.clone(),
+            AppWant::Files { multiple: false }
+        )
+    );
+    click(&mut agent, &tab, "Pick a file").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), app.next())
+            .await
+            .is_err(),
+        "duplicate chooser"
+    );
+    let selection = dir.path().join("chosen.txt");
+    std::fs::write(&selection, "Text from the chosen file").unwrap();
+    app.answer(
+        id,
+        AppAnswer::Files {
+            paths: vec![path(&selection)],
+        },
+    )
+    .await
+    .unwrap();
+    let text = snapshot_with(&mut agent, &tab, "Text from the chosen file").await;
+    assert!(text.contains("Text from the chosen file"), "{text}");
+    assert!(!text.contains(selection.to_str().unwrap()));
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: id,
+            reason: AppRequestEnd::Answered
+        }
+    );
+
+    click(&mut agent, &tab, "Pick opaque file").await;
+    let (id, _, origin, want) = request(&mut app).await;
+    assert_eq!(origin, "null");
+    assert!(matches!(want, AppWant::Files { .. }));
+    app.answer(id, AppAnswer::Refuse).await.unwrap();
+    assert!(
+        matches!(next(&mut app).await, Event::AppRequestEnded { request, .. } if request == id)
+    );
+    activity(&mut events, FileActivity::FilePicker, FileOutcome::Refused).await;
+
+    click(&mut agent, &tab, "Pick a folder").await;
+    activity(&mut events, FileActivity::FilePicker, FileOutcome::Refused).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), app.next())
+            .await
+            .is_err(),
+        "directory asked the app"
+    );
+    click(&mut agent, &tab, "Download a file").await;
+    let (id, _, origin, want) = request(&mut app).await;
+    assert_eq!(origin, frame);
+    assert!(matches!(want, AppWant::Download { .. }));
+    app.answer(id, AppAnswer::Refuse).await.unwrap();
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: id,
+            reason: AppRequestEnd::Refused
+        }
+    );
+    agent
+        .navigate(&tab, &format!("{frame}/frame"))
+        .await
+        .unwrap();
+    click(&mut agent, &tab, "Open file API").await;
+    activity(&mut events, FileActivity::FilePicker, FileOutcome::Refused).await;
+    let text = snapshot_with(&mut agent, &tab, "AbortError").await;
+    assert!(text.contains("AbortError"), "{text}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), app.next())
+            .await
+            .is_err(),
+        "File System Access API asked the app"
+    );
+
+    click(&mut agent, &tab, "Download a file").await;
+    let (id, _, _, _) = request(&mut app).await;
+    until(|| !staged_files(&profile).is_empty()).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::time::resume();
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: id,
+            reason: AppRequestEnd::Timeout
+        }
+    );
+    assert_eq!(
+        app.answer(id, AppAnswer::Refuse).await.unwrap_err().code(),
+        Some(ErrorCode::UnknownRequest)
+    );
+    activity(&mut events, FileActivity::Download, FileOutcome::Timeout).await;
+    until(|| staged_files(&profile).is_empty()).await;
+
+    let error = agent
+        .navigate(&tab, &format!("{base}/slow-attachment"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NavigationFailed));
+    let (id, _, _, _) = request(&mut app).await;
+    let unfinished = dir.path().join("unfinished.bin");
+    app.answer(
+        id,
+        AppAnswer::Save {
+            path: path(&unfinished),
+            replace: false,
+        },
+    )
+    .await
+    .unwrap();
+    let Role::Workspace { workspace } = agent.role() else {
+        panic!("expected an agent")
+    };
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    owner.browser().end_session(workspace).await.unwrap();
+    tokio::time::timeout(WAIT, async { while app.next().await.unwrap().is_some() {} })
+        .await
+        .unwrap();
+    until(|| staged_files(&profile).is_empty()).await;
+    release.notify_one();
+    assert!(!unfinished.exists());
+    service.close_browsers().await;
+    serving.abort();
+}
+
+#[tokio::test]
+async fn chromium_reports_a_direct_download_and_saves_an_approved_blank_target_after_tab_close() {
+    let (service, (base, _, release)) = (Service::start().await, fixture().await);
+    let Workspace {
+        mut agent,
+        mut app,
+        mut events,
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let tab = agent.open_tab(Some(&base)).await.unwrap();
+    let error = agent
+        .navigate(&tab, &format!("{base}/attachment"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NavigationFailed));
+    assert!(error.to_string().contains("download"), "{error}");
+    let (id, source, _, want) = request(&mut app).await;
+    assert_eq!(source, tab.0);
+    assert!(matches!(want, AppWant::Download { filename, .. } if filename == "fixture.bin"));
+    app.answer(id, AppAnswer::Refuse).await.unwrap();
+
+    click(&mut agent, &tab, "Open attachment").await;
+    let (id, source, origin, want) = request(&mut app).await;
+    assert_eq!((source, origin), (tab.0.clone(), base.clone()));
+    assert!(matches!(want, AppWant::Download { filename, .. } if filename == "fixture.bin"));
+    let output = tempfile::tempdir().unwrap();
+    let target = output.path().join("approved.bin");
+    app.answer(
+        id,
+        AppAnswer::Save {
+            path: path(&target),
+            replace: false,
+        },
+    )
+    .await
+    .unwrap();
+    agent
+        .navigate(&tab, &format!("{base}/frame"))
+        .await
+        .unwrap();
+    agent.close_tab(&tab).await.unwrap();
+    assert!(!target.exists(), "incomplete download published");
+    release.notify_one();
+    activity(&mut events, FileActivity::Download, FileOutcome::Finished).await;
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "attachment bytes");
+}

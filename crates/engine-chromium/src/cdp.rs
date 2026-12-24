@@ -257,6 +257,7 @@ struct Tracked {
     replaced: request_rules::Replaced,
     /// The session ended.
     detached: bool,
+    intercept_picker: bool,
 }
 
 /// The page that `session` belongs to: its own session, or that of one of
@@ -544,6 +545,7 @@ impl Cdp {
             first_page: false,
             replaced: HashMap::new(),
             detached: false,
+            intercept_picker: false,
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
@@ -656,6 +658,12 @@ impl Revision {
         let revisions = lock(&self.revisions);
         let tracked = revisions.get(&self.session);
         tracked.map_or_else(Vec::new, |t| t.frames.values().cloned().collect())
+    }
+
+    pub fn intercept_picker(&self) {
+        if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
+            tracked.intercept_picker = true;
+        }
     }
 
     /// The sessions of its dedicated workers, while it holds its requests.
@@ -963,6 +971,7 @@ pub struct Browser {
     pub cdp: Arc<Cdp>,
     /// The profile when the caller gave none ([`crate::LaunchOptions::profile`]).
     _profile: Option<tempfile::TempDir>,
+    pub(crate) profile: std::path::PathBuf,
 }
 
 impl Browser {
@@ -1092,6 +1101,7 @@ impl Browser {
                 routes,
                 revisions,
             }),
+            profile: profile.to_path_buf(),
             _profile: temporary,
         })
     }
@@ -1307,7 +1317,20 @@ fn read_loop(
                 {
                     fail_session(&pending, gone);
                 }
-                continue;
+                if !matches!(
+                    method.as_str(),
+                    "Page.frameNavigated"
+                        | "Page.frameDetached"
+                        | "Page.fileChooserOpened"
+                        | "Page.downloadWillBegin"
+                        | "Target.attachedToTarget"
+                        | "Target.detachedFromTarget"
+                        | "Inspector.detached"
+                        | "Inspector.targetCrashed"
+                        | "Runtime.executionContextCreated"
+                ) {
+                    continue;
+                }
             }
             if method == "Page.frameNavigated"
                 && let Some(frame) = params.get("frame")
@@ -1744,6 +1767,9 @@ fn frame_event(
                 let enable = ["Page.enable", "Runtime.enable"].map(|method| (method, json!({})));
                 setup.extend(enable);
                 setup.extend(crate::password_setup());
+                if page.intercept_picker {
+                    setup.push(crate::file_activity::intercept_picker());
+                }
             }
             setup.push(follow_frames(page.holding));
             // Also when the event says that it does not wait: the browser leaves

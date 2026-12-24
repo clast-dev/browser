@@ -5,8 +5,10 @@ mod accessibility;
 mod cdp;
 mod certificates;
 mod download;
+mod download_target;
 mod events;
 mod evidence;
+mod file_activity;
 mod frames;
 mod keys;
 use clast_browser_movie as movie;
@@ -101,6 +103,8 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::SelectOption,
     Capability::Paste,
     Capability::Upload,
+    Capability::Downloads,
+    Capability::FilePicker,
     Capability::Dialogs,
     Capability::KeyHold,
     Capability::Pointer,
@@ -713,6 +717,8 @@ impl Chromium {
             certificates: Arc::default(),
             #[cfg(test)]
             closes_fail: AtomicBool::default(),
+            profile: self.browser.profile.clone(),
+            files: Default::default(),
         }))
     }
 }
@@ -772,6 +778,8 @@ mod shared {
         /// The browser closes no page of a tab, as when it does not answer.
         #[cfg(test)]
         pub(crate) closes_fail: AtomicBool,
+        pub(crate) profile: PathBuf,
+        pub(super) files: std::sync::OnceLock<file_activity::Files>,
     }
 
     /// Created with `disposeOnDetach: false`, a context outlives its
@@ -1677,6 +1685,9 @@ impl Shared {
     }
 
     fn tab_closed(&self, tab: &TabId, reason: CloseReason) {
+        if let Some(files) = self.files.get() {
+            files.close_tab(tab);
+        }
         self.openers_lock().remove(&tab.0);
         // Its trace ends with it.
         self.traced_lock().remove(&tab.0);
@@ -2855,6 +2866,10 @@ impl Shared {
         let revision =
             self.cdp
                 .track_revision(&session, target, initial_revision, Arc::clone(&log));
+        if let Some(files) = self.files.get() {
+            files.register(&session, target, id).await;
+            revision.intercept_picker();
+        }
         let open = Arc::new(std::sync::Mutex::new(true));
         let leaving = Arc::<AtomicBool>::default();
         let watch = events::watch(
@@ -2976,6 +2991,9 @@ impl Shared {
             ),
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
         ];
+        if self.files.get().is_some() {
+            setup.push(file_activity::intercept_picker());
+        }
         if ask {
             setup.extend(certificates::ask());
         }
@@ -5959,6 +5977,23 @@ impl ChromiumContext {
 }
 
 impl Context for ChromiumContext {
+    fn set_app_requests(&self, apps: Arc<dyn clast_browser_engine::AppRequests>) {
+        self.files.get_or_init(|| {
+            file_activity::Files::start(
+                self.cdp.clone(),
+                self.context.clone(),
+                self.profile.clone(),
+                apps,
+            )
+        });
+    }
+
+    fn downloads_pending(&self) -> bool {
+        self.files
+            .get()
+            .is_some_and(file_activity::Files::downloading)
+    }
+
     async fn freeze_idle(&self, idle: Duration) -> Result<Vec<TabId>> {
         let mut idle_tabs: Vec<String> = self
             .tabs

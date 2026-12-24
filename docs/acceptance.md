@@ -31,6 +31,13 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Emulate CSS media preferences for one tab | Open `media-preferences.html` in two Chromium tabs | CSS and change events follow each override. A reload sees the values in the first script. Clearing restores defaults. | `chromium_emulates_media_independently_per_tab`, `media_overrides_survive_unloading_and_context_replacement`, `emulate_media_is_unsupported_without_an_engine_capability` | Set color and motion separately using `media` or `emulate_media`. Check the fixture's CSS and event readout, reload and check the first script. Compare the sibling. Send an invalid value and check both settings, then clear the overrides. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/service/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/`, `fixtures/media-preferences.html` |
 
+## Downloads and file pickers
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Answer a Chromium tab's file requests | Serve `crates/service/tests/acceptance/file-activity.html` on loopback. Attach an SDK app to the workspace. | Save writes the complete download to the chosen path. A chosen file arrives in the page, including in an iframe from another site. Only the first valid app answer counts. | `chromium_saves_a_blob_and_cleans_refused_downloads`, `chromium_chooses_files_in_an_out_of_process_frame_and_expires_a_download`, `app_requests_are_scoped_and_only_the_first_valid_answer_wins` | Open the fixture with a Chromium agent. Answer both prompts from the app. Try to save over an existing file without approving replacement. Check the bytes and the agent's path-free notice. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/engine-fake/`, `crates/service/`, `crates/sdk/` |
+| Continue without an app or after a refusal | Open the same fixture in a Chromium workspace. | With no app, the picker cancels and the download is refused within a second. The tab remains usable. A refusal, expiry or app disconnect leaves no staged file. An approved download can finish after its tab closes. | `chromium_refuses_both_file_requests_without_an_app`, `chromium_saves_a_blob_and_cleans_refused_downloads`, `chromium_reports_a_direct_download_and_saves_an_approved_blank_target_after_tab_close` | Close the app connection during a request. Check that the download staging directory is empty and that a fresh click gets a refusal notice. Open a file input again and check the page's cancel event. | `crates/engine-chromium/`, `crates/service/`, `crates/sdk/` |
+
 ## Self-signed certificates on local hosts
 
 | Journey | Start | Success signal | Test | Service check | Paths |

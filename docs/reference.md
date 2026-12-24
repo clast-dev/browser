@@ -1698,6 +1698,52 @@ it leaves a page with a `beforeunload` handler without asking. Frames other
 than the main one are not distinguished: a dialog from an iframe counts for
 the tab.
 
+### Downloads and file pickers
+
+Chromium reports the `downloads` and `file_picker` capabilities. Its
+downloads and file inputs ask a workspace's attached apps. With no app
+attached, Chromium refuses both and the tab stays usable. Folder inputs
+(`webkitdirectory`) and `showOpenFilePicker()` are refused. The
+[`upload` command](#native-controls-and-pasting) still sends bytes directly
+to a file input.
+
+`attach_app { session? }` returns `done` and opens a dedicated connection
+for one workspace. The owner names a session. Its host and app grants can
+omit the session or name their own. An engine without either capability
+answers `unsupported`. The SDK exposes `AppHost::attach` with the `browser`
+feature. On v4, the connection carries app events on the attach request's
+stream ID.
+
+- `app_requested { request, tab, origin, want, expires_in_ms }` asks the
+  app. The origin belongs to the requesting frame. An opaque origin is
+  `"null"`. The two values of `want` are `{ kind: "download", url, filename,
+  size? }` and `{ kind: "files", multiple }`. The URL is redacted. Treat
+  the suggested filename as untrusted display text.
+- `answer_app_request { request, answer }` is the only operation on an
+  attached connection. It takes `{ kind: "save", path, replace }`,
+  `{ kind: "files", paths }` or `{ kind: "refuse" }` and returns `done` for
+  the first valid answer. Paths are absolute on the service's machine.
+  Picks name existing regular files. An invalid answer returns
+  `bad_request` and leaves the request open. An ID that is closed, late or
+  belongs to another workspace returns `unknown_request`.
+- `app_request_ended { request, reason }` carries `answered`, `refused`,
+  `timeout` or `cancelled`. An unanswered request expires after two minutes.
+  A new main document, a closed tab, a crash, the workspace ending or the
+  last app disconnecting cancels it. Revoking an attached grant also
+  cancels open requests.
+
+An approved download is saved once complete. It can finish after the tab
+navigates or closes, until the workspace ends. An existing file is replaced
+only with `replace: true`. A `navigate` that starts a download returns
+`navigation_failed` and says it started a download.
+
+Workspace subscribers get `file_activity { tab, activity, outcome }`.
+`activity` is `download` or `file_picker`. `outcome` is `no_app`, `refused`
+or `timeout`, or `finished` or `failed` for an approved download. The
+call that caused the activity or the tab's next agent call carries the
+same fields in a `file_activity` notice. The CLI and MCP print it.
+Local paths are private to the app's answer.
+
 ### Holding keys
 
 `key_down` presses one key and leaves it down; `key_up` releases it (SDK:
@@ -2665,6 +2711,8 @@ requests. Events come in order, from the subscribe on:
   (no click or key press allowed it, the input already opened one, or there
   was no room) and closed. Only Chromium sends it; Firefox and WebKit do not
   yet.
+- `file_activity`: a download or picker was refused or timed out, or an
+  approved download finished or failed. See [Downloads and file pickers](#downloads-and-file-pickers).
 - `tab_closed`.
 - `navigation_started`, then `navigation_committed` (a new document: refs from
   before are stale), or `navigation_failed` when it ended unfinished. Either
@@ -3618,6 +3666,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | Issue, list and revoke a named session's grants | yes | - | - | - | - | - |
 | Tabs: open, read, act, list, subscribe | - | yes | yes | yes | yes | scoped read, act, list and subscribe |
 | Watch and drive headless tabs | yes | - | - | - | own workspace | - |
+| Attach and answer a workspace's file requests | named session | own workspace | - | - | own workspace | - |
 | Draw or clear an overlay (`set_overlay`, `clear_overlay`) | - | - | - | own grant layer | own grant layer | - |
 | Take a tab over, record a clip | - | yes | - | - | - | - |
 | Make joinable, answer joins, list and revoke grants | - | yes | - | - | - | - |
@@ -3640,6 +3689,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `note_ack`, `note_ack_at`, `note_answer`, `note_answer_at`, `note_image`, `note_round_image`, `note_claims`, `note_claim`, `note_release` | Allowed for the notes in its reach. |
 | `note_create`, `note_send`, `note_edit`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `set_note_markers` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
+| `attach_app`, `answer_app_request` | Forbidden. The subscription can report path-free file activity for the shared tabs. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
 | `create_workspace`, `create_lent_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage`, `get_browser_app`, `set_browser_app` | Forbidden. |
 
