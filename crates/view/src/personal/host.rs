@@ -77,8 +77,8 @@ struct Shared {
     context: Arc<PersonalContext>,
     sender: HostSender,
     root: TabId,
-    /// Open before the share, so out of its reach.
-    others: HashSet<TabId>,
+    /// Out of the share's reach: open before it, or given up since.
+    others: Mutex<HashSet<TabId>>,
     pages: Mutex<HashMap<TabId, Page>>,
     /// Names this share among those of the window.
     id: u64,
@@ -95,6 +95,8 @@ struct Page {
     /// Opened before the current code was made, or from such a tab: the
     /// agent that claims it does not reach the tab.
     beyond: bool,
+    /// The person took it over.
+    held: bool,
     info: Option<TabInfo>,
     dialog: Option<u64>,
     /// How many dialogs it was told of.
@@ -115,6 +117,15 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The service's id of `page`.
 fn name(page: &TabId) -> String {
     format!("p-{}", page.0)
+}
+
+/// Whether the window's own address field would open `url` too. Not among
+/// those: files, and pages of Chromium itself, whose settings are those of
+/// the person's whole profile.
+fn is_web(url: &str) -> bool {
+    let scheme = url.split_once(':').map(|(scheme, _)| scheme);
+    let web = |s: &str| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https");
+    scheme.is_some_and(web) || url == "about:blank"
 }
 
 fn unknown(tab: &str) -> EngineError {
@@ -154,7 +165,7 @@ impl TabHost {
             context,
             sender,
             root: page.clone(),
-            others,
+            others: Mutex::new(others),
             pages: Mutex::default(),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             claimed: Mutex::new(false),
@@ -241,12 +252,27 @@ impl Pages {
         self.0.page(&tab.0)
     }
 
-    /// A code was made: whoever claims it reaches the shared tab and what
-    /// its pages open from now on.
-    pub fn copied(&self) {
-        for (page, known) in locked(&self.0.pages).iter_mut() {
-            known.beyond = *page != self.0.root;
+    /// Tells the service of every tab opened so far and holds back what
+    /// follows, for a new code to be made meanwhile.
+    pub async fn settled(&self) -> Result<Settled<'_>> {
+        let mut events = self.0.delivery.lock().await;
+        self.0.drain(&mut events).await?;
+        Ok(Settled {
+            shared: &self.0,
+            _events: events,
+        })
+    }
+
+    /// Takes `page` out of this share for good, so that another can have it.
+    /// The shared tab itself stays.
+    pub async fn give_up(&self, page: &TabId) -> Result<()> {
+        let mut events = self.0.delivery.lock().await;
+        self.0.drain(&mut events).await?;
+        if *page == self.0.root || !self.0.serves(page) {
+            return Ok(());
         }
+        locked(&self.0.others).insert(page.clone());
+        self.0.let_go(page).await
     }
 
     /// The pages in reach of an agent that claims the code.
@@ -261,6 +287,9 @@ impl Pages {
     /// page it no longer has the window dismisses, an open one now.
     pub async fn agent_has(&self, claimed: bool, held: &HashSet<TabId>) {
         *locked(&self.0.claimed) = claimed;
+        for (page, known) in locked(&self.0.pages).iter_mut() {
+            known.held = held.contains(page);
+        }
         for page in &self.list() {
             let leave = claimed && !held.contains(page);
             if (self.0.context).leave_dialogs(page, self.0.id, leave) {
@@ -275,9 +304,29 @@ impl Pages {
         self.agent_has(false, &HashSet::new()).await;
         let served: Vec<TabId> = locked(&self.0.pages).keys().cloned().collect();
         for page in &served {
-            let _ = self.0.release_pointer(page).await;
-            let _ = self.0.context.0.release_keys(page).await;
-            let _ = self.0.closed(page).await;
+            let _ = self.0.let_go(page).await;
+        }
+    }
+}
+
+/// The moment a code is made for, from [`Pages::settled`].
+pub struct Settled<'a> {
+    shared: &'a Shared,
+    _events: tokio::sync::MutexGuard<'a, broadcast::Receiver<TabEvent>>,
+}
+
+impl Settled<'_> {
+    /// The tabs the service was told of, by its names.
+    pub fn told(&self) -> Vec<Tab> {
+        let pages = locked(&self.shared.pages);
+        pages.keys().map(|page| Tab(name(page))).collect()
+    }
+
+    /// The code was made: whoever claims it reaches the shared tab and what
+    /// its pages open from now on.
+    pub fn copied(self) {
+        for (page, known) in locked(&self.shared.pages).iter_mut() {
+            known.beyond = *page != self.shared.root;
         }
     }
 }
@@ -392,7 +441,7 @@ impl Shared {
 
     /// Serves `page` too if a served one opened it since the share.
     async fn adopt(&self, page: &TabId) -> Result<()> {
-        if self.others.contains(page) {
+        if locked(&self.others).contains(page) {
             return Ok(());
         }
         let opener = self.read(page).await.and_then(|info| info.opener);
@@ -416,10 +465,25 @@ impl Shared {
                 self.closed(page).await?;
             }
         }
-        for page in open.iter().filter(|page| !served.contains(page)) {
-            self.adopt(page).await?;
+        let mut new: Vec<_> = open.iter().filter(|page| !served.contains(page)).collect();
+        // A tab's opener is adopted before the tab.
+        loop {
+            let left = new.len();
+            for page in &new {
+                self.adopt(page).await?;
+            }
+            new.retain(|page| !self.serves(page));
+            if new.is_empty() || new.len() == left {
+                return Ok(());
+            }
         }
-        Ok(())
+    }
+
+    /// The service forgets `page`, and what an agent held in it is released.
+    async fn let_go(&self, page: &TabId) -> Result<()> {
+        let _ = self.release_pointer(page).await;
+        let _ = self.context.0.release_keys(page).await;
+        self.closed(page).await
     }
 
     async fn closed(&self, page: &TabId) -> Result<()> {
@@ -551,8 +615,27 @@ impl Shared {
         {
             return Err(EngineError::StaleRevision("the page changed".into()));
         }
+        // The service lets no call start once the person has the page; one
+        // that waited its turn here meanwhile must not run either.
+        let moves = matches!(
+            call.call,
+            HostOp::Navigate { .. }
+                | HostOp::Back
+                | HostOp::Forward
+                | HostOp::Reload
+                | HostOp::Stop
+                | HostOp::CloseTab
+        );
+        if moves && self.with(page, |known| known.held) == Some(true) {
+            let refused = "a person took over this tab";
+            return Err(EngineError::UnderHumanControl(refused.into()));
+        }
         let mut captured = None;
         let outcome = match &call.call {
+            HostOp::Navigate { url } if !is_web(url) => {
+                let refused = "a shared tab opens only http and https addresses";
+                return Err(EngineError::Engine(refused.into()));
+            }
             HostOp::Navigate { url } => ctx.navigate(page, url).await.map(|()| HostResult::Done)?,
             HostOp::Back => ctx.back(page).await.map(|()| HostResult::Done)?,
             HostOp::Forward => ctx.forward(page).await.map(|()| HostResult::Done)?,

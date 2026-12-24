@@ -64,7 +64,10 @@ input and its sign-ins.
 - While an agent has the tab, it answers the page's dialogs. **Take
   control** dismisses an open one.
 - The agent cannot open tabs in your profile on its own or change the page's
-  size.
+  size. It can go to `http` and `https` addresses only, as you can from the
+  address field, so files and Chromium's own settings pages stay out of reach.
+- A tab is in one share at a time. If an agent reached it as a tab that its
+  own tab opened, copying a code for it takes it away from that agent.
 - A tab in an isolated session cannot be shared.
 
 The Chromium runtime can also run on Unix without the Mac window.

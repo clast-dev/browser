@@ -158,6 +158,7 @@ pub(crate) fn error_body(error: EngineError) -> ErrorBody {
         EngineError::Unsupported(_) | EngineError::CannotCapture(_) => ErrorCode::Unsupported,
         EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Timeout(_) => ErrorCode::Timeout,
+        EngineError::UnderHumanControl(_) => ErrorCode::UnderHumanControl,
         EngineError::ViewNotMounted(_) => ErrorCode::ViewNotMounted,
         EngineError::DialogOpen(_) | EngineError::DialogOpened(_) => ErrorCode::DialogOpen,
         EngineError::NoDialog(_) => ErrorCode::NoDialog,

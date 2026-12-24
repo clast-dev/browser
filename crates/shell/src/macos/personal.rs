@@ -68,19 +68,9 @@ pub(super) fn start(
                 () = browser.pages_changed() => if browser.exited() {
                     None
                 } else {
-                    match browser.sync_pages().await {
-                        Ok((opened,closed)) => {
-                            for id in opened {
-                                let isolated = browser.is_isolated(&id);
-                                let _ = updates.send(Update::Personal(Reply::Popup(Tab(id.0), isolated))).await;
-                            }
-                            for id in closed {
-                                if let Some(task) = loads.remove(&id.0) { task.abort(); }
-                                if stream.as_ref().is_some_and(|(active,_)| active.0 == id.0) { stream = None; }
-                                let _ = updates.send(Update::Personal(Reply::Closed(Tab(id.0)))).await;
-                            }
-                        }
-                        Err(error) => { let _ = updates.send(Update::Personal(Reply::Failed(error))).await; }
+                    let closed = sync(browser, &mut loads, &updates).await;
+                    if stream.as_ref().is_some_and(|(shown, _)| closed.contains(shown)) {
+                        stream = None;
                     }
                     continue;
                 }
@@ -140,6 +130,16 @@ pub(super) fn start(
                     continue;
                 }
                 Request::Share(tab, command) => {
+                    // A tab its page opened before the code is known then.
+                    if matches!(command, ShareCommand::Copy) {
+                        let closed = sync(browser, &mut loads, &updates).await;
+                        if stream
+                            .as_ref()
+                            .is_some_and(|(shown, _)| closed.contains(shown))
+                        {
+                            stream = None;
+                        }
+                    }
                     let id = TabId(tab.0.clone());
                     if let Some(context) = browser.context_for(&id)
                         && !browser.is_isolated(&id)
@@ -183,6 +183,36 @@ pub(super) fn start(
         }
     });
     (tx, task)
+}
+
+/// Reads which tabs pages opened and closed, tells the window, and answers
+/// the closed ones.
+async fn sync(
+    browser: &mut Personal,
+    loads: &mut std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
+    updates: &mpsc::Sender<Update>,
+) -> Vec<Tab> {
+    let (opened, closed) = match browser.sync_pages().await {
+        Ok(changed) => changed,
+        Err(error) => {
+            let _ = updates.send(Update::Personal(Reply::Failed(error))).await;
+            return Vec::new();
+        }
+    };
+    for id in opened {
+        let isolated = browser.is_isolated(&id);
+        let popup = Reply::Popup(Tab(id.0), isolated);
+        let _ = updates.send(Update::Personal(popup)).await;
+    }
+    let closed: Vec<Tab> = closed.into_iter().map(|id| Tab(id.0)).collect();
+    for tab in &closed {
+        if let Some(task) = loads.remove(&tab.0) {
+            task.abort();
+        }
+        let gone = Reply::Closed(tab.clone());
+        let _ = updates.send(Update::Personal(gone)).await;
+    }
+    closed
 }
 
 // Loads may wait on the network. The window must still be able to switch

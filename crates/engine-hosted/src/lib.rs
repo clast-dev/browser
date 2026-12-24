@@ -1500,6 +1500,7 @@ fn host_error(
         C::NavigationFailed => EngineError::NavigationFailed(e.message),
         C::Timeout => EngineError::Timeout(e.message),
         C::Busy => EngineError::Busy(e.message),
+        C::UnderHumanControl => EngineError::UnderHumanControl(e.message),
         C::UnknownRequest => EngineError::UnknownRequest(e.message),
         C::UnknownCursor => EngineError::UnknownCursor,
         C::StaleRevision if reference.is_some() => {
