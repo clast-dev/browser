@@ -255,9 +255,17 @@ const USAGE: &str = concat!(
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
 fn main() -> ExitCode {
+    let code = command();
+    if terminal::failed() {
+        return ExitCode::FAILURE;
+    }
+    code
+}
+
+fn command() -> ExitCode {
     let mut raw = std::env::args_os().skip(1);
     match raw.next() {
-        // SAFETY: dispatched first in `main`; no thread runs yet.
+        // SAFETY: dispatched first in the process; no thread runs yet.
         Some(first) if first == "serve" => unsafe { clast_browser_service::daemon::main(raw) },
         Some(first) if first == "firefox-host" => clast_browser_service::daemon::firefox_host(raw),
         Some(first) if first == "compare-screenshots" => compare(raw.collect()),

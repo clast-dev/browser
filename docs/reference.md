@@ -932,6 +932,7 @@ A command whose reader closes the pipe early, as `grep -q` and `head` do, still
 does its work and ends with the exit code it would have had: 0 if it succeeded.
 The rest of its output is dropped, and `notes watch` ends at its next line. Any
 other failure to write the output, such as a full disk, exits 1 with a message.
+The servers `serve` and `mcp` have no such rule.
 
 In PowerShell, set the token with
 `$env:CLAST_BROWSER_TOKEN = (clast-browser workspace) -replace '.*='`.

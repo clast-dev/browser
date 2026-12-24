@@ -8,25 +8,34 @@ use std::io::{ErrorKind, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static CLOSED: AtomicBool = AtomicBool::new(false);
+static FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the reader of the output has closed the pipe, as `head` and
-/// `grep -q` do once they have what they want.
+/// Whether standard output takes no more: its reader closed the pipe, as
+/// `head` and `grep -q` do once they have what they want, or a write failed.
 pub(crate) fn closed() -> bool {
     CLOSED.load(Ordering::Relaxed)
 }
 
-/// Writes to standard output. What a closed pipe no longer takes is dropped,
-/// and the command goes on: it still ends with its own exit code.
+/// Whether a write failed for another reason than a reader that left.
+pub(crate) fn failed() -> bool {
+    FAILED.load(Ordering::Relaxed)
+}
+
+/// Writes to standard output. Once it takes no more, the rest is dropped and
+/// the command goes on, to do its work and clean up. A reader that left is no
+/// failure; `main` makes any other one the exit code.
 pub(crate) fn write(text: &str) {
     if closed() {
         return;
     }
     match std::io::stdout().write_all(text.as_bytes()) {
         Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => CLOSED.store(true, Ordering::Relaxed),
         Err(e) => {
-            write_error(&format!("clast-browser: writing the output failed: {e}\n"));
-            std::process::exit(1);
+            CLOSED.store(true, Ordering::Relaxed);
+            if e.kind() != ErrorKind::BrokenPipe {
+                FAILED.store(true, Ordering::Relaxed);
+                write_error(&format!("clast-browser: writing the output failed: {e}\n"));
+            }
         }
     }
 }
