@@ -21,10 +21,12 @@ mod keys;
 mod page_json;
 pub mod passwords;
 pub mod popup;
+pub mod test_setup;
 
 pub use clast_browser_protocol::{
-    AnchorMatch, Capability, CertificateHosts, ColorScheme, MAX_CERTIFICATE_HOSTS, MediaFeatures,
-    OverlayItem, OverlayPlacement, ReducedMotion, Viewport,
+    AnchorMatch, Capability, CertificateHosts, ColorScheme, CookieSameSite, MAX_CERTIFICATE_HOSTS,
+    MediaFeatures, OverlayItem, OverlayPlacement, ReducedMotion, SetupCookie, SetupItem,
+    SetupScript, SetupStorage, TestSetup, Viewport,
 };
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
 pub use page_json::{from_page_json, replace_lone_surrogates};
@@ -797,6 +799,8 @@ pub struct Carried {
     pub media: Vec<(TabId, MediaFeatures)>,
     /// Hosts whose self-signed certificates the context accepts.
     pub certificate_hosts: Vec<String>,
+    /// Test setup that still waits, to give to their pages before they load.
+    pub setup: Vec<(TabId, test_setup::Setup)>,
     /// The number the next tab id counts on from.
     pub next_tab: u64,
     /// The context's cookies and site storage, so its logins survive.
@@ -1500,6 +1504,18 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<std::result::Result<CertificateHosts, String>>> + Send {
         let _ = change;
         async { Err(EngineError::Unsupported(Capability::LocalCertificates)) }
+    }
+
+    /// Changes or lists what waits for the tab's next documents, or sets a
+    /// cookie in the context. The inner error is why a change was refused:
+    /// it then changed nothing.
+    fn change_setup(
+        &self,
+        tab: &TabId,
+        change: test_setup::SetupChange,
+    ) -> impl Future<Output = Result<std::result::Result<TestSetup, String>>> + Send {
+        let _ = (tab, change);
+        async { Err(EngineError::Unsupported(Capability::TestSetup)) }
     }
 
     /// Goes to the previous history entry and waits for the page.

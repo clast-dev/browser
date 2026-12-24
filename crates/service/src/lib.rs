@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::certificate_hosts::CertificateHostChange;
+use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
     BodyContent, Capability, Carried, Chord, Context, Cookie, CookieKey, Engine, EngineError,
     InspectTarget, LoginBinding, PointFrame, Pointer, Refusal, TabId, TabInfo, TrafficPoint,
@@ -35,8 +36,8 @@ use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
     DialogKind, ErrorBody, ErrorCode, JoinRole, Joinable, JournalAgent, Level, LoginField, Notice,
     Op, Outcome, PROTOCOL_MIN, PROTOCOL_VERSION, Provenance, Reply, ReplyIdentity, ResponseBody,
-    Role, ServerMessage, SessionInfo, Snapshot, TabEntry, Untrusted, Usage, WorkspaceEngine,
-    monotonic_now_ms,
+    Role, ServerMessage, SessionInfo, Snapshot, TabEntry, TestSetup, Untrusted, Usage,
+    WorkspaceEngine, monotonic_now_ms,
 };
 use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 use clast_browser_protocol::{
@@ -803,7 +804,9 @@ impl Stream {
     fn send_marked(&self, mut event: Event, person: bool) {
         lock(&self.brief).event(&event, person);
         self.secrets.event(&mut event);
-        self.history.event(&event, person);
+        if let Some(event) = self.journal.for_history(&event) {
+            self.history.event(&event, person);
+        }
         if let Event::TabOpened { identity, .. } = &mut event
             && let Some(cell) = self.identity.get()
         {
@@ -3611,6 +3614,17 @@ impl<E: Engine> Service<E> {
             );
             return (Err(denied), None);
         }
+        if !ws.private_test
+            && matches!(
+                op,
+                Op::AddTestSetup { .. } | Op::RemoveTestSetup { .. } | Op::ListTestSetup { .. }
+            )
+        {
+            let denied = forbidden(
+                "cookies, storage and scripts are set up only in a private test workspace; start one with `clast-browser mcp --unattended` or `clast-browser workspace --unattended`",
+            );
+            return (Err(denied), None);
+        }
         // Nobody joins it and none of its tabs is shared (#610).
         if ws.private_test
             && matches!(
@@ -3669,6 +3683,12 @@ impl<E: Engine> Service<E> {
                 )),
                 None,
             );
+        }
+        if let Op::AddTestSetup { item, .. } = &mut op {
+            match item.clone().checked() {
+                Ok(checked) => *item = checked,
+                Err(why) => return (Err(err(ErrorCode::BadRequest, &why)), None),
+            }
         }
         if let Op::SiteBrief { tab } = &op {
             return (self.site_brief(ws, access, tab, &caps).await, None);
@@ -4363,6 +4383,23 @@ impl<E: Engine> Service<E> {
                     .await
                     .map_err(fail)?;
                 Ok(Reply::Done)
+            }
+            Op::AddTestSetup { tab, item } => {
+                // Before a page can show it; a refusal leaves no trace.
+                let kept = entry.events.journal.remember_setup(&item);
+                let added = ws.change_setup(&TabId(tab), SetupChange::Add(item)).await;
+                if matches!(added, Ok(Err(_)) | Err(EngineError::UnknownTab(_))) {
+                    entry.events.journal.forget_setup(kept);
+                }
+                Ok(setup_reply(added.map_err(fail)?)?)
+            }
+            Op::RemoveTestSetup { tab, id } => {
+                let removed = ws.change_setup(&TabId(tab), SetupChange::Remove(id)).await;
+                Ok(setup_reply(removed.map_err(fail)?)?)
+            }
+            Op::ListTestSetup { tab } => {
+                let listed = ws.change_setup(&TabId(tab), SetupChange::List).await;
+                Ok(setup_reply(listed.map_err(fail)?)?)
             }
             Op::Back { tab } => {
                 ws.back(&TabId(tab)).await.map_err(fail)?;
@@ -9609,6 +9646,12 @@ pub(crate) struct Dispatch {
 /// slower engine leaves the event with role and name only.
 const DESCRIBE_DEADLINE: Duration = Duration::from_millis(500);
 
+/// A tab's setup after a change, or why the change was refused.
+fn setup_reply(changed: Result<TestSetup, String>) -> Result<Reply, ErrorBody> {
+    let setup = changed.map_err(|why| err(ErrorCode::BadRequest, &why))?;
+    Ok(Reply::TestSetup(setup))
+}
+
 /// The secrets a workflow, or a replay of a saved one, sends.
 pub(crate) fn workflow_secrets(op: &Op) -> Option<&BTreeMap<String, SecretValue>> {
     match op {
@@ -9636,6 +9679,9 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Navigate { tab, .. }
         | Op::SetViewport { tab, .. }
         | Op::EmulateMedia { tab, .. }
+        | Op::AddTestSetup { tab, .. }
+        | Op::RemoveTestSetup { tab, .. }
+        | Op::ListTestSetup { tab }
         | Op::Back { tab }
         | Op::Forward { tab }
         | Op::Reload { tab }
@@ -9838,6 +9884,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::Forward { .. }
         | Op::Stop { .. }
         | Op::PickCancel { .. }
+        | Op::ListTestSetup { .. }
+        | Op::RemoveTestSetup { .. }
+        | Op::AddTestSetup { .. }
         | Op::SetOverlay { .. }
         | Op::ClearOverlay { .. }
         // An unloaded tab has no dialog to answer, and is not loaded for one.
@@ -9963,6 +10012,9 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::AddCertificateHost { .. }
         | Op::RemoveCertificateHosts { .. }
         | Op::ListCertificateHosts => Capability::LocalCertificates,
+        Op::AddTestSetup { .. } | Op::RemoveTestSetup { .. } | Op::ListTestSetup { .. } => {
+            Capability::TestSetup
+        }
         Op::Back { .. } | Op::Forward { .. } | Op::Reload { .. } | Op::Stop { .. } => {
             Capability::History
         }

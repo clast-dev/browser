@@ -16,7 +16,7 @@ pub(crate) struct Browser {
     daemon: Child,
     state: tempfile::TempDir,
     grant: WorkspaceGrant,
-    client: Client,
+    pub(crate) client: Client,
 }
 
 impl Browser {
@@ -29,7 +29,7 @@ impl Browser {
         Self::start_on(options.private_test()).await
     }
 
-    async fn start_on(options: WorkspaceOptions) -> Self {
+    pub(crate) async fn start_on(options: WorkspaceOptions) -> Self {
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
         let endpoint = Endpoint {
@@ -69,7 +69,7 @@ impl Browser {
         }
     }
 
-    async fn stop(mut self) {
+    pub(crate) async fn stop(mut self) {
         processes::terminate(self.daemon.id().expect("daemon is running"));
         let status = tokio::time::timeout(Duration::from_secs(10), self.daemon.wait())
             .await
@@ -94,7 +94,7 @@ impl Browser {
         run(self.command(&self.grant.token, args), input.as_deref()).await
     }
 
-    async fn mcp(&self, name: &str, arguments: Value) -> Value {
+    pub(crate) async fn mcp(&self, name: &str, arguments: Value) -> Value {
         let messages = [
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {},

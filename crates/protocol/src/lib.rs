@@ -17,10 +17,15 @@ mod capability;
 mod certificate_hosts;
 pub mod settings;
 mod site_brief;
+mod test_setup;
 pub mod v4;
 pub use capability::Capability;
 pub use certificate_hosts::{CertificateHosts, MAX_CERTIFICATE_HOSTS};
 pub use site_brief::*;
+pub use test_setup::{
+    MAX_SETUP_BYTES, MAX_SETUP_ITEMS, SETUP_ITEM_FORM, SetupCookie, SetupInfo, SetupItem,
+    SetupKind, SetupScript, SetupStorage, TestSetup,
+};
 
 /// Updates the tab's media preferences. An omitted feature keeps its
 /// current override, and `default` restores the browser's preference.
@@ -1929,6 +1934,26 @@ pub enum Op {
     },
     /// The hosts whose self-signed certificates this workspace accepts.
     ListCertificateHosts,
+    /// Adds what the tab's next documents start with ([`SetupItem`]), or
+    /// sets a cookie in the workspace. Only in a private test workspace:
+    /// elsewhere [`ErrorCode::Forbidden`]. The reply is
+    /// [`Reply::TestSetup`]. Chromium only: other engines answer
+    /// [`ErrorCode::Unsupported`].
+    AddTestSetup {
+        tab: String,
+        item: SetupItem,
+    },
+    /// Removes the waiting item `id`, or all of the tab's. What was written
+    /// already stays.
+    RemoveTestSetup {
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// What waits for the tab's next documents.
+    ListTestSetup {
+        tab: String,
+    },
     Back {
         tab: String,
     },
@@ -4794,6 +4819,7 @@ pub enum Reply {
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
     CertificateHosts(CertificateHosts),
+    TestSetup(TestSetup),
     SiteBrief(Box<SiteBrief>),
     Inspected(Box<Inspected>),
     Trace(TraceSummary),

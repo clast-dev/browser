@@ -11,6 +11,9 @@ pub enum Capability {
     SetViewport,
     /// Override a tab's color scheme and reduced motion media features.
     EmulateMedia,
+    /// Give a tab cookies, storage and scripts before its page starts
+    /// (`Context::change_setup`).
+    TestSetup,
     /// Traverse history, reload the page and stop a load.
     History,
     Snapshot,
@@ -126,6 +129,7 @@ impl Capability {
             Capability::Navigate => "navigate",
             Capability::SetViewport => "set_viewport",
             Capability::EmulateMedia => "emulate_media",
+            Capability::TestSetup => "test_setup",
             Capability::History => "history",
             Capability::Snapshot => "snapshot",
             Capability::SnapshotRoot => "snapshot_root",

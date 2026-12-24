@@ -34,6 +34,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Open a local HTTPS server in a private test workspace | Two HTTPS servers with self-signed certificates and an unattended workspace | Both fail with `ERR_CERT_AUTHORITY_INVALID`. After `certificate-hosts add localhost` that host loads. The other one fails, also behind a redirect, and so does a second workspace. After `clear` and a new connection it fails again. | `only_the_accepted_host_of_one_context_loads`, `a_reload_ends_when_its_certificate_is_refused`, `popups_and_restored_tabs_keep_the_accepted_hosts`, `a_private_test_workspace_accepts_one_local_hosts_certificate`, `the_cli_accepts_a_local_hosts_certificate_and_drops_it` | Do the same with `openssl s_server` or another local server, then try `*.localhost` and a LAN address, and `certificate-hosts` in an ordinary workspace. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/service/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/` |
 
+## Test setup
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Start a page with cookies, storage and scripts | Open a blank tab in a private test workspace and a local fixture that logs its `cookie` headers | The first request carries the cookie. The page's first script reads both storage values and the script's marker. After a reload the page's own storage changes stay and the script runs again. A second tab, another origin and another workspace get only what site rules share. A removed script stops with the next page. | `crates/engine-chromium/tests/test_setup.rs`, `only_a_private_test_workspace_takes_setup`, `no_reply_or_journal_shows_a_value_or_a_source`, `the_cli_and_mcp_set_up_the_same_tab` | Make a workspace with `clast-browser workspace --unattended`, add the items with `test-setup` before `navigate` and compare the page with the server's log. Add a script that throws and read the list and `console`. In an ordinary workspace the same command answers `forbidden`. | `crates/protocol/src/test_setup.rs`, `crates/engine/src/test_setup.rs`, `crates/engine-chromium/src/test_setup.rs` |
+
 ## Feature overlays
 
 | Journey | Start | Success signal | Test | Native check | Paths |

@@ -14,6 +14,8 @@ mod clip;
 mod frames;
 #[path = "../../../tests/support/processes.rs"]
 mod processes;
+#[path = "acceptance/test_setup.rs"]
+mod test_setup;
 mod viewport;
 
 use std::path::{Path, PathBuf};
