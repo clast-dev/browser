@@ -485,6 +485,11 @@ const TRACE_CATEGORIES: &[&str] = &[
 /// A renderer that started during the trace sometimes never does (#662).
 const TRACE_END_WAIT: Duration = Duration::from_secs(5);
 
+/// How long a trace goes on once it is asked to end, when a document arrived
+/// during it. The renderer of a new site joins the trace on its own, up to some
+/// 50 ms after its page loaded, and one that has not leaves no event (#707).
+const TRACE_JOIN_WAIT: Duration = Duration::from_millis(100);
+
 /// Largest raw trace read from the browser. A longer trace fails instead
 /// of filling the disk; trace a shorter action.
 const MAX_TRACE: u64 = 128 << 20;
@@ -1155,6 +1160,8 @@ struct Tab {
     trace_call: Arc<Mutex<()>>,
     /// A trace runs in this tab's session; unloading would lose it.
     tracing: std::sync::atomic::AtomicBool,
+    /// The revision when the last trace started.
+    traced_from: AtomicU64,
     /// The running recording, if any; unloading would end it.
     recording: Arc<Mutex<Option<Recorder>>>,
     /// A frame stream ([`Context::frames`]) runs; it and a recording share
@@ -2703,6 +2710,7 @@ impl Shared {
             frozen: Mutex::default(),
             trace_call: Default::default(),
             tracing: Default::default(),
+            traced_from: Default::default(),
             recording: Default::default(),
             streaming: AtomicBool::default(),
             composing: AtomicBool::default(),
@@ -3063,6 +3071,9 @@ impl Shared {
     /// Ends the tab's trace, reads its data, closes its stream and saves
     /// the kept part to `out`.
     async fn collect_trace(&self, tab: &Tab, out: &Path) -> Result<TraceSummary> {
+        if tab.revision.get() != tab.traced_from.load(Ordering::Relaxed) {
+            tokio::time::sleep(TRACE_JOIN_WAIT).await;
+        }
         let mut events = self.cdp.subscribe();
         let asked = Instant::now();
         let ended = self.call_any(tab, "Tracing.end", json!({})).await;
@@ -7320,6 +7331,7 @@ impl Context for ChromiumContext {
         let end_late: cdp::Late = Box::new(move |_| {
             runtime.spawn(discard_trace(cdp, session));
         });
+        let revision = tab.revision.get();
         // Streamed through `IO.read` at the end instead of as events, which
         // would flood the pipe reader and the event channel all tabs share.
         let started = self
@@ -7346,6 +7358,7 @@ impl Context for ChromiumContext {
             ),
             e => e,
         })?;
+        tab.traced_from.store(revision, Ordering::Relaxed);
         starting.ends = false;
         tab.tracing.store(true, Ordering::Relaxed);
         Ok(())

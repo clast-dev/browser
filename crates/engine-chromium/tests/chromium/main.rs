@@ -11,3 +11,4 @@ mod open_navigating_page;
 mod open_tab_cleanup;
 mod parity;
 mod stale_refs;
+mod trace_load;
