@@ -476,6 +476,9 @@ async fn end_renderer(engine: &Shared, tab: &Tab, stuck: &StuckPage) {
             if crash_reported(engine, tab).await {
                 return;
             }
+            // Its crash can be reported late.
+            let same = || beside.revision.get() == shown;
+            engine.cdp.hold_stuck(&beside.session, same);
         }
     }
     engine.cdp.hold_stuck(&tab.session, same);

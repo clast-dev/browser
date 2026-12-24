@@ -166,6 +166,18 @@ async fn refusals(context: &ChromiumContext, tab: &TabId, r: &str) -> [EngineErr
     ]
 }
 
+/// Whether `refused` says what became of the page. A page Chromium could crash
+/// says so, at once on Linux: elsewhere the system can hold the report up.
+fn names_it(refused: &EngineError, crashes: bool) -> bool {
+    match refused {
+        EngineError::PageCrashed => crashes,
+        EngineError::Timeout(why) => {
+            why.contains("stuck in a script") && !(crashes && cfg!(target_os = "linux"))
+        }
+        _ => false,
+    }
+}
+
 enum Hold {
     Stream,
     Recording,
@@ -194,14 +206,7 @@ async fn held_page_says_so_and_unloads_after(hold: Hold, script: &str) {
         .to_string();
     assert!(held.contains("end that"), "{held}");
     for refused in refusals(&context, &tab, &link).await {
-        let named = match &refused {
-            EngineError::PageCrashed => script == STUCK,
-            EngineError::Timeout(why) => {
-                script == STUCK_LEAVING && why.contains("stuck in a script")
-            }
-            _ => false,
-        };
-        assert!(named, "{refused:?}");
+        assert!(names_it(&refused, script == STUCK), "{refused:?}");
     }
     context.tab_info(&tab).await.unwrap();
     match hold {
@@ -307,10 +312,17 @@ async fn a_popup_of_a_stuck_page_says_so_and_loads_a_page() {
             .to_string();
         assert!(unloaded.contains("loads it again"), "{unloaded}");
         for refused in refusals(&context, &popup, &link).await {
-            assert!(matches!(refused, EngineError::PageCrashed), "{refused:?}");
+            assert!(names_it(&refused, true), "{refused:?}");
         }
         for tab in [popup, opener] {
-            context.navigate(&tab, &url).await.unwrap();
+            timeout(Duration::from_secs(20), async {
+                while let Err(refused) = context.navigate(&tab, &url).await {
+                    assert!(names_it(&refused, true), "{refused:?}");
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the tab loads no page");
             assert_eq!(context.snapshot(&tab).await.unwrap().url, url);
             context.close_tab(&tab).await.unwrap();
         }

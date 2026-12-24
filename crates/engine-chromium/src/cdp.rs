@@ -450,10 +450,12 @@ impl Cdp {
     /// once, until the page shows another document or crashes. For a page
     /// stuck in a script while its next document waits to take its place:
     /// Chromium passes nothing on then, not even `Page.crash` (#687). Does
-    /// nothing if that document came: `same` says whether it did not.
+    /// nothing if that document came: `same` says whether it did not. Nor if
+    /// the page crashed, which leaves it free to load another.
     pub fn hold_stuck(&self, session: &str, same: impl Fn() -> bool) {
         // The reader counts a new document before it takes this lock.
         if let Some(calls) = lock(&self.pending).as_mut()
+            && !calls.crashed.contains(session)
             && same()
         {
             calls.stuck.insert(session.to_owned());
@@ -851,8 +853,8 @@ fn spawn_with_pipes(
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
     let (r, w) = (commands.as_raw_fd(), replies.as_raw_fd());
-    // SAFETY: only async-signal-safe calls (fcntl, dup2) between fork and
-    // exec. Duplicating above 10 first keeps dup2 correct even when a
+    // SAFETY: only async-signal-safe calls (fcntl, dup2, the system calls of
+    // `skip_core_dumps`) between fork and exec. Duplicating above 10 first keeps dup2 correct even when a
     // source fd is already 3 or 4; dup2 clears close-on-exec on 3 and 4.
     unsafe {
         cmd.pre_exec(move || {
@@ -861,10 +863,34 @@ fn spawn_with_pipes(
             if r2 < 0 || w2 < 0 || libc::dup2(r2, 3) < 0 || libc::dup2(w2, 4) < 0 {
                 return Err(io::Error::last_os_error());
             }
+            #[cfg(target_os = "linux")]
+            skip_core_dumps();
             Ok(())
         });
     }
     cmd.spawn()
+}
+
+/// Has the kernel write no core dump of this process and its children. A
+/// crashed renderer is gone only once its dump is written, and Chromium
+/// reports the crash only then: on Ubuntu, whose dumps go through
+/// systemd-coredump and apport, that took over 25 s (#687). A limit of 1 is
+/// the one that also stops a dump handed to a program; 0 does not. The dump
+/// would hold what the page did, too.
+#[cfg(target_os = "linux")]
+fn skip_core_dumps() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both only read or write `limit`. Without them a crash is
+    // reported late, no more.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_CORE, &raw mut limit) == 0 {
+            limit.rlim_cur = limit.rlim_max.min(1);
+            libc::setrlimit(libc::RLIMIT_CORE, &raw const limit);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2404,6 +2430,10 @@ mod tests {
         let mut waits = Box::pin(cdp.call(Some("S1"), "Page.getFrameTree", json!({})));
         assert!(futures_poll(&mut waits).is_none());
         cdp.hold_stuck("S1", || false);
+        fail_crashed(&cdp.pending, "S2");
+        cdp.hold_stuck("S2", || true);
+        let mut loads = Box::pin(cdp.call(Some("S2"), "Page.navigate", json!({})));
+        assert!(futures_poll(&mut loads).is_none(), "a crashed page loads");
         assert!(futures_poll(&mut waits).is_none());
         cdp.hold_stuck("S1", || true);
         assert!(waits.await.unwrap_err().stuck);
