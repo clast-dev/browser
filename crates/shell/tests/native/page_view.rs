@@ -386,14 +386,19 @@ impl Clipboard {
         self.last_write = self.board.changeCount();
     }
 
-    /// The text the app under test copied, which goes like the test's own.
-    fn copied(&mut self) -> Option<String> {
-        self.last_write = self.board.changeCount();
+    /// The code text the app under test copied, which goes like the test's
+    /// own; the person's copy meanwhile stays.
+    fn copied_code(&mut self) -> Option<String> {
+        let count = self.board.changeCount();
         // SAFETY: as in `write`.
         let text = self
             .board
-            .stringForType(unsafe { NSPasteboardTypeString })?;
-        Some(text.to_string())
+            .stringForType(unsafe { NSPasteboardTypeString })?
+            .to_string();
+        text.starts_with("/clast-browser claim ").then(|| {
+            self.last_write = count;
+            text
+        })
     }
 }
 
@@ -1745,10 +1750,7 @@ async fn a_new_agent_gets_the_tabs_notes_with_the_code(
     clipboard.write("");
     let items = type_into_next_menu(&native, &[("c", 8)], "Copy for Agent");
     recording_clip::click_button(cx, window, &chrome, "More ways to send notes").await;
-    let text = wait_for(cx, "the copied code", |_| {
-        clipboard.copied().filter(|text| !text.is_empty())
-    })
-    .await;
+    let text = wait_for(cx, "the copied code", |_| clipboard.copied_code()).await;
     drop(clipboard);
     // The note history test left drafts too.
     assert_eq!(items.take(), ["Send 3 from this tab", "Copy for Agent"]);

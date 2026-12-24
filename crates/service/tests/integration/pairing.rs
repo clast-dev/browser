@@ -1957,6 +1957,102 @@ async fn a_shared_tab_shows_its_agent_until_sharing_stops() {
     assert_eq!(marked(&mut window).await, (tab.0.clone(), None));
 }
 
+/// A window reads from the mark that the tab grant's agent works in a tab the
+/// shared one opened (#567).
+#[tokio::test]
+async fn a_tab_the_shared_one_opened_shows_the_agent_once_it_acts_there() {
+    let env = start().await;
+    let (grant, mut host, mut calls, send, tab) = hosted_tab(&env).await;
+    let shared = host.browser().share_tab(&tab).await.unwrap();
+    let mut agent = Client::claim_tab(&env.socket, &shared.code).await.unwrap();
+    let mut window = env
+        .client(&grant.host_token)
+        .await
+        .subscribe()
+        .await
+        .unwrap();
+    let child = Tab("fixture-child".into());
+    let opened = HostEvent::Opened {
+        opener: Some(tab.0.clone()),
+    };
+    send.event(&child.0, opened).await.unwrap();
+    let going = child.clone();
+    let running = tokio::spawn(async move {
+        agent.navigate(&going, "http://fixture.test/next").await?;
+        Ok::<_, clast_browser_sdk::Error>(agent)
+    });
+    let call = calls.next_call().await.unwrap().unwrap();
+    assert!(matches!(call.call, HostOp::Navigate { .. }));
+    send.reply(call.id, 1, Ok(HostResult::Done)).await.unwrap();
+    let _agent = running.await.unwrap().unwrap();
+    let grants = host.browser().grants(None).await.unwrap();
+    assert_eq!(
+        marked(&mut window).await,
+        (child.0.clone(), Some(grants[0].grant.clone()))
+    );
+}
+
+/// A refused claim on another tab tells nothing of it, not even its
+/// incarnation.
+#[tokio::test]
+async fn a_refused_note_claim_names_nothing_of_the_other_tab() {
+    use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, ServerMessage};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let env = start().await;
+    let (grant, mut host, _calls, send, tab) = hosted_tab(&env).await;
+    let mut events = env.client(&grant.token).await.subscribe().await.unwrap();
+    let opened = HostEvent::Opened { opener: None };
+    send.event("fixture-other", opened).await.unwrap();
+    assert!(matches!(next(&mut events).await, Event::TabOpened { .. }));
+    let shared = host.browser().share_tab(&tab).await.unwrap();
+    let token = claim_token(&env, &shared.code).await;
+
+    let socket = clast_browser_os::local::Stream::connect(&env.socket)
+        .await
+        .unwrap();
+    let (read, mut write) = socket.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let request = |id, op| ClientMessage::Request {
+        id,
+        action: None,
+        op,
+    };
+    let claim = Op::NoteClaim {
+        tab: "fixture-other".into(),
+    };
+    let holder = "Fixture".into();
+    for message in [
+        ClientMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            token,
+        },
+        request(1, Op::NoteClaims { holder }),
+        request(2, claim),
+    ] {
+        let mut line = serde_json::to_vec(&message).unwrap();
+        line.push(b'\n');
+        write.write_all(&line).await.unwrap();
+    }
+    let refused = loop {
+        let line = lines.next_line().await.unwrap().unwrap();
+        if let ServerMessage::Response {
+            id: 2,
+            result,
+            identity,
+            close_reason,
+            ..
+        } = serde_json::from_str(&line).unwrap()
+        {
+            break (result, identity, close_reason);
+        }
+    };
+    assert!(
+        matches!(&refused, (Outcome::Err(e), None, None) if e.code == ErrorCode::Forbidden),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test]
 async fn page_script_is_forbidden_to_a_shared_tab_grant() {
     let env = start().await;

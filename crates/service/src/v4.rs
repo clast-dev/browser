@@ -229,7 +229,11 @@ impl<'a> Connection<'a> {
                         conn: scope,
                     };
                     output.reliable(response(id, Outcome::Ok(Reply::Done), identity)?)?;
-                    self.start(id, Kind::Claims(scope), claims.run(id, events, output));
+                    self.start(
+                        id,
+                        Kind::Claims(scope),
+                        claims.run(id, grant.event_view(), events, output),
+                    );
                 } else {
                     let host = *access == Access::Host;
                     let listening = host.then(|| w.pairing.host_subscribed(self.announce));
@@ -487,6 +491,7 @@ impl ClaimScope<'_> {
     async fn run<C>(
         self,
         id: u64,
+        view: EventView<'_>,
         mut events: broadcast::Receiver<Recorded>,
         output: &Output,
     ) -> io::Result<Finished<C>> {
@@ -496,7 +501,7 @@ impl ClaimScope<'_> {
                 Err(broadcast::error::RecvError::Closed) => return Ok(Finished::End(None)),
                 Err(broadcast::error::RecvError::Lagged(_)) => return Err(overloaded()),
             };
-            for event in claim_events(&self.events.claims, self.conn, record) {
+            for event in claim_events(&self.events.claims, self.conn, &view, record) {
                 output.reliable(event_packet(id, event)?)?;
             }
         }
@@ -805,6 +810,24 @@ fn overloaded() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_grants_claims_report_loss_without_a_count() {
+        let tabs = Mutex::new(tab_lifecycle::Tabs::default());
+        let share = lock(&tabs).share_scope("shared");
+        let notes = Mutex::default();
+        let heard = |tab| {
+            let view = EventView { host: false, tab };
+            claim_events(&Default::default(), 1, &view, Recorded::lagged(3))
+        };
+        let scope = TabScope {
+            share: &share,
+            tabs: &tabs,
+            notes: &notes,
+        };
+        assert_eq!(heard(Some(scope)), [Event::Lagged { missed: None }]);
+        assert_eq!(heard(None), [Event::Lagged { missed: Some(3) }]);
+    }
 
     #[tokio::test]
     async fn a_lagging_tab_subscription_reports_loss_without_a_count() {

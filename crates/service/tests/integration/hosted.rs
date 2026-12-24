@@ -1166,15 +1166,16 @@ async fn a_code_nobody_claims_leaves_its_notes_drafts() {
 
     env.service.set_share_code_ttl(Duration::ZERO);
     let expired = host.browser().share_tab_with_notes(&tab).await.unwrap();
+    let refused = Client::claim_tab(&env.socket, &expired.code).await;
+    assert_eq!(refused.err().unwrap().code(), Some(ErrorCode::InvalidCode));
+    assert_eq!(statuses(&mut host).await, private);
     env.service.set_share_code_ttl(Duration::from_secs(600));
     let replaced = host.browser().share_tab_with_notes(&tab).await.unwrap();
     // The tab menu's Copy for Agent hands over no notes.
     let plain = host.browser().share_tab(&tab).await.unwrap();
     assert_eq!(plain.notes, 0);
-    for code in [&expired.code, &replaced.code] {
-        let refused = Client::claim_tab(&env.socket, code).await;
-        assert_eq!(refused.err().unwrap().code(), Some(ErrorCode::InvalidCode));
-    }
+    let refused = Client::claim_tab(&env.socket, &replaced.code).await;
+    assert_eq!(refused.err().unwrap().code(), Some(ErrorCode::InvalidCode));
     assert_eq!(statuses(&mut host).await, private);
 
     let mut agent = Client::claim_tab(&env.socket, &plain.code).await.unwrap();

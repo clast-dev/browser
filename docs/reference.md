@@ -3377,8 +3377,8 @@ the grant instead of a connection.
 
 With `notes: true`, `share_tab` also names the person's drafts on the tab,
 and the reply counts them in `notes` (SDK: `share_tab_with_notes`). They stay
-private until an agent claims the code: the claim then sends them, as
-`note_send` does. Drafts written after the code was made stay private, and so
+private until an agent claims the code: the claim then sends them with the
+text they have by then, as `note_send` does. Drafts written after the code was made stay private, and so
 do all of them when the code expires, is replaced or is cancelled. The Notes
 panel's **Copy for Agent** asks for this; the tab menu's does not.
 
@@ -3400,7 +3400,9 @@ The grant reaches the shared tab and tabs opened from it after you copy it,
 including further descendants of those tabs. The tab keeps the person's
 sign-ins. An agent can visit another site in the tab and act there as the
 person if they are signed in.
-The host and owner see the shared tab in the grant listing, and the host
+The host and owner see the shared tab in the grant listing, where `connected`
+says that an agent has a connection open now. It covers grants only, not an
+agent that uses the workspace token. The host
 gets `tab_agent` with the grant when the code is claimed and without it when
 sharing stops. The Mac app's tab menu reads the listing to offer **Copy for
 Agent** or **Stop Sharing**. The journal

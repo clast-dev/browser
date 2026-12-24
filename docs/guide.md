@@ -138,8 +138,9 @@ console and **Evidence done** in the tab.
   menu shows **Stop Sharing**, which cuts it off at once; closing the tab or quitting the app ends it too.
   To hand over your notes on the tab as well, choose **Copy for Agent** in
   the Notes panel: from the arrow beside **Send**, or on the button itself
-  while no agent is connected. The agent gets the notes with its claim. Until
-  then they stay private, also when nobody claims the code.
+  while no agent that joined or claimed a tab is connected. The agent gets
+  those notes with its claim, as they read then. Until then they stay
+  private, also when nobody claims the code.
   [An agent in a shared tab](reference.md#an-agent-in-a-shared-tab)
 - **Its own space** gives a project separate WebKit tabs and site storage on
   macOS 14 or later. Pick it in the join prompt when you want a project to

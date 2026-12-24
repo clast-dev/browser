@@ -28,7 +28,9 @@ code, the person chose **Copy for Agent** for one of their tabs.
 1. Call `claim_shared_tab` with the code. It replaces this session's
    workspace with that one tab and asks nothing more. Keep the tab id it
    returns. The answer also holds the notes the person left there: work on
-   them as in [Handle a note](#handle-a-note).
+   them as in [Handle a note](#handle-a-note). For later ones, call `claim`
+   on the tab, and `notes` before you end a turn. Do not run `notes watch`
+   here: the command line does not have this session's token.
 2. Call `snapshot` on that tab and report what it shows. Do not `open` a new
    tab: the grant reaches the shared tab and tabs it opens, no others.
 3. The tab keeps the person's sign-ins. Act there only as the user asked.

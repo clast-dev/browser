@@ -2129,6 +2129,7 @@ impl Service {
             &mut WriteHalf,
         ),
     ) -> std::io::Result<()> {
+        let view = grant.event_view();
         // The event the last turn waited for, not handled yet.
         let mut received: Option<Recorded> = None;
         loop {
@@ -2208,7 +2209,13 @@ impl Service {
                             .into(),
                     }),
                 };
-                let (identity, close_reason) = self.reply_identity(w, tab, &mut result);
+                // As in `respond`, a refusal tells nothing of the tab it names.
+                let (identity, close_reason) = if outside {
+                    (None, None)
+                } else {
+                    let (identity, reason) = self.reply_identity(w, tab, &mut result);
+                    (Some(identity), reason)
+                };
                 let result = match result {
                     Ok(reply) => Outcome::Ok(reply),
                     Err(body) => Outcome::Err(body),
@@ -2217,7 +2224,7 @@ impl Service {
                     id,
                     result,
                     notice: None,
-                    identity: Some(identity),
+                    identity,
                     close_reason,
                 };
                 if !send_watching(write, reader, ahead, &response).await? {
@@ -2240,7 +2247,7 @@ impl Service {
                     Err(broadcast::error::TryRecvError::Empty) => break,
                     Err(broadcast::error::TryRecvError::Closed) => return Ok(()),
                 };
-                for event in claim_events(&w.events.claims, conn, record) {
+                for event in claim_events(&w.events.claims, conn, &view, record) {
                     if !send_watching(write, reader, ahead, &ServerMessage::Event { event }).await?
                     {
                         return Ok(());
@@ -4031,7 +4038,7 @@ impl Service {
         let steps = receipts::acting_steps(&op);
         // The tab a joined agent's call acts in, and its grant.
         let acts = match access {
-            Access::Paired(grant) if receipts::takes_action(&op) => {
+            Access::Paired(grant) | Access::Tab { grant, .. } if receipts::takes_action(&op) => {
                 tab_of(&mut op).map(|tab| (client_tab(tab.clone(), epoch), grant))
             }
             _ => None,
@@ -8620,10 +8627,11 @@ impl EventView<'_> {
 fn claim_events(
     claims: &claims::Claims,
     conn: u64,
+    view: &EventView,
     Recorded { event, exit }: Recorded,
 ) -> Vec<Event> {
     let closed = |tabs: Vec<String>| tabs.into_iter().map(|tab| Event::TabClosed { tab });
-    match event {
+    let heard = match event {
         Event::NoteChanged {
             tab: Some(ref tab), ..
         } if claims.holds(conn, tab) => vec![event],
@@ -8635,7 +8643,8 @@ fn claim_events(
             .chain(closed(claims.take_all(conn)))
             .collect(),
         _ => Vec::new(),
-    }
+    };
+    heard.into_iter().filter_map(|e| view.filter(e)).collect()
 }
 
 fn agent_called<C>(grant: &Grant<C>) {

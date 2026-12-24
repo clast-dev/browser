@@ -893,9 +893,15 @@ pub const AGENT_CURSOR_PRESETS_FILE: &str = "agent-cursor-presets.json";
 
 /// What Copy for Agent puts on the clipboard (#565): the slash command for
 /// agents that have it, and one sentence for those that do not.
-pub fn share_text(code: &str) -> String {
+/// `notes` asks to read the notes the claim returns, too.
+pub fn share_text(code: &str, notes: bool) -> String {
+    let ask = if notes {
+        "The answer holds my notes on the tab: work on each, then reply to it.\n"
+    } else {
+        ""
+    };
     format!(
-        "/clast-browser claim {code}\nUse Clast Browser to claim the tab with this code: {code}\n"
+        "/clast-browser claim {code}\nUse Clast Browser to claim the tab with this code: {code}\n{ask}"
     )
 }
 
@@ -1280,7 +1286,7 @@ mod tests {
 
     #[test]
     fn copy_for_agent_text_names_the_command_and_the_code_once_per_line() {
-        let text = share_text("c0de");
+        let text = share_text("c0de", false);
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines[0], "/clast-browser claim c0de");
         assert!(lines[1].starts_with("Use Clast Browser to claim the tab"));
@@ -1289,6 +1295,10 @@ mod tests {
             "agents without the command get the code too"
         );
         assert_eq!(lines.len(), 2);
+        let with_notes = share_text("c0de", true);
+        let asks = with_notes.strip_prefix(&text).expect("the same start");
+        assert!(asks.contains("my notes on the tab"), "{asks}");
+        assert!(asks.contains("reply"), "{asks}");
     }
 
     #[test]
