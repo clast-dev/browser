@@ -560,7 +560,7 @@ impl Pairing {
         if st.share_host.is_none() {
             return Err(body(
                 ErrorCode::Forbidden,
-                "tab sharing requires a live WebKit host",
+                "tab sharing requires a live app host",
             ));
         }
         let tab = scope.root.as_str();

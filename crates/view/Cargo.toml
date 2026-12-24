@@ -15,12 +15,12 @@ clast-browser-sdk.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+base64.workspace = true
 clast-browser-engine.workspace = true
 clast-browser-engine-chromium.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-base64.workspace = true
 block2.workspace = true
 clast-browser-cursor.workspace = true
 clast-browser-engine-webkit.workspace = true

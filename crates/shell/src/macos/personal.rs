@@ -1,6 +1,11 @@
-//! Personal tabs never receive a workspace token. Only this window has
-//! the sender for its Chromium process and the input channel for its view.
+//! The service reaches a personal tab only while the person shares it
+//! ([`share`]). Only this window has the sender for its Chromium process and
+//! the input channel for its view.
+pub(super) mod share;
+
+use self::share::{Access, Command as ShareCommand, Relays, ShareReply, Shared};
 use super::*;
+use crate::{PERSONAL_COPIED, share_text};
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_view::personal::{EngineError, Personal, PersonalContext, TabId, TabInfo};
 
@@ -16,6 +21,7 @@ pub(super) enum Request {
     Show(WatchStart),
     Navigate(Action),
     Close(Tab),
+    Share(Tab, ShareCommand),
 }
 
 pub(super) enum Reply {
@@ -27,16 +33,21 @@ pub(super) enum Reply {
     Closed(Tab),
     Failed(String),
     Exited,
+    Share(Tab, ShareReply),
+    /// What to say of a dialog the shown tab's agent has yet to answer.
+    DialogWaits(Arc<FrameSlot>, Option<String>),
 }
 
 pub(super) fn start(
     dir: Option<PathBuf>,
+    service: Option<Endpoint>,
     updates: mpsc::Sender<Update>,
 ) -> (mpsc::Sender<Request>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel(32);
     let task = tokio::spawn(async move {
         let mut runtime = dir.map(Personal::new);
         let mut stream: Option<(Tab, Stream)> = None;
+        let mut relays = Relays::new(service, updates.clone());
         let mut loads = std::collections::HashMap::<String, tokio::task::JoinHandle<()>>::new();
         loop {
             let Some(browser) = runtime.as_mut() else {
@@ -53,22 +64,14 @@ pub(super) fn start(
             let request = tokio::select! {
                 request = rx.recv() => {
                     let Some(request) = request else { break };
-                    request
+                    Some(request)
                 }
-                () = browser.pages_changed() => {
-                    match browser.sync_pages().await {
-                        Ok((opened,closed)) => {
-                            for id in opened {
-                                let isolated = browser.is_isolated(&id);
-                                let _ = updates.send(Update::Personal(Reply::Popup(Tab(id.0), isolated))).await;
-                            }
-                            for id in closed {
-                                if let Some(task) = loads.remove(&id.0) { task.abort(); }
-                                if stream.as_ref().is_some_and(|(active,_)| active.0 == id.0) { stream = None; }
-                                let _ = updates.send(Update::Personal(Reply::Closed(Tab(id.0)))).await;
-                            }
-                        }
-                        Err(error) => { let _ = updates.send(Update::Personal(Reply::Failed(error))).await; }
+                () = browser.pages_changed() => if browser.exited() {
+                    None
+                } else {
+                    let closed = sync(browser, &mut loads, &updates).await;
+                    if stream.as_ref().is_some_and(|(shown, _)| closed.contains(shown)) {
+                        stream = None;
                     }
                     continue;
                 }
@@ -78,15 +81,17 @@ pub(super) fn start(
                 for (_, task) in loads.drain() {
                     task.abort();
                 }
+                relays.end().await;
                 browser.shutdown().await;
                 let _ = updates.send(Update::Personal(Reply::Exited)).await;
                 if !matches!(
                     request,
-                    Request::Open | Request::OpenUrl(_) | Request::Isolated(_)
+                    Some(Request::Open | Request::OpenUrl(_) | Request::Isolated(_))
                 ) {
                     continue;
                 }
             }
+            let Some(request) = request else { continue };
             let result = match request {
                 Request::Isolated(url) => browser
                     .open_isolated()
@@ -125,6 +130,25 @@ pub(super) fn start(
                     }
                     continue;
                 }
+                Request::Share(tab, command) => {
+                    // A tab its page opened before the code is known then.
+                    if matches!(command, ShareCommand::Copy) {
+                        let closed = sync(browser, &mut loads, &updates).await;
+                        if stream
+                            .as_ref()
+                            .is_some_and(|(shown, _)| closed.contains(shown))
+                        {
+                            stream = None;
+                        }
+                    }
+                    let id = TabId(tab.0.clone());
+                    if let Some(context) = browser.context_for(&id)
+                        && !browser.is_isolated(&id)
+                    {
+                        relays.run(tab, command, context);
+                    }
+                    continue;
+                }
                 Request::Navigate(action) => {
                     let tab = match &action {
                         Action::Submit(tab, _)
@@ -154,11 +178,42 @@ pub(super) fn start(
         for task in loads.into_values() {
             task.abort();
         }
+        relays.end().await;
         if let Some(browser) = runtime.as_mut() {
             browser.shutdown().await;
         }
     });
     (tx, task)
+}
+
+/// Reads which tabs pages opened and closed, tells the window, and answers
+/// the closed ones.
+async fn sync(
+    browser: &mut Personal,
+    loads: &mut std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
+    updates: &mpsc::Sender<Update>,
+) -> Vec<Tab> {
+    let (opened, closed) = match browser.sync_pages().await {
+        Ok(changed) => changed,
+        Err(error) => {
+            let _ = updates.send(Update::Personal(Reply::Failed(error))).await;
+            return Vec::new();
+        }
+    };
+    for id in opened {
+        let isolated = browser.is_isolated(&id);
+        let popup = Reply::Popup(Tab(id.0), isolated);
+        let _ = updates.send(Update::Personal(popup)).await;
+    }
+    let closed: Vec<Tab> = closed.into_iter().map(|id| Tab(id.0)).collect();
+    for tab in &closed {
+        if let Some(task) = loads.remove(&tab.0) {
+            task.abort();
+        }
+        let gone = Reply::Closed(tab.clone());
+        let _ = updates.send(Update::Personal(gone)).await;
+    }
+    closed
 }
 
 // Loads may wait on the network. The window must still be able to switch
@@ -211,6 +266,12 @@ pub(super) struct Ui {
     pub(super) tabs: Vec<Page>,
     pub(super) address: Entity<InputState>,
     pub(super) opening: bool,
+    /// What agents reach, by the tab the person shared.
+    shares: std::collections::HashMap<Tab, Shared>,
+    /// The workspaces of the shares, which are no sessions to list.
+    pub(super) workspaces: std::collections::HashSet<String>,
+    /// The tab the paste notice is about.
+    pub(super) share_notice: Option<Tab>,
     _events: gpui::Subscription,
 }
 
@@ -258,8 +319,28 @@ impl Ui {
             tabs: vec![],
             address,
             opening: false,
+            shares: Default::default(),
+            workspaces: Default::default(),
+            share_notice: None,
             _events: events,
         }
+    }
+
+    /// Whether an agent claimed the code of `tab`.
+    fn shares(&self, tab: &Tab) -> bool {
+        self.shares.get(tab).is_some_and(|shared| shared.claimed)
+    }
+
+    /// The shared tab whose agent has `tab` too.
+    fn owner(&self, tab: &Tab) -> Option<Tab> {
+        let mut claimed = self.shares.iter().filter(|(_, shared)| shared.claimed);
+        let owner = claimed.find(|(_, shared)| shared.pages.contains_key(tab));
+        owner.map(|(owner, _)| owner.clone())
+    }
+
+    /// What an agent has of `tab`, shared itself or opened by a shared one.
+    pub(super) fn access(&self, tab: &Tab) -> Option<&Access> {
+        self.shares.get(&self.owner(tab)?)?.pages.get(tab)
     }
 }
 
@@ -495,6 +576,16 @@ impl Shell {
                 self.personal.opening = false;
                 self.error = Some(format!("Chromium: {error}"));
             }
+            Reply::Share(tab, reply) => self.personal_share(tab, reply, cx),
+            Reply::DialogWaits(slot, message) => {
+                let shown = self
+                    .watching
+                    .as_mut()
+                    .filter(|w| Arc::ptr_eq(&w.slot, &slot));
+                if let Some(watch) = shown {
+                    watch.waiting = message;
+                }
+            }
             Reply::Exited => {
                 self.personal.tabs.retain(|p| p.webkit.is_some());
                 if self
@@ -507,6 +598,84 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+
+    fn personal_share(&mut self, tab: Tab, reply: ShareReply, cx: &mut Context<Self>) {
+        match reply {
+            ShareReply::Workspace(id) => {
+                self.personal.workspaces.insert(id);
+            }
+            // A tab that closed meanwhile took its code along.
+            ShareReply::Copied { .. } if !self.personal.tabs.iter().any(|p| p.tab == tab) => {}
+            ShareReply::Copied { code } => {
+                self.copy_code(&share_text(&code, false), PERSONAL_COPIED.into());
+                self.personal.share_notice = Some(tab);
+            }
+            ShareReply::State(shared) => {
+                let claimed = shared.claimed && !self.personal.shares(&tab);
+                self.personal.shares.insert(tab.clone(), shared);
+                if claimed && self.personal.share_notice.as_ref() == Some(&tab) {
+                    self.drop_share_notice(None);
+                }
+            }
+            ShareReply::Failed(message) => self.error = Some(message),
+            ShareReply::Ended => {
+                self.personal.shares.remove(&tab);
+                if self.personal.share_notice.as_ref() == Some(&tab) {
+                    self.drop_share_notice(None);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// The menu of a personal tab's row: who has it, and Copy for Agent.
+    pub(super) fn show_personal_menu(
+        &mut self,
+        tab: Tab,
+        at: gpui::Point<gpui::Pixels>,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let access = self.personal.access(&tab);
+        let held = access.is_some_and(|access| access.held);
+        let shared = self.personal.shares(&tab);
+        // One that a shared tab's page opened ends with the share it is in.
+        let owner = self.personal.owner(&tab);
+        // An isolated session promises that no agent reaches it.
+        let shareable = (self.personal.tabs.iter())
+            .any(|p| p.tab == tab && !p.isolated && p.webkit.is_none())
+            && self.can_act();
+        if !shared && !shareable && access.is_none() {
+            return;
+        }
+        let hold = if held { "Hand back" } else { "Take control" };
+        let share = if shared {
+            "Stop Sharing"
+        } else {
+            "Copy for Agent"
+        };
+        let mut items = vec![
+            (hold.to_owned(), access.is_some()),
+            (share.to_owned(), shared || shareable),
+        ];
+        if owner.is_some() && !shared {
+            items.push(("Stop Sharing".to_owned(), true));
+        }
+        let corner = popup::Corner::TopLeft;
+        self.show_menu(items, at, corner, window, cx, move |shell, index, cx| {
+            // Neither may have changed while the menu was open.
+            if shell.personal.shares(&tab) != shared || shell.personal.owner(&tab) != owner {
+                return;
+            }
+            let (tab, command) = match (index, owner.clone()) {
+                (0, _) => (tab.clone(), ShareCommand::Hold(!held)),
+                (1, _) if !shared => (tab.clone(), ShareCommand::Copy),
+                (_, Some(owner)) => (owner, ShareCommand::Stop),
+                (_, None) => return,
+            };
+            shell.send_personal(Request::Share(tab, command), cx);
+        });
     }
 
     pub(super) fn personal_page(
@@ -556,7 +725,7 @@ mod tests {
     #[tokio::test]
     async fn isolated_open_reports_an_unavailable_browser_and_a_failed_load() {
         let (updates, mut rx) = mpsc::channel(8);
-        let (tx, _task) = start(None, updates);
+        let (tx, _task) = start(None, None, updates);
         tx.send(Request::Isolated("https://example.org/".into()))
             .await
             .unwrap();
@@ -567,7 +736,7 @@ mod tests {
 
         let state = tempfile::tempdir().unwrap();
         let (updates, mut rx) = mpsc::channel(8);
-        let (tx, _task) = start(Some(state.path().to_owned()), updates);
+        let (tx, _task) = start(Some(state.path().to_owned()), None, updates);
         tx.send(Request::Open).await.unwrap();
         let Some(Update::Personal(Reply::Opened(original))) = rx.recv().await else {
             panic!("original")
@@ -598,7 +767,7 @@ mod tests {
         let profile = state.path().join("personal-chromium");
         std::fs::write(&profile, b"existing data").unwrap();
         let (updates, mut rx) = mpsc::channel(8);
-        let (tx, _task) = start(Some(state.path().to_owned()), updates);
+        let (tx, _task) = start(Some(state.path().to_owned()), None, updates);
         tx.send(Request::Open).await.unwrap();
         assert!(matches!(
             rx.recv().await,
@@ -621,7 +790,7 @@ mod tests {
     async fn a_stalled_navigation_does_not_block_another_tab() {
         let state = tempfile::tempdir().unwrap();
         let (updates, mut rx) = mpsc::channel(32);
-        let (tx, task) = start(Some(state.path().to_owned()), updates);
+        let (tx, task) = start(Some(state.path().to_owned()), None, updates);
         tx.send(Request::Open).await.unwrap();
         let Some(Update::Personal(Reply::Opened(tab))) = rx.recv().await else {
             panic!("open failed")
@@ -662,7 +831,7 @@ mod tests {
         use clast_browser_sdk::DriveInput;
         let state = tempfile::tempdir().unwrap();
         let (updates, mut rx) = mpsc::channel(32);
-        let (tx, task) = start(Some(state.path().to_owned()), updates);
+        let (tx, task) = start(Some(state.path().to_owned()), None, updates);
         tx.send(Request::Open).await.unwrap();
         let Some(Update::Personal(Reply::Opened(parent))) = rx.recv().await else {
             panic!("open failed")
@@ -745,7 +914,7 @@ mod tests {
         std::fs::write(&page, "<base href='https://wiki.example/a/'><link rel='icon search' type='application/opensearchdescription+xml' href='../o.xml'>").unwrap();
         let url = url::Url::from_file_path(&page).unwrap();
         let (updates, mut rx) = mpsc::channel(32);
-        let (tx, _task) = start(Some(state.path().to_owned()), updates);
+        let (tx, _task) = start(Some(state.path().to_owned()), None, updates);
         tx.send(Request::Open).await.unwrap();
         let Some(Update::Personal(Reply::Opened(tab))) = rx.recv().await else {
             panic!("open failed")
@@ -778,7 +947,7 @@ mod tests {
         use clast_browser_sdk::DriveInput;
         let state = tempfile::tempdir().unwrap();
         let (updates, mut rx) = mpsc::channel(32);
-        let (tx, _task) = start(Some(state.path().to_owned()), updates);
+        let (tx, _task) = start(Some(state.path().to_owned()), None, updates);
         tx.send(Request::Open).await.unwrap();
         let Some(Update::Personal(Reply::Opened(tab))) = rx.recv().await else {
             panic!("open failed")
@@ -916,6 +1085,71 @@ mod tests {
                 assert_eq!(shell.address_text(cx).as_ref(), "https://final.test/");
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_strip_says_who_has_the_personal_tab_it_is_above(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let shown = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(8);
+            shell.personal.requests = Some(requests);
+            let [tab, popup, other] = ["t1", "t2", "t3"].map(|id| Tab(id.into()));
+            shell.frame.opened(tab.clone());
+            shell.personal.tabs.push(Page::new(tab.clone()));
+            shell.select_personal(tab.clone(), window, cx);
+            let banner = shell.strip().expect("a personal page has a strip");
+            let code = "ab12".to_owned();
+            let copied = Reply::Share(tab.clone(), ShareReply::Copied { code });
+            shell.personal_reply(copied, window, cx);
+            // The strip is there anyway; a bar would take the page's height.
+            assert_eq!(shell.notice_bar(), None);
+            assert_eq!(shell.strip(), shell.notice.clone());
+            assert_ne!(shell.strip(), Some(banner.clone()));
+
+            // On a page of the window's own there is no strip to say it in.
+            shell.send(Action::Select(tab.clone()), cx);
+            assert!(shell.personal_tab().is_none());
+            assert_eq!(shell.notice_bar(), shell.notice.clone());
+
+            // Another personal page says nothing of that tab, in either.
+            shell.personal.tabs.push(Page::new(other.clone()));
+            shell.select_personal(other.clone(), window, cx);
+            assert_eq!(shell.strip().as_ref(), Some(&banner));
+            assert_eq!(shell.notice_bar(), None);
+
+            // Once an agent has the tab, the strip says so for as long.
+            let state = |held| {
+                let access = Access { held, agent: None };
+                let pages = [tab.clone(), popup.clone()].map(|tab| (tab, access.clone()));
+                let shared = Shared {
+                    claimed: true,
+                    pages: pages.into(),
+                };
+                Reply::Share(tab.clone(), ShareReply::State(shared))
+            };
+            shell.personal_reply(state(false), window, cx);
+            assert_eq!(shell.notice, None);
+            assert_eq!(shell.strip().as_ref(), Some(&banner));
+            shell.personal.tabs.push(Page::new(popup.clone()));
+            for reached in [&popup, &tab] {
+                shell.select_personal(reached.clone(), window, cx);
+                assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_SHARED));
+                assert_eq!(shell.personal.owner(reached).as_ref(), Some(&tab));
+            }
+            shell.personal_reply(state(true), window, cx);
+            assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_HELD));
+            let ended = Reply::Share(tab, ShareReply::Ended);
+            shell.personal_reply(ended, window, cx);
+            assert_eq!(shell.strip(), Some(banner));
+            assert_eq!(shell.notice_bar(), None);
+        });
+        shown.unwrap();
     }
 
     #[gpui::test]

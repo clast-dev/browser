@@ -493,6 +493,33 @@ impl<W> Grant<W> {
     }
 }
 
+/// What a new workspace is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Agents,
+    /// [`Op::CreatePrivateWorkspace`].
+    PrivateTest,
+    /// [`Op::CreateLentWorkspace`].
+    Lent,
+}
+
+/// Ends a lent workspace with its host's connection.
+struct Lent {
+    service: std::sync::Weak<Service>,
+    ws: std::sync::Weak<WorkspaceEntry<Ctx<DynContext>>>,
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let (Some(service), Some(ws)) = (self.service.upgrade(), self.ws.upgrade()) else {
+            return;
+        };
+        // Also ends the grace of one that was ending.
+        service.end_after(&ws, Duration::ZERO);
+        tokio::spawn(async move { service.close_session(&ws).await });
+    }
+}
+
 struct ShareHost<'a> {
     service: &'a Service,
     pairing: Arc<pairing::Pairing>,
@@ -679,6 +706,8 @@ struct WorkspaceEntry<C> {
     show_revealed_passwords: bool,
     /// A private test workspace (#610): nothing in it reaches the person.
     private_test: bool,
+    /// Its tabs are the hosting app's own ([`Op::CreateLentWorkspace`]).
+    lent: bool,
     /// Whether it may hold a part of a test sign-in (#619), so it can only
     /// end. Written for as long as a restore runs; read by the operations
     /// that could meet one in a workspace without tabs.
@@ -2636,7 +2665,8 @@ impl Service {
             let e = "this workspace already has a live host";
             return reject(&mut write, ErrorCode::HostTaken, e).await;
         };
-        let _sharing = (engine == "webkit").then(|| {
+        // The engines of an app's own tabs. The service hosts Firefox itself.
+        let _sharing = matches!(engine, "webkit" | "chromium").then(|| {
             let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
             let ended = ws.pairing.tab_share_host(id);
             if !ended.is_empty() {
@@ -2650,6 +2680,10 @@ impl Service {
                 events: ws.events.clone(),
                 id,
             }
+        });
+        let _lent = ws.lent.then(|| Lent {
+            service: self.me.clone(),
+            ws: Arc::downgrade(&ws),
         });
         let tabs = ws.tabs.clone();
         let events = ws.events.clone();
@@ -3366,7 +3400,7 @@ impl Service {
                     provenance,
                     session_key,
                     show_revealed_passwords.unwrap_or_default(),
-                    false,
+                    Purpose::Agents,
                     wait_ms,
                 );
                 return (created.await, None);
@@ -3384,10 +3418,20 @@ impl Service {
                     Some(Provenance::McpAuto),
                     session_key,
                     false,
-                    true,
+                    Purpose::PrivateTest,
                     wait_ms,
                 );
                 return (created.await, None);
+            }
+            (Grant::Owner, Op::CreateLentWorkspace {}) => {
+                let engine = Some(WorkspaceEngine::Hosted);
+                let created =
+                    self.create_keyed_workspace(engine, None, None, false, Purpose::Lent, None);
+                let created = created.await;
+                if let Ok(Reply::Workspace { workspace, .. }) = &created {
+                    self.expect_host(workspace.clone());
+                }
+                return (created, None);
             }
             (Grant::Owner, Op::ListWaiting) => return (Ok(self.waiting_sessions()), None),
             (Grant::Owner, Op::ResumeSession { session_key }) => {
@@ -3631,7 +3675,9 @@ impl Service {
             }
             (
                 Grant::Workspace(..),
-                Op::CreateWorkspace { .. } | Op::CreatePrivateWorkspace { .. },
+                Op::CreateWorkspace { .. }
+                | Op::CreatePrivateWorkspace { .. }
+                | Op::CreateLentWorkspace { .. },
             ) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
@@ -4721,6 +4767,7 @@ impl Service {
         match op {
             Op::CreateWorkspace { .. }
             | Op::CreatePrivateWorkspace { .. }
+            | Op::CreateLentWorkspace { .. }
             | Op::Settings
             | Op::Stats
             | Op::ListSessions
@@ -6913,7 +6960,7 @@ impl Service {
         engine: Option<WorkspaceEngine>,
         provenance: Option<Provenance>,
     ) -> Result<Reply, ErrorBody> {
-        self.create_keyed_workspace(engine, provenance, None, false, false, None)
+        self.create_keyed_workspace(engine, provenance, None, false, Purpose::Agents, None)
             .await
     }
 
@@ -6923,9 +6970,10 @@ impl Service {
         provenance: Option<Provenance>,
         session_key: Option<String>,
         show_revealed_passwords: bool,
-        private_test: bool,
+        purpose: Purpose,
         wait_ms: Option<u64>,
     ) -> Result<Reply, ErrorBody> {
+        let private_test = purpose == Purpose::PrivateTest;
         let wait = admission::session_wait(wait_ms)?;
         if private_test && engine == Some(WorkspaceEngine::Hosted) {
             let refused = "a private test workspace is the service's own, never hosted by an app";
@@ -7020,6 +7068,7 @@ impl Service {
             hosted,
             show_revealed_passwords,
             private_test,
+            lent: purpose == Purpose::Lent,
             half_restored: Arc::default(),
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
@@ -7211,6 +7260,7 @@ impl Service {
             id,
             show_revealed_passwords: false,
             private_test: false,
+            lent: false,
             half_restored: Arc::default(),
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
@@ -7681,7 +7731,30 @@ impl Service {
     /// Puts an active session in `ending`; [`Service::close_session`] closes
     /// it after the grace unless the owner cancels.
     fn begin_end(&self, ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>) {
-        let grace = *lock(&self.end_grace);
+        self.end_after(ws, *lock(&self.end_grace));
+    }
+
+    /// Ends the lent workspace `id` if its app does not come to host it: an
+    /// app that died before that has no connection to end it with.
+    fn expect_host(&self, id: String) {
+        let (service, wait) = (self.me.clone(), *lock(&self.end_grace));
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let Some(service) = service.upgrade() else {
+                return;
+            };
+            if let Ok(ws) = service.find_session(&id).await
+                && ws
+                    .hosted
+                    .as_ref()
+                    .is_some_and(|h| h.capabilities().is_none())
+            {
+                service.end_after(&ws, Duration::ZERO);
+            }
+        });
+    }
+
+    fn end_after(&self, ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>, grace: Duration) {
         let (service, ws2) = (self.me.clone(), ws.clone());
         ws.session.begin_end(|| {
             tokio::spawn(async move {
@@ -7730,7 +7803,9 @@ impl Service {
         // New requests are refused once closed; a few passes catch a tab an
         // open already under way added after the first list.
         let close_tabs = async {
-            let Some(context) = &context else { return };
+            let Some(context) = context.as_ref().filter(|_| !ws.lent) else {
+                return;
+            };
             for _ in 0..3 {
                 match context.list_tabs().await {
                     Ok(tabs) if !tabs.is_empty() => {
@@ -10741,6 +10816,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         Op::RunSaved { tab, .. } => tab.as_mut(),
         Op::CreateWorkspace { .. }
         | Op::CreatePrivateWorkspace { .. }
+        | Op::CreateLentWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -10867,6 +10943,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteClaims { .. } => None,
         Op::CreateWorkspace { .. }
         | Op::CreatePrivateWorkspace { .. }
+        | Op::CreateLentWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -10981,6 +11058,7 @@ fn capability(op: &Op) -> Option<Capability> {
         }
         Op::CreateWorkspace { .. }
         | Op::CreatePrivateWorkspace { .. }
+        | Op::CreateLentWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions

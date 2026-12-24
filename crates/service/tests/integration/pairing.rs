@@ -2549,3 +2549,73 @@ async fn stop_sharing_does_not_wait_behind_a_multiplexed_hosts_tab_call() {
     ));
     pending.abort();
 }
+
+/// #566: a lent workspace's tabs are the app's own. Whatever ends it leaves
+/// them open, and nothing outlives the app's host connection.
+#[tokio::test]
+async fn a_lent_workspace_ends_with_its_host_and_closes_no_tab() {
+    let env = start().await;
+    let lend = async || {
+        let mut owner = env.client(&env.owner).await;
+        let grant = owner.browser().create_lent_workspace().await.unwrap();
+        let hosting = Host::connect(
+            &env.socket,
+            &grant.host_token,
+            "chromium",
+            &["open", "snapshot"],
+        );
+        let (calls, send) = hosting.await.unwrap();
+        let mut host = env.client(&grant.host_token).await;
+        let mut events = env.client(&grant.token).await.subscribe().await.unwrap();
+        let tab = Tab("p-own".into());
+        send.event(&tab.0, HostEvent::Opened { opener: None })
+            .await
+            .unwrap();
+        next(&mut events).await;
+        let shared = host.browser().share_tab(&tab).await.unwrap();
+        let agent = Client::claim_tab(&env.socket, &shared.code).await.unwrap();
+        (owner, grant, calls, send, agent)
+    };
+    let ended = async |owner: &mut Client, id: &str| {
+        for _ in 0..200 {
+            let listed = owner.browser().list_sessions().await.unwrap();
+            if !listed.iter().any(|s| s.id == id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the workspace outlives what ended it");
+    };
+
+    // The app goes.
+    let (mut owner, grant, calls, send, mut agent) = lend().await;
+    drop((calls, send));
+    ended(&mut owner, &grant.workspace).await;
+    assert!(agent.list_tabs().await.is_err());
+    let back = Client::connect(&env.socket, &grant.host_token).await;
+    assert_eq!(back.err().unwrap().code(), Some(ErrorCode::Unauthorized));
+
+    // The app died before it came to host it.
+    env.service.set_end_grace(Duration::from_millis(50));
+    let mut owner = env.client(&env.owner).await;
+    let grant = owner.browser().create_lent_workspace().await.unwrap();
+    ended(&mut owner, &grant.workspace).await;
+
+    // Cleanup never ends it while the app hosts it, however idle.
+    let (mut owner, grant, mut calls, _send, mut agent) = lend().await;
+    for _ in 0..3 {
+        env.service
+            .settle_once(Duration::ZERO, Duration::ZERO)
+            .await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    agent.list_tabs().await.unwrap();
+
+    // The person ends the session: the app is told to close nothing.
+    env.service.set_end_grace(Duration::ZERO);
+    owner.browser().end_session(&grant.workspace).await.unwrap();
+    let call = tokio::time::timeout(Duration::from_secs(10), calls.next_call()).await;
+    assert!(call.expect("the host is let go").unwrap().is_none());
+    ended(&mut owner, &grant.workspace).await;
+    assert!(agent.list_tabs().await.is_err());
+}
