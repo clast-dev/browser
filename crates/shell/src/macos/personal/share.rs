@@ -369,7 +369,7 @@ fn explain(error: Error) -> String {
 #[cfg(test)]
 mod tests {
     use clast_browser_engine_fake::FakeEngine;
-    use clast_browser_sdk::Role;
+    use clast_browser_sdk::{Gesture, Origin, Role, Unit, UploadSource};
     use clast_browser_view::personal::{DriveInput, Personal};
 
     use super::*;
@@ -380,11 +380,26 @@ mod tests {
         <button onclick='document.title = confirm(\"Sure?\") ? \"yes\" : \"no\"'>Ask</button>
         <button onclick='document.title = \"clicked\" + n'>Go</button>
         <a href='other.html' target='_blank'>Open</a>
-        <script>const n = sessionStorage.n = +(sessionStorage.n || 0) + 1</script>";
+        <input type=file multiple aria-label='Files' onchange='document.title =
+            [...this.files].map(f => f.name + \":\" + f.size).join(\" \")'>
+        <button id=pad style='position:absolute;top:3000px;left:50px;width:200px;height:200px;
+            border:0;padding:0'>Pad</button>
+        <script>
+            const n = sessionStorage.n = +(sessionStorage.n || 0) + 1;
+            const at = e => {
+                const box = pad.getBoundingClientRect();
+                return Math.round(e.clientX - box.x) + ',' + Math.round(e.clientY - box.y);
+            };
+            pad.onmousedown = e => { document.title = 'down ' + at(e) };
+            document.onmouseup = e => {
+                if (document.title.startsWith('down')) document.title += ' up ' + at(e);
+            };
+        </script>";
 
     struct Fixture {
         dir: tempfile::TempDir,
         endpoint: Endpoint,
+        service: Arc<clast_browser_service::Service>,
         personal: Personal,
         relays: Relays,
         updates: mpsc::Receiver<Update>,
@@ -403,7 +418,7 @@ mod tests {
             let (service, owner) = clast_browser_service::Service::new(FakeEngine, files);
             std::fs::write(dir.path().join("owner-token"), owner).unwrap();
             let listener = tokio::net::UnixListener::bind(&endpoint.socket).unwrap();
-            tokio::spawn(service.serve(listener));
+            tokio::spawn(service.clone().serve(listener));
             std::fs::write(dir.path().join("page.html"), PAGE).unwrap();
             std::fs::write(dir.path().join("other.html"), "<title>other</title>").unwrap();
             let (sender, updates) = mpsc::channel(256);
@@ -411,9 +426,22 @@ mod tests {
                 relays: Relays::new(Some(endpoint.clone()), sender),
                 personal: Personal::new(dir.path().to_owned()),
                 endpoint,
+                service,
                 updates,
                 dir,
             }
+        }
+
+        /// Shares `tab` with a new agent, and what that agent calls it.
+        async fn claim(&mut self, tab: &Tab) -> (Client, Tab) {
+            let code = self.copy(tab).await;
+            let agent = Client::claim_tab(&self.endpoint.socket, &code).await;
+            let agent = agent.unwrap();
+            self.state(|shared| shared.claimed).await;
+            let Role::Tab { tab, .. } = agent.role().clone() else {
+                panic!("a tab grant")
+            };
+            (agent, Tab(tab))
         }
 
         async fn open(&mut self) -> Tab {
@@ -578,14 +606,7 @@ mod tests {
     async fn an_agent_answers_dialogs_and_follows_tabs_its_page_opens() {
         let mut f = Fixture::start().await;
         let shared = f.open().await;
-        let socket = f.endpoint.socket.clone();
-        let copied = f.copy(&shared).await;
-        let mut agent = Client::claim_tab(&socket, &copied).await.unwrap();
-        f.state(|shared| shared.claimed).await;
-        let Role::Tab { tab, .. } = agent.role().clone() else {
-            panic!("a tab grant")
-        };
-        let tab = Tab(tab);
+        let (mut agent, tab) = f.claim(&shared).await;
 
         let ask = find(&mut agent, &tab, "Ask").await;
         let asked = agent.click(&tab, &ask).await;
@@ -617,6 +638,73 @@ mod tests {
         f.ended().await;
         assert!(agent.snapshot(&opened.tab).await.is_err());
         f.relays.end().await;
+        f.personal.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_agents_pointer_keys_and_files_reach_the_shared_page() {
+        let mut f = Fixture::start().await;
+        let shared = f.open().await;
+        let (mut agent, tab) = f.claim(&shared).await;
+
+        // Below the fold: the pointer scrolls it into view first.
+        let pad = find(&mut agent, &tab, "Pad").await;
+        let mut point = async |gesture| {
+            agent
+                .pointer(&tab, &pad, gesture, Origin::Content, Unit::Px)
+                .await
+        };
+        point(Gesture::Click { x: 10.0, y: 20.0 }).await.unwrap();
+        assert_eq!(f.title(&shared).await, "down 10,20 up 10,20");
+        let path = vec![[5.0, 5.0], [30.0, 40.0]];
+        point(Gesture::Drag { path }).await.unwrap();
+        assert_eq!(f.title(&shared).await, "down 5,5 up 30,40");
+        let outside = point(Gesture::Click { x: 900.0, y: 5.0 }).await;
+        assert_eq!(code(outside), Some(ErrorCode::OutsideBox));
+
+        let field = find(&mut agent, &tab, "Name").await;
+        agent.click(&tab, &field).await.unwrap();
+        agent.key_down(&tab, "Shift").await.unwrap();
+        agent.press(&tab, None, "a").await.unwrap();
+        agent.key_up(&tab, "Shift").await.unwrap();
+        assert_eq!(f.title(&shared).await.to_lowercase(), "a1");
+
+        let chooser = find(&mut agent, &tab, "Files").await;
+        let file = |name: &str, bytes: &[u8]| UploadSource {
+            name: name.into(),
+            mime: "text/plain".into(),
+            bytes: bytes.to_vec(),
+        };
+        let files = [file("a.txt", b"hello"), file("empty.txt", b"")];
+        agent.upload(&tab, &chooser, &files).await.unwrap();
+        assert_eq!(f.title(&shared).await, "a.txt:5 empty.txt:0");
+
+        // An agent that leaves with the button down does not leave it down.
+        let pad = find(&mut agent, &tab, "Pad").await;
+        let down = Gesture::Down { x: 5.0, y: 5.0 };
+        let held = agent.pointer(&tab, &pad, down, Origin::Content, Unit::Px);
+        held.await.unwrap();
+        f.run(&shared, Command::Stop);
+        f.ended().await;
+        assert!(f.title(&shared).await.contains(" up "), "released");
+        f.personal.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_code_nobody_claims_ends_the_share() {
+        let mut f = Fixture::start().await;
+        let shared = f.open().await;
+        f.service.set_share_code_ttl(Duration::from_millis(300));
+        let code = f.copy(&shared).await;
+        f.ended().await;
+        assert_eq!(f.sessions().await, 0, "the service forgot the tab");
+        let late = Client::claim_tab(&f.endpoint.socket, &code).await;
+        assert!(late.is_err());
+
+        // The next copy starts over.
+        f.service.set_share_code_ttl(Duration::from_secs(600));
+        let (mut agent, tab) = f.claim(&shared).await;
+        agent.snapshot(&tab).await.unwrap();
         f.personal.shutdown().await;
     }
 }
