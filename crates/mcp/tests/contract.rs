@@ -1303,6 +1303,7 @@ async fn lists_the_tools() {
             "run_saved",
             "test_setup",
             "request_rules",
+            "test_sign_in",
             "evidence",
             "receipt",
             "notes",

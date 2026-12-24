@@ -703,6 +703,7 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
         () = unloading => Ok(()),
         () = exiting => Ok(()),
         () = settling => Ok(()),
+        () = service.clone().delete_old_sign_ins() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         () = terminated => Ok(()),
     };

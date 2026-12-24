@@ -136,7 +136,7 @@ pub use clast_browser_protocol::{
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
 pub use clast_browser_protocol::{Compared, SNAPSHOT_START, WholeReason};
 pub use clast_browser_protocol::{
-    CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie,
+    CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie, TestSignIn,
 };
 pub use clast_browser_protocol::{
     DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE, Popup, PopupOption,
@@ -2111,6 +2111,22 @@ pub fn describe_test_setup(setup: &TestSetup) -> String {
         out.push('\n');
     }
     out
+}
+
+/// What a saved test sign-in holds, without its id and without a value. The
+/// MCP adapter and the CLI both print it.
+pub fn describe_test_sign_in(saved: &TestSignIn) -> String {
+    let now = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |d| d.as_secs() as i64);
+    // Rounded up, so a new one shows all its days.
+    let days = (saved.expires_at - now + 86_399).max(0) / 86_400;
+    format!(
+        "{}: {} cookies, {} localStorage items; deleted in {days} days",
+        saved.origins.join(", "),
+        saved.cookies,
+        saved.local_storage,
+    )
 }
 
 /// One line per request: id, method, outcome, type, URL, message count and

@@ -61,6 +61,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Find elements without a name and confirm the repair | Serve `crates/engine-chromium/tests/fixtures/accessibility.html` on loopback and open it in a Chromium tab | The report is complete and names each unnamed element once, with a ref that `inspect` resolves. No field value shows. After a click on Repair there are no findings. A page with a canvas or a frame that did not load is incomplete, never clean. | `crates/engine-chromium/tests/accessibility.rs`, `the_cli_and_mcp_report_the_same_findings` | Run `clast-browser accessibility TAB`, pass a finding's ref to `inspect`, click Repair and run it again. Compare the MCP tool's text. Add a canvas to a page and check that the report says what it did not check. On Firefox the command answers `unsupported`. | `crates/protocol/src/accessibility.rs`, `crates/engine-chromium/src/accessibility.rs`, `crates/sdk/src/inspect.rs`, `crates/mcp/`, `crates/cli/` |
 
+## Saved test sign-ins
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Reuse a fixture login in another workspace | Sign in to a local fixture that needs a session cookie and localStorage, in a private test workspace | After the source workspace ended, a new one restores the sign-in and its first protected page is signed in. A clean control stays signed out. A workspace in use, a changed file and an ordinary workspace are refused and stay as they were. | `a_fixture_login_is_restored_after_its_workspace_ended`, `a_refused_sign_in_leaves_the_workspace_as_it_was`, `a_shell_and_mcp_reuse_each_others_saved_sign_in`, `crates/engine-chromium/tests/sign_in_state.rs` | Save with `test-sign-in save`, end the workspace, restore over MCP in a new one and open the protected page. Try a restore with a tab open, one after changing a byte of the file, and one after `delete`. Search the replies, the journal and the state directory for the cookie's value. | `crates/engine-chromium/src/sign_in_state.rs`, `crates/service/src/test_sign_in.rs`, `crates/protocol/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/` |
+
 ## Feature overlays
 
 | Journey | Start | Success signal | Test | Native check | Paths |

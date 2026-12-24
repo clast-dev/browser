@@ -25,6 +25,8 @@ mod processes;
 mod request_rules;
 #[path = "acceptance/test_setup.rs"]
 mod test_setup;
+#[path = "acceptance/test_sign_in.rs"]
+mod test_sign_in;
 mod viewport;
 
 use std::path::{Path, PathBuf};
