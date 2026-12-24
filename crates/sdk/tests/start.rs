@@ -177,7 +177,7 @@ async fn a_renamed_binary_starts_as_clast_browser_does_or_is_refused() {
 
     let started = dir.path().join("started");
     let body = format!(
-        "[ \"$1\" = serve ] && touch '{}' || echo 0.1.0",
+        "[ \"$1\" = serve ] && touch '{}' || echo fc5040b-dirty",
         started.display()
     );
     let daemon = script_named(dir.path(), "clast-browser-x86_64", &body);
@@ -207,8 +207,11 @@ async fn a_script_beside_the_running_binary_does_not_replace_it() {
     let released = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     file.set_modified(released).unwrap();
     let running = clast_browser_sdk::exe_build(&binary).unwrap();
-    let restore = "touch -d 2023-11-14T22:13:20Z \"${0%/*}\"/../clast-browser; echo 0.1.0";
-    let launcher = script_named(dir.path(), "run.sh", restore);
+    let restore = format!(
+        "touch -d 2023-11-14T22:13:20Z '{}'; echo 0.1.0",
+        binary.display()
+    );
+    let launcher = script_named(dir.path(), "run.sh", &restore);
     file.set_modified(std::time::SystemTime::now()).unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();

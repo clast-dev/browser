@@ -574,11 +574,15 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let why = match tokio::time::timeout(START_TIMEOUT, version.output()).await {
-        // Its version alone; other programs say their name first.
-        Ok(Ok(out)) if out.status.success() => match out.stdout.first() {
-            Some(b'0'..=b'9') => return Ok(exe),
-            _ => "is not clast-browser".to_owned(),
-        },
+        // It prints its build id alone, a version or a commit. Most other
+        // programs say their name too.
+        Ok(Ok(out)) if out.status.success() => {
+            let said = String::from_utf8_lossy(&out.stdout);
+            if said.split_whitespace().count() == 1 {
+                return Ok(exe);
+            }
+            "is not clast-browser".to_owned()
+        }
         Ok(Ok(out)) => {
             let err = String::from_utf8_lossy(&out.stderr);
             // The old daemon's usage names `serve` too, which it does not take.
