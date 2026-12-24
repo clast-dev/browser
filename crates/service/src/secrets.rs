@@ -2,7 +2,7 @@
 //! each value replaced with [`SECRET_MARK`] in everything it returns, in
 //! the evidence it keeps, and in its workspace's events while it runs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use clast_browser_protocol::{
 };
 
 use clast_browser_engine::hidden::{self, Hidden};
+pub(crate) use clast_browser_engine::hidden::{host_forms, occurrences};
 
 use crate::decoded::View;
 use crate::lock;
@@ -62,6 +63,8 @@ pub(crate) struct Redactor {
     whole_lengths: Vec<usize>,
     /// The values as a host has them ([`Self::and_hosts`]).
     hosts: Option<Arc<Self>>,
+    /// Whether one is [`Matching::Everything`].
+    everything: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -83,6 +86,8 @@ enum Matching {
     Held,
     Credential,
     Setup,
+    /// Stands for values that took too long to work out: no text shows.
+    Everything,
 }
 
 impl Matching {
@@ -171,14 +176,16 @@ impl Redactor {
     }
 
     pub(crate) fn for_host(&self) -> Option<Arc<Self>> {
-        Self::of(self.values.iter().map(|value| Value {
-            text: value.text.to_ascii_lowercase(),
-            matching: value.matching.in_address(),
+        Self::of(self.values.iter().flat_map(|value| {
+            host_forms(&value.text).map(|text| Value {
+                text,
+                matching: value.matching.in_address(),
+            })
         }))
     }
 
-    /// The values also in lowercase, as a host has them, however they were
-    /// typed. An address can hold a host in any part.
+    /// The values also as a host has them, however they were typed. An address
+    /// can hold a host in any part.
     pub(crate) fn for_address(&self) -> Option<Arc<Self>> {
         let values = self.values.iter().map(|value| Value {
             text: value.text.clone(),
@@ -189,38 +196,45 @@ impl Redactor {
         Self::of(values.chain(lowercase))
     }
 
-    /// The values also in lowercase in the hosts of the URLs in a text. In all
-    /// of it, the password `Password` would take an ordinary word with it.
+    /// The values also as a host has them in the hosts of the URLs in a text. In
+    /// all of it, the password `Password` would take an ordinary word with it.
     fn and_hosts(mut self: Arc<Self>) -> Arc<Self> {
         let hosts = self.for_host();
         Arc::make_mut(&mut self).hosts = hosts;
         self
     }
 
-    /// The values also as an engine leaves them once it hid `passwords` in
-    /// them: an earlier password can be a part of a workflow's secret.
+    /// The values also as an engine leaves them once it hid `passwords` in the
+    /// text: an earlier password can be a part of a workflow's secret, or share
+    /// one with the text around it. Hides everything when that takes too long.
     pub(crate) fn over(&self, passwords: &[String]) -> Option<Arc<Self>> {
         // It hides a short one inside a text only while the field is there, and
-        // all of them in lowercase in a frame's origin.
+        // all of them as a host has them in a frame's origin.
         let engine = [1, hidden::MIN_COPIED].map(|min| {
             let mut hidden = Hidden::default();
             passwords.iter().for_each(|p| hidden.add(p, min));
             hidden
         });
-        let lowercase = engine.each_ref().map(Hidden::lowercase);
-        let left = self.values.iter().flat_map(|value| {
-            let spelled = [value.text.clone(), value.text.to_ascii_lowercase()];
-            let left = spelled.iter().flat_map(|text| {
-                (engine.iter().chain(&lowercase)).filter_map(|hidden| hidden.redact(text))
-            });
-            let left = left.filter(|text| text != SECRET_MARK);
-            left.map(|text| Value {
-                text,
-                matching: value.matching,
-            })
-            .collect::<Vec<_>>()
-        });
-        Self::of(self.values.iter().cloned().chain(left))
+        let in_host = engine.each_ref().map(Hidden::in_host);
+        let mut values = self.values.clone();
+        for value in &self.values {
+            let forms = std::iter::once(value.text.clone()).chain(host_forms(&value.text));
+            for text in forms.collect::<BTreeSet<_>>() {
+                for hidden in engine.iter().chain(&in_host) {
+                    let Some(left) = hidden.leftovers(&text) else {
+                        return Self::of(std::iter::once(Value {
+                            text: SECRET_MARK.to_owned(),
+                            matching: Matching::Everything,
+                        }));
+                    };
+                    values.extend(left.into_iter().map(|text| Value {
+                        text,
+                        matching: value.matching,
+                    }));
+                }
+            }
+        }
+        Self::of(values.into_iter())
     }
 
     fn of(values: impl Iterator<Item = Value>) -> Option<Arc<Self>> {
@@ -248,14 +262,14 @@ impl Redactor {
             heads.entry(head.to_vec()).or_default().push(i);
         }
         let lengths = |all: &mut dyn Iterator<Item = usize>| {
-            all.collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
+            all.collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>()
         };
         let short = lengths(&mut heads.keys().map(Vec::len).filter(|n| *n < HEAD));
         let whole_lengths = lengths(&mut whole.keys().map(String::len));
+        let everything = values.iter().any(|v| v.matching == Matching::Everything);
         (!values.is_empty()).then(|| {
             Arc::new(Self {
+                everything,
                 values,
                 heads,
                 filter,
@@ -305,6 +319,9 @@ impl Redactor {
     /// `None` for text that keeps repeating the start of a value: rather
     /// than match it for seconds, none of it is to be shown.
     pub(crate) fn spans(&self, s: &str) -> Option<Vec<Range<usize>>> {
+        if self.everything {
+            return None;
+        }
         let work = Work::for_text(s.len());
         let mut spans = Vec::new();
         for view in View::all(s) {
@@ -355,7 +372,13 @@ impl Redactor {
                         while !s.is_char_boundary(end) {
                             end -= 1;
                         }
-                        let long = s[at..end].chars().nth(MIN_CUT - 1).is_some();
+                        // The marks an engine left in the value are no part of it.
+                        let mut own = at;
+                        while text[own - at..].starts_with(SECRET_MARK) {
+                            own += SECRET_MARK.len();
+                        }
+                        let own = s.get(own..end).unwrap_or_default();
+                        let long = own.chars().nth(MIN_CUT - 1).is_some();
                         if !long
                             || matches!(matching, Matching::Parameter | Matching::Held)
                             || !is_cut(&s[end..], *matching == Matching::Password)
@@ -558,15 +581,25 @@ pub(crate) fn hide_page(
 }
 
 /// Whether `title` is what a browser shows for the page at `url` when it has
-/// none: its address, mostly without the scheme and never with a login.
+/// none: its address, mostly without the scheme, never with a login, and with
+/// the host's encoded letters readable.
 fn is_address(title: &str, url: &str) -> bool {
-    let host = hosts(url).next();
-    let scheme = host.as_ref().map_or("", |host| &url[..host.start]);
+    let Some(host) = hosts(url).next() else {
+        return false;
+    };
+    let scheme = &url[..host.start];
     let shown = title.strip_prefix(scheme).unwrap_or(title);
-    let host = host.map(|host| &url[host]);
-    let host = host.map(|host| host.rsplit_once('@').map_or(host, |(_, host)| host));
-    let rest = host.and_then(|host| shown.strip_prefix(host));
-    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+    let (Ok(url), Ok(shown)) = (
+        url::Url::parse(url),
+        url::Url::parse(&format!("{scheme}{shown}")),
+    ) else {
+        return false;
+    };
+    // A title such as `Write to me@a.test` reads as a login.
+    let login = !shown.username().is_empty() || shown.password().is_some();
+    // One such as `blob:` has no host to compare.
+    let host = url.host().is_some() && shown.host() == url.host();
+    !login && host && shown.port() == url.port()
 }
 
 fn shown_values(passwords: &[String], known: Option<&Redactor>) -> Option<Arc<Redactor>> {
@@ -594,23 +627,6 @@ fn whole_token(bytes: &[u8], at: usize, end: usize, joins: &[u8]) -> bool {
         .and_then(|i| bytes.get(i))
         .is_some_and(word)
         && !bytes.get(end).is_some_and(word)
-}
-
-/// Where `needle` starts in `s`, overlapping occurrences included.
-pub(crate) fn occurrences<'a>(s: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
-    // A searcher costs the needle's length to set up: none for a needle
-    // longer than the text, as for the many short pieces of a URL.
-    let mut from = if needle.len() > s.len() {
-        s.len() + 1
-    } else {
-        0
-    };
-    std::iter::from_fn(move || {
-        let at = from + s.get(from..)?.find(needle)?;
-        // On to the next character, not past the match.
-        from = at + s[at..].chars().next().map_or(1, char::len_utf8);
-        Some(at)
-    })
 }
 
 /// `v` in the forms a page or a snapshot writes it, escapes aside.
@@ -1292,6 +1308,36 @@ mod tests {
                 ["http://a.test/?n=[secret]", "12 items"],
             ),
             ("12", ["about:blank", "12"], ["about:blank", "[secret]"]),
+            (
+                "Bücher22",
+                ["https://xn--bcher22-n2a.test/?q=Bücher22", "Bücher22"],
+                ["https://[secret].test/?q=[secret]", "[secret]"],
+            ),
+            (
+                "Password",
+                ["http://a.test/", "Reset your password - help@a.test"],
+                ["http://a.test/", "Reset your password - help@a.test"],
+            ),
+            (
+                "Password",
+                ["blob:http://a.test/12", "Reset your password"],
+                ["blob:http://a.test/12", "Reset your password"],
+            ),
+            (
+                "Bücher.22",
+                ["https://xn--bcher-kva.22.test/", "bücher.22.test"],
+                ["https://[secret].test/", "[secret].test"],
+            ),
+            (
+                "Bu\u{308}cher22",
+                ["https://xn--bcher22-n2a.test/", "bücher22.test"],
+                ["https://[secret].test/", "[secret].test"],
+            ),
+            (
+                "BÜCHER22",
+                ["https://xn--bcher22-n2a.test:81/", "bücher22.test:81"],
+                ["https://[secret].test:81/", "[secret].test:81"],
+            ),
         ] {
             let [mut url, mut title] = page.map(str::to_owned);
             hide_page(&[password.to_owned()], None, &mut url, &mut title);
@@ -1342,6 +1388,64 @@ mod tests {
             let mut s = format!("Echo: {shown}, [secret] and key");
             r.str(&mut s);
             assert_eq!(s, "Echo: [secret], [secret] and key");
+        }
+    }
+
+    #[test]
+    fn a_secret_that_shares_an_edge_with_a_password_is_hidden_whole() {
+        let r = redactor(&["22-key-8734"]);
+        let held = ["Hunter22", "8734-old", "Password"].map(str::to_owned);
+        let r = r.over(&held).unwrap();
+        for (shown, hidden) in [
+            ("Your key: [secret]-key-8734.", "Your key: [secret]."),
+            ("Your key: 22-key-[secret].", "Your key: [secret]."),
+            ("Your key: [secret]-key-[secret].", "Your key: [secret]."),
+            ("Your key: [secret]-key-8", "Your key: [secret]"),
+            (
+                "[secret]-keys, 22-keys, [secret] items",
+                "[secret]-keys, 22-keys, [secret] items",
+            ),
+            // Ordinary text that only looks like the start of what is left.
+            ("Password was [secret]-", "Password was [secret]-"),
+            ("Section [sec", "Section [sec"),
+        ] {
+            let mut s = shown.to_owned();
+            r.str(&mut s);
+            assert_eq!(s, hidden);
+        }
+        // Two passwords next to each other leave two marks.
+        let held = ["Hunter22", "abcd"].map(str::to_owned);
+        let r = redactor(&["22abcd-key-8734"]).over(&held).unwrap();
+        for (shown, hidden) in [
+            ("[secret][secret]-key-8734.", "[secret]."),
+            ("[secret][secret]-", "[secret][secret]-"),
+        ] {
+            let mut s = shown.to_owned();
+            r.str(&mut s);
+            assert_eq!(s, hidden);
+        }
+    }
+
+    /// Several workflows typed secrets in the tab, and it keeps up to 256
+    /// passwords.
+    #[test]
+    fn a_text_is_hidden_when_what_is_left_of_the_secrets_takes_too_long_to_find() {
+        let long = |i| format!("{i:04}{}", "a".repeat(4092));
+        let secrets: Vec<_> = (0..64).map(long).collect();
+        let secrets: Vec<_> = secrets.iter().map(String::as_str).collect();
+        let held: Vec<_> = (0..256)
+            .map(|i| format!("{i}-{}", "ab".repeat(50)))
+            .collect();
+        let r = redactor(&secrets).over(&held).unwrap();
+        let mut s = "[secret]aaaa and more".to_owned();
+        r.str(&mut s);
+        assert_eq!(s, "[secret]");
+        // Also as part of others.
+        for r in [
+            r.for_address(),
+            Redactor::combined([&*r, &*redactor(&["pw"])]),
+        ] {
+            assert_eq!(r.unwrap().spans("any"), None);
         }
     }
 

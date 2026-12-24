@@ -234,7 +234,8 @@ impl Shell {
     pub(super) fn has_note_agent(&self, tab: &Tab) -> bool {
         let agents = self.sharing.as_ref().and_then(|s| s.agents.as_deref());
         let row = self.frame.tabs().iter().find(|row| row.tab == *tab);
-        agents.is_none_or(|agents| row.is_some_and(|row| reads_notes(agents, row)))
+        let holder = self.frame.notes().holder(tab);
+        agents.is_none_or(|agents| row.is_some_and(|row| reads_notes(agents, row, holder)))
     }
 
     pub(super) fn send_share(&mut self, command: ShareCommand, cx: &mut Context<Self>) {

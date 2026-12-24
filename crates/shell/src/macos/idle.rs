@@ -1,20 +1,20 @@
+use std::path::PathBuf;
 use std::ptr;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use clast_browser_sdk::{Client, Endpoint, Tab};
-use clast_browser_view::AppKitHost;
+use clast_browser_kit::sleep::KeepAwake;
+use clast_browser_kit::tabs::{HostFuture, Load, MaySleep, PageHost};
+use clast_browser_sdk::{Client, Endpoint, Result, Tab};
+use clast_browser_view::{AppKitHost, ViewNavigation};
 use dispatch2::{
     _dispatch_source_type_memorypressure, DispatchObject, DispatchQueue, DispatchRetained,
     DispatchSource, dispatch_source_memorypressure_flags_t as Pressure,
 };
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::sync::Notify;
 
-use crate::sleep::{has_open_note, local};
+use crate::notes::has_open_note;
 
 pub(super) fn timeout() -> Duration {
     let seconds = std::env::var("CLAST_BROWSER_TAB_IDLE_SECS")
@@ -54,67 +54,70 @@ impl Drop for MemoryPressure {
     }
 }
 
-pub(super) struct Sweep {
-    cancelled: Arc<AtomicBool>,
-    task: JoinHandle<()>,
+/// Keeps a tab with an open note awake, on a connection of its own.
+pub(super) struct OpenNotes {
+    socket: PathBuf,
+    token: String,
+    client: Option<Client>,
 }
 
-impl Sweep {
-    pub(super) fn start(
-        endpoint: &Endpoint,
-        token: &str,
-        host: &Arc<AppKitHost>,
-        candidates: Vec<Tab>,
+impl OpenNotes {
+    pub(super) fn new(endpoint: &Endpoint) -> Self {
+        Self {
+            socket: endpoint.socket.clone(),
+            token: endpoint.host_token.clone().unwrap_or_default(),
+            client: None,
+        }
+    }
+}
+
+impl KeepAwake for OpenNotes {
+    async fn keeps(&mut self, tab: &Tab) -> Result<bool> {
+        let client = match &mut self.client {
+            Some(client) => client,
+            none => none.insert(Client::connect(&self.socket, &self.token).await?),
+        };
+        // Drafts do not emit NoteChanged, so this reads the service's
+        // current notes, including drafts.
+        Ok(has_open_note(&client.notes().list_notes(true).await?, tab))
+    }
+}
+
+/// The window's WebKit views, as the kit drives them.
+pub(super) struct NativePages(pub(super) Arc<AppKitHost>);
+
+impl PageHost for NativePages {
+    fn asleep(&self, tab: &Tab) -> bool {
+        self.0.last_look(tab).is_some()
+    }
+
+    fn navigate<'a>(
+        &'a self,
+        tab: &'a Tab,
+        load: Load,
+    ) -> HostFuture<'a, std::result::Result<(), String>> {
+        let action = match load {
+            Load::Address(url) => ViewNavigation::Address(url),
+            Load::Back => ViewNavigation::Back,
+            Load::Forward => ViewNavigation::Forward,
+            Load::Reload => ViewNavigation::Reload,
+        };
+        Box::pin(async move {
+            self.0
+                .navigate_view(tab, action)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn sleep_if_idle<'a>(
+        &'a self,
+        tab: &'a Tab,
         found_idle: Instant,
-    ) -> Option<Self> {
-        let host = host.clone();
-        let candidates: Vec<_> = candidates
-            .into_iter()
-            .filter(|tab| host.last_look(tab).is_none())
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        let socket = endpoint.socket.clone();
-        let token = token.to_owned();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stopped = cancelled.clone();
-        let task = tokio::spawn(async move {
-            let Ok(mut client) = Client::connect(socket, &token).await else {
-                return;
-            };
-            for tab in candidates {
-                if stopped.load(Ordering::Relaxed) {
-                    break;
-                }
-                // Drafts do not emit NoteChanged. Read the service's current
-                // notes before each attempt, including drafts.
-                let Ok(notes) = client.notes().list_notes(true).await else {
-                    break;
-                };
-                if !has_open_note(&notes, &tab) {
-                    let stopped = stopped.clone();
-                    let _ = host
-                        .sleep_if_idle(&tab, found_idle, move |url| {
-                            !local(url) && !stopped.load(Ordering::Relaxed)
-                        })
-                        .await;
-                }
-            }
-        });
-        Some(Self { cancelled, task })
-    }
-
-    pub(super) async fn wait(sweep: Option<&mut Self>) {
-        if let Some(sweep) = sweep {
-            let _ = (&mut sweep.task).await;
-        }
-    }
-}
-
-impl Drop for Sweep {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.task.abort();
+        may_sleep: MaySleep,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = self.0.sleep_if_idle(tab, found_idle, may_sleep).await;
+        })
     }
 }

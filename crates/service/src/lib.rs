@@ -102,6 +102,7 @@ mod signin;
 mod site_brief;
 mod spaces;
 mod tab_lifecycle;
+mod test_sign_in;
 mod traffic;
 mod uploads;
 mod v4;
@@ -643,11 +644,32 @@ impl Drop for Counted<'_> {
     }
 }
 
+/// A call that outlives its request, as [`Counted`] counts one: the
+/// workspace's own browser does not sleep meanwhile.
+struct OwnCall<C>(Arc<WorkspaceEntry<C>>);
+
+impl<C> OwnCall<C> {
+    fn enter(entry: &Arc<WorkspaceEntry<C>>) -> Self {
+        entry.calls.fetch_add(1, Ordering::Relaxed);
+        Self(entry.clone())
+    }
+}
+
+impl<C> Drop for OwnCall<C> {
+    fn drop(&mut self) {
+        self.0.calls.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct WorkspaceEntry<C> {
     id: String,
     show_revealed_passwords: bool,
     /// A private test workspace (#610): nothing in it reaches the person.
     private_test: bool,
+    /// Whether it may hold a part of a test sign-in (#619), so it can only
+    /// end. Written for as long as a restore runs; read by the operations
+    /// that could meet one in a workspace without tabs.
+    half_restored: Arc<tokio::sync::RwLock<bool>>,
     binding: tokio::sync::Mutex<Binding<C>>,
     /// What its workflows captured in its current context.
     evidence: std::sync::Mutex<workflow::Evidence>,
@@ -1398,6 +1420,17 @@ impl Service {
         loop {
             tick.tick().await;
             self.sleep_if_idle(idle).await;
+        }
+    }
+
+    /// Deletes saved test sign-ins past their time, at once and then every
+    /// hour; runs until dropped.
+    pub async fn delete_old_sign_ins(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(Duration::from_secs(60 * 60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            test_sign_in::sweep(&self.files_dir);
         }
     }
 
@@ -3760,6 +3793,44 @@ impl Service {
             );
             return (Err(denied), None);
         }
+        // Not for a feature or an app either: a saved sign-in outlives their
+        // grant.
+        if !(ws.private_test && matches!(access, Access::Agent | Access::Resumed))
+            && matches!(
+                op,
+                Op::SaveTestSignIn { .. }
+                    | Op::RestoreTestSignIn { .. }
+                    | Op::DeleteTestSignIn { .. }
+            )
+        {
+            let denied = forbidden(
+                "only the agent of a private test workspace saves and restores a test sign-in; start one with `clast-browser mcp --unattended` or `clast-browser workspace --unattended`",
+            );
+            return (Err(denied), None);
+        }
+        // Held until this operation ends, so none of these meets a restore
+        // midway. Any other needs a tab, and a restore only runs without one.
+        let meets_restore = matches!(
+            op,
+            Op::OpenTab { .. } | Op::SaveTestSignIn { .. } | Op::RunSaved { tab: None, .. }
+        );
+        let settled = match meets_restore {
+            true => Some(ws.half_restored.read().await),
+            false => ws.half_restored.try_read().ok(),
+        };
+        if settled.as_deref() == Some(&true) {
+            return (Err(err(ErrorCode::BadRequest, test_sign_in::HALF)), None);
+        }
+        let _settled = settled.filter(|_| meets_restore);
+        // Before the browser starts, which an open could do meanwhile. Never
+        // waits: an open can take long, and everything after would wait too.
+        let restoring = match op {
+            Op::RestoreTestSignIn { .. } => match ws.half_restored.clone().try_write_owned() {
+                Ok(half) => Some(half),
+                Err(_) => return (Err(err(ErrorCode::Busy, test_sign_in::BUSY)), None),
+            },
+            _ => None,
+        };
         // Nobody joins it and none of its tabs is shared (#610).
         if ws.private_test
             && matches!(
@@ -3888,6 +3959,10 @@ impl Service {
             Op::UploadDiscard { uploads } => {
                 ws.uploads.discard(conn, &uploads);
                 return (Ok(Reply::Done), None);
+            }
+            Op::DeleteTestSignIn { id } => {
+                let deleted = test_sign_in::delete(&self.files_dir, &id.0);
+                return (deleted.map(|()| Reply::Done), None);
             }
             Op::Receipt { action } => {
                 let limits = *lock(&self.receipt_limits);
@@ -4064,6 +4139,10 @@ impl Service {
         // The operation itself reloads an unloaded tab (or the description
         // before it does); tell the client that its page state is gone.
         dispatched.reached.store(true, Ordering::Relaxed);
+        if let (Op::RestoreTestSignIn { id }, Some(half)) = (&op, restoring) {
+            let restored = self.restore_test_sign_in(ws, &context, half, &id.0).await;
+            return (restored.map_err(|e| self.failed(e)), restarted);
+        }
         let (result, mut reload) = clast_browser_engine::reporting_reload(async {
             // Before the change, which can close the tab, and after it, which
             // can be what fills a field.
@@ -4215,6 +4294,47 @@ impl Service {
             .zip(reload)
             .map(|(tab, url)| Notice::Reloaded { tab, url });
         (result, restarted.or(reloaded))
+    }
+
+    /// Restores the saved sign-in `id`, whole or not at all. `half` is the
+    /// workspace's [`WorkspaceEntry::half_restored`], held until that is so.
+    async fn restore_test_sign_in(
+        &self,
+        entry: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+        ws: &Arc<Ctx<DynContext>>,
+        mut half: tokio::sync::OwnedRwLockWriteGuard<bool>,
+        id: &str,
+    ) -> Result<Reply, Failure> {
+        // Another restore can have ended since the check in `run`.
+        if *half {
+            return Err(err(ErrorCode::BadRequest, test_sign_in::HALF).into());
+        }
+        let (state, saved) = test_sign_in::load(&self.files_dir, self.engine_name, id)?;
+        // Run by the service, not this request: a client that hangs up
+        // meanwhile must not leave a part of it, nor let the browser sleep on
+        // one.
+        let running = (Active::enter(&self.activity), OwnCall::enter(entry));
+        let (ws, entry) = (ws.clone(), entry.clone());
+        let restored = tokio::spawn(async move {
+            let _running = running;
+            // Stays so if this panics.
+            *half = true;
+            let restored = ws.restore_sign_in(&state).await;
+            *half = restored.is_err();
+            if matches!(restored, Ok(Ok(()))) {
+                // Before a page can show them.
+                entry.events.journal.remember_sign_in(&state);
+            }
+            restored
+        });
+        let restored = restored
+            .await
+            .unwrap_or_else(|_| Err(EngineError::Engine(test_sign_in::HALF.into())));
+        (restored.map_err(fail)?).map_err(|why| {
+            let e = format!("nothing was restored: {why}; restore into a new private test workspace before opening a tab");
+            err(ErrorCode::BadRequest, &e)
+        })?;
+        Ok(Reply::TestSignIn(saved))
     }
 
     /// Changes or lists the tab's request rules. The reply hides what is known
@@ -4553,7 +4673,16 @@ impl Service {
             | Op::AnswerSiteSignin { .. }
             | Op::AnswerLoginFill { .. }
             | Op::ListSiteSignins
-            | Op::RevokeSiteSignin { .. } => unreachable!("handled in run"),
+            | Op::RevokeSiteSignin { .. }
+            | Op::RestoreTestSignIn { .. }
+            | Op::DeleteTestSignIn { .. } => unreachable!("handled in run"),
+            Op::SaveTestSignIn { origins } => {
+                let origins = test_sign_in::origins(&origins)?;
+                let state = ws.save_sign_in(&origins).await.map_err(fail)?;
+                entry.events.journal.remember_sign_in(&state);
+                let saved = test_sign_in::save(&self.files_dir, self.engine_name, state)?;
+                Ok(Reply::TestSignIn(saved))
+            }
             Op::OpenTab { url } => {
                 let tab = ws.open_tab(url.as_deref()).await.map_err(fail)?;
                 Ok(Reply::Tab { tab: tab.0 })
@@ -6734,6 +6863,7 @@ impl Service {
             hosted,
             show_revealed_passwords,
             private_test,
+            half_restored: Arc::default(),
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
             startup: tokio::sync::watch::channel(match engine {
@@ -6921,6 +7051,7 @@ impl Service {
             id,
             show_revealed_passwords: false,
             private_test: false,
+            half_restored: Arc::default(),
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
             notes: std::sync::Mutex::default(),
@@ -10345,6 +10476,9 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::AnswerLoginFill { .. }
         | Op::ListSiteSignins
         | Op::RevokeSiteSignin { .. }
+        | Op::SaveTestSignIn { .. }
+        | Op::RestoreTestSignIn { .. }
+        | Op::DeleteTestSignIn { .. }
         | Op::Receipt { .. }
         | Op::UploadStart { .. }
         | Op::UploadChunk { .. }
@@ -10483,6 +10617,9 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::AnswerLoginFill { .. }
         | Op::ListSiteSignins
         | Op::RevokeSiteSignin { .. }
+        | Op::SaveTestSignIn { .. }
+        | Op::RestoreTestSignIn { .. }
+        | Op::DeleteTestSignIn { .. }
         | Op::Receipt { .. }
         | Op::UploadStart { .. }
         | Op::UploadChunk { .. }
@@ -10512,6 +10649,9 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::RevokeSiteSignin { .. }
         | Op::Receipt { .. } => return None,
         Op::RequestSiteSignin { .. } => Capability::SiteCookies,
+        Op::SaveTestSignIn { .. } | Op::RestoreTestSignIn { .. } | Op::DeleteTestSignIn { .. } => {
+            Capability::TestSignIn
+        }
         Op::CreateWorkspace { .. }
         | Op::CreatePrivateWorkspace { .. }
         | Op::Settings

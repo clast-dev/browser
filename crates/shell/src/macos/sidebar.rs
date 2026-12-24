@@ -18,7 +18,7 @@ use super::page_slot::chrome_view;
 use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, popup, sessions::agent_chip, theme};
-use crate::{Action, FrameTab, save_sidebar_collapsed, save_sidebar_width, usage_label};
+use crate::{Action, TabRow, save_sidebar_collapsed, save_sidebar_width, usage_label};
 use clast_browser_sdk::Tab;
 
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
@@ -385,7 +385,7 @@ impl Shell {
         );
     }
 
-    fn tab_row(&self, tab: &FrameTab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn tab_row(&self, tab: &TabRow, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let active = self.own_page().is_some_and(|own| own.tab == tab.tab);
         let label = tab_label(tab);
         let select = tab.tab.clone();
@@ -393,12 +393,12 @@ impl Shell {
         let target = tab.tab.clone();
         let asleep = self.tab_is_asleep(&tab.tab);
         let held = tab.held_by_you;
-        let claimant = tab.notes_holder.clone();
+        let claimant = self.frame.notes().holder(&tab.tab);
         let chip = tab.agent.as_ref().map(|agent| {
             let selector = format!("tab-agent-{}", tab.tab.0);
             agent_chip(&agent.mark).debug_selector(|| selector)
         });
-        let tooltip = tab_tooltip(tab, &label, asleep);
+        let tooltip = tab_tooltip(tab, claimant, &label, asleep);
         let row = div()
             .id(SharedString::from(format!("tab-{}", tab.tab.0)))
             .group("tab-row")
@@ -697,7 +697,7 @@ pub(super) fn clamp_width(width: f32) -> f32 {
     width.clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
-fn tab_label(tab: &FrameTab) -> SharedString {
+fn tab_label(tab: &TabRow) -> SharedString {
     let title = tab.title.trim();
     if !title.is_empty() && title != "about:blank" {
         title.to_owned()
@@ -710,9 +710,13 @@ fn tab_label(tab: &FrameTab) -> SharedString {
 }
 
 /// The tab's label, then what its markers mean.
-pub(super) fn tab_tooltip(tab: &FrameTab, label: &SharedString, asleep: bool) -> SharedString {
+pub(super) fn tab_tooltip(
+    tab: &TabRow,
+    holder: Option<&str>,
+    label: &SharedString,
+    asleep: bool,
+) -> SharedString {
     let agent = tab.agent.as_ref();
-    let holder = tab.notes_holder.as_ref();
     let states = [
         agent.map(|agent| format!("used by {} [{}]", agent.name, agent.mark.glyph)),
         asleep.then(|| "sleeping".to_owned()),
@@ -728,7 +732,7 @@ pub(super) fn tab_tooltip(tab: &FrameTab, label: &SharedString, asleep: bool) ->
 }
 
 /// The service reports no favicons, so each row shows its host's initial.
-fn favicon(tab: &FrameTab, label: &str) -> impl IntoElement {
+fn favicon(tab: &TabRow, label: &str) -> impl IntoElement {
     let host = url::Url::parse(&tab.url).ok().and_then(|url| {
         url.host_str()
             .map(|host| host.trim_start_matches("www.").to_owned())

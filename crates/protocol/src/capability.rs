@@ -123,6 +123,9 @@ pub enum Capability {
     /// Answer, stop or change a tab's requests by rules
     /// (`Context::change_request_rules`).
     RequestRules,
+    /// Save a test sign-in and restore it in another context
+    /// (`Context::save_sign_in`, `Context::restore_sign_in`).
+    TestSignIn,
     /// A capability this version of the protocol does not recognize.
     #[serde(other)]
     Unknown,
@@ -178,6 +181,7 @@ impl Capability {
             Capability::SiteCookies => "site_cookies",
             Capability::LocalCertificates => "local_certificates",
             Capability::RequestRules => "request_rules",
+            Capability::TestSignIn => "test_sign_in",
             Capability::Unknown => "unknown",
         }
     }

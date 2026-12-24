@@ -83,7 +83,7 @@ async fn until(session: &mut Session, mut ready: impl FnMut(&Frame, &SessionEven
             if let SessionEvent::Browser(event) = &event {
                 session.apply_event(event).await.unwrap();
             }
-            if ready(session.frame(), &event) {
+            if ready(&session.frame(), &event) {
                 break;
             }
         }
@@ -364,7 +364,8 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         frame.notes().capture(&id).is_some()
     })
     .await;
-    let notes = session.frame().notes();
+    let frame = session.frame();
+    let notes = frame.notes();
     assert_eq!(notes.items()[0].status, NoteStatus::Answered);
     assert_eq!(notes.pinned_capture(&id), Some(&original));
     assert!(
@@ -542,9 +543,8 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
             && frame.notes().capture(&id).is_some()
     })
     .await;
-    let third_capture = session.frame().notes().capture(&id).unwrap();
+    let third_capture = session.frame().notes().capture(&id).unwrap().clone();
     assert_ne!(third_capture.as_ref(), &second_capture);
-    let third_capture = third_capture.clone();
     session
         .act(Action::Notes(NotesAction::Resolve(id.clone())))
         .await
@@ -717,7 +717,7 @@ async fn shell_keeps_other_tabs_responsive_during_slow_navigation() {
     })
     .await;
     assert_eq!(session.frame().tabs().len(), 1);
-    let active = session.frame().active().unwrap();
+    let active = session.tabs().active().unwrap();
     assert_eq!(active.tab, first);
     assert!(active.navigation_error.is_none());
 }
@@ -750,7 +750,7 @@ async fn shell_stops_a_held_load_without_a_navigation_error() {
     timeout(Duration::from_secs(10), slow.disconnected.notified())
         .await
         .expect("Chromium must abandon the held request");
-    let active = session.frame().active().unwrap();
+    let active = session.tabs().active().unwrap();
     assert!(!active.loading);
     assert!(active.navigation_error.is_none());
 
@@ -776,7 +776,7 @@ async fn shell_without_a_host_explains_why_it_cannot_navigate_a_controlled_tab()
         .act(Action::Submit(tab.clone(), url.clone()))
         .await
         .unwrap();
-    let active = session.frame().active().unwrap();
+    let active = session.tabs().active().unwrap();
     assert_eq!(
         active.navigation_error.as_deref(),
         Some("Hand back control to navigate this tab without a native view.")
@@ -826,7 +826,7 @@ async fn shell_shows_and_stops_a_peers_held_navigation() {
         matches!(event, SessionEvent::Browser(Event::NavigationStarted { tab: started, url }) if started == &tab.0 && url == &slow_url)
     })
     .await;
-    let active = session.frame().active().unwrap();
+    let active = session.tabs().active().unwrap();
     assert!(active.loading, "the peer's navigation must show Stop");
     timeout(
         Duration::from_secs(10),
@@ -846,7 +846,7 @@ async fn shell_shows_and_stops_a_peers_held_navigation() {
         stopped.unwrap_err().code(),
         Some(ErrorCode::NavigationFailed)
     );
-    let active = session.frame().active().unwrap();
+    let active = session.tabs().active().unwrap();
     assert!(!active.loading);
     assert!(active.navigation_error.is_none());
 

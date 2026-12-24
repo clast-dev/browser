@@ -82,7 +82,7 @@ use self::{
     activity::ActivityUi,
     address_suggestions::AddressSuggestions,
     history::{HistoryReply, HistoryUi},
-    idle::{MemoryPressure, Sweep},
+    idle::{MemoryPressure, NativePages, OpenNotes},
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, chrome_view, focus_chrome},
     pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
@@ -96,13 +96,14 @@ use crate::history::Change;
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::search_engines::Engines;
-use crate::sleep::IdleTabs;
 use crate::ui;
 use crate::watched_input::disconnect_message;
 use crate::{
-    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, FrameTab, Navigation, NotesAction,
-    PickerState, Session, SessionEvent, interface_size, sidebar_collapsed, sidebar_width,
+    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, NotesAction, PickerState, Session,
+    SessionEvent, TabRow, Tabs, interface_size, sidebar_collapsed, sidebar_width,
 };
+use clast_browser_kit::sleep::{IdleTabs, Sweep};
+use clast_browser_kit::tabs::Load;
 
 actions!(
     shell,
@@ -261,11 +262,11 @@ struct Reopen {
 }
 
 impl Reopen {
-    fn of(frame: &Frame) -> Self {
-        let tabs = frame.tabs();
+    fn of(open: &Tabs) -> Self {
+        let tabs = open.tabs();
         Self {
             urls: tabs.iter().map(|tab| tab.url.clone()).collect(),
-            active: frame
+            active: open
                 .active()
                 .and_then(|active| tabs.iter().position(|tab| tab.tab == active.tab)),
         }
@@ -279,10 +280,10 @@ impl Reopen {
         let mut opened = Vec::with_capacity(self.urls.len());
         for url in &self.urls {
             session.act(Action::Open).await?;
-            let tab = session.frame().active().expect("an opened tab").tab.clone();
+            let tab = session.tabs().active().expect("an opened tab").tab.clone();
             if url != "about:blank" {
-                let load = Navigation::Submit(url.clone());
-                match session.start_load(tab.clone(), load).await {
+                let load = Load::Address(url.clone());
+                match session.tabs.load(tab.clone(), load).await {
                     Ok(()) | Err(Error::Service(_)) => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -329,18 +330,18 @@ async fn drive(
     ) -> Result<Option<Reopen>, ActionError> {
         let mut view_events = host.take_view_events().expect("new host receiver");
         let mut session = Session::connect(&endpoint).await?;
-        let fresh =
-            session.frame().active().is_none() && session.frame().browser_exit_message().is_none();
+        let fresh = session.tabs().active().is_none() && session.tabs().browser_exit().is_none();
         // A window on the person's profile asks before any agent joins (#105).
         let profile = host
             .store_id()
             .is_some_and(|store| profile::is_profile_store(&store));
         let host = Arc::new(host);
-        session.host = Some(host.clone());
+        let pages = Arc::new(NativePages(host.clone()));
+        session.tabs.set_host(pages.clone());
         if fresh {
             reopen.run(&mut session).await?;
         }
-        advertise(&mut session.requests, profile).await?;
+        advertise(session.tabs.requests(), profile).await?;
         if updates
             .send(Update::Pairing(PairingUpdate::Profile(profile)))
             .await
@@ -348,7 +349,7 @@ async fn drive(
         {
             return Ok(None);
         }
-        let workspace = match session.requests.role() {
+        let workspace = match session.tabs.requests().role() {
             Role::Workspace { workspace }
             | Role::Host { workspace }
             | Role::Feature { workspace }
@@ -358,7 +359,7 @@ async fn drive(
         };
         if updates
             .send(Update::Ready(
-                session.frame().clone(),
+                session.frame(),
                 Some(host.clone()),
                 token.clone(),
                 workspace,
@@ -381,7 +382,7 @@ async fn drive(
         // Ends with this connection: dropping it unwatches.
         let mut _watch: Option<Stream> = None;
         // Copy for Agent's worker, which ends with this connection too.
-        let (socket, share_token) = session.host_access();
+        let (socket, share_token) = session.tabs.access();
         let (sharing, _share_worker) = share::start(socket, share_token, updates.clone());
         if updates.send(Update::ShareReady(sharing)).await.is_err() {
             return Ok(None);
@@ -395,21 +396,22 @@ async fn drive(
         let mut stats: Option<StatsRead> = None;
         let (clip_done, mut finished_clips) = mpsc::unbounded_channel::<Tab>();
         let service = session
-            .requests
+            .tabs
+            .requests()
             .peer_pid()
             .and_then(usage::Process::identify);
         loop {
-            let frame = session.frame();
-            let active = frame.active().map(|tab| tab.tab.clone());
-            idle.observe(frame.tabs(), active.as_ref(), Instant::now());
+            let tabs = session.tabs();
+            let active = tabs.active().map(|tab| tab.tab.clone());
+            idle.observe(tabs.tabs(), active.as_ref(), Instant::now());
             let idle_check = !timeout.is_zero() && sweep.is_none();
             let update = tokio::select! {
                 Some(tab) = finished_clips.recv() => {
-                    if let Some(annotation) = session.frame.notes.annotations.get_mut(&tab.0) {
+                    if let Some(annotation) = session.notes.annotations.get_mut(&tab.0) {
                         annotation.recording_finished();
                         session.rearm_annotation(&tab).await?;
                     }
-                    Update::Changed(session.frame().clone())
+                    Update::Changed(session.frame())
                 }
                 Ok(()) = signins.changed() => {
                     let waiting = signins.borrow_and_update().clone();
@@ -427,13 +429,13 @@ async fn drive(
                             if !session.select_now(&tab) {
                                 // The operation's event can reach the host
                                 // before the engine's regular TabOpened.
-                                session.frame.replace_tabs(session.requests.list_tabs().await?);
+                                session.relist().await?;
                                 if !session.select_now(&tab) {
                                     continue;
                                 }
                             }
                             sweep = None;
-                            let frame = session.frame().clone();
+                            let frame = session.frame();
                             if updates.send(Update::OpenedByAgent { frame, show }).await.is_err() {
                                 return Ok(None);
                             }
@@ -444,7 +446,7 @@ async fn drive(
                             continue;
                         }
                         Some(Command::Restart) => {
-                            let reopen = Reopen::of(session.frame());
+                            let reopen = Reopen::of(session.tabs());
                             // The service ends this workspace with it, so
                             // the next connection opens the tabs again.
                             let message = match endpoint.stop_service().await {
@@ -506,11 +508,11 @@ async fn drive(
                             continue;
                         }
                         Some(Command::Pairing(action)) => {
-                            let update = match action.run(&mut session.requests, &endpoint).await {
+                            let update = match action.run(session.tabs.requests(), &endpoint).await {
                                 Ok(Some(update)) => Update::Pairing(update),
                                 Ok(None) => continue,
                                 Err(Error::Service(error)) => {
-                                    Update::Finished(session.frame().clone(), Some(error.message))
+                                    Update::Finished(session.frame(), Some(error.message))
                                 }
                                 Err(error) => return Err(error.into()),
                             };
@@ -542,7 +544,7 @@ async fn drive(
                         }
                         Err(error) => return Err(error),
                     };
-                    let frame = session.frame().clone();
+                    let frame = session.frame();
                     if editing_note {
                         Update::NoteEditFinished(frame, error)
                     } else if selected_from_chrome && error.is_none() {
@@ -569,9 +571,9 @@ async fn drive(
                         if matches!(event, Event::Lagged { .. }) {
                             // The stream cannot replay pending joins. End them before
                             // subscribing again so nobody waits on a lost prompt.
-                            session.requests.browser().set_joinable(None).await?;
+                            session.tabs.requests().browser().set_joinable(None).await?;
                             session.apply_event(event).await?;
-                            advertise(&mut session.requests, profile).await?;
+                            advertise(session.tabs.requests(), profile).await?;
                             if updates.send(Update::Pairing(PairingUpdate::ClearRequests)).await.is_err() {
                                 return Ok(None);
                             }
@@ -593,22 +595,22 @@ async fn drive(
                             Update::PairedTabOpened { tab: Tab(tab), grant, name }
                         }
                         SessionEvent::Browser(Event::TabOpened { .. } | Event::TabClosed { .. }) => {
-                            if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
+                            if updates.send(Update::Changed(session.frame())).await.is_err() {
                                 return Ok(None);
                             }
                             session.refresh_usage().await?;
-                            Update::Changed(session.frame().clone())
+                            Update::Changed(session.frame())
                         }
                         // Both reconcile the tab list without per-tab events. A failed
                         // count after a browser exit keeps the old footer, not the session.
                         SessionEvent::Browser(Event::Lagged { .. } | Event::BrowserExited { .. }) => {
-                            if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
+                            if updates.send(Update::Changed(session.frame())).await.is_err() {
                                 return Ok(None);
                             }
                             let _ = session.refresh_usage().await;
-                            Update::Changed(session.frame().clone())
+                            Update::Changed(session.frame())
                         }
-                        _ => Update::Changed(session.frame().clone()),
+                        _ => Update::Changed(session.frame()),
                     }
                 }
                 event = view_events.recv() => match event {
@@ -633,7 +635,7 @@ async fn drive(
                         // Waking and sleeping change the loaded tab count.
                         session.refresh_usage().await?;
                         usage_stale = true;
-                        Update::Changed(session.frame().clone())
+                        Update::Changed(session.frame())
                     }
                     // The service refused it already while the person holds a
                     // tab or picks; the host waits for the mount this causes.
@@ -642,15 +644,15 @@ async fn drive(
                         // for changes nothing. The person may also have taken
                         // a tab or started a pick since the service checked:
                         // leave their window, and the request times out.
-                        let frame = session.frame();
                         if Instant::now() >= until
-                            || frame
+                            || session
+                            .tabs()
                             .tabs()
                             .iter()
                             .any(|t| {
                                 t.held_by_you
                                     || matches!(
-                                        frame.notes().picker(&t.tab),
+                                        session.notes.picker(&t.tab),
                                         Some(PickerState::Picking | PickerState::Cancelling)
                                     )
                             })
@@ -663,7 +665,7 @@ async fn drive(
                             continue;
                         }
                         sweep = None;
-                        Update::SelectedByAgent(session.frame().clone())
+                        Update::SelectedByAgent(session.frame())
                     }
                     Ok(ViewEvent::SignedIn(tab, sign_in)) => Update::SignedIn(tab, sign_in),
                     Ok(ViewEvent::LoginForm(tab, form)) => Update::LoginForm(tab, form),
@@ -685,24 +687,24 @@ async fn drive(
                 }, if idle_check => {
                     if std::mem::take(&mut usage_stale) {
                         let _ = session.refresh_usage().await;
-                        if updates.send(Update::Changed(session.frame().clone())).await.is_err() {
+                        if updates.send(Update::Changed(session.frame())).await.is_err() {
                             return Ok(None);
                         }
                     }
                     let now = Instant::now();
-                    for tab in session.frame().tabs() {
+                    let tabs = session.tabs().tabs();
+                    for tab in tabs {
                         if let Some(at) = host.agent_acted_at(&tab.tab) {
                             idle.agent_acted(&tab.tab, at);
                         }
                     }
-                    let candidates = idle.candidates(session.frame().tabs(), now, pressure);
+                    let candidates = idle.candidates(tabs, now, pressure);
                     idle.attempted(&candidates, now);
-                    let person = endpoint.host_token.as_deref().unwrap_or_default();
-                    sweep = Sweep::start(&endpoint, person, &host, candidates, now);
+                    sweep = Sweep::start(pages.clone(), OpenNotes::new(&endpoint), candidates, now);
                     continue;
                 },
             };
-            if active.as_ref() != session.frame().active().map(|tab| &tab.tab) {
+            if active.as_ref() != session.tabs().active().map(|tab| &tab.tab) {
                 sweep = None;
             }
             if updates.send(update).await.is_err() {
@@ -1357,7 +1359,7 @@ impl Shell {
             self.watch_view.clear();
         }
         self.stop_showing();
-        for tab in &mut self.frame.tabs {
+        for tab in self.frame.tabs.tabs_mut() {
             tab.held_by_you = false;
         }
         self.error = error;
@@ -1754,7 +1756,7 @@ impl Shell {
                     window_visibility(native) == WindowVisibility::Unavailable
                 });
                 if (in_use || self.personal_tab().is_some() || (!show && self.home_visible()))
-                    && let Some(previous) = self.frame.active.clone()
+                    && let Some(previous) = self.frame.active().map(|tab| tab.tab.clone())
                 {
                     self.wake_on_selection = false;
                     self.send(Command::KeepSelection(previous), cx);
@@ -2141,7 +2143,7 @@ impl Shell {
 
     fn sync_address(
         &mut self,
-        active: Option<&FrameTab>,
+        active: Option<&TabRow>,
         selected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2917,16 +2919,19 @@ impl Render for Shell {
                     )
                     .children(self.save_offer_bar(cx))
                     .children(self.fill_offer_bar(cx))
-                    .when(active.is_some() && self.frame.active_reloaded(), |frame| {
-                        frame.child(
-                            div()
-                                .px_4()
-                                .py_2()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("This tab reloaded after sleeping."),
-                        )
-                    })
+                    .when(
+                        active.is_some() && self.frame.tabs.active_reloaded(),
+                        |frame| {
+                            frame.child(
+                                div()
+                                    .px_4()
+                                    .py_2()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("This tab reloaded after sleeping."),
+                            )
+                        },
+                    )
                     .when(!self.connected && self.error.is_none(), |frame| {
                         frame.child(
                             div()
@@ -3801,8 +3806,8 @@ mod tests {
         let pressed = window
             .update(cx, |shell, _, cx| {
                 shell.frame.opened(t2.clone());
-                shell.frame.active = Some(t2.clone());
-                shell.frame.tab_mut(&t2.0).unwrap().can_go_back = true;
+                shell.frame.tabs.select(&t2);
+                shell.frame.tabs.tab_mut(&t2.0).unwrap().can_go_back = true;
                 let pressed = shell.on_screen().expect("the window's page shows");
                 shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
                 shell.move_in_history(back, &pressed, cx);
@@ -3848,7 +3853,7 @@ mod tests {
         let frame = |url: &str| {
             let mut frame = Frame::default();
             frame.opened(Tab("t1".into()));
-            frame.tab_mut("t1").unwrap().url = url.into();
+            frame.tabs.tab_mut("t1").unwrap().url = url.into();
             frame
         };
         let toolbar = |shell: &Shell, cx: &App| {
@@ -4177,18 +4182,18 @@ mod tests {
 
     #[test]
     fn a_restart_keeps_the_tabs_in_order_and_the_shown_one() {
-        let mut frame = Frame::default();
+        let mut tabs = Tabs::default();
         for (id, url) in [
             ("t1", "https://a.test/"),
             ("t2", "about:blank"),
             ("t3", "https://c.test/x"),
         ] {
-            frame.opened(Tab(id.into()));
-            frame.tab_mut(id).unwrap().url = url.into();
+            tabs.opened(Tab(id.into()));
+            tabs.tab_mut(id).unwrap().url = url.into();
         }
-        frame.active = Some(Tab("t3".into()));
+        tabs.select(&Tab("t3".into()));
         assert_eq!(
-            Reopen::of(&frame),
+            Reopen::of(&tabs),
             Reopen {
                 urls: vec![
                     "https://a.test/".into(),
@@ -4198,7 +4203,7 @@ mod tests {
                 active: Some(2),
             }
         );
-        assert_eq!(Reopen::of(&Frame::default()), Reopen::default());
+        assert_eq!(Reopen::of(&Tabs::default()), Reopen::default());
     }
 
     /// Restart browser asks the drive loop once, says it is restarting
@@ -4950,7 +4955,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(marks, [("g1", 6, "CC"), ("g2", 7, "CL")]);
-            let tooltip = |tab| sidebar::tab_tooltip(tab, &"Page".into(), false);
+            let tooltip = |tab| sidebar::tab_tooltip(tab, None, &"Page".into(), false);
             tabs.iter().map(tooltip).collect::<Vec<_>>()
         });
         assert_eq!(
@@ -5127,7 +5132,7 @@ mod tests {
                     tab: "destination".into(),
                     identity: None,
                 });
-                destination.active = Some(Tab("destination".into()));
+                destination.tabs.select(&Tab("destination".into()));
                 shell.update(Update::Finished(destination, None), window, cx);
                 assert!(!shell.address_has_focus(window, cx));
                 assert!(shell.focus_page_on_mount);
@@ -5245,7 +5250,7 @@ mod tests {
                 for port in 3000..3003 {
                     let url = format!("http://localhost:{port}/");
                     frame.opened(Tab(port.to_string()));
-                    let tab = frame.tabs.last_mut().unwrap();
+                    let tab = frame.tabs.tabs_mut().last_mut().unwrap();
                     tab.title = "Atlas".into();
                     tab.url = url.clone();
                     tab.loading = false;

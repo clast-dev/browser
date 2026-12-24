@@ -1226,6 +1226,79 @@ digit touches it. A part of a value, such as a token inside stored JSON, they do
 not know. Page code can read and send everything set up here, and a snapshot
 shows what the page shows: use test credentials.
 
+## Saved test sign-ins
+
+Sign in with a test account once and reuse that in later
+[private test workspaces](#unattended-runs) (#619), with MCP's `test_sign_in`
+or the CLI. Chromium only; other engines answer `unsupported`. Only the
+workspace's own agent may: an ordinary workspace, a feature or app grant and
+the host token get `forbidden`.
+
+```sh
+export CLAST_BROWSER_UNATTENDED=1
+eval "$(clast-browser workspace --unattended)"
+clast-browser open http://127.0.0.1:3000/login   # sign in here
+id=$(clast-browser test-sign-in save http://127.0.0.1:3000)
+
+eval "$(clast-browser workspace --unattended)"   # a new, empty workspace
+echo "$id" | clast-browser test-sign-in restore - # before it opens a tab
+clast-browser open http://127.0.0.1:3000/account # signed in
+echo "$id" | clast-browser test-sign-in delete -
+```
+
+`-` reads the id from standard input, which keeps it out of the process list;
+`restore ID` and `delete ID` work too.
+
+`save` takes 1 to 16 origins (`scheme://host[:port]`). Name each one the app
+keeps something on. No request reaches them. The source workspace can end
+afterwards.
+
+| State | Restored |
+| --- | --- |
+| Cookies the origins are sent, session and `HttpOnly` ones and those of a parent domain included | Yes, with value, domain, path, expiry to the second, `Secure`, `HttpOnly` and `SameSite` |
+| localStorage of the origins | Yes |
+| Cookies that expired since the save | No; the reply counts the others |
+| Partitioned cookies (`Partitioned`, CHIPS) | No |
+| sessionStorage, IndexedDB, Cache Storage, service workers, open tabs | No |
+| Anything of another site | No |
+
+Cookies do not know ports, so `save` for one port also takes the cookies
+another server set on the same host. localStorage with text that is not valid
+Unicode (half a surrogate pair) makes `save` fail, since it would come back
+changed.
+
+A restore writes everything or nothing. It answers `bad_request` and leaves the
+workspace as it was when:
+
+- the workspace has or had a tab (one from before a browser crash does not
+  count), any cookie, or localStorage of a saved origin, even if nothing was
+  saved for that one;
+- the file is damaged, or was saved by another engine or by a service with
+  another file format;
+- the browser refuses a cookie or an item.
+
+Should the browser crash or fail to take back what it wrote, the workspace may
+hold a part: every later call that uses the browser fails and says to end it.
+
+A client that hangs up before the restore has the browser leaves nothing
+restored; after that, the restore goes on without it. Opening a tab or saving
+waits for a restore. A restore itself waits for no other call: while a tab opens or a save
+runs in the workspace, it answers `busy`. An id that expired, was deleted or
+never existed answers `unknown_signin`.
+
+The service keeps the sign-in in `test-sign-ins/ID.json` in its state
+directory, readable only by its user (mode 0600 in a 0700 directory on Unix;
+looser ones are refused). After 7 days the id stops working and the service
+deletes the file within an hour, or when it next starts. The file is not
+encrypted. Replies carry the id, the origins and counts, never a name or a
+value. The id is all another private test workspace of the service needs, so
+keep it out of logs. `delete` removes the file; a workspace that restored it
+keeps its copy.
+
+The journal does not record these calls. It and the browsing history hide
+cookie and stored values as they do for [test setup](#test-setup). A page can
+still show them itself.
+
 ## Snapshots and refs
 
 A snapshot is the page's accessibility tree as indented lines. Elements an
@@ -2457,8 +2530,9 @@ hosted WebKit what the tab's password fields held (the last 256 values), also
 URL- or JSON-encoded. The Mac app hides the latter itself: they never reach the
 service. While one was being typed, it is hidden from its fourth character
 on. A password of 1 to 3 characters is hidden only where it is a whole string or
-parameter. On Chromium, a lowercase copy in the host of a URL is hidden too, as
-browsers write hosts in lowercase.
+parameter. On Chromium, a copy in the host of a URL is hidden too, in lowercase
+and with letters outside ASCII encoded (`xn--…`), as browsers write hosts. Such a
+password has to be one or more whole labels of the host.
 `network`'s filters match what is shown, and `search` skips a match that touches a
 hidden value, so neither can be used to guess one. Sizes and positions stay those
 of the original, so they can tell how long a hidden value is.
@@ -3200,7 +3274,9 @@ passwords before the page revealed them. On Chromium, a copy the page keeps
 after the field is gone reads `[secret]` too, in names, text and the hosts and
 URLs of the page and its frames, for the last 256 values the tab's password
 fields held. A value of 1 to 3 characters is then hidden only where it is all of a
-text or parameter. The journal hides the same values, also ones no call typed.
+text or parameter. The start of a password is not recognised: a page that copies
+`Hunter2` while `Hunter22` is being typed shows it in snapshots and the journal,
+as the label `Password` is also the start of `Password1`. The journal hides the same values, also ones no call typed.
 A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
 use the tab's real address. Tab info, tab lists, workflow reports and the notice

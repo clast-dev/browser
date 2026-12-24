@@ -271,6 +271,8 @@ macro_rules! context_methods {
     fn adopt_unloaded(carried: Carried) -> Result<()>;
     fn copy_cookies(cookies: &$a [Cookie]) -> Result<CookieCopy>;
     fn delete_cookies(keys: &$a [CookieKey]) -> Result<()>;
+    fn save_sign_in(origins: &$a [String]) -> Result<SignInState>;
+    fn restore_sign_in(state: &$a SignInState) -> Result<std::result::Result<(), String>>;
     fn pick_start(tab: &$a TabId) -> Result<()>;
     fn pick_cancel(tab: &$a TabId) -> Result<()>;
     fn picking(tab: &$a TabId) -> Result<bool>;

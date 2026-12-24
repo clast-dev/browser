@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use clast_browser_kit::tabs::Load;
 use clast_browser_sdk::{
     Client, ErrorCode, Event, MarkerOutline, Note, NoteAnswer, NoteCapture, NoteImage, NoteMarkers,
-    NoteStatus, Result, Screenshot, Tab,
+    NoteStatus, Result, Screenshot, Tab, TabSummary,
 };
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -333,6 +334,9 @@ pub struct NotesFrame {
     /// The immutable original, independent of later answers.
     pinned: HashMap<String, CaptureImage>,
     round_captures: HashMap<String, HashMap<u64, RoundCapture>>,
+    /// Who claimed each tab's notes. A claim can arrive before its tab's
+    /// `tab_opened` (Codex on #839).
+    holders: HashMap<String, String>,
 }
 
 impl std::fmt::Debug for NotesFrame {
@@ -345,13 +349,51 @@ impl std::fmt::Debug for NotesFrame {
             .field("unavailable", &self.unavailable)
             .field("images_unavailable", &self.images_unavailable)
             .field("opened", &self.opened)
+            .field("holders", &self.holders)
             .finish()
     }
+}
+
+/// Whether the tab must not sleep: its notes point into the page.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn has_open_note(notes: &[Note], tab: &Tab) -> bool {
+    notes
+        .iter()
+        .any(|note| note.tab == tab.0 && note.status != NoteStatus::Resolved)
 }
 
 impl NotesFrame {
     pub fn items(&self) -> &[Note] {
         &self.notes
+    }
+
+    /// The agent that claimed the tab's notes, by the name it gave.
+    pub fn holder(&self, tab: &Tab) -> Option<&str> {
+        self.holders.get(&tab.0).map(String::as_str)
+    }
+
+    pub(super) fn apply_claim_event(&mut self, event: &Event) {
+        match event {
+            Event::NotesClaimed {
+                tab,
+                holder: Some(holder),
+            } => {
+                self.holders.insert(tab.clone(), holder.clone());
+            }
+            Event::NotesClaimed { tab, holder: None } | Event::TabClosed { tab } => {
+                self.holders.remove(tab);
+            }
+            Event::BrowserExited { .. } => self.holders.clear(),
+            _ => {}
+        }
+    }
+
+    /// The service's list carries every holder.
+    pub(super) fn list_claims(&mut self, listing: &[TabSummary]) {
+        self.holders = listing
+            .iter()
+            .filter_map(|tab| Some((tab.tab.0.clone(), tab.notes_claimed_by.clone()?)))
+            .collect();
     }
 
     /// The tab's notes, and every other tab's, each oldest first (#955).
@@ -692,20 +734,20 @@ impl NotesFrame {
 impl Session {
     #[cfg(target_os = "macos")]
     pub(super) async fn pause_annotation(&mut self, tab: &Tab) -> Result<()> {
-        if let Some(annotation) = self.frame.notes.annotations.get_mut(&tab.0)
+        if let Some(annotation) = self.notes.annotations.get_mut(&tab.0)
             && annotation.armed()
         {
-            self.requests.pick_cancel(tab).await?;
+            self.tabs.requests().pick_cancel(tab).await?;
             annotation.picker = MovePicker::Pausing;
         }
         Ok(())
     }
 
     pub(super) async fn rearm_annotation(&mut self, tab: &Tab) -> Result<()> {
-        if let Some(annotation) = self.frame.notes.annotations.get_mut(&tab.0)
+        if let Some(annotation) = self.notes.annotations.get_mut(&tab.0)
             && annotation.picker == MovePicker::Idle
         {
-            self.requests.pick_start(tab).await?;
+            self.tabs.requests().pick_start(tab).await?;
             annotation.picker = MovePicker::Armed;
         }
         Ok(())
@@ -714,15 +756,15 @@ impl Session {
     pub(super) async fn act_on_notes(&mut self, action: NotesAction) -> Result<()> {
         match action {
             NotesAction::Annotate(tab) => {
-                if self.frame.notes.picker(&tab).is_none() {
-                    self.requests.pick_start(&tab).await?;
-                    self.frame.notes.arm_move(&tab);
-                    self.frame.notes.picker.insert(tab.0, PickerState::Picking);
+                if self.notes.picker(&tab).is_none() {
+                    self.tabs.requests().pick_start(&tab).await?;
+                    self.notes.arm_move(&tab);
+                    self.notes.picker.insert(tab.0, PickerState::Picking);
                 }
                 return Ok(());
             }
             NotesAction::UndoMove(tab) => {
-                let Some(previous) = self.frame.notes.previous_target(&tab) else {
+                let Some(previous) = self.notes.previous_target(&tab) else {
                     return Ok(());
                 };
                 let scope = clast_browser_sdk::SnapshotScope {
@@ -731,45 +773,42 @@ impl Session {
                     ..Default::default()
                 };
                 let revision = self
-                    .requests
+                    .tabs
+                    .requests()
                     .snapshot_scoped(&tab, scope)
                     .await
                     .ok()
                     .map(|snap| snap.revision);
-                self.frame.notes.undo_move(&tab, revision);
+                self.notes.undo_move(&tab, revision);
                 self.schedule_markers();
                 return Ok(());
             }
             NotesAction::StartPick(tab) => {
-                if self.frame.notes.picker(&tab).is_none() {
-                    self.requests.pick_start(&tab).await?;
-                    self.frame.notes.picker.insert(tab.0, PickerState::Picking);
+                if self.notes.picker(&tab).is_none() {
+                    self.tabs.requests().pick_start(&tab).await?;
+                    self.notes.picker.insert(tab.0, PickerState::Picking);
                 }
                 return Ok(());
             }
             NotesAction::CancelPick(tab) => {
-                if self.frame.notes.picker(&tab) == Some(&PickerState::Picking) {
-                    self.requests.pick_cancel(&tab).await?;
-                    self.frame
-                        .notes
-                        .picker
-                        .insert(tab.0, PickerState::Cancelling);
+                if self.notes.picker(&tab) == Some(&PickerState::Picking) {
+                    self.tabs.requests().pick_cancel(&tab).await?;
+                    self.notes.picker.insert(tab.0, PickerState::Cancelling);
                 }
                 return Ok(());
             }
             NotesAction::Discard(tab) => {
                 if self
-                    .frame
                     .notes
                     .annotations
                     .get(&tab.0)
                     .is_some_and(Annotation::armed)
                 {
-                    self.requests.pick_cancel(&tab).await?;
+                    self.tabs.requests().pick_cancel(&tab).await?;
                 }
-                self.frame.notes.annotations.remove(&tab.0);
-                if self.frame.notes.picker(&tab).is_some() {
-                    self.frame.notes.picker.remove(&tab.0);
+                self.notes.annotations.remove(&tab.0);
+                if self.notes.picker(&tab).is_some() {
+                    self.notes.picker.remove(&tab.0);
                     self.schedule_markers();
                 }
                 return Ok(());
@@ -779,13 +818,15 @@ impl Session {
                 return Ok(());
             }
             NotesAction::GoToPage(id) => {
-                let Some(note) = self.frame.notes.notes.iter().find(|note| note.note == id) else {
+                let Some(note) = self.notes.notes.iter().find(|note| note.note == id) else {
                     return Ok(());
                 };
                 let (tab, url) = (Tab(note.tab.clone()), note.url.clone());
-                if self.frame.tabs.iter().any(|open| open.tab == tab) {
-                    self.frame.active = Some(tab.clone());
-                    self.start_load(tab, crate::Navigation::Submit(url)).await?;
+                // On the shown tab, the load's start takes down the notice
+                // that its page reloaded.
+                let shown = self.tabs().active().is_some_and(|open| open.tab == tab);
+                if shown || self.tabs.select_now(&tab) {
+                    self.tabs.load(tab, Load::Address(url)).await?;
                     // The marker and outline return once the page loads.
                     self.open_note(Some(id));
                 }
@@ -795,7 +836,7 @@ impl Session {
                 let Some(PickerState::Picked {
                     reference,
                     revision,
-                }) = self.frame.notes.picker(&tab)
+                }) = self.notes.picker(&tab)
                 else {
                     return Ok(());
                 };
@@ -804,30 +845,31 @@ impl Session {
                 // the person their note: it is pinned without one, and only
                 // an error that also fails that attempt surfaces.
                 if self
-                    .requests
+                    .tabs
+                    .requests()
                     .notes()
                     .create_note(&tab, reference, *revision, &text, true)
                     .await
                     .is_err()
                 {
-                    self.requests
+                    self.tabs
+                        .requests()
                         .notes()
                         .create_note(&tab, reference, *revision, &text, false)
                         .await?;
                 }
-                self.frame.notes.picker.remove(&tab.0);
+                self.notes.picker.remove(&tab.0);
                 if self
-                    .frame
                     .notes
                     .annotations
                     .remove(&tab.0)
                     .is_some_and(|a| a.armed())
                 {
-                    self.requests.pick_cancel(&tab).await?;
+                    self.tabs.requests().pick_cancel(&tab).await?;
                 }
             }
             NotesAction::Send(tab) => {
-                self.requests.notes().send_tab_notes(&tab).await?;
+                self.tabs.requests().notes().send_tab_notes(&tab).await?;
             }
             NotesAction::Edit {
                 note,
@@ -835,7 +877,8 @@ impl Session {
                 text,
             } => {
                 let result = self
-                    .requests
+                    .tabs
+                    .requests()
                     .notes()
                     .edit_note(&note, request_revision, &text)
                     .await;
@@ -847,14 +890,20 @@ impl Session {
                 text,
             } => {
                 let result = self
-                    .requests
+                    .tabs
+                    .requests()
                     .notes()
                     .reply_note(&note, request_revision, &text)
                     .await;
                 return self.finish_note_edit(result).await;
             }
             NotesAction::FollowUp { note, text } => {
-                let result = self.requests.notes().follow_up_note(&note, &text).await;
+                let result = self
+                    .tabs
+                    .requests()
+                    .notes()
+                    .follow_up_note(&note, &text)
+                    .await;
                 return self.finish_note_edit(result).await;
             }
             NotesAction::LoadRoundCapture { note, round } => {
@@ -862,10 +911,10 @@ impl Session {
                 return Ok(());
             }
             NotesAction::Resolve(id) => {
-                self.requests.notes().resolve_note(&id).await?;
+                self.tabs.requests().notes().resolve_note(&id).await?;
             }
             NotesAction::Reopen(id) => {
-                self.requests.notes().reopen_note(&id).await?;
+                self.tabs.requests().notes().reopen_note(&id).await?;
             }
         }
         self.refresh_notes().await;
@@ -875,7 +924,7 @@ impl Session {
     async fn finish_note_edit(&mut self, result: Result<Note>) -> Result<()> {
         match result {
             Ok(saved) => {
-                let notes = &mut self.frame.notes.notes;
+                let notes = &mut self.notes.notes;
                 if let Some(note) = notes.iter_mut().find(|note| note.note == saved.note) {
                     *note = saved;
                 } else {
@@ -895,7 +944,7 @@ impl Session {
 
     fn open_note(&mut self, id: Option<String>) {
         self.markers.reveal.clone_from(&id);
-        self.frame.notes.opened = id;
+        self.notes.opened = id;
         self.schedule_markers();
     }
 
@@ -903,17 +952,17 @@ impl Session {
     /// background, so the request connection is free again right away.
     pub(super) async fn refresh_notes(&mut self) {
         match self.read_notes().await {
-            Ok(()) => self.frame.notes.unavailable = None,
-            Err(error) => self.frame.notes.unavailable = Some(error.to_string()),
+            Ok(()) => self.notes.unavailable = None,
+            Err(error) => self.notes.unavailable = Some(error.to_string()),
         }
         self.fetch_captures();
         self.schedule_markers();
     }
 
     async fn read_notes(&mut self) -> Result<()> {
-        let notes = &mut self.frame.notes;
+        let notes = &mut self.notes;
         // The SDK flag includes the person's drafts in the workspace list.
-        notes.notes = self.requests.notes().list_notes(true).await?;
+        notes.notes = self.tabs.requests().notes().list_notes(true).await?;
         notes.captures.retain(|id, capture| {
             notes
                 .notes
@@ -930,7 +979,7 @@ impl Session {
     }
 
     fn load_round_capture(&mut self, note: String, round: u64) {
-        let notes = &mut self.frame.notes;
+        let notes = &mut self.notes;
         if matches!(
             notes.round_capture(&note, round),
             Some(RoundCapture::Loading | RoundCapture::Ready(_))
@@ -958,7 +1007,7 @@ impl Session {
             return;
         }
         self.captures.stale = false;
-        let notes = &self.frame.notes;
+        let notes = &self.notes;
         let originals: Vec<_> = notes
             .notes
             .iter()
@@ -972,9 +1021,8 @@ impl Session {
             return;
         }
         self.captures.fetching_rounds.clone_from(&rounds);
-        self.frame.notes.loading_images = current;
-        let socket = self.endpoint.socket.clone();
-        let token = self.token.clone();
+        self.notes.loading_images = current;
+        let (socket, token) = self.tabs.access();
         self.captures.jobs.spawn(async move {
             let mut update = CaptureUpdate {
                 pinned: Vec::new(),
@@ -1031,7 +1079,7 @@ impl Session {
 
     /// Only keep images for current notes and answers.
     pub(super) fn finish_captures(&mut self, update: Option<CaptureUpdate>) {
-        let notes = &mut self.frame.notes;
+        let notes = &mut self.notes;
         let current = std::mem::take(&mut notes.loading_images);
         match update {
             Some(CaptureUpdate {
@@ -1095,7 +1143,7 @@ impl Session {
         // A loading or sleeping tab keeps the change; its finished load or
         // wake starts the sync.
         let Some(tab) = self
-            .frame
+            .tabs()
             .active()
             .filter(|tab| !tab.loading && !self.markers.asleep.contains(&tab.tab.0))
             .map(|tab| tab.tab.clone())
@@ -1103,15 +1151,12 @@ impl Session {
             return;
         };
         self.markers.dirty = false;
-        let ids = self.frame.notes.marker_ids(&tab);
-        let outline = self
-            .frame
-            .notes
-            .outline(&tab, self.markers.reveal.as_deref());
+        let ids = self.notes.marker_ids(&tab);
+        let outline = self.notes.outline(&tab, self.markers.reveal.as_deref());
         if ids.is_empty()
             && outline.is_none()
             && !self.markers.outlined.contains(&tab.0)
-            && !self.frame.notes.missing.contains_key(&tab.0)
+            && !self.notes.missing.contains_key(&tab.0)
         {
             return;
         }
@@ -1122,8 +1167,7 @@ impl Session {
             Some(MarkerOutline::Note { note, reveal: true }) => Some(note.clone()),
             _ => None,
         };
-        let socket = self.endpoint.socket.clone();
-        let token = self.token.clone();
+        let (socket, token) = self.tabs.access();
         let client = self.markers.client.take();
         self.markers.jobs.spawn(async move {
             // A marker snapshot can wait behind navigation in the host's
@@ -1184,8 +1228,8 @@ impl Session {
         if reply.is_ok() && revealed.is_some() && self.markers.reveal == revealed {
             self.markers.reveal = None;
         }
-        let notes = &mut self.frame.notes;
-        if !self.frame.tabs.iter().any(|open| open.tab == tab) {
+        let notes = &mut self.notes;
+        if self.tabs.tabs().get(&tab).is_none() {
             // The closed tab's sync says nothing about the next one.
             self.markers.outlined.remove(&tab.0);
             self.markers.succeeded();
@@ -1228,6 +1272,47 @@ mod tests {
     use clast_browser_sdk::Bounds;
 
     use super::*;
+
+    #[test]
+    fn unresolved_notes_protect_only_their_own_tab() {
+        let tab = Tab("a".into());
+        let mut note = Note {
+            note: "n1".into(),
+            tab: tab.0.clone(),
+            url: "https://example.test".into(),
+            revision: 1,
+            r#ref: "e1".into(),
+            element: clast_browser_sdk::Untrusted {
+                origin: "https://example.test".into(),
+                nonce: "fixture".into(),
+                text: "button".into(),
+            },
+            text: "Check this".into(),
+            request_revision: Some(1),
+            round: Some(1),
+            history: Vec::new(),
+            linked_to: None,
+            legacy_locked: false,
+            status: NoteStatus::Draft,
+            screenshot: false,
+            answer: None,
+        };
+        for status in [
+            NoteStatus::Draft,
+            NoteStatus::Open,
+            NoteStatus::Acknowledged,
+            NoteStatus::Answered,
+        ] {
+            note.status = status;
+            assert!(has_open_note(std::slice::from_ref(&note), &tab));
+            assert!(!has_open_note(
+                std::slice::from_ref(&note),
+                &Tab("b".into())
+            ));
+        }
+        note.status = NoteStatus::Resolved;
+        assert!(!has_open_note(&[note], &tab));
+    }
 
     #[test]
     fn markers_sync_only_after_a_change() {
