@@ -20,6 +20,7 @@ mod snapshot;
 mod stats;
 pub use stats::memory as process_memory;
 mod test_setup;
+mod touch;
 mod trace;
 
 use std::collections::{HashMap, HashSet};
@@ -34,15 +35,15 @@ use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT}
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
     AnchorMatch, Area, BodyContent, Capability, Carried, Changes, Chord, CloseReason, ColorScheme,
-    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind,
-    DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey, InspectOptions,
-    InspectTarget, Inspected, InspectedPlace, Located, MediaFeatures, Messages, NetworkRequest,
-    PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Recording, ReducedMotion,
-    RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink, SelectedOption,
-    SetupItem, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint,
-    UploadFile, Usage, Viewport, anchor_expression, describe_expression, from_page_json,
-    inspect_expression, parse_inspected,
+    ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, DeviceEmulation, Dialog,
+    DialogKind, DriveInput, Driven, ElementShot, Engine, EngineError, FrameStream, HeldKey,
+    InspectOptions, InspectTarget, Inspected, InspectedPlace, Located, MediaFeatures, Messages,
+    NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded,
+    Recording, ReducedMotion, RequestDetails, ResponseBody, Result, Screenshot, ScriptQuery,
+    SearchLink, SelectedOption, SetupItem, SiteData, StreamFrame, TabEvent, TabEventKind, TabId,
+    TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, TestSetup, Touch,
+    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, UserAgent, Viewport, anchor_expression,
+    describe_expression, from_page_json, inspect_expression, parse_inspected,
 };
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
@@ -78,6 +79,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Navigate,
     Capability::SetViewport,
     Capability::EmulateMedia,
+    Capability::EmulateDevice,
     Capability::TestSetup,
     Capability::History,
     Capability::Snapshot,
@@ -764,6 +766,7 @@ struct Parked {
     session_storage: Option<SessionStorage>,
     viewport: Option<Viewport>,
     media: MediaFeatures,
+    device: DeviceEmulation,
     /// The page that loads for the tab again takes from it too.
     setup: Arc<std::sync::Mutex<test_setup::Active>>,
 }
@@ -1091,6 +1094,8 @@ struct Tab {
     sizing: Mutex<ViewportSizing>,
     /// The confirmed media overrides. Changes hold `busy` through the CDP reply.
     media: std::sync::Mutex<MediaFeatures>,
+    /// The touch and user agent overrides, kept like `media`.
+    device: std::sync::Mutex<DeviceEmulation>,
     /// The CSS size a person's view gave the tab
     /// ([`ChromiumContext::set_view`]), which its window takes back
     /// once a density override ends.
@@ -1129,6 +1134,36 @@ struct ViewportSizing {
     automatic: Option<Scaled>,
     /// Window size before the override, unless a view supplies a newer one.
     initial_css: [f64; 2],
+}
+
+/// The `Emulation.setUserAgentOverride` parameters that make the browser
+/// `product` (`HeadlessChrome/157.0.1.2`) say it runs on an Android phone: the
+/// reduced user agent Chrome sends there, and matching client hints.
+fn mobile_user_agent(product: &str) -> Value {
+    let version = product.rsplit('/').next().unwrap_or(product);
+    let major = version.split('.').next().unwrap_or(version);
+    let brands = |version: &str, other: &str| {
+        json!([
+            { "brand": "Chromium", "version": version },
+            { "brand": "Not-A.Brand", "version": other },
+        ])
+    };
+    json!({
+        "userAgent": format!(
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) \
+             Chrome/{major}.0.0.0 Mobile Safari/537.36"
+        ),
+        "platform": "Linux armv81",
+        "userAgentMetadata": {
+            "brands": brands(major, "99"),
+            "fullVersionList": brands(version, "99.0.0.0"),
+            "platform": "Android",
+            "platformVersion": "10.0.0",
+            "architecture": "",
+            "model": "",
+            "mobile": true,
+        },
+    })
 }
 
 /// Fails with [`EngineError::DialogOpen`] while the page has a dialog open.
@@ -1513,7 +1548,7 @@ impl Shared {
         };
         // Only calls on this tab wait; other tabs restore in parallel.
         let held = restoring.clone().lock_owned().await;
-        let (info, log, loading, session_storage, viewport, media, setup) = match self
+        let (info, log, loading, session_storage, viewport, media, device, setup) = match self
             .slot(tab, |s| match s {
                 Slot::Live(t) => Err(t.clone()),
                 Slot::Unloaded(p) => Ok((
@@ -1523,6 +1558,7 @@ impl Shared {
                     p.session_storage.clone(),
                     p.viewport,
                     p.media,
+                    p.device,
                     p.setup.clone(),
                 )),
             })
@@ -1566,6 +1602,9 @@ impl Shared {
         }
         if !media.is_empty() {
             self.override_media(&fresh, media).await?;
+        }
+        if !device.is_empty() {
+            self.override_device(&fresh, device).await?;
         }
         let url = info.url;
         let shown = if blank { "about:blank" } else { url.as_str() };
@@ -1730,6 +1769,7 @@ impl Shared {
                 session_storage: None,
                 viewport: tab.sizing.get_mut().explicit,
                 media: *tab.media.get_mut().unwrap_or_else(|e| e.into_inner()),
+                device: *tab.device.get_mut().unwrap_or_else(|e| e.into_inner()),
                 setup: tab.revision.shared_setup(),
             };
             registry.insert(id.to_owned(), Slot::Unloaded(Box::new(parked)));
@@ -2324,6 +2364,7 @@ impl Shared {
             scaled: std::sync::Mutex::new(None),
             sizing: Mutex::default(),
             media: Default::default(),
+            device: Default::default(),
             view_size: std::sync::Mutex::new(None),
             resized: Default::default(),
             pressed: AtomicBool::default(),
@@ -2700,9 +2741,15 @@ impl Shared {
     async fn release_button(&self, tab: &Tab) -> Result<()> {
         let button = {
             let mut button = lock_button(tab);
-            std::mem::take(&mut button.down).then_some(button.at)
+            std::mem::take(&mut button.down).then_some((button.at, button.touch))
         };
-        let Some([x, y]) = button else { return Ok(()) };
+        let Some(([x, y], finger)) = button else {
+            return Ok(());
+        };
+        if finger {
+            let lift = touch::event("touchEnd", None, keys::modifiers(&lock_held(tab)));
+            return self.release_input(tab, touch::METHOD, lift).await;
+        }
         let release = json!({
             "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0,
             "clickCount": 1, "modifiers": keys::modifiers(&lock_held(tab)),
@@ -2899,6 +2946,46 @@ impl Shared {
             let [_, _, _, _, scale, _] = self.viewport_sample(tab).await?;
             *tab.resized.lock().unwrap_or_else(|e| e.into_inner()) = Some(Scaled { scale, css });
             tab.restyled.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn override_device(&self, tab: &Tab, update: DeviceEmulation) -> Result<()> {
+        refuse_open(&tab.revision.dialog())?;
+        clast_browser_engine::may_start()?;
+        // Kept before the calls, as `media` is.
+        {
+            let mut device = tab.device.lock().unwrap_or_else(|e| e.into_inner());
+            *device = DeviceEmulation {
+                touch: update
+                    .touch
+                    .or(device.touch)
+                    .filter(|value| *value != Touch::Default),
+                user_agent: update
+                    .user_agent
+                    .or(device.user_agent)
+                    .filter(|value| *value != UserAgent::Default),
+            };
+        }
+        if let Some(touch) = update.touch {
+            let on = match touch {
+                Touch::On => json!({ "enabled": true, "maxTouchPoints": 5 }),
+                Touch::Default => json!({ "enabled": false }),
+            };
+            self.call_any(tab, "Emulation.setTouchEmulationEnabled", on)
+                .await?;
+        }
+        if let Some(user_agent) = update.user_agent {
+            let agent = match user_agent {
+                UserAgent::Mobile => {
+                    let version = self.cdp.call(None, "Browser.getVersion", json!({})).await;
+                    mobile_user_agent(&str_field(&version.map_err(engine)?, "product")?)
+                }
+                // Empty is the browser's own, client hints included.
+                UserAgent::Default => json!({ "userAgent": "" }),
+            };
+            self.call_any(tab, "Emulation.setUserAgentOverride", agent)
+                .await?;
         }
         Ok(())
     }
@@ -3496,28 +3583,35 @@ impl Shared {
         self.press_at(tab, [x, y]).await
     }
 
-    /// Presses and releases the left button where the pointer is.
+    /// Presses and releases the left button where the pointer is, or taps
+    /// there in a tab with touch.
     async fn press_at(&self, tab: &Tab, [x, y]: [f64; 2]) -> Result<()> {
         let held = keys::modifiers(&lock_held(tab));
         let mouse = |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1, "modifiers": held });
+        let (method, press, release, undo) = if tab.has_touch() {
+            (
+                touch::METHOD,
+                touch::event("touchStart", Some([x, y]), held),
+                touch::event("touchEnd", None, held),
+                touch::event("touchCancel", None, held),
+            )
+        } else {
+            (
+                "Input.dispatchMouseEvent",
+                mouse("mousePressed"),
+                mouse("mouseReleased"),
+                mouse("mouseReleased"),
+            )
+        };
         // A press is always followed by a release, so a dropped click never
         // leaves the button down in the page.
-        let release = Undo::new(
-            &self.cdp,
-            tab,
-            "Input.dispatchMouseEvent",
-            mouse("mouseReleased"),
-        );
+        let undo = Undo::new(&self.cdp, tab, method, undo);
         // A page that closes itself on the click detaches its session, and
         // Chromium may drop the input's reply: the click was delivered (#705).
         // A detach alone is no proof (another inspector can take the session
         // over), so the target must be gone too. Returns whether it is.
-        let input = |kind| async move {
-            let Err(e) = self
-                .cdp
-                .call(Some(&tab.session), "Input.dispatchMouseEvent", mouse(kind))
-                .await
-            else {
+        let input = |event| async move {
+            let Err(e) = self.cdp.call(Some(&tab.session), method, event).await else {
                 return Ok(false);
             };
             if e.detached
@@ -3530,10 +3624,10 @@ impl Shared {
             }
             Err(engine(e))
         };
-        let closed = self.unless_dialog(tab, input("mousePressed")).await?;
-        release.disarm();
+        let closed = self.unless_dialog(tab, input(press)).await?;
+        undo.disarm();
         if !closed {
-            self.unless_dialog(tab, input("mouseReleased")).await?;
+            self.unless_dialog(tab, input(release)).await?;
         }
         Ok(())
     }
@@ -4934,22 +5028,24 @@ impl Context for ChromiumContext {
         let mut session_storage = Vec::new();
         let mut viewports = Vec::new();
         let mut media = Vec::new();
+        let mut devices = Vec::new();
         let mut setups = Vec::new();
         for (id, info) in listed {
-            let (next_ref, viewport, overrides, setup) = match registry.get(&id.0) {
+            let (next_ref, viewport, overrides, device, setup) = match registry.get(&id.0) {
                 Some(Slot::Unloaded(p)) => {
                     if let Some((origin, items)) = &p.session_storage {
                         session_storage.push((id.clone(), origin.clone(), items.clone()));
                     }
                     let setup = lock_setup(&p.setup).setup.clone();
-                    (p.refs.next, p.viewport, p.media, setup)
+                    (p.refs.next, p.viewport, p.media, p.device, setup)
                 }
                 Some(Slot::Live(t)) => {
                     let next_ref = t.refs.lock().await.next;
                     let viewport = t.sizing.lock().await.explicit;
                     let overrides = *t.media.lock().unwrap_or_else(|e| e.into_inner());
+                    let device = *t.device.lock().unwrap_or_else(|e| e.into_inner());
                     let setup = t.revision.setup().setup.clone();
-                    (next_ref, viewport, overrides, setup)
+                    (next_ref, viewport, overrides, device, setup)
                 }
                 None => continue,
             };
@@ -4958,6 +5054,9 @@ impl Context for ChromiumContext {
             }
             if !overrides.is_empty() {
                 media.push((id.clone(), overrides));
+            }
+            if !device.is_empty() {
+                devices.push((id.clone(), device));
             }
             // Also when nothing waits: ids count on.
             setups.push((id.clone(), setup));
@@ -4970,6 +5069,7 @@ impl Context for ChromiumContext {
             tabs,
             viewports,
             media,
+            devices,
             setup: setups,
             next_tab: self.next_tab.load(Ordering::Relaxed),
             site_data,
@@ -4995,12 +5095,14 @@ impl Context for ChromiumContext {
         let mut registry = self.tabs.lock().await;
         let mut viewports: HashMap<_, _> = carried.viewports.into_iter().collect();
         let mut media: HashMap<_, _> = carried.media.into_iter().collect();
+        let mut devices: HashMap<_, _> = carried.devices.into_iter().collect();
         let mut setups: HashMap<_, _> = carried.setup.into_iter().collect();
         // Ids are never reused, closed tabs' included.
         self.next_tab.fetch_max(carried.next_tab, Ordering::Relaxed);
         for (id, info, next_ref) in carried.tabs {
             let viewport = viewports.remove(&id);
             let media = media.remove(&id).unwrap_or_default();
+            let device = devices.remove(&id).unwrap_or_default();
             let setup = test_setup::Active::new(setups.remove(&id).unwrap_or_default());
             let session_storage = session_storage.remove(&id);
             self.next_tab
@@ -5027,6 +5129,7 @@ impl Context for ChromiumContext {
                 session_storage,
                 viewport,
                 media,
+                device,
                 setup: Arc::new(std::sync::Mutex::new(setup)),
             };
             registry.insert(id.0, Slot::Unloaded(Box::new(parked)));
@@ -5291,6 +5394,25 @@ impl Context for ChromiumContext {
         .map_err(|error| EngineError::Engine(error.to_string()))?
     }
 
+    async fn emulate_device(&self, tab: &TabId, device: DeviceEmulation) -> Result<()> {
+        clast_browser_engine::may_start()?;
+        let tab = self.tab(tab).await?;
+        let busy = tab.busy.clone().lock_owned().await;
+        let engine = self.0.clone();
+        let check = clast_browser_engine::StartCheck::current();
+        // Both overrides go out even if the caller leaves between them.
+        tokio::spawn(async move {
+            let _busy = busy;
+            clast_browser_engine::checking_start(
+                move || check.run(),
+                engine.override_device(&tab, device),
+            )
+            .await
+        })
+        .await
+        .map_err(|error| EngineError::Engine(error.to_string()))?
+    }
+
     async fn emulate_media(&self, tab: &TabId, features: MediaFeatures) -> Result<()> {
         clast_browser_engine::may_start()?;
         let tab = self.tab(tab).await?;
@@ -5480,12 +5602,15 @@ impl Context for ChromiumContext {
             .flatten()
             .find_map(|q| visible_center(q, viewport))
             .ok_or_else(|| EngineError::NotInteractable(r.to_owned(), "no visible box".into()))?;
-        self.call(
-            &tab,
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mouseMoved", "x": x, "y": y, "modifiers": keys::modifiers(&lock_held(&tab)) }),
-        )
-        .await?;
+        // A finger has no hover: the page gets the tap alone.
+        if !tab.has_touch() {
+            self.call(
+                &tab,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y, "modifiers": keys::modifiers(&lock_held(&tab)) }),
+            )
+            .await?;
+        }
         self.checked_click(&tab, r, &element, x, y).await
     }
 
@@ -8107,6 +8232,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn device_overrides_survive_unloading_and_context_replacement() {
+        const PAGE: &str = concat!(
+            "data:text/html,<title>initial</title><script>",
+            "document.title = [navigator.maxTouchPoints, 'ontouchstart' in window, ",
+            "navigator.userAgent.includes('Mobile')].join('/')",
+            "</script>"
+        );
+        let (chromium, context) = launched().await;
+        context.set_max_loaded_tabs(Some(1)).unwrap();
+        let tab = context.open_tab(None).await.unwrap();
+        let phone = DeviceEmulation {
+            touch: Some(Touch::On),
+            user_agent: Some(UserAgent::Mobile),
+        };
+        context.emulate_device(&tab, phone).await.unwrap();
+        context.navigate(&tab, PAGE).await.unwrap();
+        let other = context.open_tab(None).await.unwrap();
+        assert!(context.live_tab(&tab).await.unwrap().is_none());
+        context.close_tab(&other).await.unwrap();
+        context.reload(&tab).await.unwrap();
+        assert_eq!(context.tab_info(&tab).await.unwrap().title, "5/true/true");
+
+        let carried = context.carry().await.unwrap();
+        let replacement = chromium.create_context().await.unwrap();
+        replacement.adopt_unloaded(carried).await.unwrap();
+        replacement.reload(&tab).await.unwrap();
+        let title = replacement.tab_info(&tab).await.unwrap().title;
+        assert_eq!(title, "5/true/true");
+    }
+
+    /// A finger held down is lifted as a finger, also once touch is off, and
+    /// a swipe whose page navigates stops and leaves no finger down.
+    #[tokio::test]
+    async fn a_finger_never_stays_down() {
+        const PAGE: &str = "data:text/html,<title>-</title><style>body{margin:0}</style>\
+            <button style='width:300px;height:300px'>B</button><script>const said = [];\
+            for (const n of ['touchstart','touchend','touchcancel','mousedown'])\
+            addEventListener(n, () => { said.push(n); document.title = said.join() })</script>";
+        const LEAVES: &str = "data:text/html,<button style='width:300px;height:300px'>B</button>\
+            <script>addEventListener('touchmove', () => { location.href = 'about:blank' }, {once: true})</script>";
+        let (_chromium, context) = launched().await;
+        let touch = |touch| DeviceEmulation {
+            touch: Some(touch),
+            user_agent: None,
+        };
+        let frame = PointFrame {
+            border: true,
+            frac: false,
+            observed: None,
+        };
+        let tab = context.open_tab(None).await.unwrap();
+        context
+            .emulate_device(&tab, touch(Touch::On))
+            .await
+            .unwrap();
+        context.navigate(&tab, PAGE).await.unwrap();
+        let button = context.locate(&tab, "button").await.unwrap().unwrap().r#ref;
+        let down = Pointer::Down([50.0, 50.0]);
+        context.pointer(&tab, &button, &down, frame).await.unwrap();
+        context
+            .emulate_device(&tab, touch(Touch::Default))
+            .await
+            .unwrap();
+        context.release_keys(&tab).await.unwrap();
+        let title = context.tab_info(&tab).await.unwrap().title;
+        assert!(title.starts_with("touchstart,touchend"), "{title}");
+
+        context
+            .emulate_device(&tab, touch(Touch::On))
+            .await
+            .unwrap();
+        context.navigate(&tab, LEAVES).await.unwrap();
+        let button = context.locate(&tab, "button").await.unwrap().unwrap().r#ref;
+        // Long enough for the new page to commit under it.
+        let ends = [[50.0, 250.0], [50.0, 20.0]];
+        let swipe = Pointer::Drag(ends.repeat(15));
+        let stopped = context.pointer(&tab, &button, &swipe, frame).await;
+        assert!(
+            matches!(stopped, Err(EngineError::Interrupted(_))),
+            "{stopped:?}"
+        );
+        // A second finger would be refused as one too many.
+        context.navigate(&tab, PAGE).await.unwrap();
+        let button = context.locate(&tab, "button").await.unwrap().unwrap().r#ref;
+        context.click(&tab, &button).await.unwrap();
+        let title = context.tab_info(&tab).await.unwrap().title;
+        assert!(title.starts_with("touchstart,touchend"), "{title}");
+    }
+
+    #[tokio::test]
     async fn a_recording_follows_only_its_visible_element_and_trusted_pointer() {
         const PAGE: &str = "data:text/html,<body style='background:blue;min-height:1800px'>\
             <button style='position:absolute;top:200px;left:100px;width:80px;height:60px;\
@@ -9081,6 +9296,7 @@ mod tests {
                 session_storage: None,
                 viewport: None,
                 media: MediaFeatures::default(),
+                device: DeviceEmulation::default(),
                 setup: Arc::default(),
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));
@@ -9964,6 +10180,7 @@ mod tests {
                 session_storage: None,
                 viewport: None,
                 media: MediaFeatures::default(),
+                device: DeviceEmulation::default(),
                 setup: Arc::default(),
             };
             registry.insert(a.0.clone(), Slot::Unloaded(Box::new(parked)));

@@ -900,7 +900,7 @@ is read, so a page loaded after it sees the new size. The presets are
 An unknown preset, a preset with a size or reset, half a size or a size out
 of range is refused before anything is resized (`bad_request` in MCP and
 the service, exit 1 in the CLI). Touch input and the user agent do not
-change.
+change; [`emulate_device`](#touch-and-a-mobile-user-agent) sets those.
 
 Check `workspace_capabilities` for `set_viewport`. A hosted workspace supports
 it only when the app declares it. The Mac app uses WebKit's private device
@@ -931,6 +931,52 @@ The override reaches the page and its frames, a cross-site frame included.
 on its next frame, which a tab in the background gets later, so read a page
 that reacts to them with a workflow `wait` step rather than at once. Journal
 events record the call, but `journal save` cannot replay it yet.
+
+## Touch and a mobile user agent
+
+On Chromium, give one tab touch input, a phone's user agent, or both, through
+MCP's `emulate_device` or the CLI (#622):
+
+```sh
+clast-browser device t1 phone                      # size, touch and user agent
+clast-browser device t1 phone --user-agent default # size and touch
+clast-browser device t1 --touch on
+clast-browser device t1 --touch default --user-agent default
+```
+
+The presets are those of `set_viewport`, which still changes only the size. A
+phone preset adds touch and the mobile user agent, a tablet only touch, and a
+desktop clears both. `touch` (`on`, `default`) or `user_agent` (`mobile`,
+`default`) in the same call wins over the preset. Without a preset, what a call
+leaves out stays as it is. A reset keeps the size; use `set_viewport` for that.
+Call it before you navigate: the request and the page's scripts then see the
+device from the start. After a change on a loaded page, reload it.
+
+With touch on, the page reports 5 touch points, has touch events and matches
+`(pointer: coarse)`. An agent's input is one finger:
+
+| Call | What the page gets |
+| --- | --- |
+| `click`, `pointer` click | A tap: touch and pointer events, then `click`. |
+| `pointer` drag | A swipe. It scrolls what a finger would, by about its length, and the page comes to rest before the call returns. It goes on when the element moves, as scrolling moves it. |
+| `pointer` down, move, up | One finger held across calls. |
+| `pointer` hover, or move with no finger down | Nothing: the call answers `unsupported`. |
+| `pointer` wheel | A mouse wheel, as without touch. |
+
+Before a tap in a frame, the page still gets one mouse move, which finds the
+frame. A person who takes the tab over keeps their mouse.
+
+The mobile user agent is Chrome's own on Android (`Android 10; K`, `Mobile`),
+with this Chromium's major version. Requests and `navigator.userAgent` carry it,
+in frames of other sites and in workers too. The client hints agree
+(`Sec-CH-UA-Mobile: ?1`, platform `Android`) with these limits: the brand is
+`Chromium`, not `Google Chrome`, the platform version is always `10.0.0`, and
+the model is empty. There is no other user agent to choose.
+
+A tab the page opens starts without these overrides. They last until the tab
+closes, also when it unloads and loads again. Check `workspace_capabilities`
+for `emulate_device`; other engines return `unsupported`. Journal events record
+the call, but `journal save` cannot replay it yet.
 
 ## Test setup
 
@@ -2935,7 +2981,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | --- | --- |
 | `list_tabs`, `subscribe` | Lists and streams only the shared tab and its descendants. |
 | `tab_info`, `snapshot`, `inspect`, `screenshot`, `picked_anchor`, `lookup_anchor` | Allowed on those tabs, subject to engine capabilities. Recording clips is host-only. |
-| `close_tab`, `navigate`, `set_viewport`, `emulate_media`, `back`, `forward`, `reload`, `stop` | Allowed on those tabs. Closing the shared tab disconnects its grant. |
+| `close_tab`, `navigate`, `set_viewport`, `emulate_media`, `emulate_device`, `back`, `forward`, `reload`, `stop` | Allowed on those tabs. Closing the shared tab disconnects its grant. |
 | `click`, `type`, `press`, `fill`, `select_option`, `paste`, `upload`, `pointer`, `answer_dialog`, `key_down`, `key_up` | Allowed on those tabs, subject to the normal controls and capabilities. |
 | `upload_start`, `upload_chunk`, `upload_discard` | Stage or discard an upload on the caller's connection. |
 | `open_tab`, `select_tab`, `pick_start`, `pick_cancel`, `request_human` | Forbidden. A page can still open a descendant. |

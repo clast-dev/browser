@@ -65,6 +65,67 @@ pub enum ReducedMotion {
     Default,
 }
 
+/// Updates the device a tab poses as (#622). An omitted field keeps its
+/// current override, and `default` restores the browser's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceEmulation {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub touch: Option<Touch>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub user_agent: Option<UserAgent>,
+}
+
+impl DeviceEmulation {
+    pub fn is_empty(self) -> bool {
+        self.touch.is_none() && self.user_agent.is_none()
+    }
+
+    /// What an [`Op::EmulateDevice`] with `preset` changes: the preset's size
+    /// and device, with the fields given here in place of the preset's.
+    pub fn with_preset(self, preset: Option<&str>) -> Result<(Option<Viewport>, Self), String> {
+        let Some(name) = preset else {
+            if self.is_empty() {
+                return Err("give a preset, touch or user_agent".into());
+            }
+            return Ok((None, self));
+        };
+        let preset = find_preset(name)?;
+        let device = preset.device();
+        let device = Self {
+            touch: self.touch.or(device.touch),
+            user_agent: self.user_agent.or(device.user_agent),
+        };
+        Ok((Some(preset.viewport), device))
+    }
+}
+
+/// Whether a tab has a touch screen. With one, an agent's click is a tap and
+/// a [`Gesture`] is one finger's; one only a mouse can make fails with
+/// [`ErrorCode::Unsupported`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Touch {
+    On,
+    Default,
+}
+
+/// The browser a tab says it is, in requests and to its page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UserAgent {
+    /// This Chromium version on an Android phone.
+    Mobile,
+    Default,
+}
+
 /// A tab's size in CSS pixels and its device pixel ratio.
 ///
 /// The service accepts dimensions from 1 to 8192, scale greater than 0 and
@@ -97,13 +158,33 @@ impl Viewport {
 
 /// A named viewport size and density for testing a layout (#612): what
 /// MCP's `viewport_presets`, the CLI's `viewport-presets` and a workflow's
-/// `set_viewport` step offer. Touch and the user agent stay as they are.
+/// `set_viewport` step offer. Those set only the size; an
+/// [`Op::EmulateDevice`] also sets what [`ViewportPreset::device`] names.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportPreset {
     pub name: &'static str,
     /// `phone`, `tablet` or `desktop`.
     pub kind: &'static str,
     pub viewport: Viewport,
+}
+
+impl ViewportPreset {
+    /// Phones and tablets have touch, and phones a mobile user agent. Tablet
+    /// browsers ask for desktop pages, so a tablet keeps the browser's own.
+    pub fn device(&self) -> DeviceEmulation {
+        let touch = match self.kind {
+            "phone" | "tablet" => Touch::On,
+            _ => Touch::Default,
+        };
+        let user_agent = match self.kind {
+            "phone" => UserAgent::Mobile,
+            _ => UserAgent::Default,
+        };
+        DeviceEmulation {
+            touch: Some(touch),
+            user_agent: Some(user_agent),
+        }
+    }
 }
 
 const fn preset(
@@ -149,13 +230,7 @@ pub fn viewport_choice(
 ) -> Result<Option<Viewport>, String> {
     let sized = width.is_some() || height.is_some() || scale.is_some();
     let size = match (preset, sized, reset) {
-        (Some(name), false, None) => viewport_preset(name).ok_or_else(|| {
-            let names: Vec<_> = VIEWPORT_PRESETS.iter().map(|p| p.name).collect();
-            format!(
-                "unknown viewport preset {name:?}; use one of {}",
-                names.join(", ")
-            )
-        })?,
+        (Some(name), false, None) => find_preset(name)?.viewport,
         (None, true, None) => match (width, height) {
             (Some(width), Some(height)) => Viewport {
                 width,
@@ -208,6 +283,17 @@ pub fn viewport_text(viewport: Option<Viewport>) -> String {
         Some(v) => format!("{}x{}@{}", v.width, v.height, v.scale),
         None => "reset".into(),
     }
+}
+
+fn find_preset(name: &str) -> Result<&'static ViewportPreset, String> {
+    let named = VIEWPORT_PRESETS.iter().find(|p| p.name == name);
+    named.ok_or_else(|| {
+        let names: Vec<_> = VIEWPORT_PRESETS.iter().map(|p| p.name).collect();
+        format!(
+            "unknown viewport preset {name:?}; use one of {}",
+            names.join(", ")
+        )
+    })
 }
 
 /// The preset named `name`, if any.
@@ -1916,6 +2002,20 @@ pub enum Op {
         tab: String,
         #[serde(flatten)]
         features: MediaFeatures,
+    },
+    /// Set or clear the tab's touch input and user agent (#622). A `preset`
+    /// from [`VIEWPORT_PRESETS`] also sets the size, and what `device` leaves
+    /// out ([`DeviceEmulation::with_preset`]).
+    EmulateDevice {
+        tab: String,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        preset: Option<String>,
+        #[serde(flatten)]
+        device: DeviceEmulation,
     },
     /// Adds what the tab's next documents start with ([`SetupItem`]), or
     /// sets a cookie in the workspace. Only in a private test workspace:

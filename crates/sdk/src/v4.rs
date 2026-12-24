@@ -12,8 +12,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::{
-    Area, CloseReason, Error, ErrorBody, ErrorCode, Event, MediaFeatures, Notice, Op, Reply,
-    ReplyIdentity, Result, Role, Screenshot, Subscription, Tab, Viewport, WatchFrame,
+    Area, CloseReason, DeviceEmulation, Error, ErrorBody, ErrorCode, Event, MediaFeatures, Notice,
+    Op, Reply, ReplyIdentity, Result, Role, Screenshot, Subscription, Tab, Viewport, WatchFrame,
     WorkspaceCapabilities, reply_result, unexpected,
 };
 #[cfg(feature = "browser")]
@@ -187,6 +187,24 @@ impl MultiplexClient {
             .request(Op::EmulateMedia {
                 tab: tab.0.clone(),
                 features,
+            })
+            .await?;
+        expect_done(response.result?)
+    }
+
+    /// Set or clear touch input and the user agent on one tab, as
+    /// [`super::Client::emulate_device`] does.
+    pub async fn emulate_device(
+        &self,
+        tab: &Tab,
+        preset: Option<&str>,
+        device: DeviceEmulation,
+    ) -> Result<()> {
+        let response = self
+            .request(Op::EmulateDevice {
+                tab: tab.0.clone(),
+                preset: preset.map(str::to_owned),
+                device,
             })
             .await?;
         expect_done(response.result?)

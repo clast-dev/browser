@@ -28,7 +28,10 @@ const PARSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// for it, and the page never saw the button go up (#328). `events` was
 /// subscribed before the drag, so the commit and its `DOMContentLoaded` are
 /// in it, unless a busy stream dropped them: then the wait runs out.
-async fn parsed(events: &mut tokio::sync::broadcast::Receiver<crate::cdp::Event>, tab: &Tab) {
+pub(crate) async fn parsed(
+    events: &mut tokio::sync::broadcast::Receiver<crate::cdp::Event>,
+    tab: &Tab,
+) {
     use tokio::sync::broadcast::error::RecvError;
     let mut loader: Option<String> = None;
     let parsed = async {
@@ -75,6 +78,8 @@ async fn parsed(events: &mut tokio::sync::broadcast::Receiver<crate::cdp::Event>
 pub(crate) struct Button {
     pub(crate) down: bool,
     pub(crate) at: [f64; 2],
+    /// It is a finger on the screen, not a mouse button.
+    pub(crate) touch: bool,
 }
 
 /// Run on an element in an isolated world, for an element screenshot: its
@@ -128,6 +133,7 @@ impl Shared {
         pointer: &Pointer,
         frame: PointFrame,
     ) -> Result<()> {
+        let finger = self.finger(tab, pointer)?;
         let element = self
             .page_element(tab, r)
             .await
@@ -203,6 +209,9 @@ impl Shared {
             .map_err(EngineError::before_input)?;
         if placed.frame.as_ref().is_some_and(&stale) {
             return Err(unobserved("only the scroll ran, no pointer event was sent"));
+        }
+        if finger {
+            return self.touch(tab, pointer, &placed.points).await;
         }
         let held = keys::modifiers(&lock_held(tab));
         // A button held across calls stays down in every move.
@@ -331,6 +340,7 @@ impl Shared {
                 *lock_button(tab) = Button {
                     down: true,
                     at: first,
+                    touch: false,
                 };
                 let pressed = self
                     .call(

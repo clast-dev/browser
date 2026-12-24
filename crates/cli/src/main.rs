@@ -17,6 +17,7 @@
 //! clast-browser test-setup TAB           # what waits for the tab's next page
 //! clast-browser test-setup TAB add '{"script":{"source":"window.ready = true"}}'  # or - for stdin
 //! clast-browser test-setup TAB remove ID | clear
+//! clast-browser device TAB [PRESET] [--touch on|default] [--user-agent mobile|default]  # touch input, a phone's user agent
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
 //! clast-browser inspect TAB REF | --selector CSS [--depth N] [--max-bytes N]
@@ -149,10 +150,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clast_browser_sdk::{
-    Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, JoinRole,
-    MediaFeatures, Origin, Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit,
-    WorkflowReport, WorkspaceEngine, WorkspaceOptions, describe_notice, describe_receipt,
-    parse_workspace_engine, settings, workspace_engine_from_env,
+    Area, Client, DeviceEmulation, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason,
+    JoinRole, MediaFeatures, Origin, Provenance, SecretValue, SessionState, SnapshotScope, Tab,
+    Target, Unit, WorkflowReport, WorkspaceEngine, WorkspaceOptions, describe_notice,
+    describe_receipt, parse_workspace_engine, settings, workspace_engine_from_env,
 };
 use clast_browser_sdk::{
     Level, MISSED_EVENTS, MessageFilter, NetworkFilter, describe_inspected, describe_messages,
@@ -164,7 +165,7 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
 };
 
-const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | test-setup TAB [add JSON|- | remove ID | clear] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
+const USAGE: &str = "usage: clast-browser --version | serve --socket PATH --state-dir DIR [...] | mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | [--action ID] CHANGE | receipt ID | workspace [--engine auto|chromium|webkit|firefox] [--show-revealed-passwords | --unattended] | claim [CODE] | open [URL] | navigate TAB URL | snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N] | inspect TAB REF [--depth N] [--max-bytes N] | inspect TAB --selector CSS [--depth N] [--max-bytes N] | click TAB REF | type TAB REF TEXT | press TAB [REF] KEY | fill TAB REF TEXT | fill-login TAB REF | select-option TAB REF OPTION | paste TAB [REF] TEXT | upload TAB REF FILE... | answer-dialog TAB accept|dismiss [TEXT] | pointer TAB REF GESTURE [--border] [--frac] [--observation ID] | screenshot TAB FILE [--ref REF] | console --tab TAB [--min-level debug|info|warning|error] [--json] | network TAB [--url TEXT] [--failed] [--since POINT] [--type TYPE] [--method METHOD] | network-messages TAB ID [--since POINT] [--limit N] [--max-bytes N] | request TAB ID [--max-bytes N] | scripts TAB [--search TEXT] [--script ID] [--line N [--column N]] [--max-bytes N] [--limit N] | site-brief TAB [--json FILE] | tabs | select TAB | viewport TAB PRESET|WxH[@SCALE]|reset | viewport-presets | media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | device TAB [PRESET] [--touch on|default] [--user-agent mobile|default] | test-setup TAB [add JSON|- | remove ID | clear] | close TAB | request-human TAB login|captcha|confirm|other [DETAIL] | request-human TAB --resolved | request-site-signin SITE | config list | config get KEY | config set KEY VALUE | install-service | uninstall-service | stats | sessions list | sessions tabs ID | sessions end ID [--delete-space] | sessions cancel-end ID | sessions revive ID | sessions grant ID NAME --role feature|app | sessions grants ID | sessions revoke ID GRANT | journal list [--json] | journal show SESSION [--json] | journal save SESSION --from EVENT --to EVENT --name NAME [--force] | workflow (--file FILE | -) --tab TAB | run NAME [--session ID [--tab TAB] | --engine ENGINE] [--var KEY=VALUE]... | notes watch [--tab TAB] [--once] [--json]";
 
 /// `serve` and `mcp` start their own runtimes, so they are dispatched
 /// before the verbs' one.
@@ -319,6 +320,7 @@ fn valid(args: &[&str]) -> bool {
             | ["viewport", _, _]
             | ["viewport-presets"]
             | ["media", _, ..]
+            | ["device", _, ..]
             | ["test-setup", _]
             | ["test-setup", _, "add" | "remove", _]
             | ["test-setup", _, "clear"]
@@ -458,6 +460,7 @@ fn takes_action(args: &[&str]) -> bool {
                     | "navigate"
                     | "viewport"
                     | "media"
+                    | "device"
                     | "click"
                     | "type"
                     | "press"
@@ -681,6 +684,37 @@ fn setup_item(json: &str) -> Result<SetupItem, Error> {
     item.and_then(SetupItem::checked).map_err(Error::Protocol)
 }
 
+/// The preset and overrides of a `device` call, checked before it connects.
+fn device_options<'a>(options: &[&'a str]) -> Result<(Option<&'a str>, DeviceEmulation), Error> {
+    let (preset, mut flags) = match options {
+        [preset, flags @ ..] if !preset.starts_with("--") => (Some(*preset), flags),
+        flags => (None, flags),
+    };
+    let mut device = DeviceEmulation::default();
+    while let [flag, rest @ ..] = flags {
+        let [value, rest @ ..] = rest else {
+            return Err(Error::Protocol(format!("{flag} needs a value")));
+        };
+        let bad = |why| Error::Protocol(format!("{flag}: {why}"));
+        match *flag {
+            "--touch" if device.touch.is_none() => {
+                device.touch = Some(serde_json::from_value((*value).into()).map_err(bad)?);
+            }
+            "--user-agent" if device.user_agent.is_none() => {
+                device.user_agent = Some(serde_json::from_value((*value).into()).map_err(bad)?);
+            }
+            _ => {
+                return Err(Error::Protocol(format!(
+                    "unknown or repeated device option {flag}"
+                )));
+            }
+        }
+        flags = rest;
+    }
+    device.with_preset(preset).map_err(Error::Protocol)?;
+    Ok((preset, device))
+}
+
 async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result<(), Failure> {
     if !valid(args) || (action.is_some() && !takes_action(args)) {
         return Err(Failure::Usage);
@@ -708,6 +742,10 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     let media = match args {
         ["media", _, options @ ..] => media_options(options)?,
         _ => MediaFeatures::default(),
+    };
+    let (preset, device) = match args {
+        ["device", _, options @ ..] => device_options(options)?,
+        _ => (None, DeviceEmulation::default()),
     };
     let item = match args {
         ["test-setup", _, "add", item] => Some(setup_item(item)?),
@@ -1028,6 +1066,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 c.set_viewport(&tab(t), viewport).await?;
             }
             ["media", t, ..] => c.emulate_media(&tab(t), media).await?,
+            ["device", t, ..] => c.emulate_device(&tab(t), preset, device).await?,
             ["test-setup", t, change @ ..] => {
                 let (tab, automation) = (tab(t), c.automation());
                 let cookie = matches!(item, Some(SetupItem::Cookie(_)));
@@ -1623,6 +1662,41 @@ mod tests {
         for bad in ["watch", "500x", "x400", "500x400@", "500x400@5", "0x10"] {
             assert!(clast_browser_sdk::parse_viewport(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn device_takes_a_preset_and_overrides() {
+        use clast_browser_sdk::{Touch, UserAgent};
+
+        let on = DeviceEmulation {
+            touch: Some(Touch::On),
+            user_agent: None,
+        };
+        assert_eq!(device_options(&["--touch", "on"]).unwrap(), (None, on));
+        assert_eq!(
+            device_options(&["phone", "--user-agent", "default"]).unwrap(),
+            (
+                Some("phone"),
+                DeviceEmulation {
+                    touch: None,
+                    user_agent: Some(UserAgent::Default),
+                }
+            )
+        );
+        for bad in [
+            &[][..],
+            &["watch"],
+            &["phone", "tablet"],
+            &["--touch"],
+            &["--touch", "off"],
+            &["--user-agent", "Custom/1.0"],
+            &["--touch", "on", "--touch", "default"],
+        ] {
+            assert!(device_options(bad).is_err(), "{bad:?}");
+        }
+        let args = ["device", "t1", "phone"];
+        assert!(valid(&args));
+        assert!(takes_action(&args));
     }
 
     #[test]

@@ -22,9 +22,9 @@ pub mod popup;
 pub mod test_setup;
 
 pub use clast_browser_protocol::{
-    AnchorMatch, Capability, ColorScheme, CookieSameSite, MediaFeatures, OverlayItem,
-    OverlayPlacement, ReducedMotion, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup,
-    Viewport,
+    AnchorMatch, Capability, ColorScheme, CookieSameSite, DeviceEmulation, MediaFeatures,
+    OverlayItem, OverlayPlacement, ReducedMotion, SetupCookie, SetupItem, SetupScript,
+    SetupStorage, TestSetup, Touch, UserAgent, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -796,6 +796,8 @@ pub struct Carried {
     pub viewports: Vec<(TabId, Viewport)>,
     /// Media overrides to restore before their tabs load.
     pub media: Vec<(TabId, MediaFeatures)>,
+    /// Touch and user agent overrides to restore before their tabs load.
+    pub devices: Vec<(TabId, DeviceEmulation)>,
     /// Test setup that still waits, to give to their pages before they load.
     pub setup: Vec<(TabId, test_setup::Setup)>,
     /// The number the next tab id counts on from.
@@ -1297,6 +1299,10 @@ pub enum EngineError {
     /// says why and names the input path.
     #[error("pointer on {0} refused: {2}")]
     PointRefused(String, Refusal, String),
+    /// A [`Pointer`] a finger cannot do, on a tab with touch on. No event
+    /// was sent.
+    #[error("touch is on in this tab, and {0}")]
+    NeedsMouse(&'static str),
     /// A gesture that stopped part way, such as a drag whose page navigated
     /// to another document. It stopped after the event in flight and
     /// released the button; the text says why and names the input path.
@@ -1490,6 +1496,19 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, features);
         async { Err(EngineError::Unsupported(Capability::EmulateMedia)) }
+    }
+
+    /// Sets or clears the supplied touch and user agent overrides on one tab.
+    /// With touch on, [`Context::click`] taps and [`Context::pointer`] acts
+    /// with one finger; one that needs a mouse fails with
+    /// [`EngineError::NeedsMouse`].
+    fn emulate_device(
+        &self,
+        tab: &TabId,
+        device: DeviceEmulation,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, device);
+        async { Err(EngineError::Unsupported(Capability::EmulateDevice)) }
     }
 
     /// Changes or lists what waits for the tab's next documents, or sets a

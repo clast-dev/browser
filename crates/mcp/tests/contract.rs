@@ -1190,6 +1190,7 @@ async fn lists_the_tools() {
             "tabs",
             "set_viewport",
             "emulate_media",
+            "emulate_device",
             "close",
             "console",
             "network",
@@ -1587,6 +1588,30 @@ async fn emulate_media_changes_the_preferences_seen_on_navigation() {
 }
 
 #[tokio::test]
+async fn emulate_device_makes_a_tab_a_phone_and_back() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    mcp.ok("open", json!({})).await;
+    let help = mcp.ok("browser_help", json!({"topic": "viewport"})).await;
+    assert!(help.contains("emulate_device"), "{help}");
+    let phone = json!({"tab": "t1", "preset": "phone", "action": "phone"});
+    mcp.ok("emulate_device", phone).await;
+    let url = format!("{base}/touch.html");
+    mcp.ok("navigate", json!({"tab": "t1", "url": url})).await;
+    let page = mcp.ok("snapshot", json!({"tab": "t1"})).await;
+    for part in ["(mobile hint), 5 touch points", "393 wide"] {
+        assert!(page.contains(part), "{page}");
+    }
+    let receipt = mcp.ok("receipt", json!({"action": "phone"})).await;
+    assert!(receipt.contains("done"), "{receipt}");
+    let reset = json!({"tab": "t1", "touch": "default", "user_agent": "default"});
+    mcp.ok("emulate_device", reset).await;
+    mcp.ok("navigate", json!({"tab": "t1", "url": url})).await;
+    let page = mcp.ok("snapshot", json!({"tab": "t1"})).await;
+    assert!(page.contains("(no mobile hint), 0 touch points"), "{page}");
+}
+
+#[tokio::test]
 async fn bad_calls_are_tool_errors() {
     let browser = browser().await;
     let mut mcp = Mcp::start(browser.state.path()).await;
@@ -1723,6 +1748,8 @@ async fn bad_calls_never_reach_the_service() {
             "emulate_media",
             json!({ "tab": "t1", "color_scheme": "dark", "reduced_motion": "off" }),
         ),
+        ("emulate_device", json!({ "tab": "t1" })),
+        ("emulate_device", json!({ "tab": "t1", "touch": "off" })),
     ] {
         let err = mcp.err(tool, args.clone()).await;
         assert!(err.starts_with("bad_request: "), "{tool} {args}: {err}");

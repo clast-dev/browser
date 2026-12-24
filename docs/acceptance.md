@@ -28,6 +28,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Emulate CSS media preferences for one tab | Open `media-preferences.html` in two Chromium tabs | CSS and change events follow each override. A reload sees the values in the first script. Clearing restores defaults. | `chromium_emulates_media_independently_per_tab`, `media_overrides_survive_unloading_and_context_replacement`, `emulate_media_is_unsupported_without_an_engine_capability` | Set color and motion separately using `media` or `emulate_media`. Check the fixture's CSS and event readout, reload and check the first script. Compare the sibling. Send an invalid value and check both settings, then clear the overrides. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/service/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/`, `fixtures/media-preferences.html` |
 
+## Touch and a mobile user agent
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Test a page as a phone in one tab | Open `touch.html` in two Chromium tabs | With the `phone` preset, the request and page show the mobile user agent, a click taps the touch-only button and a drag scrolls the list. The other tab keeps its mouse. Clearing restores the browser's own request, page and mouse. | `a_phone_preset_taps_swipes_and_asks_as_a_phone_in_one_tab`, `touch_and_the_user_agent_change_alone_and_reach_a_cross_site_frame`, `device_overrides_survive_unloading_and_context_replacement`, `a_finger_never_stays_down`, `emulate_device_is_unsupported_without_an_engine_capability` | Run `device TAB phone`, navigate, click the first button and drag up in the long row. Read the fixture's count, list position and event log. Hover and check for `unsupported`. Clear both, reload and click again: the count stays 0. | `crates/protocol/`, `crates/engine/`, `crates/engine-chromium/`, `crates/service/`, `crates/sdk/`, `crates/mcp/`, `crates/cli/`, `fixtures/touch.html` |
+
 ## Test setup
 
 | Journey | Start | Success signal | Test | Service check | Paths |

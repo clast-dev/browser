@@ -11,6 +11,8 @@ pub enum Capability {
     SetViewport,
     /// Override a tab's color scheme and reduced motion media features.
     EmulateMedia,
+    /// Give a tab touch input or a phone's user agent.
+    EmulateDevice,
     /// Give a tab cookies, storage and scripts before its page starts
     /// (`Context::change_setup`).
     TestSetup,
@@ -126,6 +128,7 @@ impl Capability {
             Capability::Navigate => "navigate",
             Capability::SetViewport => "set_viewport",
             Capability::EmulateMedia => "emulate_media",
+            Capability::EmulateDevice => "emulate_device",
             Capability::TestSetup => "test_setup",
             Capability::History => "history",
             Capability::Snapshot => "snapshot",
@@ -173,7 +176,8 @@ impl Capability {
 mod tests {
     use super::*;
     use crate::{
-        ColorScheme, MediaFeatures, Op, ReducedMotion, Reply, Viewport, WorkspaceCapabilities,
+        ColorScheme, DeviceEmulation, MediaFeatures, Op, ReducedMotion, Reply, Touch, UserAgent,
+        VIEWPORT_PRESETS, Viewport, WorkspaceCapabilities, viewport_preset,
     };
     use serde_json::json;
 
@@ -245,6 +249,78 @@ mod tests {
             serde_json::to_value(Capability::EmulateMedia).unwrap(),
             "emulate_media"
         );
+    }
+
+    #[test]
+    fn emulate_device_reads_a_preset_and_each_override_alone() {
+        let device = |touch, user_agent| DeviceEmulation { touch, user_agent };
+        for (request, name, asked) in [
+            (
+                json!({"op": "emulate_device", "tab": "t1", "touch": "on"}),
+                None,
+                device(Some(Touch::On), None),
+            ),
+            (
+                json!({"op": "emulate_device", "tab": "t1", "user_agent": "mobile"}),
+                None,
+                device(None, Some(UserAgent::Mobile)),
+            ),
+            (
+                json!({"op": "emulate_device", "tab": "t1", "preset": "phone", "touch": "default"}),
+                Some("phone"),
+                device(Some(Touch::Default), None),
+            ),
+        ] {
+            let op: Op = serde_json::from_value(request.clone()).unwrap();
+            assert!(
+                matches!(&op, Op::EmulateDevice { preset, device, .. } if preset.as_deref() == name && *device == asked)
+            );
+            assert_eq!(serde_json::to_value(op).unwrap(), request);
+        }
+        for invalid in [
+            json!({"touch": "off"}),
+            json!({"touch": null, "user_agent": "mobile"}),
+            json!({"user_agent": "Custom/1.0"}),
+            json!({"preset": null, "touch": "on"}),
+        ] {
+            let mut request = json!({"op": "emulate_device", "tab": "t1"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(serde_json::from_value::<Op>(request).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn a_device_preset_fills_in_what_the_call_leaves_out() {
+        let none = DeviceEmulation::default();
+        assert!(none.with_preset(None).is_err());
+        assert!(none.with_preset(Some("watch")).is_err());
+        let (size, phone) = none.with_preset(Some("phone")).unwrap();
+        assert_eq!(size, viewport_preset("phone"));
+        assert_eq!(phone.touch, Some(Touch::On));
+        assert_eq!(phone.user_agent, Some(UserAgent::Mobile));
+        let mouse = DeviceEmulation {
+            touch: Some(Touch::Default),
+            user_agent: None,
+        };
+        let (_, mixed) = mouse.with_preset(Some("phone")).unwrap();
+        assert_eq!(mixed.touch, Some(Touch::Default));
+        assert_eq!(mixed.user_agent, Some(UserAgent::Mobile));
+        assert_eq!(mouse.with_preset(None).unwrap(), (None, mouse));
+        for preset in VIEWPORT_PRESETS {
+            let device = preset.device();
+            let touch = preset.kind != "desktop";
+            assert_eq!(device.touch == Some(Touch::On), touch, "{}", preset.name);
+            let mobile = preset.kind == "phone";
+            assert_eq!(
+                device.user_agent == Some(UserAgent::Mobile),
+                mobile,
+                "{}",
+                preset.name
+            );
+        }
     }
 
     #[test]

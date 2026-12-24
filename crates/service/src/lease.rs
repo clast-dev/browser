@@ -177,6 +177,7 @@ pub(crate) fn mutates(op: &Op) -> bool {
             | Op::Navigate { .. }
             | Op::SetViewport { .. }
             | Op::EmulateMedia { .. }
+            | Op::EmulateDevice { .. }
             | Op::AddTestSetup { .. }
             | Op::RemoveTestSetup { .. }
             | Op::Back { .. }
