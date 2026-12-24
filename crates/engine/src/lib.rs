@@ -161,7 +161,11 @@ pub fn download_name(raw: &str) -> String {
         let extension = name.rfind('.').map(|dot| name.split_off(dot));
         let extension = extension.filter(|e| e.len() <= MAX_EXTENSION);
         let extension = extension.unwrap_or_default();
-        name.truncate(name.floor_char_boundary(MAX_NAME - extension.len()));
+        let mut end = name.len().min(MAX_NAME - extension.len());
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
         name.push_str(&extension);
     }
     let name = name.trim_end_matches(['.', ' ']);

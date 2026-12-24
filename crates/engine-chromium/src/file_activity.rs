@@ -993,6 +993,7 @@ mod tests {
             staging: None,
             open: Arc::new(AtomicBool::new(true)),
             active: Arc::default(),
+            closes: Arc::default(),
             work: JoinSet::new(),
         };
         let root = |frame: &str, tab: &str, shown| Root {
