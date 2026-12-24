@@ -2,18 +2,21 @@
 //! each value replaced with [`SECRET_MARK`] in everything it returns, in
 //! the evidence it keeps, and in its workspace's events while it runs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_protocol::{
-    Dialog, ErrorBody, ErrorCode, Event, Notice, Reply, SECRET_MARK, SecretValue, Untrusted,
-    WorkflowReport,
+    Dialog, ErrorBody, ErrorCode, Event, Notice, Reply, SECRET_MARK, SecretValue, TraceSummary,
+    Untrusted, WorkflowReport,
 };
 
 use clast_browser_engine::hidden::{self, Hidden};
 pub(crate) use clast_browser_engine::hidden::{host_forms, occurrences};
+
+use sha2::{Digest, Sha256};
 
 use crate::decoded::View;
 use crate::lock;
@@ -222,10 +225,7 @@ impl Redactor {
             for text in forms.collect::<BTreeSet<_>>() {
                 for hidden in engine.iter().chain(&in_host) {
                     let Some(left) = hidden.leftovers(&text) else {
-                        return Self::of(std::iter::once(Value {
-                            text: SECRET_MARK.to_owned(),
-                            matching: Matching::Everything,
-                        }));
+                        return Some(Self::everything());
                     };
                     values.extend(left.into_iter().map(|text| Value {
                         text,
@@ -235,6 +235,15 @@ impl Redactor {
             }
         }
         Self::of(values.into_iter())
+    }
+
+    /// Hides every text whole, where what to hide in it is not known.
+    pub(crate) fn everything() -> Arc<Self> {
+        Self::of(std::iter::once(Value {
+            text: SECRET_MARK.to_owned(),
+            matching: Matching::Everything,
+        }))
+        .expect("one value")
     }
 
     fn of(values: impl Iterator<Item = Value>) -> Option<Arc<Self>> {
@@ -446,11 +455,20 @@ impl Redactor {
         self.str(&mut e.message);
     }
 
-    fn dialog(&self, d: &mut Dialog) {
+    pub(crate) fn dialog(&self, d: &mut Dialog) {
         self.untrusted(&mut d.message);
         if let Some(prompt) = &mut d.default_prompt {
             self.untrusted(prompt);
         }
+    }
+
+    pub(crate) fn trace(&self, t: &mut TraceSummary) {
+        for task in &mut t.long_tasks {
+            task.function.iter_mut().for_each(|f| self.untrusted(f));
+            task.url.iter_mut().for_each(|u| self.str(u));
+        }
+        let urls = t.contributors.iter_mut().flat_map(|c| &mut c.url);
+        urls.for_each(|u| self.str(u));
     }
 
     fn report(&self, r: &mut WorkflowReport) {
@@ -472,11 +490,6 @@ impl Redactor {
     ) {
         match result {
             Ok(Reply::Workflow(report)) => self.report(report),
-            // A dialog the page opened may echo a value.
-            Ok(Reply::DialogOpen { dialog }) => self.dialog(dialog),
-            Ok(Reply::WatchedDialog {
-                dialog: Some(open), ..
-            }) => self.dialog(&mut open.dialog),
             Ok(reply) => self.diagnostics(reply),
             Err(e) => self.error(e),
         }
@@ -493,10 +506,16 @@ impl Redactor {
         }
     }
 
-    /// A console, network, request or response body reply: the tab keeps
-    /// what a workflow typed in it there, after the workflow.
+    /// A dialog, trace, console, network, request or response body reply: the
+    /// tab keeps what a workflow typed in it there, after the workflow.
     fn diagnostics(&self, reply: &mut Reply) {
         match reply {
+            // A dialog the page opened may echo a value.
+            Reply::DialogOpen { dialog } => self.dialog(dialog),
+            Reply::WatchedDialog {
+                dialog: Some(open), ..
+            } => self.dialog(&mut open.dialog),
+            Reply::Trace(trace) => self.trace(trace),
             Reply::Console(log) => log.messages.iter_mut().for_each(|m| {
                 self.untrusted(&mut m.text);
                 m.url.iter_mut().for_each(|u| self.str(u));
@@ -577,6 +596,31 @@ pub(crate) fn hide_page(
         if let Some(values) = values {
             values.str(text);
         }
+    }
+}
+
+/// Whether both addresses are of one page.
+pub(crate) fn same_page(a: &str, b: &str) -> bool {
+    without_fragment(a) == without_fragment(b)
+}
+
+/// Names the page at `url` to who cannot read all of its address, and says
+/// nothing about it without `key`, which is random and as long for each page.
+pub(crate) fn page_id(key: &str, url: &str) -> String {
+    let named = Sha256::new()
+        .chain_update(key)
+        .chain_update(&*without_fragment(url))
+        .finalize();
+    named[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn without_fragment(url: &str) -> Cow<'_, str> {
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            parsed.set_fragment(None);
+            Cow::Owned(parsed.into())
+        }
+        Err(_) => Cow::Borrowed(url.split_once('#').map_or(url, |(page, _)| page)),
     }
 }
 
@@ -1260,6 +1304,34 @@ mod tests {
         let step = &details.steps[0];
         assert_eq!(step.request_headers[0].value, "[secret].test");
         assert_eq!(step.url, "http://[secret].test/");
+    }
+
+    #[test]
+    fn a_page_is_named_by_its_whole_address_without_the_fragment() {
+        let key = "k".repeat(64);
+        let id = |url: &str| page_id(&key, url);
+        let page = id("http://a.test/x?q=Hunter22");
+        assert_eq!(page, id("http://a.test/x?q=Hunter22#Hunter22"));
+        assert_ne!(page, id("http://a.test/x?q=Other333"));
+        assert_ne!(page, page_id(&"j".repeat(64), "http://a.test/x?q=Hunter22"));
+    }
+
+    #[test]
+    fn a_reply_about_a_tab_that_closed_hides_every_text() {
+        let untrusted = |text: &str| Untrusted {
+            origin: "http://a".into(),
+            nonce: String::new(),
+            text: text.into(),
+        };
+        let mut reply = Reply::DialogOpen {
+            dialog: Dialog {
+                kind: clast_browser_protocol::DialogKind::Prompt,
+                message: untrusted("Your code is Hunter22"),
+                default_prompt: Some(untrusted("Hunter22")),
+            },
+        };
+        Redactor::everything().diagnostics(&mut reply);
+        assert!(!format!("{reply:?}").contains("Hunter22"), "{reply:?}");
     }
 
     #[test]

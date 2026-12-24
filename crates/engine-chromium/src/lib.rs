@@ -256,18 +256,35 @@ const WATCH_PASSWORD_FIELDS: &str = "(() => {
 
 /// What tells password fields in every document of a session: a binding and
 /// a script that report their values, so that replies about traffic can hide
-/// them, and a script that marks the fields for snapshots and fill. `now`
-/// reports from the documents already there too.
-fn password_setup(now: bool) -> [(&'static str, Value); 3] {
-    let script = |source: &str, world: &str, now: bool| {
-        let params = json!({ "source": source, "worldName": world, "runImmediately": now });
-        ("Page.addScriptToEvaluateOnNewDocument", params)
-    };
+/// them, and a script that marks the fields for snapshots and fill.
+fn password_setup() -> [(&'static str, Value); 3] {
     let binding = json!({ "name": passwords::BINDING, "executionContextName": passwords::WORLD });
     [
         ("Runtime.addBinding", binding),
-        script(passwords::WATCH, passwords::WORLD, now),
-        script(WATCH_PASSWORD_FIELDS, INPUT_WORLD, true),
+        document_script(passwords::WATCH, passwords::WORLD, true),
+        document_script(WATCH_PASSWORD_FIELDS, INPUT_WORLD, true),
+    ]
+}
+
+/// Runs `source` in the isolated `world` of every later document, and of those
+/// already there when `now`. Once in each, however often it is asked for: a
+/// world has one such script.
+fn document_script(source: &str, world: &str, now: bool) -> (&'static str, Value) {
+    let source = format!(
+        "if (globalThis.__clastRanIn !== document) {{ globalThis.__clastRanIn = document; {source} }}"
+    );
+    let params = json!({ "source": source, "worldName": world, "runImmediately": now });
+    ("Page.addScriptToEvaluateOnNewDocument", params)
+}
+
+/// What a tab that a page opened needs again once it shows its first page. It
+/// starts with an empty document, and a page of the same site takes over that
+/// one's window: Chromium then runs no script for the new document.
+fn first_page_scripts() -> [(&'static str, Value); 3] {
+    [
+        document_script(events::TITLE_WATCH, events::TITLE_WORLD, true),
+        document_script(passwords::WATCH, passwords::WORLD, true),
+        document_script(WATCH_PASSWORD_FIELDS, INPUT_WORLD, true),
     ]
 }
 
@@ -681,6 +698,7 @@ impl Chromium {
             lifecycle: TabLifecycle::default(),
             openers: std::sync::Mutex::default(),
             attached: std::sync::Mutex::default(),
+            traced: std::sync::Mutex::default(),
             certificates: Arc::default(),
         }))
     }
@@ -730,10 +748,13 @@ mod shared {
         /// closes. Never locked across an await.
         pub(crate) openers: std::sync::Mutex<HashMap<String, TabId>>,
         /// While popups are adopted: each tab attached since adoption last
-        /// looked, by target, with its id and session, so a tab that opens
-        /// a popup and closes before a scan still names it. Never locked
-        /// across an await.
-        pub(crate) attached: std::sync::Mutex<Option<Vec<(String, TabId, String)>>>,
+        /// looked, by target, with its id, session and passwords, so a tab
+        /// that opens a popup and closes before a scan still names it. Never
+        /// locked across an await.
+        pub(crate) attached: std::sync::Mutex<Option<Vec<Attached>>>,
+        /// What each tab there was since a trace started held, by the traced
+        /// tab's id. Never locked across an await.
+        pub(crate) traced: std::sync::Mutex<HashMap<String, Vec<evidence::Held>>>,
         pub(crate) certificates: Arc<certificates::Certificates>,
     }
 
@@ -1060,6 +1081,22 @@ async fn trace_complete(
     }
 }
 
+/// A trace that starts on `tab`: dropped before it runs, also with its call, it
+/// takes back what [`Shared::traced`] keeps for it, if that `ends` with it.
+struct Starting<'a> {
+    shared: &'a Shared,
+    tab: &'a TabId,
+    ends: bool,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        if self.ends {
+            self.shared.traced_lock().remove(&self.tab.0);
+        }
+    }
+}
+
 /// Ends a trace nobody will read and closes its data stream.
 async fn discard_trace(cdp: Arc<Cdp>, session: String) {
     let mut events = cdp.subscribe();
@@ -1276,14 +1313,14 @@ struct Recorder {
     pictured: Arc<tokio::sync::Notify>,
 }
 
+fn held(log: &std::sync::Mutex<evidence::Log>) -> evidence::Held {
+    let log = log.lock().unwrap_or_else(|e| e.into_inner());
+    log.passwords.clone()
+}
+
+/// What the password fields of a tab held, and those of the tab it came from.
 fn held_passwords(log: &std::sync::Mutex<evidence::Log>) -> passwords::Passwords {
-    let passwords = log
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .passwords
-        .clone();
-    let held = passwords.lock().unwrap_or_else(|e| e.into_inner());
-    held.clone()
+    held(log).read()
 }
 
 fn lock_held(tab: &Tab) -> std::sync::MutexGuard<'_, Vec<HeldKey>> {
@@ -1511,12 +1548,18 @@ impl Shared {
 
     fn tab_closed(&self, tab: &TabId, reason: CloseReason) {
         self.openers_lock().remove(&tab.0);
+        // Its trace ends with it.
+        self.traced_lock().remove(&tab.0);
         self.lifecycle.emit(tab, TabLifecycleEvent::Closed(reason));
         self.emit(tab, TabEventKind::Closed);
     }
 
     fn openers_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, TabId>> {
         self.openers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn traced_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<evidence::Held>>> {
+        self.traced.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The tab whose page opened `tab`, if a page did.
@@ -2693,9 +2736,10 @@ impl Shared {
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            attached.push((target.to_owned(), id.clone(), tab.session.clone()));
+            let held = held(&tab.log);
+            attached.push((target.to_owned(), id.clone(), tab.session.clone(), held));
         }
-        let [report_passwords, watch_passwords, mark_passwords] = password_setup(false);
+        let [report_passwords, watch_passwords, mark_passwords] = password_setup();
         let mut setup = vec![
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
@@ -2705,10 +2749,7 @@ impl Shared {
                 "Runtime.addBinding",
                 json!({ "name": events::TITLE_BINDING, "executionContextName": events::TITLE_WORLD }),
             ),
-            (
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": events::TITLE_WATCH, "worldName": events::TITLE_WORLD }),
-            ),
+            document_script(events::TITLE_WATCH, events::TITLE_WORLD, false),
             report_passwords,
             watch_passwords,
             mark_passwords,
@@ -2733,6 +2774,7 @@ impl Shared {
             setup.extend(certificates::ask());
         }
         if paused.is_some() {
+            tab.revision.first_page_later();
             // A page held before its first script answers nothing until it
             // runs, and runs once told to: send everything, resume last,
             // then wait for the replies.
@@ -3034,6 +3076,7 @@ impl Shared {
         let ended = self.call_any(tab, "Tracing.end", json!({})).await;
         tab.tracing.store(false, Ordering::Relaxed);
         ended?;
+        let traced = self.traced_lock().remove(&tab.id.0);
         // A lagged channel may have dropped the completion event; tracing has
         // stopped either way, so a new trace can start after this timeout.
         let stream = tokio::time::timeout(
@@ -3051,6 +3094,14 @@ impl Shared {
         let out = out.to_owned();
         tokio::task::spawn_blocking(move || {
             let (kept, mut summary) = trace::process(&raw).map_err(EngineError::Engine)?;
+            summary.passwords = traced.map(|tabs| {
+                let values = tabs.iter().flat_map(|tab| tab.read().values());
+                let values: std::collections::BTreeSet<_> = values.collect();
+                values
+                    .into_iter()
+                    .map(clast_browser_engine::SecretValue)
+                    .collect()
+            });
             summary.slow_end_ms = (took >= TRACE_END_WAIT).then_some(took.as_secs_f64() * 1000.0);
             write_private(&out, kept.as_bytes())
                 .map_err(|e| EngineError::Engine(format!("trace file {}: {e}", out.display())))?;
@@ -4435,6 +4486,10 @@ const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
 /// opener closed right after opening it still names that opener.
 const OPENER_KNOWN_FOR: Duration = Duration::from_secs(10);
 
+/// A tab attached since adoption last looked: its target, id, session and
+/// passwords.
+type Attached = (String, TabId, String, evidence::Held);
+
 /// A popup heard being made ([`Opens::created`]).
 type Created = (u64, String, String, Instant, Option<Option<TabId>>);
 
@@ -4455,8 +4510,8 @@ struct Opens {
     /// Each refused popup not yet reported, by target: the tab that made
     /// it. Kept until the popup is known to be gone.
     refused: HashMap<String, TabId>,
-    /// Tabs seen live, by target: their id and session.
-    known: HashMap<String, (TabId, String, Instant)>,
+    /// Tabs seen live, by target: their id, session and passwords.
+    known: HashMap<String, (TabId, String, evidence::Held, Instant)>,
     /// The context whose pages [`Opens::paused`] and [`Opens::unwanted`]
     /// hold; other contexts' pages are theirs to resume.
     context: String,
@@ -4529,9 +4584,19 @@ impl Opens {
         }
     }
 
-    /// Notes tab `id` live on `target` with `session`.
-    fn live(&mut self, target: &str, id: TabId, session: String) {
-        (self.known).insert(target.to_owned(), (id, session, Instant::now()));
+    /// Notes tab `id` live on `target` with `session`, and what its password
+    /// fields hold.
+    fn live(&mut self, target: &str, id: TabId, session: String, held: evidence::Held) {
+        (self.known).insert(target.to_owned(), (id, session, held, Instant::now()));
+    }
+
+    /// What tab `id` held, also once it closed.
+    fn held(&self, id: &TabId) -> evidence::Held {
+        let mut known = self.known.values();
+        known
+            .find(|(known, ..)| known == id)
+            .map(|(_, _, held, _)| held.clone())
+            .unwrap_or_default()
     }
 
     /// Whether popup `target` was heard being made.
@@ -4644,7 +4709,7 @@ impl Opens {
     /// The opener `opener` of a popup heard as event `n`, if the open
     /// before it was allowed.
     fn pair(&mut self, n: u64, opener: &str) -> Option<TabId> {
-        let (id, session, _) = self.known.get(opener)?.clone();
+        let (id, session, ..) = self.known.get(opener)?.clone();
         let (j, _) = (self.opens.iter().enumerate())
             .filter(|(_, (m, from, _, _))| *from == session && *m < n)
             .max_by_key(|(_, (m, _, _, _))| *m)?;
@@ -4666,8 +4731,7 @@ impl Opens {
         });
         self.opens
             .retain(|(_, _, _, at)| fresh(at, POPUP_HEARD_FOR));
-        self.known
-            .retain(|_, (_, _, at)| fresh(at, OPENER_KNOWN_FOR));
+        self.known.retain(|_, (.., at)| fresh(at, OPENER_KNOWN_FOR));
     }
 }
 
@@ -4854,12 +4918,17 @@ impl ChromiumContext {
             .as_mut()
             .map(std::mem::take)
             .unwrap_or_default();
-        for (target, id, session) in attached {
-            opens.live(&target, id, session);
+        for (target, id, session, held) in attached {
+            opens.live(&target, id, session, held);
         }
         for (id, slot) in self.tabs.lock().await.iter() {
             if let Slot::Live(t) = slot {
-                opens.live(&t.target, TabId(id.clone()), t.session.clone());
+                opens.live(
+                    &t.target,
+                    TabId(id.clone()),
+                    t.session.clone(),
+                    held(&t.log),
+                );
             }
         }
         // In the order they were made: a popup's opener that is a popup
@@ -4886,13 +4955,13 @@ impl ChromiumContext {
                             .register_target(
                                 target.clone(),
                                 admission,
-                                Some(opener),
+                                Some((opener.clone(), opens.held(&opener))),
                                 paused.clone(),
                             )
                             .await
                         {
                             Ok((id, tab)) => {
-                                opens.live(&target, id, tab.session.clone());
+                                opens.live(&target, id, tab.session.clone(), held(&tab.log));
                                 true
                             }
                             Err(_) => false,
@@ -5009,7 +5078,13 @@ impl ChromiumContext {
         drop(registry);
         for (target, opener) in popups {
             let opener = match opener {
-                Some(opener) => self.tab_of_target(&opener).await.map(|(id, _)| id),
+                Some(opener) => match self.tab_of_target(&opener).await {
+                    Some((id, _)) => match self.log(&id).await {
+                        Ok(log) => Some((id, held(&log))),
+                        Err(_) => Some((id, evidence::Held::default())),
+                    },
+                    None => None,
+                },
                 None => None,
             };
             let admission = self.admit().await?;
@@ -5033,7 +5108,7 @@ impl ChromiumContext {
         &self,
         target_id: String,
         admission: Admission<'_>,
-        opener: Option<TabId>,
+        opener: Option<(TabId, evidence::Held)>,
         paused: Option<String>,
     ) -> Result<(TabId, Arc<Tab>)> {
         // A cancelled open must not leave a page behind either.
@@ -5062,12 +5137,18 @@ impl ChromiumContext {
             }
         };
         tab.touch();
+        if let Some((_, from)) = &opener {
+            held(&tab.log).opened_by(from);
+        }
         // Registered and announced before its first load, so a subscriber
         // can list, use or close it while a slow page loads.
         // Announced under the registry lock: no close can come first.
         let mut registry = self.tabs.lock().await;
         registry.insert(id.0.clone(), Slot::Live(tab.clone()));
-        if let Some(opener) = opener {
+        for tabs in self.traced_lock().values_mut() {
+            tabs.push(held(&tab.log));
+        }
+        if let Some((opener, _)) = opener {
             self.openers_lock().insert(id.0.clone(), opener);
         }
         self.lifecycle.emit(&id, TabLifecycleEvent::Opened);
@@ -5811,7 +5892,7 @@ impl Context for ChromiumContext {
             let rules = rules.remove(&id).unwrap_or_default();
             let session_storage = session_storage.remove(&id);
             let mut log = evidence::Log::default();
-            log.passwords = Arc::new(passwords.remove(&id).unwrap_or_default().into());
+            log.passwords.own = Arc::new(passwords.remove(&id).unwrap_or_default().into());
             self.next_tab
                 .fetch_max(tab_number(&id.0).saturating_add(1), Ordering::Relaxed);
             if let Some(opener) = info.opener.clone() {
@@ -7226,6 +7307,21 @@ impl Context for ChromiumContext {
             .trace_call
             .try_lock()
             .map_err(|_| EngineError::Busy("a trace call is in progress on this tab".into()))?;
+        // Before the trace starts: a tab can close, or this call be dropped,
+        // before the reply. One that runs on this tab keeps its own.
+        let mut starting = Starting {
+            shared: self,
+            tab: &tab.id,
+            ends: !tab.tracing.load(Ordering::Relaxed),
+        };
+        if starting.ends {
+            let tabs = self.tabs.lock().await;
+            let logs = tabs.values().map(|slot| match slot {
+                Slot::Live(t) => held(&t.log),
+                Slot::Unloaded(p) => held(&p.log),
+            });
+            self.traced_lock().insert(tab.id.0.clone(), logs.collect());
+        }
         // A trace is browser-wide: one that starts after its call was
         // dropped or timed out would block every other trace with no tab
         // marked as tracing. Only a start that succeeded is ended, and its
@@ -7263,6 +7359,7 @@ impl Context for ChromiumContext {
             e => e,
         })?;
         tab.traced_from.store(revision, Ordering::Relaxed);
+        starting.ends = false;
         tab.tracing.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -10096,8 +10193,8 @@ mod tests {
         };
         let tab = |id: &str| Some(TabId(id.into()));
         let mut opens = Opens::default();
-        opens.live("page-a", TabId("t1".into()), "a".into());
-        opens.live("page-b", TabId("t2".into()), "b".into());
+        opens.live("page-a", TabId("t1".into()), "a".into(), Default::default());
+        opens.live("page-b", TabId("t2".into()), "b".into(), Default::default());
 
         // One click, two window.open calls: the second gets nothing.
         opens.hear(&open("a", true));
@@ -10130,7 +10227,7 @@ mod tests {
         opens.hear(&open("a", true));
         opens.hear(&created("step", "page-a"));
         assert_eq!(opens.allowed("step"), tab("t1"));
-        opens.live("step", TabId("t3".into()), "s".into());
+        opens.live("step", TabId("t3".into()), "s".into(), Default::default());
         opens.hear(&open("s", true));
         opens.hear(&created("next", "step"));
         assert_eq!(opens.allowed("next"), tab("t3"));
@@ -10198,7 +10295,7 @@ mod tests {
     #[test]
     fn a_refused_popup_is_reported_once_it_is_gone() {
         let mut opens = Opens::default();
-        opens.live("page-a", TabId("t1".into()), "a".into());
+        opens.live("page-a", TabId("t1".into()), "a".into(), Default::default());
         opens.hear(&cdp::Event {
             session: None,
             method: "Target.targetCreated".into(),
@@ -10225,7 +10322,7 @@ mod tests {
     #[test]
     fn a_refused_popup_is_reported_to_a_certain_opener_only() {
         let mut opens = Opens::default();
-        opens.live("page-a", TabId("t1".into()), "a".into());
+        opens.live("page-a", TabId("t1".into()), "a".into(), Default::default());
         opens.hear(&cdp::Event {
             session: None,
             method: "Target.targetCreated".into(),
@@ -10240,7 +10337,7 @@ mod tests {
             opens.refuse(target, &reply);
         }
         // A retry after its opener closed lists another; the first holds.
-        opens.live("page-b", TabId("t2".into()), "b".into());
+        opens.live("page-b", TabId("t2".into()), "b".into(), Default::default());
         let later = json!({ "targetInfos": [{ "targetId": "missed", "openerId": "page-b" }] });
         opens.refuse("missed", &later);
         let gone = json!({ "targetInfos": [] });
@@ -10333,9 +10430,48 @@ mod tests {
         let attached = context.attached.lock().unwrap().clone().unwrap();
         let known: Vec<_> = attached
             .iter()
-            .map(|(t, id, _)| (t.clone(), id.clone()))
+            .map(|(t, id, ..)| (t.clone(), id.clone()))
             .collect();
         assert_eq!(known, [(target, tab)]);
+    }
+
+    /// Its opener is gone before the popup is registered, and typed after it.
+    #[tokio::test]
+    async fn a_popup_hides_what_its_closed_opener_and_that_ones_opener_held() {
+        let (_chromium, context) = capped_context(4).await;
+        *context.attached.lock().unwrap() = Some(Vec::new());
+        let first = context.open_tab(None).await.unwrap();
+        let types = async |tab: &TabId, value: &str| {
+            let held = held(&context.log(tab).await.unwrap());
+            let report = json!(["f", value, true]).to_string();
+            held.own.lock().unwrap().record(&report);
+        };
+        let mut opens = Opens::default();
+        for (target, id, session, held) in context.attached.lock().unwrap().take().unwrap() {
+            opens.live(&target, id, session, held);
+        }
+        *context.attached.lock().unwrap() = Some(Vec::new());
+        types(&first, "Hunter22").await;
+        context.close_tab(&first).await.unwrap();
+
+        let register = async |opener: (TabId, evidence::Held)| {
+            let new = json!({ "url": "about:blank", "browserContextId": context.context });
+            let new = context.cdp.call(None, "Target.createTarget", new).await;
+            let target = str_field(&new.unwrap(), "targetId").unwrap();
+            let admission = context.admit().await.unwrap();
+            let registered = context.register_target(target, admission, Some(opener), None);
+            registered.await.unwrap().0
+        };
+        let popup = register((first.clone(), opens.held(&first))).await;
+        types(&popup, "Other333").await;
+        // As it was queued when it was attached, before its opener was known.
+        let queued = context.attached.lock().unwrap().take().unwrap();
+        let (.., from) = queued.into_iter().next().unwrap();
+        let next = register((popup.clone(), from)).await;
+        types(&popup, "Later444").await;
+        let holds = async |tab| context.typed_passwords(tab).await.unwrap();
+        assert_eq!(holds(&popup).await, ["Hunter22", "Later444", "Other333"]);
+        assert_eq!(holds(&next).await, ["Hunter22", "Later444", "Other333"]);
     }
 
     /// #534: a popup still names its opener in the next browser.
@@ -10811,10 +10947,16 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         loop {
             let mut start = Box::pin(context.trace_start(&a));
-            let polled = start
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(waker));
+            let mut poll = || (start.as_mut()).poll(&mut std::task::Context::from_waker(waker));
+            let mut polled = poll();
+            // A lock can hold it up before it asks the browser.
+            while polled.is_pending() && !context.traced_lock().contains_key(&a.0) {
+                tokio::task::yield_now().await;
+                polled = poll();
+            }
             if polled.is_pending() {
+                drop(start);
+                assert!(context.traced_lock().is_empty(), "it keeps nothing");
                 break;
             }
             // Answered at once under load: a plain start; stop it, try again.
@@ -10833,6 +10975,14 @@ mod tests {
                 Err(e) => panic!("the dropped start's trace never ended: {e}"),
             }
         }
+        let file = out.path().join("b.json");
+        let summary = context.trace_stop(&b, &file).await.unwrap();
+        assert_eq!(summary.passwords.map(|held| held.len()), Some(0));
+        // One whose start did not record it says that it does not know.
+        context.trace_start(&b).await.unwrap();
+        context.traced_lock().clear();
+        let summary = context.trace_stop(&b, &file).await.unwrap();
+        assert!(summary.passwords.is_none());
     }
 
     /// A context created after its call was dropped is disposed, not left

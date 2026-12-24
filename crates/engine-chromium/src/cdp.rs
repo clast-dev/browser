@@ -250,6 +250,9 @@ struct Tracked {
     /// Whether the page crashed while it was hidden: each document from then
     /// on is shown, until a freeze hides the page again.
     show_late: bool,
+    /// Its next page is the first one of a tab that a page opened
+    /// ([`crate::first_page_scripts`]).
+    first_page: bool,
     /// Requests under way whose body a rule replaced.
     replaced: request_rules::Replaced,
     /// The session ended.
@@ -510,7 +513,7 @@ impl Cdp {
         initial: u64,
         log: Arc<Mutex<Log>>,
     ) -> Revision {
-        let passwords = lock(&log).passwords.clone();
+        let passwords = lock(&log).passwords.own.clone();
         let value = Arc::new(AtomicU64::new(initial));
         let (dialog, shown) = watch::channel(None);
         let opening = Opening::default();
@@ -538,6 +541,7 @@ impl Cdp {
             adding: false,
             bypass_late: false,
             show_late: false,
+            first_page: false,
             replaced: HashMap::new(),
             detached: false,
         };
@@ -722,6 +726,13 @@ impl Revision {
     pub fn bypass_later(&self) {
         if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
             tracked.bypass_late = true;
+        }
+    }
+
+    /// The next page is the first one of a tab that a page opened.
+    pub fn first_page_later(&self) {
+        if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
+            tracked.first_page = true;
         }
     }
 
@@ -1292,7 +1303,7 @@ fn read_loop(
                 && let Some(frame) = params.get("frame")
                 && frame.get("parentId").is_none()
                 && let Some(session) = &session
-                && let Some(tracked) = lock(&revisions).get(session)
+                && let Some(tracked) = lock(&revisions).get_mut(session)
             {
                 tracked.revision.fetch_add(1, Ordering::Relaxed);
                 if let Some(calls) = lock(&pending).as_mut() {
@@ -1312,6 +1323,14 @@ fn read_loop(
                 {
                     let (method, params) = show();
                     commands.send_and_forget(Some(session), method, params);
+                }
+                // Here, in the reader, so that they go before any input.
+                if std::mem::take(&mut tracked.first_page)
+                    && let Some(commands) = commands.upgrade()
+                {
+                    for (method, params) in crate::first_page_scripts() {
+                        commands.send_and_forget(Some(session), method, params);
+                    }
                 }
             }
             // The session whose page is gone has no dialog either.
@@ -1714,7 +1733,7 @@ fn frame_event(
                 // bindings report only with `Runtime`.
                 let enable = ["Page.enable", "Runtime.enable"].map(|method| (method, json!({})));
                 setup.extend(enable);
-                setup.extend(crate::password_setup(true));
+                setup.extend(crate::password_setup());
             }
             setup.push(follow_frames(page.holding));
             // Also when the event says that it does not wait: the browser leaves

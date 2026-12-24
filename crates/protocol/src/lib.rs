@@ -3622,12 +3622,31 @@ pub struct MarkerTarget {
 pub struct ElementAnchor {
     url: String,
     dom: Untrusted,
+    /// Names the page for the service that saved it, when `url` hides a part
+    /// of its address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
 }
 
 impl ElementAnchor {
     #[doc(hidden)]
     pub fn from_pick(url: String, dom: Untrusted) -> Self {
-        Self { url, dom }
+        Self {
+            url,
+            dom,
+            page: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn on_page(mut self, page: String) -> Self {
+        self.page = Some(page);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn page(&self) -> Option<&str> {
+        self.page.as_deref()
     }
 
     #[doc(hidden)]
@@ -8065,6 +8084,10 @@ mod tests {
         };
         assert_eq!(serde_json::to_value(&op).unwrap(), lookup);
         assert_eq!(serde_json::from_value::<Op>(lookup).unwrap(), op);
+        let mut hidden = saved.clone();
+        hidden["page"] = "p1".into();
+        let named = anchor.clone().on_page("p1".into());
+        assert_eq!(serde_json::to_value(&named).unwrap(), hidden);
         let reply = Reply::Anchor { anchor };
         let wire = serde_json::json!({"kind":"anchor","anchor":saved});
         assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
