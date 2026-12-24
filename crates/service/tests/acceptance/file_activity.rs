@@ -210,7 +210,7 @@ async fn chromium_saves_a_blob_and_cleans_refused_downloads() {
         let (id, source, origin, want) = request(&mut app).await;
         assert_eq!((source, origin), (tab.0.clone(), base.clone()));
         assert!(
-            matches!(want, AppWant::Download { url, filename, .. }
+            matches!(want, AppWant::Download { url, filename }
             if url == "blob:" && filename == "fixture.txt"),
             "bad download metadata"
         );
@@ -262,7 +262,7 @@ async fn fixture() -> (String, String, Arc<Notify>) {
                     let _ = stream.write_all(b" bytes").await;
                     return;
                 }
-                let body = match route {
+                let body = match route.split('?').next().unwrap_or(route) {
                     "/frame" | "/file-activity.html" => FILE_ACTIVITY_PAGE.to_owned(),
                     "/opaque" => FILE_ACTIVITY_PAGE.replace("Pick a file", "Pick opaque file"),
                     _ => format!(
@@ -495,4 +495,155 @@ async fn chromium_reports_a_direct_download_and_saves_an_approved_blank_target_a
     release.notify_one();
     activity(&mut events, FileActivity::Download, FileOutcome::Finished).await;
     assert_eq!(std::fs::read_to_string(target).unwrap(), "attachment bytes");
+}
+
+#[tokio::test]
+async fn chromium_picker_requests_follow_their_own_popup_or_opener() {
+    let (service, (base, _, _)) = (Service::start().await, fixture().await);
+    let Workspace {
+        mut agent, mut app, ..
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let page = format!("{base}/file-activity.html");
+    let opener = agent.open_tab(Some(&page)).await.unwrap();
+    click(&mut agent, &opener, "Pick a file").await;
+    let (opener_request, source, _, _) = request(&mut app).await;
+    assert_eq!(source, opener.0);
+    click(&mut agent, &opener, "Open picker tab").await;
+    let popup = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(tab) = agent
+                .list_tabs()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|tab| tab.tab != opener && tab.url == page)
+            {
+                break tab.tab;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    click(&mut agent, &popup, "Pick a file").await;
+    let (popup_request, source, _, _) = request(&mut app).await;
+    assert_eq!(source, popup.0);
+    agent
+        .navigate(&opener, &format!("{page}?next"))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: opener_request,
+            reason: AppRequestEnd::Cancelled,
+        }
+    );
+    click(&mut agent, &opener, "Pick a file").await;
+    let (new_opener_request, source, _, _) = request(&mut app).await;
+    assert_eq!(source, opener.0);
+    agent
+        .navigate(&popup, &format!("{page}?popup"))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: popup_request,
+            reason: AppRequestEnd::Cancelled,
+        }
+    );
+    click(&mut agent, &popup, "Pick a file").await;
+    let (new_popup_request, source, _, _) = request(&mut app).await;
+    assert_eq!(source, popup.0);
+    agent.close_tab(&popup).await.unwrap();
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: new_popup_request,
+            reason: AppRequestEnd::Cancelled,
+        }
+    );
+    agent.close_tab(&opener).await.unwrap();
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: new_opener_request,
+            reason: AppRequestEnd::Cancelled,
+        }
+    );
+}
+
+#[tokio::test]
+async fn chromium_hides_copied_passwords_in_app_requests() {
+    let (service, (base, _, _)) = (Service::start().await, fixture().await);
+    let Workspace {
+        mut agent, mut app, ..
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let tab = agent
+        .open_tab(Some(&format!("{base}/file-activity.html")))
+        .await
+        .unwrap();
+    let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&snapshot, "Fixture password");
+    // The test server's host is also a password, so the frame's origin must be hidden.
+    let host = base
+        .split_once("://")
+        .unwrap()
+        .1
+        .rsplit_once(':')
+        .unwrap()
+        .0;
+    agent.fill(&tab, &field, host).await.unwrap();
+    click(&mut agent, &tab, "Pick a file").await;
+    let (id, _, origin, _) = request(&mut app).await;
+    assert!(!origin.contains(host), "{origin}");
+    app.answer(id, AppAnswer::Refuse).await.unwrap();
+    let secret = "sample-fixture-phrase";
+    agent.fill(&tab, &field, secret).await.unwrap();
+    click(&mut agent, &tab, "Download with copied password").await;
+    let (id, _, origin, want) = request(&mut app).await;
+    let AppWant::Download { url, filename } = want else {
+        panic!("{want:?}")
+    };
+    assert!(!origin.contains(host), "{origin}");
+    assert!(!url.contains(secret), "{url}");
+    assert!(!filename.contains(secret), "{filename}");
+    assert!(url.contains("copied="), "{url}");
+    assert!(filename.ends_with(".txt"), "{filename}");
+    app.answer(id, AppAnswer::Refuse).await.unwrap();
+}
+
+#[tokio::test]
+async fn chromium_open_tab_to_an_attachment_refuses_without_asking_an_app() {
+    let (service, (base, _, _)) = (Service::start().await, fixture().await);
+    let Workspace {
+        mut agent,
+        mut app,
+        mut events,
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let live = agent.open_tab(Some(&base)).await.unwrap();
+    let error = agent
+        .open_tab(Some(&format!("{base}/attachment")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NavigationFailed));
+    assert!(error.to_string().contains("started a download"), "{error}");
+    activity(&mut events, FileActivity::Download, FileOutcome::Refused).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), app.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        agent
+            .list_tabs()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tab| tab.tab)
+            .collect::<Vec<_>>(),
+        [live]
+    );
+    until(|| staged_files(service.state.path()).is_empty()).await;
 }

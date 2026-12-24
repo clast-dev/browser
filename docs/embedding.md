@@ -163,6 +163,10 @@ Set `replace` only when the person approved replacing the existing file.
 Dismiss any open prompt on `Event::AppRequestEnded`. Another app may have
 answered first.
 
+Downloads start from an open tab. Open a tab before navigating to a download
+URL. If the last app disconnects or its grant is revoked, the workspace sees
+outstanding requests as refused.
+
 The app must be attached to receive prompts. Check the workspace's
 capabilities before offering to handle them. See
 [Downloads and file pickers](reference.md#downloads-and-file-pickers).

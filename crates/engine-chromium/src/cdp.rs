@@ -291,6 +291,7 @@ pub struct Shown {
 struct Commands {
     next_id: AtomicU64,
     out: mpsc::UnboundedSender<Vec<u8>>,
+    file_events: Mutex<Option<Vec<mpsc::Sender<Event>>>>,
 }
 
 impl Commands {
@@ -307,6 +308,29 @@ impl Commands {
         let mut bytes = serde_json::to_vec(&msg).expect("serializable");
         bytes.push(0);
         let _ = self.out.send(bytes);
+    }
+
+    fn file_event(&self, session: Option<&str>, method: &str, params: &Value) {
+        let subscribers = {
+            let mut routes = lock(&self.file_events);
+            let Some(routes) = routes.as_mut() else {
+                return;
+            };
+            routes.retain(|route| !route.is_closed());
+            routes.clone()
+        };
+        for subscriber in subscribers {
+            // The actor drains this queue even while CDP replies are outstanding.
+            // Backpressure keeps chooser clicks and commit/terminal events in order.
+            let event = Event {
+                session: session.map(str::to_owned),
+                method: method.to_owned(),
+                params: params.clone(),
+            };
+            if let Err(mpsc::error::TrySendError::Full(event)) = subscriber.try_send(event) {
+                let _ = subscriber.blocking_send(event);
+            }
+        }
     }
 }
 
@@ -499,6 +523,22 @@ impl Cdp {
             // The browser is gone: a receiver that is closed already.
             None => broadcast::channel(1).1,
         }
+    }
+
+    pub(super) fn subscribe_files(&self) -> mpsc::Receiver<Event> {
+        let (send, receive) = mpsc::channel(128);
+        if let Some(routes) = lock(&self.commands.file_events).as_mut() {
+            routes.retain(|route| !route.is_closed());
+            routes.push(send);
+        }
+        receive
+    }
+
+    pub(super) fn frame_owner(&self, session: &str) -> Option<String> {
+        lock(&self.revisions)
+            .values()
+            .find(|tab| tab.frames.values().any(|frame| frame == session))
+            .map(|tab| tab.session.clone())
     }
 
     /// Count commits in the pipe reader before later replies are delivered.
@@ -1066,6 +1106,7 @@ impl Browser {
         let commands = Arc::new(Commands {
             next_id: AtomicU64::new(1),
             out,
+            file_events: Mutex::new(Some(Vec::new())),
         });
         // Weak: the writer ends with the last sender.
         let reader_commands = Arc::downgrade(&commands);
@@ -1309,28 +1350,44 @@ fn read_loop(
                 }
                 continue;
             }
-            if let Some(page) = &session
-                && frame_event(&revisions, &pending, &commands, page, &method, &params)
-            {
-                if let ("Target.detachedFromTarget", Some(gone)) =
+            let handled_frame = session.as_ref().is_some_and(|page| {
+                frame_event(&revisions, &pending, &commands, page, &method, &params)
+            });
+            if handled_frame
+                && let ("Target.detachedFromTarget", Some(gone)) =
                     (method.as_str(), params["sessionId"].as_str())
-                {
-                    fail_session(&pending, gone);
-                }
-                if !matches!(
-                    method.as_str(),
+            {
+                fail_session(&pending, gone);
+            }
+            let file_only = matches!(
+                method.as_str(),
+                "Page.fileChooserOpened"
+                    | "Page.downloadWillBegin"
+                    | "Browser.downloadWillBegin"
+                    | "Browser.downloadProgress"
+            );
+            let file_event = file_only
+                || match method.as_str() {
                     "Page.frameNavigated"
-                        | "Page.frameDetached"
-                        | "Page.fileChooserOpened"
-                        | "Page.downloadWillBegin"
-                        | "Target.attachedToTarget"
-                        | "Target.detachedFromTarget"
-                        | "Inspector.detached"
-                        | "Inspector.targetCrashed"
-                        | "Runtime.executionContextCreated"
-                ) {
-                    continue;
-                }
+                    | "Page.frameDetached"
+                    | "Target.detachedFromTarget"
+                    | "Inspector.detached"
+                    | "Inspector.targetCrashed"
+                    | "Target.targetCrashed"
+                    | "Target.targetCreated"
+                    | "Target.targetInfoChanged"
+                    | "Target.targetDestroyed" => true,
+                    "Target.attachedToTarget" => params["targetInfo"]["type"] == "iframe",
+                    "Runtime.executionContextCreated" => {
+                        params["context"]["auxData"]["isDefault"] == true
+                    }
+                    _ => false,
+                };
+            if file_event && let Some(commands) = commands.upgrade() {
+                commands.file_event(session.as_deref(), &method, &params);
+            }
+            if handled_frame || file_only {
+                continue;
             }
             if method == "Page.frameNavigated"
                 && let Some(frame) = params.get("frame")
@@ -1438,6 +1495,9 @@ fn read_loop(
         }
     }
     fail_pending(&pending, "browser exited");
+    if let Some(commands) = commands.upgrade() {
+        *lock(&commands.file_events) = None;
+    }
 }
 
 /// Shows a page that a freeze hid, as headless pages are shown before any.
@@ -1948,6 +2008,7 @@ mod tests {
             commands: Arc::new(Commands {
                 next_id: AtomicU64::new(1),
                 out,
+                file_events: Mutex::new(Some(Vec::new())),
             }),
             launch_failure: Arc::default(),
             timeout,
@@ -2537,6 +2598,49 @@ mod tests {
         let (cdp, _sent, _events) = detached_cdp(Duration::from_millis(20));
         assert!(cdp.call(None, "X", json!({})).await.unwrap_err().timed_out);
         assert!(lock(&cdp.pending).as_ref().unwrap().waiting.is_empty());
+    }
+
+    #[test]
+    fn file_events_keep_their_order_across_console_and_file_event_floods() {
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
+        let mut files = cdp.subscribe_files();
+        let mut shared = cdp.subscribe();
+        let mut input = Vec::new();
+        for node in 0..256 {
+            for _ in 0..8 {
+                input.extend_from_slice(b"{\"method\":\"Runtime.consoleAPICalled\"}\0");
+            }
+            let chooser = json!({
+                "method": "Page.fileChooserOpened", "sessionId": "S1",
+                "params": {"backendNodeId": node},
+            });
+            input.extend_from_slice(chooser.to_string().as_bytes());
+            input.push(0);
+        }
+        let reader = std::thread::spawn(move || {
+            read_loop(
+                std::io::Cursor::new(input),
+                cdp.pending.clone(),
+                events,
+                cdp.routes.clone(),
+                cdp.revisions.clone(),
+                Arc::downgrade(&cdp.commands),
+            );
+        });
+        for node in 0..256 {
+            let event = files.blocking_recv().unwrap();
+            assert_eq!(event.method, "Page.fileChooserOpened");
+            assert_eq!(event.params["backendNodeId"], node);
+        }
+        reader.join().unwrap();
+        assert!(files.blocking_recv().is_none());
+        assert!(matches!(
+            shared.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        while let Ok(event) = shared.try_recv() {
+            assert_eq!(event.method, "Runtime.consoleAPICalled");
+        }
     }
 
     #[test]

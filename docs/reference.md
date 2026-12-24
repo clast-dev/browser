@@ -1709,16 +1709,17 @@ to a file input.
 
 `attach_app { session? }` returns `done` and opens a dedicated connection
 for one workspace. The owner names a session. Its host and app grants can
-omit the session or name their own. An engine without either capability
+omit the session or name their own. Agent and tab grants cannot attach.
+An engine without either capability
 answers `unsupported`. The SDK exposes `AppHost::attach` with the `browser`
 feature. On v4, the connection carries app events on the attach request's
 stream ID.
 
 - `app_requested { request, tab, origin, want, expires_in_ms }` asks the
   app. The origin belongs to the requesting frame. An opaque origin is
-  `"null"`. The two values of `want` are `{ kind: "download", url, filename,
-  size? }` and `{ kind: "files", multiple }`. The URL is redacted. Treat
-  the suggested filename as untrusted display text.
+  `"null"`. The two values of `want` are `{ kind: "download", url, filename }`
+  and `{ kind: "files", multiple }`. The URL, filename and origin hide
+  passwords copied from the page. Treat the filename as untrusted display text.
 - `answer_app_request { request, answer }` is the only operation on an
   attached connection. It takes `{ kind: "save", path, replace }`,
   `{ kind: "files", paths }` or `{ kind: "refuse" }` and returns `done` for
@@ -1729,13 +1730,20 @@ stream ID.
 - `app_request_ended { request, reason }` carries `answered`, `refused`,
   `timeout` or `cancelled`. An unanswered request expires after two minutes.
   A new main document, a closed tab, a crash, the workspace ending or the
-  last app disconnecting cancels it. Revoking an attached grant also
-  cancels open requests.
+  last app disconnecting cancels it. Revoking a grant cancels open requests
+  only when it removes the last app. The workspace sees a refusal in
+  either case where the last app goes away.
 
-An approved download is saved once complete. It can finish after the tab
+A download needs an open tab. Both `open_tab` and `navigate` say the address
+started a download and return `navigation_failed`. Of those two calls,
+only `navigate` on an existing tab asks the app.
+
+An approved download is saved once complete and can finish after the tab
 navigates or closes, until the workspace ends. An existing file is replaced
-only with `replace: true`. A `navigate` that starts a download returns
-`navigation_failed` and says it started a download.
+only with `replace: true`. On volumes without hard links, saving to a new
+name reserves it before copying and removes it if the copy fails. On macOS,
+saved downloads carry the quarantine attribute on volumes that support it.
+On Windows, saved downloads currently lack the `Zone.Identifier` stream.
 
 Workspace subscribers get `file_activity { tab, activity, outcome }`.
 `activity` is `download` or `file_picker`. `outcome` is `no_app`, `refused`

@@ -1009,6 +1009,19 @@ async fn a_tab_grant_uses_hosted_anchors_only_on_its_shared_tabs() {
 }
 
 #[tokio::test]
+async fn a_shared_tab_grant_cannot_attach_as_an_app() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _app = env.host(&token).await;
+    let mut host = env.client(&env.host_token(&token)).await;
+    let tab = host.open_tab(None).await.unwrap();
+    let share = host.browser().share_tab(&tab).await.unwrap();
+    let scoped = Client::claim_tab(&env.socket, &share.code).await.unwrap();
+    let refused = clast_browser_sdk::AppHost::attach(scoped, None).await;
+    assert_eq!(refused.err().unwrap().code(), Some(ErrorCode::Forbidden));
+}
+
+#[tokio::test]
 async fn an_old_host_cannot_receive_an_anchor_lookup() {
     let env = start().await;
     let token = env.hosted_workspace().await;

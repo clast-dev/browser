@@ -2867,7 +2867,7 @@ impl Shared {
             self.cdp
                 .track_revision(&session, target, initial_revision, Arc::clone(&log));
         if let Some(files) = self.files.get() {
-            files.register(&session, target, id).await;
+            files.register(&session, target, id, held(&log)).await;
             revision.intercept_picker();
         }
         let open = Arc::new(std::sync::Mutex::new(true));
@@ -5359,8 +5359,12 @@ impl ChromiumContext {
         ));
         // Its events wait until it is announced.
         let (announced, gate) = tokio::sync::oneshot::channel();
+        let log = Arc::default();
+        if let Some((_, from)) = &opener {
+            held(&log).opened_by(from);
+        }
         let tab = match self
-            .attach(&id, &target_id, Arc::default(), Some(gate), 1, paused)
+            .attach(&id, &target_id, log, Some(gate), 1, paused)
             .await
         {
             Ok(tab) => Arc::new(tab),
@@ -5373,9 +5377,6 @@ impl ChromiumContext {
             }
         };
         tab.touch();
-        if let Some((_, from)) = &opener {
-            held(&tab.log).opened_by(from);
-        }
         // Registered and announced before its first load, so a subscriber
         // can list, use or close it while a slow page loads.
         // Announced under the registry lock: no close can come first.
@@ -6277,12 +6278,24 @@ impl Context for ChromiumContext {
         };
         let loaded = async {
             let _busy = tab.turn().await?;
+            if let Some(files) = self.files.get() {
+                files.opening(&tab.session, true);
+            }
             self.navigate_registered(&tab, url, tab.loading.begin())
                 .await?;
             // Going back must not reach the blank page it started on.
             self.forget_initial_blank(&tab).await
         }
         .await;
+        if (loaded.is_ok()
+            || matches!(
+                &loaded,
+                Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_))
+            ))
+            && let Some(files) = self.files.get()
+        {
+            files.opening(&tab.session, false);
+        }
         drop(tab);
         match loaded {
             // A page that opens a dialog while it loads still opened: the
@@ -9284,6 +9297,97 @@ mod tests {
         let chromium = Chromium::launch(&exe, &opts).await.unwrap();
         let context = chromium.create_context().await.unwrap();
         (chromium, context)
+    }
+
+    #[tokio::test]
+    async fn a_detached_picker_input_survives_garbage_collection_until_answered() {
+        use clast_browser_engine::{
+            AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome,
+            SecretValue,
+        };
+
+        struct App {
+            state: tokio::sync::watch::Sender<AppState>,
+            requests: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<AppAnswer>>,
+        }
+
+        impl AppRequests for App {
+            fn attached(&self) -> tokio::sync::watch::Receiver<AppState> {
+                self.state.subscribe()
+            }
+
+            fn request(
+                &self,
+                _: &TabId,
+                _: String,
+                want: AppWant,
+                _: &[String],
+            ) -> Option<AppDecision> {
+                assert_eq!(want, AppWant::Files { multiple: false });
+                let (send, receive) = tokio::sync::oneshot::channel();
+                self.requests.try_send(send).unwrap();
+                Some(AppDecision::new(receive, || {}))
+            }
+
+            fn cancel(&self, _: Option<&TabId>) {}
+
+            fn report(&self, _: &TabId, _: FileActivity, _: FileOutcome) {}
+        }
+
+        let (_chromium, context) = launched().await;
+        let (requests, mut pending) = tokio::sync::mpsc::channel(1);
+        context.set_app_requests(Arc::new(App {
+            requests,
+            state: tokio::sync::watch::channel(AppState::Attached).0,
+        }));
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<button>Pick</button><script> \
+             document.querySelector('button').onclick = () => { \
+                 const input = document.createElement('input'); \
+                 input.type = 'file'; \
+                 input.onchange = event => document.title = event.target.files[0].name; \
+                 input.oncancel = () => document.title = 'Picker cancelled'; \
+                 input.click(); \
+             }</script>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let button = context.locate(&tab, "button").await.unwrap().unwrap().r#ref;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chosen.txt");
+        std::fs::write(&file, b"chosen").unwrap();
+        for (answer, title) in [
+            (
+                AppAnswer::Files {
+                    paths: vec![SecretValue(file.to_str().unwrap().into())],
+                },
+                "chosen.txt",
+            ),
+            (AppAnswer::Refuse, "Picker cancelled"),
+        ] {
+            context.click(&tab, &button).await.unwrap();
+            let send = tokio::time::timeout(Duration::from_secs(8), pending.recv())
+                .await
+                .expect("picker did not ask the app")
+                .unwrap();
+            context
+                .call(&page, "HeapProfiler.collectGarbage", json!({}))
+                .await
+                .unwrap();
+            send.send(answer).unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if context.tab_info(&tab).await.unwrap().title == title {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the detached input did not report {title}"));
+        }
     }
 
     #[tokio::test]

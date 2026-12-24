@@ -8028,7 +8028,7 @@ impl Service {
                 .filter_map(|grant| match grant {
                     Grant::Workspace(entry, access) => {
                         if let Access::App(id) = &access {
-                            entry.events.apps.revoke(id);
+                            app_requests::Broker::revoke(&entry.events, id);
                         }
                         access
                             .overlay_grant()

@@ -7,8 +7,6 @@ pub enum AppWant {
     Download {
         url: String,
         filename: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        size: Option<u64>,
     },
     Files {
         multiple: bool,
@@ -95,6 +93,13 @@ mod tests {
         assert_eq!(
             from_value::<AppWant>(json!({ "kind": "future", "details": true })).unwrap(),
             AppWant::Unknown
+        );
+        let download = json!({ "kind": "download", "url": "blob:", "filename": "test.txt" });
+        let mut with_extra_field = download.clone();
+        with_extra_field["size"] = json!(5);
+        assert_eq!(
+            to_value(from_value::<AppWant>(with_extra_field).unwrap()).unwrap(),
+            download
         );
         assert_eq!(
             from_value::<AppAnswer>(json!({ "kind": "future" })).unwrap(),

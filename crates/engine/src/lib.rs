@@ -106,7 +106,14 @@ impl Drop for AppDecision {
 /// for an app or for I/O. Engines must refuse requests without a decision.
 pub trait AppRequests: Send + Sync + 'static {
     fn attached(&self) -> tokio::sync::watch::Receiver<AppState>;
-    fn request(&self, tab: &TabId, origin: String, want: AppWant) -> Option<AppDecision>;
+    /// `passwords` is what the requesting tab's password fields held, for redaction.
+    fn request(
+        &self,
+        tab: &TabId,
+        origin: String,
+        want: AppWant,
+        passwords: &[String],
+    ) -> Option<AppDecision>;
     /// A tab left its document or closed. `None` ends the whole context.
     fn cancel(&self, tab: Option<&TabId>);
     fn report(&self, tab: &TabId, activity: FileActivity, outcome: FileOutcome);

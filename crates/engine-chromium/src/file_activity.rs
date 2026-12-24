@@ -9,7 +9,7 @@ use clast_browser_engine::{
     AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, TabId,
 };
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::cdp::{Cdp, Event};
@@ -38,13 +38,32 @@ pub(super) struct Files {
 struct Root {
     frame: String,
     tab: TabId,
+    passwords: crate::evidence::Held,
+    opening: bool,
+    /// It has shown a page of its own, not only the blank one it began with.
+    shown: bool,
 }
 
 #[derive(Clone)]
-struct Frame {
+struct Source {
     tab: TabId,
-    session: String,
     origin: String,
+    passwords: crate::evidence::Held,
+}
+
+impl Root {
+    fn source(&self) -> Source {
+        Source {
+            tab: self.tab.clone(),
+            origin: "null".into(),
+            passwords: self.passwords.clone(),
+        }
+    }
+}
+
+struct Frame {
+    source: Source,
+    session: String,
     // Its sender is removed on a commit or detach. A picker must never
     // apply a backend node id to a new document.
     document: watch::Receiver<()>,
@@ -67,7 +86,7 @@ impl Files {
         let active = Arc::default();
         let (ready, setup) = watch::channel(false);
         let (lifetime, ending) = watch::channel(());
-        let events = cdp.subscribe();
+        let events = cdp.subscribe_files();
         let actor = Actor {
             cdp,
             context,
@@ -95,15 +114,30 @@ impl Files {
         }
     }
 
-    pub(super) async fn register(&self, session: &str, frame: &str, tab: &TabId) {
+    pub(super) async fn register(
+        &self,
+        session: &str,
+        frame: &str,
+        tab: &TabId,
+        passwords: crate::evidence::Held,
+    ) {
         self.ready.clone().wait_for(|ready| *ready).await.ok();
         lock(&self.roots).insert(
             session.to_owned(),
             Root {
                 frame: frame.to_owned(),
                 tab: tab.clone(),
+                passwords,
+                opening: false,
+                shown: false,
             },
         );
+    }
+
+    pub(super) fn opening(&self, session: &str, opening: bool) {
+        if let Some(root) = lock(&self.roots).get_mut(session) {
+            root.opening = opening;
+        }
     }
 
     pub(super) fn close_tab(&self, tab: &TabId) {
@@ -131,7 +165,7 @@ struct Actor {
     documents: HashMap<String, Document>,
     /// Downloads can leave an opener through a target that never shows a
     /// page. Until it commits, the requester is the opener's frame.
-    popups: HashMap<String, Frame>,
+    popups: HashMap<String, Source>,
     seen: VecDeque<String>,
     downloads: HashMap<String, watch::Sender<Progress>>,
     pickers: HashSet<(String, u64)>,
@@ -156,14 +190,15 @@ enum Progress {
 impl Actor {
     async fn run(
         mut self,
-        mut events: broadcast::Receiver<Event>,
+        mut events: mpsc::Receiver<Event>,
         mut ending: watch::Receiver<()>,
         ready: watch::Sender<bool>,
     ) {
         let mut attached = self.apps.attached();
         let mut state = *attached.borrow_and_update();
-        let mut allowed = self.mode(state).await;
-        ready.send_replace(true);
+        let mut setting = std::pin::pin!(self.mode(state));
+        let mut changing = true;
+        let mut allowed = false;
         loop {
             tokio::select! {
                 biased;
@@ -172,16 +207,24 @@ impl Actor {
                     if changed.is_err() { break; }
                     state = *attached.borrow_and_update();
                     if state == AppState::Closed { break; }
-                    allowed = self.mode(state).await;
-                    // Events queued across a change of CDP behavior might
-                    // have started before this app was attached.
+                    allowed = false;
+                    changing = true;
+                    setting.set(self.mode(state));
+                }
+                set = &mut setting, if changing => {
+                    // Events ahead of the mode reply might have started before
+                    // the app attached. Drain them without asking the app.
                     for _ in 0..events.len() {
-                        match events.try_recv() {
-                            Ok(event) => self.event(event, state == AppState::Attached, false),
-                            Err(broadcast::error::TryRecvError::Lagged(_)) => self.lagged(),
-                            Err(_) => break,
-                        }
+                        let Ok(event) = events.try_recv() else { break };
+                        self.event(event, state == AppState::Attached, false);
                     }
+                    changing = false;
+                    allowed = set;
+                    ready.send_if_modified(|ready| {
+                        let was_ready = *ready;
+                        *ready = true;
+                        !was_ready
+                    });
                 }
                 Some(job) = self.work.join_next(), if !self.work.is_empty() => {
                     match job {
@@ -191,12 +234,12 @@ impl Actor {
                     }
                 }
                 event = events.recv() => match event {
-                    Ok(event) => self.event(event, state == AppState::Attached, allowed),
-                    Err(broadcast::error::RecvError::Lagged(_)) => self.lagged(),
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Some(event) => self.event(event, state == AppState::Attached, allowed),
+                    None => break,
                 },
             }
         }
+        drop(events);
         *lock(&self.open) = false;
         self.apps.cancel(None);
         self.cdp.send_and_forget(
@@ -207,17 +250,7 @@ impl Actor {
         self.work.shutdown().await;
     }
 
-    fn lagged(&mut self) {
-        // A lost CDP event could mean a document or a transfer ended.
-        self.apps.cancel(None);
-        self.documents.clear();
-        self.popups.clear();
-        for progress in self.downloads.values() {
-            progress.send_replace(Progress::Failed);
-        }
-    }
-
-    async fn mode(&mut self, state: AppState) -> bool {
+    fn mode(&mut self, state: AppState) -> impl Future<Output = bool> + use<> {
         if state == AppState::Attached && self.staging.is_none() {
             self.staging = Staging::new(&self.profile).ok().map(Arc::new);
         }
@@ -227,18 +260,19 @@ impl Actor {
             .filter(|_| state == AppState::Attached)
             .and_then(|staging| staging.path().to_str());
         let params = behavior(&self.context, staging);
-        let result = self
-            .cdp
-            .call(None, "Browser.setDownloadBehavior", params)
-            .await;
-        if result.is_err() && staging.is_some() {
-            self.cdp.send_and_forget(
-                None,
-                "Browser.setDownloadBehavior",
-                behavior(&self.context, None),
-            );
+        let allowing = staging.is_some();
+        let (cdp, context) = (self.cdp.clone(), self.context.clone());
+        async move {
+            let result = cdp.call(None, "Browser.setDownloadBehavior", params).await;
+            if result.is_err() && allowing {
+                cdp.send_and_forget(
+                    None,
+                    "Browser.setDownloadBehavior",
+                    behavior(&context, None),
+                );
+            }
+            allowing && result.is_ok()
         }
-        staging.is_some() && result.is_ok()
     }
 
     fn event(&mut self, event: Event, attached: bool, allowed: bool) {
@@ -257,9 +291,9 @@ impl Actor {
                     if let Some(doc) = self.documents.get_mut(frame)
                         && doc.frame.session == session
                     {
-                        doc.frame.origin = origin;
+                        doc.frame.source.origin = origin;
                     } else {
-                        self.document(frame, session, source.tab, origin);
+                        self.document(frame, session, Source { origin, ..source });
                     }
                 }
             }
@@ -274,7 +308,14 @@ impl Actor {
                     p["sessionId"].as_str(),
                     self.session(parent),
                 ) {
-                    self.document(frame, session, source.tab, "null".into());
+                    self.document(
+                        frame,
+                        session,
+                        Source {
+                            origin: "null".into(),
+                            ..source
+                        },
+                    );
                 }
             }
             ("Target.detachedFromTarget", _) => {
@@ -314,39 +355,40 @@ impl Actor {
         lock(&self.roots).get(session).cloned()
     }
 
-    fn session(&self, session: &str) -> Option<Frame> {
+    fn session(&self, session: &str) -> Option<Source> {
         if let Some(root) = self.root(session) {
-            return self.frame(&root.frame);
+            return Some(
+                self.frame(&root.frame)
+                    .filter(|frame| frame.session == session)
+                    .map_or_else(|| root.source(), |frame| frame.source.clone()),
+            );
         }
         self.documents
             .values()
             .find(|doc| doc.frame.session == session)
-            .map(|doc| doc.frame.clone())
-    }
-
-    fn frame(&self, frame: &str) -> Option<Frame> {
-        self.documents
-            .get(frame)
-            .map(|doc| doc.frame.clone())
-            .or_else(|| self.popups.get(frame).cloned())
+            .map(|doc| doc.frame.source.clone())
             .or_else(|| {
-                let roots = lock(&self.roots);
-                let (session, root) = roots.iter().find(|(_, root)| root.frame == frame)?;
-                Some(Frame {
-                    tab: root.tab.clone(),
-                    session: session.clone(),
-                    origin: "null".into(),
-                    document: watch::channel(()).1,
-                })
+                let owner = self.cdp.frame_owner(session)?;
+                self.root(&owner).map(|root| root.source())
             })
     }
 
-    fn document(&mut self, frame: &str, session: &str, tab: TabId, origin: String) {
+    fn frame(&self, frame: &str) -> Option<&Frame> {
+        self.documents.get(frame).map(|doc| &doc.frame)
+    }
+
+    fn frame_root(&self, frame: &str) -> Option<Root> {
+        lock(&self.roots)
+            .values()
+            .find(|root| root.frame == frame)
+            .cloned()
+    }
+
+    fn document(&mut self, frame: &str, session: &str, source: Source) {
         let (alive, document) = watch::channel(());
         let frame_info = Frame {
-            tab,
+            source,
             session: session.to_owned(),
-            origin,
             document,
         };
         self.documents.insert(
@@ -365,18 +407,36 @@ impl Actor {
         let Some(source) = self.session(session) else {
             return;
         };
-        if self.root(session).is_some_and(|root| root.frame == id) {
-            self.documents.retain(|_, doc| doc.frame.tab != source.tab);
+        let main = {
+            let mut roots = lock(&self.roots);
+            roots.get_mut(session).is_some_and(|root| {
+                if root.frame != id {
+                    return false;
+                }
+                if frame["url"] != "about:blank" {
+                    root.opening = false;
+                    root.shown = true;
+                }
+                true
+            })
+        };
+        if main {
+            if frame["url"] != "about:blank" {
+                self.popups.remove(id);
+            }
+            self.documents
+                .retain(|_, doc| doc.frame.source.tab != source.tab);
             self.apps.cancel(Some(&source.tab));
         }
         let origin = security_origin(&frame["securityOrigin"]);
-        self.document(id, session, source.tab, origin);
+        self.document(id, session, Source { origin, ..source });
     }
 
     fn detached(&mut self, session: &str, remove: bool) {
         if let Some(root) = self.root(session) {
             self.apps.cancel(Some(&root.tab));
-            self.documents.retain(|_, doc| doc.frame.tab != root.tab);
+            self.documents
+                .retain(|_, doc| doc.frame.source.tab != root.tab);
             if remove {
                 lock(&self.roots).remove(session);
             }
@@ -393,10 +453,15 @@ impl Actor {
         else {
             return;
         };
+        if self.frame_root(target).is_some_and(|root| root.shown) {
+            return;
+        }
         let from = info["openerFrameId"]
             .as_str()
             .and_then(|frame| self.frame(frame))
-            .or_else(|| self.frame(opener));
+            .or_else(|| self.frame(opener))
+            .map(|frame| frame.source.clone())
+            .or_else(|| self.frame_root(opener).map(|root| root.source()));
         if let Some(from) = from {
             if self.popups.len() >= RECENT_DOWNLOADS {
                 self.popups.clear();
@@ -409,7 +474,7 @@ impl Actor {
         let Some(frame) = p["frameId"].as_str() else {
             return;
         };
-        let Some(source) = self.frame(frame).or_else(|| self.session(session)) else {
+        let Some(source) = self.session(session) else {
             return;
         };
         let Some(node) = p["backendNodeId"].as_u64() else {
@@ -420,6 +485,11 @@ impl Actor {
         };
         let key = (session.to_owned(), node);
         if self.pickers.insert(key.clone()) {
+            if self.frame(frame).is_none_or(|doc| doc.session != session) {
+                self.document(frame, session, source);
+            }
+            let doc = &self.documents[frame].frame;
+            let (source, document) = (doc.source.clone(), doc.document.clone());
             let (cdp, apps, frame, multiple) = (
                 self.cdp.clone(),
                 self.apps.clone(),
@@ -427,7 +497,7 @@ impl Actor {
                 p["mode"] == "selectMultiple",
             );
             self.work.spawn(async move {
-                choose(cdp, apps, source, &key.0, &frame, node, multiple).await;
+                choose(cdp, apps, source, document, &key, &frame, multiple).await;
                 Job::Picker(key)
             });
         }
@@ -438,27 +508,40 @@ impl Actor {
         if self.downloads.contains_key(guid) || self.seen.iter().any(|seen| seen == guid) {
             return;
         }
-        let from = p["frameId"]
-            .as_str()
-            .and_then(|frame| self.frame(frame))
-            .or_else(|| session.and_then(|session| self.session(session)));
+        let frame = p["frameId"].as_str();
+        let root = frame.and_then(|frame| self.frame_root(frame));
+        let document = frame.and_then(|frame| self.frame(frame));
+        let from = if let Some(from) = frame.and_then(|frame| self.popups.get(frame)) {
+            Some(from.clone())
+        } else if let Some(root) = &root {
+            Some(
+                document
+                    .filter(|doc| doc.source.tab == root.tab)
+                    .map_or_else(|| root.source(), |doc| doc.source.clone()),
+            )
+        } else {
+            document
+                .map(|doc| doc.source.clone())
+                .or_else(|| session.and_then(|session| self.session(session)))
+        };
         let Some(from) = from else { return };
         if self.seen.len() == RECENT_DOWNLOADS {
             self.seen.pop_front();
         }
         self.seen.push_back(guid.to_owned());
-        let answer = match (attached, allowed) {
+        let opening = root.is_some_and(|root| root.opening);
+        let answer = match (attached, allowed && !opening) {
             (true, true) => self.apps.request(
                 &from.tab,
                 from.origin,
                 AppWant::Download {
                     url: p["url"].as_str().unwrap_or_default().into(),
                     filename: p["suggestedFilename"].as_str().unwrap_or_default().into(),
-                    size: None,
                 },
+                &from.passwords.read().values(),
             ),
             _ => {
-                let outcome = if attached {
+                let outcome = if attached || opening {
                     FileOutcome::Refused
                 } else {
                     FileOutcome::NoApp
@@ -625,18 +708,24 @@ impl Drop for Transfer {
 async fn choose(
     cdp: Arc<Cdp>,
     apps: Arc<dyn AppRequests>,
-    mut source: Frame,
-    session: &str,
+    source: Source,
+    mut document: watch::Receiver<()>,
+    (session, node): &(String, u64),
     frame: &str,
-    node: u64,
     multiple: bool,
 ) {
+    let mut notified = false;
+    let refuse = || apps.report(&source.tab, FileActivity::FilePicker, FileOutcome::Refused);
     let work = async {
+        let Some(input) = Input::resolve(&cdp, session, frame, *node).await else {
+            refuse();
+            return;
+        };
         let attrs = cdp
             .call(
                 Some(session),
                 "DOM.describeNode",
-                json!({ "backendNodeId": node }),
+                json!({ "objectId": input.id }),
             )
             .await;
         let supported = attrs.ok().is_some_and(|result| {
@@ -648,13 +737,19 @@ async fn choose(
                     .step_by(2)
                     .any(|name| name == "webkitdirectory")
         });
+        notified = true;
         let answer = if supported {
-            match apps.request(&source.tab, source.origin, AppWant::Files { multiple }) {
+            match apps.request(
+                &source.tab,
+                source.origin,
+                AppWant::Files { multiple },
+                &source.passwords.read().values(),
+            ) {
                 Some(pending) => pending.wait().await,
                 None => None,
             }
         } else {
-            apps.report(&source.tab, FileActivity::FilePicker, FileOutcome::Refused);
+            refuse();
             None
         };
         if let Some(AppAnswer::Files { paths }) = answer {
@@ -663,56 +758,86 @@ async fn choose(
                 .call(
                     Some(session),
                     "DOM.setFileInputFiles",
-                    json!({ "backendNodeId": node, "files": files }),
+                    json!({ "objectId": input.id, "files": files }),
                 )
                 .await
                 .is_ok()
             {
                 return;
             }
-            apps.report(&source.tab, FileActivity::FilePicker, FileOutcome::Refused);
+            refuse();
         }
-        let _ = cancel_input(&cdp, session, frame, node).await;
+        input.cancel().await;
     };
-    tokio::select! {
+    let interrupted = tokio::select! {
         biased;
-        _ = source.document.changed() => {}
-        () = work => {}
+        _ = document.changed() => true,
+        () = work => false,
+    };
+    if interrupted && !notified {
+        refuse();
     }
 }
 
-async fn cancel_input(
-    cdp: &Cdp,
-    session: &str,
-    frame: &str,
-    node: u64,
-) -> Result<(), crate::cdp::CdpError> {
-    let world = cdp
-        .call(
-            Some(session),
-            "Page.createIsolatedWorld",
-            json!({ "frameId": frame, "worldName": "clast-file-picker" }),
-        )
-        .await?;
-    let element = cdp
-        .call(
-            Some(session),
-            "DOM.resolveNode",
-            json!({ "backendNodeId": node, "executionContextId": world["executionContextId"],
-            "objectGroup": "clast-file-picker" }),
-        )
-        .await?;
-    let dispatched = cdp.call(Some(session), "Runtime.callFunctionOn", json!({
-        "objectId": element["object"]["objectId"],
-        "functionDeclaration": "function () { this.dispatchEvent(new Event('cancel', { bubbles: true })); }",
-        "returnByValue": true,
-    })).await;
+/// A remote handle roots even a detached input until the answer is applied.
+struct Input<'a> {
+    cdp: &'a Cdp,
+    session: &'a str,
+    id: String,
+}
+
+impl<'a> Input<'a> {
+    async fn resolve(cdp: &'a Arc<Cdp>, session: &'a str, frame: &str, node: u64) -> Option<Self> {
+        let world = cdp
+            .call(
+                Some(session),
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame, "worldName": "clast-file-picker" }),
+            )
+            .await
+            .ok()?;
+        let late_cdp = Arc::downgrade(cdp);
+        let late_session = session.to_owned();
+        let element = cdp
+            .call_creating(
+                Some(session),
+                "DOM.resolveNode",
+                json!({ "backendNodeId": node, "executionContextId": world["executionContextId"] }),
+                Box::new(move |element| {
+                    if let (Some(cdp), Some(id)) =
+                        (late_cdp.upgrade(), element["object"]["objectId"].as_str())
+                    {
+                        release_input(&cdp, &late_session, id);
+                    }
+                }),
+            )
+            .await
+            .ok()?;
+        let id = element["object"]["objectId"].as_str()?.to_owned();
+        Some(Self { cdp, session, id })
+    }
+
+    async fn cancel(&self) {
+        let _ = self.cdp.call(Some(self.session), "Runtime.callFunctionOn", json!({
+            "objectId": self.id,
+            "functionDeclaration": "function () { this.dispatchEvent(new Event('cancel', { bubbles: true })); }",
+            "returnByValue": true,
+        })).await;
+    }
+}
+
+impl Drop for Input<'_> {
+    fn drop(&mut self) {
+        release_input(self.cdp, self.session, &self.id);
+    }
+}
+
+fn release_input(cdp: &Cdp, session: &str, id: &str) {
     cdp.send_and_forget(
         Some(session),
         "Runtime.releaseObject",
-        json!({ "objectId": element["object"]["objectId"] }),
+        json!({ "objectId": id }),
     );
-    dispatched.map(|_| ())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

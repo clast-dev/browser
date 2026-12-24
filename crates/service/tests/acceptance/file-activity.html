@@ -4,6 +4,9 @@
 <input type="file" webkitdirectory aria-label="Pick a folder">
 <button id="download">Download a file</button>
 <button id="open">Open file API</button>
+<a href="/file-activity.html" target="_blank" rel="opener">Open picker tab</a>
+<input type="password" aria-label="Fixture password">
+<button id="copy-password">Download with copied password</button>
 <output id="result"></output>
 <script>
   const input = document.querySelector("input");
@@ -23,5 +26,12 @@
     } catch (error) {
       result.textContent = error.name;
     }
+  };
+  document.querySelector("#copy-password").onclick = () => {
+    const secret = document.querySelector("input[type=password]").value;
+    const link = document.createElement("a");
+    link.href = "/file-activity.html?copied=" + encodeURIComponent(secret);
+    link.download = secret + ".txt";
+    link.click();
   };
 </script>

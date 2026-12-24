@@ -37,7 +37,9 @@ this repository existed; its full history is in `git log`.
   clears. Agent browsing is kept only with `history.record_agents = "on"`,
   and `history.retention` removes old entries.
 - An attached app can answer Chromium downloads and file pickers through
-  the SDK. With no app, both are refused and the agent gets a notice.
+  the SDK. Downloads need an open tab. With no app, both are refused and the
+  agent gets a notice. macOS saves mark downloads for the first-open check
+  on volumes that support quarantine.
 
 ### Agents (MCP, CLI, SDK)
 

@@ -247,20 +247,13 @@ async fn app_requests_are_scoped_and_only_the_first_valid_answer_wins() {
         .revoke_grant(Some(&ws.workspace), &grant.grant)
         .await
         .unwrap();
+    primary.answer(revoked, AppAnswer::Refuse).await.unwrap();
     assert_eq!(
         primary.next().await.unwrap(),
         Some(Event::AppRequestEnded {
             request: revoked,
-            reason: AppRequestEnd::Cancelled
+            reason: AppRequestEnd::Refused
         })
-    );
-    assert_eq!(
-        primary
-            .answer(revoked, AppAnswer::Refuse)
-            .await
-            .unwrap_err()
-            .code(),
-        Some(ErrorCode::UnknownRequest)
     );
 }
 
@@ -280,11 +273,7 @@ async fn app_download_metadata_is_safe_to_show() {
         .unwrap();
     let Some(Event::AppRequested {
         request,
-        want: AppWant::Download {
-            url,
-            filename,
-            size,
-        },
+        want: AppWant::Download { url, filename },
         ..
     }) = app.next().await.unwrap()
     else {
@@ -292,7 +281,6 @@ async fn app_download_metadata_is_safe_to_show() {
     };
     assert!(!url.contains("example-secret"), "{url}");
     assert_eq!(filename, "..example.txt");
-    assert_eq!(size, Some(5));
     app.answer(request, AppAnswer::Refuse).await.unwrap();
     agent.snapshot(&tab).await.unwrap();
     assert!(matches!(

@@ -128,15 +128,25 @@ impl Broker {
         self.attached.send_replace(AppState::Closed);
     }
 
-    pub(super) fn revoke(&self, grant: &str) {
-        let mut state = lock(&self.state);
+    pub(super) fn revoke(events: &Stream, grant: &str) {
+        Self::detach_matching(events, |_, id| id == Some(grant));
+    }
+
+    fn detach_matching(events: &Stream, remove: impl Fn(u64, Option<&str>) -> bool) {
+        let broker = &events.apps;
+        let mut state = lock(&broker.state);
         let before = state.apps.len();
-        state.apps.retain(|_, id| id.as_deref() != Some(grant));
-        if state.apps.len() != before {
-            state.cancel(None);
-            if state.apps.is_empty() {
-                self.attached.send_replace(AppState::Detached);
-            }
+        state.apps.retain(|conn, id| !remove(*conn, id.as_deref()));
+        if before == 0 || !state.apps.is_empty() {
+            return;
+        }
+        broker.attached.send_replace(AppState::Detached);
+        let cancelled = state.cancel(None);
+        drop(state);
+        for pending in cancelled {
+            let activity = pending.want.activity();
+            drop(pending.answer);
+            Self::publish(events, pending.tab, activity, FileOutcome::Refused);
         }
     }
 
@@ -222,7 +232,13 @@ impl AppRequests for Sink {
         self.events.apps.attached.subscribe()
     }
 
-    fn request(&self, tab: &TabId, mut origin: String, mut want: AppWant) -> Option<AppDecision> {
+    fn request(
+        &self,
+        tab: &TabId,
+        mut origin: String,
+        mut want: AppWant,
+        passwords: &[String],
+    ) -> Option<AppDecision> {
         let tab = client_tab(tab.0.clone(), self.epoch);
         let activity = want.activity();
         let broker = &self.events.apps;
@@ -242,13 +258,15 @@ impl AppRequests for Sink {
             Broker::publish(&self.events, tab, activity, outcome);
             return None;
         }
-        if let AppWant::Download { url, filename, .. } = &mut want {
-            let retained = self.events.tab_secrets.typed(&tab);
+        let known = self.events.tab_secrets.known(&tab, passwords);
+        if let Some(redactor) = &known {
+            redactor.str(&mut origin);
+        }
+        if let AppWant::Download { url, filename } = &mut want {
             *url = download_url(url);
-            if let Some(redactor) = retained {
+            if let Some(redactor) = &known {
                 redactor.str(url);
                 redactor.str(filename);
-                redactor.str(&mut origin);
             }
             redact::text(url);
             limit(url, 2048);
@@ -361,19 +379,7 @@ impl Drop for Attached {
 
 impl Registration {
     fn detach(&self) {
-        let broker = &self.events.apps;
-        let mut state = lock(&broker.state);
-        if state.apps.remove(&self.conn).is_none() || !state.apps.is_empty() {
-            return;
-        }
-        broker.attached.send_replace(AppState::Detached);
-        let cancelled = state.cancel(None);
-        drop(state);
-        for pending in cancelled {
-            let activity = pending.want.activity();
-            drop(pending.answer);
-            Broker::publish(&self.events, pending.tab, activity, FileOutcome::Refused);
-        }
+        Broker::detach_matching(&self.events, |conn, _| conn == self.conn);
     }
 
     pub(super) async fn answer(&self, op: Op) -> Outcome {
@@ -644,6 +650,69 @@ pub(super) async fn serve_v3(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn revoking_an_app_leaves_requests_for_others_and_the_last_revocation_reports_refused() {
+        let events = Stream::new();
+        let sink = Broker::bind(&events, 0);
+        let first = Broker::attach(&events, 1, Some("first".into())).unwrap();
+        let mut second = Broker::attach(&events, 2, Some("second".into())).unwrap();
+        let tab = TabId("t1".into());
+        let want = AppWant::Files { multiple: false };
+        let answer = sink
+            .request(&tab, "null".into(), want.clone(), &[])
+            .unwrap();
+        let Event::AppRequested { request, .. } = second.next().await.unwrap().unwrap() else {
+            panic!("missing app request");
+        };
+        Broker::revoke(&events, "first");
+        let error = first
+            .registration
+            .resolve(request, AppAnswer::Refuse)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnknownRequest);
+        second
+            .registration
+            .resolve(request, AppAnswer::Refuse)
+            .await
+            .unwrap();
+        assert_eq!(answer.wait().await, Some(AppAnswer::Refuse));
+        events.apps.notice("t1").unwrap();
+
+        assert_eq!(
+            second.next().await.unwrap(),
+            Some(Event::AppRequestEnded {
+                request,
+                reason: AppRequestEnd::Refused,
+            })
+        );
+        let answer = sink.request(&tab, "null".into(), want, &[]).unwrap();
+        let Event::AppRequested { request, .. } = second.next().await.unwrap().unwrap() else {
+            panic!("missing app request");
+        };
+        Broker::revoke(&events, "second");
+        assert_eq!(
+            second.next().await.unwrap(),
+            Some(Event::AppRequestEnded {
+                request,
+                reason: AppRequestEnd::Cancelled,
+            })
+        );
+        assert!(answer.wait().await.is_none());
+        assert!(matches!(
+            events.apps.notice("t1"),
+            Some(Notice::FileActivity {
+                activity: FileActivity::FilePicker,
+                outcome: FileOutcome::Refused,
+                ..
+            })
+        ));
+        // Dropping a registration removed by revoke must not publish twice.
+        drop(first);
+        drop(second);
+        assert!(events.apps.notice("t1").is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn capacity_and_deadline_refuse_without_blocking_the_engine() {
         let events = Stream::new();
@@ -653,12 +722,12 @@ mod tests {
         let mut decisions = Vec::new();
         for _ in 0..MAX_PENDING {
             decisions.push(
-                sink.request(&tab, "null".into(), AppWant::Files { multiple: false })
+                sink.request(&tab, "null".into(), AppWant::Files { multiple: false }, &[])
                     .unwrap(),
             );
         }
         assert!(
-            sink.request(&tab, "null".into(), AppWant::Files { multiple: false })
+            sink.request(&tab, "null".into(), AppWant::Files { multiple: false }, &[])
                 .is_none()
         );
         assert!(matches!(
@@ -693,7 +762,7 @@ mod tests {
             })
         ));
         assert!(
-            sink.request(&tab, "null".into(), AppWant::Files { multiple: false })
+            sink.request(&tab, "null".into(), AppWant::Files { multiple: false }, &[])
                 .is_some()
         );
     }
@@ -706,7 +775,7 @@ mod tests {
         let mut app = Broker::attach(&events, 1, None).unwrap();
         let tab = TabId("t1".into());
         let answer = sink
-            .request(&tab, "null".into(), AppWant::Files { multiple: false })
+            .request(&tab, "null".into(), AppWant::Files { multiple: false }, &[])
             .unwrap();
         old.cancel(None);
         let Event::AppRequested { request, .. } = app.next().await.unwrap().unwrap() else {

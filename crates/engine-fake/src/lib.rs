@@ -994,7 +994,7 @@ impl Context for FakeContext {
             match url {
                 "http://fixture.test/file-picker" => {
                     if let Some(answer) =
-                        apps.request(tab, origin, AppWant::Files { multiple: false })
+                        apps.request(tab, origin, AppWant::Files { multiple: false }, &[])
                     {
                         tokio::spawn(async move {
                             let _ = answer.wait().await;
@@ -1005,9 +1005,8 @@ impl Context for FakeContext {
                     let want = AppWant::Download {
                         url: format!("{url}?token=example-secret"),
                         filename: "../\u{202e}example.txt".into(),
-                        size: Some(5),
                     };
-                    if let Some(answer) = apps.request(tab, origin, want) {
+                    if let Some(answer) = apps.request(tab, origin, want, &[]) {
                         let (apps, tab) = (apps.clone(), tab.clone());
                         tokio::spawn(async move {
                             if matches!(answer.wait().await, Some(AppAnswer::Save { .. })) {
