@@ -105,8 +105,9 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   `clast-browser`, so client and service are one build. Otherwise, for the
   old `clast-browser-mcp`, it is `clast-browserd` next to the client, else
   `clast-browser` next to it, else `clast-browser` on `PATH`, else
-  `clast-browserd` on `PATH`. A daemon named `clast-browser` starts
-  as `clast-browser serve`; any other gets the flags alone. `CLAST_BROWSER_AUTOSTART=off` turns starting off. A client
+  `clast-browserd` on `PATH`. It starts as `clast-browser serve`, whatever
+  its file is called; only a name that starts with `clast-browserd` gets the
+  flags alone. `CLAST_BROWSER_AUTOSTART=off` turns starting off. A client
   with no state dir (only `CLAST_BROWSER_SOCKET` and a token) never starts
   one.
 - A `clast-browser` that is missing, too old to have `serve`, does not run on
@@ -121,7 +122,9 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   the client uses it while their protocols overlap, and otherwise fails
   with `service_outdated` naming the sessions. A service that speaks a
   newer protocol, or is a newer build, than the client is never replaced by
-  it. Builds are compared by the time their binaries were built.
+  it. Builds are compared by the time their binaries were built. A script,
+  such as the npm package's, counts as the `clast-browser` beside it; without
+  one there, it replaces no service that can serve the client.
 - An app restarts the service under its own hosted workspace with
   `Endpoint::stop_service` and then starts it again: the stop carries the
   app's host token, so that one workspace does not keep the service running
