@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{InUse, NAVIGATION_TIMEOUT, SWAP_WAIT, Shared, Tab, Undo, page_script, past_swap};
+use super::{
+    InUse, NAVIGATION_TIMEOUT, SWAP_WAIT, Shared, Tab, Undo, events, page_script, past_swap,
+};
 use crate::evidence::Log;
 
 const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -589,9 +591,13 @@ impl Shared {
                         continue;
                     }
                 };
+                let ended = || EngineError::Engine("the tab closed during the load".into());
                 let event = match received {
+                    // Chromium can answer the command as if the load went on.
+                    Ok(event) if events::detached(&event, &tab.session) => return Err(ended()),
                     Ok(event) if event.session.as_deref() == Some(&tab.session) => event,
                     Ok(_) => continue,
+                    Err(RecvError::Lagged(_)) if tab.revision.detached() => return Err(ended()),
                     // The lost events can include the start of another load.
                     Err(RecvError::Lagged(_)) => {
                         dropped = Dropped::default();
