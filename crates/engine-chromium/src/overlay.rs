@@ -14,7 +14,7 @@ use crate::{CONNECTED_CHECK, Deferred, Shared, Tab, Undo};
 /// The note markers' layer. The service names the others by number.
 const NOTES: &str = "notes";
 
-/// The document note markers were drawn in, by the revision that showed it.
+/// The document a layer was drawn in, by the revision that showed it.
 /// [`Tab::world`] can forget the world while the document keeps the drawing.
 pub(crate) struct Drawn {
     revision: u64,
@@ -99,6 +99,8 @@ impl Shared {
             if tab.revision.get() != revision {
                 return Err(stale());
             }
+            // Set first: the page may draw them even if its answer is lost.
+            *tab.drawn.lock().await = Some(Drawn { revision, world });
             let result = self
                 .call(
                     tab,
@@ -121,9 +123,23 @@ impl Shared {
         result
     }
 
+    /// Removes a feature's `layer`. The caller holds the tab's busy lock.
+    pub(crate) async fn clear_layer(&self, tab: &Tab, layer: &str) -> Result<()> {
+        let world = tab
+            .drawn
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|drawn| drawn.world(tab));
+        match world {
+            Some(world) => self.remove_overlay(tab, layer, world).await,
+            None => Ok(()),
+        }
+    }
+
     /// Removes `layer` from the document `world` belongs to. The caller holds
     /// the tab's busy lock.
-    pub(crate) async fn remove_overlay(&self, tab: &Tab, layer: &str, world: i64) -> Result<()> {
+    async fn remove_overlay(&self, tab: &Tab, layer: &str, world: i64) -> Result<()> {
         let expression = format!("({})({}, [])", overlay_expression(), json!(layer));
         let params = json!({ "expression": expression, "contextId": world });
         match self.call(tab, "Runtime.evaluate", params.clone()).await {
