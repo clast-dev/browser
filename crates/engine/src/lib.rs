@@ -15,6 +15,7 @@ use std::time::Duration;
 pub mod drive_script;
 mod dyn_engine;
 pub mod geometry;
+pub mod hidden;
 mod keys;
 mod page_json;
 pub mod passwords;
@@ -2270,7 +2271,8 @@ pub trait Context: Send + Sync + 'static {
     }
 
     /// The values the tab's password fields held since it opened, for the
-    /// service to hide in what it shows of the tab's traffic. Empty for an
+    /// service to hide in what it shows of the tab's traffic and address, and
+    /// in the journal. Empty for an
     /// engine that does not follow them.
     fn typed_passwords(&self, tab: &TabId) -> impl Future<Output = Result<Vec<String>>> + Send {
         let _ = tab;
