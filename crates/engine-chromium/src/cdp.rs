@@ -180,8 +180,23 @@ type Routes = Arc<Mutex<HashMap<(String, String), mpsc::UnboundedSender<Value>>>
 /// another document is on its way.
 type Revisions = Arc<Mutex<HashMap<String, Tracked>>>;
 
-/// The loader of the document the main frame waits for, if it waits.
-type Opening = Arc<watch::Sender<Option<String>>>;
+type Opening = Arc<watch::Sender<Awaited>>;
+
+#[derive(Default)]
+struct Awaited {
+    /// The loader of the document the main frame waits for, if it waits.
+    loader: Option<String>,
+    /// How many documents it began to wait for. A receiver sees only the
+    /// latest value, and one that got no time to run can miss a whole load.
+    begun: u64,
+}
+
+impl Awaited {
+    /// Waits no more if `ends` says so of the loader. Whether it did wait.
+    fn end(&mut self, ends: impl FnOnce(&str) -> bool) -> bool {
+        self.loader.take_if(|loader| ends(loader)).is_some()
+    }
+}
 
 /// Documents that Chromium may not know yet as shown in a page's frames, in the
 /// order they started.
@@ -498,7 +513,7 @@ impl Cdp {
         let passwords = lock(&log).passwords.clone();
         let value = Arc::new(AtomicU64::new(initial));
         let (dialog, shown) = watch::channel(None);
-        let opening = Opening::new(watch::channel(None).0);
+        let opening = Opening::default();
         let loading = Arc::<AtomicBool>::default();
         let setup = Arc::<Mutex<test_setup::Active>>::default();
         let coming = Coming::default();
@@ -727,7 +742,7 @@ impl Revision {
     /// Whether the main frame is loading another document that has not
     /// replaced this one yet.
     pub fn opening(&self) -> bool {
-        self.opening.borrow().is_some()
+        self.opening.borrow().loader.is_some()
     }
 
     /// Whether the main frame loads: another document, or the one it shows
@@ -740,10 +755,12 @@ impl Revision {
     /// once if it already does.
     pub fn opened(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let mut opening = self.opening.subscribe();
+        let begun = opening.borrow().begun;
         async move {
             // The sender lives as long as the tab: a tab that goes away
             // takes its input with it.
-            let _ = opening.wait_for(Option::is_some).await;
+            let begins = |now: &Awaited| now.loader.is_some() || now.begun != begun;
+            let _ = opening.wait_for(begins).await;
         }
     }
 
@@ -1283,14 +1300,9 @@ fn read_loop(
                 }
                 // An earlier load that commits now ends no later one.
                 let loader = frame.get("loaderId").and_then(Value::as_str);
-                tracked.opening.send_if_modified(|opening| {
-                    let ends =
-                        opening.is_some() && (loader.is_none() || opening.as_deref() == loader);
-                    if ends {
-                        *opening = None;
-                    }
-                    ends
-                });
+                tracked
+                    .opening
+                    .send_if_modified(|now| now.end(|awaited| loader.is_none_or(|l| l == awaited)));
                 // A dialog cannot outlive its document.
                 tracked.dialog.send_replace(None);
                 // Each time, as the renderer may die before it hears it, and
@@ -1314,7 +1326,7 @@ fn read_loop(
                 && let Some(tracked) = lock(&revisions).get(ended)
             {
                 tracked.dialog.send_replace(None);
-                tracked.opening.send_replace(None);
+                tracked.opening.send_if_modified(|now| now.end(|_| true));
                 tracked.loading.store(false, Ordering::Relaxed);
             }
             if let Some(session) = &session
@@ -1326,7 +1338,10 @@ fn read_loop(
                         let kind = params["navigationType"].as_str();
                         if !matches!(kind, Some("sameDocument" | "historySameDocument")) {
                             let loader = params["loaderId"].as_str().unwrap_or_default();
-                            tracked.opening.send_replace(Some(loader.to_owned()));
+                            tracked.opening.send_modify(|now| {
+                                now.loader = Some(loader.to_owned());
+                                now.begun += 1;
+                            });
                         }
                     }
                     "Page.frameStartedLoading" if in_main => {
@@ -1334,7 +1349,7 @@ fn read_loop(
                     }
                     // Stopped, or the answer was no page.
                     "Page.frameStoppedLoading" if in_main => {
-                        tracked.opening.send_replace(None);
+                        tracked.opening.send_if_modified(|now| now.end(|_| true));
                         tracked.loading.store(false, Ordering::Relaxed);
                     }
                     // The awaited document's request ended without one: a
@@ -1342,13 +1357,9 @@ fn read_loop(
                     // once the page before has, which may still stream.
                     "Network.loadingFailed" => {
                         let request = params["requestId"].as_str();
-                        tracked.opening.send_if_modified(|opening| {
-                            let ends = opening.is_some() && opening.as_deref() == request;
-                            if ends {
-                                *opening = None;
-                            }
-                            ends
-                        });
+                        tracked
+                            .opening
+                            .send_if_modified(|now| now.end(|awaited| Some(awaited) == request));
                     }
                     "Page.javascriptDialogOpening" => {
                         next_dialog += 1;
@@ -2583,12 +2594,19 @@ mod tests {
         assert!(!start("T", "sameDocument"));
         assert!(!start("T", "historySameDocument"));
         assert!(!start("child", "differentDocument"));
+        let mut opened = Box::pin(tab.opened());
+        assert!(futures_poll(&mut opened).is_none());
         for kind in ["differentDocument", "reload", "historyDifferentDocument"] {
             assert!(start("T", kind), "{kind}");
             assert!(stop("child"), "a subframe's stop says nothing");
             assert!(!stop("T"));
         }
+        // It did not run while they started and stopped.
+        assert!(futures_poll(&mut opened).is_some());
+        let mut opened = Box::pin(tab.opened());
+        assert!(futures_poll(&mut opened).is_none());
         start("T", "differentDocument");
+        assert!(futures_poll(&mut opened).is_some());
         let child = json!({"frame": {"parentId": "T"}});
         assert!(after("Page.frameNavigated", child));
         // A reload sent just before commits after this load started.

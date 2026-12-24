@@ -502,6 +502,10 @@ async fn navigate_during(
     script: &str,
 ) -> EngineError {
     let source = format!("globalThis.kept = 6; {SIGNAL} {script}");
+    // Left over from a navigation given up before the server saw it.
+    while let Ok(answer) = pages.answer.try_acquire() {
+        answer.forget();
+    }
     let script = async {
         let limit = Duration::from_secs(20);
         let ended = context.run_page_script(tab, &source, limit).await;
