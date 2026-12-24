@@ -330,25 +330,24 @@ impl<'a> Connection<'a> {
                 op
             };
             let _turn = turn;
-            let Some(super::ServerMessage::Response {
-                result,
-                identity,
-                close_reason,
-                notice,
-                ..
-            }) = service
+            let Some((
+                super::ServerMessage::Response {
+                    result,
+                    identity,
+                    close_reason,
+                    notice,
+                    ..
+                },
+                unheard,
+            )) = service
                 .respond(grant, conn, agent, (id, op, action), None)
                 .await?
             else {
                 unreachable!("respond returns a response without v3 socket handling");
             };
-            Ok(Finished::Reply(Packet::response(
-                id,
-                result,
-                identity,
-                close_reason,
-                notice,
-            )?))
+            let mut packet = Packet::response(id, result, identity, close_reason, notice)?;
+            packet.unheard = unheard;
+            Ok(Finished::Reply(packet))
         });
         Ok(())
     }
@@ -621,13 +620,19 @@ impl Drop for PickCleanup {
 struct Packet {
     line: Vec<u8>,
     image: Option<(ImageHeader, Arc<Vec<u8>>)>,
+    /// The new workspace this reply names, which ends if it is not written.
+    unheard: Option<Unstarted>,
 }
 
 impl Packet {
     fn json(message: &Message) -> io::Result<Self> {
         let mut line = serde_json::to_vec(message).map_err(io::Error::other)?;
         line.push(b'\n');
-        Ok(Self { line, image: None })
+        Ok(Self {
+            line,
+            image: None,
+            unheard: None,
+        })
     }
 
     fn response(
@@ -702,6 +707,9 @@ impl Packet {
             if let Some((header, bytes)) = self.image {
                 socket.write_all(&header.encode()).await?;
                 socket.write_all(&bytes).await?;
+            }
+            if let Some(unheard) = self.unheard {
+                unheard.disarm();
             }
             Ok(())
         })

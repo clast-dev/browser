@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clast_browser_engine::{EngineError, Result, TrafficPoint};
@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{NAVIGATION_TIMEOUT, Shared, Tab, Undo};
+use super::{InUse, NAVIGATION_TIMEOUT, Shared, Tab, Undo, page_script};
 use crate::evidence::Log;
 
 const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -14,6 +14,14 @@ const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Chromium answers `Page.navigate` only once the server has, so waiting
 /// longer would hold back their next input.
 const QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a page about to be left may take to answer before the script that
+/// keeps it busy is ended.
+const PAGE_ANSWERS: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long ending that script may take.
+const SCRIPT_ENDS: std::time::Duration = std::time::Duration::from_secs(3);
+/// Why a document the server has sent does not show.
+const NO_WAY: &str = "; the server answered, but the page before is busy and does not give way: \
+                      close the tab if it stays so";
 const LOAD_STOPPED: &str = "load stopped";
 const LOAD_CRASHED: &str = "the page crashed before it loaded; try again";
 
@@ -225,7 +233,84 @@ async fn refused_document(
     log.refused_document(request, &tab.target, since)
 }
 
+/// Whether the document on its way comes to wait for the page of `revision`,
+/// which is stuck. Calls that need the page then fail at once.
+async fn blocked_by_page(engine: Arc<Shared>, tab: Arc<Tab>, revision: u64) -> bool {
+    let same = || tab.revision.get() == revision;
+    // Chromium can take a while to report that the document is on its way.
+    let mut opened = false;
+    while same() && (tab.revision.opening() || !opened) {
+        opened |= tab.revision.opening();
+        // It tries for as long as a page usually takes to give way.
+        let history = engine.history(&tab).await;
+        if matches!(history, Err(EngineError::Engine(m)) if m.contains("Not attached")) {
+            engine.cdp.hold_stuck(&tab.session, same);
+            return same();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
 impl Shared {
+    /// Ends a script that keeps the page busy before another document takes its
+    /// place. Chromium can put that into the same renderer, and passes the page
+    /// nothing more once the server has answered: a script that never ends
+    /// would leave the tab between the two for good (#699). False if the page
+    /// stays busy.
+    pub(super) async fn free_page(&self, tab: &Tab) -> Result<bool> {
+        // The navigation ends a page script that runs, which then frees the
+        // page itself.
+        if tab.page_script.try_lock().is_err() && tab.page_script_sent.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        // With another document on its way it may be too late, and what ends
+        // the script could reach that document instead.
+        let revision = tab.revision.get();
+        let leaves = || tab.revision.opening() || tab.revision.get() != revision;
+        if leaves() {
+            return Ok(true);
+        }
+        let free = async {
+            if page_script::answers(self, tab, PAGE_ANSWERS).await || leaves() {
+                return Ok(true);
+            }
+            // A person can take the tab over at any time meanwhile.
+            let may = || clast_browser_engine::may_start().is_ok();
+            let freed = page_script::free_renderer(self, tab, revision, SCRIPT_ENDS, may).await;
+            clast_browser_engine::may_start()?;
+            Ok(freed)
+        };
+        self.unless_dialog(tab, free).await
+    }
+
+    /// Runs `leave`, a person's way to another document, after
+    /// [`Shared::free_page`]. If that could not free the page, fails once the
+    /// document waits for it, or has later calls fail if it comes to that
+    /// after [`QUICK_FAILURE`].
+    pub(super) async fn leave_freed(
+        self: &Arc<Self>,
+        tab: &InUse,
+        leave: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let revision = tab.revision.get();
+        let freed = self.free_page(tab).await?;
+        leave.await?;
+        if freed {
+            return Ok(());
+        }
+        let blocked = blocked_by_page(self.clone(), tab.0.clone(), revision);
+        let mut blocked = Box::pin(tokio::time::timeout(NAVIGATION_TIMEOUT, blocked));
+        match tokio::time::timeout(QUICK_FAILURE, &mut blocked).await {
+            Ok(Ok(true)) => Err(EngineError::Timeout(format!("the next page{NO_WAY}"))),
+            Ok(_) => Ok(()),
+            Err(_) => {
+                tokio::spawn(blocked);
+                Ok(())
+            }
+        }
+    }
+
     pub(super) async fn history(&self, tab: &Tab) -> Result<History> {
         // While a navigation swaps the page's renderer, Chromium answers
         // "Not attached to an active page" for a moment.
@@ -264,7 +349,7 @@ impl Shared {
             same_url_index,
         };
         clast_browser_engine::may_start()?;
-        self.load(tab, navigation, wait).await
+        self.load(tab, navigation, wait, true).await
     }
 
     /// Starts a person's move through the history. Their next input does
@@ -318,23 +403,25 @@ impl Shared {
         }
     }
 
+    /// Loads `url` in a tab that shows a page.
     pub(super) async fn navigate_tab(&self, tab: &Tab, url: &str) -> Result<()> {
-        self.navigate_registered(tab, url, tab.loading.begin())
+        self.load(tab, Navigation::Url(url), tab.loading.begin(), true)
             .await
     }
 
-    /// [`Shared::navigate_tab`] for a load registered earlier.
+    /// Loads `url` in a tab that shows nothing yet, for a load registered
+    /// earlier.
     pub(super) async fn navigate_registered(
         &self,
         tab: &Tab,
         url: &str,
         wait: LoadWait<'_>,
     ) -> Result<()> {
-        self.load(tab, Navigation::Url(url), wait).await
+        self.load(tab, Navigation::Url(url), wait, false).await
     }
 
     pub(super) async fn reload_tab(&self, tab: &Tab) -> Result<()> {
-        self.load(tab, Navigation::Reload, tab.loading.begin())
+        self.load(tab, Navigation::Reload, tab.loading.begin(), true)
             .await
     }
 
@@ -402,9 +489,14 @@ impl Shared {
         Ok(true)
     }
 
-    async fn load(&self, tab: &Tab, navigation: Navigation<'_>, wait: LoadWait<'_>) -> Result<()> {
-        let mut events = self.cdp.subscribe();
-        let since = tab.log.lock().unwrap_or_else(|e| e.into_inner()).now();
+    /// `leaves`: whether the tab shows a page, which it leaves.
+    async fn load(
+        &self,
+        tab: &Tab,
+        navigation: Navigation<'_>,
+        wait: LoadWait<'_>,
+        leaves: bool,
+    ) -> Result<()> {
         let (method, params, same_url_index) = match &navigation {
             Navigation::Url(url) => ("Page.navigate", json!({ "url": url }), None),
             Navigation::History {
@@ -417,17 +509,38 @@ impl Shared {
             ),
             Navigation::Reload => ("Page.reload", json!({}), None),
         };
+        // Whether the server has answered with a document that does not show.
+        let waits = AtomicBool::new(false);
         let timeout = || {
-            let load = match navigation {
+            let mut load = match navigation {
                 Navigation::Url(url) => format!("load of {url}"),
                 _ => format!("load after {method}"),
             };
+            if waits.load(Ordering::Relaxed) {
+                load += NO_WAY;
+            }
             EngineError::Timeout(load)
         };
         // The main frame's id is the target's, also once its renderer died
         // and nothing could answer for the page.
         let in_main = |p: &Value| p["frameId"] == tab.target.as_str();
+        // Stops the load when dropped, once there is one.
+        let stop = Mutex::new(None);
+        let lock_stop = || stop.lock().unwrap_or_else(|e| e.into_inner());
         let run = async {
+            if leaves {
+                self.free_page(tab).await?;
+                // A person can have taken the tab over while the page was
+                // asked, also if it answered.
+                clast_browser_engine::may_start()?;
+            }
+            // Only now: what loads in the tab before is not this call's.
+            *lock_stop() = Some(GiveUp {
+                stop: Undo::new(&self.cdp, tab, "Page.stopLoading", json!({})),
+                sent: SentStop(&tab.stops),
+            });
+            let mut events = self.cdp.subscribe();
+            let since = tab.log.lock().unwrap_or_else(|e| e.into_inner()).now();
             let reply = self.call(tab, method, params).await?;
             let mut loader = None;
             if let Navigation::Url(url) = navigation {
@@ -487,7 +600,11 @@ impl Shared {
                         }
                     }
                     "Page.frameStartedLoading" if in_main(p) => main_loading = true,
+                    "Network.responseReceived" if in_main(p) && p["type"] == "Document" => {
+                        waits.store(true, Ordering::Relaxed);
+                    }
                     "Page.frameNavigated" if p.pointer("/frame/parentId").is_none() => {
+                        waits.store(false, Ordering::Relaxed);
                         // Cached documents already loaded. A client-side
                         // redirect before load can commit a different loader.
                         if p.get("type").and_then(Value::as_str) == Some("BackForwardCacheRestore")
@@ -524,29 +641,30 @@ impl Shared {
         // even if the browser is still waiting for a response.
         let mut shown = tab.revision.dialog();
         crate::refuse_open(&shown)?;
-        let stop = GiveUp {
-            stop: Undo::new(&self.cdp, tab, "Page.stopLoading", json!({})),
-            sent: SentStop(&tab.stops),
+        let disarm = || {
+            if let Some(stop) = lock_stop().take() {
+                stop.disarm();
+            }
         };
         // A stop that came while the load was preparing wins before its
         // command is sent.
         tokio::select! {
             biased;
             _ = wait.stopped.notified() => {
-                stop.disarm();
+                disarm();
                 Err(EngineError::NavigationFailed(LOAD_STOPPED.into()))
             }
             // A `beforeunload` dialog holds the load until it is answered:
             // the load goes on or ends with the answer, so it is not
             // stopped here.
             dialog = crate::blocked(&mut shown) => {
-                stop.disarm();
+                disarm();
                 Err(EngineError::DialogOpened(dialog))
             }
             result = tokio::time::timeout(NAVIGATION_TIMEOUT, run) => {
                 let result = result.map_err(|_| timeout())?;
                 if matches!(result, Ok(()) | Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_))) {
-                    stop.disarm();
+                    disarm();
                 }
                 result
             }
