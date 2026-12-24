@@ -407,7 +407,12 @@ Notes panel then shows the notes of that agent's workspace:
   the window shows its text until you dismiss it, so you can copy it.
 - **Copy for Agent** is off there: the tab already belongs to an agent.
 
-A person's own Chromium tabs have no notes yet.
+It also works in your own Chromium tabs. Nobody else sees those notes until you
+send them to an agent that has the tab, or choose **Copy for Agent** in the Notes
+panel. They stay when you show another tab or stop sharing, and go when the last
+Chromium tab that you annotated or shared closes, or the app quits. If an agent
+has the tab, it waits while you annotate.
+[When the service reaches a personal tab](../../docs/chromium.md#when-the-service-reaches-a-personal-tab)
 
 ## Native page acceptance
 

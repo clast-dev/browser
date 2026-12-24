@@ -535,3 +535,106 @@ async fn changes_rise_with_the_page_and_not_with_a_screenshot_or_a_recording() {
         .await
         .expect("the count ends with the tab");
 }
+
+/// A capture with a clip has Chromium change the page's size and put it back.
+#[tokio::test]
+async fn a_view_size_set_during_an_elements_screenshot_stays() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='document.title = innerWidth + \"x\" + innerHeight'>\
+                Size</button>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&tab).await.unwrap().text;
+    let button = button.split("[ref=").nth(1).unwrap();
+    let button = button.split(']').next().unwrap().to_owned();
+    for round in 0..12_u32 {
+        let size = [700.0, 500.0 + f64::from(round)];
+        let area = clast_browser_engine::Area::Element(button.clone());
+        let resize = async {
+            tokio::time::sleep(Duration::from_millis(u64::from(round) * 3)).await;
+            context.set_view(&tab, size, 2.0).await.unwrap();
+        };
+        // The resize can make the capture ask for another try.
+        let (_, ()) = tokio::join!(context.screenshot(&tab, &area), resize);
+        context.click(&tab, &button).await.unwrap();
+        let title = context.tab_info(&tab).await.unwrap().title;
+        assert_eq!(title, format!("{}x{}", size[0], size[1]), "round {round}");
+    }
+}
+
+/// Each waits for something another one can hold: the size, the picture being
+/// taken or the note markers.
+#[tokio::test]
+async fn screenshots_and_view_sizes_at_once_all_end() {
+    use clast_browser_engine::Area;
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let page = "data:text/html,<button>Size</button>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&tab).await.unwrap().text;
+    let button = button.split("[ref=").nth(1).unwrap();
+    let element = Area::Element(button.split(']').next().unwrap().to_owned());
+    let until = Instant::now() + Duration::from_secs(4);
+    // A resize can make a capture ask for another try.
+    let clipped = async {
+        while Instant::now() < until {
+            let _ = context.screenshot(&tab, &element).await;
+        }
+    };
+    let whole = async || {
+        while Instant::now() < until {
+            let _ = context.screenshot(&tab, &Area::Viewport).await;
+        }
+    };
+    let resized = async {
+        for height in (500..700).cycle() {
+            if Instant::now() >= until {
+                break;
+            }
+            let size = [700.0, f64::from(height)];
+            context.set_view(&tab, size, 2.0).await.unwrap();
+        }
+    };
+    let all = async { tokio::join!(clipped, whole(), whole(), resized) };
+    let ended = tokio::time::timeout(Duration::from_secs(14), all).await;
+    ended.expect("no call waits for another for ever");
+}
+
+/// Chromium changes the page's view for a capture and puts back what it found:
+/// two at once leave the view on the element.
+#[tokio::test]
+async fn an_elements_screenshot_leaves_a_dense_stream_its_view() {
+    use clast_browser_engine::Area;
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    // It paints for a while, so the stream has pictures to take.
+    let page = "data:text/html,<h1>Shop</h1><button>Size</button><script>\
+                let n = 0; const t = setInterval(() => {\
+                  document.body.style.background = ['pink', 'cyan'][n++ % 2];\
+                  if (n > 300) { clearInterval(t); document.title = 'done' }\
+                }, 10)</script>";
+    let open = async || {
+        let tab = context.open_tab(Some(page)).await.unwrap();
+        context.set_view(&tab, [700.0, 500.0], 2.0).await.unwrap();
+        tab
+    };
+    let done = async |tab: &clast_browser_engine::TabId| {
+        while context.tab_info(tab).await.unwrap().title != "done" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (tab, other) = (open().await, open().await);
+    let _stream = context.frames(&tab).await.unwrap();
+    let button = context.snapshot(&tab).await.unwrap().text;
+    let button = button.split("[ref=").nth(1).unwrap();
+    let element = Area::Element(button.split(']').next().unwrap().to_owned());
+    while context.tab_info(&tab).await.unwrap().title != "done" {
+        let _ = context.screenshot(&tab, &element).await;
+    }
+    done(&other).await;
+    let mut shots = Vec::new();
+    for tab in [&tab, &other] {
+        shots.push(context.screenshot(tab, &Area::Viewport).await.unwrap().png);
+    }
+    assert!(shots[0] == shots[1], "both tabs show the whole page");
+}

@@ -1106,6 +1106,7 @@ impl Shell {
         let access = personal.and_then(|tab| self.personal.access(tab));
         let has = access.map(|access| match access.held {
             true => crate::PERSONAL_HELD,
+            false if self.annotating_watched() => crate::PERSONAL_ANNOTATED,
             false => crate::PERSONAL_SHARED,
         });
         let said = (watch.waiting.as_deref())
@@ -2851,7 +2852,9 @@ impl Render for Shell {
                                         .when_some(self.watching.as_ref(), |bar, watch| {
                                             bar.child(self.clip_picker(watch, cx))
                                         })
-                                        .child(self.picker_button(cx))
+                                })
+                                .when(self.takes_notes(), |bar| {
+                                    bar.child(self.picker_button(cx))
                                         .child(self.notes_button(cx))
                                 }),
                         )

@@ -5948,9 +5948,9 @@ impl Service {
                     Access::Tab { share, .. } => Some(share),
                     _ => None,
                 };
-                let reaches = |tab: &str, sent: u64| {
+                let reaches = |tab: &str, sent: notes::Sent| {
                     share.is_none_or(|share| {
-                        sent > share.notes_after && lock(&entry.tabs).within(share, tab)
+                        sent.reaches(share.notes_after) && lock(&entry.tabs).within(share, tab)
                     })
                 };
                 let mut store = lock(&entry.notes);
@@ -10369,7 +10369,7 @@ async fn set_note_markers<C: Context>(
     }
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(id.clone()));
-    let targets: Vec<_> = {
+    let kept: Vec<_> = {
         let mut notes = lock(notes);
         ids.iter()
             .filter_map(|id| Some((id.clone(), notes.marker(epoch, id, &tab.0, person)?)))
@@ -10380,10 +10380,14 @@ async fn set_note_markers<C: Context>(
         _ => None,
     };
     let replace = || async {
-        let (revision, mut markers, elsewhere) = if targets.is_empty() && picked.is_none() {
+        let (revision, mut markers, elsewhere) = if kept.is_empty() && picked.is_none() {
             (None, Vec::new(), Vec::new())
         } else {
             let snapshot = ws.snapshot(&tab).await?;
+            let mut targets = kept.clone();
+            for (_, anchor) in &mut targets {
+                anchor.check_ref(ws, &tab, &snapshot).await;
+            }
             let notes::Markers {
                 mut markers,
                 by_dom,
@@ -10479,9 +10483,11 @@ async fn note_capture<C: Context>(
         });
     }
     use clast_browser_engine::Area;
-    let found = match target.anchor.dom_at(&snap) {
+    let mut anchor = target.anchor.clone();
+    anchor.check_ref(ws, &tab, &snap).await;
+    let found = match anchor.dom_at(&snap) {
         Some(dom) => find_anchor(ws, &tab, dom).await.map_err(error)?,
-        None => target.anchor.answer_ref(&snap),
+        None => anchor.answer_ref(&snap),
     };
     let shot = match found {
         Some(r) => match ws.screenshot(&tab, &Area::Element(r.clone())).await {

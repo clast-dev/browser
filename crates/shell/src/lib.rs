@@ -474,6 +474,7 @@ pub const PERSONAL_COPIED: &str = "Copied for an agent. Paste it into the agent 
     It can act here with your sign-ins.";
 pub const PERSONAL_SHARED: &str = "An agent has this tab and can act with your sign-ins. \
     Right-click the tab to take control or stop sharing.";
+pub const PERSONAL_ANNOTATED: &str = "The agent waits while you annotate.";
 pub const PERSONAL_HELD: &str = "You have control and the agent waits. \
     Right-click the tab to hand it back or stop sharing.";
 

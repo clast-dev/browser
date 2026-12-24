@@ -54,6 +54,8 @@ impl Tabs {
             match event {
                 TabLifecycleEvent::Opened => {
                     state.ancestors.remove(&tab);
+                    // An app lends a tab again under the name it had.
+                    state.closed.retain(|(closed, _)| *closed != tab);
                     state.open.push(tab);
                 }
                 TabLifecycleEvent::Closed(reason) => {
