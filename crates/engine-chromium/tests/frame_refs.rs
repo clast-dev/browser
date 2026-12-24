@@ -99,6 +99,16 @@ async fn serve() -> (u16, Sent) {
                     "/loop" => "<button>Stuck</button><script>onload = () => \
                          setTimeout(() => { for (;;); }, 100)</script>"
                         .to_owned(),
+                    // Busy for a while once its address gets a hash.
+                    "/chooser" => {
+                        "<script>onhashchange = () => setTimeout(() => {\
+                         const end = Date.now() + 6000; while (Date.now() < end); }, 300)</script>"
+                            .to_owned()
+                            + &frame("Cross", &format!("{there}/choice"))
+                    }
+                    "/choice" => {
+                        "<label>Size <select><option>Small<option>Large</select></label>".to_owned()
+                    }
                     "/asks" => frame("Cross", &format!("{there}/alert")),
                     "/alert" => {
                         "<button onclick=\"this.textContent = confirm('Sure?')\">Ask</button>"
@@ -171,18 +181,27 @@ async fn launch(isolate_sites: bool) -> (Chromium, ChromiumContext) {
 /// A snapshot with what every frame holds. One leaves out a frame that does
 /// not answer in time, as on a busy machine (#671).
 async fn snapshot(context: &ChromiumContext, tab: &TabId) -> String {
-    let started = std::time::Instant::now();
-    loop {
-        let text = at_once(context, tab).await;
-        if !text.contains("[frame unread]") {
-            return text;
+    snapshot_when(context, tab, |text| !text.contains("[frame unread]")).await
+}
+
+async fn snapshot_when(
+    context: &ChromiumContext,
+    tab: &TabId,
+    complete: impl Fn(&str) -> bool,
+) -> String {
+    let mut text = String::new();
+    let read = async {
+        loop {
+            text = at_once(context, tab).await;
+            if complete(&text) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "a frame never answered:\n{text}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    };
+    let read = tokio::time::timeout(Duration::from_secs(20), read).await;
+    assert!(read.is_ok(), "never complete:\n{text}");
+    text
 }
 
 /// The snapshot as it is, also without some frames.
@@ -638,6 +657,28 @@ async fn answers_a_dialog(isolated: bool) {
     .await;
 }
 
+/// #647: input waits until its page has heard of a stop, but a frame with a
+/// renderer of its own does not wait for the page around it.
+#[tokio::test]
+async fn a_frame_takes_input_after_a_stop_while_its_page_is_busy() {
+    let (port, _) = serve().await;
+    let (_chromium, context) = launch(true).await;
+    let url = format!("http://127.0.0.1:{port}/chooser");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let text = snapshot(&context, &tab).await;
+    let (_, choice) = text.split_once("[ref=").expect(&text);
+    let choice = choice.split_once(']').unwrap().0;
+    context
+        .navigate(&tab, &format!("{url}#busy"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    context.stop(&tab).await.unwrap();
+    let chosen = context.select_option(&tab, choice, "Large");
+    let chosen = tokio::time::timeout(Duration::from_secs(3), chosen).await;
+    assert_eq!(chosen.expect("held by the page").unwrap().value, "Large");
+}
+
 #[tokio::test]
 async fn frames_never_hold_up_or_flood_a_snapshot() {
     let (port, _) = serve().await;
@@ -673,12 +714,8 @@ async fn frames_never_hold_up_or_flood_a_snapshot() {
     let url = format!("http://127.0.0.1:{port}/many");
     let tab = context.open_tab(Some(&url)).await.unwrap();
     // A busy machine can leave out more frames than the limit does.
-    let mut text = String::new();
-    until("the first 64 frames are read", async || {
-        text = at_once(&context, &tab).await;
-        text.matches("\"Tiny\"").count() >= 64
-    })
-    .await;
-    assert_eq!(text.matches("\"Tiny\"").count(), 64, "{text}");
+    let tiny = |text: &str| text.matches("\"Tiny\"").count();
+    let text = snapshot_when(&context, &tab, |text| tiny(text) >= 64).await;
+    assert_eq!(tiny(&text), 64, "{text}");
     assert_eq!(text.matches("[frame unread]").count(), 6, "{text}");
 }

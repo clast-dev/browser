@@ -128,31 +128,28 @@ pub(super) struct Stops {
     heard: AtomicU64,
 }
 
-impl Stops {
-    fn sent(&self) {
-        self.sent.fetch_add(1, Ordering::Relaxed);
+/// Counts a stop when dropped: once it was sent, also when its caller went
+/// away. Counted before, a question to the page could overtake the stop and
+/// pass for one the page answered after it.
+struct SentStop<'a>(&'a Stops);
+
+impl Drop for SentStop<'_> {
+    fn drop(&mut self) {
+        self.0.sent.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// Stops a load that is given up: its caller went away, or it took too long.
 struct GiveUp<'a> {
-    stops: &'a Stops,
-    stop: Option<Undo>,
+    /// First, so that it is sent before it is counted.
+    stop: Undo,
+    sent: SentStop<'a>,
 }
 
 impl GiveUp<'_> {
-    fn disarm(mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop.disarm();
-        }
-    }
-}
-
-impl Drop for GiveUp<'_> {
-    fn drop(&mut self) {
-        if self.stop.is_some() {
-            self.stops.sent();
-        }
+    fn disarm(self) {
+        self.stop.disarm();
+        std::mem::forget(self.sent);
     }
 }
 
@@ -324,10 +321,8 @@ impl Shared {
     pub(super) async fn stop_tab(&self, page: Option<&Tab>, loading: &Loading) -> Result<()> {
         let loading = loading.current().clone();
         if let Some(page) = page {
-            // Before it as well, for a caller that goes away meanwhile.
-            page.stops.sent();
+            let _sent = SentStop(&page.stops);
             self.call(page, "Page.stopLoading", json!({})).await?;
-            page.stops.sent();
         }
         if let Some(loading) = loading {
             loading.notify_one();
@@ -335,25 +330,29 @@ impl Shared {
         Ok(())
     }
 
-    /// Input is about to reach the page: waits until the page has heard of
-    /// every stop ([`Stops`]), then marks it ([`Tab::mark_input`]). Called
-    /// before an operation sends or records anything. A release does not
-    /// wait: it ends what began before the stop, and must get through.
-    pub(super) async fn begin_input(&self, tab: &Tab) -> Result<()> {
+    /// Waits until the renderer behind `session`, the page's or that of one
+    /// of its frames, has heard of every stop ([`Stops`]), and says whether
+    /// it had to ask. An operation whose input can start a load calls this
+    /// before it checks its target or sends anything. A release does not: it
+    /// ends what began before the stop, and must get through.
+    pub(super) async fn hear_stops(&self, tab: &Tab, session: &str) -> Result<bool> {
         let sent = tab.stops.sent.load(Ordering::Relaxed);
-        if tab.stops.heard.load(Ordering::Relaxed) < sent {
-            // The page answers this after it has heard of the stops before.
-            match self.call(tab, "Page.getFrameTree", json!({})).await {
-                // What a dialog means for the input, the input itself says.
-                Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {}
-                answer => {
-                    answer?;
+        if tab.stops.heard.load(Ordering::Relaxed) >= sent {
+            return Ok(false);
+        }
+        // Answered after the stops that were sent before it.
+        let asked = self.frame_call(tab, Some(session), "Page.getFrameTree", json!({}));
+        match asked.await {
+            // What a dialog means for the input, the input itself says.
+            Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {}
+            answer => {
+                answer?;
+                if session == tab.session {
                     tab.stops.heard.fetch_max(sent, Ordering::Relaxed);
                 }
             }
         }
-        tab.mark_input();
-        Ok(())
+        Ok(true)
     }
 
     async fn load(&self, tab: &Tab, navigation: Navigation<'_>, wait: LoadWait<'_>) -> Result<()> {
@@ -471,8 +470,8 @@ impl Shared {
         let mut shown = tab.revision.dialog();
         crate::refuse_open(&shown)?;
         let stop = GiveUp {
-            stops: &tab.stops,
-            stop: Some(Undo::new(&self.cdp, tab, "Page.stopLoading", json!({}))),
+            stop: Undo::new(&self.cdp, tab, "Page.stopLoading", json!({})),
+            sent: SentStop(&tab.stops),
         };
         // A stop that came while the load was preparing wins before its
         // command is sent.
