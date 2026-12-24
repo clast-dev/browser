@@ -3,29 +3,27 @@
 
 use std::path::{Path, PathBuf};
 
-/// Code for one system, a native library, or one of the windows that show the
-/// screens.
-const BANNED: [&str; 11] = [
-    "target_os",
-    "target_family",
-    "cfg(unix",
-    "cfg(windows",
-    "cfg(not(unix",
-    "cfg(not(windows",
+/// A native library, or one of the windows that show the screens. Any `cfg`
+/// but the tests' own counts as well.
+const BANNED: [&str; 5] = [
     "objc2",
     "windows_sys",
     "clast_browser_view",
-    "crate::macos",
-    "crate::watch_window",
+    "macos",
+    "watch_window",
 ];
 
 /// Each line of `source` that names something banned, with its number.
 fn system_code(source: &str) -> Vec<(usize, &str)> {
     source
         .lines()
+        .map(str::trim)
         .enumerate()
-        .filter(|(_, line)| BANNED.iter().any(|banned| line.contains(banned)))
-        .map(|(at, line)| (at + 1, line.trim()))
+        .filter(|(_, line)| {
+            BANNED.iter().any(|banned| line.contains(banned))
+                || line.contains("cfg") && *line != "#[cfg(test)]"
+        })
+        .map(|(at, line)| (at + 1, line))
         .collect()
 }
 
@@ -58,12 +56,14 @@ fn the_check_finds_code_for_one_system() {
     for line in [
         "#[cfg(target_os = \"linux\")]",
         "if cfg!(target_os = \"macos\") {",
-        "#[cfg(windows)]",
+        "#[cfg(any(unix, windows))]",
+        "#[cfg_attr(windows, path = \"windows.rs\")]",
         "use objc2_app_kit::NSView;",
         "use windows_sys::Win32::Foundation::HWND;",
         "use clast_browser_view::AppKitHost;",
+        "use crate::{macos, sessions};",
     ] {
         assert_eq!(system_code(line).len(), 1, "{line}");
     }
-    assert!(system_code("use gpui::{App, Window};").is_empty());
+    assert!(system_code("#[cfg(test)]\nuse gpui::{App, Window};").is_empty());
 }

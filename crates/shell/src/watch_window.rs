@@ -15,14 +15,14 @@ use clast_browser_sdk::{
     Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab,
 };
 use gpui::{
-    AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke, MouseButton,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage,
-    ScrollDelta, ScrollHandle, SharedString, SvgRenderer, Task, UTF16Selection, Window,
-    WindowBounds, WindowDecorations, WindowOptions, canvas, div, fill, img, point, prelude::*, px,
-    rgb, size,
+    AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke,
+    MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
+    RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, SvgRenderer, Task, UTF16Selection,
+    Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, fill, img, point,
+    prelude::*, px, rgb, size,
 };
-use gpui_component::Root;
+use gpui_component::{Root, window_paddings};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
@@ -202,6 +202,39 @@ fn replace_view<V: Render>(
 fn shown<V: Render>(root: AnyView, cx: &App) -> Option<Entity<V>> {
     let root = root.downcast::<Root>().ok()?;
     root.read(cx).view().clone().downcast().ok()
+}
+
+/// How far the frame reaches in from each side of the window. The component
+/// root draws one where the desktop leaves it to the app, as GNOME does.
+fn frame(window: &Window) -> Edges<Pixels> {
+    // The root's border comes on top of the padding for its shadow.
+    window_paddings(window).map(|side| {
+        if *side > px(0.) {
+            *side + px(1.)
+        } else {
+            *side
+        }
+    })
+}
+
+/// The width inside the frame.
+fn content_width(window: &Window) -> Pixels {
+    let frame = frame(window);
+    window.viewport_size().width - frame.left - frame.right
+}
+
+/// Whether a left press at `at` resizes the window: the root's band for that
+/// reaches a little over the content, which gets the press first.
+fn on_resize_band(frame: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels>) -> bool {
+    const BAND: Pixels = px(4.);
+    [
+        (frame.left, at.x),
+        (frame.right, window.width - at.x),
+        (frame.top, at.y),
+        (frame.bottom, window.height - at.y),
+    ]
+    .into_iter()
+    .any(|(side, distance)| side > px(0.) && distance <= side + BAND)
 }
 
 /// What reaches the tabs of one session.
@@ -1162,7 +1195,7 @@ impl WatchWindow {
         let kind = opened.dialog.kind;
         let (title, accept, dismiss) = dialog_labels(kind);
         let enabled = self.can_answer();
-        let panel_width = (window.viewport_size().width - px(32.)).min(px(520.));
+        let panel_width = (content_width(window) - px(32.)).min(px(520.));
         let inset = px(8.);
         let prompt = self
             .prompt
@@ -1773,7 +1806,9 @@ impl Render for WatchWindow {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                            let size = window.viewport_size();
                             if view.can_reach_page()
+                                && !on_resize_band(frame(window), size, event.position)
                                 && let Some([x, y]) = view.at(event.position, false)
                             {
                                 view.stop_editing_address(cx);
@@ -2005,6 +2040,19 @@ fn cursor_style(cursor: PageCursor) -> CursorStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_on_the_frames_resize_band_is_not_the_pages() {
+        let window = size(px(420.), px(260.));
+        let floating = Edges::all(px(21.));
+        assert!(on_resize_band(floating, window, point(px(23.), px(130.))));
+        assert!(on_resize_band(floating, window, point(px(397.), px(130.))));
+        assert!(on_resize_band(floating, window, point(px(200.), px(237.))));
+        assert!(!on_resize_band(floating, window, point(px(30.), px(130.))));
+        // Maximized, or framed by the desktop: the page goes to the edge.
+        let none = Edges::all(px(0.));
+        assert!(!on_resize_band(none, window, point(px(0.), px(259.))));
+    }
 
     #[test]
     fn notice_moves_the_drawn_frame_and_its_pointer_coordinates_together() {

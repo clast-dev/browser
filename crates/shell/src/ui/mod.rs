@@ -54,8 +54,9 @@ impl gpui::AssetSource for ShellAssets {
 }
 
 /// The key context of a view that takes every key itself, as one that sends
-/// them to a web page does. The component library's window root binds Tab,
-/// Shift-Tab and Copy, and a binding goes before a view's `on_key_down`.
+/// them to a web page does. The component library binds Tab, Shift-Tab, Copy
+/// and, in a debug build, an inspector's keys for the whole window, and a
+/// binding goes before a view's `on_key_down`.
 pub(crate) const RAW_KEYS: &str = "RawKeys";
 
 /// Sets the component library up in the shell's colors. Call it once, before
@@ -64,7 +65,7 @@ pub(crate) fn init(cx: &mut App) {
     gpui_component::init(cx);
     theme::install(cx);
     cx.bind_keys(
-        ["tab", "shift-tab", "ctrl-c", "cmd-c"]
+        ["tab", "shift-tab", "ctrl-c", "cmd-c", "ctrl-shift-i"]
             .map(|keys| KeyBinding::new(keys, NoAction, Some(RAW_KEYS))),
     );
 }
@@ -112,8 +113,8 @@ mod tests {
             page = Some(view.clone());
             Root::new(view, window, cx)
         });
-        window.simulate_keystrokes("tab shift-tab ctrl-c cmd-c a");
+        window.simulate_keystrokes("tab shift-tab ctrl-c cmd-c ctrl-shift-i a");
         let keys = window.read(|cx| page.unwrap().read(cx).keys.clone());
-        assert_eq!(keys, ["tab", "tab", "c", "c", "a"]);
+        assert_eq!(keys, ["tab", "tab", "c", "c", "i", "a"]);
     }
 }

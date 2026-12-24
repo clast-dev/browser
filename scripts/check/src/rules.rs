@@ -193,19 +193,22 @@ pub struct Plan {
     pub app: bool,
     /// A changed file exists for macOS only.
     pub mac_only: bool,
+    /// A changed file draws the window of Linux and Windows.
+    pub other_window: bool,
     pub licenses: bool,
     pub checker: bool,
     pub windows: BTreeSet<String>,
 }
 
 impl Plan {
-    /// Where the person tries the change: one OS. An OS gate inside a shared
-    /// file names none, because the change may not touch the gated part.
+    /// Where the person tries the change: one OS, or two when it is in both
+    /// windows. An OS gate inside a shared file names none, because the
+    /// change may not touch the gated part.
     pub fn affected(&self) -> &'static str {
-        if self.mac_only {
-            "on macOS"
-        } else {
-            "on any OS this affects (Linux is fine)"
+        match (self.mac_only, self.other_window) {
+            (true, true) => "on macOS, and on Linux or Windows",
+            (true, false) => "on macOS",
+            (false, _) => "on any OS this affects (Linux is fine)",
         }
     }
 }
@@ -218,6 +221,7 @@ pub fn plan(changes: &[Change], programs: &[Program]) -> Plan {
         plan.linux |= needs & NOT_MAC != 0 || change.linux_gated;
         plan.app |= needs & APP != 0;
         plan.mac_only |= needs & MAC_ONLY != 0;
+        plan.other_window |= needs & NOT_MAC != 0;
         plan.licenses |= needs & LICENSES != 0;
         plan.checker |= needs & CHECKER != 0;
         // A program that no longer exists is no `--test` to name.
@@ -519,6 +523,8 @@ mod tests {
         ] {
             assert_eq!(plan_for(&[path]).affected(), place, "{path}");
         }
+        let both = plan_for(&["crates/shell/src/macos.rs", "crates/shell/src/ui/theme.rs"]);
+        assert_eq!(both.affected(), "on macOS, and on Linux or Windows");
     }
 
     #[test]
