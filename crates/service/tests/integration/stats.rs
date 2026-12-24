@@ -1,7 +1,7 @@
 //! `stats`: the owner reads what the browser and each session cost; an
 //! agent token cannot. Real Chromium figures are in `acceptance.rs`.
 
-use clast_browser_engine::fake::{FAKE_TAB_HEAP, FakeEngine};
+use clast_browser_engine_fake::{FAKE_TAB_HEAP, FakeEngine};
 use clast_browser_sdk::{Client, ErrorCode};
 use clast_browser_service::Service;
 

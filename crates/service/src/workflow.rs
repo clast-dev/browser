@@ -1118,7 +1118,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_deadline_ends_a_workflow_even_at_an_optional_step() {
         use clast_browser_engine::Engine as _;
-        use clast_browser_engine::fake::FakeEngine;
+        use clast_browser_engine_fake::FakeEngine;
         let engine = FakeEngine;
         let ctx = engine.create_context().await.unwrap();
         let tab = ctx.open_tab(Some("http://fixture.test/a")).await.unwrap();
@@ -1162,7 +1162,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_sleep_notices_its_tab_closing() {
         use clast_browser_engine::Engine as _;
-        use clast_browser_engine::fake::FakeEngine;
+        use clast_browser_engine_fake::FakeEngine;
         let engine = FakeEngine;
         let ctx = engine.create_context().await.unwrap();
         let tab = ctx.open_tab(Some("http://fixture.test/a")).await.unwrap();
@@ -1194,7 +1194,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_post_condition_stops_the_run_at_its_step() {
         use clast_browser_engine::Engine as _;
-        use clast_browser_engine::fake::FakeEngine;
+        use clast_browser_engine_fake::FakeEngine;
         let engine = FakeEngine;
         let ctx = engine.create_context().await.unwrap();
         let tab = ctx.open_tab(Some("http://fixture.test/a")).await.unwrap();
@@ -1236,7 +1236,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_post_condition_holds_when_its_target_matches_more_than_once() {
         use clast_browser_engine::Engine as _;
-        use clast_browser_engine::fake::FakeEngine;
+        use clast_browser_engine_fake::FakeEngine;
         let engine = FakeEngine;
         let ctx = engine.create_context().await.unwrap();
         let tab = ctx.open_tab(Some("http://fixture.test/a")).await.unwrap();

@@ -3,7 +3,7 @@
 //! unchanged on a bad value.
 
 use clast_browser_engine::Engine as _;
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::Client;
 use clast_browser_sdk::settings::{Setting, Source};
 use clast_browser_service::{Config, Service};
@@ -130,7 +130,7 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
 async fn workspace_engine_flag_and_environment_override_the_saved_default() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
-    let (service, owner) = Service::<FakeEngine>::unstarted(
+    let (service, owner) = Service::unstarted(
         FakeEngine.name(),
         FakeEngine.capabilities(),
         Config {

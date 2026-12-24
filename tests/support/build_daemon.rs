@@ -2,10 +2,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// Builds `clast-browserd` from this checkout, once per test binary, and
-/// returns the path of a copy that later builds leave alone. Cargo does not
-/// expose `CARGO_BIN_EXE` for a sibling package, so a test of another crate
-/// (`cargo test -p clast-browser-cli`) builds it here.
+/// Returns a copy of `clast-browserd` that later builds leave alone.
+///
+/// Uses `CLAST_TEST_DAEMON_BIN` when a caller (such as CI after
+/// `cargo test --locked --no-run`) vouches for a freshly built binary;
+/// otherwise builds `clast-browserd` via Cargo so standalone package,
+/// single-test and window runs never exercise a stale daemon.
 ///
 /// On macOS every `cargo build` removes and recreates the binary, also when
 /// nothing changed. The copy is only ever replaced by a rename, so two test
@@ -14,6 +16,9 @@ pub fn build_daemon() -> PathBuf {
     static DAEMON: OnceLock<PathBuf> = OnceLock::new();
     DAEMON
         .get_or_init(|| {
+            if let Some(path) = std::env::var_os("CLAST_TEST_DAEMON_BIN") {
+                return keep(Path::new(&path)).expect("keep CLAST_TEST_DAEMON_BIN");
+            }
             // A build in another process can remove the binary before it is
             // linked; building again brings it back.
             for _ in 0..10 {

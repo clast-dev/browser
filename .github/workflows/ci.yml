@@ -44,14 +44,21 @@ jobs:
           rustup toolchain install
           cargo --version
 
-      - name: Restore Cargo registry, build outputs and Chromium
+      - name: Restore Cargo registry and build outputs
         uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
             target
-            .browser-cache
-          key: browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs', 'crates/engine-firefox/src/download.rs') }}
+          key: browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Restore pinned browsers
+        uses: actions/cache@v5
+        with:
+          path: .browser-cache
+          key: browser-binaries-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/engine-chromium/src/download.rs', 'crates/engine-firefox/src/download.rs') }}
 
       # The Linux window builds against these (CONTRIBUTING.md).
       - name: Linux window libraries
@@ -81,12 +88,17 @@ jobs:
           cargo clippy --manifest-path scripts/check/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path scripts/check/Cargo.toml --locked
 
+      # Build tests and `clast-browser` once with unified workspace features so
+      # the steps below reuse the same artifacts without rebuilding.
+      - name: Build test targets
+        run: cargo test --locked --no-run
+
       # The service downloads its pinned chrome-headless-shell; install the
       # shared libraries it lists only when the runner lacks some of them.
       - name: Pinned Chromium and its libraries
         timeout-minutes: 10
         run: |
-          exe="$(cargo run -q --locked --bin clast-browser -- serve --install)"
+          exe="$(./target/debug/clast-browser serve --install)"
           if ldd "$exe" | grep -q 'not found'; then
             deps="$(sed -E 's/ *\([^)]*\)//g; s/ *\|.*//' "$(dirname "$exe")/deb.deps" | tr '\n' ' ')"
             sudo apt-get update -qq
@@ -142,11 +154,12 @@ jobs:
       # Warm the shared cache before the Firefox host's attach timer starts.
       - name: Pinned Firefox
         timeout-minutes: 10
-        run: cargo test --locked -p clast-browser-engine-firefox --test firefox a_dialog_never_hangs_the_tab -- --exact
+        run: cargo test --locked --test firefox a_dialog_never_hangs_the_tab -- --exact
 
-      # `cargo test` builds the binaries the tests spawn; a separate
-      # `cargo build` would compile them again without the fake engine.
+      # Reuse the workspace test build and daemon binary compiled above.
       - name: Build and test
+        env:
+          CLAST_TEST_DAEMON_BIN: ${{ github.workspace }}/target/debug/clast-browserd
         run: cargo test --locked
 
       - name: Libraries the downloaded Firefox lacks
@@ -191,23 +204,35 @@ jobs:
           rustup toolchain install
           cargo --version
 
-      - name: Restore Cargo registry, build outputs and Chromium
+      - name: Restore Cargo registry and build outputs
         uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
             target
-            .browser-cache
-          key: browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'crates/engine-chromium/src/download.rs') }}
+          key: browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Restore pinned Chromium
+        uses: actions/cache@v5
+        with:
+          path: .browser-cache
+          key: browser-binaries-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/engine-chromium/src/download.rs') }}
 
       - name: Lint
         run: cargo clippy --workspace --exclude clast-browser-bench --all-targets --locked -- -D warnings
 
+      - name: Build test targets
+        run: cargo test --workspace --exclude clast-browser-bench --locked --no-run
+
       - name: Pinned Chromium
         timeout-minutes: 10
-        run: cargo run -q --locked --bin clast-browser -- serve --install
+        run: .\target\debug\clast-browser.exe serve --install
 
       - name: Build and test
+        env:
+          CLAST_TEST_DAEMON_BIN: ${{ github.workspace }}\target\debug\clast-browserd.exe
         run: cargo test --workspace --exclude clast-browser-bench --locked --no-fail-fast
 
       - name: Drive a page, and keep another account out

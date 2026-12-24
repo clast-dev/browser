@@ -3,7 +3,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::{
     Area, Client, ErrorCode, Event, FindBy, Gesture, InputPath, Level, LoadState, NetworkFilter,
     Notice, Origin, Snapshot, SnapshotScope, Step, Subscription, Tab, Target, Unit, UploadSource,
