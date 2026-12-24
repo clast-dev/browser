@@ -565,7 +565,7 @@ impl Shared {
                         stop.disarm();
                     }
                     return Err(EngineError::NavigationFailed(
-                        "the address started a download".into(),
+                        clast_browser_engine::DOWNLOAD_STARTED.into(),
                     ));
                 }
                 if let Some(err) = load_error(tab, &reply).await {

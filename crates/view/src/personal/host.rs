@@ -882,6 +882,7 @@ impl Shared {
             } => {
                 let files = self.uploaded(page, *upload, files)?;
                 ctx.upload(page, r#ref, &files).await?;
+                self.context.uploaded(page);
                 HostResult::Done
             }
             HostOp::UploadDiscard { upload } => {

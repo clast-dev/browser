@@ -9351,12 +9351,12 @@ mod tests {
                 assert_eq!(want, AppWant::Files { multiple: false });
                 let (send, receive) = tokio::sync::oneshot::channel();
                 self.requests.try_send(send).unwrap();
-                Some(AppDecision::new(receive, || false))
+                Some(AppDecision::new(1, receive, || false))
             }
 
             fn cancel(&self, _: Option<&TabId>) {}
 
-            fn report(&self, _: &TabId, _: FileActivity, _: FileOutcome) {}
+            fn report(&self, _: &TabId, _: FileActivity, _: FileOutcome, _: Option<u64>) {}
         }
 
         let (_chromium, context) = launched().await;

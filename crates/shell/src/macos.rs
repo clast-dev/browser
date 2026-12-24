@@ -2,6 +2,7 @@ mod activity;
 mod address_suggestions;
 mod annotation;
 mod engine_host;
+mod file_panel;
 mod fill_offer;
 mod history;
 mod history_buttons;
@@ -2931,6 +2932,8 @@ impl Render for Shell {
                                 .child(
                                     div()
                                         .id("watch-banner-text")
+                                        .flex_1()
+                                        .min_w_0()
                                         .truncate()
                                         .tooltip(move |window, cx| {
                                             let place = sidebar_hint::Place::Toolbar;
@@ -2938,9 +2941,11 @@ impl Render for Shell {
                                         })
                                         .child(banner),
                                 )
+                                .children(self.file_strip(cx))
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_shrink_0()
                                         .gap_1()
                                         .when(chromium.is_none() && self.driving(), |buttons| {
                                             buttons.child(

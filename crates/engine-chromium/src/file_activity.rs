@@ -506,8 +506,12 @@ impl Actor {
         };
         let Some(node) = p["backendNodeId"].as_u64() else {
             // showOpenFilePicker has already rejected; there is no input to fill.
-            self.apps
-                .report(&source.tab, FileActivity::FilePicker, FileOutcome::Refused);
+            self.apps.report(
+                &source.tab,
+                FileActivity::FilePicker,
+                FileOutcome::Refused,
+                None,
+            );
             return;
         };
         let key = (session.to_owned(), node);
@@ -576,7 +580,8 @@ impl Actor {
                 } else {
                     FileOutcome::NoApp
                 };
-                self.apps.report(&from.tab, FileActivity::Download, outcome);
+                self.apps
+                    .report(&from.tab, FileActivity::Download, outcome, None);
                 None
             }
         };
@@ -589,7 +594,7 @@ impl Actor {
             guid: guid.to_owned(),
             running: true,
         };
-        let Some(answer) = answer else {
+        let Some(mut answer) = answer else {
             // Drop asks Chromium to cancel and removes anything already on
             // disk. Terminal progress also cleans up a racing write.
             return;
@@ -602,8 +607,9 @@ impl Actor {
         self.work.spawn(async move {
             let _active = active;
             let guid = job.guid.clone();
-            if let Some(outcome) = job.finish(answer, terminal, open).await {
-                apps.report(&from.tab, FileActivity::Download, outcome);
+            if let Some(outcome) = job.finish(&mut answer, terminal, open).await {
+                let request = Some(answer.request());
+                apps.report(&from.tab, FileActivity::Download, outcome, request);
             }
             Job::Download(guid)
         });
@@ -678,13 +684,13 @@ struct Transfer {
 impl Transfer {
     async fn finish(
         mut self,
-        mut answer: AppDecision,
+        answer: &mut AppDecision,
         mut progress: watch::Receiver<Progress>,
         open: Arc<AtomicBool>,
     ) -> Option<FileOutcome> {
         let settled = tokio::select! {
             biased;
-            answer = answer.wait() => Some(answer),
+            given = answer.wait() => Some(given),
             _ = progress.wait_for(|p| *p == Progress::Failed) => None,
         };
         let Some(answer) = settled else {
@@ -755,10 +761,13 @@ async fn choose(
     multiple: bool,
 ) {
     let mut notified = false;
-    let refuse = || apps.report(&source.tab, FileActivity::FilePicker, FileOutcome::Refused);
+    let refuse = |request| {
+        let refused = FileOutcome::Refused;
+        apps.report(&source.tab, FileActivity::FilePicker, refused, request);
+    };
     let work = async {
         let Some(input) = Input::resolve(&cdp, session, frame, *node).await else {
-            refuse();
+            refuse(None);
             return;
         };
         let attrs = cdp
@@ -778,19 +787,20 @@ async fn choose(
                     .any(|name| name == "webkitdirectory")
         });
         notified = true;
-        let answer = if supported {
-            match apps.request(
+        let mut pending = if supported {
+            apps.request(
                 &source.tab,
                 source.origin,
                 AppWant::Files { multiple },
                 &source.passwords.read().values(),
-            ) {
-                Some(mut pending) => pending.wait().await,
-                None => None,
-            }
+            )
         } else {
-            refuse();
+            refuse(None);
             None
+        };
+        let answer = match &mut pending {
+            Some(pending) => pending.wait().await,
+            None => None,
         };
         if let Some(AppAnswer::Files { paths }) = answer {
             let files: Vec<_> = paths.into_iter().map(|path| path.0).collect();
@@ -805,7 +815,7 @@ async fn choose(
             {
                 return;
             }
-            refuse();
+            refuse(pending.as_ref().map(AppDecision::request));
         }
         input.cancel().await;
     };
@@ -815,7 +825,7 @@ async fn choose(
         () = work => false,
     };
     if interrupted && !notified {
-        refuse();
+        refuse(None);
     }
 }
 
@@ -915,7 +925,7 @@ mod tests {
             self.2.fetch_add(1, Ordering::Relaxed);
         }
 
-        fn report(&self, _: &TabId, _: FileActivity, _: FileOutcome) {}
+        fn report(&self, _: &TabId, _: FileActivity, _: FileOutcome, _: Option<u64>) {}
     }
 
     /// Tab `t1` shows a page of `one.test` in target `A` and opened target

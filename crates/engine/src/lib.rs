@@ -74,19 +74,27 @@ pub enum AppState {
 /// A pending answer. Dropping it tells the broker that this request's
 /// document or download went away before the app answered.
 pub struct AppDecision {
+    request: u64,
     answer: tokio::sync::oneshot::Receiver<AppAnswer>,
     gone: Option<Box<dyn FnOnce() -> bool + Send>>,
 }
 
 impl AppDecision {
     pub fn new(
+        request: u64,
         answer: tokio::sync::oneshot::Receiver<AppAnswer>,
         gone: impl FnOnce() -> bool + Send + 'static,
     ) -> Self {
         Self {
+            request,
             answer,
             gone: Some(Box::new(gone)),
         }
+    }
+
+    /// Names the request in [`AppRequests::report`].
+    pub fn request(&self) -> u64 {
+        self.request
     }
 
     pub async fn wait(&mut self) -> Option<AppAnswer> {
@@ -119,7 +127,40 @@ pub trait AppRequests: Send + Sync + 'static {
     ) -> Option<AppDecision>;
     /// A tab left its document or closed. `None` ends the whole context.
     fn cancel(&self, tab: Option<&TabId>);
-    fn report(&self, tab: &TabId, activity: FileActivity, outcome: FileOutcome);
+    /// `request` is the one that led to it, if the app was asked. Its
+    /// [`AppDecision`] is dropped after this.
+    fn report(
+        &self,
+        tab: &TabId,
+        activity: FileActivity,
+        outcome: FileOutcome,
+        request: Option<u64>,
+    );
+}
+
+/// How [`Context::navigate`] fails for an address that is a download.
+pub const DOWNLOAD_STARTED: &str = "the address started a download";
+
+/// The name a page gives a download, fit for a file and for showing it: no
+/// path, and no characters that turn its extension around.
+pub fn download_name(raw: &str) -> String {
+    let mut name = String::new();
+    for c in raw.chars().filter(|c| {
+        !c.is_control()
+            && !matches!(c, '/' | '\\' | ':' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+    }) {
+        if name.len() + c.len_utf8() > 200 {
+            break;
+        }
+        name.push(c);
+    }
+    let name = name.trim().trim_end_matches(['.', ' ']);
+    if name.is_empty() {
+        "download".into()
+    } else {
+        name.into()
+    }
 }
 
 /// Reports lifecycle changes synchronously with the registry update. The
