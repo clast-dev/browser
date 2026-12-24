@@ -2376,8 +2376,9 @@ hosted WebKit what the tab's password fields held (the last 256 values), also
 URL- or JSON-encoded. The Mac app hides the latter itself: they never reach the
 service. While one was being typed, it is hidden from its fourth character
 on. A password of 1 to 3 characters is hidden only where it is a whole string or
-parameter. On Chromium, a lowercase copy in the host of a URL is hidden too, as
-browsers write hosts in lowercase.
+parameter. On Chromium, a copy in the host of a URL is hidden too, in lowercase
+and with letters outside ASCII encoded (`xn--…`), as browsers write hosts. Such a
+password has to be one or more whole labels of the host.
 `network`'s filters match what is shown, and `search` skips a match that touches a
 hidden value, so neither can be used to guess one. Sizes and positions stay those
 of the original, so they can tell how long a hidden value is.
@@ -3106,7 +3107,9 @@ passwords before the page revealed them. On Chromium, a copy the page keeps
 after the field is gone reads `[secret]` too, in names, text and the hosts and
 URLs of the page and its frames, for the last 256 values the tab's password
 fields held. A value of 1 to 3 characters is then hidden only where it is all of a
-text or parameter. The journal hides the same values, also ones no call typed.
+text or parameter. The start of a password is not recognised: a page that copies
+`Hunter2` while `Hunter22` is being typed shows it in snapshots and the journal,
+as the label `Password` is also the start of `Password1`. The journal hides the same values, also ones no call typed.
 A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
 use the tab's real address. Tab info, tab lists, workflow reports and the notice

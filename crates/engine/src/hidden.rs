@@ -1,18 +1,25 @@
 //! How an engine hides password values in the text of a snapshot. The service
-//! uses it to know what is left of a workflow's secret that holds one.
+//! uses it to know what is left of a workflow's secret that shares a part with
+//! one.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// The shortest earlier password that is hidden inside a longer text. Shorter,
 /// it would take letters off ordinary text for as long as the tab is open: the
 /// rule of the service's replies about traffic.
 pub const MIN_COPIED: usize = 4;
 
+const MARK: &str = "[secret]";
+
 /// How many bytes one snapshot may search for its passwords, each value
 /// counted: a page chooses both, and could hold a thread for seconds. It takes
 /// a few hundred values on a page of hundreds of kilobytes to get there.
 const MAX_SEARCHED: usize = 64 << 20;
+
+/// What a byte of [`Hidden::leftovers`] counts as, as its caller keeps it and
+/// looks for it in turn.
+const LEFTOVER_COST: usize = 32;
 
 /// Password values to hide in page text.
 #[derive(Default)]
@@ -22,6 +29,9 @@ pub struct Hidden {
     whole: HashSet<String>,
     searched: Cell<usize>,
 }
+
+/// Where a value starts in a text, and where the longest there ends.
+type Matches = BTreeMap<usize, usize>;
 
 impl Hidden {
     pub fn is_empty(&self) -> bool {
@@ -42,11 +52,11 @@ impl Hidden {
     }
 
     /// The values as the host of an address has them.
-    pub fn lowercase(&self) -> Self {
-        let lower = |all: &HashSet<String>| all.iter().map(|v| v.to_ascii_lowercase()).collect();
+    pub fn in_host(&self) -> Self {
+        let forms = |all: &HashSet<String>| all.iter().flat_map(|v| host_forms(v)).collect();
         Self {
-            anywhere: lower(&self.anywhere),
-            whole: lower(&self.whole),
+            anywhere: forms(&self.anywhere),
+            whole: forms(&self.whole),
             searched: self.searched.clone(),
         }
     }
@@ -55,43 +65,176 @@ impl Hidden {
     /// [`MAX_SEARCHED`], no text shows.
     pub fn redact(&self, text: &str) -> Option<String> {
         if self.whole.contains(text.trim()) {
-            return Some("[secret]".into());
+            return Some(MARK.into());
         }
-        // Where a value starts in the text, and where the longest there ends.
-        let mut matches = BTreeMap::new();
+        let Some(matches) = self.matches(text) else {
+            return Some(MARK.into());
+        };
+        (!matches.is_empty()).then(|| marked(text, matches))
+    }
+
+    /// What [`Self::redact`] can leave of `secret` inside a longer text, where
+    /// a value can also end in the secret's start or start in its end. `None`
+    /// past [`MAX_SEARCHED`]: then there may be more.
+    pub fn leftovers(&self, secret: &str) -> Option<BTreeSet<String>> {
+        let inside = self.matches(secret)?;
+        let start = Overlaps::new(secret.bytes());
+        let end = Overlaps::new(secret.bytes().rev());
+        // `0` for a side that no value overlaps.
+        let mut starts = BTreeSet::from([0]);
+        let mut ends = BTreeSet::from([0]);
+        for value in &self.anywhere {
+            if !self.search(value.len()) {
+                return None;
+            }
+            starts.extend(start.with_end_of(value.bytes()));
+            ends.extend(end.with_end_of(value.bytes().rev()));
+        }
+        let mut left = BTreeSet::new();
+        for from_start in starts {
+            for from_end in &ends {
+                let mut matches = inside.clone();
+                for (at, stop) in [(0, from_start), (secret.len() - from_end, secret.len())] {
+                    if at < stop {
+                        let end = matches.entry(at).or_insert(0);
+                        *end = (*end).max(stop);
+                    }
+                }
+                if matches.is_empty() {
+                    continue;
+                }
+                if !self.search(secret.len() * LEFTOVER_COST) {
+                    return None;
+                }
+                let text = marked(secret, matches);
+                if !text.split(MARK).all(str::is_empty) {
+                    left.insert(text);
+                }
+            }
+        }
+        Some(left)
+    }
+
+    /// Every match, also one that overlaps another of the same value: which
+    /// ones there are must not depend on the text before them. `None` past
+    /// [`MAX_SEARCHED`].
+    fn matches(&self, text: &str) -> Option<Matches> {
+        let mut matches = Matches::new();
         // A searcher costs the value's length to set up.
         for value in self.anywhere.iter().filter(|v| v.len() <= text.len()) {
-            let searched = self.searched.get() + text.len();
-            // Once spent, it stays so: a shorter text does not show either.
-            self.searched.set(searched.min(MAX_SEARCHED));
-            if searched > MAX_SEARCHED {
-                return Some("[secret]".into());
+            if !self.search(text.len()) {
+                return None;
             }
-            for (start, value) in text.match_indices(value.as_str()) {
+            for start in occurrences(text, value) {
+                if !self.search(value.len()) {
+                    return None;
+                }
                 let end = matches.entry(start).or_insert(0);
                 *end = (*end).max(start + value.len());
             }
         }
-        if matches.is_empty() {
-            return None;
-        }
-        // A mark that is there stays as it is, also for the password `secret`.
-        for (start, mark) in text.match_indices("[secret]") {
-            let end = matches.entry(start).or_insert(0);
-            *end = (*end).max(start + mark.len());
-        }
-        let mut out = String::new();
-        let mut end = 0;
-        for (start, stop) in matches {
-            if start >= end {
-                out.push_str(&text[end..start]);
-                out.push_str("[secret]");
-            }
-            end = end.max(stop);
-        }
-        out.push_str(&text[end..]);
-        Some(out)
+        Some(matches)
     }
+
+    /// `false` once the budget is spent. It stays so: a shorter text does not
+    /// show either.
+    fn search(&self, bytes: usize) -> bool {
+        let searched = self.searched.get() + bytes;
+        self.searched.set(searched.min(MAX_SEARCHED));
+        searched <= MAX_SEARCHED
+    }
+}
+
+fn marked(text: &str, mut matches: Matches) -> String {
+    // A mark that is there stays as it is, also for the password `secret`.
+    for (start, mark) in text.match_indices(MARK) {
+        let end = matches.entry(start).or_insert(0);
+        *end = (*end).max(start + mark.len());
+    }
+    let mut out = String::new();
+    let mut end = 0;
+    for (start, stop) in matches {
+        if start >= end {
+            out.push_str(&text[end..start]);
+            out.push_str(MARK);
+        }
+        end = end.max(stop);
+    }
+    out.push_str(&text[end..]);
+    out
+}
+
+/// How much of a text's start other texts end with, found in one pass over
+/// each (Knuth, Morris and Pratt): a page can make both long and repetitive.
+struct Overlaps {
+    text: Vec<u8>,
+    /// For each start of `text`, the longest shorter one it ends with.
+    shorter: Vec<usize>,
+}
+
+impl Overlaps {
+    fn new(text: impl Iterator<Item = u8>) -> Self {
+        let mut this = Self {
+            text: text.collect(),
+            shorter: Vec::new(),
+        };
+        for i in 0..this.text.len() {
+            let longest = match i {
+                0 => 0,
+                _ => this.next(this.shorter[i - 1], this.text[i]),
+            };
+            this.shorter.push(longest);
+        }
+        this
+    }
+
+    /// The longest start of `text` that is there once `byte` follows `len`
+    /// bytes of it.
+    fn next(&self, mut len: usize, byte: u8) -> usize {
+        while self.text.get(len) != Some(&byte) {
+            if len == 0 {
+                return 0;
+            }
+            len = self.shorter[len - 1];
+        }
+        len + 1
+    }
+
+    /// The length of each start of `text`, short of all of it, that `other`
+    /// ends with.
+    fn with_end_of(&self, other: impl Iterator<Item = u8>) -> impl Iterator<Item = usize> {
+        let longest = other.fold(0, |len, byte| self.next(len, byte));
+        let shorter = |len: &usize| Some(self.shorter[len.checked_sub(1)?]);
+        std::iter::successors(Some(longest), shorter)
+            .filter(|len| (1..self.text.len()).contains(len))
+    }
+}
+
+/// `value` as the host of an address can have it: in lowercase, and with
+/// letters outside ASCII encoded, which works for whole labels only.
+pub fn host_forms(value: &str) -> impl Iterator<Item = String> + use<> {
+    let encoded = match url::Host::parse(value) {
+        Ok(url::Host::Domain(host)) if !value.is_ascii() => Some(host),
+        _ => None,
+    };
+    std::iter::once(value.to_lowercase()).chain(encoded)
+}
+
+/// Where `needle` starts in `s`, overlapping occurrences included.
+pub fn occurrences<'a>(s: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+    // A searcher costs the needle's length to set up: none for a needle
+    // longer than the text, as for the many short pieces of a URL.
+    let mut from = if needle.len() > s.len() {
+        s.len() + 1
+    } else {
+        0
+    };
+    std::iter::from_fn(move || {
+        let at = from + s.get(from..)?.find(needle)?;
+        // On to the next character, not past the match.
+        from = at + s[at..].chars().next().map_or(1, char::len_utf8);
+        Some(at)
+    })
 }
 
 #[cfg(test)]
@@ -109,5 +252,69 @@ mod tests {
             assert_eq!(hidden.redact(&text).as_deref(), Some("[secret]"));
         }
         assert_eq!(hidden.searched.get(), MAX_SEARCHED);
+        assert_eq!(hidden.leftovers("b"), None);
+    }
+
+    /// Every short text around every short secret, for passwords that overlap
+    /// it, themselves and each other.
+    #[test]
+    fn what_is_left_of_a_secret_is_known_whatever_is_around_it() {
+        let texts = |max: u32| {
+            (0..=max).flat_map(|len| {
+                (0..1_u32 << len).map(move |bits| {
+                    let letter = |i| if bits >> i & 1 == 0 { 'a' } else { 'ü' };
+                    (0..len).map(letter).collect::<String>()
+                })
+            })
+        };
+        let around: Vec<_> = texts(3).collect();
+        for passwords in [
+            &["aüa"][..],
+            &["üü", "aa"],
+            &["aüü", "üaa"],
+            &["üaü", "aaüa"],
+            &["aaaa"],
+        ] {
+            let mut hidden = Hidden::default();
+            passwords.iter().for_each(|p| hidden.add(p, 1));
+            for secret in texts(5).filter(|s| !s.is_empty()) {
+                let left = hidden.leftovers(&secret).unwrap();
+                for (before, after) in around
+                    .iter()
+                    .flat_map(|b| around.iter().map(move |a| (b, a)))
+                {
+                    let page = format!("{before}{secret}{after}");
+                    let secret_at = before.len()..before.len() + secret.len();
+                    let mut there = Matches::new();
+                    for (start, end) in hidden.matches(&page).unwrap() {
+                        let clip =
+                            |at: usize| at.clamp(secret_at.start, secret_at.end) - before.len();
+                        if clip(start) < clip(end) {
+                            let stop = there.entry(clip(start)).or_insert(0);
+                            *stop = clip(end).max(*stop);
+                        }
+                    }
+                    let shown = marked(&secret, there);
+                    assert!(
+                        shown == secret
+                            || shown.split(MARK).all(str::is_empty)
+                            || left.contains(&shown),
+                        "{passwords:?} in {before}|{secret}|{after}: {shown}, {left:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_has_letters_outside_ascii_encoded() {
+        for (value, forms) in [
+            ("Hunter22", &["hunter22"][..]),
+            ("1234", &["1234"]),
+            ("BÜcher", &["bücher", "xn--bcher-kva"]),
+            ("a b/ü", &["a b/ü"]),
+        ] {
+            assert_eq!(host_forms(value).collect::<Vec<_>>(), forms);
+        }
     }
 }

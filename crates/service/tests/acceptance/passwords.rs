@@ -258,10 +258,14 @@ async fn the_journal_hides_a_password_no_call_typed() {
     }
 }
 
-/// An earlier password can be a part of a secret the page then shows, and
-/// the tab can close before the workflow ends.
+/// An earlier password can be a part of a secret the page then shows, or end
+/// in its start, and the tab can close before the workflow ends.
 #[tokio::test]
-async fn an_extract_hides_a_secret_that_holds_a_password_and_its_origin() {
+async fn an_extract_hides_a_secret_that_shares_a_part_with_a_password_and_its_origin() {
+    tokio::join!(extracts_no("Hunter22-key"), extracts_no("22-key"));
+}
+
+async fn extracts_no(secret: &str) {
     let (service, port) = (Service::start().await, serve().await);
     let agent = &mut service.workspace().await;
     let page = format!("http://a.localhost:{port}/filled");
@@ -284,7 +288,7 @@ async fn an_extract_hides_a_secret_that_holds_a_password_and_its_origin() {
             key: "Escape".into(),
         },
     ];
-    let secrets = [("s".into(), SecretValue("Hunter22-key".into()))].into();
+    let secrets = [("s".into(), SecretValue(secret.into()))].into();
     let report = agent
         .automation()
         .workflow_with_secrets(&tab, steps, secrets)
@@ -427,6 +431,35 @@ async fn replies_about_a_tab_hide_a_password_the_page_copied() {
     assert_eq!(report.failed, None, "{report:?}");
     agent.reload(&tab).await.unwrap();
     agent.back(&tab).await.unwrap();
+}
+
+/// The browser encodes a host's letters outside ASCII.
+#[tokio::test]
+async fn a_host_hides_a_password_with_letters_outside_ascii() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://a.localhost:{port}/copied");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&tab, &field, "Bücher22").await.unwrap();
+    agent
+        .click(&tab, &ref_of(&text, "button \"Show\""))
+        .await
+        .unwrap();
+    let text = shows(agent, &tab, "\"Leave\"").await;
+    agent
+        .click(&tab, &ref_of(&text, "link \"Leave\""))
+        .await
+        .unwrap();
+    let mut all = vec![shows(agent, &tab, "link \"Self\"").await];
+    all.push(agent.snapshot(&tab).await.unwrap().url);
+    all.extend(told(agent, &tab).await);
+    for reply in &all {
+        let reply = reply.to_lowercase();
+        assert!(!reply.contains("cher22"), "{reply}");
+    }
+    assert_eq!(all[1], format!("http://[secret].localhost:{port}/untitled"));
 }
 
 /// A browser that sleeps lists its tabs without a page, and loads them again.

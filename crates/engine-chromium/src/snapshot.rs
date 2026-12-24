@@ -318,10 +318,10 @@ pub fn redact_copied_password_values(documents: &mut [Document], held: &[String]
             }
         }
     }
-    // A page can copy one into the host of a frame, which is lowercase.
-    let lowercase = hidden.lowercase();
+    // A page can copy one into the host of a frame.
+    let in_host = hidden.in_host();
     for document in documents {
-        if let Some(redacted) = lowercase.redact(&document.origin) {
+        if let Some(redacted) = in_host.redact(&document.origin) {
             document.origin = redacted;
         }
     }
