@@ -1835,6 +1835,8 @@ async fn a_text_check_of_a_revealed_password_stays_out_of_the_journal() {
         .await
         .unwrap();
     tokio::spawn(async move {
+        // The page moves on before the first snapshot that hides it.
+        let mut moves = true;
         while let Ok(Some(call)) = calls.next_call().await {
             let result = match call.call {
                 HostOp::Snapshot {
@@ -1843,14 +1845,18 @@ async fn a_text_check_of_a_revealed_password_stays_out_of_the_journal() {
                 } => {
                     let shown = show_revealed_passwords.unwrap_or_default();
                     let value = if shown { SECRET } else { "[secret]" };
-                    HostResult::Snapshot {
-                        url: "https://fixture.test/".into(),
-                        content: format!("- button \"Code {value}\" [ref=e1]\n"),
+                    if !shown && std::mem::take(&mut moves) {
+                        Err(error(ErrorCode::Engine, "the snapshot failed"))
+                    } else {
+                        Ok(HostResult::Snapshot {
+                            url: "https://fixture.test/".into(),
+                            content: format!("- button \"Code {value}\" [ref=e1]\n"),
+                        })
                     }
                 }
-                _ => HostResult::Done,
+                _ => Ok(HostResult::Done),
             };
-            sender.reply(call.id, 1, Ok(result)).await.unwrap();
+            sender.reply(call.id, 1, result).await.unwrap();
         }
     });
     let mut agent = env.client(&grant.token).await;

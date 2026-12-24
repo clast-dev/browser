@@ -906,16 +906,19 @@ impl<C: Context> Runner<'_, C> {
                         return Ok(false);
                     }
                 }
-                let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
-                (self.observe_snapshot)(&snap);
-                let unhidden = found(&snap);
-                if let Some(observe) = self.observe_revealed
-                    && !unhidden
-                {
-                    observe(text);
+                let snap = self.ctx.snapshot(self.tab).await;
+                if let Ok(snap) = &snap {
+                    (self.observe_snapshot)(snap);
+                }
+                if let Some(observe) = self.observe_revealed {
+                    // The session's own snapshot had it. This one only tells
+                    // the journal whether it may keep the text.
+                    if !snap.is_ok_and(|snap| found(&snap)) {
+                        observe(text);
+                    }
                     return Ok(true);
                 }
-                Ok(unhidden)
+                Ok(found(&snap.map_err(crate::fail)?))
             }
             Condition::Url(part) => {
                 let info = self.ctx.tab_info(self.tab).await.map_err(crate::fail)?;
