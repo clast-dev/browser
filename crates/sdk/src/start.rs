@@ -28,9 +28,9 @@
 //! `CLAST_BROWSERD` names the daemon; by default it is the running
 //! executable when that is `clast-browser`, so client and service are one
 //! build, else `clast-browserd` or `clast-browser` next to it, else
-//! `clast-browser` on `PATH`, else `clast-browserd` there. A daemon named
-//! `clast-browser` starts as `clast-browser serve`; any other, such as the
-//! old `clast-browserd`, gets the flags alone.
+//! `clast-browser` on `PATH`, else `clast-browserd` there. It starts as
+//! `clast-browser serve`, whatever its file is called; only a name that
+//! starts with `clast-browserd`, the old daemon's, gets the flags alone.
 //! `CLAST_BROWSER_AUTOSTART=off` turns starting off. A daemon that is
 //! missing, too old or of another protocol fails with [`Error::Binary`].
 //!
@@ -42,6 +42,7 @@
 //! [`Endpoint::ensure_service`]: crate::Endpoint::ensure_service
 
 use std::fs::TryLockError;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -190,8 +191,27 @@ pub(crate) async fn probe(socket: &Path) -> Result<Probe> {
     }
 }
 
-/// Sends `message` and reads one answer; `None` when the service closed
-/// without one or sent something this client cannot read.
+/// [`probe`], asked again while a service that is exiting cuts it off
+/// (#769). The next try finds no service, or the one that took its place.
+pub(crate) async fn probe_past_exit(socket: &Path) -> Result<Probe> {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match probe(socket).await {
+            Err(Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+                ) && Instant::now() < deadline => {}
+            probe => return probe,
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Sends `message` and reads one answer; `None` when it is nothing this
+/// client can read. A service answers everything with a line, so less than
+/// one is an error.
 async fn round_trip(stream: Stream, message: &ClientMessage) -> Result<Option<ServerMessage>> {
     let (read, mut write) = stream.into_split();
     let mut line = serde_json::to_string(message).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -201,7 +221,8 @@ async fn round_trip(stream: Stream, message: &ClientMessage) -> Result<Option<Se
     let mut reader = BufReader::new(read);
     let read = reader.read_line(&mut answer);
     match tokio::time::timeout(PROBE_TIMEOUT, read).await {
-        Ok(Ok(_)) => Ok(serde_json::from_str(&answer).ok()),
+        Ok(Ok(_)) if answer.ends_with('\n') => Ok(serde_json::from_str(&answer).ok()),
+        Ok(Ok(_)) => Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
         Ok(Err(e)) => Err(e.into()),
         Err(_) => Err(Error::Protocol(
             "the browser service did not answer a status request".into(),
@@ -225,9 +246,9 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
     let build = installed
         .clone()
         .or_else(|| resolve(daemon))
-        .and_then(|exe| exe_build(&exe));
+        .and_then(|exe| build_of(&exe));
     let build = build.as_deref();
-    match probe(socket).await? {
+    match probe_past_exit(socket).await? {
         Probe::Legacy => return Ok(Ensured::Running),
         Probe::Running(status) => match status.plan(build) {
             Plan::Use => return Ok(Ensured::Running),
@@ -238,7 +259,7 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
     }
     let _lock = StartLock::take(state_dir).await?;
     // Someone may have started or replaced it while this call waited.
-    let restarted = match probe(socket).await? {
+    let restarted = match probe_past_exit(socket).await? {
         Probe::Legacy => return Ok(Ensured::Running),
         Probe::Absent => false,
         Probe::Running(status) => match status.plan(build) {
@@ -248,23 +269,28 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
                 // The running service stays when nothing usable would take
                 // its place. An installed one is the manager's to start.
                 if installed.is_none() {
-                    match usable(daemon).await {
+                    let daemon = match usable(daemon).await {
                         Err(Error::Binary(_)) if status.speaks_ours() => {
                             return Ok(Ensured::Running);
                         }
                         daemon => daemon?,
                     };
+                    // That ran the npm package's script, which gives a
+                    // binary npm just unpacked its release time back.
+                    if status.plan(build_of(&daemon).as_deref()) == Plan::Use {
+                        return Ok(Ensured::Running);
+                    }
                 }
                 if stop(socket, state_dir, None).await?.is_err() {
                     // A session appeared after the status: keep this one
                     // if it can, as with sessions from the start.
-                    return match probe(socket).await? {
+                    return match probe_past_exit(socket).await? {
                         Probe::Running(s) if !s.speaks_ours() => Err(outdated(&s)),
                         _ => Ok(Ensured::Running),
                     };
                 }
                 // The service manager already started the installed one.
-                if let Probe::Running(s) = probe(socket).await? {
+                if let Probe::Running(s) = probe_past_exit(socket).await? {
                     return if s.speaks_ours() {
                         Ok(Ensured::Restarted)
                     } else {
@@ -511,18 +537,44 @@ fn daemon_for(exe: Option<&Path>, path: Option<&std::ffi::OsStr>) -> PathBuf {
     }
 }
 
-/// The arguments before the daemon's flags: `serve` for `clast-browser`,
-/// none for a daemon of its own, such as the old `clast-browserd`.
+/// Whether `exe` is the old daemon: an app can bundle either binary under a
+/// longer name, such as `clast-browser-x86_64`.
+fn is_legacy(exe: &Path) -> bool {
+    let name = exe.file_name().unwrap_or_default().to_ascii_lowercase();
+    let more = name.as_encoded_bytes().strip_prefix(LEGACY.as_bytes());
+    // Not `clast-browserdev`.
+    more.is_some_and(|more| !more.first().is_some_and(u8::is_ascii_alphanumeric))
+}
+
+/// The arguments before the daemon's flags: `serve`, whatever name
+/// `clast-browser` has, but none for the old `clast-browserd`.
 pub fn serve_args(daemon: &Path) -> &'static [&'static str] {
-    if is_service(daemon) { &["serve"] } else { &[] }
+    if is_legacy(daemon) { &[] } else { &["serve"] }
+}
+
+/// The [`exe_build`] of the program `daemon` runs. A script's own file says
+/// nothing about that: the npm package's stands beside its `clast-browser`,
+/// and what another one runs is not known.
+fn build_of(daemon: &Path) -> Option<String> {
+    let is_script = |file: &Path| {
+        let mut start = [0; 2];
+        let read = std::fs::File::open(file).and_then(|mut file| file.read_exact(&mut start));
+        read.is_ok() && &start == b"#!"
+    };
+    if !is_script(daemon) {
+        return exe_build(daemon);
+    }
+    let script = std::fs::canonicalize(daemon).ok()?;
+    let binary = script.with_file_name(file_name(SERVICE));
+    exe_build(&binary).filter(|_| !is_script(&binary))
 }
 
 /// How to give the client a `clast-browser` it can start.
 const FIX: &str = "install a current clast-browser (https://github.com/clast-dev/browser#readme), or name one with CLAST_BROWSERD or Endpoint::ensure_service_with";
 
-/// `daemon` as an absolute path, once it is there and, when it is a
-/// `clast-browser` other than this process, runs here and knows `serve`: it
-/// answers `--version`, or a usage that names `serve`.
+/// `daemon` as an absolute path, once it is there and, unless it is the old
+/// `clast-browserd` or this process, runs here and knows `serve`: it answers
+/// `--version` with one, or with a usage that names `serve`.
 pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
     let Some(exe) = resolve(daemon) else {
         let named = daemon.components().count() > 1;
@@ -533,7 +585,7 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
         )));
     };
     let exe = std::path::absolute(exe)?;
-    if !is_service(&exe) || std::env::current_exe().is_ok_and(|own| own == exe) {
+    if is_legacy(&exe) || std::env::current_exe().is_ok_and(|own| own == exe) {
         return Ok(exe);
     }
     let mut version = tokio::process::Command::new(&exe);
@@ -542,11 +594,21 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let why = match tokio::time::timeout(START_TIMEOUT, version.output()).await {
-        Ok(Ok(out)) if out.status.success() => return Ok(exe),
+        // It prints its build id alone, a version or a commit. Most other
+        // programs say their name too.
+        Ok(Ok(out)) if out.status.success() => {
+            let said = String::from_utf8_lossy(&out.stdout);
+            if said.split_whitespace().count() == 1 {
+                return Ok(exe);
+            }
+            "is not clast-browser".to_owned()
+        }
         Ok(Ok(out)) => {
             let err = String::from_utf8_lossy(&out.stderr);
+            // The old daemon's usage names `serve` too, which it does not take.
+            let daemon = err.contains("unknown argument");
             match out.status.code() {
-                Some(2) if err.contains("clast-browser serve") => return Ok(exe),
+                Some(2) if err.contains("clast-browser serve") && !daemon => return Ok(exe),
                 Some(2) => "is too old to run the browser service".to_owned(),
                 _ => {
                     let line = err.lines().next().unwrap_or_default();
@@ -943,8 +1005,30 @@ mod tests {
         );
         assert_eq!(serve_args(&cli), ["serve"]);
         assert!(serve_args(&legacy).is_empty());
-        let shouted = Path::new("CLAST-BROWSER.EXE");
-        assert_eq!(serve_args(shouted).is_empty(), !cfg!(windows));
+        for renamed in ["clast-browser-x86_64", "clast-browserdev", "browser"] {
+            assert_eq!(serve_args(Path::new(renamed)), ["serve"], "{renamed}");
+        }
+        for old in ["CLAST-BROWSERD.EXE", "clast-browserd-x86_64"] {
+            assert!(serve_args(Path::new(old)).is_empty(), "{old}");
+        }
+    }
+
+    /// #722: the npm package has a script on `PATH`, newer than the binary
+    /// beside it.
+    #[test]
+    fn a_script_has_the_build_of_the_binary_beside_it_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join(file_name(SERVICE));
+        std::fs::write(&binary, "binary").unwrap();
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert_eq!(build_of(&binary), exe_build(&binary));
+        assert_eq!(build_of(&script), exe_build(&binary));
+        assert!(build_of(&script).is_some());
+        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+        assert_eq!(build_of(&binary), None, "runs who knows what");
+        std::fs::remove_file(&binary).unwrap();
+        assert_eq!(build_of(&script), None);
     }
 
     /// An app that embeds the SDK has another build id than the installed

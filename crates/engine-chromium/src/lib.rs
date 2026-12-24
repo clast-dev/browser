@@ -2949,7 +2949,7 @@ impl Shared {
         let mut setup = vec![
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
-            cdp::follow_frames(false),
+            cdp::follow_page(),
             // Title changes for the watcher, from every later document.
             (
                 "Runtime.addBinding",
@@ -3177,10 +3177,10 @@ impl Shared {
                 self.cdp.send_and_forget(Some(&session), method, params);
             }
         }
-        // Workers stay attached when the rules go, and tell of those they start.
         for session in tab.revision.worker_sessions() {
-            let (method, params) = cdp::follow_frames(true);
-            self.cdp.send_and_forget(Some(&session), method, params);
+            for (method, params) in [request_rules::report(), cdp::follow_frames(true)] {
+                self.cdp.send_and_forget(Some(&session), method, params);
+            }
         }
         // A document about to show has its way to the network already, and
         // takes no other before it does.

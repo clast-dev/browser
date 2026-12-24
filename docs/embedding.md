@@ -71,9 +71,9 @@ use std::path::Path;
 endpoint.ensure_service_with(Path::new("/opt/my-app/clast-browser")).await?;
 ```
 
-Keep the file name `clast-browser` (`clast-browser.exe` on Windows) when you
-bundle it. A file with another name is started like the old `clast-browserd`,
-without the `serve` command, and never answers.
+You can bundle it under another file name, such as `clast-browser-x86_64`. Only
+a name that starts with `clast-browserd` is taken for the old service binary,
+which is started without the `serve` command.
 
 Use a `clast-browser` at least as new as the SDK. With an older one, a call it
 does not know can end the connection.
