@@ -378,17 +378,13 @@ pub(super) async fn check(
         .await
         .unwrap();
     finish_review(cx, window, shell, &view, state, "chromium").await;
-    super::watched_notes::check(
-        cx,
-        window,
-        shell,
-        &view,
-        (&session, &tab),
+    let watched = super::watched_notes::Watched {
+        session: &session,
+        tab: &tab,
         agent,
-        owner,
-        runtime,
-    )
-    .await;
+        endpoint: owner,
+    };
+    super::watched_notes::check(cx, window, shell, &view, watched, runtime).await;
     cx.update_entity(shell, |shell, cx| shell.stop_watching(cx));
     wait_for(cx, "the local page to remount", |cx| mounted(cx, window)).await;
     wait_for_next_frame(cx, window).await;

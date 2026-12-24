@@ -35,16 +35,28 @@ async fn page_clicks(agent: &mut Client, tab: &Tab) -> String {
 /// Where the page's `#second` is drawn, as a part of the watched frame.
 const SECOND: [f64; 2] = [0.2, 0.15];
 
+/// The agent's tab under test.
+pub(super) struct Watched<'a> {
+    pub(super) session: &'a str,
+    pub(super) tab: &'a Tab,
+    pub(super) agent: Client,
+    pub(super) endpoint: Endpoint,
+}
+
 pub(super) async fn check(
     cx: &mut AsyncApp,
     window: ShellWindow,
     shell: &Entity<Shell>,
     view: &NSView,
-    (session, tab): (&str, &Tab),
-    mut agent: Client,
-    endpoint: Endpoint,
+    watched: Watched<'_>,
     runtime: &tokio::runtime::Runtime,
 ) {
+    let Watched {
+        session,
+        tab,
+        mut agent,
+        endpoint,
+    } = watched;
     let native = view.window().unwrap();
     let editing = || field_editor(&native).map(|view| view.string().to_string());
     let picker = |cx: &mut AsyncApp| {
@@ -182,13 +194,12 @@ pub(super) async fn check(
     })
     .await;
     let target = tab.clone();
-    let mut agent = runtime
+    runtime
         .spawn(async move {
             let sent = agent.notes().list_notes(false).await.unwrap();
             assert_eq!(sent.len(), 1);
             assert!(sent[0].element.text.contains("Clip target"));
             assert_eq!(page_clicks(&mut agent, &target).await, clicks);
-            agent
         })
         .await
         .unwrap();
