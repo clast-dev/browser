@@ -43,11 +43,7 @@ pub(crate) async fn install(
         std::path::absolute(socket)?,
         std::path::absolute(state_dir)?,
     );
-    let daemon = start::resolve(daemon)
-        .map(std::path::absolute)
-        .transpose()?
-        .filter(|d| d.is_file())
-        .ok_or_else(|| Error::Protocol(format!("cannot find {}", daemon.display())))?;
+    let daemon = start::usable(daemon).await?;
     let units = Units::new(&state_dir, &socket)?;
     let mut argv = vec![daemon.clone().into_os_string()];
     argv.extend(start::serve_args(&daemon).iter().map(Into::into));

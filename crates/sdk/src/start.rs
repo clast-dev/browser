@@ -31,7 +31,8 @@
 //! `clast-browser` on `PATH`, else `clast-browserd` there. A daemon named
 //! `clast-browser` starts as `clast-browser serve`; any other, such as the
 //! old `clast-browserd`, gets the flags alone.
-//! `CLAST_BROWSER_AUTOSTART=off` turns starting off.
+//! `CLAST_BROWSER_AUTOSTART=off` turns starting off. A daemon that is
+//! missing, too old or of another protocol fails with [`Error::Binary`].
 //!
 //! With units from `clast-browser install-service` (#933, unit.rs) the
 //! operating system answers every connection and starts the service
@@ -119,8 +120,14 @@ impl Status {
     /// sessions.
     pub(crate) fn plan(&self, daemon: Option<&str>) -> Plan {
         let ours = self.speaks_ours();
+        // A client outside `clast-browser` puts its own build id on the
+        // daemon's file, so the file alone tells whether it is the same one.
+        let same_file = |d: &str| {
+            d.rsplit_once('+')
+                .is_some_and(|(_, file)| self.build.ends_with(&format!("+{file}")))
+        };
         let keep = self.build == BUILD_ID
-            || daemon.is_none_or(|d| d == self.build || older_build(d, &self.build).is_some());
+            || daemon.is_none_or(|d| same_file(d) || older_build(d, &self.build).is_some());
         if ours && keep {
             return Plan::Use;
         }
@@ -137,10 +144,10 @@ impl Status {
 
 fn outdated(status: &Status) -> Error {
     let why = if status.sessions.is_empty() {
-        "and it is newer than this client".to_owned()
+        "and it is newer than this client; update the client".to_owned()
     } else {
         format!(
-            "and these sessions keep it from being restarted: {}",
+            "and these sessions keep it from being restarted: {}; end them with `clast-browser sessions end ID`",
             status.sessions.join(", ")
         )
     };
@@ -218,15 +225,21 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
         .or_else(|| resolve(daemon))
         .and_then(|exe| exe_build(&exe));
     let build = build.as_deref();
-    match probe(socket).await? {
+    let speaks_ours = match probe(socket).await? {
         Probe::Legacy => return Ok(Ensured::Running),
         Probe::Running(status) => match status.plan(build) {
             Plan::Use => return Ok(Ensured::Running),
             Plan::Outdated(_) => return Err(outdated(&status)),
-            Plan::Restart => {}
+            Plan::Restart => status.speaks_ours(),
         },
-        Probe::Absent => {}
-    }
+        Probe::Absent => false,
+    };
+    // Checked before anything stops the running service, which stays when
+    // nothing usable would replace it.
+    let daemon = match usable(daemon).await {
+        Err(Error::Binary(_)) if speaks_ours => return Ok(Ensured::Running),
+        daemon => daemon?,
+    };
     let _lock = StartLock::take(state_dir).await?;
     // Someone may have started or replaced it while this call waited.
     let restarted = match probe(socket).await? {
@@ -263,8 +276,13 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
             (true, false) => Ok(Ensured::Running),
         };
     }
-    launch(daemon, socket, state_dir)?;
-    wait_until_running(socket, state_dir).await?;
+    launch(&daemon, socket, state_dir)?;
+    match wait_until_running(socket, state_dir).await? {
+        Probe::Running(status) if !status.speaks_ours() => {
+            return Err(mismatched(&daemon, &status));
+        }
+        _ => {}
+    }
     Ok(if restarted {
         Ensured::Restarted
     } else {
@@ -369,13 +387,13 @@ async fn wait_for_exit(socket: &Path) -> Result<Option<Status>> {
     Ok(None)
 }
 
-async fn wait_until_running(socket: &Path, state_dir: &Path) -> Result<()> {
+async fn wait_until_running(socket: &Path, state_dir: &Path) -> Result<Probe> {
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         // The owner token is written before the socket accepts connections.
         // Errors while the new daemon comes up are retried until the deadline.
-        if let Ok(Probe::Running(_) | Probe::Legacy) = probe(socket).await {
-            return Ok(());
+        if let Ok(probe @ (Probe::Running(_) | Probe::Legacy)) = probe(socket).await {
+            return Ok(probe);
         }
         if Instant::now() > deadline {
             return Err(Error::Protocol(format!(
@@ -488,14 +506,78 @@ pub fn serve_args(daemon: &Path) -> &'static [&'static str] {
     if is_service(daemon) { &["serve"] } else { &[] }
 }
 
-/// `daemon` as a file: itself when it names a path, else found on `PATH`.
-pub(crate) fn resolve(daemon: &Path) -> Option<PathBuf> {
-    if daemon.components().count() > 1 {
-        return Some(daemon.to_owned());
+/// How to give the client a `clast-browser` it can start.
+const FIX: &str = "install a current clast-browser (https://github.com/clast-dev/browser#readme), or name one with CLAST_BROWSERD or Endpoint::ensure_service_with";
+
+/// `daemon` as an absolute path, once it is there and, when it is a
+/// `clast-browser` other than this process, answers `--version`. One from
+/// before `serve` does not know that flag either.
+pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
+    let Some(exe) = resolve(daemon) else {
+        let named = daemon.components().count() > 1;
+        let place = if named { "" } else { " on PATH" };
+        return Err(Error::Binary(format!(
+            "there is no {}{place} to start the browser service from; {FIX}",
+            daemon.display()
+        )));
+    };
+    let exe = std::path::absolute(exe)?;
+    if !is_service(&exe) || std::env::current_exe().is_ok_and(|own| own == exe) {
+        return Ok(exe);
     }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(daemon))
-        .find(|p| p.is_file())
+    let mut version = tokio::process::Command::new(&exe);
+    version
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let why = match tokio::time::timeout(START_TIMEOUT, version.output()).await {
+        Ok(Ok(out)) if out.status.success() => return Ok(exe),
+        // Its usage: it read the command line and does not know the flag.
+        Ok(Ok(out)) if out.status.code() == Some(2) => {
+            "is too old to run the browser service".to_owned()
+        }
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let line = err.lines().next().unwrap_or_default();
+            format!("does not run here ({}): {line}", out.status)
+        }
+        Ok(Err(e)) => format!("does not run here: {e}"),
+        Err(_) => format!(
+            "did not answer --version within {}s",
+            START_TIMEOUT.as_secs()
+        ),
+    };
+    Err(Error::Binary(format!("{} {why}; {FIX}", exe.display())))
+}
+
+/// The service just started from `daemon` speaks no protocol of this client.
+fn mismatched(daemon: &Path, status: &Status) -> Error {
+    let fix = if status.protocol_min > PROTOCOL_VERSION {
+        "it is newer than this client: update the client, or name an older clast-browser with CLAST_BROWSERD or Endpoint::ensure_service_with"
+    } else {
+        FIX
+    };
+    Error::Binary(format!(
+        "{} ({}, protocol {}-{}) does not match this client (protocol {PROTOCOL_VERSION}); {fix}",
+        daemon.display(),
+        status.build,
+        status.protocol_min,
+        status.protocol_max,
+    ))
+}
+
+/// `daemon` as an existing file: itself when it names a path, else found on
+/// `PATH`. Windows runs a program named without its `.exe`.
+pub(crate) fn resolve(daemon: &Path) -> Option<PathBuf> {
+    let file = |path: PathBuf| {
+        let mut exe = path.clone().into_os_string();
+        exe.push(std::env::consts::EXE_SUFFIX);
+        [path, exe.into()].into_iter().find(|p| p.is_file())
+    };
+    if daemon.components().count() > 1 {
+        return file(daemon.to_owned());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| file(dir.join(daemon)))
 }
 
 pub(crate) const LOG: &str = "service.log";
@@ -830,6 +912,16 @@ mod tests {
         assert!(serve_args(&legacy).is_empty());
         let shouted = Path::new("CLAST-BROWSER.EXE");
         assert_eq!(serve_args(shouted).is_empty(), !cfg!(windows));
+    }
+
+    /// An app that embeds the SDK has another build id than the installed
+    /// `clast-browser` it starts.
+    #[test]
+    fn an_app_of_another_build_keeps_the_service_its_daemon_runs() {
+        let v = PROTOCOL_VERSION;
+        let running = status(v, v, "0.1.0-alpha.2+bbb+9.20", &[]);
+        assert_eq!(running.plan(Some("0.3.0+9.20")), Plan::Use);
+        assert_eq!(running.plan(Some("0.3.0+9.30")), Plan::Restart);
     }
 
     #[test]
