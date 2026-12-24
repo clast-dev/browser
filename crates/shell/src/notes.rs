@@ -822,7 +822,10 @@ impl Session {
                     return Ok(());
                 };
                 let (tab, url) = (Tab(note.tab.clone()), note.url.clone());
-                if self.tabs.select_now(&tab) {
+                // On the shown tab, the load's start takes down the notice
+                // that its page reloaded.
+                let shown = self.tabs().active().is_some_and(|open| open.tab == tab);
+                if shown || self.tabs.select_now(&tab) {
                     self.tabs.load(tab, Load::Address(url)).await?;
                     // The marker and outline return once the page loads.
                     self.open_note(Some(id));

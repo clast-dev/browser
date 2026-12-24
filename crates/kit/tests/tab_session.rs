@@ -26,8 +26,10 @@ struct State {
     opened: usize,
     asked: Vec<Value>,
     subscribers: Vec<mpsc::UnboundedSender<Option<Value>>>,
-    /// Navigations wait for a stop.
+    /// Navigations wait until the session gives them up.
     hold_navigation: bool,
+    /// The tabs whose held navigation the session gave up.
+    abandoned: Vec<String>,
 }
 
 impl State {
@@ -114,8 +116,9 @@ async fn serve(
         let held = op["op"] == "navigate" && state.lock().unwrap().hold_navigation;
         let result = state.lock().unwrap().answer(op);
         if held {
-            // Until the session gives the request up and closes.
             assert!(next().await.is_none());
+            let tab = op["tab"].as_str().unwrap().to_owned();
+            state.lock().unwrap().abandoned.push(tab);
             return;
         }
         send(&mut stream, reply(result)).await;
@@ -165,6 +168,34 @@ impl Service {
     fn asked(&self, op: &str) -> usize {
         let state = self.state.lock().unwrap();
         state.asked.iter().filter(|asked| asked["op"] == op).count()
+    }
+
+    /// Starts a load in each tab that the service holds.
+    async fn hold_loads(&self, session: &mut TabSession, tabs: &[&str]) {
+        self.state.lock().unwrap().hold_navigation = true;
+        for tab in tabs {
+            let load = Load::Address("https://slow.test/".into());
+            session.load(Tab((*tab).into()), load).await.unwrap();
+        }
+        self.wait("the loads to arrive", || {
+            self.asked("navigate") == tabs.len()
+        })
+        .await;
+    }
+
+    async fn abandons(&self, tabs: &[&str]) {
+        self.wait("the loads to be given up", || {
+            self.state.lock().unwrap().abandoned == tabs
+        })
+        .await;
+    }
+
+    async fn wait(&self, what: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }
 
@@ -230,22 +261,20 @@ async fn tabs_open_get_selected_and_close() {
 async fn missed_events_are_made_up_from_the_services_list() {
     let service = Service::start(&["closed", "kept"]);
     let mut session = service.connect().await;
-    service.state.lock().unwrap().hold_navigation = true;
-    for tab in ["closed", "kept"] {
-        let load = Load::Address("https://slow.test/".into());
-        session.load(Tab(tab.into()), load).await.unwrap();
-    }
+    service.hold_loads(&mut session, &["closed", "kept"]).await;
     session.select_now(&Tab("kept".into()));
 
-    // The service drops what a slow subscriber did not read.
-    {
+    // The service drops what a slow subscriber did not read. The old stream
+    // stays open and says no more.
+    let _old = {
         let mut state = service.state.lock().unwrap();
         state.tabs = vec![
             ("kept".into(), "https://moved.test/".into()),
             ("new".into(), "https://new.test/".into()),
         ];
         state.event(json!({"kind": "lagged", "missed": 7}));
-    }
+        std::mem::take(&mut state.subscribers)
+    };
     until(&mut session, |tabs| ids(tabs) == ["kept", "new"]).await;
     let kept = session.tabs().active().unwrap();
     assert_eq!(
@@ -253,9 +282,9 @@ async fn missed_events_are_made_up_from_the_services_list() {
         ("kept", "https://moved.test/")
     );
     assert!(kept.loading, "its own load still runs");
+    service.abandons(&["closed"]).await;
 
     // Events come again, on a new subscription.
-    assert_eq!(service.asked("subscribe"), 2);
     service.event(json!({"kind": "tab_closed", "tab": "new"}));
     until(&mut session, |tabs| ids(tabs) == ["kept"]).await;
 }
@@ -350,13 +379,12 @@ async fn a_tab_the_person_holds_loads_in_the_apps_own_view() {
 async fn a_browsers_exit_ends_its_loads_and_a_new_tab_starts_over() {
     let service = Service::start(&["a"]);
     let mut session = service.connect().await;
-    service.state.lock().unwrap().hold_navigation = true;
-    let load = Load::Address("https://slow.test/".into());
-    session.load(Tab("a".into()), load).await.unwrap();
+    service.hold_loads(&mut session, &["a"]).await;
     session
         .apply(&Event::BrowserExited { crashed: true })
         .await
         .unwrap();
+    service.abandons(&["a"]).await;
     assert!(session.tabs().tabs().is_empty());
     assert_eq!(session.tabs().browser_exit(), Some(true));
 

@@ -43,6 +43,11 @@ pub trait PageHost: Send + Sync + 'static {
 
     /// Loads a page in a tab the person holds. The session keeps its
     /// connection free for a stop meanwhile. The error is shown on the tab.
+    ///
+    /// The app also reports what the page does, like a click on a link, as
+    /// the workspace's events: the tab's address, title and history come
+    /// only from there. The session drops this future to give the load up,
+    /// and a stop or close that follows must not wait behind it.
     fn navigate<'a>(&'a self, tab: &'a Tab, load: Load) -> HostFuture<'a, Result<(), String>>;
 
     /// Puts the tab to sleep if nobody has used it since `found_idle` and

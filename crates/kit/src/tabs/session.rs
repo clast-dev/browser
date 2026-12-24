@@ -23,6 +23,10 @@ pub enum TabEvent {
 
 /// A window's connection to its workspace, with the [`Tabs`] it keeps and
 /// the loads it started. The window shows the tabs again after each call.
+///
+/// Only [`Self::recv`] may be dropped before it ends, as in a `select!`.
+/// Await every other call to its end: they share one connection, and one
+/// dropped halfway leaves it unusable.
 pub struct TabSession {
     requests: Client,
     events: Subscription,
