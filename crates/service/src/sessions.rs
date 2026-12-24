@@ -297,7 +297,7 @@ mod tests {
     use std::time::Duration;
 
     use clast_browser_engine::Context as _;
-    use clast_browser_engine::fake::FakeEngine;
+    use clast_browser_engine_fake::FakeEngine;
     use clast_browser_protocol::{ErrorCode, Op, Reply, SessionState, WorkspaceEngine};
 
     use crate::{Access, Grant, Service};
@@ -331,12 +331,8 @@ mod tests {
     }
 
     async fn open_tab(
-        service: &Service<FakeEngine>,
-        ws: &std::sync::Arc<
-            crate::WorkspaceEntry<
-                crate::Ctx<<FakeEngine as clast_browser_engine::Engine>::Context>,
-            >,
-        >,
+        service: &Service,
+        ws: &std::sync::Arc<crate::WorkspaceEntry<crate::Ctx<clast_browser_engine::DynContext>>>,
     ) -> String {
         let grant = Grant::Workspace(ws.clone(), Access::Agent);
         let dispatched = Dispatch::default();

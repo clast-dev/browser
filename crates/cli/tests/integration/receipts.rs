@@ -1,7 +1,7 @@
 //! #898: a change run with `--action ID` leaves a receipt that a later run
 //! looks up with `receipt ID`, since each run is its own connection.
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::Client;
 use clast_browser_service::Service;
 

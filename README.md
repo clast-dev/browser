@@ -102,7 +102,8 @@ Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
 | --- | --- |
 | `crates/protocol` | Socket messages, authentication, and events. |
 | `crates/os` | Local socket, private files and processes on Linux, macOS and Windows. |
-| `crates/engine` | Portable engine trait, capabilities, and test fake. |
+| `crates/engine` | Portable engine trait and capabilities. |
+| `crates/engine-fake` | In-memory engine for tests. |
 | `crates/engine-chromium` | Pinned headless Chromium, private CDP transport, snapshots, and refs. |
 | `crates/engine-firefox` | [Pinned Firefox on Linux](docs/firefox.md) over WebDriver BiDi. |
 | `crates/engine-webkit` | Standalone macOS engine backed by WKWebView. |

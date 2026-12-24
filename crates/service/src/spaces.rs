@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clast_browser_engine::{Context as _, CookieKey, Engine};
+use clast_browser_engine::{Context as _, CookieKey, DynContext};
 use clast_browser_engine_hosted::{key_of_wire, wire_key};
 use clast_browser_protocol::{
     ErrorBody, ErrorCode, Event, GrantEntry, JoinScope, Provenance, Reply, SessionIdentity,
@@ -310,10 +310,10 @@ fn not_kept(e: &io::Error) -> ErrorBody {
     err(ErrorCode::Engine, &e)
 }
 
-type Entry<E> = Arc<WorkspaceEntry<Ctx<<E as Engine>::Context>>>;
-type Grants<E> = HashMap<[u8; 32], Grant<Ctx<<E as Engine>::Context>>>;
+type Entry = Arc<WorkspaceEntry<Ctx<DynContext>>>;
+type Grants = HashMap<[u8; 32], Grant<Ctx<DynContext>>>;
 
-impl<E: Engine> Service<E> {
+impl Service {
     /// Whether this service reaches the Mac app that hosts spaces.
     pub(crate) fn can_open_spaces(&self) -> Result<(), ErrorBody> {
         let why = if lock(&self.webkit).is_none() {
@@ -345,7 +345,7 @@ impl<E: Engine> Service<E> {
     /// more): the person must be asked.
     pub(crate) async fn join_space(
         &self,
-        window: &Entry<E>,
+        window: &Entry,
         who: pairing::Requester,
         how: Admission,
     ) -> Result<Option<Reply>, ErrorBody> {
@@ -405,7 +405,7 @@ impl<E: Engine> Service<E> {
         }))
     }
 
-    fn open_space(&self, grants: &mut Grants<E>, project: &str) -> Result<Entry<E>, ErrorBody> {
+    fn open_space(&self, grants: &mut Grants, project: &str) -> Result<Entry, ErrorBody> {
         self.can_open_spaces()?;
         let live = workspaces(grants);
         if let Some(space) = live.iter().find(|w| w.space.as_deref() == Some(project)) {
@@ -434,7 +434,7 @@ impl<E: Engine> Service<E> {
 
     /// Makes `space` a session. No app hosts it yet: its first call hands it
     /// to one ([`Service::rehost_webkit`]), as after the app quit.
-    fn list_space(&self, grants: &mut Grants<E>, space: Space) -> Entry<E> {
+    fn list_space(&self, grants: &mut Grants, space: Space) -> Entry {
         let events = Stream::new();
         let tabs = Arc::new(Mutex::new(tab_lifecycle::Tabs::default()));
         let (binding, hosted) = self.hosted_binding(&events, &tabs);
@@ -461,7 +461,7 @@ impl<E: Engine> Service<E> {
     }
 
     /// Saves the space's tabs whenever they change, until it ends.
-    fn keep_tabs(&self, ws: &Entry<E>) {
+    fn keep_tabs(&self, ws: &Entry) {
         let (service, weak) = (self.me.clone(), Arc::downgrade(ws));
         let mut events = ws.events.sender.subscribe();
         tokio::spawn(async move {
@@ -494,7 +494,7 @@ impl<E: Engine> Service<E> {
 
     /// Writes what the next service needs of `ws`; nothing unless it is a
     /// space.
-    async fn save_space(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) {
+    async fn save_space(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) {
         let (Some(project), Some(store), Some(hosted)) = (&ws.space, &ws.webkit_store, &ws.hosted)
         else {
             return;
@@ -525,7 +525,7 @@ impl<E: Engine> Service<E> {
     /// lock held.
     pub(crate) fn keep_copied(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &WorkspaceEntry<Ctx<DynContext>>,
         owners: &HashMap<CookieKey, String>,
         writing: &[CookieKey],
     ) -> Result<(), ErrorBody> {
@@ -543,7 +543,7 @@ impl<E: Engine> Service<E> {
     /// up for by the next one; until then the file names more than it must.
     pub(crate) fn save_copied(
         &self,
-        ws: &WorkspaceEntry<Ctx<E::Context>>,
+        ws: &WorkspaceEntry<Ctx<DynContext>>,
         owners: &HashMap<CookieKey, String>,
     ) {
         if let Err(e) = self.keep_copied(ws, owners, &[]) {
@@ -554,7 +554,7 @@ impl<E: Engine> Service<E> {
     /// Once the app that just attached to `ws` deleted the cookies it was
     /// told to, takes them off the disk too: a later sign-in in the space
     /// may set them again, and is the space's own.
-    pub(crate) fn settle_copied(&self, ws: &Entry<E>) {
+    pub(crate) fn settle_copied(&self, ws: &Entry) {
         if ws.space.is_none() {
             return;
         }
@@ -571,7 +571,7 @@ impl<E: Engine> Service<E> {
 
     /// Takes `ws`, which the person deleted, out of what the next service
     /// finds; nothing unless it is a space.
-    pub(crate) fn delete_space(&self, ws: &WorkspaceEntry<Ctx<E::Context>>) {
+    pub(crate) fn delete_space(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) {
         if let (Some(project), Some(store)) = (&ws.space, &ws.webkit_store)
             && let Err(e) = self.spaces.delete(store)
         {

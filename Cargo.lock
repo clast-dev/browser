@@ -969,6 +969,7 @@ name = "clast-browser-cli"
 version = "0.1.0"
 dependencies = [
  "clast-browser-engine",
+ "clast-browser-engine-fake",
  "clast-browser-mcp",
  "clast-browser-os",
  "clast-browser-sdk",
@@ -1021,6 +1022,14 @@ dependencies = [
  "tokio",
  "ureq",
  "zip",
+]
+
+[[package]]
+name = "clast-browser-engine-fake"
+version = "0.1.0"
+dependencies = [
+ "clast-browser-engine",
+ "tokio",
 ]
 
 [[package]]
@@ -1113,6 +1122,7 @@ dependencies = [
  "base64 0.23.1",
  "clast-browser-engine",
  "clast-browser-engine-chromium",
+ "clast-browser-engine-fake",
  "clast-browser-os",
  "clast-browser-sdk",
  "clast-browser-service",
@@ -1177,6 +1187,7 @@ dependencies = [
  "block2 0.6.2",
  "clast-browser-engine",
  "clast-browser-engine-chromium",
+ "clast-browser-engine-fake",
  "clast-browser-engine-firefox",
  "clast-browser-engine-hosted",
  "clast-browser-os",
@@ -1210,6 +1221,7 @@ dependencies = [
  "clast-browser-avatar",
  "clast-browser-cursor",
  "clast-browser-engine",
+ "clast-browser-engine-fake",
  "clast-browser-import",
  "clast-browser-kit",
  "clast-browser-movie",

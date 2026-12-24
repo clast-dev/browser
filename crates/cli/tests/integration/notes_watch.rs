@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::fake::FakeEngine;
+use clast_browser_engine_fake::FakeEngine;
 use clast_browser_os::local::{Listener, Stream};
 use clast_browser_sdk::{Client, Tab, WorkspaceOptions, session_key};
 use clast_browser_service::Service;

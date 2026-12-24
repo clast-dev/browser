@@ -44,7 +44,8 @@ commands in this reference from the repository root.
 | Crate                    | Role                                                                                                       |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------- |
 | `crates/protocol`        | Socket messages: `hello` with a token, then one response per request, or events after `subscribe`.         |
-| `crates/engine`          | The portable engine trait over browser contexts, capability declarations, a fake engine (`fake`).          |
+| `crates/engine`          | The portable engine trait over browser contexts and capability declarations.                              |
+| `crates/engine-fake`     | In-memory engine for tests.                                                                              |
 | `crates/engine-chromium` | Pinned `chrome-headless-shell`: download and SHA-256 check, CDP over a pipe, snapshots and refs.           |
 | `crates/engine-firefox`  | Pinned Firefox on Linux: download and SHA-256 check, WebDriver BiDi ([docs](firefox.md)).             |
 | `crates/engine-webkit`   | Standalone macOS engine backed by `WKWebView`.                                                             |
@@ -3006,11 +3007,11 @@ The window tests open real windows, so plain `cargo test` leaves them out;
 [AGENTS.md](../AGENTS.md#gates) says when a change needs them. `--help` after
 `--` lists the command's options.
 
-Run the suite as one `cargo test` from the repository root. The fake engine is a
-dev-dependency feature of `service`, `cli` and `mcp`, so a separate
-`cargo build`, or `cargo test -p` on a crate without that dev-dependency
-(`view`, the engines), builds the engine and every crate above it again
-without it: several GB more per worktree.
+Run the suite as one `cargo test` from the repository root. Workspace members
+enable different subsets of `clast-browser-sdk` and `tokio` features, so
+running `cargo test -p` on one crate builds a separate feature set and adds
+disk and compile overhead per worktree; filter with `cargo test --locked --test <name>`
+from the root instead.
 
 `crates/service/tests/integration/fake_engine.rs` runs the SDK, socket and service against
 the in-memory fake engine; `crates/service/tests/integration/hosted.rs` does the same for
