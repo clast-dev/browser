@@ -58,7 +58,7 @@ desktop usually has them. On a server, install them first. For Ubuntu 24.04
 sudo apt-get update
 sudo apt-get install --no-install-recommends libasound2t64 libatk1.0-0t64 \
   libatk-bridge2.0-0t64 libatspi2.0-0t64 libgbm1 libnss3 libxcomposite1 \
-  libxdamage1 libxfixes3 libxrandr2
+  libxdamage1 libxfixes3 libxkbcommon0 libxrandr2
 ```
 
 For RHEL 9 and its rebuilds:
