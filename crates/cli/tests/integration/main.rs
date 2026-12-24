@@ -21,5 +21,6 @@ mod sessions;
 mod site_signin;
 mod snapshot_since;
 mod test_setup;
+mod test_sign_in;
 mod usage;
 mod workflow;

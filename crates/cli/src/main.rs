@@ -23,6 +23,11 @@
 //! clast-browser test-setup TAB           # what waits for the tab's next page
 //! clast-browser test-setup TAB add '{"script":{"source":"window.ready = true"}}'  # or - for stdin
 //! clast-browser test-setup TAB remove ID | clear
+//! clast-browser test-sign-in save ORIGIN...  # keeps a test sign-in for another
+//!     # private test workspace; prints its id, all it takes to restore it
+//! clast-browser test-sign-in restore ID  # before the new workspace opens a tab
+//! clast-browser test-sign-in delete ID  # - for either ID reads it from stdin,
+//!     # out of the process list
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
 //!     [--since start|BASELINE]           # only what changed since an earlier one
@@ -182,7 +187,8 @@ use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
 use clast_browser_sdk::{compare_screenshots, describe_recording, describe_trace};
 use clast_browser_sdk::{
-    describe_login_fill, describe_site_signin, login_fill_error, site_signin_error,
+    describe_login_fill, describe_site_signin, describe_test_sign_in, login_fill_error,
+    site_signin_error,
 };
 
 /// Each command on a line of its own, so changes that add commands merge.
@@ -230,6 +236,9 @@ const USAGE: &str = concat!(
     "request-rules TAB [add RULE|- | remove ID | clear] | ",
     "test-setup TAB [add JSON|- | remove ID | clear] | ",
     "certificate-hosts [add HOST | remove HOST | clear] | ",
+    "test-sign-in save ORIGIN... | ",
+    "test-sign-in restore ID|- | ",
+    "test-sign-in delete ID|- | ",
     "close TAB | ",
     "request-human TAB login|captcha|confirm|other [DETAIL] | ",
     "request-human TAB --resolved | ",
@@ -462,6 +471,8 @@ fn valid(args: &[&str]) -> bool {
             | ["request-rules", _]
             | ["request-rules", _, "add" | "remove", _]
             | ["request-rules", _, "clear"]
+            | ["test-sign-in", "save", _, ..]
+            | ["test-sign-in", "restore" | "delete", _]
             | ["receipt", _]
             | ["config", "list"]
             | ["config", "get", _]
@@ -909,6 +920,16 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
         ["request-rules", _, "add", rule] => Some(request_rule(rule)?),
         _ => None,
     };
+    let mut typed = String::new();
+    if matches!(args, ["test-sign-in", "restore" | "delete", "-"]) {
+        std::io::stdin()
+            .read_line(&mut typed)
+            .map_err(|e| Error::Protocol(format!("reading the id: {e}")))?;
+    }
+    let sign_in = |id: &str| match id {
+        "-" => typed.trim().to_owned(),
+        id => id.to_owned(),
+    };
     let endpoint = Endpoint::from_env()?;
     if args.first() == Some(&"config") {
         return config(&endpoint, args).await;
@@ -1326,6 +1347,20 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                     _ => automation.list_request_rules(&tab).await?,
                 };
                 print!("{}", describe_request_rules(&rules));
+            }
+            // Only the id on standard output, for a script to keep.
+            ["test-sign-in", "save", origins @ ..] => {
+                let origins = origins.iter().copied();
+                let saved = c.automation().save_test_sign_in(origins).await?;
+                println!("{}", saved.id.0);
+                eprintln!("saved {}", describe_test_sign_in(&saved));
+            }
+            ["test-sign-in", "restore", id] => {
+                let restored = c.automation().restore_test_sign_in(&sign_in(id)).await?;
+                println!("restored {}", describe_test_sign_in(&restored));
+            }
+            ["test-sign-in", "delete", id] => {
+                c.automation().delete_test_sign_in(&sign_in(id)).await?
             }
             ["close", t] => c.close_tab(&tab(t)).await?,
             ["request-human", t, "--resolved"] => c.resolve_human(&tab(t)).await?,

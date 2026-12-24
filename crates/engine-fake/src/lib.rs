@@ -15,12 +15,12 @@ use clast_browser_engine::{
     CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, EVENT_BUFFER, Engine,
     EngineError, FrameStream, HeldKey, LoadState, Located, LoginBinding, LoginField, OverlayItem,
     OverlayPlacement, PageSnapshot, PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result,
-    Screenshot, SelectedOption, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
-    TabLifecycleEvent, TabObserver, TabStats, UploadFile,
+    Screenshot, SelectedOption, SignInState, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo,
+    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, UploadFile,
 };
 
 pub const FAKE_TITLE: &str = "Fake page";
-/// Navigating here never finishes, so tests can hold one workspace busy and
+/// Navigating or opening a tab here never finishes, so tests can hold one workspace busy and
 /// check that others still make progress.
 pub const FAKE_BLOCKING_URL: &str = "fake:block";
 pub const FAKE_SNAPSHOT: &str = "- document \"Fake page\"\n  - button \"Fake button\" [ref=e1]\n";
@@ -242,6 +242,7 @@ impl Engine for CookieEngine {
             Capability::Snapshot,
             Capability::Events,
             Capability::SiteCookies,
+            Capability::TestSignIn,
         ]
     }
 
@@ -811,6 +812,9 @@ impl Context for FakeContext {
             id
         };
         self.emit(&id, TabEventKind::Opened);
+        if url == Some(FAKE_BLOCKING_URL) {
+            std::future::pending::<()>().await;
+        }
         if let Some(url) = url {
             self.emit_load(&id, url);
         }
@@ -853,6 +857,36 @@ impl Context for FakeContext {
         };
         lock(jar).retain(|c| !keys.contains(&c.key()));
         Ok(())
+    }
+
+    /// One cookie, `sid`, on every origin.
+    async fn save_sign_in(&self, origins: &[String]) -> Result<SignInState> {
+        let sid = Cookie {
+            name: "sid".into(),
+            value: "fixture".into(),
+            domain: "a.test".into(),
+            path: "/".into(),
+            expires: None,
+            secure: false,
+            http_only: true,
+            same_site: None,
+        };
+        Ok(SignInState {
+            cookies: vec![sid],
+            local_storage: origins.iter().map(|o| (o.clone(), Vec::new())).collect(),
+        })
+    }
+
+    /// Fails partway, undoing nothing, when the jars refuse a cookie.
+    async fn restore_sign_in(
+        &self,
+        state: &SignInState,
+    ) -> Result<std::result::Result<(), String>> {
+        let copied = self.copy_cookies(&state.cookies).await?;
+        match copied.refused.is_empty() {
+            true => Ok(Ok(())),
+            false => Err(EngineError::Engine("the undo failed".into())),
+        }
     }
 
     /// A loaded tab whose URL contains `noheap` reports no heap, as when its

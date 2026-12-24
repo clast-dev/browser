@@ -1,13 +1,13 @@
 //! Running steps without an agent in the loop (feature `automation`):
 //! workflows, saved workflows and their replays, the evidence they capture,
-//! session journals, and receipts of changes.
+//! saved test sign-ins, session journals, and receipts of changes.
 
 use std::collections::BTreeMap;
 
 use crate::{
     CertificateHosts, Client, JournalCursor, JournalDay, JournalEvent, Op, PageScriptResult,
     Receipt, Reply, RequestRule, RequestRules, Result, Screenshot, SecretValue, SetupItem,
-    Snapshot, Tab, TestSetup, WorkflowReport, WorkflowStep, unexpected,
+    Snapshot, Tab, TestSetup, TestSignIn, WorkflowReport, WorkflowStep, unexpected,
 };
 
 impl Client {
@@ -94,6 +94,41 @@ impl Automation<'_> {
             .await?
         {
             Reply::PageScript(value) => Ok(value),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Keeps what signs this workspace in to `origins`
+    /// (`scheme://host[:port]`) for another private test workspace: the
+    /// cookies they are sent and their localStorage. The service keeps it on
+    /// its machine; whoever has the reply's `id` can restore it. Only in a
+    /// private test workspace
+    /// ([`WorkspaceOptions::private_test`](crate::WorkspaceOptions::private_test));
+    /// Chromium only.
+    pub async fn save_test_sign_in(
+        self,
+        origins: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<TestSignIn> {
+        let origins = origins.into_iter().map(Into::into).collect();
+        self.test_sign_in(Op::SaveTestSignIn { origins }).await
+    }
+
+    /// Writes the saved sign-in `id` into this private test workspace, all
+    /// of it or nothing. Call it before the workspace opens a tab.
+    pub async fn restore_test_sign_in(self, id: &str) -> Result<TestSignIn> {
+        let id = SecretValue(id.to_owned());
+        self.test_sign_in(Op::RestoreTestSignIn { id }).await
+    }
+
+    /// Deletes the saved sign-in `id`. Workspaces that restored it keep it.
+    pub async fn delete_test_sign_in(self, id: &str) -> Result<()> {
+        let id = SecretValue(id.to_owned());
+        self.0.done(Op::DeleteTestSignIn { id }).await
+    }
+
+    async fn test_sign_in(self, op: Op) -> Result<TestSignIn> {
+        match self.0.request(op).await? {
+            Reply::TestSignIn(saved) => Ok(saved),
             other => Err(unexpected(other)),
         }
     }

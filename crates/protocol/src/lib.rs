@@ -2794,6 +2794,33 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
     },
+    /// Keeps what signs this workspace in to `origins`
+    /// (`scheme://host[:port]`, at most 16) for another private test
+    /// workspace: the unpartitioned cookies they are sent and their
+    /// localStorage. It stays on the service's machine; the reply
+    /// ([`Reply::TestSignIn`]) has its id and counts, never a value.
+    /// [`ErrorCode::NothingToCopy`] when there is nothing. Only for the
+    /// agent of a private test workspace: anyone else gets
+    /// [`ErrorCode::Forbidden`]. Chromium only: other engines answer
+    /// [`ErrorCode::Unsupported`].
+    SaveTestSignIn {
+        origins: Vec<String>,
+    },
+    /// Writes the saved sign-in `id` into this private test workspace, which
+    /// must have no tab, no cookie and no localStorage of its origins yet.
+    /// Anything else, a damaged file, or a cookie the browser refuses
+    /// answers [`ErrorCode::BadRequest`] and leaves the workspace as it was.
+    /// [`ErrorCode::Busy`] while a tab opens or a save runs in it, and
+    /// [`ErrorCode::UnknownSignin`] when no saved sign-in has the id. Should
+    /// it fail partway and not be undone, the workspace answers everything
+    /// with an error from then on and can only end.
+    RestoreTestSignIn {
+        id: SecretValue,
+    },
+    /// Deletes the saved sign-in `id`. Workspaces that restored it keep it.
+    DeleteTestSignIn {
+        id: SecretValue,
+    },
     /// The profile host's connection only: answers an
     /// [`Event::SiteSigninRequested`] with the site's cookies as the
     /// profile store holds them, or denies it.
@@ -2853,6 +2880,20 @@ pub struct SiteCookie {
     /// Absent when the cookie sets no `SameSite`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_site: Option<CookieSameSite>,
+}
+
+/// A saved test sign-in ([`Op::SaveTestSignIn`]). Whoever has the id can
+/// restore it, so treat the id as a credential.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TestSignIn {
+    pub id: SecretValue,
+    pub origins: Vec<String>,
+    /// How many cookies it holds; for a restore, those not expired yet.
+    pub cookies: u64,
+    /// How many localStorage items it holds.
+    pub local_storage: u64,
+    /// When the service deletes it, in Unix seconds.
+    pub expires_at: i64,
 }
 
 /// What names a cookie in a store: one written with the same key replaces
@@ -4811,6 +4852,8 @@ pub enum Reply {
         copied: u64,
         refused: Vec<String>,
     },
+    /// Answers [`Op::SaveTestSignIn`] and [`Op::RestoreTestSignIn`].
+    TestSignIn(TestSignIn),
     /// Answers [`Op::FillLogin`]: the saved login `username` of `site` was
     /// filled. `field` is the kind of field filled. `value` is the literal
     /// `[secret]` for a password and the username for a username field; the
@@ -6152,8 +6195,8 @@ pub enum ErrorCode {
     /// The browser refused every cookie of the site; the message names
     /// them.
     CookiesRefused,
-    /// No pending site sign-in or login fill request, or no approval, has
-    /// that id.
+    /// No pending site sign-in or login fill request, no approval, or no
+    /// saved test sign-in has that id.
     UnknownSignin,
     /// No login is saved for the page's origin: nothing was filled.
     NoSavedLogin,

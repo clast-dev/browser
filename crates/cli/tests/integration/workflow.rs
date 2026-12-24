@@ -69,6 +69,19 @@ impl Browser {
         }
     }
 
+    /// Works in a new workspace from now on.
+    pub(crate) async fn switch(&mut self, options: WorkspaceOptions) {
+        let endpoint = Endpoint {
+            socket: self.state.path().join("browser.sock"),
+            state_dir: Some(self.state.path().to_owned()),
+            token: None,
+            host_token: None,
+        };
+        let mut owner = endpoint.journal().await.unwrap();
+        self.grant = owner.create_workspace_on(options).await.unwrap();
+        self.client = (Client::connect(&endpoint.socket, &self.grant.token).await).unwrap();
+    }
+
     pub(crate) async fn stop(mut self) {
         processes::terminate(self.daemon.id().expect("daemon is running"));
         let status = tokio::time::timeout(Duration::from_secs(10), self.daemon.wait())
@@ -80,6 +93,11 @@ impl Browser {
 
     pub(crate) fn cli(&self, args: &[&str]) -> Command {
         self.command(&self.grant.token, args)
+    }
+
+    /// [`Browser::run`] with `input` as it is.
+    pub(crate) async fn run_typed(&self, args: &[&str], input: &str) -> Output {
+        run(self.command(&self.grant.token, args), Some(input)).await
     }
 
     fn command(&self, token: &str, args: &[&str]) -> Command {

@@ -276,7 +276,7 @@ pub(crate) async fn may_share(cdp: &Arc<Cdp>, domain: &str) -> Result<bool> {
 }
 
 /// The context's unpartitioned cookies.
-async fn unpartitioned(cdp: &Arc<Cdp>, context: &str) -> Result<Vec<Cookie>> {
+pub(crate) async fn unpartitioned(cdp: &Arc<Cdp>, context: &str) -> Result<Vec<Cookie>> {
     let reply = cdp
         .call(
             None,
