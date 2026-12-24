@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_protocol::{
-    Dialog, ErrorBody, ErrorCode, Event, Notice, Reply, SECRET_MARK, SecretValue, Untrusted,
-    WorkflowReport,
+    Dialog, ErrorBody, ErrorCode, Event, Notice, Reply, SECRET_MARK, SecretValue, TraceSummary,
+    Untrusted, WorkflowReport,
 };
 
 use clast_browser_engine::hidden::{self, Hidden};
 pub(crate) use clast_browser_engine::hidden::{host_forms, occurrences};
+
+use sha2::{Digest, Sha256};
 
 use crate::decoded::View;
 use crate::lock;
@@ -223,10 +225,7 @@ impl Redactor {
             for text in forms.collect::<BTreeSet<_>>() {
                 for hidden in engine.iter().chain(&in_host) {
                     let Some(left) = hidden.leftovers(&text) else {
-                        return Self::of(std::iter::once(Value {
-                            text: SECRET_MARK.to_owned(),
-                            matching: Matching::Everything,
-                        }));
+                        return Some(Self::everything());
                     };
                     values.extend(left.into_iter().map(|text| Value {
                         text,
@@ -236,6 +235,15 @@ impl Redactor {
             }
         }
         Self::of(values.into_iter())
+    }
+
+    /// Hides every text whole, where what to hide in it is not known.
+    pub(crate) fn everything() -> Arc<Self> {
+        Self::of(std::iter::once(Value {
+            text: SECRET_MARK.to_owned(),
+            matching: Matching::Everything,
+        }))
+        .expect("one value")
     }
 
     fn of(values: impl Iterator<Item = Value>) -> Option<Arc<Self>> {
@@ -454,6 +462,15 @@ impl Redactor {
         }
     }
 
+    pub(crate) fn trace(&self, t: &mut TraceSummary) {
+        for task in &mut t.long_tasks {
+            task.function.iter_mut().for_each(|f| self.untrusted(f));
+            task.url.iter_mut().for_each(|u| self.str(u));
+        }
+        let urls = t.contributors.iter_mut().flat_map(|c| &mut c.url);
+        urls.for_each(|u| self.str(u));
+    }
+
     fn report(&self, r: &mut WorkflowReport) {
         let failed = r.failed.iter_mut().chain(&mut r.skipped);
         failed.for_each(|f| self.error(&mut f.error));
@@ -491,22 +508,14 @@ impl Redactor {
 
     /// A dialog, trace, console, network, request or response body reply: the
     /// tab keeps what a workflow typed in it there, after the workflow.
-    pub(crate) fn diagnostics(&self, reply: &mut Reply) {
+    fn diagnostics(&self, reply: &mut Reply) {
         match reply {
             // A dialog the page opened may echo a value.
             Reply::DialogOpen { dialog } => self.dialog(dialog),
             Reply::WatchedDialog {
                 dialog: Some(open), ..
             } => self.dialog(&mut open.dialog),
-            Reply::Trace(trace) => {
-                let tasks = trace.long_tasks.iter_mut();
-                for (function, url) in tasks.map(|t| (&mut t.function, &mut t.url)) {
-                    function.iter_mut().for_each(|f| self.untrusted(f));
-                    url.iter_mut().for_each(|u| self.str(u));
-                }
-                let urls = trace.contributors.iter_mut().flat_map(|c| &mut c.url);
-                urls.for_each(|u| self.str(u));
-            }
+            Reply::Trace(trace) => self.trace(trace),
             Reply::Console(log) => log.messages.iter_mut().for_each(|m| {
                 self.untrusted(&mut m.text);
                 m.url.iter_mut().for_each(|u| self.str(u));
@@ -590,22 +599,19 @@ pub(crate) fn hide_page(
     }
 }
 
-/// Whether an anchor picked on the page at `saved` was picked on the one at
-/// `now`. The anchor can have the address as replies show it, and what is
-/// hidden there can have become more since.
-pub(crate) fn same_page(
-    passwords: &[String],
-    known: Option<&Redactor>,
-    saved: &str,
-    now: &str,
-) -> bool {
-    let shown = |url: &str| {
-        let mut url = url.to_owned();
-        hide_address(passwords, known, &mut url);
-        without_fragment(&url).into_owned()
-    };
-    without_fragment(saved) == without_fragment(now)
-        || (saved.contains(SECRET_MARK) && shown(saved) == shown(now))
+/// Whether both addresses are of one page.
+pub(crate) fn same_page(a: &str, b: &str) -> bool {
+    without_fragment(a) == without_fragment(b)
+}
+
+/// Names the page at `url` to who cannot read all of its address, and says
+/// nothing about it without `key`, which is random and as long for each page.
+pub(crate) fn page_id(key: &str, url: &str) -> String {
+    let named = Sha256::new()
+        .chain_update(key)
+        .chain_update(&*without_fragment(url))
+        .finalize();
+    named[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn without_fragment(url: &str) -> Cow<'_, str> {
@@ -1301,32 +1307,31 @@ mod tests {
     }
 
     #[test]
-    fn an_anchor_with_a_hidden_address_is_of_the_page_it_was_picked_on() {
-        let held = ["Hunter22".to_owned(), "Other333".to_owned()];
-        let page = "http://hunter22.a.test/x?q=Hunter22&r=Other333#Hunter22";
-        let mut saved = page.to_owned();
-        // `Other333` was typed after the pick.
-        hide_address(&held[..1], None, &mut saved);
-        assert_eq!(
-            saved,
-            "http://[secret].a.test/x?q=[secret]&r=Other333#[secret]"
-        );
-        let same = |held: &[String], saved: &str, now: &str| same_page(held, None, saved, now);
-        assert!(same(&held, &saved, page));
-        assert!(same(&held, &saved, &page.replace("#Hunter22", "")));
-        assert!(same(&held, page, page) && same(&[], page, page));
-        assert!(!same(&held, &saved, &page.replace("/x", "/y")));
-        assert!(!same(
-            &held,
-            &saved,
-            &page.replace("q=Hunter22", "q=Hunter")
-        ));
-        // A guessed part of a value says nothing.
-        let guess = saved.replace("q=[secret]", "q=Hunter[secret]");
-        assert!(!same(&held, &guess, page));
-        // One without a mark is compared as it is.
-        let plain = "http://a.test/?q=Other333";
-        assert!(!same(&held, plain, "http://a.test/?q=Hunter22"));
+    fn a_page_is_named_by_its_whole_address_without_the_fragment() {
+        let key = "k".repeat(64);
+        let id = |url: &str| page_id(&key, url);
+        let page = id("http://a.test/x?q=Hunter22");
+        assert_eq!(page, id("http://a.test/x?q=Hunter22#Hunter22"));
+        assert_ne!(page, id("http://a.test/x?q=Other333"));
+        assert_ne!(page, page_id(&"j".repeat(64), "http://a.test/x?q=Hunter22"));
+    }
+
+    #[test]
+    fn a_reply_about_a_tab_that_closed_hides_every_text() {
+        let untrusted = |text: &str| Untrusted {
+            origin: "http://a".into(),
+            nonce: String::new(),
+            text: text.into(),
+        };
+        let mut reply = Reply::DialogOpen {
+            dialog: Dialog {
+                kind: clast_browser_protocol::DialogKind::Prompt,
+                message: untrusted("Your code is Hunter22"),
+                default_prompt: Some(untrusted("Hunter22")),
+            },
+        };
+        Redactor::everything().diagnostics(&mut reply);
+        assert!(!format!("{reply:?}").contains("Hunter22"), "{reply:?}");
     }
 
     #[test]

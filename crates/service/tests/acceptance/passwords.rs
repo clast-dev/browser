@@ -11,7 +11,9 @@ use clast_browser_sdk::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{Service, journaling, journaling_service, opened, pick_result, ref_of, save_all};
+use super::{
+    Service, agent_session, journaling, journaling_service, opened, pick_result, ref_of, save_all,
+};
 
 const PASSWORD: &str = "Hunter22";
 
@@ -60,6 +62,7 @@ async fn serve() -> u16 {
                          <button onclick=\"prompt('Again: ' + c.value, c.value)\">Ask</button>\
                          <button onclick=\"window.open('/next?early', 'other')\">Early</button>\
                          <button onclick=\"window.open('http://' + c.value + '.localhost:{port}/next?opened', 'other')\">Open</button>\
+                         <button onclick=\"window.open('http://' + c.value + '.localhost:{port}/next?left'); window.close()\">Leave</button>\
                          <button onclick=\"location = '/working?q=' + c.value\">Go</button>"
                     ),
                     path if path.starts_with("/working") => "<title>Work</title>\
@@ -646,6 +649,21 @@ async fn a_dialog_hides_a_password_in_its_reply_and_in_a_refusal() {
 }
 
 #[tokio::test]
+async fn the_persons_window_shows_a_dialog_as_it_is() {
+    let (service, port) = (Service::start().await, serve().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let (mut agent, session) = agent_session(&mut owner, &service).await;
+    let tab = telling(&mut agent, port).await;
+    let shown = opened(press(&mut agent, &tab, "Tell").await);
+    assert_eq!(shown.message.text, "Your code is [secret]");
+    let watched = owner.browser().watched_dialog(&session, &tab).await;
+    let dialog = watched.unwrap().dialog.unwrap().dialog;
+    assert_eq!(dialog.message.text, "Your code is Hunter22");
+}
+
+#[tokio::test]
 async fn a_dialogs_origin_hides_a_password() {
     let (service, port) = (Service::start().await, serve().await);
     let agent = &mut service.workspace().await;
@@ -698,6 +716,26 @@ async fn a_tab_the_page_opened_hides_its_openers_password() {
         "{}",
         snapshot.content.text
     );
+}
+
+#[tokio::test]
+async fn a_tab_whose_opener_closed_at_once_hides_its_password() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let tab = telling(agent, port).await;
+    // The tab can be gone before the click answers.
+    let _ = press(agent, &tab, "Leave").await;
+    let hidden = format!("http://[secret].localhost:{port}/next?left");
+    for _ in 0..200 {
+        let tabs = agent.list_tabs().await.unwrap();
+        assert!(tabs.iter().all(|t| !t.url.contains("hunter22")), "{tabs:?}");
+        if tabs.iter().any(|t| t.url == hidden) {
+            assert!(tabs.iter().all(|t| t.tab != tab), "{tabs:?}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the tab never opened");
 }
 
 #[tokio::test]
@@ -784,6 +822,16 @@ async fn notes_and_anchors_hide_a_password_in_addresses_and_still_find_their_ele
     assert_eq!(answered.answer.unwrap().url, shown);
     let listed = person.notes().list_notes(false).await.unwrap();
     assert_eq!(listed[0].answer.as_ref().unwrap().url, real);
+
+    // The same page for another value it held reads the same, and is not it.
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&tab, &field, "Other333").await.unwrap();
+    press(agent, &tab, "Show").await.unwrap();
+    let there = agent.tab_info(&tab).await.unwrap().url;
+    assert_eq!(there, format!("{shown}#[secret]"));
+    let other = agent.anchors().lookup(&tab, &anchor).await.unwrap();
+    assert_eq!(other, AnchorLookup::OtherPage { url: there });
 
     let leave = agent.snapshot(&tab).await.unwrap().content.text;
     let leave = ref_of(&leave, "link \"Leave\"");

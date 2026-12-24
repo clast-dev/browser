@@ -354,20 +354,22 @@ impl Notes {
     /// note `id`.
     pub(crate) fn shows(&mut self, id: &str, pairs: impl IntoIterator<Item = (String, String)>) {
         if let Some(e) = self.items.iter_mut().find(|e| e.note.note == id) {
-            for (text, shown) in pairs.into_iter().filter(|(text, shown)| text != shown) {
+            for (text, shown) in pairs {
                 e.hidden.retain(|(earlier, _)| *earlier != text);
-                e.hidden.push((text, shown));
+                if text != shown {
+                    e.hidden.push((text, shown));
+                }
             }
+            // A new answer replaces the one before.
+            let note = &mut e.note;
+            (e.hidden).retain(|(text, _)| page_texts(note).any(|kept| kept == text));
         }
     }
 
     /// Makes `note`, as the person's app reads it, one for an agent.
     pub(crate) fn hide(&self, note: &mut Note) {
         let hidden = self.items.iter().find(|e| e.note.note == note.note);
-        let answers = note.history.iter_mut().filter_map(|r| r.answer.as_mut());
-        let answered = answers.chain(&mut note.answer).map(|a| &mut a.url);
-        let element = [&mut note.element.origin, &mut note.element.text];
-        for text in answered.chain([&mut note.url]).chain(element) {
+        for text in page_texts(note) {
             match hidden {
                 Some(e) => {
                     if let Some((_, shown)) = e.hidden.iter().find(|(from, _)| from == text) {
@@ -729,6 +731,14 @@ impl Notes {
             },
         })
     }
+}
+
+/// What a note has of the page: its addresses and its element.
+fn page_texts(note: &mut Note) -> impl Iterator<Item = &mut String> {
+    let earlier = note.history.iter_mut().filter_map(|r| r.answer.as_mut());
+    let answers = earlier.chain(&mut note.answer).map(|a| &mut a.url);
+    let element = &mut note.element;
+    answers.chain([&mut note.url, &mut element.origin, &mut element.text])
 }
 
 /// Statuses an agent may answer from; answering again replaces the answer.
@@ -1259,6 +1269,21 @@ mod tests {
                 assert_eq!(round.url, "http://[secret]/");
             }
         }
+        // An answer that is replaced takes what hides it along.
+        notes.step(0, &id, ack, NoteStatus::Acknowledged).unwrap();
+        for i in 0..3 {
+            let asked = notes.items[0].note.request_revision;
+            let target = notes.target(0, &id, asked).unwrap();
+            let url = format!("http://a/?q={i}");
+            let next = NoteAnswer {
+                url: url.clone(),
+                ..answer(3)
+            };
+            notes.answer(0, &id, &target, next, png([1], 3)).unwrap();
+            notes.shows(&id, [(url, "http://a/?q=[secret]".to_owned())]);
+        }
+        assert_eq!(notes.items[0].hidden.len(), 3);
+
         let mut expired = notes.list(0, true, true, |_, _| true).remove(0);
         notes.list(1, true, true, |_, _| true);
         notes.hide(&mut expired);

@@ -1577,7 +1577,8 @@ KIND dialog` and then `message:` and the marked text; the CLI prints
 workflow stops at that step with the later ones unrun, and the failed step
 is `dialog_open` with the same text. The text, the default text and the origin
 hide what the tab's password fields held and what workflows typed there, as
-[replies about traffic](#credentials-in-replies) do.
+[replies about traffic](#credentials-in-replies) do. The `dialog_opened` event
+still shows what a password field held.
 
 `answer_dialog` (SDK: `Client::answer_dialog`, MCP: `answer_dialog`, CLI:
 `answer-dialog TAB accept|dismiss [TEXT]`) accepts (OK) or dismisses
@@ -2642,8 +2643,8 @@ With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
 the current revision. A ref without an anchor answers `unknown_ref`. The
 anchor includes the page URL and may contain untrusted page text. Keep it
 opaque when storing or passing it on. A password that the page copied reads
-`[secret]` in the URL, and a lookup in a tab that held it still finds the
-element. The page text in an anchor is what finds the element, so it is not
+`[secret]` in the URL. The anchor still finds its element until the service
+restarts; after that it answers `other_page`. The page text in an anchor is what finds the element, so it is not
 hidden.
 
 `lookup_anchor {tab, anchor}` (SDK `client.anchors().lookup`) returns one of

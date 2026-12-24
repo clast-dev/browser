@@ -439,7 +439,7 @@ impl Cdp {
         initial: u64,
         log: Arc<Mutex<Log>>,
     ) -> Revision {
-        let passwords = lock(&log).passwords.clone();
+        let passwords = lock(&log).passwords.own.clone();
         let value = Arc::new(AtomicU64::new(initial));
         let (dialog, shown) = watch::channel(None);
         let opening = Opening::new(watch::channel(None).0);

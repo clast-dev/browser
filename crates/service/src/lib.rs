@@ -33,7 +33,7 @@ use clast_browser_engine::{
 };
 use clast_browser_os::local::{self, Listener, ReadHalf, WriteHalf};
 use clast_browser_protocol::settings::{self, Key, Setting};
-use clast_browser_protocol::{AnchorLookup, AnchorMatch, ElementAnchor};
+use clast_browser_protocol::{AnchorLookup, AnchorMatch, ElementAnchor, SECRET_MARK};
 use clast_browser_protocol::{
     Area, BUILD_ID, Bounds, BrowserMode, ClientMessage, ConsoleLog, ConsoleMessage, Dialog,
     DialogKind, ErrorBody, ErrorCode, JoinRole, Joinable, JournalAgent, Level, LoginField, Notice,
@@ -248,6 +248,8 @@ pub struct Service {
     grants: RwLock<HashMap<[u8; 32], Granted>>,
     /// Marks page text in this process's replies; pages cannot predict it.
     nonce: String,
+    /// What [`secrets::page_id`] names pages with, in this process only.
+    page_key: String,
     next_workspace: std::sync::atomic::AtomicU64,
     /// Colors of sessions that ended lately, kept for their keys (#907).
     recent_colors: std::sync::Mutex<identity::Recent>,
@@ -1122,6 +1124,7 @@ impl Service {
                 last: Instant::now(),
             })),
             grants: RwLock::new(HashMap::from([(digest(&owner), Grant::Owner)])),
+            page_key: random_hex(),
             nonce: random_hex()[..16].to_owned(),
             // Past the ids of kept spaces, and those retained journal and
             // history entries still name.
@@ -4276,7 +4279,7 @@ impl Service {
             Err(failure) => return Err(self.failed(shown.as_ref(), failure).await),
         };
         if hides {
-            hide_held(entry, shown.as_ref(), &mut reply).await?;
+            hide_held(entry, shown.as_ref(), &mut reply).await;
         }
         Ok(reply)
     }
@@ -4291,9 +4294,9 @@ impl Service {
         };
         let known = match shown {
             Some(shown) => shown.known().await,
-            None => Ok(None),
+            None => None,
         };
-        known.map_or_else(|e| e, |known| self.dialog_refusal(dialog, known.as_deref()))
+        self.dialog_refusal(dialog, known.as_deref())
     }
 
     /// [`ErrorCode::DialogOpen`] naming the dialog, its text marked as the
@@ -5348,28 +5351,31 @@ impl Service {
                             "the ref has no picked anchor at this revision",
                         )
                     })?;
-                let mut url = info.url;
                 let hides = Self::hides_passwords(entry, access);
                 let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
-                shown.hide_address(&mut url).await?;
+                let (real, url) = shown.address(&info.url).await;
+                let hidden = url != real;
                 let dom = self.untrusted(&url, dom);
-                Ok(Reply::Anchor {
-                    anchor: ElementAnchor::from_pick(url, dom),
-                })
+                let mut anchor = ElementAnchor::from_pick(url, dom);
+                if hidden {
+                    anchor = anchor.on_page(secrets::page_id(&self.page_key, &real));
+                }
+                Ok(Reply::Anchor { anchor })
             }
             Op::LookupAnchor { tab, anchor } => {
                 let tab = TabId(tab);
-                let mut before = ws.tab_info(&tab).await.map_err(fail)?;
+                let before = ws.tab_info(&tab).await.map_err(fail)?;
                 let (url, dom) = anchor.parts();
-                let hides = Self::hides_passwords(entry, access);
-                let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
-                let passwords = shown.passwords().await?;
-                let typed = shown.typed();
-                let there = |now| secrets::same_page(&passwords, typed.as_deref(), url, now);
+                let there = |now: &str| match anchor.page() {
+                    Some(page) => page == secrets::page_id(&self.page_key, now),
+                    None => secrets::same_page(url, now),
+                };
                 if !there(&before.url) {
-                    shown.hide_address(&mut before.url).await?;
+                    let hides = Self::hides_passwords(entry, access);
+                    let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
+                    let (_, url) = shown.address(&before.url).await;
                     return Ok(Reply::AnchorLookup {
-                        outcome: AnchorLookup::OtherPage { url: before.url },
+                        outcome: AnchorLookup::OtherPage { url },
                     });
                 }
                 let matched = ws.lookup_anchor(&tab, dom).await.map_err(fail)?;
@@ -5578,13 +5584,13 @@ impl Service {
                 // The engine hid them in the line of a snapshot, not in the
                 // picker's anchor.
                 if place.1.is_some()
-                    && let Some(known) = shown.known().await?
+                    && let Some(known) = shown.known().await
                 {
                     known.str(&mut label);
                 }
                 let hidden = [
-                    shown.address(&note.url).await?,
-                    shown.address(&element.origin).await?,
+                    shown.address(&note.url).await,
+                    shown.address(&element.origin).await,
                     (element.text.clone(), label),
                 ];
                 let mut store = lock(&entry.notes);
@@ -5712,7 +5718,7 @@ impl Service {
                 let (answer, png) = note_capture(ws.as_ref(), &target, text, &shown).await?;
                 // An agent reads the person's answer later.
                 shown.hides = !entry.show_revealed_passwords;
-                let hidden = shown.address(&answer.url).await?;
+                let hidden = shown.address(&answer.url).await;
                 let mut store = lock(&entry.notes);
                 let note = store.answer(epoch, &note, &target, answer, png)?;
                 store.shows(&note.note, [hidden]);
@@ -9674,42 +9680,50 @@ impl<'a> Shown<'a> {
         }
     }
 
-    async fn passwords(&self) -> Result<Vec<String>, ErrorBody> {
-        self.ws.typed_passwords(&self.tab).await.map_err(error)
-    }
-
-    fn typed(&self) -> Option<Arc<secrets::Redactor>> {
-        self.entry.events.tab_secrets.typed(&self.client)
-    }
-
     /// What to hide in a text the page chose, with the rules of replies about
-    /// traffic.
-    async fn known(&self) -> Result<Option<Arc<secrets::Redactor>>, ErrorBody> {
-        if !self.hides {
-            return Ok(None);
+    /// traffic. All of it once the tab closed: the call still ran, and says so.
+    async fn known(&self) -> Option<Arc<secrets::Redactor>> {
+        self.hides.then_some(())?;
+        match self.ws.typed_passwords(&self.tab).await {
+            Ok(passwords) => self.known_of(&passwords),
+            Err(_) => Some(secrets::Redactor::everything()),
         }
-        let passwords = self.passwords().await?;
-        Ok(self
-            .entry
-            .events
-            .tab_secrets
-            .known(&self.client, &passwords))
     }
 
-    /// Hides them in an address of the tab, as [`Op::TabInfo`] does.
-    async fn hide_address(&self, url: &mut String) -> Result<(), ErrorBody> {
-        if self.hides {
-            let passwords = self.passwords().await?;
-            secrets::hide_address(&passwords, self.typed().as_deref(), url);
+    /// The same for a text that can be of any tab of the workspace.
+    async fn known_beside(&self) -> Option<Arc<secrets::Redactor>> {
+        self.hides.then_some(())?;
+        let all = async {
+            let mut all = self.ws.typed_passwords(&self.tab).await?;
+            for (tab, _) in self.ws.list_tabs().await? {
+                all.extend(self.ws.typed_passwords(&tab).await?);
+            }
+            Ok::<_, EngineError>(all)
+        };
+        match all.await {
+            Ok(passwords) => self.known_of(&passwords),
+            Err(_) => Some(secrets::Redactor::everything()),
         }
-        Ok(())
     }
 
-    /// An address a note keeps, with the one an agent reads.
-    async fn address(&self, url: &str) -> Result<(String, String), ErrorBody> {
+    fn known_of(&self, passwords: &[String]) -> Option<Arc<secrets::Redactor>> {
+        let secrets = &self.entry.events.tab_secrets;
+        secrets.known(&self.client, passwords)
+    }
+
+    /// An address of the tab, with the one [`Op::TabInfo`] would answer.
+    async fn address(&self, url: &str) -> (String, String) {
         let mut shown = url.to_owned();
-        self.hide_address(&mut shown).await?;
-        Ok((url.to_owned(), shown))
+        if self.hides {
+            match self.ws.typed_passwords(&self.tab).await {
+                Ok(passwords) => {
+                    let typed = self.entry.events.tab_secrets.typed(&self.client);
+                    secrets::hide_address(&passwords, typed.as_deref(), &mut shown);
+                }
+                Err(_) => SECRET_MARK.clone_into(&mut shown),
+            }
+        }
+        (url.to_owned(), shown)
     }
 }
 
@@ -9719,17 +9733,25 @@ async fn hide_held(
     entry: &WorkspaceEntry<Ctx<DynContext>>,
     shown: Option<&Shown<'_>>,
     reply: &mut Reply,
-) -> Result<(), ErrorBody> {
+) {
     match reply {
-        Reply::DialogOpen { .. }
+        Reply::DialogOpen { dialog }
         | Reply::WatchedDialog {
-            dialog: Some(_), ..
-        }
-        | Reply::Trace(_) => {
+            dialog: Some(WatchedDialog { dialog, .. }),
+            ..
+        } => {
             if let Some(shown) = shown
-                && let Some(known) = shown.known().await?
+                && let Some(known) = shown.known().await
             {
-                known.diagnostics(reply);
+                known.dialog(dialog);
+            }
+        }
+        // Tabs of one site can share the process it is of.
+        Reply::Trace(trace) => {
+            if let Some(shown) = shown
+                && let Some(known) = shown.known_beside().await
+            {
+                known.trace(trace);
             }
         }
         Reply::Note(note) => lock(&entry.notes).hide(note),
@@ -9801,7 +9823,6 @@ async fn hide_held(
         | Reply::OverlayPlacement(_)
         | Reply::Settings { .. } => {}
     }
-    Ok(())
 }
 
 /// Why a call failed, for the one place that tells a dialog it opened from
@@ -10047,9 +10068,8 @@ async fn note_capture<C: Context>(
     let tab = TabId(target.tab.clone());
     let snap = ws.snapshot(&tab).await.map_err(error)?;
     if !target.anchor.on_page(&snap) {
-        let (mut pinned, mut now) = (target.anchor.url().to_owned(), snap.url);
-        shown.hide_address(&mut pinned).await?;
-        shown.hide_address(&mut now).await?;
+        let (_, pinned) = shown.address(target.anchor.url()).await;
+        let (_, now) = shown.address(&snap.url).await;
         return Err(ErrorBody {
             code: ErrorCode::WrongPage,
             message: format!(
