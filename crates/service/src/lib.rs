@@ -535,7 +535,7 @@ impl Drop for StartupGuard<'_> {
 }
 
 /// Removes a workspace no client heard of, one whose start did not finish
-/// or whose request was cancelled before its reply, unless disarmed.
+/// or whose reply was never written, unless disarmed.
 struct Unstarted(Option<Box<dyn FnOnce() + Send>>);
 
 impl Unstarted {
@@ -2965,17 +2965,22 @@ impl Service {
                     .await;
             }
             let io = (&mut reader, &mut ahead, &mut write);
-            let Some(response) = self
+            let Some((response, unheard)) = self
                 .respond(grant, conn, &agent, (id, op, action), Some(io))
                 .await?
             else {
                 return Ok(());
             };
             send(&mut write, &response).await?;
+            if let Some(unheard) = unheard {
+                unheard.disarm();
+            }
         }
         Ok(())
     }
 
+    /// The response, and the guard of a workspace it is the first to name,
+    /// to disarm once the response is written.
     async fn respond(
         &self,
         grant: &Grant<Ctx<DynContext>>,
@@ -2983,19 +2988,30 @@ impl Service {
         agent: &Option<JournalAgent>,
         (id, mut op, action): (u64, Op, Option<String>),
         v3_io: Option<(&mut BufReader<ReadHalf>, &mut Vec<u8>, &mut WriteHalf)>,
-    ) -> std::io::Result<Option<ServerMessage>> {
+    ) -> std::io::Result<Option<(ServerMessage, Option<Unstarted>)>> {
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
         if let Some(scope) = grant.tab_scope()
             && (action.is_some() || !scope.allows(&op, tab.as_deref()))
         {
-            return Ok(Some(ServerMessage::Response {
+            let refused = ServerMessage::Response {
                 id,
                 result: Outcome::Err(forbidden(OUTSIDE_TAB_GRANT)),
                 notice: None,
                 identity: None,
                 close_reason: None,
-            }));
+            };
+            return Ok(Some((refused, None)));
         }
+        let keyed = matches!(
+            &op,
+            Op::CreateWorkspace {
+                session_key: Some(_),
+                ..
+            } | Op::CreatePrivateWorkspace {
+                session_key: Some(_),
+                ..
+            }
+        );
         let sent_as = action.clone();
         // The receipt starts before the call and, should the client hang
         // up, records it as unknown wherever it stood.
@@ -3132,6 +3148,9 @@ impl Service {
             (Grant::Workspace(w, _), Some(_), Some(tab)) => w.events.tab_secrets.typed(tab),
             _ => None,
         };
+        // One made for a session key stays: its key resumes it, and may have
+        // already.
+        let unheard = if keyed { None } else { self.unheard(&result) };
         let (identity, close_reason) = match grant {
             Grant::Workspace(w, _) => {
                 let (identity, reason) = self.reply_identity(w, tab, &mut result);
@@ -3167,47 +3186,46 @@ impl Service {
             let notice = streamed_notice(notice);
             w.events.send(Event::Notice { notice });
         }
-        Ok(Some(ServerMessage::Response {
+        let response = ServerMessage::Response {
             id,
             result,
             notice,
             identity,
             close_reason,
-        }))
+        };
+        Ok(Some((response, unheard)))
+    }
+
+    /// The guard of a new workspace until its reply is written. Dropped
+    /// before that, the workspace would keep running, and keep its place,
+    /// with nobody who knows its tokens.
+    fn unheard(&self, result: &Result<Reply, ErrorBody>) -> Option<Unstarted> {
+        let Ok(Reply::Workspace { token, .. }) = result else {
+            return None;
+        };
+        let (service, token) = (self.me.clone(), digest(token));
+        Some(Unstarted(Some(Box::new(move || {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            runtime.spawn(async move {
+                if let Some(service) = service.upgrade()
+                    && let Some(Grant::Workspace(w, _)) = service.grants.read().await.get(&token)
+                {
+                    service.begin_end(w);
+                }
+            });
+        }))))
     }
 
     async fn created_identity(&self, result: &Result<Reply, ErrorBody>) -> Option<ReplyIdentity> {
         let Ok(Reply::Workspace { token, .. } | Reply::Resumed { token, .. }) = result else {
             return None;
         };
-        // Dropped here, a new workspace would keep running, and keep its
-        // place, with nobody who knows its tokens. One made for a session
-        // key stays: its key resumes it, and may have already.
-        let unheard = matches!(result, Ok(Reply::Workspace { .. })).then(|| {
-            let (service, token) = (self.me.clone(), digest(token));
-            Unstarted(Some(Box::new(move || {
-                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                    return;
-                };
-                runtime.spawn(async move {
-                    if let Some(service) = service.upgrade()
-                        && let Some(Grant::Workspace(w, _)) =
-                            service.grants.read().await.get(&token)
-                        && w.session.key().is_none()
-                    {
-                        service.begin_end(w);
-                    }
-                });
-            })))
-        });
-        let identity = match self.grants.read().await.get(&digest(token)) {
+        match self.grants.read().await.get(&digest(token)) {
             Some(Grant::Workspace(w, _)) => Some(self.workspace_identity(w)),
             _ => None,
-        };
-        if let Some(unheard) = unheard {
-            unheard.disarm();
         }
-        identity
     }
 
     /// A reply's identity in `w`, for a call on `tab` (or the tab the reply

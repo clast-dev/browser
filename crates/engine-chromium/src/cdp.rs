@@ -42,6 +42,8 @@ pub struct CdpError {
     /// The renderer behind the call's session died and no load has started
     /// another, so nothing answers for the page (#660).
     pub crashed: bool,
+    /// Chromium holds the call back for good ([`Cdp::hold_stuck`]).
+    pub stuck: bool,
 }
 
 impl CdpError {
@@ -52,6 +54,7 @@ impl CdpError {
             exited: false,
             detached: false,
             crashed: false,
+            stuck: false,
         }
     }
 
@@ -59,6 +62,16 @@ impl CdpError {
         Self {
             crashed: true,
             ..Self::new("the page crashed")
+        }
+    }
+
+    fn stuck() -> Self {
+        Self {
+            stuck: true,
+            ..Self::new(
+                "the page is stuck in a script; close the tab, or end a recording, trace or live \
+                 view that holds it",
+            )
         }
     }
 
@@ -98,6 +111,8 @@ struct Calls {
     waiting: HashMap<u64, Entry>,
     /// The sessions whose renderer died and is not replaced yet.
     crashed: HashSet<String>,
+    /// The sessions [`Cdp::hold_stuck`] named.
+    stuck: HashSet<String>,
 }
 
 impl Calls {
@@ -141,6 +156,16 @@ fn needs_renderer(method: &str) -> bool {
     }
 }
 
+/// Whether Chromium holds `method` back while the page's next document waits
+/// for a renderer that is stuck.
+fn needs_free_renderer(method: &str) -> bool {
+    needs_renderer(method)
+        || matches!(
+            method,
+            "Page.navigate" | "Page.navigateToHistoryEntry" | "Page.reload"
+        )
+}
+
 /// In-flight calls by id; `None` once the browser is gone, so a late call
 /// fails at once instead of waiting for a reply that never comes. The reader
 /// delivers a reply while holding this lock, so a caller that times out can
@@ -155,8 +180,23 @@ type Routes = Arc<Mutex<HashMap<(String, String), mpsc::UnboundedSender<Value>>>
 /// another document is on its way.
 type Revisions = Arc<Mutex<HashMap<String, Tracked>>>;
 
-/// The loader of the document the main frame waits for, if it waits.
-type Opening = Arc<watch::Sender<Option<String>>>;
+type Opening = Arc<watch::Sender<Awaited>>;
+
+#[derive(Default)]
+struct Awaited {
+    /// The loader of the document the main frame waits for, if it waits.
+    loader: Option<String>,
+    /// How many documents it began to wait for. A receiver sees only the
+    /// latest value, and one that got no time to run can miss a whole load.
+    begun: u64,
+}
+
+impl Awaited {
+    /// Waits no more if `ends` says so of the loader. Whether it did wait.
+    fn end(&mut self, ends: impl FnOnce(&str) -> bool) -> bool {
+        self.loader.take_if(|loader| ends(loader)).is_some()
+    }
+}
 
 /// Documents that Chromium may not know yet as shown in a page's frames, in the
 /// order they started.
@@ -352,6 +392,9 @@ impl Cdp {
                 if in_renderer && session.is_some_and(|s| calls.crashed.contains(s)) {
                     return Err(CdpError::crashed());
                 }
+                if needs_free_renderer(method) && session.is_some_and(|s| calls.stuck.contains(s)) {
+                    return Err(CdpError::stuck());
+                }
                 let entry = Entry {
                     session: session.map(str::to_owned),
                     in_renderer,
@@ -421,6 +464,34 @@ impl Cdp {
             .is_some_and(|calls| calls.crashed.contains(session))
     }
 
+    /// What a call that needs `session`'s page fails with before it is sent.
+    pub fn page_gone(&self, session: &str) -> Result<(), CdpError> {
+        match lock(&self.pending).as_ref() {
+            Some(calls) if calls.crashed.contains(session) => Err(CdpError::crashed()),
+            Some(calls) if calls.stuck.contains(session) => Err(CdpError::stuck()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fails the calls that wait for `session`'s renderer, and later ones at
+    /// once, until the page shows another document or crashes. For a page
+    /// stuck in a script while its next document waits to take its place:
+    /// Chromium passes nothing on then, not even `Page.crash` (#687). Does
+    /// nothing if that document came: `same` says whether it did not. Nor if
+    /// the page crashed, which leaves it free to load another.
+    pub fn hold_stuck(&self, session: &str, same: impl Fn() -> bool) {
+        // The reader counts a new document before it takes this lock.
+        if let Some(calls) = lock(&self.pending).as_mut()
+            && !calls.crashed.contains(session)
+            && same()
+        {
+            calls.stuck.insert(session.to_owned());
+            calls.fail(&CdpError::stuck(), |e| {
+                e.in_renderer && e.session.as_deref() == Some(session)
+            });
+        }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         match self.events.upgrade() {
             Some(sender) => sender.subscribe(),
@@ -445,7 +516,7 @@ impl Cdp {
         let passwords = lock(&log).passwords.own.clone();
         let value = Arc::new(AtomicU64::new(initial));
         let (dialog, shown) = watch::channel(None);
-        let opening = Opening::new(watch::channel(None).0);
+        let opening = Opening::default();
         let loading = Arc::<AtomicBool>::default();
         let setup = Arc::<Mutex<test_setup::Active>>::default();
         let coming = Coming::default();
@@ -682,7 +753,7 @@ impl Revision {
     /// Whether the main frame is loading another document that has not
     /// replaced this one yet.
     pub fn opening(&self) -> bool {
-        self.opening.borrow().is_some()
+        self.opening.borrow().loader.is_some()
     }
 
     /// Whether the main frame loads: another document, or the one it shows
@@ -695,10 +766,12 @@ impl Revision {
     /// once if it already does.
     pub fn opened(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let mut opening = self.opening.subscribe();
+        let begun = opening.borrow().begun;
         async move {
             // The sender lives as long as the tab: a tab that goes away
             // takes its input with it.
-            let _ = opening.wait_for(Option::is_some).await;
+            let begins = |now: &Awaited| now.loader.is_some() || now.begun != begun;
+            let _ = opening.wait_for(begins).await;
         }
     }
 
@@ -817,8 +890,8 @@ fn spawn_with_pipes(
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
     let (r, w) = (commands.as_raw_fd(), replies.as_raw_fd());
-    // SAFETY: only async-signal-safe calls (fcntl, dup2) between fork and
-    // exec. Duplicating above 10 first keeps dup2 correct even when a
+    // SAFETY: only async-signal-safe calls (fcntl, dup2, the system calls of
+    // `skip_core_dumps`) between fork and exec. Duplicating above 10 first keeps dup2 correct even when a
     // source fd is already 3 or 4; dup2 clears close-on-exec on 3 and 4.
     unsafe {
         cmd.pre_exec(move || {
@@ -827,10 +900,34 @@ fn spawn_with_pipes(
             if r2 < 0 || w2 < 0 || libc::dup2(r2, 3) < 0 || libc::dup2(w2, 4) < 0 {
                 return Err(io::Error::last_os_error());
             }
+            #[cfg(target_os = "linux")]
+            skip_core_dumps();
             Ok(())
         });
     }
     cmd.spawn()
+}
+
+/// Has the kernel write no core dump of this process and its children. A
+/// crashed renderer is gone only once its dump is written, and Chromium
+/// reports the crash only then: on Ubuntu, whose dumps go through
+/// systemd-coredump and apport, that took over 25 s (#687). A limit of 1 is
+/// the one that also stops a dump handed to a program; 0 does not. The dump
+/// would hold what the page did, too.
+#[cfg(target_os = "linux")]
+fn skip_core_dumps() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both only read or write `limit`. Without them a crash is
+    // reported late, no more.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_CORE, &raw mut limit) == 0 {
+            limit.rlim_cur = limit.rlim_max.min(1);
+            libc::setrlimit(libc::RLIMIT_CORE, &raw const limit);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1209,16 +1306,14 @@ fn read_loop(
                 && let Some(tracked) = lock(&revisions).get_mut(session)
             {
                 tracked.revision.fetch_add(1, Ordering::Relaxed);
+                if let Some(calls) = lock(&pending).as_mut() {
+                    calls.stuck.remove(session);
+                }
                 // An earlier load that commits now ends no later one.
                 let loader = frame.get("loaderId").and_then(Value::as_str);
-                tracked.opening.send_if_modified(|opening| {
-                    let ends =
-                        opening.is_some() && (loader.is_none() || opening.as_deref() == loader);
-                    if ends {
-                        *opening = None;
-                    }
-                    ends
-                });
+                tracked
+                    .opening
+                    .send_if_modified(|now| now.end(|awaited| loader.is_none_or(|l| l == awaited)));
                 // A dialog cannot outlive its document.
                 tracked.dialog.send_replace(None);
                 // Each time, as the renderer may die before it hears it, and
@@ -1250,7 +1345,7 @@ fn read_loop(
                 && let Some(tracked) = lock(&revisions).get(ended)
             {
                 tracked.dialog.send_replace(None);
-                tracked.opening.send_replace(None);
+                tracked.opening.send_if_modified(|now| now.end(|_| true));
                 tracked.loading.store(false, Ordering::Relaxed);
             }
             if let Some(session) = &session
@@ -1262,7 +1357,10 @@ fn read_loop(
                         let kind = params["navigationType"].as_str();
                         if !matches!(kind, Some("sameDocument" | "historySameDocument")) {
                             let loader = params["loaderId"].as_str().unwrap_or_default();
-                            tracked.opening.send_replace(Some(loader.to_owned()));
+                            tracked.opening.send_modify(|now| {
+                                now.loader = Some(loader.to_owned());
+                                now.begun += 1;
+                            });
                         }
                     }
                     "Page.frameStartedLoading" if in_main => {
@@ -1270,7 +1368,7 @@ fn read_loop(
                     }
                     // Stopped, or the answer was no page.
                     "Page.frameStoppedLoading" if in_main => {
-                        tracked.opening.send_replace(None);
+                        tracked.opening.send_if_modified(|now| now.end(|_| true));
                         tracked.loading.store(false, Ordering::Relaxed);
                     }
                     // The awaited document's request ended without one: a
@@ -1278,13 +1376,9 @@ fn read_loop(
                     // once the page before has, which may still stream.
                     "Network.loadingFailed" => {
                         let request = params["requestId"].as_str();
-                        tracked.opening.send_if_modified(|opening| {
-                            let ends = opening.is_some() && opening.as_deref() == request;
-                            if ends {
-                                *opening = None;
-                            }
-                            ends
-                        });
+                        tracked
+                            .opening
+                            .send_if_modified(|now| now.end(|awaited| Some(awaited) == request));
                     }
                     "Page.javascriptDialogOpening" => {
                         next_dialog += 1;
@@ -1757,6 +1851,7 @@ fn shown_of(id: u64, params: &Value) -> Option<Shown> {
 fn fail_session(pending: &Pending, session: &str) {
     if let Some(calls) = lock(pending).as_mut() {
         calls.crashed.remove(session);
+        calls.stuck.remove(session);
         let error = CdpError {
             detached: true,
             ..CdpError::new("session detached before the reply")
@@ -1771,6 +1866,7 @@ fn fail_session(pending: &Pending, session: &str) {
 fn fail_crashed(pending: &Pending, session: &str) {
     if let Some(calls) = lock(pending).as_mut() {
         calls.crashed.insert(session.to_owned());
+        calls.stuck.remove(session);
         calls.fail(&CdpError::crashed(), |e| {
             e.in_renderer && e.session.as_deref() == Some(session)
         });
@@ -2365,6 +2461,32 @@ mod tests {
         assert!(sent.try_recv().is_err(), "sent to a page that is gone");
     }
 
+    /// #687: a page that is stuck while its next document waits takes no
+    /// navigation either. A document that came meanwhile is not held.
+    #[tokio::test]
+    async fn a_stuck_page_fails_its_calls_until_another_document_comes() {
+        let (cdp, mut sent, _events) = detached_cdp(Duration::from_secs(30));
+        let mut waits = Box::pin(cdp.call(Some("S1"), "Page.getFrameTree", json!({})));
+        assert!(futures_poll(&mut waits).is_none());
+        cdp.hold_stuck("S1", || false);
+        fail_crashed(&cdp.pending, "S2");
+        cdp.hold_stuck("S2", || true);
+        let mut loads = Box::pin(cdp.call(Some("S2"), "Page.navigate", json!({})));
+        assert!(futures_poll(&mut loads).is_none(), "a crashed page loads");
+        assert!(futures_poll(&mut waits).is_none());
+        cdp.hold_stuck("S1", || true);
+        assert!(waits.await.unwrap_err().stuck);
+        while sent.try_recv().is_ok() {}
+        for method in ["Runtime.evaluate", "Page.navigate"] {
+            let next = cdp.call(Some("S1"), method, json!({}));
+            assert!(next.await.unwrap_err().stuck, "{method}");
+        }
+        assert!(sent.try_recv().is_err(), "sent to a page that is stuck");
+        // The browser answers this one.
+        let mut history = Box::pin(cdp.call(Some("S1"), "Page.getNavigationHistory", json!({})));
+        assert!(futures_poll(&mut history).is_none());
+    }
+
     #[tokio::test]
     async fn a_dropped_plain_call_leaves_no_pending_entry() {
         let (cdp, _sent, _events) = detached_cdp(Duration::from_secs(30));
@@ -2491,12 +2613,19 @@ mod tests {
         assert!(!start("T", "sameDocument"));
         assert!(!start("T", "historySameDocument"));
         assert!(!start("child", "differentDocument"));
+        let mut opened = Box::pin(tab.opened());
+        assert!(futures_poll(&mut opened).is_none());
         for kind in ["differentDocument", "reload", "historyDifferentDocument"] {
             assert!(start("T", kind), "{kind}");
             assert!(stop("child"), "a subframe's stop says nothing");
             assert!(!stop("T"));
         }
+        // It did not run while they started and stopped.
+        assert!(futures_poll(&mut opened).is_some());
+        let mut opened = Box::pin(tab.opened());
+        assert!(futures_poll(&mut opened).is_none());
         start("T", "differentDocument");
+        assert!(futures_poll(&mut opened).is_some());
         let child = json!({"frame": {"parentId": "T"}});
         assert!(after("Page.frameNavigated", child));
         // A reload sent just before commits after this load started.
