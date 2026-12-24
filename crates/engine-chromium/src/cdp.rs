@@ -501,6 +501,16 @@ impl Cdp {
             tx,
         }
     }
+
+    /// Hands the paused requests of `session` to the returned receiver. What
+    /// comes once that is dropped stays held, until the session ends: nothing
+    /// lets a request go to the site.
+    pub fn take_requests(&self, session: &str) -> mpsc::UnboundedReceiver<Value> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let key = (session.to_owned(), PAUSED.to_owned());
+        lock(&self.routes).insert(key, tx);
+        rx
+    }
 }
 
 pub struct Revision {
@@ -1149,6 +1159,7 @@ fn read_loop(
                     tracked.detached = true;
                 }
                 fail_session(&pending, gone);
+                lock(&routes).remove(&(gone.to_owned(), PAUSED.to_owned()));
             }
             if let Some(session) = &session {
                 match method.as_str() {
@@ -1161,10 +1172,10 @@ fn read_loop(
                     _ => {}
                 }
             }
-            if method == "Fetch.requestPaused"
+            if method == PAUSED
                 && let Some(session) = &session
             {
-                // Whoever routes them answers them.
+                // Whoever took them ([`Cdp::take_requests`]) answers them.
                 if let Some(params) = deliver_routed(&routes, session, &method, params) {
                     answer_paused(&revisions, &pending, &commands, session, &params);
                 }
@@ -1747,6 +1758,9 @@ fn fail_crashed(pending: &Pending, session: &str) {
     }
 }
 
+/// A request the browser holds.
+const PAUSED: &str = "Fetch.requestPaused";
+
 /// Hands `params` to the route for (`session`, `method`), if one is live;
 /// returns them when nobody routes them.
 fn deliver_routed(routes: &Routes, session: &str, method: &str, params: Value) -> Option<Value> {
@@ -1823,9 +1837,14 @@ mod tests {
             let params = json!({ "requestId": "R1", "request": request });
             json!({ "method": "Fetch.requestPaused", "sessionId": session, "params": params })
         };
-        let mut routed = cdp.route("own", "Fetch.requestPaused");
-        assert!(read(paused("own", "http://a/x")).is_none(), "not let go");
-        assert_eq!(routed.rx.try_recv().unwrap()["requestId"], "R1");
+        let mut taken = cdp.take_requests("own");
+        assert!(read(paused("own", "http://a/x")).is_none(), "let go");
+        assert_eq!(taken.try_recv().unwrap()["requestId"], "R1");
+        drop(taken);
+        assert!(read(paused("own", "http://a/x")).is_none(), "let go");
+        let gone = json!({ "sessionId": "own" });
+        read(json!({ "method": "Target.detachedFromTarget", "params": gone }));
+        assert!(lock(&cdp.routes).is_empty());
         for other in [paused("S1", "http://a/y"), paused("gone", "http://a/x")] {
             assert_eq!(read(other).unwrap().0, "Fetch.continueRequest");
         }

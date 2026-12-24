@@ -1268,16 +1268,19 @@ changed.
 A restore writes everything or nothing. It answers `bad_request` and leaves the
 workspace as it was when:
 
-- the workspace has or had a tab, or has any cookie, or localStorage of a saved
-  origin, even if nothing was saved for that one;
+- the workspace has or had a tab (one from before a browser crash does not
+  count), any cookie, or localStorage of a saved origin, even if nothing was
+  saved for that one;
 - the file is damaged, or was saved by another engine or by a service with
   another file format;
 - the browser refuses a cookie or an item.
 
 Should the browser crash or fail to take back what it wrote, the workspace may
-hold a part: every later call that uses the browser fails and says to end it. A
-client that hangs up does not stop a restore, and opening a tab or saving waits
-for one. A restore itself waits for no other call: while a tab opens or a save
+hold a part: every later call that uses the browser fails and says to end it.
+
+A client that hangs up while the browser still starts leaves nothing restored;
+after that, the restore goes on without it. Opening a tab or saving waits for a
+restore. A restore itself waits for no other call: while a tab opens or a save
 runs in the workspace, it answers `busy`. An id that expired, was deleted or
 never existed answers `unknown_signin`.
 

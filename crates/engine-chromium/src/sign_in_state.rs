@@ -14,7 +14,7 @@ use clast_browser_engine::{Cookie, EngineError, Result as Answer, SignInState, S
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::cdp::{Cdp, Routed};
+use crate::cdp::Cdp;
 use crate::shared::Shared;
 use crate::{TargetGuard, engine, site_data, str_field};
 
@@ -169,8 +169,6 @@ struct OriginPage {
     cdp: Arc<Cdp>,
     session: String,
     origin: String,
-    /// Holds what the page would still ask the site for.
-    _held: Option<Routed>,
     _close: TargetGuard,
 }
 
@@ -184,19 +182,18 @@ impl OriginPage {
         };
         let attach = json!({ "targetId": target, "flatten": true });
         let attached = cdp.call(None, "Target.attachToTarget", attach).await;
-        let mut page = Self {
+        let page = Self {
             session: str_field(&attached.map_err(engine)?, "sessionId")?,
             origin: origin.to_owned(),
             cdp,
-            _held: None,
             _close: close,
         };
-        page._held = Some(page.load().await?);
+        page.load().await?;
         Ok(page)
     }
 
-    async fn load(&self) -> Answer<Routed> {
-        let mut requests = self.cdp.route(&self.session, "Fetch.requestPaused");
+    async fn load(&self) -> Answer<()> {
+        let mut requests = self.cdp.take_requests(&self.session);
         // A service worker of the site would answer in the service's place.
         self.call("Network.enable", json!({})).await?;
         let bypass = json!({ "bypass": true });
@@ -204,7 +201,7 @@ impl OriginPage {
         self.call("Fetch.enable", json!({})).await?;
         let url = json!({ "url": format!("{}/", self.origin) });
         let answer = async {
-            while let Some(request) = requests.rx.recv().await {
+            while let Some(request) = requests.recv().await {
                 // No icon either, which the browser would ask the site for.
                 let page = "<!doctype html><link rel=icon href=data:,>";
                 let response = json!({
@@ -229,7 +226,7 @@ impl OriginPage {
                 "{}: {why}",
                 self.origin
             ))),
-            None => Ok(requests),
+            None => Ok(()),
         }
     }
 
