@@ -3,7 +3,7 @@
 
 use std::pin::pin;
 
-use clast_browser_sdk::{MultiplexClient, Op, Reply};
+use clast_browser_sdk::{JoinRole, MultiplexClient, Op, Reply};
 
 use super::*;
 
@@ -18,7 +18,20 @@ async fn start_hanging() -> (Env, Tab) {
 }
 
 async fn connect(env: &Env) -> MultiplexClient {
-    Client::connect_negotiated(&env.socket, &env.owner)
+    connect_as(env, &env.owner).await
+}
+
+async fn app_token(env: &Env) -> String {
+    let mut owner = env.owner().await;
+    let issued = owner
+        .browser()
+        .issue_grant(&env.session, "Viewer", JoinRole::App)
+        .await;
+    issued.unwrap().token
+}
+
+async fn connect_as(env: &Env, token: &str) -> MultiplexClient {
+    Client::connect_negotiated(&env.socket, token)
         .await
         .unwrap()
         .multiplex()
@@ -26,13 +39,17 @@ async fn connect(env: &Env) -> MultiplexClient {
         .clone()
 }
 
-async fn drive(client: &MultiplexClient, env: &Env, tab: &Tab, input: DriveInput) {
-    let op = Op::Drive {
+fn drive_op(env: &Env, tab: &Tab, input: DriveInput) -> Op {
+    Op::Drive {
         session: env.session.clone(),
         tab: tab.0.clone(),
         input,
         popups: false,
-    };
+    }
+}
+
+async fn drive(client: &MultiplexClient, env: &Env, tab: &Tab, input: DriveInput) {
+    let op = drive_op(env, tab, input);
     client.request(op).await.unwrap().result.unwrap();
 }
 
@@ -68,6 +85,12 @@ async fn drives(env: &Env, client: &MultiplexClient, tab: &Tab) -> bool {
         clast_browser_sdk::MultiplexReply::Reply(Reply::WatchedDialog { driving, .. }) => driving,
         other => panic!("a watched dialog answered {other:?}"),
     }
+}
+
+/// Sends the call and checks that it gets no answer.
+async fn still_waits<T>(call: impl Future<Output = T>) {
+    let answered = tokio::time::timeout(Duration::from_millis(100), call).await;
+    assert!(answered.is_err(), "the page hangs");
 }
 
 async fn agent_is_refused(env: &Env, tab: &Tab) {
@@ -196,4 +219,94 @@ async fn hanging_up_hands_back_the_hanging_tab_and_the_one_after_it() {
     }
     back.sort();
     assert_eq!(back, [env.tab.0.clone(), other.0.clone()]);
+}
+
+/// An app's hang-up hands back all its tabs at once: one whose page still
+/// hangs waits for its own cleanup.
+#[tokio::test]
+async fn hanging_up_leaves_a_button_down_in_no_tab_an_agent_gets() {
+    let (env, other) = start_hanging().await;
+    let token = app_token(&env).await;
+    let mut events = env.events().await;
+    {
+        let client = connect_as(&env, &token).await;
+        let mut hanging = pin!(drive(&client, &env, &env.tab, down(1.0, 2.0)));
+        tokio::select! {
+            () = &mut hanging => panic!("the page hangs"),
+            event = lease_event(&mut events) => assert_eq!(event, taken(&env.tab)),
+        }
+        take_at_once(&client, &env, &other).await;
+        assert_eq!(lease_event(&mut events).await, taken(&other));
+    }
+    let back = lease_event(&mut events).await;
+    assert!(matches!(&back, Event::HandedBack { tab, .. } if *tab == other.0));
+    let early = tokio::time::timeout(Duration::from_millis(200), lease_event(&mut events)).await;
+    assert!(
+        early.is_err(),
+        "handed back while the page hangs: {early:?}"
+    );
+
+    awake(&env);
+    let back = lease_event(&mut events).await;
+    assert!(matches!(&back, Event::HandedBack { tab, .. } if *tab == env.tab.0));
+    assert_eq!(env.lines("drive_up"), ["drive_up t1 -1,-1 0"]);
+}
+
+#[tokio::test]
+async fn an_app_is_refused_while_another_waits_for_the_agent_to_take_its_tab() {
+    let env = start().await;
+    let other = second_tab(&env).await;
+    let token = app_token(&env).await;
+    let (mut presser, mut agent) = (env.agent().await, env.agent().await);
+    let stall = "http://fixture.test/stall";
+    agent.navigate(&env.tab, stall).await.unwrap();
+    let (first, second) = (
+        connect_as(&env, &token).await,
+        connect_as(&env, &token).await,
+    );
+    let mut pressing = pin!(presser.key_down(&env.tab, "a"));
+    let mut taking = pin!(drive(&first, &env, &env.tab, click(1.0, 2.0)));
+    still_waits(&mut pressing).await;
+    still_waits(&mut taking).await;
+
+    let refused = second.request(drive_op(&env, &other, click(3.0, 4.0)));
+    let refused = refused.await.unwrap().result.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Busy));
+
+    agent
+        .navigate(&env.tab, "http://fixture.test/a")
+        .await
+        .unwrap();
+    let (pressed, ()) = tokio::join!(pressing, taking);
+    pressed.unwrap();
+    assert_eq!(env.lines("drive_"), ["drive_click t1 1,2 1"]);
+}
+
+/// The take of the first tab still waits for the agent's call in its page.
+#[tokio::test]
+async fn an_agents_call_that_hangs_keeps_no_other_tab_from_the_person() {
+    let env = start().await;
+    let other = second_tab(&env).await;
+    let mut events = env.events().await;
+    let (mut presser, mut agent) = (env.agent().await, env.agent().await);
+    let stall = "http://fixture.test/stall";
+    agent.navigate(&env.tab, stall).await.unwrap();
+    let person = connect(&env).await;
+    let mut pressing = pin!(presser.key_down(&env.tab, "a"));
+    let mut taking = pin!(drive(&person, &env, &env.tab, click(1.0, 2.0)));
+    still_waits(&mut pressing).await;
+    still_waits(&mut taking).await;
+    take_at_once(&person, &env, &other).await;
+    assert_eq!(lease_event(&mut events).await, taken(&other));
+
+    agent
+        .navigate(&env.tab, "http://fixture.test/a")
+        .await
+        .unwrap();
+    let (pressed, ()) = tokio::join!(pressing, taking);
+    pressed.unwrap();
+    for event in [taken(&env.tab), handed_back(&env.tab)] {
+        assert_eq!(lease_event(&mut events).await, event);
+    }
+    assert!(drives(&env, &person, &other).await);
 }

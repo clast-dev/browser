@@ -320,7 +320,7 @@ pub struct Service {
     /// Held while one drive replaces another, so two never both do. It waits
     /// for a page at most [`HAND_BACK_WAIT`]: one that hangs would otherwise
     /// keep every tab from the person.
-    taking: tokio::sync::Mutex<()>,
+    replacing: tokio::sync::Mutex<()>,
     /// What the calls that drive a tab share, while one of them needs it.
     driven_tabs: std::sync::Mutex<HashMap<TabKey, std::sync::Weak<DrivenTab>>>,
     /// What an undo could not close, per tab, until it can: drained before
@@ -395,6 +395,9 @@ struct Driven {
 struct Drive {
     driven: Driven,
     tab: Arc<DrivenTab>,
+    /// Alive while the first input still takes the tab, which can wait for an
+    /// agent's call: the connection has no lease yet.
+    taking: std::sync::Weak<()>,
 }
 
 #[derive(Default)]
@@ -749,9 +752,10 @@ struct WorkspaceEntry<C> {
     /// Tabs where a connection holds keys down.
     holds: holds::Holds,
     /// Held by a `select_tab` from its lease and picker checks until the
-    /// host answers, and taken by a takeover or pick start before the
-    /// lease or picker begins: no selection switches the window after the
-    /// person took control.
+    /// host answers, and taken by a takeover or pick start as the lease or
+    /// picker begins: no selection switches the window after the person took
+    /// control. Taken after a tab's gate, whose wait for a page that hangs
+    /// would otherwise keep the session's other tabs from the person.
     selecting: Arc<tokio::sync::Mutex<()>>,
     /// Set for a workspace whose tabs live in a host app (#676): it has no
     /// context in the browser, and its tabs outlive any one host.
@@ -1265,7 +1269,7 @@ impl Service {
             stop: tokio::sync::Notify::new(),
             build: std::sync::Mutex::new(BUILD_ID.to_owned()),
             drive: tokio::sync::watch::Sender::new(None),
-            taking: Default::default(),
+            replacing: Default::default(),
             driven_tabs: Default::default(),
             stranded: Default::default(),
         });
@@ -5651,9 +5655,7 @@ impl Service {
                 // claims between them. A requester that goes away mid-start
                 // leaves the tab armed in its name; its disconnect cancels
                 // the pick ([`Service::release_pickers`]), whatever the
-                // engine's start then did. A selection in flight finishes
-                // first; none starts until the picker is armed.
-                let _selecting = entry.selecting.lock().await;
+                // engine's start then did.
                 // A drag stops after its event in flight, unless a start
                 // that is refused below would be what stopped it: a second
                 // pick, or one a takeover that finished meanwhile refuses.
@@ -5676,7 +5678,11 @@ impl Service {
                     .map_err(fail)?;
                 let live = Some((ws, TabId(tab.clone())));
                 release_locked(entry, live, &client, holds::Only::Any).await;
+                // A selection in flight finishes first; none starts once the
+                // picker is armed.
+                let selecting = entry.selecting.lock().await;
                 let armed = entry.events.pickers.arm(conn, &client);
+                drop(selecting);
                 // Armed before it starts: a pick that ends at once sends
                 // its end event, which disarms, before this call returns.
                 if let Err(e) = ws.pick_start(&TabId(tab)).await {
@@ -6268,8 +6274,9 @@ impl Service {
                     return Err(fail(none));
                 }
             }
+            let taking = Arc::new(());
             {
-                let _taking = self.taking.lock().await;
+                let _replacing = self.replacing.lock().await;
                 // Another connection may have taken a tab since.
                 self.check_other_driver(conn, access).await?;
                 let earlier = self.drive.borrow().clone();
@@ -6284,6 +6291,7 @@ impl Service {
                 self.drive.send_replace(Some(Arc::new(Drive {
                     driven: driven.clone(),
                     tab: state.clone(),
+                    taking: Arc::downgrade(&taking),
                 })));
             }
             if let Err(e) = take_tab(entry, ws, epoch, conn, tab.clone(), access).await {
@@ -6478,12 +6486,17 @@ impl Service {
         let (Access::App(_), Some(other)) = (access, other) else {
             return Ok(());
         };
-        let other = &other.driven;
+        if other.driven.conn == conn {
+            return Ok(());
+        }
         // A closed or handed-back tab leaves its record behind.
-        if other.conn != conn
-            && let Ok(entry) = self.find_session(&other.session).await
-            && entry.leases.holder(&other.tab) == Some(other.conn)
-        {
+        let taking = other.taking.strong_count() > 0;
+        let other = &other.driven;
+        let live = match self.find_session(&other.session).await {
+            Ok(entry) => entry.leases.holder(&other.tab) == Some(other.conn),
+            Err(_) => false,
+        };
+        if taking || live {
             return Err(err(ErrorCode::Busy, "another connection is driving a tab"));
         }
         Ok(())
@@ -6660,16 +6673,35 @@ impl Service {
             let binding = entry.binding.lock().await;
             (binding.context.clone(), binding.epoch)
         };
+        let Some(service) = self.me.upgrade() else {
+            return;
+        };
         // All at once: one tab busy with a long call must not keep the
         // others taken.
         let handed = tabs.into_iter().map(|client| {
             let (entry, context) = (entry.clone(), context.clone());
+            let service = service.clone();
             tokio::spawn(async move {
+                // After the hand back of a drive that another replaced, which
+                // can still be cleaning up.
+                let state = service.driven_tab(&entry.id, &client);
+                let _input = state.input.lock().await;
+                if entry.leases.holder(&client) != Some(conn) {
+                    return;
+                }
                 // A tab of an earlier browser has no refs left to forget.
                 let live = context
                     .as_ref()
                     .zip(engine_tab(&client, epoch))
                     .map(|((_, ws), id)| (ws, TabId(id)));
+                if let Some((ws, id)) = &live {
+                    let driven = Driven {
+                        session: entry.id.clone(),
+                        tab: client.clone(),
+                        conn,
+                    };
+                    service.settle_driven(&driven, &state, ws, id).await;
+                }
                 // Never fails for a disconnected holder.
                 let _ = hand_back(&entry, live, client, true, None).await;
             })
@@ -9629,9 +9661,6 @@ async fn take_tab<C: Context>(
     // The person's lease starts after the agent's keys are up, and no key
     // press claims before it: the gate is held from the release to the
     // lease.
-    // A selection in flight finishes first; none starts until the lease is
-    // in place.
-    let _selecting = entry.selecting.lock().await;
     // A drag stops after its event in flight instead of holding the gate
     // for the rest of its path. A lease holder's own drag runs on: retaking
     // is a no-op, another's is refused.
@@ -9670,6 +9699,9 @@ async fn take_tab<C: Context>(
     let taken = Event::TakenOver {
         tab: client.clone(),
     };
+    // A selection in flight finishes first; none starts once the lease is in
+    // place.
+    let selecting = entry.selecting.lock().await;
     entry.leases.take(conn, &client, || {
         if let Access::App(grant) = access {
             entry
@@ -9679,6 +9711,7 @@ async fn take_tab<C: Context>(
         }
         entry.events.send(taken);
     })?;
+    drop(selecting);
     // Held from here on, so no freeze pass freezes it again.
     let _ = ws.wake(&raw).await;
     let events = &entry.events;
