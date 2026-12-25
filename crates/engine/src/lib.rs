@@ -1781,10 +1781,9 @@ pub trait Context: Send + Sync + 'static {
     }
 
     /// [`Context::snapshot`], or [`Context::snapshot_root`] with a `root`, and
-    /// the passwords shorter than [`hidden::MIN_COPIED`] that the engine hid
-    /// inside any text of it, as a field of the page showed them. Empty for an
-    /// engine that does not.
-    fn snapshot_and_short(
+    /// the passwords that the engine hid inside any text of it. A later one can
+    /// hide others. Empty for an engine that does not say.
+    fn snapshot_and_hidden(
         &self,
         tab: &TabId,
         root: Option<&str>,

@@ -107,7 +107,9 @@ pub(crate) fn check(
 /// or, for a press step (its second), when the chord is refused with the
 /// keys this connection holds.
 pub(crate) type Held<'a> = dyn Fn(bool, Option<&Chord>) -> Result<(), ErrorBody> + Sync + 'a;
-type ObserveSnapshot<'a> = dyn Fn(&clast_browser_engine::PageSnapshot, &[String]) + Sync + 'a;
+/// Takes a snapshot, the passwords the engine hid in it, and whether it shows
+/// what the step looked for.
+type ObserveSnapshot<'a> = dyn Fn(&clast_browser_engine::PageSnapshot, &[String], bool) + Sync + 'a;
 /// For a session that shows revealed passwords: takes the text of a condition
 /// that only its own snapshot shows, which the journal must hide.
 type ObserveRevealed<'a> = dyn Fn(&str) + Sync + 'a;
@@ -428,16 +430,16 @@ impl<C: Context> Runner<'_, C> {
             Step::Extract { target } => {
                 self.needs(Capability::SnapshotRoot)?;
                 let r = self.element(&target).await?;
-                let (snap, short) = self
+                let (snap, hidden) = self
                     .ctx
-                    .snapshot_and_short(self.tab, Some(&r))
+                    .snapshot_and_hidden(self.tab, Some(&r))
                     .await
                     .map_err(|e| crate::fail(e.before_input()))?;
                 // Now, as the tab can close before the workflow ends.
                 let passwords = self.ctx.typed_passwords(self.tab).await;
                 let passwords = passwords.map_err(crate::fail)?;
                 let known = self.known.as_ref();
-                let known = known.and_then(|r| r.over(&passwords, [&short[..]]));
+                let known = known.and_then(|r| r.over([&hidden[..]]));
                 let (frame, own) = crate::scope::own_text(&snap.text);
                 let mut url = frame.map_or(snap.url, str::to_owned);
                 secrets::hide_address(&passwords, known.as_deref(), &mut url);
@@ -727,9 +729,8 @@ impl<C: Context> Runner<'_, C> {
             Candidate::Css(css) => css.clone(),
             Candidate::Role { role, name } => {
                 self.needs(Capability::Snapshot)?;
-                let read = self.ctx.snapshot_and_short(self.tab, None).await;
-                let (snap, short) = read.map_err(crate::fail)?;
-                (self.observe_snapshot)(&snap, &short);
+                let read = self.ctx.snapshot_and_hidden(self.tab, None).await;
+                let (snap, hidden) = read.map_err(crate::fail)?;
                 // The page's own elements only: a saved step names no frame, and
                 // another site's could have a control that looks the same.
                 let mut named = crate::scope::refs(&snap.text)
@@ -737,7 +738,9 @@ impl<C: Context> Runner<'_, C> {
                         r.frame.is_none() && r.role == role && r.name.as_ref() == Some(name)
                     })
                     .map(|r| r.reference.to_owned());
-                return Ok(named.next().map(|first| (first, named.next().is_some())));
+                let found = named.next().map(|first| (first, named.next().is_some()));
+                (self.observe_snapshot)(&snap, &hidden, found.is_some());
+                return Ok(found);
             }
         };
         self.needs(Capability::Locate)?;
@@ -918,19 +921,21 @@ impl<C: Context> Runner<'_, C> {
                         return Ok(false);
                     }
                 }
-                let read = self.ctx.snapshot_and_short(self.tab, None).await;
-                if let Ok((snap, short)) = &read {
-                    (self.observe_snapshot)(snap, short);
-                }
+                let read = self.ctx.snapshot_and_hidden(self.tab, None).await;
+                let read = read.map(|(snap, hidden)| {
+                    let found = found(&snap);
+                    (self.observe_snapshot)(&snap, &hidden, found);
+                    found
+                });
                 if let Some(observe) = self.observe_revealed {
                     // The session's own snapshot had it. This one only tells
                     // the journal whether it may keep the text.
-                    if !read.is_ok_and(|(snap, _)| found(&snap)) {
+                    if !read.unwrap_or_default() {
                         observe(text);
                     }
                     return Ok(true);
                 }
-                Ok(found(&read.map_err(crate::fail)?.0))
+                read.map_err(crate::fail)
             }
             Condition::Url(part) => {
                 let info = self.ctx.tab_info(self.tab).await.map_err(crate::fail)?;
@@ -1205,7 +1210,7 @@ mod tests {
             "t1",
             steps,
             &BTreeMap::new(),
-            &|_, _| {},
+            &|_, _, _| {},
         )
         .await;
         let skipped: Vec<u32> = ran.skipped.iter().map(|(i, _)| *i).collect();
@@ -1253,7 +1258,7 @@ mod tests {
             "t1",
             steps,
             &none,
-            &|_, _| {},
+            &|_, _, _| {},
         );
         let (ran, ()) = tokio::join!(run, close);
         let Some((1, Failure::Error(e))) = &ran.failed else {
@@ -1296,7 +1301,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             true,
-            &|_, _| {},
+            &|_, _, _| {},
             false,
             None,
         )
@@ -1337,7 +1342,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             true,
-            &|_, _| {},
+            &|_, _, _| {},
             false,
             None,
         )

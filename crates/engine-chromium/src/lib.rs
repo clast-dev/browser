@@ -4395,7 +4395,7 @@ impl Shared {
     }
 
     /// The accessibility tree of the tab's page, or of the subtree of the
-    /// element behind `root`, and the short passwords it hides in any text.
+    /// element behind `root`, and the passwords it hides inside any text.
     async fn snapshot_at(
         self: &Arc<Self>,
         tab: &TabId,
@@ -4509,7 +4509,7 @@ impl Shared {
             text,
             revision,
         };
-        Ok((snapshot, values.short()))
+        Ok((snapshot, values.into_inside()))
     }
 
     /// AX details of draggables and the backend IDs of password fields to hide.
@@ -6781,7 +6781,7 @@ impl Context for ChromiumContext {
         Ok(self.snapshot_at(tab, root, true).await?.0)
     }
 
-    async fn snapshot_and_short(
+    async fn snapshot_and_hidden(
         &self,
         tab: &TabId,
         root: Option<&str>,
