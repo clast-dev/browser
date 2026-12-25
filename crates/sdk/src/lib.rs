@@ -1464,6 +1464,9 @@ impl Client {
     /// sizes are checked before any file is read whole.
     pub async fn upload_paths(&mut self, tab: &Tab, r: &str, paths: &[&Path]) -> Result<()> {
         let action = self.action.take();
+        // A refused file ends the call before a request clears what the last
+        // reply said, maybe of another tab.
+        (self.notice, self.identity, self.close_reason) = (None, None, None);
         let mut total = 0;
         for path in paths {
             let meta = tokio::fs::metadata(path).await;
