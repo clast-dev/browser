@@ -1139,6 +1139,7 @@ impl Context for FirefoxContext {
 
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
         let context = self.context(tab)?;
+        let until = Instant::now() + CALL;
         let (title, url, revision) = loop {
             let before = self.page(&context, |p| p.revision)?;
             let title = from_page_json(
@@ -1151,6 +1152,9 @@ impl Context for FirefoxContext {
             // Otherwise it can be the title of the document before.
             if revision == before {
                 break (title, url, revision);
+            }
+            if Instant::now() >= until {
+                return Err(EngineError::Timeout("the page keeps being replaced".into()));
             }
         };
         // This engine has no back or forward (no History capability), and a

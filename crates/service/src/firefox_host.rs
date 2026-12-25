@@ -485,7 +485,7 @@ impl Session {
         let closes = matches!(call.call, HostOp::CloseTab);
         let _closing = closes.then(|| Closing::new(self, &call.tab));
         let dialogs = self.tab(&call.tab, |tab| tab.dialogs).unwrap_or_default();
-        let result = match tokio::time::timeout_at(deadline, self.run(&call)).await {
+        let mut result = match tokio::time::timeout_at(deadline, self.run(&call)).await {
             Ok(result) => result,
             Err(_) => Err(EngineError::Timeout(format!(
                 "Firefox did not finish within the call's {} ms",
@@ -525,6 +525,10 @@ impl Session {
         // first answer it gets, which has to be the close's.
         if !holds_its_tab(&call.call) && matches!(result, Err(EngineError::UnknownTab(_))) {
             while lock(&self.tabs).closing.contains(&call.tab) {
+                if tokio::time::Instant::now() >= deadline {
+                    result = Err(EngineError::Timeout("the tab is still closing".into()));
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
