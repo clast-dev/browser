@@ -578,6 +578,12 @@ async fn a_hung_tab_holds_up_no_other_tab_in_firefox() {
     let page = ws.snapshot(&fine).await.unwrap().content.text;
     ws.click(&fine, &ref_of(&page, "button")).await.unwrap();
     let page = ws.snapshot(&fine).await.unwrap().content.text;
+    // The hung page is in front, and never says that it no longer is.
+    let third = ws
+        .open_tab(Some(&format!("{other}/counter.html")))
+        .await
+        .unwrap();
+    ws.close_tab(&third).await.unwrap();
     let took = asked.elapsed();
     assert!(page.contains("Count: 1"), "{page}");
     assert!(

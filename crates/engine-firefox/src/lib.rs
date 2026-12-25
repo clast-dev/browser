@@ -1102,7 +1102,12 @@ fn chord_actions(chord: &Chord) -> Vec<Value> {
 
 impl Context for FirefoxContext {
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
-        let params = json!({ "type": "tab", "userContext": self.user_context });
+        // One created in front waits for the page there now, which can hang.
+        let params = json!({
+            "type": "tab",
+            "userContext": self.user_context,
+            "background": true,
+        });
         let created = self
             .bidi
             .call("browsingContext.create", params, CALL)
@@ -1111,6 +1116,7 @@ impl Context for FirefoxContext {
             .as_str()
             .ok_or_else(|| engine("browsingContext.create gave no context"))?
             .to_owned();
+        self.front(&context).await?;
         lock(&self.tabs).0.insert(
             context.clone(),
             Page {
