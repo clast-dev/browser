@@ -239,8 +239,8 @@ pub fn working_project() -> Option<String> {
 pub enum Error {
     #[error("socket: {0}")]
     Io(#[from] std::io::Error),
-    /// This process cannot upload a local file: it is missing, unreadable,
-    /// not a regular file or too large. Nothing was sent, and the connection
+    /// This process cannot use a local file, such as one to upload that is
+    /// missing, unreadable, not a regular file or too large. The connection
     /// still works.
     #[error("{}: {source}", .path.display())]
     File {
@@ -252,7 +252,8 @@ pub enum Error {
     /// The service refused the connection (bad token, version).
     #[error("rejected: {0:?}")]
     Rejected(ErrorBody),
-    /// The service ran the request and it failed.
+    /// The service ran the request and it failed, or this client refused it
+    /// with the same code before it sent anything.
     #[error("{:?}: {}", .0.code, .0.message)]
     Service(ErrorBody),
     /// The call ran and opened a modal dialog, so it did not wait for it to
@@ -369,13 +370,18 @@ fn refused_file(path: &Path, why: &str) -> Error {
 fn check_upload_size(files: usize, total: u64) -> Result<()> {
     if files == 0 || files > MAX_UPLOAD_FILES {
         let e = format!("an upload sets 1 to {MAX_UPLOAD_FILES} files, not {files}");
-        return Err(Error::Protocol(e));
+        return Err(bad_request(e));
     }
     if total > MAX_UPLOAD_STAGED {
         let e = format!("the files have {total} bytes; at most {MAX_UPLOAD_STAGED} at once");
-        return Err(Error::Protocol(e));
+        return Err(bad_request(e));
     }
     Ok(())
+}
+
+fn bad_request(message: String) -> Error {
+    let code = ErrorCode::BadRequest;
+    Error::Service(ErrorBody { code, message })
 }
 
 /// The type of a file named `name`, by its extension; empty when unknown.
@@ -1389,6 +1395,7 @@ impl Client {
         // The action id is the commit's: staging is no change, and a call
         // that fails before the commit must not leave it to the next one.
         let action = self.action.take();
+        self.forget_reply();
         let total: u64 = files.iter().map(|f| f.bytes.len() as u64).sum();
         check_upload_size(files.len(), total)?;
         let mut uploads = Vec::with_capacity(files.len());
@@ -1411,6 +1418,12 @@ impl Client {
             self.discard(uploads).await;
         }
         committed
+    }
+
+    /// For a call that can end before its first request, which would clear what
+    /// the last reply said, maybe of another tab.
+    fn forget_reply(&mut self) {
+        (self.notice, self.identity, self.close_reason) = (None, None, None);
     }
 
     /// Best-effort `upload_discard` that keeps the notice, identity and
@@ -1464,9 +1477,8 @@ impl Client {
     /// sizes are checked before any file is read whole.
     pub async fn upload_paths(&mut self, tab: &Tab, r: &str, paths: &[&Path]) -> Result<()> {
         let action = self.action.take();
-        // A refused file ends the call before a request clears what the last
-        // reply said, maybe of another tab.
-        (self.notice, self.identity, self.close_reason) = (None, None, None);
+        self.forget_reply();
+        check_upload_size(paths.len(), 0)?;
         let mut total = 0;
         for path in paths {
             let meta = tokio::fs::metadata(path).await;

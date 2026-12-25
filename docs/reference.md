@@ -1634,7 +1634,7 @@ uses them up. `upload_discard` frees staged files early; the SDK sends it
 when staging or a commit fails, so a failed call never holds the room.
 A workspace also stages at most 64 uploads at once, empty ones included.
 The SDK checks the count (at most 32 per commit) and the total size before
-it reads or sends anything, and reads only regular files, never past
+it reads or sends anything (`bad_request`), and reads only regular files, never past
 50 MB. A file it cannot upload fails with the file's path and the reason
 (`Error::File` in the SDK, `file: …` from MCP), and nothing is sent.
 On Chromium and hosted WebKit the bytes go to an isolated world of

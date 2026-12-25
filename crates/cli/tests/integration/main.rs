@@ -12,6 +12,7 @@ mod config;
 mod control_characters;
 mod fill_login;
 mod join;
+mod local_files;
 mod notes_watch;
 mod one_binary;
 mod receipts;
