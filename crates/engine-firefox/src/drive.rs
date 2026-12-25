@@ -360,12 +360,22 @@ impl Drop for Disarm<'_> {
 struct Noted<'a> {
     tab: &'a FirefoxContext,
     context: &'a str,
+    /// Whether every document answered in time.
+    all: bool,
     done: bool,
 }
 
 impl Noted<'_> {
     async fn double_click(mut self) {
-        self.tab.each_document(self.context, DOUBLE_CLICK).await;
+        // One that is still busy is not waited for again.
+        let within = if self.all {
+            FRAME_WITHIN
+        } else {
+            Duration::ZERO
+        };
+        self.tab
+            .each_within(self.context, DOUBLE_CLICK, within)
+            .await;
         self.done = true;
     }
 }
@@ -574,9 +584,7 @@ impl FirefoxContext {
         match input {
             DriveInput::Down { at, count } => {
                 self.set_pressed(context, Some(*at));
-                if *count == 2 {
-                    self.note_press(context).await;
-                }
+                self.note_press(context, *count == 2).await;
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))
                     .await?;
@@ -609,10 +617,9 @@ impl FirefoxContext {
                 return self.taken(context, armed, released).await;
             }
             DriveInput::Click { at, count } => {
-                if *count == 2 {
-                    self.note_press(context).await;
-                }
-                let noted = self.note_click(context, *count == 2).await;
+                let second = *count == 2;
+                let press = self.note_press(context, second);
+                let (noted, ()) = tokio::join!(self.note_click(context, second), press);
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))
                     .await?;
@@ -906,15 +913,25 @@ impl FirefoxContext {
         }
     }
 
-    /// Has the documents of the tab remember the next press. A frame that is
-    /// busy does not hold the press back: it may be for another one.
-    async fn note_press(&self, context: &str) {
+    /// Runs `script` in the documents of the tab and waits up to `within` for
+    /// them; answers whether that was enough. A frame that is busy does not hold
+    /// the mouse back, which may be for another one: it runs `script` later, and
+    /// before an event for it, as Firefox first has it handle the move there.
+    async fn each_within(&self, context: &str, script: &str, within: Duration) -> bool {
         let documents = self.documents(context);
-        let noted = documents.iter().map(|document| {
-            let note = self.read::<Value>(document, NOTE_PRESS);
-            tokio::time::timeout(FRAME_WITHIN, note)
+        let run = documents.iter().map(|document| {
+            let ran = self.read::<Value>(document, script);
+            tokio::time::timeout(within, ran)
         });
-        join_all(noted).await;
+        join_all(run).await.iter().all(|ran| ran.is_ok())
+    }
+
+    /// Has the documents of the tab remember the next press, if it is the second
+    /// of a double-click.
+    async fn note_press(&self, context: &str, second: bool) {
+        if second {
+            self.each_within(context, NOTE_PRESS, FRAME_WITHIN).await;
+        }
     }
 
     /// Has the documents of the tab take the next click as the second of a
@@ -923,12 +940,13 @@ impl FirefoxContext {
         if !second {
             return None;
         }
-        let noted = Noted {
+        let mut noted = Noted {
             tab: self,
             context,
+            all: false,
             done: false,
         };
-        self.each_document(context, NOTE_CLICK).await;
+        noted.all = self.each_within(context, NOTE_CLICK, FRAME_WITHIN).await;
         Some(noted)
     }
 
