@@ -487,6 +487,42 @@ async fn navigate_until(
     tokio::join!(navigate, take).0.unwrap_err()
 }
 
+/// #772: a load waits for room before an unloaded tab gets its page back.
+#[tokio::test]
+async fn a_takeover_while_an_unloaded_tab_waits_keeps_it_unloaded() {
+    let (_chromium, context) = context().await;
+    let pages = serve().await;
+    context.set_max_loaded_tabs(Some(1)).unwrap();
+    let tab = context.open_tab(Some(&pages.at("/first"))).await.unwrap();
+    let _other = context.open_tab(None).await.unwrap();
+    let next = pages.at("/next");
+    for navigates in [true, false] {
+        // The person takes the tab once the call waits. A navigation asks
+        // before that too, a reload does not.
+        let asked = AtomicBool::new(!navigates);
+        let check = move || match asked.swap(true, Ordering::Relaxed) {
+            false => Ok(()),
+            true => Err(EngineError::UnderHumanControl("taken".into())),
+        };
+        let change = async {
+            match navigates {
+                true => context.navigate(&tab, &next).await,
+                false => context.reload(&tab).await,
+            }
+        };
+        let refused = checking_start(check, change).await.unwrap_err();
+        assert!(
+            matches!(refused, EngineError::UnderHumanControl(_)),
+            "{refused:?}"
+        );
+        assert_eq!(context.usage().await.unwrap().loaded_tabs, 0);
+    }
+    assert_eq!(
+        context.tab_info(&tab).await.unwrap().url,
+        pages.at("/first")
+    );
+}
+
 /// The wait for the page can outlast the agent's control of the tab.
 #[tokio::test]
 async fn a_takeover_while_a_busy_page_is_asked_keeps_it() {
