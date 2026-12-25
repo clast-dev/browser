@@ -23,15 +23,20 @@
 <iframe id="other" title="Other site"></iframe>
 <script>
 	// A frame of another site. Once the field holds a "!", its script runs for
-	// 10 seconds. The page around it stays free.
+	// 10 seconds. The page around it stays free, and its title says when.
 	if (location.search === "?frame") {
 		document.body.textContent = "Frame";
 		addEventListener("message", () => {
+			parent.postMessage("Busy", "*");
 			const end = performance.now() + 10_000;
 			while (performance.now() < end);
 			document.body.textContent = "Frame is back";
+			parent.postMessage("Back", "*");
 		});
 	} else {
+		addEventListener("message", (event) => {
+			document.title = event.data;
+		});
 		const site = location.hostname === "localhost" ? "127.0.0.1" : "localhost";
 		other.src = `http://${site}:${location.port}${location.pathname}?frame`;
 		let sent = false;

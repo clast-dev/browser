@@ -592,7 +592,7 @@ async fn a_hung_tab_holds_up_no_other_tab_in_firefox() {
     assert_eq!(service.hosts().len(), 1, "the host is still attached");
 }
 
-/// Calls on two tabs run at once, and each tab gets its own keys, in order.
+/// Calls on two tabs can run at once, and each tab gets its own keys.
 #[tokio::test]
 async fn two_firefox_tabs_take_keys_at_once() {
     let (service, base) = (Service::start().await, fixtures().await);
@@ -684,15 +684,17 @@ async fn a_stuck_frame_holds_up_no_input_to_a_watched_firefox_tab() {
         let asked = Instant::now();
         person.browser().drive(session, &tab, paste).await.unwrap();
         took.push(asked.elapsed());
+        // As the frame said before it was stuck. It says "Back" after.
+        let title = agent.list_tabs().await.unwrap()[0].title.text.clone();
+        assert_eq!(title, "Busy", "the frame was not stuck: {took:?}");
     }
-    // Each waited for the frame before the fix.
+    // The input takes milliseconds. A loaded machine gets 3 seconds, a third
+    // of what the first one waited while a picture held it up.
     let slowest = *took.iter().max().unwrap();
     assert!(
         slowest < Duration::from_secs(3),
         "the stuck frame held them up: {took:?}"
     );
-    let all = stuck.elapsed();
-    assert!(all < Duration::from_secs(10), "too slow to tell: {all:?}");
 
     // The live view goes on once the frame answers.
     tokio::time::sleep(Duration::from_secs(11).saturating_sub(stuck.elapsed())).await;

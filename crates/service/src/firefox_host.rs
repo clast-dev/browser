@@ -308,6 +308,12 @@ struct Seen {
 struct Tab {
     page: TabId,
     seen: Option<Seen>,
+    /// How many reads of the page were started, and the last one that
+    /// answered with a title: an answer that comes after a newer one is old.
+    reads: u64,
+    titled: u64,
+    /// How many open dialogs the service was told of.
+    dialogs: u64,
     /// Reads discovery still owes it while it loads.
     refreshes: u8,
     told: Told,
@@ -458,6 +464,7 @@ impl Session {
         // is dropped, and the workspace with it.
         // The call and the state it publishes share one budget.
         let deadline = tokio::time::Instant::now() + budget(&call);
+        let dialogs = self.tab(&call.tab, |tab| tab.dialogs).unwrap_or_default();
         let result = match tokio::time::timeout_at(deadline, self.run(&call)).await {
             Ok(result) => result,
             Err(_) => Err(EngineError::Timeout(format!(
@@ -485,7 +492,8 @@ impl Session {
         // hears of one that is gone already too.
         if let Err(EngineError::DialogOpened(dialog)) = &result {
             let events = self.events.lock().await;
-            if self.tab(&call.tab, |tab| tab.told.dialog.is_none()) == Some(true) {
+            let untold = |tab: &mut Tab| tab.told.dialog.is_none() && tab.dialogs == dialogs;
+            if self.tab(&call.tab, untold) == Some(true) {
                 let dialog = host_dialog(dialog.clone());
                 for event in [HostEvent::DialogOpened { dialog }, HostEvent::DialogClosed] {
                     events.event(&call.tab, event).await?;
@@ -533,6 +541,9 @@ impl Session {
                 let tab = Tab {
                     page: page.clone(),
                     seen: None,
+                    reads: 0,
+                    titled: 0,
+                    dialogs: 0,
                     refreshes: 0,
                     told: Told::default(),
                 };
@@ -770,6 +781,9 @@ impl Session {
         let tab = Tab {
             page,
             seen: None,
+            reads: 0,
+            titled: 0,
+            dialogs: 0,
             refreshes: REFRESHES,
             told: Told::default(),
         };
@@ -868,7 +882,10 @@ impl Session {
         let events = self.events.lock().await;
         self.publish_closed_dialog(&events, tab).await?;
         drop(events);
-        let Some(page) = self.page(tab) else {
+        let Some((page, turn)) = self.tab(tab, |open| {
+            open.reads += 1;
+            (open.page.clone(), open.reads)
+        }) else {
             return Ok(None);
         };
         // Only the read is bounded: an event cut off mid-write would break
@@ -877,7 +894,7 @@ impl Session {
         let events = self.events.lock().await;
         self.publish_closed_dialog(&events, tab).await?;
         let read = read.unwrap_or_else(|_| Err(EngineError::Timeout("the title".into())));
-        let revision = self.publish_page(&events, tab, read).await?;
+        let revision = self.publish_page(&events, tab, turn, read).await?;
         let Some(status) = self.status(tab) else {
             return Ok(revision);
         };
@@ -911,7 +928,10 @@ impl Session {
             events
                 .event(tab, HostEvent::DialogOpened { dialog })
                 .await?;
-            self.tab(tab, |open| open.told.dialog = Some(id));
+            self.tab(tab, |open| {
+                open.told.dialog = Some(id);
+                open.dialogs += 1;
+            });
         }
         Ok(revision)
     }
@@ -947,6 +967,7 @@ impl Session {
         &self,
         events: &HostSender,
         tab: &str,
+        turn: u64,
         read: Result<TabInfo, EngineError>,
     ) -> clast_browser_sdk::Result<Option<u64>> {
         let Some(page) = self.page(tab) else {
@@ -961,8 +982,18 @@ impl Session {
         let told = told.flatten();
         // Without an answer, or with one of the document before, the title
         // waits for a later read; a new document is told all the same.
-        let title = read.ok().filter(|info| info.revision == status.revision);
-        let title = title.map(|info| info.title);
+        let title = read
+            .ok()
+            .filter(|info| info.revision == status.revision)
+            .filter(|_| {
+                let newest = |open: &mut Tab| {
+                    let newer = turn > open.titled;
+                    open.titled = open.titled.max(turn);
+                    newer
+                };
+                self.tab(tab, newest) == Some(true)
+            })
+            .map(|info| info.title);
         if title.is_none() {
             if told == Some(status.revision) {
                 return Ok(told);

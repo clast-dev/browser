@@ -90,8 +90,9 @@ person's [watch and takeover](#a-person-at-the-tab) and
   the answer. Unlike in Chromium, snapshots and screenshots still work
   meanwhile.
 - A workspace's tabs answer separately: a call on a page that never answers
-  ends with `timeout` and holds up no other tab. The calls of one tab run in
-  the order they came, one at a time. Only a screenshot of the viewport, which
+  ends with `timeout` and holds up no tab of another site. Pages of one site
+  can share a process, and then hang together. The calls of one tab run in the
+  order they came, one at a time. Only a screenshot of the viewport, which
   the live view takes too, does not hold up the calls after it: it waits for
   every frame, and a frame of another site can be busy while the page around it
   takes input.

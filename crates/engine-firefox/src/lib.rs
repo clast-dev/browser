@@ -144,6 +144,8 @@ struct Page {
     /// The browsing context whose page opened this tab, for a popup.
     opener: Option<String>,
     picking: Option<pick::Picking>,
+    /// The id of the pick whose overlay is being installed.
+    starting_pick: Option<u64>,
     /// How the tab's picks ended, each with its id, until
     /// [`FirefoxContext::pick_ends`].
     pick_ends: Vec<(u64, TabEventKind)>,
