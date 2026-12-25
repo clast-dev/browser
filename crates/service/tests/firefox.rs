@@ -519,8 +519,12 @@ impl HangsWhenTold {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let (mut told, hangs) = (told.clone(), hangs.clone());
                 tokio::spawn(async move {
-                    let mut request = String::new();
-                    let _ = BufReader::new(&mut stream).read_line(&mut request).await;
+                    let mut lines = BufReader::new(&mut stream).lines();
+                    let request = lines.next_line().await.ok().flatten().unwrap_or_default();
+                    // Closing with headers unread would reset the connection.
+                    while let Ok(Some(line)) = lines.next_line().await
+                        && !line.is_empty()
+                    {}
                     let mut body = "";
                     match request.split_whitespace().nth(1) {
                         Some("/") => body = include_str!("hang-when-told.html"),
