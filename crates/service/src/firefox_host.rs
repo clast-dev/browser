@@ -411,8 +411,8 @@ struct Session {
     tabs: std::sync::Mutex<Tabs>,
     /// Woken when a call that closes a tab comes ([`Tabs::closing`]).
     closes: tokio::sync::Notify,
-    /// When a person last sent input. The popup it opened is announced once
-    /// Firefox tells of it, which must not hold up their next one.
+    /// When the last input for a person came. The popup it opened is announced
+    /// once Firefox tells of it, which must not hold up their next one.
     driven: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 

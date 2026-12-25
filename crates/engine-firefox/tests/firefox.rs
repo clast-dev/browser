@@ -1688,17 +1688,24 @@ async fn a_late_release_leaves_the_focus_in_the_next_tab() {
     let context = firefox.create_context().await.unwrap();
     let earlier = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
     let next = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
-    send(&context, &earlier, DriveInput::Down { at: AT, count: 1 }).await;
-    titles(&context, [&earlier, &next], ["true", "false"]).await;
-    send(&context, &next, CLICK).await;
-    let at = [-1.0, -1.0];
-    for input in [
-        DriveInput::Move { at, pressed: true },
-        DriveInput::Up { at, count: 0 },
-    ] {
-        context.undo(&earlier, &input).await.unwrap();
+    // From the person's window, and from the service.
+    for undo in [false, true] {
+        send(&context, &earlier, DriveInput::Down { at: AT, count: 1 }).await;
+        titles(&context, [&earlier, &next], ["true", "false"]).await;
+        send(&context, &next, CLICK).await;
+        let at = [-1.0, -1.0];
+        for input in [
+            DriveInput::Move { at, pressed: true },
+            DriveInput::Up { at, count: 0 },
+        ] {
+            let sent = match undo {
+                true => context.undo(&earlier, &input).await,
+                false => context.drive(&earlier, &input).await,
+            };
+            sent.unwrap();
+        }
+        titles(&context, [&earlier, &next], ["false", "true"]).await;
     }
-    titles(&context, [&earlier, &next], ["false", "true"]).await;
 }
 
 /// A touchpad scrolls by fractions of a pixel.

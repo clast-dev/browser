@@ -535,10 +535,20 @@ impl Pointer {
 }
 
 impl FirefoxContext {
-    /// Notes the tab of the person's newest input. A density is their display's.
+    /// Notes the tab of the person's newest input. One that only ends what they
+    /// began there can come late: a release outside the page or an empty
+    /// composition for the one shown. A density is their display's.
     pub(crate) fn person_in(&self, tab: &TabId, input: &DriveInput) -> Result<()> {
-        if !matches!(input, DriveInput::Scale(_)) {
-            *lock(&self.mouse.person_in) = Some(self.context(tab)?);
+        use DriveInput as D;
+        let context = self.context(tab)?;
+        let ends = match input {
+            D::Move { at, .. } | D::Up { at, .. } => at[0] < 0.0 || at[1] < 0.0,
+            D::Compose { text, .. } => text.is_empty() && self.composing(&context).is_some(),
+            D::Scale(_) => true,
+            _ => false,
+        };
+        if !ends {
+            *lock(&self.mouse.person_in) = Some(context);
         }
         Ok(())
     }
