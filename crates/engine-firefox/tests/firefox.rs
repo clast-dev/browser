@@ -1110,7 +1110,8 @@ async fn lets_go_quietly(context: &FirefoxContext, shop: &str) {
 /// A page and a frame of another site below 50 pixels, which tell each click.
 /// The first press in the page has the frame tell it `holds` and then be busy for
 /// five seconds. One in the frame moves it, and the drag that follows has it tell
-/// `stalls` and be busy for two. A key in the frame keeps it busy for one.
+/// `stalls` and be busy for two. A key in the frame has it tell `types` and be
+/// busy for three.
 async fn page_that_tells_clicks() -> String {
     let page = "<body style='margin:0'>alpha\
          <iframe style='position:absolute;left:0;top:50px;border:0'></iframe><script>\
@@ -1125,7 +1126,7 @@ async fn page_that_tells_clicks() -> String {
          const busy = (ms) => setTimeout(() => { for (const t = Date.now() + ms; Date.now() < t;); }, 50);\
          onmessage = () => { tell('holds'); busy(5000); };\
          onmousedown = () => tell('moves');\
-         onkeydown = () => busy(1000);\
+         onkeydown = () => { tell('types'); busy(3000); };\
          onmousemove = (event) => {\
              if (event.buttons) { onmousemove = null; tell('stalls'); busy(2000); }\
          };\
@@ -1164,19 +1165,25 @@ async fn let_go_while(
         pressed: true,
     };
     drive(DriveInput::Down { at: down, count: 1 }).await;
+    let mut told = "ready".to_owned();
     if cut {
-        drive(DriveInput::Key("a".parse().unwrap())).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let up = DriveInput::Up { at: next, count: 1 };
-        let up = context.drive_popups(tab, &up);
-        let up = tokio::time::timeout(Duration::from_millis(300), up).await;
-        assert!(up.is_err(), "{up:?}");
+        told += " types";
+        let cut_short = async {
+            title(context, tab, &told).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let up = DriveInput::Up { at: next, count: 1 };
+            let up = context.drive_popups(tab, &up);
+            let up = tokio::time::timeout(Duration::from_millis(300), up).await;
+            assert!(up.is_err(), "{up:?}");
+        };
+        // The key can be answered only once the frame is free again.
+        tokio::join!(drive(DriveInput::Key("a".parse().unwrap())), cut_short);
     }
     let mut began = std::time::Instant::now();
     if busy == "stalls" {
         drive(away.clone()).await;
     }
-    let told = format!("ready {busy}");
+    told = format!("{told} {busy}");
     title(context, tab, &told).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     if busy == "holds" {
