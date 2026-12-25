@@ -1259,6 +1259,37 @@ async fn an_agents_new_tab_leaves_the_person_in_theirs() {
     titles(&context, [&held, &new], [dragged, "none"]).await;
 }
 
+/// A hand back cancels what the person composed with an empty composition. One
+/// that comes late, also when the page got other input since, takes the focus
+/// from no tab they went on to. Without one to cancel it is the person's, who
+/// takes the tab.
+#[tokio::test]
+async fn a_late_cancel_leaves_the_person_in_the_tab_they_went_on_to() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let left = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let typed_in = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let compose = |text: &str| DriveInput::Compose {
+        text: text.into(),
+        selection: None,
+    };
+    for since in [None, Some(CLICK), Some(DriveInput::Paste("kana".into()))] {
+        send(&context, &left, CLICK).await;
+        send(&context, &left, compose("kana")).await;
+        if let Some(since) = since {
+            send(&context, &left, since).await;
+        }
+        send(&context, &typed_in, CLICK).await;
+        titles(&context, [&left, &typed_in], ["false", "true"]).await;
+        send(&context, &left, compose("")).await;
+        // Time for the focus to move.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        titles(&context, [&left, &typed_in], ["false", "true"]).await;
+    }
+    send(&context, &left, compose("")).await;
+    titles(&context, [&left, &typed_in], ["true", "false"]).await;
+}
+
 /// Controls of `keys-behind.html` with the key to press each with. The last one
 /// opens a popup, and gets no second one when the key comes up.
 const CONTROLS: [(&str, &str); 16] = [
