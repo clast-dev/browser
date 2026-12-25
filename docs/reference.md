@@ -2307,8 +2307,9 @@ answer to one that came without the network, from the cache, a service worker, a
   moments can look the same.
 
 When the page ends a worker, or leaves, before the script arrived, Chromium
-reports no answer. The script then reads `failed` as well, but stays `pending`
-until Chromium has cleaned up the worker, which can take until the page leaves.
+reports no answer. The script then reads `failed` as well, but only once Chromium
+has cleaned up the worker, which can take 20 seconds or more after the page left.
+Until then it is `pending`.
 One from a `blob:` or a `data:` URL whose worker ended in its first moments can
 stay `pending` for good, also if it ran.
 
