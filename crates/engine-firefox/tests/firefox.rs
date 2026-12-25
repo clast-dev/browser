@@ -1341,6 +1341,36 @@ async fn a_popup_has_full_size_and_leaves_the_focus_to_its_opener() {
     titles(&context, [&opener], ["2 true 1366"]).await;
 }
 
+/// #883: Firefox gives a popup the size its page asked for only some time after
+/// it told of the popup, which a host sizes at once.
+#[tokio::test]
+async fn a_popup_sized_at_once_keeps_the_full_size() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='popups.push(open(``, ``, `width=350,height=250`))'>\
+        Open</button><script>const popups = [];\
+        const size = w => `${w.innerWidth} ${w.outerHeight}`;\
+        setInterval(() => document.title = `${document.hasFocus()} ${popups.map(size)}`)</script>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    let host = async {
+        loop {
+            context.changed().await;
+            context.tab_ids();
+        }
+    };
+    let clicks = async {
+        for _ in 0..3 {
+            context.click(&opener, &button).await.unwrap();
+            // Longer than Firefox takes to apply the size the page asked for.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    tokio::select! { () = host => {}, () = clicks => {} }
+    titles(&context, [&opener], ["true 1366 768,1366 768,1366 768"]).await;
+}
+
 /// A popup that an agent's click opens leaves the focus where it was: in the
 /// tab a person types in.
 #[tokio::test]
@@ -1362,6 +1392,72 @@ async fn a_popup_takes_no_focus_from_a_third_tab() {
     // An input waits until the popup's window is settled.
     send(&context, &typed_in, DriveInput::Text("a".into())).await;
     titles(&context, [&typed_in], ["true"]).await;
+}
+
+/// Firefox sizes the first of several popups only once the last has loaded.
+#[tokio::test]
+async fn popups_of_three_tabs_at_once_all_get_the_full_size() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='popups.push(open(``, ``, `width=350,height=250`))'>\
+        Open</button><script>const popups = [];\
+        setInterval(() => document.title = popups.map(w => `${w.innerWidth} ${w.outerHeight}`))\
+        </script>";
+    let mut openers = Vec::new();
+    for _ in 0..3 {
+        let tab = context.open_tab(Some(page)).await.unwrap();
+        let button = context.snapshot(&tab).await.unwrap().text;
+        openers.push((ref_of(&button, "button"), tab));
+    }
+    let host = async {
+        loop {
+            context.changed().await;
+            context.tab_ids();
+        }
+    };
+    let clicks = async {
+        for _ in 0..4 {
+            let clicks = openers
+                .iter()
+                .map(|(button, tab)| context.click(tab, button));
+            for clicked in futures_util::future::join_all(clicks).await {
+                clicked.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    };
+    tokio::select! { () = host => {}, () = clicks => {} }
+    let full = "1366 768,1366 768,1366 768,1366 768";
+    let openers = [&openers[0].1, &openers[1].1, &openers[2].1];
+    titles(&context, openers, [full; 3]).await;
+}
+
+/// A tab that opens while a popup is settled comes to the front all the same.
+#[tokio::test]
+async fn a_tab_opened_beside_a_popup_gets_the_focus() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page =
+        "data:text/html,<button onclick='open(``, ``, `width=350,height=250`)'>Open</button>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    for wait in [0, 20, 40, 60, 80, 100] {
+        let popup = async {
+            context.click(&opener, &button).await.unwrap();
+            context.changed().await;
+            context.tab_ids();
+        };
+        let new = async {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            context.open_tab(Some(FOCUS_PAGE)).await.unwrap()
+        };
+        let ((), new) = tokio::join!(popup, new);
+        // Until the popup is settled.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let title = context.tab_info(&new).await.unwrap().title;
+        assert_eq!(title, "true", "opened {wait} ms after the click");
+    }
 }
 
 /// The tab an agent opens takes neither the focus nor a drag from the one a

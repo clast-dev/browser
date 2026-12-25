@@ -41,7 +41,11 @@ const ARMED_WITHIN: Duration = Duration::from_secs(2);
 /// a call 30 seconds, which leaves time to send a release.
 const MOUSE_ARMED_WITHIN: Duration = Duration::from_secs(20);
 /// How long Firefox gets to bring a window to the front or to change its size.
-pub(crate) const FRONT_WITHIN: Duration = Duration::from_secs(1);
+const FRONT_WITHIN: Duration = Duration::from_secs(1);
+/// How long Firefox gets to show the window of a popup it told of. An input
+/// waits for that, and a popup that takes longer can keep the size its page
+/// asked for.
+const SHOWN_WITHIN: Duration = Duration::from_secs(5);
 /// How long the mouse waits for the page to handle an event before it goes on
 /// in another tab. A page that hangs has the event by then, unless it began to
 /// hang in the milliseconds since it told its size ([`FirefoxContext::inside`]):
@@ -423,10 +427,44 @@ pub(crate) struct Mouse {
 }
 
 impl Mouse {
-    /// Gives the front back after a popup took it, between two events of the
-    /// mouse: to the tab that had it, or to `opener` when that one is gone.
-    pub(crate) async fn front_after_popup(&self, bidi: &Bidi, opener: Option<String>) {
+    /// Gives the window of the new `popup` the size of the others, between two
+    /// events of the mouse, and the front back to the tab that had it, or to
+    /// `opener` when that one is gone.
+    pub(crate) async fn settle_popup(&self, bidi: &Bidi, popup: &str, opener: Option<String>) {
         let _turn = self.turn.lock().await;
+        // Firefox tells of a popup before it gives its window the size the page
+        // asked for, which would undo ours. It shows the window right after
+        // that, and this waits until it is in front.
+        let shown = json!({ "context": popup });
+        let _ = bidi
+            .call("browsingContext.activate", shown, SHOWN_WITHIN)
+            .await;
+        // Of popups that open together, the earlier ones get theirs only once the
+        // last has loaded, so each one looks after all windows. A tab at rest has
+        // a minimized one.
+        let windows = bidi
+            .call("browser.getClientWindows", json!({}), FRONT_WITHIN)
+            .await
+            .unwrap_or_default();
+        let [width, height] = crate::WINDOW;
+        for window in windows["clientWindows"].as_array().into_iter().flatten() {
+            if window["state"] != "normal"
+                || (window["width"] == width && window["height"] == height)
+            {
+                continue;
+            }
+            let params = json!({
+                "clientWindow": window["clientWindow"],
+                "state": "normal",
+                "x": 0,
+                "y": 0,
+                "width": width,
+                "height": height,
+            });
+            let _ = bidi
+                .call("browser.setClientWindowState", params, FRONT_WITHIN)
+                .await;
+        }
         let had_it = lock(&self.front).clone();
         for context in had_it.into_iter().chain(opener) {
             if self.bring_to_front(bidi, &context).await.is_ok() {
@@ -445,8 +483,9 @@ impl Mouse {
             None => false,
         };
         if !kept {
-            // Nobody is in a tab, or theirs is gone.
-            *lock(&self.front) = Some(context.to_owned());
+            // Nobody is in a tab, or theirs is gone. A popup settled meanwhile
+            // gave the front to the tab before this one.
+            let _ = self.bring_to_front(bidi, context).await;
         }
     }
 

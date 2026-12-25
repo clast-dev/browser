@@ -90,8 +90,8 @@ pub const CAPABILITIES: &[Capability] = &[
 #[derive(Default)]
 /// The second map holds each frame, by its context.
 /// The third lists popups a page opened that no [`FirefoxContext`] has
-/// taken yet: (user context, top-level context). The fourth lists the windows of
-/// new popups, which are in front: (window, opener).
+/// taken yet: (user context, top-level context). The fourth lists new popups,
+/// whose windows are about to come to the front: (context, opener).
 struct Tabs(
     HashMap<String, Page>,
     HashMap<String, Frame>,
@@ -484,9 +484,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                 // `_blank` link). One the engine opens has no opener. A
                 // frame's popup is opened by the frame's tab.
                 let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
-                if let Some(window) = p["clientWindow"].as_str() {
-                    tabs.3.push((window.to_owned(), opener.clone()));
-                }
+                tabs.3.push((context.to_owned(), opener.clone()));
                 tabs.0.insert(
                     context.to_owned(),
                     Page {
@@ -923,20 +921,8 @@ impl FirefoxContext {
         Some(tokio::spawn(async move {
             let _settling = mouse.popups.lock().await;
             let new = std::mem::take(&mut lock(&tabs).3);
-            for (window, opener) in new {
-                let [width, height] = WINDOW;
-                let params = json!({
-                    "clientWindow": window,
-                    "state": "normal",
-                    "x": 0,
-                    "y": 0,
-                    "width": width,
-                    "height": height,
-                });
-                let _ = bidi
-                    .call("browser.setClientWindowState", params, drive::FRONT_WITHIN)
-                    .await;
-                mouse.front_after_popup(&bidi, opener).await;
+            for (popup, opener) in new {
+                mouse.settle_popup(&bidi, &popup, opener).await;
             }
         }))
     }
