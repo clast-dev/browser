@@ -90,7 +90,7 @@ person's [watch and takeover](#a-person-at-the-tab) and
   a rich text editor that never had the focus takes no keys, and Enter and Space
   press nothing in a frame of another site. The focus is free again once an
   agent clicks, types or presses a key in the person's tab, or that tab is
-  closed.
+  closed. A tab the agent opens takes it for a moment only.
 - Network events cover HTTP(S) pages. Firefox reports none for `file:` URLs.
 - Each context is a BiDi user context: its own cookies and storage.
 - A page's `alert`, `confirm`, `prompt` or leave question stays open until
