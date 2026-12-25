@@ -1,0 +1,22 @@
+# cargo-nextest runs each test in its own process and test binaries side by
+# side, where `cargo test` runs the binaries one after another. The check
+# script (scripts/check) uses it when it is installed.
+
+[profile.default]
+# Binaries with `harness = false` cannot list their tests; the check script
+# runs them with `cargo test`. Window programs are `test = false` and never
+# built here.
+default-filter = "not (binary(site_cookies) | binary(context_fixtures))"
+# Report tests that take long; nextest never stops them.
+slow-timeout = "60s"
+
+[test-groups]
+# `SLOTS` in crates/service/tests/firefox.rs allows two Firefox services per
+# process, because ten Firefox starts at once outran the service's wait. With
+# one process per test and every Firefox binary running side by side, this
+# keeps every live Firefox test to two at a time.
+firefox = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = "binary_id(clast-browser-service::firefox) | binary_id(clast-browser-engine-firefox::firefox) | binary_id(clast-browser-cli::firefox_mcp)"
+test-group = "firefox"

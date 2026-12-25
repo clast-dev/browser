@@ -260,15 +260,112 @@ fn run(repo: &Path, command: &[String]) -> std::io::Result<bool> {
         Command::new(&command[0])
     };
     child.args(&command[1..]).current_dir(repo);
-    // `cargo run` describes this package in the environment; a build started
-    // from here would see it and rebuild what reads it.
+    without_package_env(&mut child);
+    // Nextest runs every test in its own process, so each would build the
+    // daemon (`tests/support/build_daemon.rs`). Build it once, the way the
+    // tests do, and hand every test the path Cargo reports.
+    if command.starts_with(&["cargo".to_owned(), "nextest".to_owned()])
+        && std::env::var_os("CLAST_TEST_DAEMON_BIN").is_none()
+    {
+        match build_daemon(repo) {
+            Ok(daemon) => child.env("CLAST_TEST_DAEMON_BIN", daemon),
+            Err(e) => {
+                eprintln!("daemon build failed: {e}");
+                return Ok(false);
+            }
+        };
+    }
+    Ok(child.status()?.success())
+}
+
+/// `cargo run` describes this package in the environment; a build started
+/// from here would see it and rebuild what reads it (`ring` does).
+fn without_package_env(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy().into_owned();
         if name.starts_with("CARGO_PKG_") || name.starts_with("CARGO_MANIFEST_") {
-            child.env_remove(name);
+            command.env_remove(name);
         }
     }
-    Ok(child.status()?.success())
+}
+
+/// Builds `clast-browserd` as `tests/support/build_daemon.rs` does and
+/// returns the executable Cargo reports, wherever its configuration puts it.
+fn build_daemon(repo: &Path) -> std::io::Result<PathBuf> {
+    let mut cargo = Command::new("cargo");
+    cargo.current_dir(repo).args([
+        "build",
+        "--locked",
+        "-p",
+        "clast-browser-service",
+        "--bin",
+        "clast-browserd",
+        "--message-format=json-render-diagnostics",
+    ]);
+    without_package_env(&mut cargo);
+    let out = cargo.stderr(std::process::Stdio::inherit()).output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let path = stdout
+        .lines()
+        .filter(|line| line.contains("\"name\":\"clast-browserd\""))
+        .find_map(|line| json_string(line, "executable"));
+    match path {
+        Some(path) if out.status.success() => Ok(PathBuf::from(path)),
+        _ => Err(std::io::Error::other("cargo built no clast-browserd")),
+    }
+}
+
+/// Whether `cargo nextest` is installed and reads `default-filter`
+/// (`.config/nextest.toml`), which 0.9.77 introduced. Older ones would list
+/// the `harness = false` binaries and fail.
+fn nextest_usable() -> bool {
+    let Ok(out) = Command::new("cargo")
+        .args(["nextest", "--version"])
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && nextest_supported(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Whether `cargo nextest --version` output names 0.9.77 or later.
+fn nextest_supported(version: &str) -> bool {
+    let Some(number) = version.split_whitespace().nth(1) else {
+        return false;
+    };
+    let parts: Vec<u32> = number
+        .split(['.', '-'])
+        .take(3)
+        .map_while(|p| p.parse().ok())
+        .collect();
+    parts.len() == 3 && (parts[0], parts[1], parts[2]) >= (0, 9, 77)
+}
+
+/// The string value of `key` in one line of JSON. Enough for paths: it
+/// undoes `\\`, `\"`, `\t`, `\n`, `\r` and `\/`, but not `\u` escapes.
+fn json_string(line: &str, key: &str) -> Option<String> {
+    let rest = &line[line.find(&format!("\"{key}\":\""))? + key.len() + 4..];
+    let mut value = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(value),
+            '\\' => value.push(match chars.next()? {
+                't' => '\t',
+                'n' => '\n',
+                'r' => '\r',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+                }
+                c => c,
+            }),
+            c => value.push(c),
+        }
+    }
+    None
 }
 
 /// Runs what this host can and reports the rest. `manual` is what stays open
@@ -355,6 +452,7 @@ fn check_change(args: Args) -> Result<ExitCode, String> {
     let host = Host {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
+        nextest: nextest_usable(),
     };
     let mut unlisted = Vec::new();
     let (checks, app) = if let Some(mut names) = args.window {
@@ -638,6 +736,32 @@ mod tests {
         let found = repo(&inside).unwrap().canonicalize().unwrap();
         assert_eq!(found, other.canonicalize().unwrap());
         std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn nextest_versions_without_default_filter_are_not_used() {
+        assert!(nextest_supported(
+            "cargo-nextest 0.9.152 (26ebeda79 2026-11-13)\n"
+        ));
+        assert!(nextest_supported("cargo-nextest 0.9.77\n"));
+        assert!(nextest_supported("cargo-nextest 1.0.0-rc.1\n"));
+        assert!(!nextest_supported("cargo-nextest 0.9.76\n"));
+        assert!(!nextest_supported("garbage"));
+    }
+
+    #[test]
+    fn json_strings_undo_escapes() {
+        let line = r#"{"target":{"name":"clast-browserd"},"executable":"/a \"b\"/t\tab/C:\\x\\clast-browserd","fresh":true}"#;
+        assert_eq!(
+            json_string(line, "executable").as_deref(),
+            Some("/a \"b\"/t\tab/C:\\x\\clast-browserd")
+        );
+        assert_eq!(json_string(line, "missing"), None);
+        let control = r#"{"executable":"/f\fd\u001fe/clast-browserd"}"#;
+        assert_eq!(
+            json_string(control, "executable").as_deref(),
+            Some("/f\u{c}d\u{1f}e/clast-browserd")
+        );
     }
 
     #[test]
