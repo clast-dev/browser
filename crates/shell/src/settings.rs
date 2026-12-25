@@ -307,7 +307,8 @@ pub fn switch_values(key: Key) -> Option<(&'static str, &'static str)> {
 /// Whether the running service picks a file change up without a restart.
 /// The service reads `settings.toml` at start; the hosted view reads
 /// `view.cursor_ref_actions` for each ref action, the service
-/// `view.watch_fps` and `view.drive_fps` for each watch, and the shell
+/// `view.watch_fps` and `view.drive_fps` for each watch and
+/// `sessions.auto_allow_join` for each join, and the shell
 /// `search.engine` for each search, `view.agent_open` for each agent and
 /// `sessions.update_agents` at each start.
 pub fn applies_live(key: Key) -> bool {
@@ -318,6 +319,7 @@ pub fn applies_live(key: Key) -> bool {
             | Key::DriveFps
             | Key::AgentOpen
             | Key::UpdateAgents
+            | Key::AutoAllowJoin
             | Key::SearchEngine
             | Key::PersonalEngine
             | Key::AgentEngine

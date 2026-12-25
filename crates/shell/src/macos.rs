@@ -4584,6 +4584,7 @@ mod tests {
         clast_browser_sdk::Client,
     ) {
         let (runtime, service, endpoint) = start_test_service_with(dir, engine);
+        service.set_auto_allow_join(false);
         let owner = runtime.block_on(async {
             let profile = endpoint.attach_profile().await.unwrap();
             // A refusal never reads the store.

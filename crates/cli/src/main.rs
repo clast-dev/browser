@@ -1977,7 +1977,9 @@ async fn config(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> {
         let when = match settings::Key::from_name(key) {
             Some(settings::Key::CursorRefActions) => "the next hosted ref action",
             Some(settings::Key::WatchFps | settings::Key::DriveFps) => "the next watch",
-            Some(settings::Key::AgentOpen) => "the next agent that joins",
+            Some(settings::Key::AgentOpen | settings::Key::AutoAllowJoin) => {
+                "the next agent that joins"
+            }
             Some(settings::Key::UpdateAgents) => "the next app start",
             Some(settings::Key::AgentEngine) => "the next agent workspace",
             Some(settings::Key::PersonalEngine) => "the next personal tab",

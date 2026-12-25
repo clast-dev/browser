@@ -292,8 +292,9 @@ pub struct Service {
     share_code_ttl: std::sync::Mutex<Duration>,
     /// How long a "this time" grant sits unheld, and lasts at most.
     this_time: std::sync::Mutex<(Duration, Duration)>,
-    /// `sessions.auto_allow_join`: a join request is granted with no prompt.
-    auto_allow_join: std::sync::atomic::AtomicBool,
+    /// `sessions.auto_allow_join` from a flag or variable: a join request is
+    /// granted with no prompt. `None` reads the file for each request.
+    auto_allow_join: std::sync::Mutex<Option<bool>>,
     /// `sessions.keep_settled` in milliseconds as the settling pass last
     /// saw it; `u64::MAX` before one ran.
     keep_settled_ms: std::sync::atomic::AtomicU64,
@@ -1270,7 +1271,7 @@ impl Service {
             join_timeout: std::sync::Mutex::new(pairing::JOIN_TIMEOUT),
             share_code_ttl: std::sync::Mutex::new(pairing::SHARE_CODE_TTL),
             this_time: std::sync::Mutex::new((pairing::THIS_TIME_IDLE, pairing::THIS_TIME_MAX)),
-            auto_allow_join: pairing::auto_allow_join(&config.settings).into(),
+            auto_allow_join: pairing::fixed_auto_allow_join(&config.settings).into(),
             keep_settled_ms: u64::MAX.into(),
             next_grant: std::sync::atomic::AtomicU64::new(1),
             hold_timeout: std::sync::Mutex::new(holds::HOLD_TIMEOUT),
@@ -8292,11 +8293,15 @@ impl Service {
         }
     }
 
-    /// Whether a join request is granted with no prompt; starts from
-    /// `sessions.auto_allow_join`.
+    /// Whether a join request is granted with no prompt, whatever
+    /// `sessions.auto_allow_join` in the file says.
     pub fn set_auto_allow_join(&self, on: bool) {
-        self.auto_allow_join
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+        *lock(&self.auto_allow_join) = Some(on);
+    }
+
+    fn auto_allow_join(&self) -> bool {
+        let fixed = *lock(&self.auto_allow_join);
+        fixed.unwrap_or_else(|| pairing::auto_allow_join(&self.files_dir))
     }
 
     /// How long a "this time" join grant may sit with no connection
@@ -8981,9 +8986,7 @@ impl Service {
                 let w = all.into_iter().find(|w| w.id == workspace);
                 let w = w.ok_or_else(pairing::not_joinable)?;
                 let announce = |e| w.events.send(e);
-                let auto_allow = self
-                    .auto_allow_join
-                    .load(std::sync::atomic::Ordering::Relaxed);
+                let auto_allow = self.auto_allow_join();
                 if space.is_some_and(|s| s.pairing.always(&who)) {
                     w.pairing.check(&who)?;
                     let how = spaces::Admission::Always;
@@ -9010,6 +9013,7 @@ impl Service {
                     );
                     drop(grants);
                     self.forget_grants(&w, &replaced).await;
+                    self.end_this_time(w.clone(), grant.clone());
                     return Ok(Reply::Joined {
                         workspace,
                         grant,
@@ -9017,7 +9021,7 @@ impl Service {
                     });
                 }
                 drop(grants);
-                if own_space && auto_allow && !w.pairing.is_profile() {
+                if own_space && auto_allow {
                     let how = spaces::Admission::Auto;
                     if let Some(joined) = self.join_space(&w, who.clone(), how).await? {
                         return Ok(joined);

@@ -845,7 +845,7 @@ pub(crate) fn run() {
         return;
     }
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
+    let (daemon, endpoint) = runtime.block_on(crate::daemon::start_asking());
     gpui_platform::application()
         .with_assets(clast_browser_shell::ShellAssets)
         .run(move |cx| {

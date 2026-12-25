@@ -491,7 +491,7 @@ async fn two_windows_share_a_profile_that_outlives_other_workspaces(
     a_profile_window_answers_site_sign_in_requests(cx, runtime, &endpoint, &reopened).await;
 }
 
-/// #105: this service auto-allows joins, yet a window on the profile asks,
+/// #105: with `sessions.auto_allow_join` off, a window on the profile asks,
 /// and its prompt names the agent and the project it reported.
 async fn a_profile_window_asks_before_an_agent_joins(
     cx: &mut AsyncApp,
@@ -706,7 +706,7 @@ pub(crate) fn run() {
         return;
     }
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
+    let (daemon, endpoint) = runtime.block_on(crate::daemon::start_asking());
     let base = runtime.block_on(cookie_server());
     gpui_platform::application()
         .with_assets(clast_browser_shell::ShellAssets)

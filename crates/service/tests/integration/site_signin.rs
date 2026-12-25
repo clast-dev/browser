@@ -30,6 +30,8 @@ async fn start() -> Env {
     let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
     let jars = FakeJars::default();
     let (service, owner) = Service::new(CookieEngine(jars.clone()), dir.path().join("files"));
+    // The person answers the join prompt here.
+    service.set_auto_allow_join(false);
     tokio::spawn(service.clone().serve(listener));
     Env {
         socket,

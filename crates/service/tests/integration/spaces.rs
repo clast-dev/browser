@@ -500,17 +500,12 @@ async fn the_person_can_choose_the_space_for_a_project() {
     assert_eq!(code(other.await.unwrap()), ErrorCode::JoinDenied);
 }
 
-/// `sessions.auto_allow_join` covers a space outside the person's profile
-/// only, as it does a join.
+/// `sessions.auto_allow_join` covers a space from every window, as it does a
+/// join (#402), also one the person once let an agent into.
 #[tokio::test]
-async fn a_space_needs_the_same_approval_as_the_window() {
+async fn auto_allow_opens_a_space_from_every_window() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = start(dir.path()).await;
-    daemon.service.set_auto_allow_join(true);
-    let plain = daemon.window(false).await;
-    let joined = daemon.ask(&plain, "/a", true).await.unwrap().unwrap();
-    assert_eq!(joined.workspace, daemon.space("/a").await.unwrap().id);
-
     let mut profile = daemon.window(true).await;
     let asked = daemon.ask(&profile, "/a", true);
     let (request, _) = profile.requested().await;
@@ -520,23 +515,17 @@ async fn a_space_needs_the_same_approval_as_the_window() {
         .answer_join(request, true)
         .await
         .unwrap();
-    assert_eq!(asked.await.unwrap().unwrap().workspace, joined.workspace);
+    let first = asked.await.unwrap().unwrap();
 
-    // From then on the space asks in every window, also in the next service.
-    drop((plain, profile, daemon));
+    // Also in the next service.
+    drop((profile, daemon));
     let daemon = start(dir.path()).await;
     daemon.service.set_auto_allow_join(true);
-    let mut plain = daemon.window(false).await;
-    let asked = daemon.ask(&plain, "/a", true);
-    let (request, _) = plain.requested().await;
-    plain
-        .host
-        .browser()
-        .answer_join(request, false)
-        .await
-        .unwrap();
-    assert_eq!(code(asked.await.unwrap()), ErrorCode::JoinDenied);
-    daemon.ask(&plain, "/b", true).await.unwrap().unwrap();
+    for profile in [true, false] {
+        let window = daemon.window(profile).await;
+        let joined = daemon.ask(&window, "/a", true).await.unwrap().unwrap();
+        assert_eq!(joined.workspace, first.workspace);
+    }
 }
 
 /// The project's next agent finds the same store and tabs after the first
@@ -900,12 +889,10 @@ async fn a_slow_removal_holds_up_no_session_end() {
     .await;
 }
 
-/// While the state directory cannot be written, a space the person approved
-/// from their profile lets nobody in, since the next service would not know
-/// to ask; and a deleted one keeps its store until the delete is written,
-/// also when it was the last space.
+/// While the state directory cannot be written, a deleted space keeps its
+/// store until the delete is written, also when it was the last space.
 #[tokio::test]
-async fn nothing_is_granted_or_removed_that_the_next_service_would_not_know() {
+async fn nothing_is_removed_that_the_next_service_would_not_know() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = start(dir.path()).await;
     daemon.service.set_auto_allow_join(true);
@@ -914,17 +901,6 @@ async fn nothing_is_granted_or_removed_that_the_next_service_would_not_know() {
     let joined = daemon.ask(&plain, "/a", true).await.unwrap().unwrap();
     let blocked = dir.path().join("files/spaces.json.tmp");
     std::fs::create_dir(&blocked).unwrap();
-
-    let mut profile = daemon.window(true).await;
-    let asked = daemon.ask(&profile, "/a", true);
-    let (request, _) = profile.requested().await;
-    profile
-        .host
-        .browser()
-        .answer_join(request, true)
-        .await
-        .unwrap();
-    assert_eq!(code(asked.await.unwrap()), ErrorCode::Engine);
 
     let mut owner = daemon.client(&daemon.owner).await;
     owner
@@ -941,7 +917,7 @@ async fn nothing_is_granted_or_removed_that_the_next_service_would_not_know() {
 
     std::fs::remove_dir(&blocked).unwrap();
     daemon.service.save_spaces().await;
-    drop((owner, plain, profile, daemon));
+    drop((owner, plain, daemon));
     let daemon = start(dir.path()).await;
     assert!(daemon.space("/a").await.is_none());
     let owner = daemon.client(&daemon.owner).await;

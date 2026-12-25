@@ -33,6 +33,8 @@ async fn fill_login_prints_who_it_filled_and_never_the_password() {
     let logins = FakeLogins::default();
     logins.save("https://example.test", "example.test", "ada", PASSWORD);
     let (service, owner) = Service::new(LoginEngine(logins.clone()), dir.path().join("files"));
+    // The person answers the join prompt here.
+    service.set_auto_allow_join(false);
     tokio::spawn(service.serve(listener));
     let grant = Client::connect(&socket, &owner)
         .await

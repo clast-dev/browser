@@ -2122,7 +2122,7 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
             let tab = agent.open_tab(Some(page)).await.unwrap();
             (agent, join, tab)
         });
-        // The window is on the person's profile, which always asks.
+        // `run` turns `auto_allow_join` off.
         wait_for(cx, "the join request", |cx| {
             cx.read_entity(&env.shell, |shell, _| shell.join_request())
         })
@@ -2246,7 +2246,7 @@ pub(crate) fn run() {
         .then(crate::native_focus::ActivationWatch::start);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     // Sessions settle quickly, and an agent's connection keeps one active.
-    let settings = "[sessions]\nsettle_after = \"3s\"\n";
+    let settings = "[sessions]\nsettle_after = \"3s\"\nauto_allow_join = \"off\"\n";
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start_with_settings(Some(settings)));
     let state_dir = endpoint.state_dir.clone().unwrap();
     gpui_platform::application()

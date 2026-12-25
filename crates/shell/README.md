@@ -8,13 +8,14 @@ service, it creates a hosted workspace by default. Set
 attaches the host before it starts its SDK session, using the host token on
 both connections. Only one host can attach to a workspace at a time.
 
-When an agent joins, a short notice above the page names it. With
-`sessions.auto_allow_join` off, a prompt shows its name instead: click
-**Allow** to let it use the workspace or **Deny** to decline.
+When an agent joins, a short notice above the page names it. This includes a
+window on your profile (macOS 14 or later), where the agent can use the sites
+you are signed in to. With `sessions.auto_allow_join` off, a prompt shows its
+name instead: click **Allow** to let it use the workspace or **Deny** to
+decline.
 
-A window on your profile (macOS 14 or later: it shares your cookies) always
-asks, whatever that setting says. The prompt names the agent and the project
-it reported. **Allow this time** lasts until no connection has used the
+In a window on your profile the prompt also names the project the agent
+reported. **Allow this time** lasts until no connection has used the
 approval for 2 minutes, or 24 hours at most. **Always for this project**,
 offered when the agent reported a project, also lets that project's later
 agents join this window with only the notice.
