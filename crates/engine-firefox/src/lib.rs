@@ -1020,10 +1020,9 @@ impl FirefoxContext {
         }
     }
 
-    async fn keys(&self, context: &str, actions: Vec<Value>) -> Result<()> {
-        self.type_in(context, context, "keyboard", actions).await?;
-        self.call("input.releaseActions", json!({ "context": context }), CALL)
-            .await?;
+    async fn release_keys_of(&self, context: &str) -> Result<()> {
+        let params = json!({ "context": context });
+        self.call("input.releaseActions", params, CALL).await?;
         Ok(())
     }
 
@@ -1310,24 +1309,14 @@ impl Context for FirefoxContext {
                     self.settle_popups(&context).await;
                 }
             }
-            let presses = matches!(key.key.code.as_str(), "Enter" | "Space");
-            let unfocused = presses
-                && match self.read(&context, drive::NOTE_KEY).await {
-                    // Between two documents there is no control to press.
-                    Err(EngineError::Engine(_)) => false,
-                    noted => noted?,
-                };
-            self.keys(&context, chord_actions(key)).await?;
-            if unfocused {
-                // With the user activation the key gives a page.
-                let press = format!("String({})", drive::PRESS_UNFOCUSED);
-                match self.evaluate_as(&context, press, true).await {
-                    // The key had the page replaced.
-                    Err(EngineError::Engine(_)) => {}
-                    pressed => drop(pressed?),
+            match key.key.code.as_str() {
+                "Enter" | "Space" => self.press_control(&context, key).await?,
+                _ => {
+                    let keys = chord_actions(key);
+                    self.type_in(&context, &context, "keyboard", keys).await?;
                 }
             }
-            Ok(())
+            self.release_keys_of(&context).await
         })
         .await
     }
@@ -1342,7 +1331,9 @@ impl Context for FirefoxContext {
                     json!({ "type": "keyDown", "value": "\u{E017}" }),
                     json!({ "type": "keyUp", "value": "\u{E017}" }),
                 ];
-                return self.keys(&context, delete.to_vec()).await;
+                self.type_in(&context, &context, "keyboard", delete.to_vec())
+                    .await?;
+                return self.release_keys_of(&context).await;
             }
             self.input(&context, r, "type", json!([text])).await
         })

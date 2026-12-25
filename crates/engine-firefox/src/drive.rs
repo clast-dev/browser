@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
-use clast_browser_engine::{DriveInput, Driven, EngineError, Result, TabId, popup};
+use clast_browser_engine::{Chord, DriveInput, Driven, EngineError, Result, TabId, popup};
 use futures_util::FutureExt as _;
 use futures_util::future::join_all;
 use serde::Deserialize;
@@ -199,13 +199,10 @@ const HOLDS_FOCUS: &str = "(() => {
     }
 })()";
 
-/// Run before Enter or Space in a document without the focus, where Firefox
-/// presses no control: notes the key's events and answers `true`, for
-/// [`PRESS_UNFOCUSED`]. With the focus, Firefox presses it.
-pub(crate) const NOTE_KEY: &str = "(() => {
+/// Run before Enter or Space: notes the key's events, each with whether its
+/// document had the focus, for [`PRESS_UNFOCUSED`].
+const NOTE_KEY: &str = "(() => {
     globalThis.clastKey?.stop.abort();
-    globalThis.clastKey = null;
-    if (document.hasFocus()) return false;
     let view = window;
     let el = document.activeElement;
     for (;;) {
@@ -217,35 +214,51 @@ pub(crate) const NOTE_KEY: &str = "(() => {
     const stop = new AbortController();
     const events = [];
     const note = (event) => {
-        if (event.isTrusted) events.push([event, event.composedPath()[0]]);
+        if (!event.isTrusted) return;
+        events.push({ event, el: event.composedPath()[0], focus: view.document.hasFocus() });
     };
     for (const type of ['keydown', 'keypress', 'keyup', 'click']) {
         view.addEventListener(type, note, { capture: true, signal: stop.signal });
     }
     globalThis.clastKey = { stop, events };
-    return true;
 })()";
 
-/// Run after the key: clicks the control Firefox would have pressed in a tab
-/// with the focus. Enter presses at its `keypress`, Space once it comes up where
-/// it went down, and neither when the page prevents that event.
-pub(crate) const PRESS_UNFOCUSED: &str = "(() => {
-    const key = globalThis.clastKey;
-    if (!key) return;
-    key.stop.abort();
+/// Run once Enter is down or Space is up again: clicks the control Firefox would
+/// have pressed with the focus. Enter presses at its `keypress`, or with Alt,
+/// which has none, at its `keydown`. Space presses where it went down. Neither
+/// does when the page prevents that event.
+const PRESS_UNFOCUSED: &str = "(() => {
+    const { events, stop } = globalThis.clastKey ?? {};
+    stop?.abort();
     globalThis.clastKey = null;
-    if (key.events.some(([event]) => event.type === 'click')) return;
-    const at = (type, name) => key.events.find(([event]) =>
-        event.type === type && event.key === name && !event.defaultPrevented)?.[1];
+    if (!events || events.some(({ event }) => event.type === 'click')) return;
+    const of = (type, name) => events.find(({ event }) => event.type === type && event.key === name);
+    const down = of('keydown', 'Enter');
+    const enter = of('keypress', 'Enter') ?? (down?.event.altKey ? down : null);
+    const space = of('keyup', ' ');
+    const last = enter ?? space;
+    const first = enter ?? of('keydown', ' ');
+    if (!last || last.focus || first?.el !== last.el) return;
+    if (first.event.defaultPrevented || last.event.defaultPrevented) return;
     const buttons = 'button, details > summary:first-of-type, input:is([type=button],'
         + '[type=submit], [type=reset], [type=image], [type=color], [type=file])';
-    const enter = at('keypress', 'Enter');
-    const down = at('keydown', ' ');
-    const space = down === at('keyup', ' ') ? down : null;
-    const pressed = enter?.matches(buttons) ? enter
-        : space?.matches(`${buttons}, input:is([type=checkbox], [type=radio])`) ? space : null;
-    if (pressed?.isConnected) pressed.click();
+    const presses = enter ? buttons : `${buttons}, input:is([type=checkbox], [type=radio])`;
+    if (last.el.isConnected && last.el.matches(presses)) last.el.click();
 })()";
+
+/// Ends [`NOTE_KEY`] when a dialog or the caller's deadline cuts the key short.
+struct ForgetKey<'a>(&'a FirefoxContext, &'a str);
+
+impl Drop for ForgetKey<'_> {
+    fn drop(&mut self) {
+        let Self(tab, context) = self;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // The first poll sends it.
+            let forget = "globalThis.clastKey?.stop.abort()";
+            let _ = tab.read::<Value>(context, forget).now_or_never();
+        }
+    }
+}
 
 /// What [`FirefoxContext::arm`] armed.
 struct Armed {
@@ -630,7 +643,7 @@ impl FirefoxContext {
     }
 
     /// `expression`'s value, evaluated in the sandbox.
-    pub(crate) async fn read<T: for<'de> Deserialize<'de>>(
+    async fn read<T: for<'de> Deserialize<'de>>(
         &self,
         context: &str,
         expression: &str,
@@ -693,6 +706,31 @@ impl FirefoxContext {
         // A key ends at a frame of another site, too, unless it goes there.
         let target = &self.focused(context).await;
         self.type_in(context, target, "person-key", actions).await
+    }
+
+    /// Presses Enter or Space as an agent does. Firefox presses a control with
+    /// them only in the tab that has the focus. A person can take it meanwhile,
+    /// so the page tells afterwards whether it had it.
+    pub(crate) async fn press_control(&self, context: &str, chord: &Chord) -> Result<()> {
+        let forget = ForgetKey(self, context);
+        // Between two documents there is no control to press.
+        lenient(self.read::<Value>(context, NOTE_KEY).await)?;
+        let mut keys = chord_actions(chord);
+        let mut up = Vec::new();
+        if chord.key.code == "Enter" {
+            let first_up = keys.iter().position(|key| key["type"] == "keyUp");
+            up = keys.split_off(first_up.unwrap_or(keys.len()));
+        }
+        self.type_in(context, context, "keyboard", keys).await?;
+        // With the user activation the key gives a page, which it may have had
+        // replaced.
+        let press = format!("String({PRESS_UNFOCUSED})");
+        lenient(self.evaluate_as(context, press, true).await)?;
+        std::mem::forget(forget);
+        if up.is_empty() {
+            return Ok(());
+        }
+        self.type_in(context, context, "keyboard", up).await
     }
 
     /// Types in `target`, the tab `context` or a frame of it, with the tab in
@@ -979,6 +1017,14 @@ impl FirefoxContext {
             _ => "the color picker",
         };
         Err(EngineError::NotInteractable(what.into(), why))
+    }
+}
+
+/// `result`, but no failure of the page's own script.
+fn lenient<T>(result: Result<T>) -> Result<()> {
+    match result {
+        Ok(_) | Err(EngineError::Engine(_)) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

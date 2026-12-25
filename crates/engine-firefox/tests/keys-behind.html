@@ -3,6 +3,8 @@
 <button id="plain">Plain</button>
 <button id="prevents">Prevents</button>
 <button id="opens">Opens</button>
+<button id="leaves">Leaves</button>
+<button id="asks">Asks</button>
 <input id="check" type="checkbox" aria-label="Check">
 <a id="link" href="#there">Link</a>
 <div contenteditable role="textbox" aria-label="Editor"></div>
@@ -15,6 +17,8 @@
     addEventListener('click', ({ target }) => note(target.id || target.localName), true);
     plain.onfocus = () => note('focus');
     prevents.onkeydown = (event) => event.preventDefault();
+    leaves.onkeyup = () => leaves.remove();
+    asks.onkeydown = () => alert('Sure?');
     opens.onclick = () => note(window.open('about:blank') ? 'opened' : 'refused');
     const editor = document.querySelector('[contenteditable]');
     editor.oninput = () => note(`"${editor.textContent}"`);
