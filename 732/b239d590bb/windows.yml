@@ -1,0 +1,96 @@
+name: IME spike
+
+# Evidence for #732. Spike branch only; not for `main`.
+on:
+  push:
+    branches: [spike/732-input-methods]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ime-spike-${{ github.sha }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      run: ${{ steps.reuse.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: reuse
+        run: |
+          $run = (Get-Content spikes/ime/build-run -ErrorAction SilentlyContinue)
+          "run=$run" >> $env:GITHUB_OUTPUT
+      - if: steps.reuse.outputs.run == ''
+        run: rustup toolchain install
+      - if: steps.reuse.outputs.run == ''
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-
+      - if: steps.reuse.outputs.run == ''
+        run: cargo build --locked --bin clast-browser --bin clast-browser-shell
+      - if: steps.reuse.outputs.run == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: exes
+          path: |
+            target/debug/clast-browser.exe
+            target/debug/clast-browser-shell.exe
+          retention-days: 5
+  drive:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [dead, ja, zh]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Input method
+        if: matrix.lane != 'dead'
+        run: |
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          $tag = @{ ja = 'ja-JP'; zh = 'zh-CN' }['${{ matrix.lane }}']
+          powershell -NoProfile -Command "Add-WindowsCapability -Online -Name 'Language.Basic~~~$tag~0.0.1.0' | Out-String"
+          "installed in $($watch.Elapsed)"
+          powershell -NoProfile -File spikes/ime/language.ps1 $tag
+      - uses: actions/download-artifact@v7
+        with:
+          name: exes
+          path: bin
+          run-id: ${{ needs.build.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Shaders a debug build reads from its sources
+        run: |
+          $to = New-Item -ItemType Directory -Force "$HOME/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
+          Invoke-WebRequest https://static.crates.io/crates/gpui-pre-windows/gpui-pre-windows-0.3.12.crate -OutFile crate.tgz
+          tar -xzf crate.tgz -C $to; if ($LASTEXITCODE) { exit 1 }
+          Test-Path "$to/gpui-pre-windows-0.3.12/src/shaders.hlsl"
+      - name: Keep temporary files closed to other accounts
+        run: |
+          $temp = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 't')
+          icacls $temp /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F'
+          "TEMP=$temp", "TMP=$temp" >> $env:GITHUB_ENV
+      - name: Drive
+        timeout-minutes: 5
+        run: ./spikes/ime/run.ps1 ${{ matrix.lane }}
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: captures-${{ matrix.lane }}
+          path: out
+          retention-days: 14
