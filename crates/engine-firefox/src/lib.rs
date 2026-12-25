@@ -680,7 +680,7 @@ impl Engine for Firefox {
             changes: self.changes.clone(),
             mouse: self.mouse.clone(),
             user_context,
-            opened: Mutex::default(),
+            opened: Arc::default(),
         })
     }
 
@@ -696,10 +696,12 @@ pub struct FirefoxContext {
     changes: Arc<Notify>,
     mouse: Arc<drive::Mouse>,
     user_context: String,
-    /// This context's tabs in the order they opened: service tab id and
-    /// BiDi browsing context, and the counter for the next id.
-    opened: Mutex<(Vec<(TabId, String)>, u64)>,
+    opened: Arc<Mutex<Opened>>,
 }
+
+/// A context's tabs in the order they opened: service tab id and BiDi browsing
+/// context, and the counter for the next id.
+type Opened = (Vec<(TabId, String)>, u64);
 
 impl Drop for FirefoxContext {
     fn drop(&mut self) {
@@ -713,17 +715,23 @@ impl Drop for FirefoxContext {
     }
 }
 
-/// A tab Firefox created for an open. Dropped before it is `opened`, it closes
-/// the tab: whoever asked for it never gets its id.
+/// A tab Firefox created for an open. Dropped before the open is `done`, it
+/// closes the tab: whoever asked for it never gets its id.
 struct NewTab {
     bidi: Arc<Bidi>,
     tabs: Arc<Mutex<Tabs>>,
+    opened: Arc<Mutex<Opened>>,
     context: String,
-    opened: bool,
+    done: bool,
 }
 
 impl NewTab {
-    async fn create(bidi: Arc<Bidi>, tabs: Arc<Mutex<Tabs>>, params: Value) -> Result<Self> {
+    async fn create(
+        bidi: Arc<Bidi>,
+        tabs: Arc<Mutex<Tabs>>,
+        opened: Arc<Mutex<Opened>>,
+        params: Value,
+    ) -> Result<Self> {
         // However late the answer comes; it fails once Firefox is gone.
         let created = bidi
             .call("browsingContext.create", params, Duration::MAX)
@@ -743,17 +751,19 @@ impl NewTab {
         Ok(Self {
             bidi,
             tabs,
+            opened,
             context,
-            opened: false,
+            done: false,
         })
     }
 }
 
 impl Drop for NewTab {
     fn drop(&mut self) {
-        if self.opened {
+        if self.done {
             return;
         }
+        lock(&self.opened).0.retain(|(_, c)| *c != self.context);
         lock(&self.tabs).0.remove(&self.context);
         let (bidi, params) = (self.bidi.clone(), json!({ "context": self.context }));
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -1210,7 +1220,12 @@ impl Context for FirefoxContext {
         });
         // In a task, which takes the answer also when this call is dropped or
         // gives up first: only the answer names the tab to close then.
-        let creating = tokio::spawn(NewTab::create(self.bidi.clone(), self.tabs.clone(), params));
+        let creating = tokio::spawn(NewTab::create(
+            self.bidi.clone(),
+            self.tabs.clone(),
+            self.opened.clone(),
+            params,
+        ));
         let mut new = tokio::time::timeout(CALL, creating)
             .await
             .map_err(|_| EngineError::Timeout(format!("opening a tab took over {CALL:?}")))?
@@ -1231,7 +1246,7 @@ impl Context for FirefoxContext {
         {
             return Err(e);
         }
-        new.opened = true;
+        new.done = true;
         Ok(tab)
     }
 
@@ -1609,7 +1624,7 @@ mod tests {
             changes: Arc::default(),
             mouse: Arc::default(),
             user_context: "user".into(),
-            opened: Mutex::default(),
+            opened: Arc::default(),
         };
         (context, calls)
     }
@@ -1664,6 +1679,7 @@ mod tests {
         create.notify_one();
         let kept = context.open_tab(Some("http://loads")).await.unwrap();
         assert_eq!(context.tab_ids(), [kept]);
+        assert_eq!(lock(&context.opened).0.len(), 1);
     }
 
     #[test]

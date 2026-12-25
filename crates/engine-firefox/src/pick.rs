@@ -345,7 +345,7 @@ mod tests {
             changes: Arc::new(Notify::new()),
             mouse: Arc::default(),
             user_context: "u".into(),
-            opened: Mutex::new((vec![(tab.clone(), "top".into())], 1)),
+            opened: Mutex::new((vec![(tab.clone(), "top".into())], 1)).into(),
         };
         (context, tab, calls, say)
     }
