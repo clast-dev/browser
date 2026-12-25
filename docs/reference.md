@@ -3056,8 +3056,8 @@ fling does not lag behind the hand.
 One tab on the machine is driven at a time: a drive of another tab, from
 any connection or session, hands the earlier one back first. An earlier tab
 whose page hangs does not hold up the new one: its agents get it back once the
-person's last input to it is over. After 250 ms the new tab is taken, and the
-earlier one's `handed_back` comes after the new one's `taken_over`. An input
+person's last input to it is over. The new tab waits for that at most 250 ms, so
+the earlier one's `handed_back` can come after its `taken_over`. An input
 that still waits to take its tab when the person takes another ends with
 `interrupted`. While driven,
 a watch of the tab sends Chromium's frame stream at `view.drive_fps`; after

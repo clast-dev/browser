@@ -892,6 +892,42 @@ async fn a_hung_firefox_tab_keeps_no_other_tab_and_gets_its_release() {
     until_title(&mut agent, &hung, "mousedown mouseup").await;
 }
 
+/// The same for a tab of another workspace, which has a Firefox of its own.
+#[tokio::test]
+async fn a_hung_firefox_tab_keeps_no_tab_of_another_workspace() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let owner = async || Client::connect(&service.socket, &token).await.unwrap();
+    let page = format!("{base}/busy-press.html");
+    let open = async |url: String| {
+        let options = WorkspaceOptions::new(WorkspaceEngine::Firefox);
+        let grant = owner().await.create_workspace_on(options).await.unwrap();
+        let agent = Client::connect(&service.socket, &grant.token).await;
+        let mut agent = agent.unwrap();
+        let tab = agent.open_tab(Some(&url)).await.unwrap();
+        (grant.workspace, agent, tab)
+    };
+    let ((session, mut agent, hung), (elsewhere, mut other_agent, other)) =
+        tokio::join!(open(format!("{page}?busy")), open(page.clone()));
+    let click = DriveInput::Click {
+        x: 50.0,
+        y: 50.0,
+        count: 1,
+    };
+    let (mut first, mut second) = tokio::join!(owner(), owner());
+    let mut hanging = std::pin::pin!(first.browser().drive(&session, &hung, click.clone()));
+    let started = tokio::time::timeout(Duration::from_secs(1), &mut hanging).await;
+    assert!(started.is_err(), "the press hangs its page: {started:?}");
+    let person = second.browser();
+    tokio::select! {
+        done = &mut hanging => panic!("the click was over first: {done:?}"),
+        done = person.drive(&elsewhere, &other, click) => done.unwrap(),
+    }
+    hanging.await.unwrap();
+    until_title(&mut other_agent, &other, "mousedown mouseup click").await;
+    until_title(&mut agent, &hung, "mousedown mouseup click").await;
+}
+
 /// A close of the tab waits for no picture of it, and the picture that fails
 /// does not say why the tab closed.
 #[tokio::test]

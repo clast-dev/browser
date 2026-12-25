@@ -117,9 +117,6 @@ struct Frame {
 #[derive(Default)]
 struct Page {
     url: String,
-    /// Held while the mouse acts in this tab's window. Firefox sends the mouse
-    /// to the tab in front of a window, and a popup shares its opener's.
-    window: Arc<tokio::sync::Mutex<()>>,
     sizing: Arc<tokio::sync::Mutex<ViewportSizing>>,
     revision: u64,
     issued: VecDeque<Range<u64>>,
@@ -135,7 +132,7 @@ struct Page {
     composing: Option<String>,
     /// Where the person's popup is open: its browsing context.
     popup_in: Option<String>,
-    /// How many of the person's input actions were sent.
+    /// How many of the person's mouse inputs were sent.
     sent: u64,
     dialog: watch::Sender<Option<Shown>>,
     /// The document that is to replace this one.
@@ -462,15 +459,12 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                 // `_blank` link). One the engine opens has no opener. A
                 // frame's popup is opened by the frame's tab.
                 let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
-                let window = opener.as_ref().and_then(|o| tabs.0.get(o));
-                let window = window.map(|page| page.window.clone());
                 tabs.0.insert(
                     context.to_owned(),
                     Page {
                         url: p["url"].as_str().unwrap_or("about:blank").to_owned(),
                         revision: 1,
                         opener,
-                        window: window.unwrap_or_default(),
                         ..Page::default()
                     },
                 );
@@ -876,7 +870,12 @@ impl FirefoxContext {
 
     /// A BiDi command; a tab that closed meanwhile is named by its tab id.
     async fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
-        match self.bidi.call(method, params, timeout).await {
+        self.named(self.bidi.call(method, params, timeout).await)
+    }
+
+    /// `result`; a tab it does not know is named by its tab id.
+    fn named<T>(&self, result: Result<T>) -> Result<T> {
+        match result {
             Err(EngineError::UnknownTab(context)) => {
                 Err(EngineError::UnknownTab(self.tab_of(&context)))
             }
@@ -1128,7 +1127,7 @@ impl Context for FirefoxContext {
             .as_str()
             .ok_or_else(|| engine("browsingContext.create gave no context"))?
             .to_owned();
-        self.mouse.set_front(Some(&context));
+        *self.mouse.lock().await = Some(context.clone());
         lock(&self.tabs).0.insert(
             context.clone(),
             Page {

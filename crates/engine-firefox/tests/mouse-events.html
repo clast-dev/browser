@@ -2,15 +2,18 @@
 <title>none</title>
 <body style="height: 5000px">
     <script>
-        // The title lists the mouse events the page got. With `?busy` the first
-        // one hangs it for a second. The `b` key opens this page as a popup.
+        // The title lists the mouse events the page got. With `?busy=2` each of
+        // the first two hangs it for a second, and with `?alert` a press opens a
+        // dialog. The `b` key opens this page as a popup.
+        const asked = new URLSearchParams(location.search);
         const got = [];
         for (const type of ['mousemove', 'mousedown', 'mouseup', 'click', 'wheel']) {
             addEventListener(type, () => {
                 got.push(type);
                 document.title = got.join(' ');
+                if (type === 'mousedown' && asked.has('alert')) alert('Pressed');
                 const until = performance.now() + 1000;
-                while (got.length === 1 && location.search === '?busy' && performance.now() < until);
+                while (got.length <= asked.get('busy') && performance.now() < until);
             });
         }
         addEventListener('keydown', (event) => {
