@@ -795,6 +795,72 @@ async fn a_waiting_load_in_firefox_stops_at_a_takeover() {
     assert_eq!(title, "Counter");
 }
 
+/// #843: a person goes on to another tab while the page they composed in hangs.
+/// The late hand back of that page takes the focus from no tab.
+#[tokio::test]
+async fn a_late_hand_back_in_firefox_leaves_the_focus_in_the_next_tab() {
+    let service = Service::start().await;
+    let token = service.owner_token();
+    let owner = || Client::connect(&service.socket, &token);
+    let grant = owner()
+        .await
+        .unwrap()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let page = "data:text/html,<body style='margin:0'><input style='height:40px'>\
+        <button style='position:absolute;left:0;top:100px;height:40px'>Hang</button><script>\
+        setInterval(() => document.title = document.hasFocus());\
+        document.querySelector('button').onmousedown = () => {\
+            const end = Date.now() + 2000; while (Date.now() < end);\
+        }</script>";
+    let left = agent.open_tab(Some(page)).await.unwrap();
+    let next = agent.open_tab(Some(page)).await.unwrap();
+    let click = |y| DriveInput::Click {
+        x: 20.0,
+        y,
+        count: 1,
+    };
+    let mut person = owner().await.unwrap();
+    let compose = DriveInput::Compose {
+        text: "kana".into(),
+        selection: None,
+    };
+    for input in [click(20.0), compose] {
+        let sent = person.browser().drive(&grant.workspace, &left, input);
+        sent.await.unwrap();
+    }
+    // The hand back waits for this one.
+    let hangs = async {
+        let sent = person
+            .browser()
+            .drive(&grant.workspace, &left, click(120.0));
+        sent.await.unwrap();
+    };
+    let goes_on = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut other = owner().await.unwrap();
+        let sent = other.browser().drive(&grant.workspace, &next, click(20.0));
+        sent.await.unwrap();
+        other
+    };
+    let ((), mut other) = tokio::join!(hangs, goes_on);
+    // Time for the hand back.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let ended = other.browser().drive_end(&grant.workspace, &next);
+    ended.await.unwrap();
+    for (tab, focus) in [(&left, "false"), (&next, "true")] {
+        // The service hears of a title the page sets with the tab's next call.
+        agent.snapshot(tab).await.unwrap();
+        let tabs = agent.list_tabs().await.unwrap();
+        let shown = tabs.iter().find(|t| t.tab == *tab).unwrap();
+        assert_eq!(shown.title.text, focus, "{tab:?}");
+    }
+}
+
 /// #800: a picture of a watched tab waits for a frame of another site that is
 /// busy. A person's input to the page around it does not wait for the picture.
 #[tokio::test]

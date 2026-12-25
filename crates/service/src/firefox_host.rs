@@ -421,8 +421,8 @@ struct Session {
     tabs: std::sync::Mutex<Tabs>,
     /// Woken when a call that closes a tab comes ([`Tabs::closing`]).
     closes: tokio::sync::Notify,
-    /// When a person last sent input. The popup it opened is announced by
-    /// the next poll, which must not hold up their next one.
+    /// When the last input for a person came. The popup it opened is announced
+    /// once Firefox tells of it, which must not hold up their next one.
     driven: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
@@ -488,10 +488,13 @@ impl Session {
         }
     }
 
-    /// A page loads and opens dialogs on its own, between calls.
+    /// A page loads and opens dialogs and popups on its own, between calls.
     async fn tell_changes(&self) -> clast_browser_sdk::Result<()> {
         loop {
             self.context.changed().await;
+            let events = self.events.lock().await;
+            self.announce_popups(&events).await?;
+            drop(events);
             self.publish_changes().await?;
         }
     }
@@ -703,13 +706,18 @@ impl Session {
                 ctx.answer_dialog(&page, *accept, text.as_deref()).await?;
                 HostResult::Done
             }
-            HostOp::Drive { input, popups } => {
+            HostOp::Drive {
+                input,
+                popups,
+                undo,
+            } => {
                 *lock(&self.driven) = Some(tokio::time::Instant::now());
                 let input =
                     crate::drive_input(input).map_err(|e| EngineError::Engine(e.message))?;
-                let driven = match popups {
-                    true => ctx.drive_popups(&page, &input).await?,
-                    false => ctx.drive(&page, &input).await?,
+                let driven = match (undo, popups) {
+                    (true, _) => ctx.undo(&page, &input).await?,
+                    (_, true) => ctx.drive_popups(&page, &input).await?,
+                    (_, false) => ctx.drive(&page, &input).await?,
                 };
                 match driven {
                     Driven::Done => HostResult::Done,

@@ -1437,9 +1437,18 @@ impl HostedContext {
         }
     }
 
-    async fn drive_call(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
-        let input = drive::wire_input(input);
-        let op = wire::HostOp::Drive { input, popups };
+    async fn drive_call(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+        popups: bool,
+        undo: bool,
+    ) -> Result<Driven> {
+        let op = wire::HostOp::Drive {
+            input: drive::wire_input(input),
+            popups,
+            undo,
+        };
         match self.page_call(tab, op).await?.result {
             wire::HostResult::Done => Ok(Driven::Done),
             wire::HostResult::Text { text } => Ok(Driven::Text(text)),
@@ -2600,11 +2609,15 @@ impl Context for HostedContext {
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.drive_call(tab, input, false).await
+        self.drive_call(tab, input, false, false).await
+    }
+
+    async fn undo(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.drive_call(tab, input, false, true).await
     }
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.drive_call(tab, input, true).await
+        self.drive_call(tab, input, true, false).await
     }
 
     async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {
@@ -3711,6 +3724,28 @@ mod tests {
         let (_, op) = written(&mut host).await.unwrap();
         assert_eq!(op, wire::HostOp::Wake);
         stuck.abort();
+    }
+
+    /// Nobody waits for a wake, so one whose time ran out in the queue must
+    /// not count as a call that uses the tab.
+    #[tokio::test]
+    async fn an_expired_wake_keeps_no_later_one_back() {
+        let timing = Timing {
+            deadline: Duration::from_millis(50),
+            ..Timing::default()
+        };
+        let (ctx, first, tab) = with_tab(timing).await;
+        drop(first);
+        let names = ["open", "tab_order", "freeze"].map(String::from);
+        let mut host = ctx.attach("firefox", &names).unwrap();
+        let (reopen, _) = written(&mut host).await.unwrap();
+        host.reply(reopen, 1, done());
+        ctx.wake(&tab).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(written(&mut host).await.is_none(), "sent too late");
+        ctx.keep_awake();
+        let (_, op) = written(&mut host).await.unwrap();
+        assert_eq!(op, wire::HostOp::Wake);
     }
 
     /// Two calls on a sleeping tab wake it once: the second waits for the

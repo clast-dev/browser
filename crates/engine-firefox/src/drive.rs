@@ -205,18 +205,18 @@ const COMPOSE: &str = "((text, start, end) => {
 
 const COMPOSED: &str = "globalThis.clastComposed?.remove()";
 
-/// Keeps the next release from clicking or dropping, until [`UNSWALLOW`].
-const SWALLOW: &str = "(() => {
+/// Called with whether to keep the next release from clicking or dropping. Run
+/// in each document from its start too: its listeners then come before the page's
+/// own. A page that opens its document anew loses them, so they are added again.
+pub(crate) const SWALLOW: &str = "((on) => {
+    globalThis.clastSwallows = on;
     globalThis.clastSwallow ??= (event) => {
+        if (!clastSwallows) return;
         event.preventDefault();
         event.stopImmediatePropagation();
     };
     for (const type of ['click', 'drop']) addEventListener(type, clastSwallow, true);
-})()";
-
-const UNSWALLOW: &str = "(() => {
-    for (const type of ['click', 'drop']) removeEventListener(type, clastSwallow, true);
-})()";
+})";
 
 /// Whether the focus is in this document or a frame this sandbox reaches.
 const HOLDS_FOCUS: &str = "(() => {
@@ -535,6 +535,24 @@ impl Pointer {
 }
 
 impl FirefoxContext {
+    /// Notes the tab of the person's newest input. One that only ends what they
+    /// began there can come late: a release outside the page or an empty
+    /// composition for the one shown. A density is their display's.
+    pub(crate) fn person_in(&self, tab: &TabId, input: &DriveInput) -> Result<()> {
+        use DriveInput as D;
+        let context = self.context(tab)?;
+        let ends = match input {
+            D::Move { at, .. } | D::Up { at, .. } => at[0] < 0.0 || at[1] < 0.0,
+            D::Compose { text, .. } => text.is_empty() && self.composing(&context).is_some(),
+            D::Scale(_) => true,
+            _ => false,
+        };
+        if !ends {
+            *lock(&self.mouse.person_in) = Some(context);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn drive_input(
         &self,
         tab: &TabId,
@@ -544,17 +562,6 @@ impl FirefoxContext {
         use DriveInput as D;
         let in_use = self.awake(tab).await?;
         let context: &String = &in_use;
-        // What the service undoes at a hand back is not the person's: a button
-        // comes up outside the page, and what they composed there goes.
-        let undoes = match input {
-            D::Move { at, .. } | D::Up { at, .. } => at[0] < 0.0 || at[1] < 0.0,
-            D::Compose { text, .. } => text.is_empty() && self.composing(context).is_some(),
-            D::Scale(_) => true,
-            _ => false,
-        };
-        if !undoes {
-            *lock(&self.mouse.person_in) = Some(context.clone());
-        }
         // As for a Chromium tab, input to a page that is being replaced is
         // dropped; a release still lets go of the button.
         let ends = matches!(input, D::Compose { text, .. } if text.is_empty());
@@ -633,8 +640,9 @@ impl FirefoxContext {
                 let target = self.pressed(context, |pressed| pressed.document.clone());
                 let target = target.unwrap_or_else(|| context.to_owned());
                 self.set_swallowing(context, Some(target.clone()));
+                let swallow = format!("{SWALLOW}(true)");
                 let all = self
-                    .each_but_busy(context, &target, SWALLOW, mouse_by, FRAME_WITHIN)
+                    .each_but_busy(context, &target, &swallow, mouse_by, FRAME_WITHIN)
                     .await?;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
                 self.set_pressed(context, None);
@@ -850,7 +858,7 @@ impl FirefoxContext {
     pub(crate) async fn unswallow(&self, context: &str, target: &str, others: Duration) {
         let by = Instant::now() + CALL;
         let _ = self
-            .each_but_busy(context, target, UNSWALLOW, by, others)
+            .each_but_busy(context, target, &format!("{SWALLOW}(false)"), by, others)
             .await;
     }
 
