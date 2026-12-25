@@ -42,6 +42,10 @@ const PAGE: &str = "data:text/html,<style>\
       style='position:absolute;top:1000px;width:80px;height:60px;--y:visible;\
         overflow:var(--y) !important;overflow-x:visible !important'>\
       <button tabindex=-1 style='left:0;top:0'></button></div>\
+    <div role=button aria-label=clipped tabindex=0 class='insist clipped' \
+      style='position:absolute;top:1100px;width:80px;height:60px;--y:hidden;\
+        overflow:var(--y) !important;overflow-x:clip !important'>\
+      <button tabindex=-1 style='left:0;top:0'></button></div>\
     <div style='position:absolute;left:400px;top:500px;width:300px;padding-top:100px'>\
       <div role=button aria-label=unfiltered tabindex=0 class=unfiltered \
         style='--shown:visible;overflow:var(--shown) !important'>\
@@ -201,6 +205,7 @@ async fn shows_each_element_and_leaves_the_page(chromium: Chromium) {
         "insisted",
         "bare",
         "mixed",
+        "clipped",
         "unfiltered",
         "shadow",
         "form",
@@ -232,6 +237,11 @@ async fn shows_each_element_and_leaves_the_page(chromium: Chromium) {
             "mixed",
             "position:absolute;top:1000px;width:80px;height:60px;--y:visible;\
              overflow:var(--y)!important;overflow-x:visible!important",
+        ),
+        (
+            "clipped",
+            "position:absolute;top:1100px;width:80px;height:60px;--y:hidden;\
+             overflow:var(--y)!important;overflow-x:clip!important",
         ),
         (
             "unfiltered",

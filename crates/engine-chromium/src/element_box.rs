@@ -65,12 +65,11 @@ const MEASURE: &str = "function (reveal, ...slotted) {
             const was = [own, style.getPropertyValue(own), style.getPropertyPriority(own)];
             return { name, value, was };
         });
-        // With an `overflow-x` beside it, `overflow` reads as empty too. Then
-        // only the attribute's text says what the page wrote.
+        // Any change makes Chromium write the attribute anew, and it loses
+        // `overflow: var(…)` with an `overflow-x` beside it.
         const text = Element.prototype.getAttribute.call(n, 'style');
-        const unread = set.some(({ was }) => was[0] === 'overflow' && !was[1])
-            && /var\\(/.test(text);
-        const styled = { n, style, bare, set, text: unread ? text : null };
+        const lossy = /var\\(/.test(text);
+        const styled = { n, style, bare, set, text: lossy ? text : null };
         revealed.styled.push(styled);
         for (const { name, value } of set) style.setProperty(name, value, 'important');
         styled.during = Element.prototype.getAttribute.call(n, 'style');
