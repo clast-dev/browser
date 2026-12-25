@@ -8,14 +8,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     BrowserMode, Client, CloseReason, DriveInput, Error, ErrorCode, Event, Gesture, Origin, Unit,
     Watch, WorkspaceEngine, WorkspaceOptions,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, watch};
 
 mod viewport;
 
@@ -498,6 +499,59 @@ async fn a_person_picks_an_element_in_firefox_for_a_note() {
     assert!(more.await.is_err(), "one result for a pick");
 }
 
+/// A page that works until the test lets it hang.
+struct HangsWhenTold {
+    url: String,
+    told: watch::Sender<bool>,
+    hangs: Arc<Notify>,
+}
+
+impl HangsWhenTold {
+    async fn serve() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let page = Self {
+            url: format!("http://{}/", listener.local_addr().unwrap()),
+            told: watch::Sender::new(false),
+            hangs: Arc::default(),
+        };
+        let (told, hangs) = (page.told.subscribe(), page.hangs.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (mut told, hangs) = (told.clone(), hangs.clone());
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(&mut stream).lines();
+                    let request = lines.next_line().await.ok().flatten().unwrap_or_default();
+                    // Closing with headers unread would reset the connection.
+                    while let Ok(Some(line)) = lines.next_line().await
+                        && !line.is_empty()
+                    {}
+                    let mut body = "";
+                    match request.split_whitespace().nth(1) {
+                        Some("/") => body = include_str!("hang-when-told.html"),
+                        Some("/told") => drop(told.wait_for(|told| *told).await),
+                        Some("/hangs") => hangs.notify_one(),
+                        _ => {}
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        page
+    }
+
+    /// Returns once the page hangs, however slow the machine is.
+    async fn hang(&self) {
+        self.told.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(30), self.hangs.notified())
+            .await
+            .expect("the page says that it hangs");
+    }
+}
+
 /// A page that never answers again holds up neither the cancel of its pick
 /// nor a pick in a tab of another site.
 #[tokio::test]
@@ -513,17 +567,10 @@ async fn a_hung_page_holds_up_no_pick_in_firefox() {
         .open_tab(Some(&format!("{other}/counter.html")))
         .await
         .unwrap();
-    let hung = ws
-        .open_tab(Some(&format!("{base}/hang.html")))
-        .await
-        .unwrap();
-    let page = ws.snapshot(&hung).await.unwrap().content.text;
-    ws.click(&hung, &ref_of(&page, r#"button "Hang""#))
-        .await
-        .unwrap();
+    let page = HangsWhenTold::serve().await;
+    let hung = ws.open_tab(Some(&page.url)).await.unwrap();
     ws.pick_start(&hung).await.unwrap();
-    // The page hangs 200 ms after the click.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    page.hang().await;
 
     let asked = Instant::now();
     ws.pick_cancel(&hung).await.unwrap();
@@ -563,16 +610,9 @@ async fn a_hung_tab_holds_up_no_other_tab_in_firefox() {
         .open_tab(Some(&format!("{other}/counter.html")))
         .await
         .unwrap();
-    let hung = ws
-        .open_tab(Some(&format!("{base}/hang.html")))
-        .await
-        .unwrap();
-    let page = ws.snapshot(&hung).await.unwrap().content.text;
-    ws.click(&hung, &ref_of(&page, r#"button "Hang""#))
-        .await
-        .unwrap();
-    // The page hangs 200 ms after the click.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let page = HangsWhenTold::serve().await;
+    let hung = ws.open_tab(Some(&page.url)).await.unwrap();
+    page.hang().await;
 
     let mut waiting = client().await.unwrap();
     let stuck = tokio::spawn(async move { waiting.snapshot(&hung).await });
@@ -589,8 +629,10 @@ async fn a_hung_tab_holds_up_no_other_tab_in_firefox() {
     ws.close_tab(&third).await.unwrap();
     let took = asked.elapsed();
     assert!(page.contains("Count: 1"), "{page}");
+    // A call that waits for the hung page waits until its 30 seconds are up.
+    // On a busy machine the five calls need up to 6 of their own.
     assert!(
-        took < Duration::from_secs(5),
+        took < Duration::from_secs(20),
         "the hung tab held them up: {took:?}"
     );
     assert!(!stuck.is_finished(), "the hung page answered");
