@@ -129,6 +129,13 @@ struct Entry {
     assumed: bool,
 }
 
+impl Entry {
+    fn is_inline(&self) -> bool {
+        let url = &self.request.url;
+        url.starts_with("blob:") || url.starts_with("data:")
+    }
+}
+
 /// What Chromium asked about a certificate. The browser asks, but a page's own
 /// process reports what it sent: the request can be listed after the question
 /// and even after its answer.
@@ -833,8 +840,7 @@ impl Log {
     /// That can be an error, but a `blob:` or `data:` URL has none to give: one
     /// that cannot be read starts no worker.
     pub fn worker_started(&mut self, id: &str) {
-        let url = self.latest(id).map(|e| e.request.url.as_str());
-        if url.is_some_and(|url| url.starts_with("blob:") || url.starts_with("data:")) {
+        if self.latest(id).is_some_and(|e| e.is_inline()) {
             self.worker_ran(id);
         }
     }
@@ -852,8 +858,12 @@ impl Log {
 
     /// Notes that this worker is gone. When nothing else was heard, its script
     /// failed without the network, or it closed so soon that Chromium did not
-    /// get to report that it ran.
+    /// get to report that it ran. The latter for a `blob:` or `data:` URL:
+    /// Chromium reports one that cannot be read.
     pub fn worker_ended(&mut self, id: &str) {
+        if self.latest(id).is_some_and(|e| e.is_inline()) {
+            return;
+        }
         self.assume(
             "Network.loadingFailed",
             json!({ "requestId": id, "errorText": WORKER_ENDED }),
@@ -1523,11 +1533,17 @@ mod tests {
             log.record("Network.requestWillBeSent", &worker(id));
             log.worker_started(id);
         }
-        for (id, url) in [("blob", "blob:http://a/1"), ("data", "data:,1")] {
+        for (id, url, started) in [
+            ("blob", "blob:http://a/1", true),
+            ("data", "data:,1", true),
+            ("unseen", "blob:http://a/2", false),
+        ] {
             let mut own = worker(id);
             own["request"]["url"] = url.into();
             log.record("Network.requestWillBeSent", &own);
-            log.worker_started(id);
+            if started {
+                log.worker_started(id);
+            }
             log.worker_ended(id);
         }
         let wire = |id: &str| {
@@ -1559,6 +1575,7 @@ mod tests {
             (Some(404), Some("net::ERR_FAILED")),
             (Some(200), None),
             (Some(200), None),
+            (None, None),
         ];
         assert_eq!(listed, expected);
         for r in &entries {
