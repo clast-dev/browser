@@ -354,6 +354,12 @@ fn json_string(line: &str, key: &str) -> Option<String> {
                 't' => '\t',
                 'n' => '\n',
                 'r' => '\r',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+                }
                 c => c,
             }),
             c => value.push(c),
@@ -751,6 +757,11 @@ mod tests {
             Some("/a \"b\"/t\tab/C:\\x\\clast-browserd")
         );
         assert_eq!(json_string(line, "missing"), None);
+        let control = r#"{"executable":"/f\fd\u001fe/clast-browserd"}"#;
+        assert_eq!(
+            json_string(control, "executable").as_deref(),
+            Some("/f\u{c}d\u{1f}e/clast-browserd")
+        );
     }
 
     #[test]

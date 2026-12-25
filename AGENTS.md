@@ -38,9 +38,11 @@ and runs what this host can. A changed file with Linux-only code also lists
   (`cargo install cargo-nextest --locked`) the check runs them with
   `cargo nextest run` instead, about twice as fast on a Mac, plus Cargo for
   the doctests and the two `harness = false` binaries nextest cannot list.
-  Running nextest yourself, first `cargo build --locked -p
-  clast-browser-service --bin clast-browserd` and set `CLAST_TEST_DAEMON_BIN`
-  to that binary, or every test builds the daemon.
+  Running nextest yourself skips those: it is not the full suite. Build the
+  daemon right before each run (`cargo build --locked -p
+  clast-browser-service --bin clast-browserd`) and set `CLAST_TEST_DAEMON_BIN`
+  to it for that command only; without it every test that needs the daemon
+  builds it, and a value left set keeps testing an old daemon.
 - A risky native area's own files (logins and passwords, session and space
   separation, parallel input, WebKit hosting; the table is `AREAS` in
   `scripts/check/src/rules.rs`): also that area's one to three window
