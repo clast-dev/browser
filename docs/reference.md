@@ -2827,11 +2827,12 @@ With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
 `client.anchors().picked`, feature `anchors`) saves an opaque anchor for a ref from the picker at
 the current revision. A ref without an anchor answers `unknown_ref`. The
 anchor includes the page URL and may contain untrusted page text. Keep it
-opaque when storing or passing it on. A password that the page copied reads
-`[secret]` in the URL and in the page text. The anchor still finds its element:
-with a hidden URL until the service restarts, after which it answers
-`other_page`, and with hidden page text in the workspace that saved it and for
-the last 256 such anchors. Elsewhere, and after a restart, it answers `missing`.
+opaque when storing or passing it on. On Chromium, a password that the page
+copied reads `[secret]` in the URL and in the page text, by the rules for tab
+info. The anchor still finds its element. With a hidden URL it does so until the
+service restarts, after which it answers `other_page`. With hidden page text
+alone it does so on its page in the workspace that saved it, for the last 256
+such anchors; elsewhere, and after a restart, it answers `missing`.
 
 `lookup_anchor {tab, anchor}` (SDK `client.anchors().lookup`) returns one of
 four statuses.

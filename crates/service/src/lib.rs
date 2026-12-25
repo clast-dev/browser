@@ -5699,7 +5699,7 @@ impl Service {
                 let (real, url) = shown.address(&info.url).await;
                 let hidden = url != real;
                 let dom = match shown.known().await {
-                    Some(known) => entry.anchors.hide(&known, dom),
+                    Some(known) => entry.anchors.hide(&known, &real, dom),
                     None => dom,
                 };
                 let dom = self.untrusted(&url, dom);
@@ -5724,7 +5724,7 @@ impl Service {
                         outcome: AnchorLookup::OtherPage { url },
                     });
                 }
-                let Some(dom) = entry.anchors.whole(dom) else {
+                let Some(dom) = entry.anchors.whole(&before.url, dom) else {
                     return Ok(Reply::AnchorLookup {
                         outcome: AnchorLookup::Missing,
                     });
