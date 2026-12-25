@@ -2393,6 +2393,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// #838: Chromium may never attach to a worker whose script fails in the
+    /// cache. Only the browser then tells of its end, and nobody else is told.
+    #[test]
+    fn a_worker_that_was_never_attached_ends_its_scripts_request() {
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
+        let mut heard = events.subscribe();
+        let log = Arc::new(Mutex::new(Log::default()));
+        let _tab = cdp.track_revision("S1", "F1", 1, log.clone());
+        let made = json!({ "requestId": "W1", "type": "Script", "loaderId": "",
+            "request": { "url": "http://a/lost.js", "headers": {} } });
+        let target = |of: &str, id: &str| json!({ "targetInfo": { "type": of, "targetId": id } });
+        let wire = [
+            json!({ "method": "Target.targetCreated", "params": target("worker", "W1") }),
+            json!({ "method": "Network.requestWillBeSent", "sessionId": "S1", "params": made }),
+            json!({ "method": "Target.targetDestroyed", "params": { "targetId": "W1" } }),
+            json!({ "method": "Target.targetCreated", "params": target("page", "P1") }),
+            json!({ "method": "Target.targetDestroyed", "params": { "targetId": "P1" } }),
+        ];
+        let wire: String = wire.iter().map(|message| format!("{message}\0")).collect();
+        read_loop(
+            std::io::Cursor::new(wire.into_bytes()),
+            cdp.pending.clone(),
+            events,
+            cdp.routes.clone(),
+            cdp.revisions.clone(),
+            Arc::downgrade(&cdp.commands),
+        );
+        let entries = lock(&log).traffic(None).recorded.entries;
+        assert!(entries[0].failure.is_some(), "{entries:?}");
+        let heard: Vec<_> = std::iter::from_fn(|| heard.try_recv().ok()).collect();
+        let targets = heard.iter().filter(|e| e.session.is_none());
+        let targets: Vec<_> = targets.map(|e| e.method.as_str()).collect();
+        assert_eq!(targets, ["Target.targetCreated", "Target.targetDestroyed"]);
+    }
+
     #[test]
     fn a_failed_launch_names_what_chromium_needs() {
         let library = launch_failure(
