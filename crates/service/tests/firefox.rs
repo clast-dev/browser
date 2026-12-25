@@ -633,6 +633,74 @@ async fn two_firefox_tabs_take_keys_at_once() {
     assert!(right.contains(&"xy".repeat(15)), "{right}");
 }
 
+/// #789: a load that waits for the tab's turn in Firefox does not run once a
+/// person took the tab, also when they gave it back before the turn came.
+#[tokio::test]
+async fn a_waiting_load_in_firefox_stops_at_a_takeover() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let owner = || Client::connect(&service.socket, &token);
+    let grant = owner()
+        .await
+        .unwrap()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
+    let (session, client) = (&grant.workspace, || {
+        Client::connect(&service.socket, &grant.token)
+    });
+    let page = "data:text/html,<title>Slow</title><button onclick='setTimeout(() => {\
+        const end = Date.now() + 6000; while (Date.now() < end); }, 200)'>Hang</button>";
+    let counter = format!("{base}/counter.html");
+    // How the person's window takes control.
+    let take = || DriveInput::Compose {
+        text: String::new(),
+        selection: None,
+    };
+    let mut ws = client().await.unwrap();
+    let tab = ws.open_tab(Some(page)).await.unwrap();
+
+    for gives_back in [false, true] {
+        let shown = ws.snapshot(&tab).await.unwrap().content.text;
+        ws.click(&tab, &ref_of(&shown, "Hang")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Runs until the page is done, after 6 seconds. The load is next.
+        let (mut reader, read) = (client().await.unwrap(), tab.clone());
+        let ahead = tokio::spawn(async move { reader.snapshot(&read).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (mut loader, load, url) = (client().await.unwrap(), tab.clone(), counter.clone());
+        let waiting = tokio::spawn(async move { loader.navigate(&load, &url).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!waiting.is_finished() && !ahead.is_finished());
+
+        let mut person = owner().await.unwrap();
+        // Their own input waits for the page too, and then runs.
+        let mut input = Box::pin(person.browser().drive(session, &tab, take()));
+        let refused = tokio::select! {
+            refused = waiting => refused.unwrap().unwrap_err(),
+            taken = &mut input => panic!("the page was free: {taken:?}"),
+        };
+        assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
+        assert!(!ahead.is_finished(), "refused only at its turn");
+        if !gives_back {
+            input.await.unwrap();
+            person.browser().drive_end(session, &tab).await.unwrap();
+        } else {
+            drop(input);
+            drop(person);
+        }
+        ahead.await.unwrap().unwrap();
+        // Time for a load that is on its way.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let title = ws.list_tabs().await.unwrap()[0].title.text.clone();
+        assert_eq!(title, "Slow", "the load ran");
+    }
+    // One sent after the hand-back runs.
+    ws.navigate(&tab, &counter).await.unwrap();
+    let title = ws.list_tabs().await.unwrap()[0].title.text.clone();
+    assert_eq!(title, "Counter");
+}
+
 /// #800: a picture of a watched tab waits for a frame of another site that is
 /// busy. A person's input to the page around it does not wait for the picture.
 #[tokio::test]

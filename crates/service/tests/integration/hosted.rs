@@ -302,6 +302,80 @@ async fn an_old_host_with_markers_does_not_receive_overlay_calls() {
     host.abort();
 }
 
+/// #789: a load that waits for the tab's turn at the host is refused after a
+/// takeover, also one that ended before the turn came.
+#[tokio::test]
+async fn a_load_waiting_for_a_hosts_turn_does_not_outlive_a_takeover() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let names = ["open", "navigate", "snapshot", "tab_order"];
+    let host_token = env.host_token(&token);
+    let host = Host::connect(&env.socket, &host_token, "firefox", &names).await;
+    let (mut calls, sender) = host.unwrap();
+    let mut next = async || within("a call", calls.next_call()).await.unwrap().unwrap();
+    let done = || Ok(HostResult::Done);
+
+    let mut agent = env.client(&token).await;
+    let opening = tokio::spawn(async move { (agent.open_tab(Some("http://a/")).await, agent) });
+    sender.reply(next().await.id, 1, done()).await.unwrap();
+    let (tab, mut agent) = opening.await.unwrap();
+    let tab = tab.unwrap();
+    let snapshotting = |mut reader: Client| {
+        let tab = tab.clone();
+        tokio::spawn(async move { reader.snapshot(&tab).await })
+    };
+    let snapshot = || {
+        Ok(HostResult::Snapshot {
+            url: "http://a/".into(),
+            content: "- document".into(),
+        })
+    };
+
+    // The host is at a snapshot, and the load waits for it.
+    let reading = snapshotting(env.client(&token).await);
+    let ahead = next().await;
+    assert!(matches!(ahead.call, HostOp::Snapshot { .. }), "{ahead:?}");
+    let loading = {
+        let (mut loader, tab) = (env.client(&token).await, tab.clone());
+        tokio::spawn(async move { loader.navigate(&tab, "http://b/").await })
+    };
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!loading.is_finished());
+    let mut person = env.client(&host_token).await;
+    person.browser().take_over(&tab).await.unwrap();
+    person.browser().hand_back(&tab).await.unwrap();
+    let refused = within("the refusal", loading).await.unwrap().unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
+    sender.reply(ahead.id, 1, snapshot()).await.unwrap();
+    reading.await.unwrap().unwrap();
+
+    // The person's own waits for its turn too, and runs.
+    person.browser().take_over(&tab).await.unwrap();
+    let reading = snapshotting(env.client(&token).await);
+    let ahead = next().await;
+    assert!(matches!(ahead.call, HostOp::Snapshot { .. }), "{ahead:?}");
+    let own = tab.clone();
+    let loading = tokio::spawn(async move { (person.navigate(&own, "http://c/").await, person) });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    sender.reply(ahead.id, 1, snapshot()).await.unwrap();
+    reading.await.unwrap().unwrap();
+    let load = next().await;
+    let url = "http://c/".to_owned();
+    assert_eq!(load.call, HostOp::Navigate { url });
+    sender.reply(load.id, 1, done()).await.unwrap();
+    let (loaded, mut person) = loading.await.unwrap();
+    loaded.unwrap();
+
+    // So does the agent's, sent after the hand-back.
+    person.browser().hand_back(&tab).await.unwrap();
+    let loading = tokio::spawn(async move { agent.navigate(&tab, "http://d/").await });
+    let load = next().await;
+    let url = "http://d/".to_owned();
+    assert_eq!(load.call, HostOp::Navigate { url });
+    sender.reply(load.id, 1, done()).await.unwrap();
+    loading.await.unwrap().unwrap();
+}
+
 /// The app side: a fake context behind a host connection.
 struct FakeHost {
     ctx: Arc<FakeContext>,
