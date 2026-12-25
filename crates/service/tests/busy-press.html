@@ -1,0 +1,16 @@
+<!doctype html>
+<title>none</title>
+<button style="position: fixed; inset: 0">Press</button>
+<script>
+    // The title lists the mouse events the page got. With `?busy` a press
+    // hangs it for 4 seconds.
+    const got = [];
+    for (const type of ['mousedown', 'mouseup', 'click']) {
+        addEventListener(type, () => {
+            got.push(type);
+            document.title = got.join(' ');
+            const until = performance.now() + 4000;
+            while (type === 'mousedown' && location.search === '?busy' && performance.now() < until);
+        });
+    }
+</script>
