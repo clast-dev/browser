@@ -64,6 +64,8 @@ pub async fn start_in(daemon: std::path::PathBuf, state: tempfile::TempDir) -> (
         Command::new(daemon)
             // Discovery in a test window must never offer the developer's sites.
             .env("PORTLESS_ROUTES", state.path().join("routes.json"))
+            // It would override the test's own settings file.
+            .env_remove("CLAST_BROWSER_AUTO_ALLOW_JOIN")
             .arg("--socket")
             .arg(&socket)
             .arg("--state-dir")

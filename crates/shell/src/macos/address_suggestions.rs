@@ -77,9 +77,10 @@ impl Edit {
                     return None;
                 };
                 // A button that says Off while the service still runs with On
-                // misleads; the Settings row shows what waits for a restart.
-                let (on, _) =
-                    settings::switch_values(key).filter(|_| settings::applies_live(key))?;
+                // misleads; the Settings row shows what waits for a restart
+                // and which flag or variable overrides the file.
+                let (on, _) = settings::switch_values(key)
+                    .filter(|_| settings::applies_live(key) && key.env().is_none())?;
                 Some((key, on, checked))
             }
             _ => None,

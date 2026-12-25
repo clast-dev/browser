@@ -3751,9 +3751,14 @@ impl Service {
             (Grant::Owner, Op::Settings) => {
                 let mut values = self.settings.clone();
                 let file = settings::File::read(&self.files_dir).unwrap_or_default();
-                // Keys with no flag or variable are read when used, not at
-                // start: the file holds the value in effect.
-                for key in Key::ALL.into_iter().filter(|key| key.env().is_none()) {
+                // Keys with no flag or variable, and `auto_allow_join` when
+                // neither set it, are read when used, not at start: the file
+                // holds the value in effect.
+                let joins_by_file = pairing::fixed_auto_allow_join(&self.settings).is_none();
+                let live = |key: &Key| {
+                    key.env().is_none() || (*key == Key::AutoAllowJoin && joins_by_file)
+                };
+                for key in Key::ALL.into_iter().filter(live) {
                     values.retain(|setting| setting.key != key.name());
                     if let Ok((value, _)) = settings::resolve(key, None, None, &file) {
                         values.push(value);

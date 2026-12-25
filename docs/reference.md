@@ -954,8 +954,8 @@ app or the window is on another Space, the app only notifies you.
 | `notify`                  | stays as it is, or off screen | yes                               |
 | `none`                    | stays as it is, or off screen | no                                |
 
-With `notify` and `none` you approve a joining agent in a notification with
-**Allow** and **Deny**, or in the menu-bar item, which shows how many agents
+With `sessions.auto_allow_join` off, `notify` and `none` let you approve a
+joining agent in a notification with **Allow** and **Deny**, or in the menu-bar item, which shows how many agents
 wait. That question is asked with `none` too. Deny, or no answer within 60
 seconds, leaves the agent headless. Choose **Open Browser** in the menu-bar
 item to see the agent's tabs.
@@ -3229,8 +3229,8 @@ after its first line. `--tab` watches one tab.
 
 It finds the agent's workspace the way the MCP server does:
 `CLAST_BROWSER_TOKEN`, else the harness session's workspace, else a
-join of the visible shell, which the person allows in the window, as for the
-MCP server. It only reads the workspace's events, so the agent's `claim`
+join of the visible shell, as for the MCP server
+(see [Joining by approval](#joining-by-approval)). It only reads the workspace's events, so the agent's `claim`
 stays as it is. Without a token, a harness session or a shell it exits 1.
 
 | Harness                      | Recipe                                                                                                                                               |
