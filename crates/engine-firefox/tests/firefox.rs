@@ -1094,8 +1094,8 @@ async fn an_agents_keys_take_no_focus_from_a_person() {
     titles(&context, [&behind], [&format!("{pressed} focus plain")]).await;
 }
 
-/// A person who goes on to another tab just as an agent presses a control takes
-/// no press from it and gets none doubled.
+/// Of a person's click and an agent's key in two tabs at once, neither is lost or
+/// doubled.
 #[tokio::test]
 async fn an_agents_key_and_a_persons_click_cross() {
     let firefox = firefox().await;
@@ -1103,7 +1103,10 @@ async fn an_agents_key_and_a_persons_click_cross() {
     let page = "data:text/html,<button onclick='document.title = ++n'>Count</button>\
         <script>let n = 0</script>";
     let agents = context.open_tab(Some(page)).await.unwrap();
-    let persons = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let page = "data:text/html,<input><script>let n = 0;\
+        onclick = (event) => { n += event.isTrusted };\
+        setInterval(() => document.title = `${document.hasFocus()} ${n}`)</script>";
+    let persons = context.open_tab(Some(page)).await.unwrap();
     let text = context.snapshot(&agents).await.unwrap().text;
     let (count, enter) = (ref_of(&text, "button"), "Enter".parse().unwrap());
     let text = context.snapshot(&persons).await.unwrap().text;
@@ -1117,8 +1120,27 @@ async fn an_agents_key_and_a_persons_click_cross() {
         };
         let (pressed, ()) = tokio::join!(context.press(&agents, Some(&count), &enter), click);
         pressed.unwrap();
-        titles(&context, [&agents, &persons], [&round.to_string(), "true"]).await;
+        let (agents_got, persons_got) = (round.to_string(), format!("true {round}"));
+        titles(&context, [&agents, &persons], [&agents_got, &persons_got]).await;
     }
+}
+
+/// A press that its deadline cuts short in a page that hangs: the next one waits
+/// until its keys are up, and gets its own.
+#[tokio::test]
+async fn an_agents_next_key_waits_for_one_that_was_cut_short() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let tab = context.open_tab(Some(&keys_page())).await.unwrap();
+    let text = context.snapshot(&tab).await.unwrap().text;
+    let hangs = ref_of(&text, r#"button "Hangs""#);
+    let shift = "Shift+Enter".parse().unwrap();
+    let first = context.press(&tab, Some(&hangs), &shift);
+    let cut = tokio::time::timeout(Duration::from_millis(1200), first).await;
+    assert!(cut.is_err(), "{cut:?}");
+    context.press(&tab, None, &shift).await.unwrap();
+    let both = "hangs Enter-up Shift-up hangs Enter-up Shift-up";
+    titles(&context, [&tab], [both]).await;
 }
 
 /// A dialog that the key opens leaves no key down, in front or behind a person's

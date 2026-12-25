@@ -5,6 +5,7 @@
 <button id="opens">Opens</button>
 <button id="leaves">Leaves</button>
 <button id="asks">Asks</button>
+<button id="hangs">Hangs</button>
 <input id="check" type="checkbox" aria-label="Check">
 <a id="link" href="#there">Link</a>
 <div contenteditable role="textbox" aria-label="Editor"></div>
@@ -18,6 +19,13 @@
     plain.onfocus = () => note('focus');
     prevents.onkeydown = (event) => event.preventDefault();
     leaves.onkeyup = () => leaves.remove();
+    // Hangs on the way down, and again as Shift comes up.
+    const hang = (ms) => { for (const until = Date.now() + ms; Date.now() < until;); };
+    hangs.onkeydown = ({ key }) => key === 'Enter' && hang(2000);
+    hangs.onkeyup = ({ key }) => {
+        note(`${key}-up`);
+        if (key === 'Shift') hang(500);
+    };
     asks.onclick = () => alert('Sure?');
     opens.onclick = () => note(window.open('about:blank') ? 'opened' : 'refused');
     opens.onkeyup = opens.onclick;

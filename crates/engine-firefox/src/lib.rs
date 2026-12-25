@@ -124,6 +124,8 @@ struct Page {
     issued: VecDeque<Range<u64>>,
     console: VecDeque<ConsoleMessage>,
     requests: VecDeque<NetworkRequest>,
+    /// Held for an agent's keys until they are up again.
+    keys: Arc<tokio::sync::Mutex<()>>,
     /// Where the person's button went down, while it is.
     pressed: Option<[f64; 2]>,
     /// What the person scrolled that made no whole pixel yet.
@@ -1020,13 +1022,6 @@ impl FirefoxContext {
         }
     }
 
-    /// Lets go of what an agent's keys left down in the tab.
-    async fn release_keys_of(&self, context: &str) -> Result<()> {
-        let params = json!({ "context": context });
-        self.call("input.releaseActions", params, CALL).await?;
-        Ok(())
-    }
-
     /// The first of `count` ref numbers no page has.
     fn reserve_refs(&self, count: u64) -> Result<u64> {
         let first = self.next_ref.fetch_add(count, Ordering::Relaxed);
@@ -1303,6 +1298,7 @@ impl Context for FirefoxContext {
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
         let context = self.context(tab)?;
         self.unless_dialog(&context, async {
+            let keys = self.agent_keys(&context).await?;
             match r {
                 Some(r) => self.input(&context, r, "focus", json!([])).await?,
                 None => {
@@ -1313,11 +1309,11 @@ impl Context for FirefoxContext {
             match key.key.code.as_str() {
                 "Enter" | "Space" => self.press_control(&context, key).await?,
                 _ => {
-                    let keys = chord_actions(key);
-                    self.type_in(&context, &context, "keyboard", keys).await?;
+                    let chord = chord_actions(key);
+                    self.type_in(&context, &context, "keyboard", chord).await?;
                 }
             }
-            self.release_keys_of(&context).await
+            self.named(keys.let_go().await)
         })
         .await
     }
@@ -1332,9 +1328,10 @@ impl Context for FirefoxContext {
                     json!({ "type": "keyDown", "value": "\u{E017}" }),
                     json!({ "type": "keyUp", "value": "\u{E017}" }),
                 ];
+                let keys = self.agent_keys(&context).await?;
                 self.type_in(&context, &context, "keyboard", delete.to_vec())
                     .await?;
-                return self.release_keys_of(&context).await;
+                return self.named(keys.let_go().await);
             }
             self.input(&context, r, "type", json!([text])).await
         })

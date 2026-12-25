@@ -246,19 +246,45 @@ const PRESS_UNFOCUSED: &str = "(() => {
     if (last.el.isConnected && last.el.matches(presses)) last.el.click();
 })()";
 
-/// Ends [`NOTE_KEY`] and lets go of the keys when a dialog or the caller's
-/// deadline cuts the press short. Firefox does it once the dialog is answered.
-struct LetGo<'a>(&'a FirefoxContext, &'a str);
+/// An agent's turn at the keys of a tab. When a dialog or the caller's deadline
+/// cuts it short, Firefox lets go of the keys once the page answers again, and
+/// the next turn waits for that: the keys of its own would come up unheard.
+pub(crate) struct AgentKeys {
+    bidi: Arc<Bidi>,
+    context: String,
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
 
-impl Drop for LetGo<'_> {
+impl AgentKeys {
+    pub(crate) async fn let_go(mut self) -> Result<()> {
+        let params = json!({ "context": self.context });
+        let released = self.bidi.call("input.releaseActions", params, CALL).await;
+        self.turn = None;
+        released.map(drop)
+    }
+}
+
+impl Drop for AgentKeys {
     fn drop(&mut self) {
-        let Self(tab, context) = self;
-        if tokio::runtime::Handle::try_current().is_ok() {
-            // The first poll sends each.
-            let forget = "globalThis.clastKey?.stop.abort()";
-            let _ = tab.read::<Value>(context, forget).now_or_never();
-            let _ = tab.release_keys_of(context).now_or_never();
-        }
+        let Some(turn) = self.turn.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (bidi, context) = (self.bidi.clone(), self.context.clone());
+        runtime.spawn(async move {
+            // Ends [`NOTE_KEY`].
+            let forget = json!({
+                "expression": "globalThis.clastKey?.stop.abort()",
+                "target": { "context": context, "sandbox": SANDBOX },
+                "awaitPromise": false,
+            });
+            let release = json!({ "context": context });
+            let _ = tokio::join!(
+                bidi.call("script.evaluate", forget, CALL),
+                bidi.call("input.releaseActions", release, CALL),
+            );
+            drop(turn);
+        });
     }
 }
 
@@ -714,7 +740,6 @@ impl FirefoxContext {
     /// them only in the tab that has the focus. A person can take it meanwhile,
     /// so the page tells afterwards whether it had it.
     pub(crate) async fn press_control(&self, context: &str, chord: &Chord) -> Result<()> {
-        let let_go = LetGo(self, context);
         // Between two documents there is no control to press.
         lenient(self.read::<Value>(context, NOTE_KEY).await)?;
         let mut keys = chord_actions(chord);
@@ -727,11 +752,19 @@ impl FirefoxContext {
         // The key may have had the page replaced. Its user activation is the
         // click's too: one popup for the two.
         lenient(self.read::<Value>(context, PRESS_UNFOCUSED).await)?;
-        if !up.is_empty() {
-            self.type_in(context, context, "keyboard", up).await?;
+        if up.is_empty() {
+            return Ok(());
         }
-        std::mem::forget(let_go);
-        Ok(())
+        self.type_in(context, context, "keyboard", up).await
+    }
+
+    pub(crate) async fn agent_keys(&self, context: &str) -> Result<AgentKeys> {
+        let keys = self.page(context, |page| page.keys.clone())?;
+        Ok(AgentKeys {
+            bidi: self.bidi.clone(),
+            context: context.to_owned(),
+            turn: Some(keys.lock_owned().await),
+        })
     }
 
     /// Types in `target`, the tab `context` or a frame of it, with the tab in
