@@ -746,6 +746,132 @@ async fn a_waiting_load_in_firefox_stops_at_a_takeover() {
     assert_eq!(title, "Counter");
 }
 
+/// Ends the processes of the web pages `service` shows, as a crash does.
+fn crash_pages(service: &Service) {
+    let below = tree(service.child.id());
+    let pages: Vec<u32> = processes()
+        .into_iter()
+        .filter(|p| below.contains(&p.pid) && p.comm.starts_with("Isolated Web"))
+        .map(|p| p.pid)
+        .collect();
+    assert!(!pages.is_empty(), "no page has a process of its own");
+    for pid in pages {
+        // Firefox's script engine takes a first SIGSEGV from outside for its own.
+        kill("-KILL", pid);
+    }
+}
+
+/// #877: a call on a page that crashed fails at once, and the tab says so until
+/// it loads a page.
+#[tokio::test]
+async fn a_crashed_firefox_tab_says_so_until_it_loads_a_page() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.firefox_token().await;
+    let mut ws = Client::connect(&service.socket, &token).await.unwrap();
+    let url = format!("{base}/counter.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    // Behind the other, and in another process.
+    let other = ws
+        .open_tab(Some("data:text/html,<title>Other</title>Still here"))
+        .await
+        .unwrap();
+    let button = ref_of(&ws.snapshot(&tab).await.unwrap().content.text, "button");
+    assert!(!ws.tab_info(&tab).await.unwrap().crashed);
+
+    crash_pages(&service);
+    let code = Some(ErrorCode::PageCrashed);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let snapshot = ws.snapshot(&tab).await.unwrap_err();
+        assert_eq!(snapshot.code(), code, "{snapshot}");
+        let screenshot = ws.screenshot(&tab).await.unwrap_err();
+        assert_eq!(screenshot.code(), code, "{screenshot}");
+        let click = ws.click(&tab, &button).await.unwrap_err();
+        assert_eq!(click.code(), code, "{click}");
+        let info = ws.tab_info(&tab).await.unwrap();
+        assert!(info.crashed && info.url == url, "{info:?}");
+        let crashed: Vec<_> = ws.list_tabs().await.unwrap();
+        let crashed: Vec<_> = crashed.iter().map(|t| (&t.tab, t.crashed)).collect();
+        assert_eq!(crashed, [(&tab, true), (&other, false)]);
+    })
+    .await
+    .expect("a call on a crashed tab waits");
+    let page = ws.snapshot(&other).await.unwrap().content.text;
+    assert!(page.contains("Still here"), "{page}");
+
+    ws.navigate(&tab, &url).await.unwrap();
+    assert!(!ws.tab_info(&tab).await.unwrap().crashed);
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    ws.click(&tab, &ref_of(&page, "button")).await.unwrap();
+    // Crashed again, with no call between.
+    crash_pages(&service);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ws.tab_info(&tab).await.unwrap().crashed {
+        assert!(Instant::now() < deadline, "the crash is not told");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// #877: a press the page crashed in hands the tab back at once, and leaves no
+/// button held in the next page.
+#[tokio::test]
+async fn a_press_that_crashes_a_firefox_page_ends_at_once() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let owner = || Client::connect(&service.socket, &token);
+    let grant = owner()
+        .await
+        .unwrap()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let url = format!("{base}/hold.html");
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let mut person = owner().await.unwrap();
+    let down = |y| DriveInput::Down {
+        x: 20.0,
+        y,
+        count: 1,
+    };
+    let press = person.browser().drive(&grant.workspace, &tab, down(100.0));
+    let crash = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        crash_pages(&service);
+        Instant::now()
+    };
+    let (pressed, crashed) = tokio::join!(press, crash);
+    let pressed = pressed.unwrap_err();
+    assert_eq!(pressed.code(), Some(ErrorCode::PageCrashed), "{pressed}");
+    person
+        .browser()
+        .drive_end(&grant.workspace, &tab)
+        .await
+        .unwrap();
+    assert!(crashed.elapsed() < Duration::from_secs(1), "{crashed:?}");
+
+    agent.navigate(&tab, &url).await.unwrap();
+    for input in [
+        down(20.0),
+        DriveInput::Up {
+            x: 20.0,
+            y: 20.0,
+            count: 1,
+        },
+    ] {
+        let sent = person.browser().drive(&grant.workspace, &tab, input);
+        sent.await.unwrap();
+    }
+    person
+        .browser()
+        .drive_end(&grant.workspace, &tab)
+        .await
+        .unwrap();
+    let page = agent.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("down up click"), "{page}");
+}
+
 /// #843: a person goes on to another tab while the page they composed in hangs.
 /// The late hand back of that page takes the focus from no tab.
 #[tokio::test]

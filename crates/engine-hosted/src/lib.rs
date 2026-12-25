@@ -3567,6 +3567,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_crashed_page_is_told_until_the_next_document() {
+        let (ctx, session, tab) = with_tab(Timing::default()).await;
+        let url = ctx.tab_info(&tab).await.unwrap().url;
+        session.event(&tab.0, wire::HostEvent::Crashed);
+        assert!(ctx.crashed(&tab).await.unwrap());
+        assert_eq!(ctx.tab_info(&tab).await.unwrap().url, url);
+        let committed = wire::HostEvent::Committed {
+            url,
+            revision_hint: 4,
+            can_go_back: false,
+            can_go_forward: false,
+            initiator: None,
+        };
+        session.event(&tab.0, committed);
+        assert!(!ctx.crashed(&tab).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn same_document_history_updates_flags_at_the_same_revision() {
         let (ctx, session, tab) = with_tab(Timing::default()).await;
         session.event(

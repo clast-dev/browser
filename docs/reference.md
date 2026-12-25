@@ -241,11 +241,11 @@ Limits:
   context, so its tabs, cookies and storage are gone. Tabs in the new
   browser get ids like `t1@1`, which never repeat an old one. Other
   sessions' browsers are not affected.
-- If only a Chromium tab's page crashes, the tab stays. Calls that need the
-  page, also one running at the crash, fail at once with `page_crashed`, and
-  the tab's info and the tab list say `crashed` until a navigation or a
-  reload gives the tab a page again. A popup and its opener can share a
-  process and then crash together.
+- If only the page of a Chromium or Firefox tab crashes, the tab stays. Calls
+  that need the page, also one running at the crash, fail at once with
+  `page_crashed`, and the tab's info and the tab list say `crashed` until a
+  navigation or a reload gives the tab a page again. A popup and its opener can
+  share a process and then crash together.
 
 ### Settings
 

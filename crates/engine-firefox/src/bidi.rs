@@ -108,6 +108,17 @@ impl Bidi {
         lock(&self.state).crashed.contains(context)
     }
 
+    /// [`Self::crashed`], within a moment.
+    pub(crate) async fn tells_of_crash(&self, context: &str) -> bool {
+        let told = async {
+            while !self.crashed(context) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let within = Duration::from_millis(250);
+        tokio::time::timeout(within, told).await.is_ok()
+    }
+
     /// Sends `method`, whose result nobody needs. Works in a drop, also outside
     /// a runtime.
     pub(crate) fn tell(&self, method: &str, params: Value) {

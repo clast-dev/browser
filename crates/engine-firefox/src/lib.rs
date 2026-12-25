@@ -1131,6 +1131,10 @@ impl FirefoxContext {
         // As on WebKit: the document the script read must be the one the
         // events describe, whatever order the processes reported them in.
         if projection.url != url || self.page(&context, |p| p.revision)? != revision {
+            // Firefox shows a blank page before it tells of a crash.
+            if projection.url == "about:blank" && self.bidi.tells_of_crash(&context).await {
+                return Err(EngineError::PageCrashed);
+            }
             return Err(engine("page changed during snapshot; retry"));
         }
         if projection.stale {
