@@ -418,8 +418,9 @@ impl Drop for Noted<'_> {
 pub(crate) struct Mouse {
     turn: tokio::sync::Mutex<()>,
     /// Held while the windows of new popups are settled: those that Firefox has
-    /// not given another size, as it still may or as the page asked for none.
-    pub(crate) popups: tokio::sync::Mutex<Vec<String>>,
+    /// not given another size, as it still may or as the page asked for none,
+    /// and since when.
+    pub(crate) popups: tokio::sync::Mutex<Vec<(String, Instant)>>,
     /// The browsing context of the person's newest input, which keeps the focus
     /// until an agent acts there: the person has handed it back by then.
     person_in: Mutex<Option<String>>,
@@ -428,15 +429,16 @@ pub(crate) struct Mouse {
 }
 
 impl Mouse {
-    /// Gives the window of the new `popup` the size of the others, between two
+    /// Gives the `window` of the new `popup` the size of the others, between two
     /// events of the mouse, and the front back to the tab that had it, or to
     /// `opener` when that one is gone.
     pub(crate) async fn settle_popup(
         &self,
         bidi: &Bidi,
+        window: String,
         popup: &str,
         opener: Option<String>,
-        unsized_yet: &mut Vec<String>,
+        unsized_yet: &mut Vec<(String, Instant)>,
     ) {
         let _turn = self.turn.lock().await;
         // Firefox tells of a popup before it gives its window the size the page
@@ -448,13 +450,15 @@ impl Mouse {
             .await;
         // Of popups that open together, the earlier ones get theirs only once the
         // last has loaded, so each one looks after those before it too.
-        // Each is put right once: a page may resize its popup later.
+        // Each is put right once, and soon: a page may resize its popup later.
+        unsized_yet.retain(|(_, since)| since.elapsed() < SHOWN_WITHIN);
+        unsized_yet.push((window, Instant::now()));
         let listed = bidi
             .call("browser.getClientWindows", json!({}), FRONT_WITHIN)
             .await;
         if let Ok(listed) = listed {
             let [width, height] = crate::WINDOW;
-            for window in std::mem::take(unsized_yet) {
+            for (window, since) in std::mem::take(unsized_yet) {
                 let mut windows = listed["clientWindows"].as_array().into_iter().flatten();
                 // One that is closed, or at rest and so sized long ago.
                 let Some(now) =
@@ -463,7 +467,7 @@ impl Mouse {
                     continue;
                 };
                 if now["width"] == width && now["height"] == height {
-                    unsized_yet.push(window);
+                    unsized_yet.push((window, since));
                     continue;
                 }
                 let params = json!({

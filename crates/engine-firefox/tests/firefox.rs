@@ -1395,6 +1395,29 @@ async fn a_popup_takes_no_focus_from_a_third_tab() {
     titles(&context, [&typed_in], ["true"]).await;
 }
 
+/// Also one that opened with the full size, once Firefox had its time to size it.
+#[tokio::test]
+async fn a_popup_keeps_the_size_its_page_gives_it_later() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='popups[0]?.resizeTo(800, 600); popups.push(window.open(``))'>\
+        Open</button><script>const popups = [];\
+        setInterval(() => document.title = popups.map(w => `${w.innerWidth} ${w.outerHeight}`))\
+        </script>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    let wheel = || DriveInput::Wheel(AT, [0.0, 40.0]);
+    context.click(&opener, &button).await.unwrap();
+    titles(&context, [&opener], ["1366 768"]).await;
+    // An input waits until the popup is settled.
+    send(&context, &opener, wheel()).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    context.click(&opener, &button).await.unwrap();
+    send(&context, &opener, wheel()).await;
+    titles(&context, [&opener], ["800 600,1366 768"]).await;
+}
+
 /// Firefox sizes the first of several popups only once the last has loaded.
 #[tokio::test]
 async fn popups_of_three_tabs_at_once_all_get_the_full_size() {

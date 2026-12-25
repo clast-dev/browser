@@ -943,9 +943,8 @@ impl FirefoxContext {
             let mut unsized_yet = mouse.popups.lock().await;
             let new = std::mem::take(&mut lock(&tabs).3);
             for (window, popup, opener) in new {
-                unsized_yet.push(window);
                 mouse
-                    .settle_popup(&bidi, &popup, opener, &mut unsized_yet)
+                    .settle_popup(&bidi, window, &popup, opener, &mut unsized_yet)
                     .await;
             }
         }))
