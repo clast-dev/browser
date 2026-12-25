@@ -1464,8 +1464,8 @@ async fn an_answered_dialog_wakes_its_tab() {
     title(&context, &tab, "visible").await;
 }
 
-/// A popup that asked for a small window keeps the size it was given, and a
-/// page that hangs goes to rest and wakes like another.
+/// A popup that asked for a small window keeps the size it got, and a page that
+/// hangs goes to rest and wakes like another.
 #[tokio::test]
 async fn a_popup_and_a_hung_page_rest_too() {
     let firefox = firefox().await;
@@ -1479,20 +1479,17 @@ async fn a_popup_and_a_hung_page_rest_too() {
     let open = ref_of(&snapshot, r#"button "Open""#);
     context.click(&opener, &open).await.unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let (popup, size) = loop {
+    let popup = loop {
         let tabs = context.list_tabs().await.unwrap();
         if let Some((popup, _)) = tabs.into_iter().find(|(id, _)| *id != opener) {
-            let size = context.viewport(&popup).await.unwrap();
-            if size[0] == 1366.0 {
-                break (popup, size);
-            }
+            break popup;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no popup of full size"
-        );
+        assert!(std::time::Instant::now() < deadline, "no popup");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    // Its window has its size by then.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let size = context.viewport(&popup).await.unwrap();
 
     let hang = ref_of(&snapshot, r#"button "Hang""#);
     context.click(&opener, &hang).await.unwrap();

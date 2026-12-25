@@ -1,5 +1,5 @@
 //! Tabs nobody uses go to rest ([`Context::freeze_idle`]). Firefox has no
-//! freeze, but the page of a minimized window draws nothing and its timers run
+//! freeze, but in a minimized window a page's timers and animation frames run
 //! about once a second. It keeps its state and size, and the focus stays where
 //! it is.
 //!
