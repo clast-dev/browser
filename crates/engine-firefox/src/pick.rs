@@ -298,6 +298,7 @@ impl FirefoxContext {
 mod tests {
     use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
+    use clast_browser_engine::Context as _;
     use futures_util::{SinkExt, StreamExt};
     use tokio::sync::{Notify, mpsc};
     use tokio_tungstenite::tungstenite::Message;
@@ -440,6 +441,28 @@ mod tests {
             "{ends:?}"
         );
         assert_eq!(removed(&mut calls).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_title_read_while_the_page_is_replaced_is_read_again() {
+        let (context, tab, mut calls, say) = session().await;
+        let title = |text: &str| json!({ "type": "string", "value": json!(text).to_string() });
+        let replaced = async {
+            let read = next(&mut calls).await;
+            let commit = json!({ "context": "top", "url": "https://b.test/" });
+            let method = "browsingContext.navigationCommitted";
+            say.send(json!({ "type": "event", "method": method, "params": commit }))
+                .unwrap();
+            say.send(answer(&read, title("A"))).unwrap();
+            let read = next(&mut calls).await;
+            say.send(answer(&read, title("B"))).unwrap();
+        };
+        let (info, ()) = tokio::join!(context.tab_info(&tab), replaced);
+        let info = info.unwrap();
+        assert_eq!(
+            (&*info.title, &*info.url, info.revision),
+            ("B", "https://b.test/", 1)
+        );
     }
 
     #[test]

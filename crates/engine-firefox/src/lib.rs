@@ -1139,13 +1139,20 @@ impl Context for FirefoxContext {
 
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
         let context = self.context(tab)?;
-        let title = from_page_json(
-            &self
-                .evaluate(&context, "JSON.stringify(document.title)".into())
-                .await?,
-        )
-        .map_err(|e| engine(format!("invalid title: {e}")))?;
-        let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
+        let (title, url, revision) = loop {
+            let before = self.page(&context, |p| p.revision)?;
+            let title = from_page_json(
+                &self
+                    .evaluate(&context, "JSON.stringify(document.title)".into())
+                    .await?,
+            )
+            .map_err(|e| engine(format!("invalid title: {e}")))?;
+            let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
+            // Otherwise it can be the title of the document before.
+            if revision == before {
+                break (title, url, revision);
+            }
+        };
         // This engine has no back or forward (no History capability), and a
         // page's own history API cannot see entries of other origins.
         Ok(TabInfo {

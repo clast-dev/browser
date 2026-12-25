@@ -11,8 +11,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    BrowserMode, Client, DriveInput, Error, ErrorCode, Event, Gesture, Origin, Unit, Watch,
-    WorkspaceEngine, WorkspaceOptions,
+    BrowserMode, Client, CloseReason, DriveInput, Error, ErrorCode, Event, Gesture, Origin, Unit,
+    Watch, WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -713,6 +713,38 @@ async fn a_stuck_frame_holds_up_no_input_to_a_watched_firefox_tab() {
     let page = agent.snapshot(&tab).await.unwrap().content.text;
     assert!(page.contains("round 2 and on"), "{page}");
     println!("input beside the stuck frame: {took:?}");
+}
+
+/// A close of the tab waits for no picture of it, and the picture that fails
+/// does not say why the tab closed.
+#[tokio::test]
+async fn a_firefox_tab_closed_during_a_screenshot_was_closed_by_the_client() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.firefox_token().await;
+    let client = || Client::connect(&service.socket, &token);
+    let mut ws = client().await.unwrap();
+    let tab = ws
+        .open_tab(Some(&format!("{base}/stuck-frame.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    ws.fill(&tab, &ref_of(&page, "Note"), "!").await.unwrap();
+    // The frame is busy for 10 seconds, and the picture waits for it.
+    let (mut viewer, shown) = (client().await.unwrap(), tab.clone());
+    let picture = tokio::spawn(async move {
+        let error = viewer.screenshot(&shown).await.unwrap_err();
+        (error.code(), viewer.last_close_reason())
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!picture.is_finished(), "the frame was not stuck");
+
+    let asked = Instant::now();
+    ws.close_tab(&tab).await.unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(5), "it waited");
+    let closed = (Some(ErrorCode::TabClosed), Some(CloseReason::Client));
+    assert_eq!(picture.await.unwrap(), closed);
+    let gone = ws.snapshot(&tab).await.unwrap_err();
+    assert_eq!((gone.code(), ws.last_close_reason()), closed);
 }
 
 /// The next result of a pick.

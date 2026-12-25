@@ -7,7 +7,7 @@
 //! The host's end is [`run`]; the service's is [`Launcher`] and
 //! [`HostProcess`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -384,6 +384,24 @@ struct Tabs {
     open: HashMap<String, Tab>,
     /// Popups announced so far; names the next one `p<n>`.
     popups: u64,
+    /// The tabs a call closes, until it is answered.
+    closing: HashSet<String>,
+}
+
+/// Lists its tab in [`Tabs::closing`].
+struct Closing<'a>(&'a Session, &'a str);
+
+impl<'a> Closing<'a> {
+    fn new(session: &'a Session, tab: &'a str) -> Self {
+        lock(&session.tabs).closing.insert(tab.to_owned());
+        Self(session, tab)
+    }
+}
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.tabs).closing.remove(self.1);
+    }
 }
 
 struct Session {
@@ -464,6 +482,8 @@ impl Session {
         // is dropped, and the workspace with it.
         // The call and the state it publishes share one budget.
         let deadline = tokio::time::Instant::now() + budget(&call);
+        let closes = matches!(call.call, HostOp::CloseTab);
+        let _closing = closes.then(|| Closing::new(self, &call.tab));
         let dialogs = self.tab(&call.tab, |tab| tab.dialogs).unwrap_or_default();
         let result = match tokio::time::timeout_at(deadline, self.run(&call)).await {
             Ok(result) => result,
@@ -498,6 +518,14 @@ impl Session {
                 for event in [HostEvent::DialogOpened { dialog }, HostEvent::DialogClosed] {
                     events.event(&call.tab, event).await?;
                 }
+            }
+        }
+        // A screenshot can run beside the tab's close, and fails before the
+        // close is answered. The service takes why the tab closed from the
+        // first answer it gets, which has to be the close's.
+        if !holds_its_tab(&call.call) && matches!(result, Err(EngineError::UnknownTab(_))) {
+            while lock(&self.tabs).closing.contains(&call.tab) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
         let (revision, outcome) = match result {
@@ -567,7 +595,7 @@ impl Session {
             return Err(EngineError::UnknownTab(call.tab.clone()));
         };
         if let Some(expected) = call.revision
-            && self.context.tab_info(&page).await?.revision != expected
+            && self.context.status(&page)?.revision != expected
         {
             return Err(EngineError::StaleRevision("the page changed".into()));
         }
@@ -609,8 +637,11 @@ impl Session {
             }
             HostOp::AnswerDialog { accept, text } => {
                 // The answer is for the dialog the service was told of, not
-                // for one that replaced it since.
+                // for one that replaced it since. It can answer before the
+                // report that it was told is noted here.
+                let telling = self.events.lock().await;
                 let open = ctx.identified_dialog(&page).await?.map(|(id, _)| id);
+                drop(telling);
                 if self.tab(&call.tab, |tab| tab.told.dialog != open) != Some(false) {
                     return Err(EngineError::NoDialog(call.tab.clone()));
                 }
