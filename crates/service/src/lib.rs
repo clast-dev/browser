@@ -6364,11 +6364,12 @@ impl Service {
                     |now: &Option<Arc<Drive>>| now.as_ref().is_none_or(|now| now.driven != driven);
                 let _ = drives.wait_for(other).await;
             };
-            // The take can wait long for an agent's call.
+            // The take can wait long for an agent's call. That call can end just
+            // as the person goes on: the newer tab counts.
             let taken = tokio::select! {
                 biased;
-                taken = take_tab(entry, ws, epoch, conn, tab.clone(), access) => taken,
                 () = gone_on => Err(replaced().into()),
+                taken = take_tab(entry, ws, epoch, conn, tab.clone(), access) => taken,
             };
             if let Err(e) = taken {
                 self.forget_drive(&driven);

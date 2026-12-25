@@ -395,6 +395,8 @@ async fn a_closed_window_makes_no_waiting_click_new_again() {
     let mut older = pin!(click_at(2.0));
     still_waits(&mut older).await;
     assert_eq!(lease_event(&mut events).await, taken(&env.tab));
+    // The answer to a later call, in no queue, says that the service has the click.
+    assert!(!drives(&env, &first, &other).await);
     take_at_once(&second, &env, &other).await;
     assert_eq!(lease_event(&mut events).await, taken(&other));
     drop(second);
