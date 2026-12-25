@@ -70,8 +70,13 @@ impl Item {
     }
 
     fn says(&self, waiting: usize) -> String {
-        let site = site(&self.request.origin);
-        let name = middle(self.name().unwrap_or_default(), MAX_NAME);
+        self.says_within(waiting, MAX_NAME, MAX_SITE)
+    }
+
+    /// As [`Self::says`], with this much of the file's name and of the site.
+    fn says_within(&self, waiting: usize, most: usize, most_site: usize) -> String {
+        let site = site(&self.request.origin, most_site);
+        let name = middle(self.name().unwrap_or_default(), most);
         match &self.state {
             State::Asking | State::Panel { .. } => {
                 let more = match waiting {
@@ -87,7 +92,7 @@ impl Item {
             State::Saving(_) => format!("Downloading “{name}”…"),
             State::Saved(path) => {
                 let saved = path.file_name().unwrap_or_default().to_string_lossy();
-                let saved = middle(&saved, MAX_NAME);
+                let saved = middle(&saved, most);
                 match path.parent() == downloads().as_deref() {
                     true => format!("“{saved}” is in Downloads."),
                     false => format!("“{saved}” was saved."),
@@ -131,9 +136,9 @@ impl Files {
 }
 
 /// The site of `origin` as a person knows it.
-fn site(origin: &str) -> String {
+fn site(origin: &str, most: usize) -> String {
     match origin.split_once("://") {
-        Some((_, host)) if !host.is_empty() => middle(host, MAX_SITE),
+        Some((_, host)) if !host.is_empty() => middle(host, most),
         _ => "this page".into(),
     }
 }
@@ -240,8 +245,7 @@ impl Shell {
         let shown = self.personal_tab()?;
         let items = &self.personal.files.0;
         let own = |item: &&Item| item.tab() == shown.0;
-        let here =
-            |item: &&Item| own(item) || !self.personal.tabs.iter().any(|p| p.tab.0 == item.tab());
+        let here = |item: &&Item| self.tells_here(item);
         let mut open = items.iter().filter(own).filter(|item| item.open());
         if let Some(first) = open.next() {
             return Some((first, open.count() + 1));
@@ -252,20 +256,30 @@ impl Shell {
         Some((last.or_else(|| items.iter().rev().find(over))?, 0))
     }
 
-    /// Takes the word of a saved file down once it was there to be read.
+    /// Whether the line above the page on show is the place for `item`.
+    fn tells_here(&self, item: &Item) -> bool {
+        let of = |tab: &Tab| tab.0 == item.tab();
+        self.personal_tab()
+            .is_some_and(|shown| of(shown) || !self.personal.tabs.iter().any(|page| of(&page.tab)))
+    }
+
+    /// Takes the word of a saved file down once its time in the line is over,
+    /// also if a question stands there now.
     fn drop_saved_later(&self, id: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |shell, cx| {
             loop {
                 cx.background_executor().timer(SAVED_FOR).await;
                 let waits = shell.update(cx, |shell, cx| {
-                    let shown = shell.shown_file().map(|(item, _)| item.request.id);
-                    if shown == Some(id) {
-                        shell.personal.files.remove(id);
-                        cx.notify();
+                    let items = &shell.personal.files.0;
+                    let item = items.iter().find(|item| item.request.id == id)?;
+                    if !shell.tells_here(item) {
+                        return Some(());
                     }
-                    shell.personal.files.item(id).is_some()
+                    shell.personal.files.remove(id);
+                    cx.notify();
+                    None
                 });
-                if !waits.unwrap_or(false) {
+                if !matches!(waits, Ok(Some(()))) {
                     return;
                 }
             }
@@ -435,7 +449,9 @@ impl Shell {
             State::Failed => theme.danger,
             _ => theme.foreground,
         };
-        let full = says.clone();
+        // Only for what the line leaves out: a hint covers the buttons.
+        let full = item.says_within(waiting, usize::MAX, usize::MAX);
+        let full = Some(full).filter(|full| *full != says);
         // Another line is another element, or the old one's hint would stay.
         let line = gpui::SharedString::from(format!("file-line-{id}-{says}"));
         let strip = div()
@@ -452,8 +468,11 @@ impl Shell {
                     .min_w_0()
                     .mr_1()
                     .truncate()
-                    .tooltip(move |window, cx| {
-                        sidebar_hint::build(&full, None, sidebar_hint::Place::Toolbar, window, cx)
+                    .when_some(full, |line, full| {
+                        let place = sidebar_hint::Place::Toolbar;
+                        line.tooltip(move |window, cx| {
+                            sidebar_hint::build(&full, None, place, window, cx)
+                        })
                     })
                     .child(says),
             )
@@ -536,11 +555,11 @@ mod tests {
 
     #[test]
     fn a_site_shows_the_end_that_says_whose_it_is() {
-        assert_eq!(site("https://shop.example"), "shop.example");
-        assert_eq!(site("http://127.0.0.1:8080"), "127.0.0.1:8080");
-        assert_eq!(site("null"), "this page");
+        assert_eq!(site("https://shop.example", MAX_SITE), "shop.example");
+        assert_eq!(site("http://127.0.0.1:8080", MAX_SITE), "127.0.0.1:8080");
+        assert_eq!(site("null", MAX_SITE), "this page");
         let long = format!("https://bank.example.{}.evil.example", "a".repeat(80));
-        assert!(site(&long).ends_with(".evil.example"));
+        assert!(site(&long, MAX_SITE).ends_with(".evil.example"));
         assert!(middle("ä".repeat(60).as_str(), 40).chars().count() == 41);
     }
 
@@ -712,5 +731,45 @@ mod tests {
             names,
             wanted.map(|path| path.to_string_lossy().to_lowercase())
         );
+    }
+
+    #[gpui::test]
+    fn a_saved_line_ends_in_its_time_also_behind_a_question(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let state = tempfile::tempdir().unwrap();
+        let (answers, _events) = Personal::new(state.path().into()).answer_files();
+        let shown = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(8);
+            shell.personal.requests = Some(requests);
+            let [tab, other] = ["t1", "t2"].map(|id| Tab(id.into()));
+            for id in [&tab, &other] {
+                shell.personal.tabs.push(Page::new(id.clone()));
+            }
+            shell.select_personal(tab, window, cx);
+            for (id, tab) in [(1, "t1"), (2, "t2")] {
+                shell.personal_file(download(id, tab, "a.pdf"), answers.clone(), window, cx);
+                shell.save_file(id, "/tmp/elsewhere/a.pdf".into(), false, cx);
+                shell.personal_file(FileEvent::Saved(id, true), answers.clone(), window, cx);
+            }
+            shell.personal_file(download(3, "t1", "b.pdf"), answers.clone(), window, cx);
+        });
+        shown.unwrap();
+        cx.executor().advance_clock(SAVED_FOR);
+        cx.run_until_parked();
+        let end = window.update(cx, |shell, window, cx| {
+            shell.answer_file(3, Choice::No, window, cx);
+            assert_eq!(shell.file_line(), None, "the old line is gone");
+            assert!(
+                shell.personal.files.item(2).is_some(),
+                "a hidden tab's waits"
+            );
+        });
+        end.unwrap();
     }
 }
