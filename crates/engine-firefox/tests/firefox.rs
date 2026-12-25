@@ -1110,7 +1110,7 @@ async fn lets_go_quietly(context: &FirefoxContext, shop: &str) {
 /// A page and a frame of another site below 50 pixels, which tell each click.
 /// The first press in the page has the frame tell it `holds` and then be busy for
 /// five seconds. One in the frame moves it, and the drag that follows has it tell
-/// `stalls` and be busy for two.
+/// `stalls` and be busy for two. A key in the frame keeps it busy for one.
 async fn page_that_tells_clicks() -> String {
     let page = "<body style='margin:0'>alpha\
          <iframe style='position:absolute;left:0;top:50px;border:0'></iframe><script>\
@@ -1125,6 +1125,7 @@ async fn page_that_tells_clicks() -> String {
          const busy = (ms) => setTimeout(() => { for (const t = Date.now() + ms; Date.now() < t;); }, 50);\
          onmessage = () => { tell('holds'); busy(5000); };\
          onmousedown = () => tell('moves');\
+         onkeydown = () => busy(1000);\
          onmousemove = (event) => {\
              if (event.buttons) { onmousemove = null; tell('stalls'); busy(2000); }\
          };\
@@ -1135,13 +1136,15 @@ async fn page_that_tells_clicks() -> String {
 
 /// The button goes down at `down` and comes up outside the page once the frame
 /// has told `busy` and is. Then nothing is clicked, and the next press at `next`
-/// has `clicked` told. Answers how long letting go took.
+/// has `clicked` told. With `cut`, the caller's deadline first cuts short a
+/// release in the frame. Answers how long letting go took.
 async fn let_go_while(
     down: [f64; 2],
     busy: &str,
     next: [f64; 2],
     clicked: &str,
     popups: bool,
+    cut: bool,
 ) -> Duration {
     let firefox = firefox().await;
     let context = &firefox.create_context().await.unwrap();
@@ -1161,6 +1164,14 @@ async fn let_go_while(
         pressed: true,
     };
     drive(DriveInput::Down { at: down, count: 1 }).await;
+    if cut {
+        drive(DriveInput::Key("a".parse().unwrap())).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let up = DriveInput::Up { at: next, count: 1 };
+        let up = context.drive_popups(tab, &up);
+        let up = tokio::time::timeout(Duration::from_millis(300), up).await;
+        assert!(up.is_err(), "{up:?}");
+    }
     let mut began = std::time::Instant::now();
     if busy == "stalls" {
         drive(away.clone()).await;
@@ -1190,7 +1201,7 @@ async fn let_go_while(
 #[tokio::test]
 async fn a_busy_frame_does_not_hold_back_a_release_beside_it() {
     let page = [20.0, 15.0];
-    let let_go = |popups| let_go_while(page, "holds", page, "page", popups);
+    let let_go = |popups| let_go_while(page, "holds", page, "page", popups, false);
     let (with, without) = tokio::join!(let_go(true), let_go(false));
     for took in [with, without] {
         // Up to half a second, more on a busy machine. The frame holds for 5.
@@ -1204,8 +1215,12 @@ async fn a_busy_frame_does_not_hold_back_a_release_beside_it() {
 #[tokio::test]
 async fn a_release_outside_waits_for_the_busy_frame_it_would_click_in() {
     let (frame, moved) = ([20.0, 65.0], [20.0, 265.0]);
-    let let_go = |popups| let_go_while(frame, "stalls", moved, "frame", popups);
-    tokio::join!(let_go(true), let_go(false));
+    let let_go = |popups, cut| let_go_while(frame, "stalls", moved, "frame", popups, cut);
+    tokio::join!(
+        let_go(true, false),
+        let_go(false, false),
+        let_go(true, true)
+    );
 }
 
 /// A page whose title lists the mouse events it got.

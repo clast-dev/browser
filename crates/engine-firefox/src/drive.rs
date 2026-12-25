@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::bidi::Bidi;
-use crate::{CALL, FirefoxContext, LOAD, Page, SANDBOX, chord_actions, engine, lock};
+use crate::{CALL, FirefoxContext, LOAD, SANDBOX, chord_actions, engine, lock};
 
 /// How long a load that cannot start gets to say so.
 const QUICK_FAILURE: Duration = Duration::from_millis(500);
@@ -385,7 +385,8 @@ struct Noted<'a> {
 impl Noted<'_> {
     async fn double_click(mut self) {
         let by = Instant::now() + CALL;
-        self.tab
+        let _ = self
+            .tab
             .each_but_busy(self.context, &self.target, DOUBLE_CLICK, by, self.others)
             .await;
         self.done = true;
@@ -612,16 +613,13 @@ impl FirefoxContext {
             // tab back: the button comes up, and nothing is clicked or dropped.
             DriveInput::Up { at, .. } if at[0] < 0.0 || at[1] < 0.0 => {
                 // Firefox clicks in the document the button went down in,
-                // wherever it comes up. Noted until it is up: a call cut short
-                // before that is made again.
-                let pressed_in =
-                    |page: &Page| page.pressed.as_ref().map(|press| press.document.clone());
-                let target = self.page(context, pressed_in)?;
+                // wherever it comes up.
+                let target = self.pressed(context, |pressed| pressed.document.clone());
                 let target = target.unwrap_or_else(|| context.to_owned());
                 self.set_swallowing(context, Some(target.clone()));
                 let all = self
                     .each_but_busy(context, &target, SWALLOW, mouse_by, FRAME_WITHIN)
-                    .await;
+                    .await?;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
                 self.set_pressed(context, None);
                 let others = if all { FRAME_WITHIN } else { Duration::ZERO };
@@ -630,17 +628,18 @@ impl FirefoxContext {
                 released?;
             }
             DriveInput::Up { at, count } => {
-                let still =
-                    self.set_pressed(context, None)
-                        .is_some_and(|Pressed { at: from, .. }| {
-                            (from[0] - at[0]).hypot(from[1] - at[1]) <= CLICK_SLOP
-                        });
+                let still = self
+                    .pressed(context, |Pressed { at: from, .. }| {
+                        (from[0] - at[0]).hypot(from[1] - at[1]) <= CLICK_SLOP
+                    })
+                    .unwrap_or(false);
                 let second = *count == 2 && still;
                 let noted = self.note_click(context, second, *at, mouse_by).await;
                 let armed = self
                     .arm(context, popups, false, Some((*at, mouse_by)))
                     .await?;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
+                self.set_pressed(context, None);
                 if let Some(noted) = noted {
                     noted.double_click().await;
                 }
@@ -792,10 +791,16 @@ impl FirefoxContext {
             .map_err(|e| engine(format!("invalid page script result: {e}")))
     }
 
-    fn set_pressed(&self, context: &str, pressed: Option<Pressed>) -> Option<Pressed> {
-        let mut tabs = lock(&self.tabs);
-        let page = tabs.0.get_mut(context)?;
-        std::mem::replace(&mut page.pressed, pressed)
+    /// Notes where the button went down, until it is up: a release that is cut
+    /// short before it is sent is made again.
+    fn set_pressed(&self, context: &str, pressed: Option<Pressed>) {
+        if let Some(page) = lock(&self.tabs).0.get_mut(context) {
+            page.pressed = pressed;
+        }
+    }
+
+    fn pressed<T>(&self, context: &str, read: impl FnOnce(&Pressed) -> T) -> Option<T> {
+        lock(&self.tabs).0.get(context)?.pressed.as_ref().map(read)
     }
 
     fn composing(&self, context: &str) -> Option<String> {
@@ -828,7 +833,8 @@ impl FirefoxContext {
     /// get `others`.
     pub(crate) async fn unswallow(&self, context: &str, target: &str, others: Duration) {
         let by = Instant::now() + CALL;
-        self.each_but_busy(context, target, UNSWALLOW, by, others)
+        let _ = self
+            .each_but_busy(context, target, UNSWALLOW, by, others)
             .await;
     }
 
@@ -947,7 +953,7 @@ impl FirefoxContext {
     /// it is being replaced, has no click to handle. `target`, the one the click
     /// goes to, gets until `by`. The others, a frame in the target's process
     /// among them, get `within` from then on: one that is busy runs `script`
-    /// later. Answers whether none was.
+    /// later. Answers whether none was, and fails when the target still is.
     async fn each_but_busy(
         &self,
         context: &str,
@@ -955,7 +961,7 @@ impl FirefoxContext {
         script: &str,
         by: Instant,
         within: Duration,
-    ) -> bool {
+    ) -> Result<bool> {
         let documents = self.documents(context);
         let others = documents.iter().filter(|document| *document != target);
         let mut others = pin!(join_all(
@@ -963,13 +969,14 @@ impl FirefoxContext {
         ));
         let wanted = self.read::<Value>(target, script);
         let mut wanted = pin!(tokio::time::timeout_at(by, wanted));
+        let busy = |_| EngineError::Timeout("a click's document".into());
         tokio::select! {
             biased;
-            _ = &mut others => {
-                let _ = wanted.await;
-                true
+            _ = &mut others => wanted.await.map(|_| true).map_err(busy),
+            ran = &mut wanted => {
+                let _ = ran.map_err(busy)?;
+                Ok(tokio::time::timeout(within, others).await.is_ok())
             }
-            _ = &mut wanted => tokio::time::timeout(within, others).await.is_ok(),
         }
     }
 
@@ -1018,7 +1025,7 @@ impl FirefoxContext {
             done: false,
         };
         let all = self.each_but_busy(context, &noted.target, NOTE_CLICK, by, FRAME_WITHIN);
-        if !all.await {
+        if !matches!(all.await, Ok(true)) {
             noted.others = Duration::ZERO;
         }
         Some(noted)
