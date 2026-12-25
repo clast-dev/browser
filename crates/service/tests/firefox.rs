@@ -1320,6 +1320,53 @@ async fn a_page_that_never_loads_times_out_and_the_workspace_stays() {
     ws.snapshot(&tab).await.unwrap();
 }
 
+/// An open cut off while its page loads leaves no tab: nobody got its id.
+/// The page's own connection ends too, so Firefox closed the tab.
+#[tokio::test]
+async fn an_open_cut_off_by_its_client_leaves_no_firefox_tab() {
+    let service = Service::start().await;
+    let token = service.firefox_token().await;
+    let mut watcher = Client::connect(&service.socket, &token).await.unwrap();
+    let kept = watcher.open_tab(None).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    // Says that it hangs, and does before it has loaded.
+    let hangs = "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\n\r\n\
+                 <script>navigator.sendBeacon('hangs'); for (;;);</script>";
+
+    for (cancels, answer) in [(true, ""), (false, ""), (true, hangs)] {
+        // Only protocol 4 can cancel a call. Protocol 3 hangs up.
+        let agent = match cancels {
+            true => Client::connect_negotiated(&service.socket, &token).await,
+            false => Client::connect(&service.socket, &token).await,
+        };
+        let mut agent = agent.unwrap();
+        let loads = async {
+            let mut page = listener.accept().await.unwrap().0;
+            page.write_all(answer.as_bytes()).await.unwrap();
+            if !answer.is_empty() {
+                listener.accept().await.unwrap();
+            }
+            page
+        };
+        let mut page = tokio::select! {
+            page = loads => page,
+            opened = agent.open_tab(Some(&url)) => panic!("loaded: {opened:?}"),
+        };
+        let _agent = cancels.then_some(agent);
+
+        let case = format!("cancels: {cancels}, answer: {answer:?}");
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            let _ = page.read_to_end(&mut Vec::new()).await;
+        });
+        assert!(closed.await.is_ok(), "still loads ({case})");
+        let tabs = watcher.list_tabs().await.unwrap();
+        let tabs: Vec<_> = tabs.into_iter().map(|t| t.tab).collect();
+        assert_eq!(tabs, std::slice::from_ref(&kept), "{case}");
+    }
+    watcher.snapshot(&kept).await.unwrap();
+}
+
 /// A page's `window.open` makes a tab: the service lists it, announces it
 /// to subscribers, serves it like any tab and frees it when it closes.
 #[tokio::test]
