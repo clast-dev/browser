@@ -55,8 +55,13 @@ const CLICK_SLOP: f64 = 4.0;
 /// Run before the second press of a double-click: remembers it for
 /// [`NOTE_CLICK`]. A page that prevents the press gets no word selected.
 const NOTE_PRESS: &str = "(() => {
-    globalThis.clastNotePress ??= (event) => { globalThis.clastPress = event; };
-    addEventListener('mousedown', clastNotePress, { capture: true, once: true });
+    globalThis.clastPress = null;
+    globalThis.clastNotePress ??= (event) => {
+        if (!event.isTrusted) return;
+        removeEventListener('mousedown', clastNotePress, true);
+        globalThis.clastPress = event;
+    };
+    addEventListener('mousedown', clastNotePress, true);
 })()";
 
 /// Makes the next click in this document the second of a double-click: right
@@ -570,7 +575,7 @@ impl FirefoxContext {
             DriveInput::Down { at, count } => {
                 self.set_pressed(context, Some(*at));
                 if *count == 2 {
-                    self.each_document(context, NOTE_PRESS).await;
+                    self.note_press(context).await;
                 }
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))
@@ -605,7 +610,7 @@ impl FirefoxContext {
             }
             DriveInput::Click { at, count } => {
                 if *count == 2 {
-                    self.each_document(context, NOTE_PRESS).await;
+                    self.note_press(context).await;
                 }
                 let noted = self.note_click(context, *count == 2).await;
                 let armed = self
@@ -899,6 +904,17 @@ impl FirefoxContext {
         for document in self.documents(context) {
             let _ = self.read::<Value>(&document, script).await;
         }
+    }
+
+    /// Has the documents of the tab remember the next press. A frame that is
+    /// busy does not hold the press back: it may be for another one.
+    async fn note_press(&self, context: &str) {
+        let documents = self.documents(context);
+        let noted = documents.iter().map(|document| {
+            let note = self.read::<Value>(document, NOTE_PRESS);
+            tokio::time::timeout(FRAME_WITHIN, note)
+        });
+        join_all(noted).await;
     }
 
     /// Has the documents of the tab take the next click as the second of a

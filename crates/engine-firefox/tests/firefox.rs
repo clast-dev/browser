@@ -761,6 +761,54 @@ async fn a_double_click_selects_the_word_before_the_page_looks() {
     }
 }
 
+/// Serves a page and, from another site, its frame. The first click has the frame
+/// tell the page `holds` and then be busy for five seconds.
+async fn page_beside_a_busy_frame() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let page = format!(
+        "<body>alpha<iframe src='http://localhost:{port}/frame'></iframe><script>\
+         onmessage = (event) => document.title = event.data;\
+         onclick = () => frames[0].postMessage('', '*');</script>"
+    );
+    let frame = "<script>onmessage = () => {\
+         parent.postMessage('holds', '*');\
+         setTimeout(() => { for (const t = Date.now() + 5000; Date.now() < t;); }, 50);\
+         }; parent.postMessage('ready', '*');</script>";
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).await.unwrap_or(0);
+            let framed = request[..read].starts_with(b"GET /frame");
+            let body = if framed { frame } else { &page };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    format!("http://127.0.0.1:{port}/")
+}
+
+#[tokio::test]
+async fn a_busy_frame_does_not_hold_back_the_press_of_a_double_click() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = page_beside_a_busy_frame().await;
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    title(&context, &tab, "ready").await;
+    let at = [20.0, 15.0];
+    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+    title(&context, &tab, "holds").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let began = std::time::Instant::now();
+    send(&context, &tab, DriveInput::Down { at, count: 2 }).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
 /// A dialog the second click opens ends the call. No `dblclick` comes while the
 /// page still handles that click.
 #[tokio::test]
