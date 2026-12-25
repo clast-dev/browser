@@ -20,7 +20,7 @@ use clast_browser_engine::{
     Engine, EngineError, TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, Status, ensure_firefox};
-use clast_browser_engine_hosted::HostedContext;
+use clast_browser_engine_hosted::{HostedContext, holds_its_tab};
 use clast_browser_protocol::{
     Area, Bounds, DialogKind, ErrorBody, ErrorCode, HostDialog, LoadState, NetworkRequest,
     monotonic_now_ms,
@@ -216,7 +216,9 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
         .create_context()
         .await
         .map_err(|e| format!("firefox context: {e}"))?;
-    let names: Vec<&str> = CAPABILITIES.iter().map(|c| c.name()).collect();
+    let mut names: Vec<&str> = CAPABILITIES.iter().map(|c| c.name()).collect();
+    // [`Lanes`]: the service keeps a change that would wait here.
+    names.push("tab_order");
     // The service owns this private pipe. Report only the parent we launched.
     writeln!(
         std::io::stdout().lock(),
@@ -362,19 +364,6 @@ impl Lanes {
         }
         next
     }
-}
-
-/// Whether the calls behind this one wait until it is done. A picture of the
-/// viewport changes nothing and can take as long as a frame of another site is
-/// busy, while the page around it takes input. A watched tab always has one
-/// under way.
-fn holds_its_tab(call: &HostOp) -> bool {
-    !matches!(
-        call,
-        HostOp::Screenshot {
-            area: Area::Viewport
-        }
-    )
 }
 
 /// What the host knows of its tabs: host tab id (the service's) to Firefox tab.

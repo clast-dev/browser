@@ -11,7 +11,7 @@
 //! tabs again), so a tab's revision never goes back and every number a
 //! client holds stays valid across a host loss.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -25,8 +25,8 @@ use clast_browser_engine::{
     InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField,
     NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
     RequestDetails, RequestStep, ResponseBody, Result, Screenshot, SelectedOption, SentBody,
-    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
-    Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
+    StartCheck, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TabStats, Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -228,6 +228,9 @@ impl OutgoingCall {
             return None;
         }
         h.writing_since = Some(Instant::now());
+        if let Some(running) = h.running.as_mut().filter(|_| holds_its_tab(&self.call)) {
+            running.insert(self.id, self.tab.clone());
+        }
         if matches!(self.call, wire::HostOp::KeyDown { .. })
             && let Ok(t) = st.tab(&TabId(self.tab.clone()))
         {
@@ -252,36 +255,77 @@ impl OutgoingCall {
     }
 }
 
+/// Whether a host that declares `tab_order` runs the tab's next call only once
+/// `call` is done. A picture of the viewport changes nothing and can take as
+/// long as a frame of another site is busy, while the page around it takes
+/// input. A watched tab always has one under way.
+pub fn holds_its_tab(call: &wire::HostOp) -> bool {
+    !matches!(
+        call,
+        wire::HostOp::Screenshot {
+            area: wire::Area::Viewport
+        }
+    )
+}
+
+/// Whether `op` changes the tab's page in a way that a takeover stops until it
+/// is on its way ([`clast_browser_engine::may_start`]).
+fn starts(op: &wire::HostOp) -> bool {
+    use wire::HostOp as H;
+    matches!(
+        op,
+        H::CloseTab
+            | H::Navigate { .. }
+            | H::Back
+            | H::Forward
+            | H::Reload
+            | H::Stop
+            | H::SetViewport { .. }
+    )
+}
+
 /// Whether a queued call has left for the host. The writer takes the claim
 /// before it writes; a caller that gives up cancels it first, so a call
 /// nobody waits for is never delivered late, and a caller can tell a call
 /// that never left from one that may have run.
-#[derive(Debug, Clone, Default)]
-struct Claim(Arc<AtomicU8>);
+#[derive(Clone, Default)]
+struct Claim {
+    state: Arc<AtomicU8>,
+    /// For a call that [`starts`] a change: whether it still may. A takeover
+    /// refuses it for as long as it is not written.
+    start: Option<StartCheck>,
+}
 
 const QUEUED: u8 = 0;
 const WRITTEN: u8 = 1;
 const CANCELLED: u8 = 2;
 
 impl Claim {
+    fn of(op: &wire::HostOp) -> Self {
+        Self {
+            start: starts(op).then(StartCheck::current),
+            ..Self::default()
+        }
+    }
+
     /// The writer may send the call.
     fn begin(&self) -> bool {
-        self.0
+        self.state
             .compare_exchange(QUEUED, WRITTEN, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
     fn cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == CANCELLED
+        self.state.load(Ordering::SeqCst) == CANCELLED
     }
 
     fn written(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == WRITTEN
+        self.state.load(Ordering::SeqCst) == WRITTEN
     }
 
     /// The call will never be sent; false when it already was.
     fn cancel(&self) -> bool {
-        self.0
+        self.state
             .compare_exchange(QUEUED, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
@@ -507,6 +551,12 @@ struct Host {
     heard: Instant,
     /// Since when the writer has been on its current line.
     writing_since: Option<Instant>,
+    /// For a host that declares `tab_order` (it runs the calls of a tab one at
+    /// a time, in the order they come): the calls it was sent and has not
+    /// answered, with their tabs, also those whose caller gave up.
+    running: Option<HashMap<u64, String>>,
+    /// Woken by each answer.
+    answered: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -702,7 +752,9 @@ impl HostedContext {
         capabilities.extend([Capability::Events, Capability::Budget, Capability::Takeover]);
         capabilities.dedup();
         let pointer_hold = declared.iter().any(|n| n == "pointer_hold");
+        let tab_order = declared.iter().any(|n| n == "tab_order");
         let gone = Arc::new(Notify::new());
+        let answered = Arc::new(Notify::new());
         st.host = Some(Host {
             generation,
             ref_epoch,
@@ -712,6 +764,8 @@ impl HostedContext {
             capabilities,
             heard: Instant::now(),
             writing_since: None,
+            running: tab_order.then(HashMap::new),
+            answered: answered.clone(),
         });
         let expires = Instant::now() + self.shared.timing.deadline;
         let mut reopen = Vec::new();
@@ -837,7 +891,11 @@ impl HostedContext {
         Ok(HostSession {
             shared: self.shared.clone(),
             generation,
-            queue: Some(queue),
+            queue: Some(Queue {
+                ids: queue,
+                waiting: VecDeque::new(),
+                answered,
+            }),
             gone,
         })
     }
@@ -1002,7 +1060,7 @@ impl Shared {
         };
         st.next_call += 1;
         let id = st.next_call;
-        let claim = Claim::default();
+        let claim = Claim::of(&op);
         let opens = matches!(op, wire::HostOp::OpenTab { .. });
         let closes = matches!(op, wire::HostOp::CloseTab);
         let awaits_pick = matches!(op, wire::HostOp::PickStart);
@@ -1137,11 +1195,7 @@ impl HostedContext {
     }
 
     async fn call(&self, tab: &TabId, op: wire::HostOp) -> Result<Answer> {
-        use wire::HostOp as H;
-        if matches!(
-            op,
-            H::CloseTab | H::Navigate { .. } | H::Back | H::Forward | H::Reload | H::Stop
-        ) {
+        if starts(&op) {
             clast_browser_engine::may_start()?;
         }
         let queued = self.enqueue(&mut self.shared.lock(), tab, op)?;
@@ -1537,15 +1591,27 @@ fn host_error(
 pub struct HostSession {
     shared: Arc<Shared>,
     generation: u64,
-    queue: Option<mpsc::UnboundedReceiver<u64>>,
+    queue: Option<Queue>,
     gone: Arc<Notify>,
 }
+
+/// The ids of the calls to write.
+struct Queue {
+    ids: mpsc::UnboundedReceiver<u64>,
+    /// Those that came, in order, until each is written.
+    waiting: VecDeque<u64>,
+    /// [`Host::answered`].
+    answered: Arc<Notify>,
+}
+
+/// How often the calls that wait to be written are checked for a takeover.
+const START_CHECK: Duration = Duration::from_millis(100);
 
 /// The calls for a host, apart from its replies and events: a connection
 /// reads one and writes the other at the same time, so neither waits on the
 /// other.
 pub struct HostCalls {
-    queue: mpsc::UnboundedReceiver<u64>,
+    queue: Queue,
     shared: Arc<Shared>,
     generation: u64,
 }
@@ -1558,36 +1624,83 @@ impl HostCalls {
 }
 
 /// The next call still worth writing, including overlay cleanup past its deadline.
-async fn next_live(
-    queue: &mut mpsc::UnboundedReceiver<u64>,
-    shared: &Shared,
-    generation: u64,
-) -> Option<OutgoingCall> {
+async fn next_live(queue: &mut Queue, shared: &Shared, generation: u64) -> Option<OutgoingCall> {
     loop {
         cookies::first_delete_done(shared, generation).await;
-        let id = queue.recv().await?;
-        let call = {
-            let mut st = shared.lock();
-            if let Some(pending) = st
-                .pending
-                .get_mut(&id)
-                .filter(|p| p.generation == generation)
-            {
-                let call = pending.outgoing.take();
-                if matches!(pending.waiter, Waiter::OverlayCleanup) {
-                    st.pending.remove(&id);
-                }
-                call
-            } else {
-                None
+        shared.refuse_stopped(&queue.waiting);
+        while let Some(call) = shared.take_due(&mut queue.waiting, generation) {
+            if !call.claim.cancelled() && call.remaining().is_some() {
+                return Some(call);
             }
-        };
-        if let Some(call) = call
-            && !call.claim.cancelled()
-            && call.remaining().is_some()
-        {
-            return Some(call);
         }
+        tokio::select! {
+            id = queue.ids.recv() => queue.waiting.push_back(id?),
+            () = queue.answered.notified() => {}
+            () = tokio::time::sleep(START_CHECK), if !queue.waiting.is_empty() => {}
+        }
+    }
+}
+
+impl Shared {
+    /// Answers the calls in `waiting` that a takeover stopped.
+    fn refuse_stopped(&self, waiting: &VecDeque<u64>) {
+        for id in waiting {
+            let start = |p: &Pending| p.claim.start.clone();
+            let start = self.lock().pending.get(id).and_then(start);
+            // Without the lock: the check takes the service's own.
+            let Some(Err(refused)) = start.map(|start| start.run()) else {
+                continue;
+            };
+            let stopped = self.lock().pending.remove(id);
+            if let Some(p) = stopped
+                && p.claim.cancel()
+                && let Waiter::Caller(tx) = p.waiter
+            {
+                let error = wire::ErrorBody {
+                    code: wire::ErrorCode::UnderHumanControl,
+                    message: refused.to_string(),
+                };
+                let outcome = wire::HostOutcome::Error(error);
+                let _ = tx.send((0, p.ref_epoch, outcome, Some(refused)));
+            }
+        }
+    }
+
+    /// Takes the first call in `waiting` that can be written now. The host
+    /// cannot give back a call it was sent, so one that a takeover may still
+    /// stop waits here until the host is done with the tab's earlier calls,
+    /// and the tab's later calls wait behind it.
+    fn take_due(&self, waiting: &mut VecDeque<u64>, generation: u64) -> Option<OutgoingCall> {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let host = st.host.as_ref().filter(|h| h.generation == generation)?;
+        let mut busy: HashSet<&str> = HashSet::new();
+        let mut due = None;
+        waiting.retain(|id| {
+            if due.is_some() {
+                return true;
+            }
+            let pending = st.pending.get(id).filter(|p| p.generation == generation);
+            let Some(call) = pending.and_then(|p| p.outgoing.as_ref()) else {
+                return false;
+            };
+            if let Some(running) = &host.running
+                && (busy.contains(&*call.tab)
+                    || call.claim.start.is_some() && running.values().any(|tab| *tab == call.tab))
+            {
+                busy.insert(&call.tab);
+                return true;
+            }
+            due = Some(*id);
+            false
+        });
+        let due = due?;
+        let pending = st.pending.get_mut(&due)?;
+        let call = pending.outgoing.take();
+        if matches!(pending.waiter, Waiter::OverlayCleanup) {
+            st.pending.remove(&due);
+        }
+        call
     }
 }
 
@@ -1595,7 +1708,11 @@ impl HostSession {
     /// Moves the calls out, for a task that only writes them. After this,
     /// [`HostSession::next_call`] has none.
     pub fn take_calls(&mut self) -> HostCalls {
-        let (_, closed) = mpsc::unbounded_channel();
+        let closed = Queue {
+            ids: mpsc::unbounded_channel().1,
+            waiting: VecDeque::new(),
+            answered: Arc::default(),
+        };
         HostCalls {
             queue: self.queue.take().unwrap_or(closed),
             shared: self.shared.clone(),
@@ -1631,6 +1748,9 @@ impl HostSession {
             return;
         };
         h.heard = Instant::now();
+        if h.running.as_mut().is_some_and(|r| r.remove(&id).is_some()) {
+            h.answered.notify_one();
+        }
         let Some(p) = st
             .pending
             .get(&id)
@@ -2937,6 +3057,8 @@ fn unexpected(result: &wire::HostResult) -> EngineError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     fn timing(deadline_ms: u64, grace_ms: u64) -> Timing {
@@ -3017,6 +3139,107 @@ mod tests {
             host.reply(call.id, 1, done());
             change.await.unwrap();
         }
+    }
+
+    /// Navigates `tab` in a task; the flag says that a person took it.
+    fn navigating(
+        ctx: &Arc<HostedContext>,
+        tab: &TabId,
+    ) -> (tokio::task::JoinHandle<Result<()>>, Arc<AtomicBool>) {
+        let taken = Arc::new(AtomicBool::new(false));
+        let (ctx, tab, flag) = (ctx.clone(), tab.clone(), taken.clone());
+        let check = move || match flag.load(Ordering::SeqCst) {
+            true => Err(EngineError::UnderHumanControl("taken".into())),
+            false => Ok(()),
+        };
+        let navigate = async move { ctx.navigate(&tab, "http://b/").await };
+        let navigate = tokio::spawn(clast_browser_engine::checking_start(check, navigate));
+        (navigate, taken)
+    }
+
+    fn snapshotting(ctx: &Arc<HostedContext>, tab: &TabId) -> tokio::task::JoinHandle<()> {
+        let (ctx, tab) = (ctx.clone(), tab.clone());
+        tokio::spawn(async move {
+            let _ = ctx.snapshot(&tab).await;
+        })
+    }
+
+    /// The next call for the host, as the writer sends it; `None` when none
+    /// may go within a while.
+    async fn written(session: &mut HostSession) -> Option<(u64, wire::HostOp)> {
+        let next = session.next_call();
+        let call = tokio::time::timeout(Duration::from_millis(400), next).await;
+        let call = call.ok()?.expect("the host is attached");
+        drop(call.begin().expect("its caller waits"));
+        Some((call.id, call.call.clone()))
+    }
+
+    /// #789: a host that runs a tab's calls in turn cannot give one back.
+    #[tokio::test]
+    async fn a_load_waits_here_for_the_tabs_turn_and_a_takeover_refuses_it() {
+        let (ctx, first, tab) = with_tab(Timing::default()).await;
+        drop(first);
+        let names = ["open", "navigate", "snapshot", "tab_order"].map(String::from);
+        let mut host = ctx.attach("firefox", &names).unwrap();
+        let (reopen, _) = written(&mut host).await.unwrap();
+        host.reply(reopen, 1, done());
+
+        // Its caller gives up, and the host still runs it.
+        let stuck = snapshotting(&ctx, &tab);
+        let (snapshot, op) = written(&mut host).await.unwrap();
+        assert!(matches!(op, wire::HostOp::Snapshot { .. }), "{op:?}");
+        stuck.abort();
+
+        let (navigate, taken) = navigating(&ctx, &tab);
+        assert!(written(&mut host).await.is_none(), "it left too early");
+        taken.store(true, Ordering::SeqCst);
+        assert!(written(&mut host).await.is_none(), "it left after all");
+        let refused = navigate.await.unwrap();
+        assert!(
+            matches!(refused, Err(EngineError::UnderHumanControl(_))),
+            "{refused:?}"
+        );
+
+        // One nobody refuses goes first once the tab is free, then the rest.
+        let (navigate, _) = navigating(&ctx, &tab);
+        assert!(written(&mut host).await.is_none(), "it left too early");
+        let behind = snapshotting(&ctx, &tab);
+        assert!(written(&mut host).await.is_none(), "it overtook the load");
+        host.reply(snapshot, 1, done());
+        let (load, op) = written(&mut host).await.unwrap();
+        assert!(matches!(op, wire::HostOp::Navigate { .. }), "{op:?}");
+        let (_, op) = written(&mut host).await.unwrap();
+        assert!(matches!(op, wire::HostOp::Snapshot { .. }), "{op:?}");
+        host.reply(load, 2, done());
+        navigate.await.unwrap().unwrap();
+        behind.abort();
+    }
+
+    #[tokio::test]
+    async fn a_takeover_refuses_a_load_the_writer_has_not_come_to() {
+        let (ctx, mut host, tab) = with_tab(Timing::default()).await;
+        let (navigate, taken) = navigating(&ctx, &tab);
+        while ctx.shared.lock().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        // The writer was at another line until here.
+        taken.store(true, Ordering::SeqCst);
+        assert!(written(&mut host).await.is_none());
+        let refused = navigate.await.unwrap();
+        assert!(
+            matches!(refused, Err(EngineError::UnderHumanControl(_))),
+            "{refused:?}"
+        );
+
+        // Other hosts take a load beside the tab's other calls.
+        let reading = snapshotting(&ctx, &tab);
+        written(&mut host).await.unwrap();
+        let (navigate, _) = navigating(&ctx, &tab);
+        let (load, op) = written(&mut host).await.unwrap();
+        assert!(matches!(op, wire::HostOp::Navigate { .. }), "{op:?}");
+        host.reply(load, 2, done());
+        navigate.await.unwrap().unwrap();
+        reading.abort();
     }
 
     #[tokio::test]
