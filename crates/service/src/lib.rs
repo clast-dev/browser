@@ -3035,7 +3035,7 @@ impl Service {
                     .await;
             }
             let io = (&mut reader, &mut ahead, &mut write);
-            let arrived = arrival(grant, conn, &mut op);
+            let arrived = self.arrival(grant, conn, &mut op).await;
             let Some((response, unheard)) = self
                 .respond(grant, conn, &agent, (id, op, action), arrived, Some(io))
                 .await?
@@ -4722,11 +4722,19 @@ impl Service {
                 Some(running)
             }
         };
-        let mark = entry.leases.mark(&client);
+        let untaken = {
+            let (entry, client) = (entry.clone(), client.clone());
+            let now = || Ok(entry.leases.mark(&client));
+            let arrived = dispatched.arrived.clone().unwrap_or_else(now);
+            move || {
+                let mark = arrived.clone()?;
+                entry.leases.check_since(conn, &client, mark)
+            }
+        };
         // Input steps also wait for a hold or a picker, as direct
         // calls do; reads and navigation do not.
         let held = |input: bool, press: Option<&Chord>| {
-            entry.leases.check_since(conn, &client, mark)?;
+            untaken()?;
             if input {
                 entry.check_input(conn, &client)?;
             }
@@ -4765,11 +4773,8 @@ impl Service {
             entry.show_revealed_passwords.then_some(&revealed),
         ));
         let check = {
-            let (entry, client) = (entry.clone(), client.clone());
-            move || {
-                let checked = entry.leases.check_since(conn, &client, mark);
-                checked.map_err(taken)
-            }
+            let untaken = untaken.clone();
+            move || untaken().map_err(taken)
         };
         let ran = clast_browser_engine::checking_start(check, running).await;
         if !ran.selectors.is_empty() {
@@ -7612,6 +7617,27 @@ impl Service {
 
     pub fn set_end_grace(&self, grace: Duration) {
         *lock(&self.end_grace) = grace;
+    }
+
+    /// The takeovers so far of the tab `op` names, for a call of `conn` that
+    /// arrives, or its refusal if another connection holds the tab: a call that
+    /// then queues must not start once the tab is handed back.
+    async fn arrival(
+        &self,
+        grant: &Grant<Ctx<DynContext>>,
+        conn: u64,
+        op: &mut Op,
+    ) -> Option<Result<lease::Mark, ErrorBody>> {
+        let ws = match (grant, &*op) {
+            (Grant::Workspace(w, _), _) => w.clone(),
+            (Grant::Owner, Op::RunSaved { session, .. }) => {
+                self.find_session(session).await.ok()?
+            }
+            _ => return None,
+        };
+        let tab = canonical_tab(tab_of(op)?);
+        let mark = ws.leases.mark(&tab);
+        Some(ws.leases.check(conn, &tab).map(|()| mark))
     }
 
     async fn find_session(
@@ -10893,8 +10919,8 @@ pub(crate) struct Dispatch {
     /// Set by the caller of a journaled change: read its target's label,
     /// text and test id just before the change runs (#967).
     describe: bool,
-    /// What [`arrival`] found: a takeover then or later refuses a change that
-    /// has not started, also once it ended.
+    /// What [`Service::arrival`] found: a takeover then or later refuses a
+    /// change that has not started, and stops a workflow, also once it ended.
     arrived: Option<Result<lease::Mark, ErrorBody>>,
     described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
     /// The origin of the frame document the target is in, if it is in one.
@@ -10947,20 +10973,6 @@ async fn certificate_hosts(
     let changed = ws.change_certificate_hosts(change).await.map_err(fail)?;
     let hosts = changed.map_err(|why| err(ErrorCode::BadRequest, &why))?;
     Ok(Reply::CertificateHosts(hosts))
-}
-
-/// The takeovers so far of the tab `op` names, for a call of `conn` that
-/// arrives, or its refusal if another connection holds the tab: a call that
-/// then queues must not start once the tab is handed back.
-fn arrival<C>(grant: &Grant<C>, conn: u64, op: &mut Op) -> Option<Result<lease::Mark, ErrorBody>> {
-    match (grant, tab_of(op)) {
-        (Grant::Workspace(w, _), Some(tab)) => {
-            let tab = canonical_tab(tab);
-            let mark = w.leases.mark(&tab);
-            Some(w.leases.check(conn, &tab).map(|()| mark))
-        }
-        _ => None,
-    }
 }
 
 /// The tab an operation names.
