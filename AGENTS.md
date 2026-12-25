@@ -34,7 +34,11 @@ and runs what this host can. A changed file with Linux-only code also lists
 
 - Every change: format, lint and the tests that need no window (plain
   `cargo test --locked`, which downloads the pinned Chromium on first run, see
-  `docs/chromium.md`).
+  `docs/chromium.md`). With cargo-nextest installed
+  (`cargo install cargo-nextest --locked`) the check runs them with
+  `cargo nextest run` instead, about twice as fast on a Mac. Running nextest
+  yourself, set `CLAST_TEST_DAEMON_BIN=target/debug/clast-browserd`, or every
+  test builds the daemon.
 - A risky native area's own files (logins and passwords, session and space
   separation, parallel input, WebKit hosting; the table is `AREAS` in
   `scripts/check/src/rules.rs`): also that area's one to three window

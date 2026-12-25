@@ -268,7 +268,46 @@ fn run(repo: &Path, command: &[String]) -> std::io::Result<bool> {
             child.env_remove(name);
         }
     }
+    // Nextest runs every test in its own process, so each would build the
+    // daemon (`tests/support/build_daemon.rs`). Its build of the workspace's
+    // tests links the daemon before any test starts, as CI's does.
+    if command.starts_with(&["cargo".to_owned(), "nextest".to_owned()])
+        && std::env::var_os("CLAST_TEST_DAEMON_BIN").is_none()
+    {
+        let daemon = format!("clast-browserd{}", std::env::consts::EXE_SUFFIX);
+        child.env(
+            "CLAST_TEST_DAEMON_BIN",
+            target_dir(repo)?.join("debug").join(daemon),
+        );
+    }
     Ok(child.status()?.success())
+}
+
+/// Cargo's target directory for `repo`, wherever its configuration puts it.
+fn target_dir(repo: &Path) -> std::io::Result<PathBuf> {
+    let out = Command::new("cargo")
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .current_dir(repo)
+        .output()?;
+    let json = String::from_utf8_lossy(&out.stdout);
+    let key = "\"target_directory\":\"";
+    let value = json
+        .find(key)
+        .map(|start| &json[start + key.len()..])
+        .and_then(|rest| rest.find('"').map(|end| &rest[..end]));
+    match value {
+        // JSON escapes the backslashes of a Windows path.
+        Some(path) if out.status.success() => Ok(PathBuf::from(path.replace("\\\\", "\\"))),
+        _ => Err(std::io::Error::other(
+            "cargo metadata named no target directory",
+        )),
+    }
 }
 
 /// Runs what this host can and reports the rest. `manual` is what stays open
@@ -355,6 +394,10 @@ fn check_change(args: Args) -> Result<ExitCode, String> {
     let host = Host {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
+        nextest: Command::new("cargo")
+            .args(["nextest", "--version"])
+            .output()
+            .is_ok_and(|out| out.status.success()),
     };
     let mut unlisted = Vec::new();
     let (checks, app) = if let Some(mut names) = args.window {

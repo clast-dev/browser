@@ -232,11 +232,13 @@ pub fn plan(changes: &[Change], programs: &[Program]) -> Plan {
     plan
 }
 
-/// `std::env::consts` of the machine that runs the checks.
+/// `std::env::consts` of the machine that runs the checks, and whether it
+/// has cargo-nextest.
 #[derive(Debug, Clone, Copy)]
 pub struct Host {
     pub os: &'static str,
     pub arch: &'static str,
+    pub nextest: bool,
 }
 
 #[derive(Debug)]
@@ -262,6 +264,23 @@ fn check(id: &'static str, elsewhere: Option<&'static str>, commands: &[&str]) -
 const FMT: &str = "cargo fmt --all --check";
 const CLIPPY: &str = "cargo clippy --all-targets --locked -- -D warnings";
 const TEST: &str = "cargo test --locked";
+/// The same tests with cargo-nextest, which runs test binaries side by side
+/// (`.config/nextest.toml`). It cannot list doctests or the two binaries with
+/// `harness = false` that `cargo test` runs, so Cargo runs those.
+const NEXTEST: [&str; 3] = [
+    "cargo nextest run --locked --no-fail-fast",
+    "cargo test --locked --doc",
+    "cargo test --locked --test site_cookies --test context_fixtures",
+];
+
+/// The test commands for `host`.
+fn tests(host: Host) -> Vec<Vec<String>> {
+    if host.nextest {
+        NEXTEST.iter().map(|c| words(c)).collect()
+    } else {
+        vec![words(TEST)]
+    }
+}
 
 /// `--all-targets` skips `test = false` targets, so lint only the discovered
 /// window programs by name instead of re-checking every integration test.
@@ -309,7 +328,11 @@ pub fn checks(plan: &Plan, programs: &[Program], host: Host) -> Vec<Check> {
             elsewhere: unix,
             commands: lint_commands.clone(),
         },
-        check("test", unix, &[TEST]),
+        Check {
+            id: "test",
+            elsewhere: unix,
+            commands: tests(host),
+        },
     ];
     // On a Mac, `lint` and `test` already cover the macOS code.
     if plan.mac && host.os != "macos" {
@@ -359,7 +382,11 @@ mod tests {
     use std::path::Path;
 
     fn host(os: &'static str, arch: &'static str) -> Host {
-        Host { os, arch }
+        Host {
+            os,
+            arch,
+            nextest: false,
+        }
     }
     const MAC_HOST: (&str, &str) = ("macos", "aarch64");
     const LINUX: (&str, &str) = ("linux", "x86_64");
@@ -696,5 +723,22 @@ mod tests {
         assert_eq!(lint.commands, vec![words(CLIPPY)]);
         let macos = without_programs.iter().find(|c| c.id == "macos").unwrap();
         assert_eq!(macos.commands, vec![words(CLIPPY), words(TEST)]);
+    }
+
+    /// Nextest replaces `cargo test` only where it runs; a check for another
+    /// host keeps the command every host has.
+    #[test]
+    fn nextest_runs_the_tests_here_and_cargo_test_elsewhere() {
+        let plan = plan_for(&["crates/shell/src/macos.rs"]);
+        let here = Host {
+            nextest: true,
+            ..host(LINUX.0, LINUX.1)
+        };
+        let checks = checks(&plan, &[], here);
+        let test = checks.iter().find(|c| c.id == "test").unwrap();
+        let expected: Vec<Vec<String>> = NEXTEST.iter().map(|c| words(c)).collect();
+        assert_eq!(test.commands, expected);
+        let macos = checks.iter().find(|c| c.id == "macos").unwrap();
+        assert_eq!(macos.commands.last(), Some(&words(TEST)));
     }
 }
