@@ -2920,7 +2920,8 @@ connection that took it. While it lasts:
 - Other connections' `navigate`, `back`, `forward`, `reload`, `stop`, `click`,
   `type` and `close_tab` on the tab answer `under_human_control`. A workflow
   checks before each step and while a step waits, and stops at that step with
-  the same error, also when the takeover already ended. A call already
+  the same error, also when the takeover already ended. One that waited behind
+  another call during the takeover stops at step 1. A call already
   running when the tab is taken finishes, and the hand-back waits for it;
   only a drag stops early ([Pointer](#pointer), `interrupted`). A page load,
   `stop` or `close_tab` that still waits, as behind another call in the tab,

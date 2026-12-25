@@ -351,6 +351,10 @@ impl<'a> Connection<'a> {
         let agent = self.agent;
         let clips = self.clips;
         self.start(id, Kind::Request, async move {
+            let arrived = match arrived {
+                None => service.replay_arrival(grant, conn, &op).await,
+                arrived => arrived,
+            };
             let turn = if let Some(mut turn) = turn {
                 turn.ready().await;
                 Some(turn)

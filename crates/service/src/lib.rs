@@ -3073,7 +3073,10 @@ impl Service {
                     .await;
             }
             let io = (&mut reader, &mut ahead, &mut write);
-            let arrived = arrival(grant, conn, &mut op);
+            let arrived = match arrival(grant, conn, &mut op) {
+                None => self.replay_arrival(grant, conn, &op).await,
+                arrived => arrived,
+            };
             let Some((response, unheard)) = self
                 .respond(grant, conn, &agent, (id, op, action), arrived, Some(io))
                 .await?
@@ -4760,11 +4763,19 @@ impl Service {
                 Some(running)
             }
         };
-        let mark = entry.leases.mark(&client);
+        let untaken = {
+            let (entry, client) = (entry.clone(), client.clone());
+            let now = || Ok(entry.leases.mark(&client));
+            let arrived = dispatched.arrived.clone().unwrap_or_else(now);
+            move || {
+                let mark = arrived.clone()?;
+                entry.leases.check_since(conn, &client, mark)
+            }
+        };
         // Input steps also wait for a hold or a picker, as direct
         // calls do; reads and navigation do not.
         let held = |input: bool, press: Option<&Chord>| {
-            entry.leases.check_since(conn, &client, mark)?;
+            untaken()?;
             if input {
                 entry.check_input(conn, &client)?;
             }
@@ -4803,11 +4814,8 @@ impl Service {
             entry.show_revealed_passwords.then_some(&revealed),
         ));
         let check = {
-            let (entry, client) = (entry.clone(), client.clone());
-            move || {
-                let checked = entry.leases.check_since(conn, &client, mark);
-                checked.map_err(taken)
-            }
+            let untaken = untaken.clone();
+            move || untaken().map_err(taken)
         };
         let ran = clast_browser_engine::checking_start(check, running).await;
         if !ran.selectors.is_empty() {
@@ -7766,6 +7774,29 @@ impl Service {
 
     pub fn set_end_grace(&self, grace: Duration) {
         *lock(&self.end_grace) = grace;
+    }
+
+    /// [`arrival`] of a saved workflow on the owner's connection, whose
+    /// workspace has to be looked up.
+    async fn replay_arrival(
+        &self,
+        grant: &Grant<Ctx<DynContext>>,
+        conn: u64,
+        op: &Op,
+    ) -> Option<Result<lease::Mark, ErrorBody>> {
+        let (
+            Grant::Owner,
+            Op::RunSaved {
+                session,
+                tab: Some(tab),
+                ..
+            },
+        ) = (grant, op)
+        else {
+            return None;
+        };
+        let ws = self.find_session(session).await.ok()?;
+        Some(arrival_in(&ws, conn, tab))
     }
 
     async fn find_session(
@@ -11056,7 +11087,7 @@ pub(crate) struct Dispatch {
     /// text and test id just before the change runs (#967).
     describe: bool,
     /// What [`arrival`] found: a takeover then or later refuses a change that
-    /// has not started, also once it ended.
+    /// has not started, and stops a workflow, also once it ended.
     arrived: Option<Result<lease::Mark, ErrorBody>>,
     described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
     /// The origin of the frame document the target is in, if it is in one.
@@ -11116,13 +11147,15 @@ async fn certificate_hosts(
 /// then queues must not start once the tab is handed back.
 fn arrival<C>(grant: &Grant<C>, conn: u64, op: &mut Op) -> Option<Result<lease::Mark, ErrorBody>> {
     match (grant, tab_of(op)) {
-        (Grant::Workspace(w, _), Some(tab)) => {
-            let tab = canonical_tab(tab);
-            let mark = w.leases.mark(&tab);
-            Some(w.leases.check(conn, &tab).map(|()| mark))
-        }
+        (Grant::Workspace(w, _), Some(tab)) => Some(arrival_in(w, conn, tab)),
         _ => None,
     }
+}
+
+fn arrival_in<C>(ws: &WorkspaceEntry<C>, conn: u64, tab: &str) -> Result<lease::Mark, ErrorBody> {
+    let tab = canonical_tab(tab);
+    let mark = ws.leases.mark(&tab);
+    ws.leases.check(conn, &tab).map(|()| mark)
 }
 
 /// The tab an operation names.
