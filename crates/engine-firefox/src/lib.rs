@@ -667,7 +667,11 @@ impl Engine for Firefox {
             .to_owned();
         // The snapshot script watches each document from its start: a
         // password typed into it stays masked, also once the page shows it.
-        let watch = format!("() => {{ ({})('visible', 0); }}", dom_function());
+        let dom = dom_function();
+        let watch = format!(
+            "() => {{ ({dom})('visible', 0); {}(false); }}",
+            drive::SWALLOW
+        );
         let params = json!({
             "functionDeclaration": watch,
             "userContexts": [user_context],

@@ -205,18 +205,18 @@ const COMPOSE: &str = "((text, start, end) => {
 
 const COMPOSED: &str = "globalThis.clastComposed?.remove()";
 
-/// Keeps the next release from clicking or dropping, until [`UNSWALLOW`].
-const SWALLOW: &str = "(() => {
+/// Called with whether to keep the next release from clicking or dropping. Run
+/// in each document from its start too: its listeners then come before the page's
+/// own. A page that opens its document anew loses them, so they are added again.
+pub(crate) const SWALLOW: &str = "((on) => {
+    globalThis.clastSwallows = on;
     globalThis.clastSwallow ??= (event) => {
+        if (!clastSwallows) return;
         event.preventDefault();
         event.stopImmediatePropagation();
     };
     for (const type of ['click', 'drop']) addEventListener(type, clastSwallow, true);
-})()";
-
-const UNSWALLOW: &str = "(() => {
-    for (const type of ['click', 'drop']) removeEventListener(type, clastSwallow, true);
-})()";
+})";
 
 /// Whether the focus is in this document or a frame this sandbox reaches.
 const HOLDS_FOCUS: &str = "(() => {
@@ -632,8 +632,9 @@ impl FirefoxContext {
                 let target = self.pressed(context, |pressed| pressed.document.clone());
                 let target = target.unwrap_or_else(|| context.to_owned());
                 self.set_swallowing(context, Some(target.clone()));
+                let swallow = format!("{SWALLOW}(true)");
                 let all = self
-                    .each_but_busy(context, &target, SWALLOW, mouse_by, FRAME_WITHIN)
+                    .each_but_busy(context, &target, &swallow, mouse_by, FRAME_WITHIN)
                     .await?;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
                 self.set_pressed(context, None);
@@ -849,7 +850,7 @@ impl FirefoxContext {
     pub(crate) async fn unswallow(&self, context: &str, target: &str, others: Duration) {
         let by = Instant::now() + CALL;
         let _ = self
-            .each_but_busy(context, target, UNSWALLOW, by, others)
+            .each_but_busy(context, target, &format!("{SWALLOW}(false)"), by, others)
             .await;
     }
 
