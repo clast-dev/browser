@@ -1098,7 +1098,7 @@ impl FirefoxContext {
             .insert(0, number.into());
         match self.dom_as(context, operation, argument, activated).await? {
             InputResult::Ok => Ok(()),
-            InputResult::Stale => Err(stale(r, issued)),
+            InputResult::Stale => Err(self.stale(context, r, issued).await),
             InputResult::Hidden => Err(EngineError::NotInteractable(
                 r.to_owned(),
                 "element has no visible box".into(),
@@ -1106,6 +1106,34 @@ impl FirefoxContext {
             InputResult::Rejected { reason } => {
                 Err(EngineError::NotInteractable(r.to_owned(), reason))
             }
+        }
+    }
+
+    /// Why the page has no `r`. In the moment before Firefox tells of a crash
+    /// it shows a blank page, which has none.
+    async fn stale(&self, context: &str, r: &str, issued: bool) -> EngineError {
+        const BLANK: &str = "about:blank";
+        let was_blank = self.page(context, |page| page.url == BLANK);
+        if issued && matches!(was_blank, Ok(false)) {
+            let url = self.evaluate(context, "location.href".into());
+            let crashed = match tokio::time::timeout(drive::FRAME_WITHIN, url).await {
+                Ok(Ok(url)) => url == BLANK && self.bidi.tells_of_crash(context).await,
+                Ok(Err(EngineError::PageCrashed)) => true,
+                _ => false,
+            };
+            if crashed {
+                return EngineError::PageCrashed;
+            }
+        }
+        stale(r, issued)
+    }
+
+    /// Sends a navigation, once more when Firefox gave it up because the page
+    /// before it crashed.
+    async fn go(&self, method: &str, params: Value) -> Result<Value> {
+        match self.call(method, params.clone(), LOAD).await {
+            Err(EngineError::PageCrashed) => self.call(method, params, LOAD).await,
+            result => result,
         }
     }
 
@@ -1342,7 +1370,7 @@ impl Context for FirefoxContext {
         let context = self.context(tab)?;
         let params = json!({ "context": context, "url": url, "wait": "complete" });
         clast_browser_engine::may_start()?;
-        let load = self.call("browsingContext.navigate", params, LOAD);
+        let load = self.go("browsingContext.navigate", params);
         match self.unless_dialog(&context, load).await {
             Ok(_) => Ok(()),
             Err(EngineError::Engine(message)) => Err(EngineError::NavigationFailed(message)),
@@ -1433,7 +1461,7 @@ impl Context for FirefoxContext {
         let (number, issued) = self.number(&context, r)?;
         match self.dom(&context, "value", json!(number)).await? {
             ValueResult::Ok { value } => Ok(value),
-            ValueResult::Stale => Err(stale(r, issued)),
+            ValueResult::Stale => Err(self.stale(&context, r, issued).await),
         }
     }
 
@@ -1443,7 +1471,7 @@ impl Context for FirefoxContext {
         let choose = self.dom(&context, "select_option", json!([number, option]));
         match self.unless_dialog(&context, choose).await? {
             SelectResult::Ok { value, label } => Ok(SelectedOption { value, label }),
-            SelectResult::Stale => Err(stale(r, issued)),
+            SelectResult::Stale => Err(self.stale(&context, r, issued).await),
             SelectResult::Rejected { reason } => {
                 Err(EngineError::NotInteractable(r.to_owned(), reason))
             }
@@ -1537,7 +1565,7 @@ impl Context for FirefoxContext {
                     .map_err(|e| engine(format!("invalid element box: {e}")))?;
                 let [x, y, width, height] = match found {
                     BoxResult::Ok { rect } => rect,
-                    BoxResult::Stale => return Err(stale(r, issued)),
+                    BoxResult::Stale => return Err(self.stale(&context, r, issued).await),
                     BoxResult::Hidden => {
                         return Err(EngineError::NotInteractable(
                             r.clone(),

@@ -21,6 +21,14 @@ pub(crate) type OnEvent = Box<dyn Fn(&str, &Value) + Send + Sync>;
 /// The address Firefox gives a tab whose page's process ended.
 pub(crate) const CRASHED: &str = "about:tabcrashed";
 
+/// The commands Firefox answers also when the page crashes under them.
+const ANSWERED_AT_A_CRASH: [&str; 4] = [
+    "browsingContext.close",
+    "browsingContext.navigate",
+    "browsingContext.reload",
+    "browsingContext.traverseHistory",
+];
+
 #[derive(Default)]
 struct State {
     pending: HashMap<u64, Waiting>,
@@ -139,7 +147,7 @@ impl Bidi {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        let within = Duration::from_millis(250);
+        let within = Duration::from_millis(500);
         tokio::time::timeout(within, told).await.is_ok()
     }
 
@@ -164,11 +172,9 @@ impl Bidi {
             .map(str::to_owned);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
+        let ends_with_page = !ANSWERED_AT_A_CRASH.contains(&method);
         let waiting = Waiting {
-            // Firefox closes a crashed tab like any other.
-            context: context
-                .clone()
-                .filter(|_| method != "browsingContext.close"),
+            context: context.clone().filter(|_| ends_with_page),
             reply,
         };
         lock(&self.state).pending.insert(id, waiting);
@@ -180,15 +186,20 @@ impl Bidi {
         if self.out.send(Message::text(command.to_string())).is_err() {
             return Err(gone());
         }
-        match tokio::time::timeout(timeout, answer).await {
-            // The page Firefox shows for a crashed one is closed to clients, and
-            // the frames of the one before are gone.
-            Ok(Ok(Err(EngineError::Engine(m))))
-                if (m.starts_with("unsupported operation") || m.starts_with("no such frame"))
-                    && context.as_deref().is_some_and(|c| self.crashed(c)) =>
-            {
-                Err(EngineError::PageCrashed)
+        let answer = tokio::time::timeout(timeout, answer).await;
+        if let (Ok(Ok(Err(EngineError::Engine(m)))), Some(context)) = (&answer, &context) {
+            // The frames of the page before are gone with it.
+            let frame_went = m.starts_with("no such frame") && self.crashed(context);
+            // Firefox has many answers for a page that crashed, also in the
+            // moment before it tells of the crash. A load can fail on its own.
+            let refused = m.starts_with("unsupported operation")
+                || m.starts_with("unknown error") && ends_with_page
+                || m.contains("tabcrashed");
+            if frame_went || (refused && self.tells_of_crash(context).await) {
+                return Err(EngineError::PageCrashed);
             }
+        }
+        match answer {
             // The tab closed after the caller looked it up. The id is the
             // browsing context's; the context names it for its caller. A frame
             // can go while its tab stays.
@@ -248,8 +259,8 @@ fn dispatch(value: &Value, state: &Mutex<State>, on_event: &OnEvent) {
     }
 }
 
-/// Keeps track of the crashed pages. Firefox never answers a command that was
-/// under way in one, so those end here.
+/// Keeps track of the crashed pages. Firefox never answers most commands that
+/// were under way in one, so those end here.
 fn note_crash(state: &mut State, method: &str, params: &Value) {
     let Some(context) = params["context"].as_str() else {
         return;

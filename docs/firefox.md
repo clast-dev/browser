@@ -129,8 +129,8 @@ person's [watch and takeover](#a-person-at-the-tab) and
   Firefox would show for a refused one, which would resize the page.
 - A page whose process ends, as in a crash, leaves its tab: calls that need the
   page answer `page_crashed` and the tab says `crashed`, as for Chromium, until
-  it loads a page. A call other than a snapshot that comes in the moment before
-  Firefox reports the crash can still act on a blank page.
+  it loads a page. In the moment before Firefox reports the crash, a screenshot
+  can show a blank page.
 - A pin past its update window warns: eight weeks, counted from the release
   date next to `FIREFOX_VERSION` in `download.rs` (Mozilla ships every four
   weeks, so two releases behind; Chromium's window is the same). Each start

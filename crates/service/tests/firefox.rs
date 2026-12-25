@@ -811,6 +811,71 @@ async fn a_crashed_firefox_tab_says_so_until_it_loads_a_page() {
     }
 }
 
+/// #877: Firefox answers in many ways in the moment before it tells of a crash.
+/// A call then names the crash, and one that loads a page loads it.
+#[tokio::test]
+async fn a_call_in_the_moment_of_a_firefox_crash_names_it() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let owner = || Client::connect(&service.socket, &token);
+    let grant = owner()
+        .await
+        .unwrap()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
+    let mut ws = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let mut person = owner().await.unwrap();
+    let url = format!("{base}/drive-form.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    for after in [0, 5, 10, 20, 40].map(Duration::from_millis) {
+        for call in ["snapshot", "screenshot", "fill", "press", "click"] {
+            let page = ws.snapshot(&tab).await.unwrap().content.text;
+            let field = ref_of(&page, "Query");
+            crash_pages(&service);
+            tokio::time::sleep(after).await;
+            let failed = match call {
+                "snapshot" => ws.snapshot(&tab).await.map(drop),
+                "screenshot" => ws.screenshot(&tab).await.map(drop),
+                "fill" => ws.fill(&tab, &field, "a").await.map(drop),
+                "press" => ws.press(&tab, Some(&field), "a").await,
+                _ => ws.click(&tab, &field).await,
+            };
+            match failed {
+                // It can show the blank page Firefox has there at first.
+                Ok(()) => assert_eq!(call, "screenshot", "after {after:?}"),
+                Err(e) => {
+                    let code = Some(ErrorCode::PageCrashed);
+                    assert_eq!(e.code(), code, "{call} after {after:?}: {e}");
+                }
+            }
+            ws.navigate(&tab, &url).await.unwrap();
+        }
+        crash_pages(&service);
+        tokio::time::sleep(after).await;
+        ws.navigate(&tab, &url).await.unwrap();
+        ws.snapshot(&tab).await.unwrap();
+        assert!(!ws.tab_info(&tab).await.unwrap().crashed, "{after:?}");
+
+        let (x, y) = (400.0, 300.0);
+        let down = DriveInput::Down { x, y, count: 1 };
+        let up = DriveInput::Up { x, y, count: 1 };
+        let sent = person.browser().drive(&grant.workspace, &tab, down);
+        sent.await.unwrap();
+        crash_pages(&service);
+        tokio::time::sleep(after).await;
+        let released = person.browser().drive(&grant.workspace, &tab, up);
+        let released = released.await.unwrap_err();
+        let code = Some(ErrorCode::PageCrashed);
+        assert_eq!(released.code(), code, "release after {after:?}: {released}");
+        let ended = person.browser().drive_end(&grant.workspace, &tab);
+        ended.await.unwrap();
+        ws.navigate(&tab, &url).await.unwrap();
+    }
+}
+
 /// #877: a press the page crashed in hands the tab back at once, and leaves no
 /// button held in the next page.
 #[tokio::test]
@@ -854,6 +919,8 @@ async fn a_press_that_crashes_a_firefox_page_ends_at_once() {
     let released = released.await.unwrap_err();
     assert_eq!(released.code(), Some(ErrorCode::PageCrashed), "{released}");
     assert!(crashed.elapsed() < Duration::from_secs(1), "{crashed:?}");
+    let listed = person.browser().session_tabs(&grant.workspace);
+    assert!(listed.await.unwrap()[0].crashed);
     // The press had reached the page, whose new address stays.
     let info = agent.tab_info(&tab).await.unwrap();
     assert!(

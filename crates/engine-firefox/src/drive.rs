@@ -1119,7 +1119,13 @@ impl FirefoxContext {
     /// Starts a load. Firefox answers once the server has, which may take
     /// long: waited for only as long as a failure to start takes.
     async fn load(&self, method: &str, params: Value) -> Result<()> {
-        let started = self.call(method, params, LOAD);
+        let started = async {
+            match method {
+                // Sent again, it would go one entry further.
+                "browsingContext.traverseHistory" => self.call(method, params, LOAD).await,
+                _ => self.go(method, params).await,
+            }
+        };
         match tokio::time::timeout(QUICK_FAILURE, started).await {
             // A 204, a download or a newer load: the page stays, as in a
             // browser.

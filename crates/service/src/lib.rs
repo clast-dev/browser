@@ -7128,7 +7128,9 @@ impl Service {
             .into_iter()
             .map(|(tab, info)| self.tab_entry(ws, epoch, tab, info))
             .collect();
-        if let Some(context) = context {
+        if let Some(h) = &ws.hosted {
+            mark_crashed(&**h, &mut tabs).await;
+        } else if let Some(context) = context {
             mark_crashed(&*context, &mut tabs).await;
         }
         Ok(client_tabs(Reply::Tabs { tabs }, epoch, &ws.id))
