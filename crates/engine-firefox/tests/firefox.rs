@@ -693,11 +693,12 @@ async fn a_person_points_drags_and_double_clicks() {
 
 /// The page writes what is selected into its title: at the `dblclick`, and in a
 /// timer from every second `click`, set before the engine hears of that click.
-/// Its last paragraph selects two parts of the page at a click. A key keeps the
-/// page busy for three seconds.
+/// The paragraph with a `keep` prevents the `mousedown` with the whole first one
+/// selected, and `ask` opens a dialog at the second click. A key keeps the page
+/// busy for three seconds.
 const WORDS: &str = "data:text/html,<body style='margin:0;font:20px monospace'>\
     <p style='margin:0'>alpha bravo</p><textarea style='display:block;font:inherit'>delta echo</textarea>\
-    <p style='margin:0' id=no>prevents this</p><p style='margin:0' id=two>twice</p><script>\
+    <p style='margin:0' id=keep>button</p><p style='margin:0' id=ask>question</p><script>\
     const got = [], field = document.querySelector('textarea');\
     const note = (name) => {\
         const text = document.activeElement === field\
@@ -705,22 +706,16 @@ const WORDS: &str = "data:text/html,<body style='margin:0;font:20px monospace'>\
         document.title = got.push(name + ':' + text) && got.join(' ');\
     };\
     let clicks = 0;\
-    addEventListener('click', (event) => {\
-        if (event.target.id === 'two') {\
-            getSelection().removeAllRanges();\
-            for (const at of [0, 6]) {\
-                const part = new Range(), text = document.querySelector('p').firstChild;\
-                part.setStart(text, at);\
-                part.setEnd(text, at + 5);\
-                getSelection().addRange(part);\
-            }\
-        }\
-        if (++clicks % 2 === 0) setTimeout(() => note('timer'));\
-    }, true);\
-    addEventListener('dblclick', (event) => {\
-        note('dblclick');\
-        if (event.target.id) { event.preventDefault(); setTimeout(() => note('after')); }\
+    addEventListener('mousedown', (event) => {\
+        if (event.target.id !== 'keep') return;\
+        event.preventDefault();\
+        getSelection().selectAllChildren(document.querySelector('p'));\
     });\
+    addEventListener('click', () => { if (++clicks % 2 === 0) setTimeout(() => note('timer')); }, true);\
+    addEventListener('click', (event) => {\
+        if (event.target.id === 'ask' && clicks === 2) { alert('Sure?'); note('answered'); }\
+    });\
+    addEventListener('dblclick', (event) => { event.preventDefault(); note('dblclick'); });\
     addEventListener('keydown', () => { for (const t = Date.now() + 3000; Date.now() < t;); });</script>";
 
 async fn title(context: &FirefoxContext, tab: &TabId, wanted: &str) {
@@ -744,12 +739,11 @@ async fn title(context: &FirefoxContext, tab: &TabId, wanted: &str) {
 async fn a_double_click_selects_the_word_before_the_page_looks() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
-    // The word in the text, in the field, and where the page prevents it.
+    // In the text, in the field, and where the page prevents the press.
     for (y, selected) in [
         (12.0, "dblclick:alpha timer:alpha"),
         (38.0, "dblclick:delta timer:delta"),
-        (92.0, "dblclick:prevents timer: after:"),
-        (116.0, "dblclick:twice timer:alphabravo after:alphabravo"),
+        (92.0, "dblclick:alpha bravo timer:alpha bravo"),
     ] {
         for whole in [true, false] {
             let tab = context.open_tab(Some(WORDS)).await.unwrap();
@@ -765,6 +759,25 @@ async fn a_double_click_selects_the_word_before_the_page_looks() {
             context.close_tab(&tab).await.unwrap();
         }
     }
+}
+
+/// A dialog the second click opens ends the call. No `dblclick` comes while the
+/// page still handles that click.
+#[tokio::test]
+async fn a_double_click_waits_for_a_dialog_of_its_click() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let tab = context.open_tab(Some(WORDS)).await.unwrap();
+    let click = |count| DriveInput::Click {
+        at: [20.0, 116.0],
+        count,
+    };
+    send(&context, &tab, click(1)).await;
+    let cut = context.drive_popups(&tab, &click(2)).await;
+    assert!(matches!(cut, Err(EngineError::DialogOpened(_))), "{cut:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    title(&context, &tab, "answered: timer:").await;
 }
 
 /// A second click whose call ends before the mouse was sent leaves nothing for

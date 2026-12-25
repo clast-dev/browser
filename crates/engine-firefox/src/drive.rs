@@ -52,71 +52,57 @@ const MAX_FRAME_DEPTH: usize = 8;
 /// How far the pointer may move during a press that still counts as a click.
 const CLICK_SLOP: f64 = 4.0;
 
+/// Run before the second press of a double-click: remembers it for
+/// [`NOTE_CLICK`]. A page that prevents the press gets no word selected.
+const NOTE_PRESS: &str = "(() => {
+    globalThis.clastNotePress ??= (event) => { globalThis.clastPress = event; };
+    addEventListener('mousedown', clastNotePress, { capture: true, once: true });
+})()";
+
 /// Makes the next click in this document the second of a double-click: right
 /// after it, selects the word there and sends the `dblclick` Firefox does not.
 /// The page does this itself, since a call after the click comes too late for a
-/// page that reads the selection. A page that prevents the `dblclick` gets its
-/// selection back.
+/// page that reads the selection.
 const NOTE_CLICK: &str = "(() => {
-    globalThis.clastClicked = null;
-    globalThis.clastDoubleClick ??= () => {
-        removeEventListener('click', clastNoteClick, true);
-        if (!clastClicked) return;
-        const [el, x, y] = clastClicked;
-        clastClicked = null;
+    globalThis.clastClick = null;
+    globalThis.clastSelectWord ??= (el, x, y) => {
         const word = (text, at) => {
             const segments = new Intl.Segmenter(undefined, { granularity: 'word' }).segment(text);
             const found = segments.containing(Math.min(at, text.length - 1));
             return found && [found.index, found.index + found.segment.length];
         };
-        const field = el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement;
-        const whole = field && (el.selectionStart === null || el.type === 'password');
-        // What is selected, and how to select that again.
-        const inField = () => [el.selectionStart, el.selectionEnd, el.selectionDirection];
-        const inText = () => {
-            const { anchorNode, anchorOffset, focusNode, focusOffset } = getSelection();
-            return [anchorNode, anchorOffset, focusNode, focusOffset];
-        };
-        const selected = field ? inField : inText;
-        const select = (range) => {
-            if (field) el.setSelectionRange(...range);
-            else if (range[0]) getSelection().setBaseAndExtent(...range);
-            else getSelection().removeAllRanges();
-        };
-        let range = null;
-        if (field && !whole) {
-            range = word(el.value, el.selectionStart);
-        } else if (!field && getComputedStyle(el).userSelect !== 'none') {
-            const roots = [];
-            for (let root = el.getRootNode(); root.host; root = root.host.getRootNode()) roots.push(root);
-            const at = document.caretPositionFromPoint(x, y, { shadowRoots: roots });
-            const text = at?.offsetNode;
-            const found = text?.nodeType === Node.TEXT_NODE && word(text.data, at.offset);
-            if (found) range = [text, found[0], text, found[1]];
+        if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+            if (el.selectionStart === null || el.type === 'password') return el.select();
+            const range = word(el.value, el.selectionStart);
+            if (range) el.setSelectionRange(...range);
+            return;
         }
-        const before = range && selected();
-        // Firefox can have several parts of a page selected.
-        const parts = field ? [] : Array.from({ length: getSelection().rangeCount },
-            (_, i) => getSelection().getRangeAt(i).cloneRange());
-        if (range) select(range);
-        const ours = range && selected();
-        const event = new MouseEvent('dblclick', {
+        if (getComputedStyle(el).userSelect === 'none') return;
+        const roots = [];
+        for (let root = el.getRootNode(); root.host; root = root.host.getRootNode()) roots.push(root);
+        const at = document.caretPositionFromPoint(x, y, { shadowRoots: roots });
+        if (at?.offsetNode?.nodeType !== Node.TEXT_NODE) return;
+        const range = word(at.offsetNode.data, at.offset);
+        if (range) getSelection().setBaseAndExtent(at.offsetNode, range[0], at.offsetNode, range[1]);
+    };
+    globalThis.clastDoubleClick ??= () => {
+        // In a dialog the page opened from its handler, the click is not over;
+        // a timer waits for that.
+        if (clastClick?.event.eventPhase) return void setTimeout(clastDoubleClick);
+        removeEventListener('click', clastNoteClick, true);
+        if (!clastClick) return;
+        const { el, event: { clientX, clientY } } = clastClick;
+        const prevented = globalThis.clastPress?.defaultPrevented;
+        globalThis.clastClick = globalThis.clastPress = null;
+        if (!prevented) clastSelectWord(el, clientX, clientY);
+        el.dispatchEvent(new MouseEvent('dblclick', {
             bubbles: true, cancelable: true, composed: true, view: window,
-            detail: 2, clientX: x, clientY: y,
-        });
-        if (el.dispatchEvent(event)) {
-            if (whole) el.select();
-        } else if (range && selected().every((part, i) => part === ours[i])) {
-            select(before);
-            if (parts.length > 1) {
-                getSelection().removeAllRanges();
-                for (const part of parts) getSelection().addRange(part);
-            }
-        }
+            detail: 2, clientX, clientY,
+        }));
     };
     globalThis.clastNoteClick ??= (event) => {
         if (!event.isTrusted) return;
-        clastClicked = [event.composedPath()[0], event.clientX, event.clientY];
+        clastClick = { event, el: event.composedPath()[0] };
         // Ahead of the timers the page sets.
         scheduler.postTask(clastDoubleClick, { priority: 'user-blocking' });
     };
@@ -129,7 +115,7 @@ const DOUBLE_CLICK: &str = "globalThis.clastDoubleClick?.()";
 
 /// Ends [`NOTE_CLICK`] without a double-click.
 const FORGET_CLICK: &str = "(() => {
-    globalThis.clastClicked = null;
+    globalThis.clastClick = null;
     removeEventListener('click', globalThis.clastNoteClick ?? null, true);
 })()";
 
@@ -581,8 +567,11 @@ impl FirefoxContext {
             self.composed(context).await;
         }
         match input {
-            DriveInput::Down { at, .. } => {
+            DriveInput::Down { at, count } => {
                 self.set_pressed(context, Some(*at));
+                if *count == 2 {
+                    self.each_document(context, NOTE_PRESS).await;
+                }
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))
                     .await?;
@@ -615,6 +604,9 @@ impl FirefoxContext {
                 return self.taken(context, armed, released).await;
             }
             DriveInput::Click { at, count } => {
+                if *count == 2 {
+                    self.each_document(context, NOTE_PRESS).await;
+                }
                 let noted = self.note_click(context, *count == 2).await;
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))

@@ -159,9 +159,9 @@ What differs from Chromium:
 - Firefox counts a double-click only within one BiDi call. The engine sends the
   `dblclick` event itself (`isTrusted` false) right after the second `click`,
   and both `click` events report a `detail` of 1. The word is selected before
-  the `dblclick`, but after the handlers of `mouseup` and `click`. A page that
-  prevents the `dblclick` keeps the selection it had. A password or number
-  field is selected whole, after the `dblclick`.
+  the `dblclick`, but after the handlers of `mouseup` and `click`. As in any
+  browser, a page that prevents the `mousedown` gets no word selected, and one
+  that prevents the `dblclick` does.
 - A page that cannot load shows Firefox's own error page.
 
 ## Bumping
