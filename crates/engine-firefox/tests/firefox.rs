@@ -1019,7 +1019,7 @@ async fn a_popup_takes_no_focus_from_a_third_tab() {
 
 /// Controls of `keys-behind.html` with the key to press each with. The last one
 /// opens a popup, and gets no second one when the key comes up.
-const CONTROLS: [(&str, &str); 12] = [
+const CONTROLS: [(&str, &str); 14] = [
     (r#"button "Plain""#, "Enter"),
     (r#"button "Plain""#, "Space"),
     (r#"button "Plain""#, "Shift+Enter"),
@@ -1028,6 +1028,8 @@ const CONTROLS: [(&str, &str); 12] = [
     (r#"button "Leaves""#, "Enter"),
     (r#"button "Prevents""#, "Enter"),
     (r#"button "Prevents""#, "Space"),
+    (r#"button "Moves""#, "Enter"),
+    (r#"button "Moves""#, "Space"),
     (r#"checkbox "Check""#, "Enter"),
     (r#"checkbox "Check""#, "Space"),
     (r#"link "Link""#, "Enter"),

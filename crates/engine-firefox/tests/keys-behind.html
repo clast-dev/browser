@@ -3,6 +3,7 @@
 <button id="plain">Plain</button>
 <button id="prevents">Prevents</button>
 <button id="opens">Opens</button>
+<button id="moves">Moves</button>
 <button id="leaves">Leaves</button>
 <button id="asks">Asks</button>
 <button id="hangs">Hangs</button>
@@ -18,6 +19,8 @@
     addEventListener('click', ({ target }) => note(target.id || target.localName), true);
     plain.onfocus = () => note('focus');
     prevents.onkeydown = (event) => event.preventDefault();
+    moves.onkeypress = ({ key }) => key === 'Enter' && check.focus();
+    moves.onkeyup = () => check.focus();
     leaves.onkeyup = () => leaves.remove();
     // Hangs on the way down, and again as Shift comes up.
     const hang = (ms) => { for (const until = Date.now() + ms; Date.now() < until;); };

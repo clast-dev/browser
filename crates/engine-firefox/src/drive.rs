@@ -226,7 +226,7 @@ const NOTE_KEY: &str = "(() => {
 /// Run once Enter is down or Space is up again: clicks the control Firefox would
 /// have pressed with the focus. Enter presses at its `keypress`, or with Alt or
 /// Meta, which have none, at its `keydown`. Space presses where it went down.
-/// Neither does when the page prevents that event.
+/// Neither does when the page prevents that event or moves the focus meanwhile.
 const PRESS_UNFOCUSED: &str = "(() => {
     const { events, stop } = globalThis.clastKey ?? {};
     stop?.abort();
@@ -243,7 +243,8 @@ const PRESS_UNFOCUSED: &str = "(() => {
     const buttons = 'button, details > summary:first-of-type, input:is([type=button],'
         + '[type=submit], [type=reset], [type=image], [type=color], [type=file])';
     const presses = enter ? buttons : `${buttons}, input:is([type=checkbox], [type=radio])`;
-    if (last.el.isConnected && last.el.matches(presses)) last.el.click();
+    const stays = last.el.getRootNode().activeElement === last.el;
+    if (stays && last.el.matches(presses)) last.el.click();
 })()";
 
 /// An agent's turn at the keys of a tab. When a dialog or the caller's deadline
