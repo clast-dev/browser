@@ -733,6 +733,9 @@ impl Shared {
         let ran = async {
             if acts(&call.call) {
                 free()?;
+                if let Some(page) = &page {
+                    self.context.acts(page, true);
+                }
             }
             checking_start(free.clone(), self.run(&call, page.as_ref())).await
         };
@@ -882,6 +885,7 @@ impl Shared {
             } => {
                 let files = self.uploaded(page, *upload, files)?;
                 ctx.upload(page, r#ref, &files).await?;
+                self.context.uploaded(page);
                 HostResult::Done
             }
             HostOp::UploadDiscard { upload } => {
