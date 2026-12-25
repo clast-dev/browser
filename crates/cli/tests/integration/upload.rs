@@ -1,6 +1,6 @@
 //! What an upload says about a file it cannot read (#793).
 
-use clast_browser_sdk::{Error, Tab};
+use clast_browser_sdk::{Error, Tab, UploadSource};
 use serde_json::json;
 
 use super::workflow::Browser;
@@ -32,6 +32,10 @@ async fn an_upload_names_the_file_it_cannot_read() {
     let said = reply["content"][0]["text"].as_str().unwrap();
     assert_eq!(said, format!("file: {named}"));
 
+    match UploadSource::read(&second).await {
+        Err(Error::File { path, .. }) => assert_eq!(path, second),
+        other => panic!("{other:?}"),
+    }
     let (tab, paths) = (Tab("t1".into()), [first.as_path(), second.as_path()]);
     match browser.client.upload_paths(&tab, "e1", &paths).await {
         Err(Error::File { path, source }) => {
@@ -40,6 +44,14 @@ async fn an_upload_names_the_file_it_cannot_read() {
         }
         other => panic!("{other:?}"),
     }
+
+    let folder = dir.path().to_str().unwrap();
+    let out = browser.run(&["upload", "t1", "e1", folder], None).await;
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        said.contains(&format!("clast-browser: {folder}: not a regular file")),
+        "{said}"
+    );
 
     // No service: the socket file is what is missing.
     let nowhere = tempfile::tempdir().unwrap();

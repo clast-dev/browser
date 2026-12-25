@@ -1508,6 +1508,16 @@ async fn key_down_and_key_up_hold_and_release_a_key() {
         .err("key_down", json!({ "tab": "t1", "key": "Shift" }))
         .await;
     assert!(again.contains("already held"), "{again}");
+    // A file problem is this process's own: the connection, which holds the
+    // key, stays (#793).
+    let missing = browser.state.path().join("missing.txt");
+    let missing = missing.to_str().unwrap();
+    let upload = json!({ "tab": "t1", "ref": "e1", "paths": [missing] });
+    let unread = mcp.err("upload", upload).await;
+    assert!(
+        unread.starts_with(&format!("file: {missing}: ")),
+        "{unread}"
+    );
     let released = mcp
         .ok("key_up", json!({ "tab": "t1", "key": "Shift" }))
         .await;
