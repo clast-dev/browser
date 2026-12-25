@@ -342,7 +342,7 @@ fn nextest_supported(version: &str) -> bool {
 }
 
 /// The string value of `key` in one line of JSON. Enough for paths: it
-/// undoes `\\` and `\"` and any other one-character escape.
+/// undoes `\\`, `\"`, `\t`, `\n`, `\r` and `\/`, but not `\u` escapes.
 fn json_string(line: &str, key: &str) -> Option<String> {
     let rest = &line[line.find(&format!("\"{key}\":\""))? + key.len() + 4..];
     let mut value = String::new();
@@ -350,7 +350,12 @@ fn json_string(line: &str, key: &str) -> Option<String> {
     while let Some(c) = chars.next() {
         match c {
             '"' => return Some(value),
-            '\\' => value.push(chars.next()?),
+            '\\' => value.push(match chars.next()? {
+                't' => '\t',
+                'n' => '\n',
+                'r' => '\r',
+                c => c,
+            }),
             c => value.push(c),
         }
     }
@@ -740,10 +745,10 @@ mod tests {
 
     #[test]
     fn json_strings_undo_escapes() {
-        let line = r#"{"target":{"name":"clast-browserd"},"executable":"/a \"b\"/C:\\x\\clast-browserd","fresh":true}"#;
+        let line = r#"{"target":{"name":"clast-browserd"},"executable":"/a \"b\"/t\tab/C:\\x\\clast-browserd","fresh":true}"#;
         assert_eq!(
             json_string(line, "executable").as_deref(),
-            Some(r#"/a "b"/C:\x\clast-browserd"#)
+            Some("/a \"b\"/t\tab/C:\\x\\clast-browserd")
         );
         assert_eq!(json_string(line, "missing"), None);
     }

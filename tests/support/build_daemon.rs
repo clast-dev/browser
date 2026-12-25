@@ -72,9 +72,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Links of one file share its size and write time; another build differs.
+/// Windows cannot replace a program that is running.
 #[cfg(not(unix))]
-fn same_file(_: &Path, _: &Path) -> bool {
-    false
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => {
+            a.len() == b.len()
+                && a.modified()
+                    .ok()
+                    .is_some_and(|m| b.modified().ok() == Some(m))
+        }
+        _ => false,
+    }
 }
 
 /// Builds the daemon and returns the path Cargo reports.
