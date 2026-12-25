@@ -396,6 +396,8 @@ struct Driven {
 struct Drive {
     driven: Driven,
     tab: Arc<DrivenTab>,
+    /// When the input that took the tab came.
+    asked: Instant,
     /// Alive while the first input still takes the tab, which can wait for an
     /// agent's call: the connection has no lease yet.
     taking: std::sync::Weak<()>,
@@ -6252,7 +6254,7 @@ impl Service {
         // Held until the input is in: the tab is not handed back between the
         // check that this connection drives it and the dispatch.
         let state = self.driven_tab(entry, &client);
-        let before = self.drive.borrow().clone();
+        let asked = Instant::now();
         let _input = state.input.lock().await;
         self.check_other_driver(conn, access).await?;
         let held = entry.leases.holder(&client) == Some(conn);
@@ -6260,8 +6262,8 @@ impl Service {
         let now = self.drive.borrow().clone();
         // A person who went on to another tab while this waited does not
         // expect this input any more.
-        if let Some(now) = now.filter(|now| now.driven != driven)
-            && !before.is_some_and(|before| Arc::ptr_eq(&before, &now))
+        if let Some(now) = now.filter(|now| now.driven != driven && now.asked > asked)
+            && self.is_live(&now).await
         {
             return Err(replaced().into());
         }
@@ -6334,6 +6336,7 @@ impl Service {
                 self.drive.send_replace(Some(Arc::new(Drive {
                     driven: driven.clone(),
                     tab: state.clone(),
+                    asked,
                     taking: Arc::downgrade(&taking),
                 })));
             }
@@ -6548,20 +6551,21 @@ impl Service {
         let (Access::App(_), Some(other)) = (access, other) else {
             return Ok(());
         };
-        if other.driven.conn == conn {
-            return Ok(());
-        }
-        // A closed or handed-back tab leaves its record behind.
-        let taking = other.taking.strong_count() > 0;
-        let other = &other.driven;
-        let live = match self.find_session(&other.session).await {
-            Ok(entry) => entry.leases.holder(&other.tab) == Some(other.conn),
-            Err(_) => false,
-        };
-        if taking || live {
+        if other.driven.conn != conn && self.is_live(&other).await {
             return Err(err(ErrorCode::Busy, "another connection is driving a tab"));
         }
         Ok(())
+    }
+
+    /// Whether the drive still takes or holds its tab: a closed or
+    /// handed-back tab leaves its record behind.
+    async fn is_live(&self, drive: &Drive) -> bool {
+        let driven = &drive.driven;
+        let holder = match self.find_session(&driven.session).await {
+            Ok(entry) => entry.leases.holder(&driven.tab),
+            Err(_) => None,
+        };
+        drive.taking.strong_count() > 0 || holder == Some(driven.conn)
     }
 
     /// Hands back the tab of a drive that another replaces, once its input

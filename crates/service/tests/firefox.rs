@@ -829,9 +829,9 @@ async fn a_hung_firefox_tab_keeps_its_release_and_no_other_sessions_tab() {
         let options = WorkspaceOptions::new(WorkspaceEngine::Firefox);
         let grant = owner().await.create_workspace_on(options).await.unwrap();
         let agent = Client::connect(&service.socket, &grant.token).await;
-        (grant.workspace, agent.unwrap())
+        (grant.workspace, grant.token, agent.unwrap())
     };
-    let ((session, mut agent), (elsewhere, mut other_agent)) =
+    let ((session, token_of_agent, mut agent), (elsewhere, _, mut other_agent)) =
         tokio::join!(workspace(), workspace());
     let page = format!("{base}/busy-press.html");
     let hung = agent.open_tab(Some(&format!("{page}?busy"))).await.unwrap();
@@ -843,44 +843,48 @@ async fn a_hung_firefox_tab_keeps_its_release_and_no_other_sessions_tab() {
         y: at[1],
         count: 1,
     };
-    let press = |tab: &clast_browser_sdk::Tab, input: DriveInput| {
-        let (owner, session, tab) = (owner(), session.clone(), tab.clone());
-        async move {
-            let mut person = owner.await;
-            let done = person.browser().drive(&session, &tab, input).await;
-            (person, done)
-        }
-    };
     let down = DriveInput::Down {
         x: at[0],
         y: at[1],
         count: 1,
     };
-    let (pressed, waited, (_person, took)) = tokio::join!(
-        press(&hung, down),
-        async {
-            tokio::time::sleep(Duration::from_millis(1000)).await;
-            press(&beside, click.clone()).await.1
-        },
-        async {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let mut person = owner().await;
-            let asked = Instant::now();
-            let done = person.browser().drive(&elsewhere, &other, click.clone());
-            done.await.unwrap();
-            (person, asked.elapsed())
-        },
-    );
-    pressed.1.unwrap();
-    // The press hangs its page until 4 seconds after it.
+    // Each window has its own connection, open before the page hangs.
+    let (mut first, mut second, mut third) = tokio::join!(owner(), owner(), owner());
+    let mut events = agent.subscribe().await.unwrap();
+    let mut agent = Client::connect(&service.socket, &token_of_agent)
+        .await
+        .unwrap();
+    let mut hanging = std::pin::pin!(first.browser().drive(&session, &hung, down));
+    let taken = async {
+        loop {
+            let event = events.next().await.unwrap().unwrap();
+            if matches!(&event, Event::TakenOver { tab } if *tab == hung.0) {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        done = &mut hanging => panic!("the press hangs its page: {done:?}"),
+        () = taken => {}
+    }
+    let mut waiting = std::pin::pin!(second.browser().drive(&session, &beside, click.clone()));
+    let waited = tokio::time::timeout(Duration::from_millis(500), &mut waiting).await;
+    assert!(waited.is_err(), "it waits its turn: {waited:?}");
+    let asked = Instant::now();
+    let done = third.browser().drive(&elsewhere, &other, click.clone());
+    done.await.unwrap();
+    let took = asked.elapsed();
+    // The press hangs its page for 4 seconds.
     assert!(took < Duration::from_secs(2), "it waited: {took:?}");
-    let ended = waited.unwrap_err().code();
+    let (pressed, ended) = tokio::join!(hanging, waiting);
+    pressed.unwrap();
+    let ended = ended.unwrap_err().code();
     assert_eq!(ended, Some(clast_browser_sdk::ErrorCode::Interrupted));
     until_title(&mut other_agent, &other, "mousedown mouseup click").await;
     until_title(&mut agent, &hung, "mousedown mouseup").await;
     until_title(&mut agent, &beside, "none").await;
 
-    let (_person, clicked) = press(&beside, click).await;
+    let clicked = third.browser().drive(&session, &beside, click).await;
     clicked.unwrap();
     until_title(&mut agent, &beside, "mousedown mouseup click").await;
     until_title(&mut agent, &hung, "mousedown mouseup").await;

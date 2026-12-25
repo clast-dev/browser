@@ -4837,3 +4837,71 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
     .await
     .expect("an input wakes the watch");
 }
+
+/// Tabs of one hosted workspace take turns: its host sends the mouse to the
+/// tab in front. Presses that wait for a page that hangs land in their order,
+/// also one back on the first tab.
+#[tokio::test]
+async fn presses_on_hosted_tabs_land_in_turn() {
+    let env = start().await;
+    let mut owner = env.client(&env.owner).await;
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
+    let (mut calls, sender) =
+        Host::connect(&env.socket, &grant.host_token, "fake", &["open", "drive"])
+            .await
+            .unwrap();
+    let (pressed, mut presses) = tokio::sync::mpsc::unbounded_channel();
+    let replies = sender.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            if matches!(call.call, HostOp::Drive { .. }) {
+                // Answered only when the test says so.
+                pressed.send((call.tab, call.id)).unwrap();
+                continue;
+            }
+            let done = Ok(HostResult::Done);
+            replies.reply(call.id, 1, done).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&grant.token).await;
+    let a = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let b = agent.open_tab(Some("http://fixture.test/b")).await.unwrap();
+    let mut waiting = Vec::new();
+    let mut first = None;
+    for tab in [&a, &b, &a] {
+        let mut person = env.client(&env.owner).await;
+        let (session, tab) = (grant.workspace.clone(), tab.clone());
+        waiting.push(tokio::spawn(async move {
+            let click = DriveInput::Click {
+                x: 1.0,
+                y: 1.0,
+                count: 1,
+            };
+            let done = person.browser().drive(&session, &tab, click).await;
+            (person, done)
+        }));
+        if first.is_none() {
+            first = within("the first press", presses.recv()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(presses.try_recv().is_err(), "the page still hangs");
+
+    let mut landed = Vec::new();
+    let mut next = first;
+    while let Some((tab, id)) = next {
+        landed.push(tab);
+        sender.reply(id, 1, Ok(HostResult::Done)).await.unwrap();
+        next = match landed.len() {
+            3 => None,
+            _ => within("the next press", presses.recv()).await,
+        };
+    }
+    for press in waiting {
+        press.await.unwrap().1.unwrap();
+    }
+    assert_eq!(landed, [a.0.clone(), b.0, a.0]);
+}
