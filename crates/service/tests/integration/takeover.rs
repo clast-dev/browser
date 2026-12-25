@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::DynEngine;
 use clast_browser_engine_fake::{FAKE_BLOCKING_URL, FakeEngine};
-use clast_browser_sdk::{Client, ErrorCode, Event, Op, ReceiptState, Step, Subscription, Tab};
+use clast_browser_sdk::{
+    Client, ErrorCode, Event, MultiplexReply, Op, ReceiptState, Reply, Step, Subscription, Tab,
+};
 use clast_browser_service::Service;
 use serde_json::json;
 
@@ -19,7 +21,9 @@ struct Shared {
     tab: Tab,
     socket: std::path::PathBuf,
     token: String,
-    _dir: tempfile::TempDir,
+    owner: String,
+    session: String,
+    dir: tempfile::TempDir,
 }
 
 /// A workspace with one open tab, reached by a person, an agent and an
@@ -57,7 +61,9 @@ async fn shared() -> Shared {
         tab,
         socket,
         token: grant.token,
-        _dir: dir,
+        owner,
+        session: grant.workspace,
+        dir,
     }
 }
 
@@ -428,6 +434,89 @@ async fn a_change_queued_during_a_takeover_does_not_start_after_the_hand_back() 
         under_control(refused.unwrap().result);
     }
     assert_eq!(Some(&*shared.person.tab_info(&tab).await.unwrap().url), url);
+}
+
+/// #791: a workflow that queues before or during a takeover, an agent's or a
+/// saved one, stops at step 1 after the hand-back.
+#[tokio::test]
+async fn a_workflow_queued_during_a_takeover_stops_at_its_first_step() {
+    let mut shared = shared().await;
+    let slow = "http://fixture.test/slowstart";
+    let next = "http://fixture.test/b";
+    let long = json!([{"step": "navigate", "url": slow}, {"step": "navigate", "url": next}]);
+    let short = json!([{"step": "navigate", "url": next}]);
+    let workflows = shared.dir.path().join("files/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    for (name, steps) in [("long", &long), ("short", &short)] {
+        let source = json!({"session": shared.session, "from": "a", "to": "b"});
+        let file = json!({"version": 1, "name": name, "source": source,
+                          "variables": [], "secrets": [], "steps": steps});
+        std::fs::write(workflows.join(format!("{name}.json")), file.to_string()).unwrap();
+    }
+
+    for saved in [false, true] {
+        let tab = shared.agent.open_tab(Some("http://fixture.test/a")).await;
+        let tab = tab.unwrap();
+        let token = if saved { &shared.owner } else { &shared.token };
+        let client = Client::connect_negotiated(&shared.socket, token).await;
+        let client = client.unwrap();
+        let client = client.multiplex().expect("the service supports v4");
+        let run = async |name: &str| {
+            let op = if saved {
+                Op::RunSaved {
+                    session: shared.session.clone(),
+                    tab: Some(tab.0.clone()),
+                    name: name.into(),
+                    vars: Default::default(),
+                    secrets: Default::default(),
+                }
+            } else {
+                Op::Workflow {
+                    tab: tab.0.clone(),
+                    steps: steps(if name == "long" { &long } else { &short }.clone())
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                    secrets: Default::default(),
+                }
+            };
+            match client.request(op).await.unwrap().result.unwrap() {
+                MultiplexReply::Reply(Reply::Workflow(report)) => report,
+                other => panic!("no report: {other:?}"),
+            }
+        };
+        // Read after the workflows sent before it.
+        let read = async || client.request(Op::Settings).await.unwrap();
+        let person = async {
+            read().await;
+            // The first workflow runs, and its second step waits.
+            let running = async {
+                while shared.person.tab_info(&tab).await.unwrap().url != slow {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), running)
+                .await
+                .expect("the first workflow never ran");
+            shared.person.browser().take_over(&tab).await.unwrap();
+            let hand_back = async {
+                read().await;
+                shared.person.browser().hand_back(&tab).await.unwrap();
+            };
+            tokio::join!(run("short"), hand_back).0
+        };
+        let (first, queued, late) = tokio::join!(run("long"), run("short"), person);
+        for (report, step) in [(first, 2), (queued, 1), (late, 1)] {
+            let failed = report.failed.expect("the workflow stopped");
+            assert_eq!(failed.step, step, "saved: {saved}");
+            assert_eq!(failed.error.code, ErrorCode::UnderHumanControl);
+        }
+        assert_eq!(shared.person.tab_info(&tab).await.unwrap().url, slow);
+
+        // One sent after the hand-back runs.
+        assert!(run("short").await.failed.is_none(), "saved: {saved}");
+        assert_eq!(shared.person.tab_info(&tab).await.unwrap().url, next);
+    }
 }
 
 /// #772: the person's own changes run while they hold the tab and after.
