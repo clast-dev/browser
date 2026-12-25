@@ -765,12 +765,8 @@ impl Drop for NewTab {
         }
         lock(&self.opened).0.retain(|(_, c)| *c != self.context);
         lock(&self.tabs).0.remove(&self.context);
-        let (bidi, params) = (self.bidi.clone(), json!({ "context": self.context }));
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = bidi.call("browsingContext.close", params, CALL).await;
-            });
-        }
+        self.bidi
+            .tell("browsingContext.close", json!({ "context": self.context }));
     }
 }
 
@@ -1600,8 +1596,20 @@ mod tests {
                 let (method, params) = (call["method"].as_str().unwrap(), &call["params"]);
                 let _ = called.send((method.to_owned(), params["context"].clone()));
                 if method == "browsingContext.create" {
-                    create.notified().await;
                     created += 1;
+                    let event = json!({
+                        "type": "event",
+                        "method": "browsingContext.contextCreated",
+                        "params": {
+                            "context": created.to_string(),
+                            "parent": null,
+                            "originalOpener": null,
+                            "userContext": params["userContext"],
+                            "url": "about:blank",
+                        },
+                    });
+                    let _ = socket.send(Message::text(event.to_string())).await;
+                    create.notified().await;
                 }
                 let answer = match params["url"].as_str() {
                     Some("http://hangs") => continue,
@@ -1616,10 +1624,14 @@ mod tests {
                 let _ = socket.send(Message::text(answer.to_string())).await;
             }
         });
-        let bidi = Bidi::connect(&ws, Box::new(|_, _| {})).await.unwrap();
+        let tabs: Arc<Mutex<Tabs>> = Arc::default();
+        let events = tabs.clone();
+        let on_event = move |method: &str, params: &Value| {
+            record(&mut lock(&events), method, params);
+        };
         let context = FirefoxContext {
-            bidi: Arc::new(bidi),
-            tabs: Arc::default(),
+            bidi: Arc::new(Bidi::connect(&ws, Box::new(on_event)).await.unwrap()),
+            tabs,
             next_ref: Arc::default(),
             changes: Arc::default(),
             mouse: Arc::default(),
@@ -1653,6 +1665,8 @@ mod tests {
         create.notify_one();
         assert_eq!(gets(&mut calls, "browsingContext.close").await, "1");
         assert!(context.tab_ids().is_empty());
+        // Nor was it taken for a popup, which would be listed here.
+        assert!(lock(&context.opened).0.is_empty());
     }
 
     #[tokio::test]
