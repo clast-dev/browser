@@ -1111,7 +1111,8 @@ async fn lets_go_quietly(context: &FirefoxContext, shop: &str) {
 /// a listener hears it that was there before the engine's calls (#876).
 /// The first press in the page has the frame tell it `holds` and then be busy for
 /// five seconds. One in the frame moves it, and the drag that follows has it tell
-/// `stalls` and be busy for two. A key in the frame keeps it busy for one.
+/// `stalls` and be busy for two. A key in the frame has it tell `types` and be
+/// busy for three.
 async fn page_that_tells_clicks() -> String {
     let page = "<body style='margin:0'>alpha\
          <iframe style='position:absolute;left:0;top:50px;border:0'></iframe><script>\
@@ -1126,7 +1127,7 @@ async fn page_that_tells_clicks() -> String {
          const busy = (ms) => setTimeout(() => { for (const t = Date.now() + ms; Date.now() < t;); }, 50);\
          onmessage = () => { tell('holds'); busy(5000); };\
          onmousedown = () => tell('moves');\
-         onkeydown = () => busy(1000);\
+         onkeydown = () => { tell('types'); busy(3000); };\
          onmousemove = (event) => {\
              if (event.buttons) { onmousemove = null; tell('stalls'); busy(2000); }\
          };\
@@ -1165,19 +1166,25 @@ async fn let_go_while(
         pressed: true,
     };
     drive(DriveInput::Down { at: down, count: 1 }).await;
+    let mut told = "ready".to_owned();
     if cut {
-        drive(DriveInput::Key("a".parse().unwrap())).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let up = DriveInput::Up { at: next, count: 1 };
-        let up = context.drive_popups(tab, &up);
-        let up = tokio::time::timeout(Duration::from_millis(300), up).await;
-        assert!(up.is_err(), "{up:?}");
+        told += " types";
+        let cut_short = async {
+            title(context, tab, &told).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let up = DriveInput::Up { at: next, count: 1 };
+            let up = context.drive_popups(tab, &up);
+            let up = tokio::time::timeout(Duration::from_millis(300), up).await;
+            assert!(up.is_err(), "{up:?}");
+        };
+        // The key can be answered only once the frame is free again.
+        tokio::join!(drive(DriveInput::Key("a".parse().unwrap())), cut_short);
     }
     let mut began = std::time::Instant::now();
     if busy == "stalls" {
         drive(away.clone()).await;
     }
-    let told = format!("ready {busy}");
+    told = format!("{told} {busy}");
     title(context, tab, &told).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     if busy == "holds" {
@@ -1378,6 +1385,36 @@ async fn an_agents_new_tab_leaves_the_person_in_theirs() {
     send(&context, &held, DriveInput::Up { at, count: 1 }).await;
     let dragged = "mousemove mousedown mousemove mouseup click";
     titles(&context, [&held, &new], [dragged, "none"]).await;
+}
+
+/// A hand back cancels what the person composed with an empty composition. One
+/// that comes late, also when the page got other input since, takes the focus
+/// from no tab they went on to. Their own empty one takes the tab.
+#[tokio::test]
+async fn a_late_cancel_leaves_the_person_in_the_tab_they_went_on_to() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let left = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let typed_in = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let compose = |text: &str| DriveInput::Compose {
+        text: text.into(),
+        selection: None,
+    };
+    for since in [None, Some(CLICK), Some(DriveInput::Paste("kana".into()))] {
+        send(&context, &left, CLICK).await;
+        send(&context, &left, compose("kana")).await;
+        if let Some(since) = since {
+            send(&context, &left, since).await;
+        }
+        send(&context, &typed_in, CLICK).await;
+        titles(&context, [&left, &typed_in], ["false", "true"]).await;
+        context.undo(&left, &compose("")).await.unwrap();
+        // Time for the focus to move.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        titles(&context, [&left, &typed_in], ["false", "true"]).await;
+    }
+    send(&context, &left, compose("")).await;
+    titles(&context, [&left, &typed_in], ["true", "false"]).await;
 }
 
 /// Controls of `keys-behind.html` with the key to press each with. The last one
@@ -1659,13 +1696,24 @@ async fn a_late_release_leaves_the_focus_in_the_next_tab() {
     let context = firefox.create_context().await.unwrap();
     let earlier = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
     let next = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
-    send(&context, &earlier, DriveInput::Down { at: AT, count: 1 }).await;
-    titles(&context, [&earlier, &next], ["true", "false"]).await;
-    send(&context, &next, CLICK).await;
-    let at = [-1.0, -1.0];
-    send(&context, &earlier, DriveInput::Move { at, pressed: true }).await;
-    send(&context, &earlier, DriveInput::Up { at, count: 0 }).await;
-    titles(&context, [&earlier, &next], ["false", "true"]).await;
+    // From the person's window, and from the service.
+    for undo in [false, true] {
+        send(&context, &earlier, DriveInput::Down { at: AT, count: 1 }).await;
+        titles(&context, [&earlier, &next], ["true", "false"]).await;
+        send(&context, &next, CLICK).await;
+        let at = [-1.0, -1.0];
+        for input in [
+            DriveInput::Move { at, pressed: true },
+            DriveInput::Up { at, count: 0 },
+        ] {
+            let sent = match undo {
+                true => context.undo(&earlier, &input).await,
+                false => context.drive(&earlier, &input).await,
+            };
+            sent.unwrap();
+        }
+        titles(&context, [&earlier, &next], ["false", "true"]).await;
+    }
 }
 
 /// A touchpad scrolls by fractions of a pixel.

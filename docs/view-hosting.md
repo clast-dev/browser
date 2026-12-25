@@ -385,7 +385,9 @@ could run the close before the open.
 
 A host that declares `drive` can get a person's input for one tab while it still
 handles an input for another, as when the first one's page hangs. Each input
-must reach its own tab.
+must reach its own tab. An input with `undo` closes what the person left open
+in a tab, such as a composition or a held button. It can come after they went on
+to another tab, so it must not leave the focus in this one.
 
 The fixture checks typed `Unsupported` errors for trace and recording.
 Request mocking is outside the engine and socket APIs. The fixture checks

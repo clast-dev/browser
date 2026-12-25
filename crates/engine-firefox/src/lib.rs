@@ -441,9 +441,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Applies one BiDi event to the tab it names; whether that changed its
-/// document, its dialog or what it loads, or ended its pick. Only top-level browsing
-/// contexts are tabs; a frame's console and network entries and its dialogs go
-/// to its tab, and its navigations change nothing there.
+/// document, its dialog or what it loads, ended its pick, or opened a popup.
+/// Only top-level browsing contexts are tabs; a frame's console and network
+/// entries and its dialogs go to its tab, and its navigations change nothing
+/// there.
 fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
     let context = p["context"]
         .as_str()
@@ -475,6 +476,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                     },
                 );
                 tabs.2.push((user_context.to_owned(), context.to_owned()));
+                return true;
             }
             return false;
         }
@@ -936,7 +938,7 @@ impl FirefoxContext {
             .map(|(id, _)| id.clone())
     }
 
-    /// Resolves once a [`Status`] changed or a pick ended.
+    /// Resolves once a [`Status`] changed, a pick ended or a popup opened.
     pub async fn changed(&self) {
         self.changes.notified().await;
     }
@@ -1437,10 +1439,16 @@ impl Context for FirefoxContext {
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.person_in(tab, input)?;
+        self.drive_input(tab, input, false).await
+    }
+
+    async fn undo(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
         self.drive_input(tab, input, false).await
     }
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.person_in(tab, input)?;
         self.drive_input(tab, input, true).await
     }
 
@@ -1788,7 +1796,8 @@ mod tests {
                 "originalOpener": opener,
                 "userContext": "u",
             });
-            record(&mut tabs, "browsingContext.contextCreated", &created);
+            let told = record(&mut tabs, "browsingContext.contextCreated", &created);
+            assert!(told, "{popup}: a waiting host looks at once");
             assert_eq!(tabs.0[popup].opener.as_deref(), Some("top"), "{popup}");
         }
         let engine =

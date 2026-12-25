@@ -112,10 +112,11 @@ person's [watch and takeover](#a-person-at-the-tab) and
 - A popup a page opens (`window.open`, a `_blank` link) is a tab of the
   context it came from: it is listed after its opener, usable by later calls,
   and freed when closed or with the context. Through a workspace the host
-  looks for new and vanished tabs every 500 ms and after each click or key
-  press, announces a popup with the `opened` host event (id `p<n>`) and so the
-  service emits `tab_opened`. A context counts as a popup only when Firefox reports
-  an `originalOpener` for it, which it does for `noopener` links too.
+  looks for new tabs when Firefox reports one, and for new and vanished tabs
+  every 500 ms and after each click or key press. It announces a popup with the
+  `opened` host event (id `p<n>`) and so the service emits `tab_opened`. A
+  context counts as a popup only when Firefox reports an `originalOpener` for
+  it, which it does for `noopener` links too.
 - A page opens a popup only from user input, and one per input: the profile
   turns Firefox's popup blocker back on, which its remote agent turns off.
   An agent's click or key press counts, and so does a person's pointer or key
