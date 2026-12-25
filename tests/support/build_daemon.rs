@@ -49,7 +49,17 @@ pub fn keep(built: &Path) -> std::io::Result<PathBuf> {
 
 /// Builds the daemon and returns the path Cargo reports.
 fn cargo_build() -> PathBuf {
-    let output = Command::new(env!("CARGO"))
+    let mut cargo = Command::new(env!("CARGO"));
+    // Cargo describes the test's package in its environment. Build scripts
+    // that read those variables (`ring` reads `CARGO_PKG_NAME`) would see a
+    // change, rebuild here, and rebuild again in the next plain `cargo` run.
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy().into_owned();
+        if name.starts_with("CARGO_PKG_") || name.starts_with("CARGO_MANIFEST_") {
+            cargo.env_remove(name);
+        }
+    }
+    let output = cargo
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
             "build",
