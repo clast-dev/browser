@@ -942,10 +942,15 @@ impl FirefoxContext {
         Some(tokio::spawn(async move {
             let mut unsized_yet = mouse.popups.lock().await;
             let new = std::mem::take(&mut lock(&tabs).3);
+            let any = !new.is_empty();
             for (window, popup, opener) in new {
                 mouse
                     .settle_popup(&bidi, window, &popup, opener, &mut unsized_yet)
                     .await;
+            }
+            drop(unsized_yet);
+            if any {
+                tokio::spawn(async move { mouse.settle_late_popups(&bidi).await });
             }
         }))
     }

@@ -42,9 +42,8 @@ const ARMED_WITHIN: Duration = Duration::from_secs(2);
 const MOUSE_ARMED_WITHIN: Duration = Duration::from_secs(20);
 /// How long Firefox gets to bring a window to the front or to change its size.
 const FRONT_WITHIN: Duration = Duration::from_secs(1);
-/// How long Firefox gets to show the window of a popup it told of. An input
-/// waits for that, and a popup that takes longer can keep the size its page
-/// asked for.
+/// How long Firefox gets to size and show the window of a popup it told of. One
+/// that takes longer can keep the size its page asked for.
 const SHOWN_WITHIN: Duration = Duration::from_secs(5);
 /// How long the mouse waits for the page to handle an event before it goes on
 /// in another tab. A page that hangs has the event by then, unless it began to
@@ -412,15 +411,21 @@ impl Drop for Noted<'_> {
     }
 }
 
+/// A popup that Firefox may still have to size and show.
+pub(crate) struct Popup {
+    window: String,
+    opener: Option<String>,
+    since: Instant,
+}
+
 /// Firefox's one mouse. While a button is down, the window it went down in gets
 /// the mouse, also over another one, until another window comes to the front.
 #[derive(Default)]
 pub(crate) struct Mouse {
     turn: tokio::sync::Mutex<()>,
     /// Held while the windows of new popups are settled: those that Firefox has
-    /// not given another size, as it still may or as the page asked for none,
-    /// and since when.
-    pub(crate) popups: tokio::sync::Mutex<Vec<(String, Instant)>>,
+    /// not given another size, as it still may or as the page asked for none.
+    pub(crate) popups: tokio::sync::Mutex<Vec<Popup>>,
     /// The browsing context of the person's newest input, which keeps the focus
     /// until an agent acts there: the person has handed it back by then.
     person_in: Mutex<Option<String>>,
@@ -429,60 +434,99 @@ pub(crate) struct Mouse {
 }
 
 impl Mouse {
-    /// Gives the `window` of the new `popup` the size of the others, between two
-    /// events of the mouse, and the front back to the tab that had it, or to
-    /// `opener` when that one is gone.
+    /// Settles the new `popup`, which opened in `window`, and those before it in
+    /// `unsized_yet`. An input waits for this.
     pub(crate) async fn settle_popup(
         &self,
         bidi: &Bidi,
         window: String,
         popup: &str,
         opener: Option<String>,
-        unsized_yet: &mut Vec<(String, Instant)>,
+        unsized_yet: &mut Vec<Popup>,
     ) {
         let _turn = self.turn.lock().await;
         // Firefox tells of a popup before it gives its window the size the page
         // asked for, which would undo ours. It shows the window right after
-        // that, and this waits until it is in front.
+        // that, and this mostly waits until it is in front.
         let shown = json!({ "context": popup });
         let _ = bidi
             .call("browsingContext.activate", shown, SHOWN_WITHIN)
             .await;
-        // Of popups that open together, the earlier ones get theirs only once the
-        // last has loaded, so each one looks after those before it too.
-        // Each is put right once, and soon: a page may resize its popup later.
-        unsized_yet.retain(|(_, since)| since.elapsed() < SHOWN_WITHIN);
-        unsized_yet.push((window, Instant::now()));
-        let listed = bidi
-            .call("browser.getClientWindows", json!({}), FRONT_WITHIN)
-            .await;
-        if let Ok(listed) = listed {
-            let [width, height] = crate::WINDOW;
-            for (window, since) in std::mem::take(unsized_yet) {
-                let mut windows = listed["clientWindows"].as_array().into_iter().flatten();
-                // One that is closed, or at rest and so sized long ago.
-                let Some(now) =
-                    windows.find(|now| now["clientWindow"] == window && now["state"] == "normal")
-                else {
-                    continue;
-                };
-                if now["width"] == width && now["height"] == height {
-                    unsized_yet.push((window, since));
-                    continue;
-                }
-                let params = json!({
-                    "clientWindow": window,
-                    "state": "normal",
-                    "x": 0,
-                    "y": 0,
-                    "width": width,
-                    "height": height,
-                });
-                let _ = bidi
-                    .call("browser.setClientWindowState", params, FRONT_WITHIN)
-                    .await;
+        unsized_yet.push(Popup {
+            window,
+            opener: opener.clone(),
+            since: Instant::now(),
+        });
+        self.size_popups(bidi, unsized_yet).await;
+        self.front_after_popup(bidi, opener).await;
+    }
+
+    /// Looks after the popups that [`Self::settle_popup`] found without another
+    /// size. The window of one that opened together with others, or as its page
+    /// did more, can be in front before Firefox sizes and shows it.
+    pub(crate) async fn settle_late_popups(&self, bidi: &Bidi) {
+        let mut wait = Duration::from_millis(50);
+        while !self.popups.lock().await.is_empty() {
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+            let mut unsized_yet = self.popups.lock().await;
+            let _turn = self.turn.lock().await;
+            if let Some(opener) = self.size_popups(bidi, &mut unsized_yet).await {
+                self.front_after_popup(bidi, opener).await;
             }
         }
+    }
+
+    /// Gives the windows of `unsized_yet` that have another size by now that of
+    /// the other tabs, each only once and soon: a page may resize its popup
+    /// later. Answers the opener of one that Firefox has shown, if any. The
+    /// caller has the turn.
+    async fn size_popups(
+        &self,
+        bidi: &Bidi,
+        unsized_yet: &mut Vec<Popup>,
+    ) -> Option<Option<String>> {
+        unsized_yet.retain(|popup| popup.since.elapsed() < SHOWN_WITHIN);
+        let listed = bidi
+            .call("browser.getClientWindows", json!({}), FRONT_WITHIN)
+            .await
+            .ok()?;
+        let [width, height] = crate::WINDOW;
+        let mut shown = None;
+        for popup in std::mem::take(unsized_yet) {
+            let mut windows = listed["clientWindows"].as_array().into_iter().flatten();
+            // One that is closed, or at rest and so sized long ago.
+            let Some(now) =
+                windows.find(|now| now["clientWindow"] == popup.window && now["state"] == "normal")
+            else {
+                continue;
+            };
+            if now["active"] == true {
+                shown = Some(popup.opener.clone());
+            }
+            if now["width"] == width && now["height"] == height {
+                unsized_yet.push(popup);
+                continue;
+            }
+            shown = Some(popup.opener);
+            let params = json!({
+                "clientWindow": popup.window,
+                "state": "normal",
+                "x": 0,
+                "y": 0,
+                "width": width,
+                "height": height,
+            });
+            let _ = bidi
+                .call("browser.setClientWindowState", params, FRONT_WITHIN)
+                .await;
+        }
+        shown
+    }
+
+    /// Gives the front back after a popup took it: to the tab that had it, or to
+    /// `opener` when that one is gone. The caller has the turn.
+    async fn front_after_popup(&self, bidi: &Bidi, opener: Option<String>) {
         let had_it = lock(&self.front).clone();
         for context in had_it.into_iter().chain(opener) {
             if self.bring_to_front(bidi, &context).await.is_ok() {

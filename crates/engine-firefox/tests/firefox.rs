@@ -1366,10 +1366,10 @@ async fn a_popup_sized_at_once_keeps_the_full_size() {
             // Longer than Firefox takes to apply the size the page asked for.
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        // The third click resized the second popup, which stays as it is.
+        titles(&context, [&opener], ["true 1366 768,800 600,1366 768"]).await;
     };
     tokio::select! { () = host => {}, () = clicks => {} }
-    // The third click resized the second popup, which stays as it is.
-    titles(&context, [&opener], ["true 1366 768,800 600,1366 768"]).await;
 }
 
 /// A popup that an agent's click opens leaves the focus where it was: in the
@@ -1449,11 +1449,11 @@ async fn popups_of_three_tabs_at_once_all_get_the_full_size() {
             }
             tokio::time::sleep(Duration::from_millis(1500)).await;
         }
+        let full = "1366 768,1366 768,1366 768,1366 768";
+        let openers = [&openers[0].1, &openers[1].1, &openers[2].1];
+        titles(&context, openers, [full; 3]).await;
     };
     tokio::select! { () = host => {}, () = clicks => {} }
-    let full = "1366 768,1366 768,1366 768,1366 768";
-    let openers = [&openers[0].1, &openers[1].1, &openers[2].1];
-    titles(&context, openers, [full; 3]).await;
 }
 
 /// A tab that opens while a popup is settled comes to the front all the same.
@@ -1482,11 +1482,10 @@ async fn a_tab_opened_beside_a_popup_gets_the_focus() {
             clicked.unwrap();
             // Longer than it takes to settle the popup.
             tokio::time::sleep(Duration::from_millis(400)).await;
-            new
+            println!("opened {wait} ms after the click");
+            titles(&context, [&new], ["true"]).await;
         };
-        let new = tokio::select! { () = host => unreachable!(), new = both => new };
-        println!("opened {wait} ms after the click");
-        titles(&context, [&new], ["true"]).await;
+        tokio::select! { () = host => {}, () = both => {} }
     }
 }
 
