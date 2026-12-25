@@ -940,11 +940,14 @@ impl Shared {
     }
 
     /// Has the host close `tab`, whose open was sent and lost its caller, so
-    /// that nobody knows its id. Whether it will: only a host that runs a
-    /// tab's calls in their order is sure to have the view by then.
+    /// that nobody knows its id. Whether the tab can go: only a host that runs
+    /// a tab's calls in their order is sure to have the view by then, and a
+    /// host that is gone took it along.
     fn close_unheard(self: &Arc<Self>, st: &mut State, tab: &TabId) -> bool {
-        if st.host.as_ref().is_none_or(|h| h.running.is_none()) {
-            return false;
+        match &st.host {
+            None => return true,
+            Some(host) if host.running.is_none() => return false,
+            Some(_) => {}
         }
         let Ok(close) = self.enqueue(st, tab, wire::HostOp::CloseTab) else {
             return false;
@@ -1712,7 +1715,8 @@ impl Shared {
     /// Takes the first call in `waiting` that can be written now. The host
     /// cannot give back a call it was sent, so one that a takeover may still
     /// stop waits here until the host is done with the tab's earlier calls,
-    /// and the tab's later calls wait behind it.
+    /// and the tab's later calls wait behind it. The close of an open that was
+    /// cut off waits for nothing: it ends the call the others wait for.
     fn take_due(&self, waiting: &mut VecDeque<u64>, generation: u64) -> Option<OutgoingCall> {
         let mut st = self.lock();
         let st = &mut *st;
@@ -1727,7 +1731,10 @@ impl Shared {
             let Some(call) = pending.and_then(|p| p.outgoing.as_ref()) else {
                 return false;
             };
+            let ends_open = matches!(call.call, wire::HostOp::CloseTab)
+                && pending.is_some_and(|p| matches!(p.waiter, Waiter::Cleanup));
             if let Some(running) = &host.running
+                && !ends_open
                 && (busy.contains(&*call.tab)
                     || call.claim.start.is_some() && running.values().any(|tab| *tab == call.tab))
             {
@@ -3275,6 +3282,9 @@ mod tests {
             clast_browser_engine::checking_start(check, open)
         });
         let (open, _) = written(&mut host).await.unwrap();
+        // Another client found the tab, and its load waits for the open.
+        let (navigate, _) = navigating(&ctx, &TabId("t1".into()));
+        assert!(written(&mut host).await.is_none(), "it left too early");
         // A person who has the tab does not keep it.
         taken.store(true, Ordering::SeqCst);
         opening.abort();
@@ -3288,6 +3298,13 @@ mod tests {
         assert!(close.begin().is_some());
         host.reply(open, 0, done());
         host.reply(close.id, 0, done());
+        let (load, _) = written(&mut host).await.unwrap();
+        let gone = wire::ErrorBody {
+            code: wire::ErrorCode::UnknownTab,
+            message: "t1".into(),
+        };
+        host.reply(load, 0, wire::HostOutcome::Error(gone));
+        assert!(navigate.await.unwrap().is_err());
         let st = ctx.shared.lock();
         assert!(st.pending.is_empty());
         assert!(
@@ -3299,6 +3316,24 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// #862: the host went before the caller did.
+    #[tokio::test]
+    async fn an_open_cut_off_after_its_host_went_is_not_reopened() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        let mut host = ctx.attach("webkit", &["open".into()]).unwrap();
+        let mut opening = Box::pin(ctx.open_tab(Some("http://a/")));
+        tokio::select! {
+            biased;
+            opened = &mut opening => panic!("nobody answered: {opened:?}"),
+            call = written(&mut host) => drop(call.unwrap()),
+        }
+        drop(host);
+        drop(opening);
+        assert!(ctx.list_tabs().await.unwrap().is_empty());
+        let mut next = ctx.attach("webkit", &["open".into()]).unwrap();
+        assert!(written(&mut next).await.is_none());
     }
 
     /// Another host could run the close before it has the view.

@@ -928,8 +928,14 @@ impl Session {
             return Ok(None);
         };
         // Only the read is bounded: an event cut off mid-write would break
-        // the host's line protocol.
-        let read = tokio::time::timeout_at(deadline, self.context.tab_info(&page)).await;
+        // the host's line protocol. A close waits for no page that hangs.
+        let read = async {
+            tokio::select! {
+                read = self.context.tab_info(&page) => read,
+                () = self.closes(tab) => Err(EngineError::Timeout("the tab is closing".into())),
+            }
+        };
+        let read = tokio::time::timeout_at(deadline, read).await;
         let events = self.events.lock().await;
         self.publish_closed_dialog(&events, tab).await?;
         let read = read.unwrap_or_else(|_| Err(EngineError::Timeout("the title".into())));

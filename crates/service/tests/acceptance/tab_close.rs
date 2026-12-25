@@ -93,20 +93,23 @@ async fn an_open_cut_off_by_its_client_leaves_no_tab() {
     let mut owner = Client::connect(&service.socket, &owner).await.unwrap();
     let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
     let token = owner.create_workspace_on(options).await.unwrap().token;
-    let connect = || Client::connect_negotiated(&service.socket, &token);
-    let mut watcher = connect().await.unwrap();
-    for hangs_up in [false, true] {
-        let mut agent = connect().await.unwrap();
+    let mut watcher = Client::connect(&service.socket, &token).await.unwrap();
+    for cancels in [true, false] {
+        // Only protocol 4 can cancel a call. Protocol 3 hangs up.
+        let agent = match cancels {
+            true => Client::connect_negotiated(&service.socket, &token).await,
+            false => Client::connect(&service.socket, &token).await,
+        };
+        let mut agent = agent.unwrap();
         let url = format!("{base}/slow");
         tokio::select! {
             _ = slow.recv() => {}
             opened = agent.open_tab(Some(&url)) => panic!("loaded: {opened:?}"),
         }
-        // The call is dropped here, its connection only when it `hangs_up`.
-        let _agent = (!hangs_up).then_some(agent);
+        let _agent = cancels.then_some(agent);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !watcher.list_tabs().await.unwrap().is_empty() {
-            assert!(Instant::now() < deadline, "hangs_up: {hangs_up}");
+            assert!(Instant::now() < deadline, "cancels: {cancels}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }

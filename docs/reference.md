@@ -2245,11 +2245,12 @@ not say whether the rest ran. A hosted pointer gesture whose host goes away
 after one of its events reached the page answers `outcome_unknown`, so its
 receipt is `unknown`.
 
-An `open_tab` that loses its client before the answer leaves no tab in Chromium
-and Firefox, because nobody got its id. That is a client that hangs up, or one
-that cancels the call on a protocol 4 connection. On protocol 3 a client cannot
-cancel, so the open runs on while the connection stays. In WebKit the tab can
-stay listed; any client of the workspace can use or close it.
+An `open_tab` that loses its client while the page still loads leaves no tab in
+Chromium and Firefox, because nobody got its id. That is a client that hangs up,
+or one that cancels the call on a protocol 4 connection. On protocol 3 a client
+cannot cancel, so the open runs on while the connection stays. In WebKit the tab
+can stay listed, as can a tab that had opened when its client was lost: any
+client of the workspace can use or close it.
 
 Repeat a change without looking at the page only after such a refusal, or
 after `not_found` within 10 minutes of the first try, and then with the
