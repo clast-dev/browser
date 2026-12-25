@@ -214,6 +214,9 @@ async fn fixtures() -> String {
                         "200 OK",
                         r#"<button style="background:teal" onclick="this.style.background='purple'">Add one</button>"#.to_owned(),
                     ),
+                    _ if name == "stuck-frame.html" => {
+                        ("200 OK", include_str!("stuck-frame.html").to_owned())
+                    }
                     Some(body) => ("200 OK", body),
                     None => ("404 Not Found", String::new()),
                 };
@@ -542,6 +545,172 @@ async fn a_hung_page_holds_up_no_pick_in_firefox() {
         "the hung page held them up: {:?}",
         asked.elapsed()
     );
+}
+
+/// #804: a call that waits for a page that never answers holds up no other tab.
+#[tokio::test]
+async fn a_hung_tab_holds_up_no_other_tab_in_firefox() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.firefox_token().await;
+    let client = || Client::connect(&service.socket, &token);
+    let mut ws = client().await.unwrap();
+    // Another site has a process of its own.
+    let other = base.replace("127.0.0.1", "localhost");
+    let fine = ws
+        .open_tab(Some(&format!("{other}/counter.html")))
+        .await
+        .unwrap();
+    let hung = ws
+        .open_tab(Some(&format!("{base}/hang.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&hung).await.unwrap().content.text;
+    ws.click(&hung, &ref_of(&page, r#"button "Hang""#))
+        .await
+        .unwrap();
+    // The page hangs 200 ms after the click.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let mut waiting = client().await.unwrap();
+    let stuck = tokio::spawn(async move { waiting.snapshot(&hung).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = Instant::now();
+    let page = ws.snapshot(&fine).await.unwrap().content.text;
+    ws.click(&fine, &ref_of(&page, "button")).await.unwrap();
+    let page = ws.snapshot(&fine).await.unwrap().content.text;
+    let took = asked.elapsed();
+    assert!(page.contains("Count: 1"), "{page}");
+    assert!(
+        took < Duration::from_secs(5),
+        "the hung tab held them up: {took:?}"
+    );
+    assert!(!stuck.is_finished(), "the hung page answered");
+
+    let error = stuck.await.unwrap().unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Timeout), "{error:?}");
+    ws.snapshot(&fine).await.unwrap();
+    assert_eq!(service.hosts().len(), 1, "the host is still attached");
+}
+
+/// Calls on two tabs run at once, and each tab gets its own keys, in order.
+#[tokio::test]
+async fn two_firefox_tabs_take_keys_at_once() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.firefox_token().await;
+    let typed = async |keys: [&str; 2]| {
+        let mut ws = Client::connect(&service.socket, &token).await.unwrap();
+        let tab = ws
+            .open_tab(Some(&format!("{base}/drive-form.html")))
+            .await
+            .unwrap();
+        let page = ws.snapshot(&tab).await.unwrap().content.text;
+        let field = ref_of(&page, "Query");
+        ws.fill(&tab, &field, "").await.unwrap();
+        for key in keys.repeat(15) {
+            ws.press(&tab, Some(&field), key).await.unwrap();
+        }
+        ws.snapshot(&tab).await.unwrap().content.text
+    };
+    let (left, right) = tokio::join!(typed(["a", "b"]), typed(["x", "y"]));
+    assert!(left.contains(&"ab".repeat(15)), "{left}");
+    assert!(right.contains(&"xy".repeat(15)), "{right}");
+}
+
+/// #800: a picture of a watched tab waits for a frame of another site that is
+/// busy. A person's input to the page around it does not wait for the picture.
+#[tokio::test]
+async fn a_stuck_frame_holds_up_no_input_to_a_watched_firefox_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let owner = || Client::connect(&service.socket, &token);
+    let grant = owner()
+        .await
+        .unwrap()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
+    let session = &grant.workspace;
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/stuck-frame.html")))
+        .await
+        .unwrap();
+    let mut watch = Watch::open(owner().await.unwrap(), session, &tab)
+        .await
+        .unwrap();
+    frame(&mut watch, |_| true).await;
+    let (shown, mut last_frame) = tokio::sync::watch::channel(Instant::now());
+    tokio::spawn(async move {
+        while let Ok(Some(_)) = watch.next().await {
+            shown.send_replace(Instant::now());
+        }
+    });
+    let mut person = owner().await.unwrap();
+    let click = DriveInput::Click {
+        x: 100.0,
+        y: 35.0,
+        count: 1,
+    };
+    let text = |text: &str| DriveInput::Text { text: text.into() };
+    person.browser().drive(session, &tab, click).await.unwrap();
+    // The frame is busy for 10 seconds from here.
+    let stuck = Instant::now();
+    person
+        .browser()
+        .drive(session, &tab, text("ab!"))
+        .await
+        .unwrap();
+
+    let mut took = Vec::new();
+    for round in 0..3u32 {
+        // Long enough for the next picture to be under way.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let select = DriveInput::Key {
+            key: "Mod+A".into(),
+        };
+        let paste = DriveInput::Paste {
+            text: format!("round {round}"),
+        };
+        let asked = Instant::now();
+        person.browser().drive(session, &tab, select).await.unwrap();
+        took.push(asked.elapsed());
+        let asked = Instant::now();
+        let copied = person.browser().drive_copy(session, &tab, false).await;
+        took.push(asked.elapsed());
+        let before = round.checked_sub(1).map(|r| format!("round {r}"));
+        assert_eq!(copied.unwrap(), before.unwrap_or("ab!".into()));
+        let asked = Instant::now();
+        person.browser().drive(session, &tab, paste).await.unwrap();
+        took.push(asked.elapsed());
+    }
+    // Each waited for the frame before the fix.
+    let slowest = *took.iter().max().unwrap();
+    assert!(
+        slowest < Duration::from_secs(3),
+        "the stuck frame held them up: {took:?}"
+    );
+    let all = stuck.elapsed();
+    assert!(all < Duration::from_secs(10), "too slow to tell: {all:?}");
+
+    // The live view goes on once the frame answers.
+    tokio::time::sleep(Duration::from_secs(11).saturating_sub(stuck.elapsed())).await;
+    let typed = Instant::now();
+    person
+        .browser()
+        .drive(session, &tab, text(" and on"))
+        .await
+        .unwrap();
+    let shows = last_frame.wait_for(|at| *at > typed);
+    tokio::time::timeout(Duration::from_secs(20), shows)
+        .await
+        .expect("a frame in time")
+        .unwrap();
+    person.browser().drive_end(session, &tab).await.unwrap();
+    let page = agent.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("round 2 and on"), "{page}");
+    println!("input beside the stuck frame: {took:?}");
 }
 
 /// The next result of a pick.
