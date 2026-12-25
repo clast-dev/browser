@@ -141,7 +141,8 @@ person's [watch and takeover](#a-person-at-the-tab) and
 - A page whose process ends, as in a crash, leaves its tab: calls that need the
   page answer `page_crashed` and the tab says `crashed`, as for Chromium, until
   it loads a page. In the moment before Firefox reports the crash, a screenshot
-  can show a blank page.
+  can show a blank page. Firefox's crash page takes no `data:` address, so the
+  engine loads `about:blank` first, which stays in the tab's history.
 - When only the process of a frame of another site ends, the page goes on. If
   Firefox gives a screenshot up over it, the engine waits half a second whether
   the page itself crashed, and then takes it once more.

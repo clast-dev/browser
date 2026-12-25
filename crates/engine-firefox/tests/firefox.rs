@@ -805,6 +805,11 @@ async fn serve_framed(page: &str, frame: &'static str) -> String {
 
 /// The processes of the web pages `firefox` shows.
 fn page_processes(firefox: &Firefox) -> Vec<u32> {
+    processes(firefox, &["Isolated Web"])
+}
+
+/// The processes of `firefox` whose names begin with one of `names`.
+fn processes(firefox: &Firefox, names: &[&str]) -> Vec<u32> {
     let ps = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=,ppid=,comm="])
         .output()
@@ -824,8 +829,56 @@ fn page_processes(firefox: &Firefox) -> Vec<u32> {
         below.extend(all.iter().filter(|p| p.1 == parent).map(|p| p.0));
         at += 1;
     }
-    let pages = all.iter().filter(|p| p.2.starts_with("Isolated Web"));
-    pages.map(|p| p.0).filter(|p| below.contains(p)).collect()
+    let named = all
+        .iter()
+        .filter(|p| names.iter().any(|name| p.2.starts_with(name)));
+    named.map(|p| p.0).filter(|p| below.contains(p)).collect()
+}
+
+/// Ends the processes of all pages, `data:` pages too, and waits until `tab`
+/// says that it crashed.
+async fn crash(firefox: &Firefox, context: &FirefoxContext, tab: &TabId) {
+    let pages = processes(firefox, &["Isolated Web", "Web Content"]);
+    let killed = std::process::Command::new("kill")
+        .arg("-KILL")
+        .args(pages.iter().map(u32::to_string))
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !context.crashed(tab).await.unwrap() {
+        let late = std::time::Instant::now() > deadline;
+        assert!(!late, "the crash is not told");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// #887: Firefox's crash page takes no `data:` address.
+#[tokio::test]
+async fn a_crashed_tab_loads_a_data_address() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let web = serve_framed("<title>web</title>", "").await;
+    let tab = context.open_tab(Some(&web)).await.unwrap();
+    let [one, two] = ["one", "two"].map(|name| format!("data:text/html,<title>{name}</title>"));
+    let shows = async |title: &str, url: &str| {
+        titles(&context, [&tab], [title]).await;
+        assert_eq!(context.tab_info(&tab).await.unwrap().url, url);
+        assert!(!context.crashed(&tab).await.unwrap());
+    };
+
+    crash(&firefox, &context, &tab).await;
+    context.navigate(&tab, &one).await.unwrap();
+    shows("one", &one).await;
+
+    crash(&firefox, &context, &tab).await;
+    send(&context, &tab, DriveInput::Navigate(two.clone())).await;
+    shows("two", &two).await;
+
+    // The address of the page that crashed.
+    crash(&firefox, &context, &tab).await;
+    send(&context, &tab, DriveInput::Reload).await;
+    shows("two", &two).await;
 }
 
 /// #884: Firefox gives a screenshot up when the process of a frame ends under
@@ -1498,6 +1551,32 @@ async fn a_popup_keeps_the_size_its_page_gives_it_later() {
     context.click(&opener, &button).await.unwrap();
     send(&context, &opener, wheel()).await;
     titles(&context, [&opener], ["800 600,1366 768"]).await;
+}
+
+/// #886: Firefox opens a window with the size that one was given last.
+#[tokio::test]
+async fn a_tab_takes_no_size_from_a_popup_its_page_resized() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='popups[0] ? popups[0].resizeTo(800, 600) : popups.push(window.open(``))'>\
+        Open</button><script>const popups = [];\
+        setInterval(() => document.title = popups.map(w => `${w.outerWidth} ${w.outerHeight}`))\
+        </script>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    context.click(&opener, &button).await.unwrap();
+    titles(&context, [&opener], ["1366 768"]).await;
+    // An input waits until the popup is settled, which ends after 5 seconds.
+    let wheel = DriveInput::Wheel(AT, [0.0, 40.0]);
+    send(&context, &opener, wheel).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    context.click(&opener, &button).await.unwrap();
+    titles(&context, [&opener], ["800 600"]).await;
+
+    let size = "data:text/html,<script>document.title = `${outerWidth} ${outerHeight}`</script>";
+    let tab = context.open_tab(Some(size)).await.unwrap();
+    titles(&context, [&tab, &opener], ["1366 768", "800 600"]).await;
 }
 
 /// Firefox sizes the first of several popups only once the last has loaded.

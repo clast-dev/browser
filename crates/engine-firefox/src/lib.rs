@@ -1207,8 +1207,8 @@ impl FirefoxContext {
         stale(r, issued)
     }
 
-    /// Sends a navigation, once more when Firefox gave it up because the page
-    /// before it crashed. A page that crashes as it loads is not loaded again.
+    /// Sends a navigation, again when Firefox gave it up because the page before
+    /// it crashed. A page that crashes as it loads is not loaded again.
     fn go(
         &self,
         method: &'static str,
@@ -1219,13 +1219,30 @@ impl FirefoxContext {
             let context = params["context"].as_str().unwrap_or_default().to_owned();
             let document = || lock(&tabs).0.get(&context).map(|page| page.revision);
             let before = document();
+            let given_up = |sent: &Result<Value>| {
+                matches!(sent, Err(EngineError::PageCrashed)) && document() == before
+            };
             let sent = bidi.call(method, params.clone(), LOAD).await;
             // Sent again, a step in the history would go one entry further.
-            let again = method != "browsingContext.traverseHistory" && document() == before;
-            match sent {
-                Err(EngineError::PageCrashed) if again => bidi.call(method, params, LOAD).await,
-                sent => sent,
+            if method == "browsingContext.traverseHistory" || !given_up(&sent) {
+                return sent;
             }
+            let sent = bidi.call(method, params.clone(), LOAD).await;
+            if !given_up(&sent) {
+                return sent;
+            }
+            // Firefox refuses to go from its crash page to a `data:` address,
+            // and to load one again there. From a blank page it does.
+            let url = match &params["url"] {
+                Value::Null => json!(lock(&tabs).0.get(&context).map(|page| page.url.clone())),
+                url => url.clone(),
+            };
+            let load = |url: Value, wait: Value| {
+                let params = json!({ "context": context, "url": url, "wait": wait });
+                bidi.call("browsingContext.navigate", params, LOAD)
+            };
+            load("about:blank".into(), "complete".into()).await?;
+            load(url, params["wait"].clone()).await
         }
     }
 
@@ -1378,6 +1395,11 @@ impl Context for FirefoxContext {
             .map_err(|e| engine(format!("open a tab: {e}")))??;
         let context = new.context.clone();
         self.mouse.opened(&self.bidi, &context).await;
+        // Firefox gives a new window the size that one was given last, also by a
+        // page that resized its popup.
+        if let Ok(window) = self.window(&context).await {
+            drive::fill_screen(&self.bidi, &window).await;
+        }
         let tab = {
             let mut opened = lock(&self.opened);
             opened.1 += 1;

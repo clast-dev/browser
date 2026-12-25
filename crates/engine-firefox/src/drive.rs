@@ -418,6 +418,23 @@ pub(crate) struct Popup {
     since: Instant,
 }
 
+/// Gives `window` the size of every other one, if Firefox takes it. The focus
+/// stays where it is.
+pub(crate) async fn fill_screen(bidi: &Bidi, window: &str) {
+    let [width, height] = crate::WINDOW;
+    let params = json!({
+        "clientWindow": window,
+        "state": "normal",
+        "x": 0,
+        "y": 0,
+        "width": width,
+        "height": height,
+    });
+    let _ = bidi
+        .call("browser.setClientWindowState", params, FRONT_WITHIN)
+        .await;
+}
+
 /// Firefox's one mouse. While a button is down, the window it went down in gets
 /// the mouse, also over another one, until another window comes to the front.
 #[derive(Default)]
@@ -509,17 +526,7 @@ impl Mouse {
                 continue;
             }
             shown = Some(popup.opener);
-            let params = json!({
-                "clientWindow": popup.window,
-                "state": "normal",
-                "x": 0,
-                "y": 0,
-                "width": width,
-                "height": height,
-            });
-            let _ = bidi
-                .call("browser.setClientWindowState", params, FRONT_WITHIN)
-                .await;
+            fill_screen(bidi, &popup.window).await;
         }
         shown
     }
