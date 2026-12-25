@@ -59,13 +59,14 @@ const MEASURE: &str = "function (reveal, ...slotted) {
         const bare = !Element.prototype.hasAttribute.call(n, 'style');
         const set = insisted.map(([key, value]) => {
             const name = key.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
-            const was = [style.getPropertyValue(name), style.getPropertyPriority(name)];
+            // Both properties of `overflow: var(…)` read as empty.
+            const own = /^overflow-/.test(name) && !style.getPropertyValue(name)
+                ? 'overflow' : name;
+            const was = [own, style.getPropertyValue(own), style.getPropertyPriority(own)];
             return { name, value, was };
         });
-        const styled = { n, style, bare, set, before: style.cssText };
-        revealed.styled.push(styled);
+        revealed.styled.push({ n, style, bare, set });
         for (const { name, value } of set) style.setProperty(name, value, 'important');
-        styled.during = style.cssText;
     };
     const showInside = (root) => {
         const kind = root instanceof ShadowRoot ? DocumentFragment : Element;
@@ -88,14 +89,14 @@ const MEASURE: &str = "function (reveal, ...slotted) {
     // `n`'s own axes. Only the browser knows every way to turn a part; it
     // tells an event, of a type that no listener of the page waits for, and
     // in a shadow root only while the event is on its way. It leaves the zoom
-    // in.
+    // in, and without a `view` the display's density.
     const inside = (n, clientX, clientY) => {
         const type = 'clast-measure';
         let at;
         const zoom = read(n, 'currentCSSZoom');
         const listen = (event) => { at = [event.offsetX / zoom, event.offsetY / zoom]; };
         EventTarget.prototype.addEventListener.call(n, type, listen, { once: true });
-        const event = new PointerEvent(type, { clientX, clientY });
+        const event = new PointerEvent(type, { clientX, clientY, view: window });
         EventTarget.prototype.dispatchEvent.call(n, event);
         return at;
     };
@@ -108,10 +109,11 @@ const MEASURE: &str = "function (reveal, ...slotted) {
             inside(part, el.left, el.bottom), inside(part, el.right, el.bottom)];
         // How far the element's middle is from the middle of what the part
         // shows, if the part cuts it off. A scrollbar can come `before` that.
+        // In whole pixels: at a density of 2 half of one would shift the picture.
         const cut = (axis, before, room) => {
             const at = corners.map((corner) => corner[axis] - before);
             const [start, end] = [Math.min(...at), Math.max(...at)];
-            return start < -0.5 || end > room + 0.5 ? (start + end - room) / 2 : 0;
+            return start < -0.5 || end > room + 0.5 ? Math.round((start + end - room) / 2) : 0;
         };
         const { borderLeftWidth, borderTopWidth } = getComputedStyle(part);
         const x = cut(0, read(part, 'clientLeft') - parseFloat(borderLeftWidth), width);
@@ -153,11 +155,9 @@ const ABOVE: &str = "function (within) {
 /// part meanwhile, that stays.
 const PUT_BACK: &str =
     "for (const shown of globalThis.__clastRevealed?.shown ?? []) shown.cancel();
-for (const { n, style, bare, set, before, during } of globalThis.__clastRevealed?.styled ?? []) {
-    // As a whole, for `overflow: var(…)`: its two properties read as empty.
-    // One by one only where the page has changed another meanwhile.
-    if (style.cssText === during) style.cssText = before;
-    else for (const { name, was } of set) style.setProperty(name, ...was);
+for (const { n, style, bare, set } of globalThis.__clastRevealed?.styled ?? []) {
+    for (const { name } of set) style.removeProperty(name);
+    for (const { was } of set) if (was[1]) style.setProperty(...was);
     // Chromium removes only an attribute it has written, which reading it does.
     if (bare && Element.prototype.getAttribute.call(n, 'style') === '') {
         Element.prototype.removeAttribute.call(n, 'style');
