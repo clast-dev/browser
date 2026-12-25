@@ -2829,10 +2829,13 @@ the current revision. A ref without an anchor answers `unknown_ref`. The
 anchor includes the page URL and may contain untrusted page text. Keep it
 opaque when storing or passing it on. On Chromium, a password that the page
 copied reads `[secret]` in the URL and in the page text, by the rules for tab
-info. The anchor still finds its element. With a hidden URL it does so until the
-service restarts, after which it answers `other_page`. With hidden page text
-alone it does so on its page in the workspace that saved it, for the last 256
-such anchors; elsewhere, and after a restart, it answers `missing`.
+info. In the page text the start of one does too, from 4 characters on, as the
+text can be cut off. The anchor still finds its element, with these limits:
+
+- With a hidden URL, until the service restarts. Then it answers `other_page`.
+- With hidden page text, in the workspace that saved it, for the last 256 such
+  anchors, until the service restarts. Otherwise it answers `missing`, or
+  `other_page` when the URL does not match either.
 
 `lookup_anchor {tab, anchor}` (SDK `client.anchors().lookup`) returns one of
 four statuses.

@@ -5698,14 +5698,15 @@ impl Service {
                 let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
                 let (real, url) = shown.address(&info.url).await;
                 let hidden = url != real;
+                let page = secrets::page_id(&self.page_key, &real);
                 let dom = match shown.known().await {
-                    Some(known) => entry.anchors.hide(&known, &real, dom),
+                    Some(known) => entry.anchors.hide(&known, &page, dom),
                     None => dom,
                 };
                 let dom = self.untrusted(&url, dom);
                 let mut anchor = ElementAnchor::from_pick(url, dom);
                 if hidden {
-                    anchor = anchor.on_page(secrets::page_id(&self.page_key, &real));
+                    anchor = anchor.on_page(page);
                 }
                 Ok(Reply::Anchor { anchor })
             }
@@ -5724,7 +5725,8 @@ impl Service {
                         outcome: AnchorLookup::OtherPage { url },
                     });
                 }
-                let Some(dom) = entry.anchors.whole(&before.url, dom) else {
+                let page = secrets::page_id(&self.page_key, &before.url);
+                let Some(dom) = entry.anchors.whole(&page, dom) else {
                     return Ok(Reply::AnchorLookup {
                         outcome: AnchorLookup::Missing,
                     });
