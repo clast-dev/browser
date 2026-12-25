@@ -1019,7 +1019,7 @@ async fn a_popup_takes_no_focus_from_a_third_tab() {
 
 /// Controls of `keys-behind.html` with the key to press each with. The last one
 /// opens a popup, and gets no second one when the key comes up.
-const CONTROLS: [(&str, &str); 14] = [
+const CONTROLS: [(&str, &str); 16] = [
     (r#"button "Plain""#, "Enter"),
     (r#"button "Plain""#, "Space"),
     (r#"button "Plain""#, "Shift+Enter"),
@@ -1030,12 +1030,14 @@ const CONTROLS: [(&str, &str); 14] = [
     (r#"button "Prevents""#, "Space"),
     (r#"button "Moves""#, "Enter"),
     (r#"button "Moves""#, "Space"),
+    (r#"button "Later""#, "Enter"),
+    (r#"button "Later""#, "Space"),
     (r#"checkbox "Check""#, "Enter"),
     (r#"checkbox "Check""#, "Space"),
     (r#"link "Link""#, "Enter"),
     (r#"button "Opens""#, "Enter"),
 ];
-const PRESSED: &str = "plain plain plain plain plain leaves check link";
+const PRESSED: &str = "plain plain plain plain plain leaves later later check link";
 
 fn keys_page() -> String {
     let page = "/tests/keys-behind.html";
@@ -1094,6 +1096,40 @@ async fn an_agents_keys_take_no_focus_from_a_person() {
     press_all(&context, &typed_in, &[("textbox", "c")]).await;
     press_all(&context, &behind, &CONTROLS[..1]).await;
     titles(&context, [&behind], [&format!("{pressed} focus plain")]).await;
+}
+
+/// In a frame, too, the engine presses what Firefox would: a button, unless its
+/// handler moves the focus out of the frame.
+#[tokio::test]
+async fn an_agents_key_presses_in_a_frame_unless_the_focus_leaves_it() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let persons = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    for (handler, behind_a_person, wanted) in [
+        ("", false, "click up"),
+        ("parent.field.focus()", false, ""),
+        ("", true, "click up"),
+        ("parent.field.focus()", true, ""),
+    ] {
+        let page = format!(
+            "data:text/html,<input id=field><iframe srcdoc=\"<button onkeypress='{handler}' \
+            onkeyup='event.key === `Enter` %26%26 parent.got(`up`)' \
+            onclick='parent.got(`click`)'>Go</button>\"></iframe><script>\
+            var got = (what) => document.title = `${{document.title}} ${{what}}`</script>"
+        );
+        let tab = context.open_tab(Some(&page)).await.unwrap();
+        if behind_a_person {
+            send(&context, &persons, CLICK).await;
+        }
+        let field = context.snapshot(&tab).await.unwrap().text;
+        let field = ref_of(&field, "textbox");
+        let (into, enter) = ("Tab".parse().unwrap(), "Enter".parse().unwrap());
+        context.press(&tab, Some(&field), &into).await.unwrap();
+        context.press(&tab, None, &enter).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        titles(&context, [&tab], [wanted]).await;
+    }
+    titles(&context, [&persons], ["true"]).await;
 }
 
 /// Of a person's click and an agent's key in two tabs at once, neither is lost or

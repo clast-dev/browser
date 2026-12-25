@@ -199,18 +199,20 @@ const HOLDS_FOCUS: &str = "(() => {
     }
 })()";
 
-/// Run before Enter or Space: notes the key's events, each with whether its
-/// document had the focus, for [`PRESS_UNFOCUSED`].
+/// Run before Enter or Space: notes the key's events for [`PRESS_UNFOCUSED`],
+/// each with whether its document had the focus and, once the page's handlers
+/// ran, whether they moved it to another element.
 const NOTE_KEY: &str = "(() => {
     globalThis.clastKey?.stop.abort();
-    let view = window;
-    let el = document.activeElement;
-    for (;;) {
-        const inner = el?.shadowRoot?.activeElement ?? el?.contentDocument?.activeElement;
-        if (!inner) break;
-        el = inner;
-        view = el.ownerDocument.defaultView;
-    }
+    const active = () => {
+        let el = document.activeElement;
+        for (;;) {
+            const inner = el?.shadowRoot?.activeElement ?? el?.contentDocument?.activeElement;
+            if (!inner) return el;
+            el = inner;
+        }
+    };
+    const view = active()?.ownerDocument.defaultView ?? window;
     const stop = new AbortController();
     const events = [];
     const note = (event) => {
@@ -219,8 +221,12 @@ const NOTE_KEY: &str = "(() => {
     };
     for (const type of ['keydown', 'keypress', 'keyup', 'click']) {
         view.addEventListener(type, note, { capture: true, signal: stop.signal });
+        view.addEventListener(type, (event) => {
+            const noted = events.find((noted) => noted.event === event);
+            if (noted) noted.moved = active() !== noted.el;
+        }, { signal: stop.signal });
     }
-    globalThis.clastKey = { stop, events };
+    globalThis.clastKey = { stop, events, active };
 })()";
 
 /// Run once Enter is down or Space is up again: clicks the control Firefox would
@@ -228,7 +234,7 @@ const NOTE_KEY: &str = "(() => {
 /// Meta, which have none, at its `keydown`. Space presses where it went down.
 /// Neither does when the page prevents that event or moves the focus meanwhile.
 const PRESS_UNFOCUSED: &str = "(() => {
-    const { events, stop } = globalThis.clastKey ?? {};
+    const { events, stop, active } = globalThis.clastKey ?? {};
     stop?.abort();
     globalThis.clastKey = null;
     if (!events || events.some(({ event }) => event.type === 'click')) return;
@@ -243,8 +249,9 @@ const PRESS_UNFOCUSED: &str = "(() => {
     const buttons = 'button, details > summary:first-of-type, input:is([type=button],'
         + '[type=submit], [type=reset], [type=image], [type=color], [type=file])';
     const presses = enter ? buttons : `${buttons}, input:is([type=checkbox], [type=radio])`;
-    const stays = last.el.getRootNode().activeElement === last.el;
-    if (stays && last.el.matches(presses)) last.el.click();
+    // A handler that stops the event leaves only the focus of now.
+    const moved = last.moved ?? active() !== last.el;
+    if (!moved && last.el.isConnected && last.el.matches(presses)) last.el.click();
 })()";
 
 /// An agent's turn at the keys of a tab. When a dialog or the caller's deadline
@@ -260,7 +267,9 @@ impl AgentKeys {
     pub(crate) async fn let_go(mut self) -> Result<()> {
         let params = json!({ "context": self.context });
         let released = self.bidi.call("input.releaseActions", params, CALL).await;
-        self.turn = None;
+        if !matches!(released, Err(EngineError::Timeout(_))) {
+            self.turn = None;
+        }
         released.map(drop)
     }
 }
@@ -282,7 +291,8 @@ impl Drop for AgentKeys {
             let release = json!({ "context": context });
             let _ = tokio::join!(
                 bidi.call("script.evaluate", forget, CALL),
-                bidi.call("input.releaseActions", release, CALL),
+                // Firefox answers once the page does, or its process is gone.
+                bidi.call("input.releaseActions", release, Duration::MAX),
             );
             drop(turn);
         });
