@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     AnchorLookup, Client, Condition, ErrorCode, Event, FailedStep, NetworkFilter, Notice,
-    SecretValue, SnapshotScope, Step, Tab, Target, WorkflowStep, WorkspaceEngine, WorkspaceOptions,
+    SecretValue, SnapshotScope, Step, Tab, Target, Text, WorkflowStep, WorkspaceEngine,
+    WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -526,6 +527,23 @@ async fn an_extract_hides_a_secret_whole_when_some_short_passwords_are_in_a_fiel
 /// The text an agent saw holds what the engine left of a secret.
 #[tokio::test]
 async fn the_journal_hides_a_secret_whole_in_a_check_beside_a_short_password() {
+    checks_what_is_left_of_a_secret(None).await;
+}
+
+/// The engine hides the longer one from then on, which leaves other parts of
+/// the secret.
+#[tokio::test]
+async fn the_journal_hides_a_secret_whole_in_a_check_before_a_longer_password() {
+    let field = Target::Selector("#d".into());
+    let text = Text::Plain("ab-d".into());
+    let fill = Step::Fill {
+        target: field,
+        text,
+    };
+    checks_what_is_left_of_a_secret(Some(fill)).await;
+}
+
+async fn checks_what_is_left_of_a_secret(then: Option<Step>) {
     let (service, port) = (journaling_service().await, serve().await);
     let (mut owner, mut agent, session) = journaling(&service).await;
     let page = format!("http://a.localhost:{port}/short");
@@ -533,7 +551,7 @@ async fn the_journal_hides_a_secret_whole_in_a_check_beside_a_short_password() {
     press(&mut agent, &tab, "Drop").await.unwrap();
     shows(&mut agent, &tab, "Gone").await;
     let that = Condition::Text("Key my-[secret]-data-key".into());
-    let steps = [Step::Assert { that }];
+    let steps = [Step::Assert { that }].into_iter().chain(then);
     let secrets = [("s".into(), SecretValue("my-ab-data-key".into()))].into();
     let report = agent.automation();
     let report = report.workflow_with_secrets(&tab, steps, secrets).await;

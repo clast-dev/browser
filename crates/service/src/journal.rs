@@ -502,12 +502,21 @@ fn variable(index: usize) -> String {
     format!("{{value_{index}}}")
 }
 
+/// The passwords the engine hid in one read of a page
+/// ([`clast_browser_engine::Context::snapshot_and_hidden`]); `None` for more
+/// than [`HIDDEN_BYTES`], which hides an event with a text of that read whole.
+pub(crate) type HiddenIn = Option<Arc<[String]>>;
+
+/// What is kept of them for one read: room for the 256 values a tab keeps, but
+/// not for the megabytes a page can fill in.
+const HIDDEN_BYTES: usize = 64 << 10;
+
 struct Snapshot {
     revision: u64,
     url: String,
-    /// Each with the short passwords the engine hid in any text as the target
-    /// was read ([`clast_browser_engine::Context::snapshot_and_short`]).
-    refs: HashMap<String, (JournalTarget, Arc<[String]>)>,
+    refs: HashMap<String, (JournalTarget, HiddenIn)>,
+    /// Of the last read, which the next one mostly shares.
+    hidden: HiddenIn,
 }
 
 impl Session {
@@ -548,14 +557,23 @@ impl Session {
         Some(Cow::Owned(event))
     }
 
+    /// Keeps the targets of `snap`, in which the engine hid `hidden`. Answers
+    /// what it keeps of those.
     pub(crate) fn snapshot(
         &self,
         tab: &str,
         snap: &clast_browser_engine::PageSnapshot,
-        short: &[String],
+        hidden: &[String],
         scoped: bool,
-    ) {
-        let short: Arc<[String]> = short.into();
+    ) -> HiddenIn {
+        let last = lock(&self.snapshots)
+            .get(tab)
+            .and_then(|s| s.hidden.clone());
+        let bytes = |p: &String| p.len() + size_of::<String>();
+        let hidden = match last {
+            Some(last) if *last == *hidden => Some(last),
+            _ => (hidden.iter().map(bytes).sum::<usize>() <= HIDDEN_BYTES).then(|| hidden.into()),
+        };
         let refs = scope::refs(&snap.text)
             .map(|found| {
                 let target = JournalTarget {
@@ -564,18 +582,19 @@ impl Session {
                     frame: found.frame.map(str::to_owned),
                     ..JournalTarget::default()
                 };
-                (found.reference.to_owned(), (target, short.clone()))
+                (found.reference.to_owned(), (target, hidden.clone()))
             })
             .collect();
         let mut snapshots = lock(&self.snapshots);
         if let Some(last) = snapshots.get_mut(tab) {
             if last.revision > snap.revision {
-                return;
+                return hidden;
             }
             if scoped && last.revision == snap.revision {
                 last.refs.extend(refs);
                 last.url.clone_from(&snap.url);
-                return;
+                last.hidden.clone_from(&hidden);
+                return hidden;
             }
         }
         snapshots.insert(
@@ -584,8 +603,10 @@ impl Session {
                 revision: snap.revision,
                 url: snap.url.clone(),
                 refs,
+                hidden: hidden.clone(),
             },
         );
+        hidden
     }
 
     pub(crate) fn close(&self, tab: &str) {
@@ -604,9 +625,9 @@ pub(crate) struct Pending {
     retained: Option<Arc<secrets::Redactor>>,
     /// What the tab's password fields held.
     passwords: Vec<String>,
-    /// The short passwords the engine hid when the event's targets and the texts
-    /// it checked were read.
-    short: BTreeSet<Arc<[String]>>,
+    /// The passwords the engine hid when the event's targets and the texts it
+    /// checked were read. One typed later leaves other parts of a secret.
+    reads: BTreeSet<HiddenIn>,
 }
 
 impl Pending {
@@ -626,10 +647,10 @@ impl Pending {
         });
         let snapshots = lock(&session.snapshots);
         let snapshot = tab.and_then(|t| snapshots.get(t));
-        let short = RefCell::new(BTreeSet::new());
+        let reads = RefCell::new(BTreeSet::new());
         let reference = |r: &str| {
             let (target, hidden) = snapshot.and_then(|s| s.refs.get(r)).cloned()?;
-            short.borrow_mut().insert(hidden);
+            reads.borrow_mut().insert(hidden);
             Some(JournalTarget {
                 r#ref: Some(r.to_owned()),
                 ..target
@@ -793,7 +814,7 @@ impl Pending {
             secrets: secret,
             retained,
             passwords: Vec::new(),
-            short: short.into_inner(),
+            reads: reads.into_inner(),
         })
     }
 
@@ -829,11 +850,11 @@ impl Pending {
     }
 
     /// Hides what the tab's password fields held, `passwords`, also when no
-    /// call typed it. `short` are the ones the engine hid in the snapshots a
+    /// call typed it. `reads` are the ones the engine hid in the snapshots a
     /// workflow checked.
-    pub(crate) fn hide(&mut self, passwords: Vec<String>, mut short: BTreeSet<Arc<[String]>>) {
+    pub(crate) fn hide(&mut self, passwords: Vec<String>, mut reads: BTreeSet<HiddenIn>) {
         self.passwords = passwords;
-        self.short.append(&mut short);
+        self.reads.append(&mut reads);
     }
 
     /// Hides the text of each check for one of `revealed`. Not every engine
@@ -890,7 +911,12 @@ impl Pending {
                 .chain(&values.setup_redactor)
                 .map(|r| &**r),
         )
-        .and_then(|all| all.over(&self.passwords, self.short.iter().map(|s| &**s)));
+        .and_then(
+            |all| match self.reads.iter().map(Option::as_deref).collect() {
+                Some::<Vec<_>>(reads) => all.over(reads),
+                None => Some(secrets::Redactor::everything()),
+            },
+        );
         scrub(&mut event, &values, redactor.as_deref(), &self.passwords);
         Some(event)
     }
@@ -1874,7 +1900,7 @@ mod tests {
 
     /// Parts of a page are read one by one while a field's value changes.
     #[test]
-    fn a_target_hides_a_secret_whole_whichever_short_password_was_in_a_field() {
+    fn a_target_hides_a_secret_whole_whichever_password_was_in_a_field() {
         let state = tempfile::tempdir().unwrap();
         let (journal, session) = (Journal::new(state.path(), &[]), Session::default());
         session.remember_secrets([SecretValue("my-ab-data-key".into())].iter());
@@ -1889,6 +1915,7 @@ mod tests {
         read("e1", "Copy my-[secret]b-d[secret]t[secret]-key", "a");
         read("e2", "Copy my-[secret]-data-key", "ab");
         read("e3", "Copy my-ab-data-key", "");
+        read("e4", "Copy my-[secret]ata-key", "ab-d");
         let named = |reference: &str| {
             let click = Op::Click {
                 tab: "t1".into(),
@@ -1896,11 +1923,12 @@ mod tests {
             };
             let pending = Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None);
             let mut pending = pending.unwrap();
-            pending.hide(vec!["a".into(), "ab".into()], BTreeSet::new());
+            let held = ["a", "ab", "ab-d"].map(str::to_owned);
+            pending.hide(held.into(), BTreeSet::new());
             let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
             event.target.and_then(|t| t.name)
         };
-        for reference in ["e1", "e2", "e3"] {
+        for reference in ["e1", "e2", "e3", "e4"] {
             assert_eq!(named(reference).as_deref(), Some(SECRET_MARK));
         }
         // However many reads there were, each name stays.
@@ -1909,6 +1937,30 @@ mod tests {
         }
         assert_eq!(named("e10").as_deref(), Some("Go"));
         assert_eq!(named("e1").as_deref(), Some(SECRET_MARK));
+        // More than is kept for a read: what the engine left is not known.
+        read("e5", "Copy my-[secret]-data-key", &"x".repeat(HIDDEN_BYTES));
+        assert_eq!(named("e5").as_deref(), Some(SECRET_MARK));
+    }
+
+    #[test]
+    fn reads_that_hid_the_same_256_passwords_share_them() {
+        let session = Session::default();
+        let held: Vec<_> = (0..256)
+            .map(|i| format!("{i:03}{}", "x".repeat(60)))
+            .collect();
+        let read = |revision, scoped| {
+            let snap = PageSnapshot {
+                revision,
+                url: "https://shop.test".into(),
+                text: "- button \"Go\" [ref=e1]\n".into(),
+            };
+            let kept = session.snapshot("t1", &snap, &held, scoped);
+            kept.expect("they fit")
+        };
+        let first = read(1, true);
+        for next in [read(1, true), read(1, false), read(2, false)] {
+            assert!(Arc::ptr_eq(&first, &next));
+        }
     }
 
     #[tokio::test]

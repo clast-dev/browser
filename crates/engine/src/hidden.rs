@@ -55,11 +55,9 @@ impl Hidden {
         }
     }
 
-    /// The values shorter than [`MIN_COPIED`] that are hidden inside a longer
-    /// text, in order.
-    pub fn short(&self) -> Vec<String> {
-        let short = |v: &&String| v.chars().nth(MIN_COPIED - 1).is_none();
-        let mut values: Vec<_> = self.anywhere.iter().filter(short).cloned().collect();
+    /// The values that are hidden inside a longer text, in order.
+    pub fn inside(&self) -> Vec<String> {
+        let mut values: Vec<_> = self.anywhere.iter().cloned().collect();
         values.sort_unstable();
         values
     }
