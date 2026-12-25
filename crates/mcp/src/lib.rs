@@ -2486,8 +2486,9 @@ fn sharing_stopped() -> Error {
     })
 }
 
-/// `code: message`, with the service's typed code, or `connection` for a
-/// transport or protocol failure.
+/// `code: message`, with the service's typed code, `file` for a local file
+/// that could not be read, or `connection` for a transport or protocol
+/// failure.
 fn describe(e: &Error) -> String {
     let code = e
         .code()
@@ -2502,6 +2503,7 @@ fn describe(e: &Error) -> String {
             )
         }
         Error::Service(b) | Error::Rejected(b) => format!("{code}: {}", b.message),
+        Error::File { .. } => format!("file: {e}"),
         other => format!("{code}: {other}"),
     }
 }

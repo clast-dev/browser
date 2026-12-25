@@ -44,7 +44,7 @@
 //! split). An app that shows a workspace's tabs itself serves them through
 //! [`host`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[cfg(feature = "anchors")]
@@ -239,6 +239,13 @@ pub fn working_project() -> Option<String> {
 pub enum Error {
     #[error("socket: {0}")]
     Io(#[from] std::io::Error),
+    /// This process could not read a local file for an upload. Nothing was
+    /// sent.
+    #[error("{}: {source}", .path.display())]
+    File {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("protocol: {0}")]
     Protocol(String),
     /// The service refused the connection (bad token, version).
@@ -319,6 +326,7 @@ impl UploadSource {
             .and_then(|n| n.to_str())
             .ok_or_else(|| Error::Protocol(format!("{} has no file name", path.display())))?
             .to_owned();
+        let unreadable = |e| unreadable(path, e);
         let not_regular = || Error::Protocol(format!("{} is not a regular file", path.display()));
         let mut open = tokio::fs::OpenOptions::new();
         open.read(true);
@@ -326,12 +334,13 @@ impl UploadSource {
         // the flag.
         #[cfg(unix)]
         open.custom_flags(libc::O_NONBLOCK);
-        let file = open.open(path).await?;
-        if !file.metadata().await?.is_file() {
+        let file = open.open(path).await.map_err(unreadable)?;
+        if !file.metadata().await.map_err(unreadable)?.is_file() {
             return Err(not_regular());
         }
         let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes).await?;
+        let mut file = file.take(limit + 1);
+        file.read_to_end(&mut bytes).await.map_err(unreadable)?;
         if bytes.len() as u64 > limit {
             let e = format!("{} has more than {limit} bytes", path.display());
             return Err(Error::Protocol(e));
@@ -342,6 +351,11 @@ impl UploadSource {
             name,
         })
     }
+}
+
+fn unreadable(path: &Path, source: std::io::Error) -> Error {
+    let path = path.to_owned();
+    Error::File { path, source }
 }
 
 /// Refuses an upload the service could not stage, before anything is sent
@@ -1446,7 +1460,8 @@ impl Client {
         let action = self.action.take();
         let mut total = 0;
         for path in paths {
-            let meta = tokio::fs::metadata(path).await?;
+            let meta = tokio::fs::metadata(path).await;
+            let meta = meta.map_err(|e| unreadable(path, e))?;
             if !meta.is_file() {
                 let e = format!("{} is not a regular file", path.display());
                 return Err(Error::Protocol(e));
