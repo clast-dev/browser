@@ -302,6 +302,46 @@ async fn an_old_host_with_markers_does_not_receive_overlay_calls() {
     host.abort();
 }
 
+/// #878: a host that puts idle tabs to rest by itself hears again and again
+/// that a held session's tabs stay awake, also while a browser that hangs holds
+/// up the freezing of others.
+#[tokio::test]
+async fn a_hung_browser_does_not_keep_a_held_sessions_host_waiting() {
+    let env = start().await;
+    let mut owner = env.client(&env.owner).await;
+    let chromium = WorkspaceOptions::new(WorkspaceEngine::Chromium);
+    let grant = owner.create_workspace_on(chromium).await.unwrap();
+    let mut hung = env.client(&grant.token).await;
+    let stuck = "http://fixture.test/stuckfreeze";
+    hung.open_tab(Some(stuck)).await.unwrap();
+
+    let token = env.hosted_workspace().await;
+    let names = ["open", "snapshot", "tab_order", "freeze"];
+    let host = Host::connect(&env.socket, &env.host_token(&token), "firefox", &names).await;
+    let (mut calls, sender) = host.unwrap();
+    let mut next = async || within("a call", calls.next_call()).await.unwrap().unwrap();
+    let mut agent = env.client(&token).await;
+    let opening = tokio::spawn(async move { (agent.open_tab(Some("http://a/")).await, agent) });
+    let open = next().await;
+    let done = || Ok(HostResult::Done);
+    sender.reply(open.id, 1, done()).await.unwrap();
+    let (tab, mut agent) = opening.await.unwrap();
+    let reason = clast_browser_sdk::HumanReason::Login;
+    agent
+        .request_human(&tab.unwrap(), reason, None)
+        .await
+        .unwrap();
+
+    let idle = Duration::from_millis(200);
+    let freezing = tokio::spawn(env.service.clone().freeze_idle_tabs(idle));
+    for _ in 0..5 {
+        let call = next().await;
+        assert_eq!(call.call, HostOp::Wake);
+        sender.reply(call.id, 1, done()).await.unwrap();
+    }
+    freezing.abort();
+}
+
 /// #789: a load that waits for the tab's turn at the host is refused after a
 /// takeover, also one that ended before the turn came.
 #[tokio::test]

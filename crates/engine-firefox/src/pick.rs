@@ -193,7 +193,7 @@ impl FirefoxContext {
     }
 
     pub(crate) async fn start_pick(&self, tab: &TabId) -> Result<()> {
-        let context = &self.context(tab)?;
+        let context = &self.awake(tab).await?;
         // No click reaches the overlay behind a dialog.
         self.unless_dialog(context, self.install_pick(tab, context))
             .await

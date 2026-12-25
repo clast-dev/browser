@@ -1423,6 +1423,37 @@ async fn a_popup_has_full_size_and_leaves_the_focus_to_its_opener() {
     titles(&context, [&opener], ["2 true 1366"]).await;
 }
 
+/// #883: Firefox gives a popup the size its page asked for only some time after
+/// it told of the popup, which a host sizes at once.
+#[tokio::test]
+async fn a_popup_sized_at_once_keeps_the_full_size() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='popups[1]?.resizeTo(800, 600); popups.push(open(``, ``, `width=350,height=250`))'>\
+        Open</button><script>const popups = [];\
+        const size = w => `${w.innerWidth} ${w.outerHeight}`;\
+        setInterval(() => document.title = `${document.hasFocus()} ${popups.map(size)}`)</script>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    let host = async {
+        loop {
+            context.changed().await;
+            context.tab_ids();
+        }
+    };
+    let clicks = async {
+        for _ in 0..3 {
+            context.click(&opener, &button).await.unwrap();
+            // Longer than Firefox takes to apply the size the page asked for.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // The third click resized the second popup, which stays as it is.
+        titles(&context, [&opener], ["true 1366 768,800 600,1366 768"]).await;
+    };
+    tokio::select! { () = host => {}, () = clicks => {} }
+}
+
 /// A popup that an agent's click opens leaves the focus where it was: in the
 /// tab a person types in.
 #[tokio::test]
@@ -1446,6 +1477,100 @@ async fn a_popup_takes_no_focus_from_a_third_tab() {
     titles(&context, [&typed_in], ["true"]).await;
 }
 
+/// Also one that opened with the full size, once Firefox had its time to size it.
+#[tokio::test]
+async fn a_popup_keeps_the_size_its_page_gives_it_later() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='popups[0]?.resizeTo(800, 600); popups.push(window.open(``))'>\
+        Open</button><script>const popups = [];\
+        setInterval(() => document.title = popups.map(w => `${w.innerWidth} ${w.outerHeight}`))\
+        </script>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    let wheel = || DriveInput::Wheel(AT, [0.0, 40.0]);
+    context.click(&opener, &button).await.unwrap();
+    titles(&context, [&opener], ["1366 768"]).await;
+    // An input waits until the popup is settled.
+    send(&context, &opener, wheel()).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    context.click(&opener, &button).await.unwrap();
+    send(&context, &opener, wheel()).await;
+    titles(&context, [&opener], ["800 600,1366 768"]).await;
+}
+
+/// Firefox sizes the first of several popups only once the last has loaded.
+#[tokio::test]
+async fn popups_of_three_tabs_at_once_all_get_the_full_size() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='popups.push(open(``, ``, `width=350,height=250`))'>\
+        Open</button><script>const popups = [];\
+        setInterval(() => document.title = popups.map(w => `${w.innerWidth} ${w.outerHeight}`))\
+        </script>";
+    let mut openers = Vec::new();
+    for _ in 0..3 {
+        let tab = context.open_tab(Some(page)).await.unwrap();
+        let button = context.snapshot(&tab).await.unwrap().text;
+        openers.push((ref_of(&button, "button"), tab));
+    }
+    let host = async {
+        loop {
+            context.changed().await;
+            context.tab_ids();
+        }
+    };
+    let clicks = async {
+        for _ in 0..4 {
+            let clicks = openers
+                .iter()
+                .map(|(button, tab)| context.click(tab, button));
+            for clicked in futures_util::future::join_all(clicks).await {
+                clicked.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        let full = "1366 768,1366 768,1366 768,1366 768";
+        let openers = [&openers[0].1, &openers[1].1, &openers[2].1];
+        titles(&context, openers, [full; 3]).await;
+    };
+    tokio::select! { () = host => {}, () = clicks => {} }
+}
+
+/// A tab that opens while a popup is settled comes to the front all the same.
+#[tokio::test]
+async fn a_tab_opened_beside_a_popup_gets_the_focus() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page =
+        "data:text/html,<button onclick='open(``, ``, `width=350,height=250`)'>Open</button>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    for wait in [0, 20, 40, 60, 80, 100] {
+        let host = async {
+            loop {
+                context.changed().await;
+                context.tab_ids();
+            }
+        };
+        let both = async {
+            let new = async {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                context.open_tab(Some(FOCUS_PAGE)).await.unwrap()
+            };
+            let (clicked, new) = tokio::join!(context.click(&opener, &button), new);
+            clicked.unwrap();
+            // Longer than it takes to settle the popup.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            println!("opened {wait} ms after the click");
+            titles(&context, [&new], ["true"]).await;
+        };
+        tokio::select! { () = host => {}, () = both => {} }
+    }
+}
+
 /// The tab an agent opens takes neither the focus nor a drag from the one a
 /// person is in.
 #[tokio::test]
@@ -1467,6 +1592,124 @@ async fn an_agents_new_tab_leaves_the_person_in_theirs() {
     send(&context, &held, DriveInput::Up { at, count: 1 }).await;
     let dragged = "mousemove mousedown mousemove mouseup click";
     titles(&context, [&held, &new], [dragged, "none"]).await;
+}
+
+/// Counts the times it was hidden and shown again and its other sizes.
+const REST_PAGE: &str = "data:text/html,<input><button onclick='alert()'>Ask</button><script>\
+    let hidden = 0, shown = 0, sizes = 0, frames = 0;\
+    addEventListener('resize', () => sizes++);\
+    document.addEventListener('visibilitychange', () => document.hidden ? hidden++ : shown++);\
+    (function draw() { frames++; requestAnimationFrame(draw); })();\
+    setInterval(() => document.title = `${document.visibilityState} ${hidden} ${shown} ${sizes}`);\
+    </script>";
+
+/// #878: the page of a tab nobody uses goes to rest, and the next call wakes it
+/// as it was. The person in another tab notices neither.
+#[tokio::test]
+async fn an_unused_tab_rests_until_its_next_call() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let person = context.open_tab(Some(&mouse_page())).await.unwrap();
+    let resting = context.open_tab(Some(REST_PAGE)).await.unwrap();
+    let snapshot = context.snapshot(&resting).await.unwrap().text;
+    let field = ref_of(&snapshot, "textbox");
+    context.fill(&resting, &field, "kept").await.unwrap();
+    let long = Duration::from_secs(600);
+    assert_eq!(context.freeze_idle(long).await.unwrap(), []);
+
+    // A button that is down keeps the tab, and the drag, as they are.
+    let down = DriveInput::Down { at: AT, count: 1 };
+    send(&context, &person, down).await;
+    let rested = context.freeze_idle(Duration::ZERO).await.unwrap();
+    assert_eq!(rested, std::slice::from_ref(&resting));
+    titles(&context, [&resting], ["hidden 1 0 0"]).await;
+    assert_eq!(context.freeze_idle(Duration::ZERO).await.unwrap(), []);
+
+    context.type_text(&resting, &field, " on").await.unwrap();
+    titles(&context, [&resting], ["visible 1 1 0"]).await;
+    let snapshot = context.snapshot(&resting).await.unwrap().text;
+    assert!(snapshot.contains("kept on"), "{snapshot}");
+
+    let at = [90.0, 90.0];
+    send(&context, &person, DriveInput::Move { at, pressed: true }).await;
+    send(&context, &person, DriveInput::Up { at, count: 1 }).await;
+    let dragged = "mousemove mousedown mousemove mouseup click";
+    titles(&context, [&person], [dragged]).await;
+
+    // So does a dialog, and a pick.
+    let button = ref_of(&snapshot, "button");
+    let asked = context.click(&resting, &button).await;
+    assert!(
+        matches!(asked, Err(EngineError::DialogOpened(_))),
+        "{asked:?}"
+    );
+    context.pick_start(&person).await.unwrap();
+    assert_eq!(context.freeze_idle(Duration::ZERO).await.unwrap(), []);
+    context.answer_dialog(&resting, true, None).await.unwrap();
+    context.pick_cancel(&person).await.unwrap();
+    assert_eq!(context.freeze_idle(Duration::ZERO).await.unwrap().len(), 2);
+}
+
+/// A page at rest that opens a dialog runs again once that is answered.
+#[tokio::test]
+async fn an_answered_dialog_wakes_its_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<script>document.onvisibilitychange = () => {\
+        if (document.hidden) alert('Hidden');\
+        document.title = document.visibilityState;\
+        }</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let rested = context.freeze_idle(Duration::ZERO).await.unwrap();
+    assert_eq!(rested, std::slice::from_ref(&tab));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while context.dialog(&tab).await.unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "no dialog");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    title(&context, &tab, "visible").await;
+}
+
+/// A popup that asked for a small window keeps the size it got, and a page that
+/// hangs goes to rest and wakes like another.
+#[tokio::test]
+async fn a_popup_and_a_hung_page_rest_too() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='open(``, ``, `width=200,height=150`)'>Open</button>\
+        <button onclick='setTimeout(() => {\
+            for (const t = Date.now() + 5000; Date.now() < t;);\
+        }, 100)'>Hang</button>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let snapshot = context.snapshot(&opener).await.unwrap().text;
+    let open = ref_of(&snapshot, r#"button "Open""#);
+    context.click(&opener, &open).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let popup = loop {
+        let tabs = context.list_tabs().await.unwrap();
+        if let Some((popup, _)) = tabs.into_iter().find(|(id, _)| *id != opener) {
+            break popup;
+        }
+        assert!(std::time::Instant::now() < deadline, "no popup");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Its window has its size by then.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let size = context.viewport(&popup).await.unwrap();
+
+    let hang = ref_of(&snapshot, r#"button "Hang""#);
+    context.click(&opener, &hang).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = std::time::Instant::now();
+    let rested = context.freeze_idle(Duration::ZERO).await.unwrap();
+    assert_eq!(rested, [opener.clone(), popup.clone()]);
+    context.wake(&opener).await.unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "waited for the page"
+    );
+    assert_eq!(context.viewport(&popup).await.unwrap(), size);
 }
 
 /// A hand back cancels what the person composed with an empty composition. One
