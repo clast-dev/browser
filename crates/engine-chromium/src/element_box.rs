@@ -149,10 +149,10 @@ const ABOVE: &str = "function (within) {
     HELPERS;
     // Slots are assigned with the layout.
     Element.prototype.getBoundingClientRect.call(this);
-    const end = within ? this.getRootNode().host : null;
+    const end = within ? rootOf(this).host : null;
     const found = [];
     for (let n = this; n && n !== end; n = up(n)) {
-        if (!n.assignedSlot) found.push(n);
+        if (!slotOf(n)) found.push(n);
     }
     return found;
 }";

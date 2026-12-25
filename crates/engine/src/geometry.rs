@@ -46,6 +46,8 @@ pub const FRAME: &str = "function () {
 
 /// What the scripts above share; [`script`] puts it in for `HELPERS;`.
 ///
+/// - `slotOf`, `parentOf`, `rootOf`: an element's `assignedSlot`,
+///   `parentElement` and `getRootNode()`, whatever controls a form has.
 /// - `up`: the parent in the rendered (composed) tree: a slotted element's
 ///   slot, else its parent, else its shadow root's host.
 /// - `frameOf`: what the element's frame's mapping to the viewport rests
@@ -68,10 +70,19 @@ pub const HELPERS: &str = "
         for (const c of Array.from(n.classList || []).slice(0, 2)) d += '.' + c;
         return d.slice(0, 80);
     };
+    // Through the prototypes: a form answers `form.parentElement` with its
+    // control of that name, and a walk up would go round in it for ever.
+    const getter = (of, name) => {
+        const { get } = Object.getOwnPropertyDescriptor(of.prototype, name);
+        return (n) => get.call(n);
+    };
+    const slotOf = getter(Element, 'assignedSlot');
+    const parentOf = getter(Node, 'parentElement');
+    const rootOf = (n) => Node.prototype.getRootNode.call(n);
     const up = (n) => {
-        if (n.assignedSlot) return n.assignedSlot;
-        if (n.parentElement) return n.parentElement;
-        const root = n.getRootNode();
+        const above = slotOf(n) ?? parentOf(n);
+        if (above) return above;
+        const root = rootOf(n);
         return root instanceof ShadowRoot ? root.host : null;
     };
     const frameOf = (el) => {
@@ -134,7 +145,7 @@ pub const HELPERS: &str = "
         const w = document.documentElement.clientWidth;
         const h = document.documentElement.clientHeight;
         const points = offsets.map(([x, y]) => [r.left + x, r.top + y]);
-        const root = el.getRootNode();
+        const root = rootOf(el);
         const at = root.elementFromPoint ? root : document;
         for (const [x, y] of points) {
             if (x < 0 || y < 0 || x >= w || y >= h) {

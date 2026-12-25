@@ -8,6 +8,7 @@ mod file_url;
 mod frames;
 mod inspect;
 mod lone_surrogate;
+mod named_controls;
 mod open_navigating_page;
 mod open_tab_cleanup;
 mod parity;

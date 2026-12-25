@@ -458,8 +458,12 @@ async fn inside(cdp: &Cdp, session: &str, context: i64, hit: i64, object: &str) 
         "Runtime.callFunctionOn",
         json!({
             "objectId": hit_object,
+            // Through the prototype: a form answers `form.parentNode` with its
+            // control of that name, and the walk would go round in it for ever.
             "functionDeclaration": "function (root) { \
-                for (let n = this; n; n = n.parentNode || n.host) if (n === root) return true; \
+                const { get } = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode'); \
+                const up = (n) => get.call(n) ?? (n instanceof ShadowRoot ? n.host : null); \
+                for (let n = this; n; n = up(n)) if (n === root) return true; \
                 return false; }",
             "arguments": [{ "objectId": object }],
             "returnByValue": true,
@@ -632,6 +636,35 @@ mod tests {
 
         let console = context.console(&tab).await.unwrap();
         assert!(console.entries.is_empty(), "{:?}", console.entries);
+    }
+
+    /// A form answers `form.parentNode` with its control of that name (#844).
+    /// The layout can move after a click, so the walk may start in any form.
+    #[tokio::test]
+    async fn the_walk_up_from_a_click_leaves_a_form_with_a_control_named_parent_node() {
+        let page = "data:text/html,<form><input type=hidden name=parentNode><b>hit</b></form>\
+            <button>b</button>";
+        let (_chromium, context, tab) = setup_at(page).await;
+        let tab = context.tab(&tab).await.unwrap();
+        let world = context.isolated_world(&tab).await.unwrap();
+        let call = async |method: &str, params: Value| {
+            context.cdp.call(Some(&tab.session), method, params).await
+        };
+        let object = async |selector: &str| {
+            let expression = format!("document.querySelector('{selector}')");
+            let params = json!({ "expression": expression, "contextId": world });
+            let found = call("Runtime.evaluate", params).await.unwrap();
+            found["result"]["objectId"].as_str().unwrap().to_owned()
+        };
+        let hit = json!({ "objectId": object("b").await });
+        let hit = call("DOM.describeNode", hit).await.unwrap();
+        let hit = hit["node"]["backendNodeId"].as_i64().unwrap();
+        for (selector, below) in [("form", true), ("body", true), ("button", false)] {
+            let object = object(selector).await;
+            let walk = inside(&context.cdp, &tab.session, world, hit, &object);
+            let found = tokio::time::timeout(Duration::from_secs(10), walk).await;
+            assert_eq!(found, Ok(below), "{selector}");
+        }
     }
 
     /// A page script removing the overlay's host ends the pick, instead of

@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::certificate_hosts::CertificateHostChange;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
-use clast_browser_engine::geometry::Frame;
+use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::hidden::Hidden;
 use clast_browser_engine::request_rules::{RuleChange, Rules};
 use clast_browser_engine::test_setup::SetupChange;
@@ -190,13 +190,13 @@ const RETURN_TIMEOUT: Duration = Duration::from_secs(3600);
 /// rendered: text slotted into a button's shadow root is part of the button
 /// though `contains` says otherwise (#920).
 const HIT_CHECK: &str = "function (x, y) {
+    HELPERS;
     if (!this.isConnected) return 'detached';
     globalThis.__clastPasswordFields.mark(this);
-    const root = this.getRootNode();
+    const root = rootOf(this);
     const hit = (root.elementFromPoint ? root : document).elementFromPoint(x, y);
-    for (let up = hit; up; up = up.assignedSlot
-        ?? (up.parentNode instanceof ShadowRoot ? up.parentNode.host : up.parentNode)) {
-        if (up === this) return 'ok';
+    for (let n = hit; n; n = up(n)) {
+        if (n === this) return 'ok';
     }
     return 'covered';
 }";
@@ -4491,7 +4491,7 @@ impl Shared {
             .on_isolated(
                 tab,
                 &object,
-                HIT_CHECK,
+                &script(HIT_CHECK),
                 json!([{ "value": x }, { "value": y }]),
             )
             .await;
