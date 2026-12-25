@@ -65,6 +65,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 mod activation;
 mod admission;
+mod anchors;
 mod app_requests;
 mod baselines;
 mod browser_app;
@@ -718,6 +719,8 @@ struct WorkspaceEntry<C> {
     evidence: std::sync::Mutex<workflow::Evidence>,
     /// Its notes in its current context.
     notes: std::sync::Mutex<notes::Notes>,
+    /// What its element anchors hide.
+    anchors: anchors::Kept,
     overlays: overlays::Overlays<C>,
     /// Its event stream, across browsers.
     events: Arc<Stream>,
@@ -5695,6 +5698,10 @@ impl Service {
                 let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
                 let (real, url) = shown.address(&info.url).await;
                 let hidden = url != real;
+                let dom = match shown.known().await {
+                    Some(known) => entry.anchors.hide(&known, dom),
+                    None => dom,
+                };
                 let dom = self.untrusted(&url, dom);
                 let mut anchor = ElementAnchor::from_pick(url, dom);
                 if hidden {
@@ -5717,7 +5724,12 @@ impl Service {
                         outcome: AnchorLookup::OtherPage { url },
                     });
                 }
-                let matched = ws.lookup_anchor(&tab, dom).await.map_err(fail)?;
+                let Some(dom) = entry.anchors.whole(dom) else {
+                    return Ok(Reply::AnchorLookup {
+                        outcome: AnchorLookup::Missing,
+                    });
+                };
+                let matched = ws.lookup_anchor(&tab, &dom).await.map_err(fail)?;
                 let after = ws.tab_info(&tab).await.map_err(fail)?;
                 if after.revision != before.revision || !there(&after.url) {
                     return Err(fail(EngineError::StaleRevision(
@@ -7358,6 +7370,7 @@ impl Service {
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
             notes: std::sync::Mutex::default(),
+            anchors: anchors::Kept::default(),
             overlays: overlays::Overlays::default(),
             events,
             tabs,
