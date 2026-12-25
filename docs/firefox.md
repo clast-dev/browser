@@ -82,6 +82,15 @@ person's [watch and takeover](#a-person-at-the-tab) and
 - Clicks and typed text are DOM events from that sandbox (`isTrusted` false),
   as on hosted WebKit. Key presses, and the Delete that empties a field in
   `fill`, are BiDi input actions, which pages see as trusted.
+- Firefox presses a button or a `<summary>` with Enter or Space, and a checkbox
+  or radio button with Space, only in the tab that has the focus. A page hears
+  of its focus only there, too. An agent's click, text or key gives it to its
+  tab. While a person works in another tab of the workspace, that one keeps the
+  focus, and the engine clicks the control itself (`isTrusted` false). Meanwhile
+  a rich text editor that never had the focus takes no keys, and Enter and Space
+  press nothing in a frame of another site. The focus is free again once an
+  agent clicks, types or presses a key in the person's tab, or that tab is
+  closed.
 - Network events cover HTTP(S) pages. Firefox reports none for `file:` URLs.
 - Each context is a BiDi user context: its own cookies and storage.
 - A page's `alert`, `confirm`, `prompt` or leave question stays open until

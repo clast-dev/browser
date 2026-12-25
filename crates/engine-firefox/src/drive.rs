@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
-use clast_browser_engine::{DriveInput, Driven, EngineError, Result, TabId, popup};
+use clast_browser_engine::{Chord, DriveInput, Driven, EngineError, Result, TabId, popup};
 use futures_util::FutureExt as _;
 use futures_util::future::join_all;
 use serde::Deserialize;
@@ -199,6 +199,106 @@ const HOLDS_FOCUS: &str = "(() => {
     }
 })()";
 
+/// Run before Enter or Space: notes the key's events for [`PRESS_UNFOCUSED`],
+/// each with whether its document had the focus and, once the page's handlers
+/// ran, whether they moved it to another element.
+const NOTE_KEY: &str = "(() => {
+    globalThis.clastKey?.stop.abort();
+    const active = () => {
+        let el = document.activeElement;
+        for (;;) {
+            const inner = el?.shadowRoot?.activeElement ?? el?.contentDocument?.activeElement;
+            if (!inner) return el;
+            el = inner;
+        }
+    };
+    const view = active()?.ownerDocument.defaultView ?? window;
+    const stop = new AbortController();
+    const events = [];
+    const note = (event) => {
+        if (!event.isTrusted) return;
+        events.push({ event, el: event.composedPath()[0], focus: view.document.hasFocus() });
+    };
+    for (const type of ['keydown', 'keypress', 'keyup', 'click']) {
+        view.addEventListener(type, note, { capture: true, signal: stop.signal });
+        view.addEventListener(type, (event) => {
+            const noted = events.find((noted) => noted.event === event);
+            if (noted) noted.moved = active() !== noted.el;
+        }, { signal: stop.signal });
+    }
+    globalThis.clastKey = { stop, events, active };
+})()";
+
+/// Run once Enter is down or Space is up again: clicks the control Firefox would
+/// have pressed with the focus. Enter presses at its `keypress`, or with Alt or
+/// Meta, which have none, at its `keydown`. Space presses where it went down.
+/// Neither does when the page prevents that event or moves the focus meanwhile.
+const PRESS_UNFOCUSED: &str = "(() => {
+    const { events, stop, active } = globalThis.clastKey ?? {};
+    stop?.abort();
+    globalThis.clastKey = null;
+    if (!events || events.some(({ event }) => event.type === 'click')) return;
+    const of = (type, name) => events.find(({ event }) => event.type === type && event.key === name);
+    const down = of('keydown', 'Enter');
+    const enter = of('keypress', 'Enter') ?? (down?.event.altKey || down?.event.metaKey ? down : null);
+    const space = of('keyup', ' ');
+    const last = enter ?? space;
+    const first = enter ?? of('keydown', ' ');
+    if (!last || last.focus || first?.el !== last.el) return;
+    if (first.event.defaultPrevented || last.event.defaultPrevented) return;
+    const buttons = 'button, details > summary:first-of-type, input:is([type=button],'
+        + '[type=submit], [type=reset], [type=image], [type=color], [type=file])';
+    const presses = enter ? buttons : `${buttons}, input:is([type=checkbox], [type=radio])`;
+    // A handler that stops the event leaves only the focus of now.
+    const moved = last.moved ?? active() !== last.el;
+    if (!moved && last.el.isConnected && last.el.matches(presses)) last.el.click();
+})()";
+
+/// An agent's turn at the keys of a tab. When a dialog or the caller's deadline
+/// cuts it short, Firefox lets go of the keys once the page answers again, and
+/// the next turn waits for that: the keys of its own would come up unheard.
+pub(crate) struct AgentKeys {
+    bidi: Arc<Bidi>,
+    context: String,
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl AgentKeys {
+    pub(crate) async fn let_go(mut self) -> Result<()> {
+        let params = json!({ "context": self.context });
+        let released = self.bidi.call("input.releaseActions", params, CALL).await;
+        if !matches!(released, Err(EngineError::Timeout(_))) {
+            self.turn = None;
+        }
+        released.map(drop)
+    }
+}
+
+impl Drop for AgentKeys {
+    fn drop(&mut self) {
+        let Some(turn) = self.turn.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (bidi, context) = (self.bidi.clone(), self.context.clone());
+        runtime.spawn(async move {
+            // Ends [`NOTE_KEY`].
+            let forget = json!({
+                "expression": "globalThis.clastKey?.stop.abort()",
+                "target": { "context": context, "sandbox": SANDBOX },
+                "awaitPromise": false,
+            });
+            let release = json!({ "context": context });
+            let _ = tokio::join!(
+                bidi.call("script.evaluate", forget, CALL),
+                // Firefox answers once the page does, or its process is gone.
+                bidi.call("input.releaseActions", release, Duration::MAX),
+            );
+            drop(turn);
+        });
+    }
+}
+
 /// What [`FirefoxContext::arm`] armed.
 struct Armed {
     /// The browsing contexts, each with its place.
@@ -233,7 +333,8 @@ pub(crate) struct Mouse {
     turn: tokio::sync::Mutex<()>,
     /// Held while the windows of new popups are settled.
     pub(crate) popups: tokio::sync::Mutex<()>,
-    /// The browsing context of the person's newest input, which keeps the focus.
+    /// The browsing context of the person's newest input, which keeps the focus
+    /// until an agent acts there: the person has handed it back by then.
     person_in: Mutex<Option<String>>,
     /// The browsing context in front, as far as the engine put one there.
     pub(crate) front: Mutex<Option<String>>,
@@ -252,18 +353,28 @@ impl Mouse {
         }
     }
 
-    /// Brings the tab that should be in front there again, unless the mouse is
-    /// at it.
-    pub(crate) async fn keep_front(&self, bidi: &Bidi) {
+    /// Brings the tab an input goes to, `context`, to the front, or the one a
+    /// person went on to, unless the mouse is at it.
+    pub(crate) async fn front_for(&self, bidi: &Bidi, context: &str) {
         let Ok(_turn) = self.turn.try_lock() else {
             return;
         };
-        let front = lock(&self.front).clone();
-        if let Some(front) = front
-            && self.bring_to_front(bidi, &front).await.is_err()
-        {
+        let person = lock(&self.person_in).clone();
+        if let Some(person) = person {
+            if self.bring_to_front(bidi, &person).await.is_ok() {
+                return;
+            }
+            // Their tab is gone.
+            lock(&self.person_in).take_if(|tab| *tab == person);
+        }
+        if self.bring_to_front(bidi, context).await.is_err() {
             *lock(&self.front) = None;
         }
+    }
+
+    /// Notes that an agent acts in `context`.
+    pub(crate) fn agent_in(&self, context: &str) {
+        lock(&self.person_in).take_if(|tab| tab == context);
     }
 
     /// Brings the tab's window to the front, where Firefox gives a page the
@@ -371,7 +482,7 @@ impl FirefoxContext {
                 _ => Driven::Done,
             });
         }
-        self.settle_popups().await;
+        self.settle_popups(context).await;
         let sent = self.page(context, |page| page.sent)?;
         let _disarm = popups.then(|| Disarm(self, context));
         let driven = self
@@ -633,10 +744,64 @@ impl FirefoxContext {
     async fn type_as_person(&self, context: &str, actions: Vec<Value>) -> Result<()> {
         // A key ends at a frame of another site, too, unless it goes there.
         let target = &self.focused(context).await;
-        let source = json!({ "type": "key", "id": "person-key", "actions": actions });
+        self.type_in(context, target, "person-key", actions).await
+    }
+
+    /// Presses Enter or Space as an agent does. Firefox presses a control with
+    /// them only in the tab that has the focus. A person can take it meanwhile,
+    /// so the page tells afterwards whether it had it.
+    pub(crate) async fn press_control(&self, context: &str, chord: &Chord) -> Result<()> {
+        // Between two documents there is no control to press.
+        lenient(self.read::<Value>(context, NOTE_KEY).await)?;
+        let mut keys = chord_actions(chord);
+        let mut up = Vec::new();
+        if chord.key.code == "Enter" {
+            let first_up = keys.iter().position(|key| key["type"] == "keyUp");
+            up = keys.split_off(first_up.unwrap_or(keys.len()));
+        }
+        self.type_in(context, context, "keyboard", keys).await?;
+        // The key may have had the page replaced. Its user activation is the
+        // click's too: one popup for the two.
+        lenient(self.read::<Value>(context, PRESS_UNFOCUSED).await)?;
+        if up.is_empty() {
+            return Ok(());
+        }
+        self.type_in(context, context, "keyboard", up).await
+    }
+
+    pub(crate) async fn agent_keys(&self, context: &str) -> Result<AgentKeys> {
+        let keys = self.page(context, |page| page.keys.clone())?;
+        Ok(AgentKeys {
+            bidi: self.bidi.clone(),
+            context: context.to_owned(),
+            turn: Some(keys.lock_owned().await),
+        })
+    }
+
+    /// Types in `target`, the tab `context` or a frame of it, with the tab in
+    /// front unless a person went on to another one.
+    pub(crate) async fn type_in(
+        &self,
+        context: &str,
+        target: &str,
+        id: &str,
+        actions: Vec<Value>,
+    ) -> Result<()> {
+        let source = json!({ "type": "key", "id": id, "actions": actions });
         let params = json!({ "context": target, "actions": [source] });
-        self.call("input.performActions", params, CALL).await?;
-        Ok(())
+        let mut typed = std::pin::pin!(self.call("input.performActions", params, CALL));
+        let turn = self.mouse.turn.lock().await;
+        let person = lock(&self.mouse.person_in).clone();
+        if person.is_none_or(|person| person == context) {
+            let shown = self.mouse.bring_to_front(&self.bidi, context).await;
+            self.named(shown)?;
+            // A page that hangs keeps the front no longer than with the mouse.
+            if let Ok(done) = tokio::time::timeout(HANDLED_WITHIN, &mut typed).await {
+                return done.map(drop);
+            }
+        }
+        drop(turn);
+        typed.await.map(drop)
     }
 
     /// Moves the mouse to `at` and does `then` there. Firefox refuses points
@@ -897,6 +1062,14 @@ impl FirefoxContext {
             _ => "the color picker",
         };
         Err(EngineError::NotInteractable(what.into(), why))
+    }
+}
+
+/// `result`, but no failure of the page's own script.
+fn lenient<T>(result: Result<T>) -> Result<()> {
+    match result {
+        Ok(_) | Err(EngineError::Engine(_)) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

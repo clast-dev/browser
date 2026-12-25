@@ -1017,6 +1017,207 @@ async fn a_popup_takes_no_focus_from_a_third_tab() {
     titles(&context, [&typed_in], ["true"]).await;
 }
 
+/// Controls of `keys-behind.html` with the key to press each with. The last one
+/// opens a popup, and gets no second one when the key comes up.
+const CONTROLS: [(&str, &str); 16] = [
+    (r#"button "Plain""#, "Enter"),
+    (r#"button "Plain""#, "Space"),
+    (r#"button "Plain""#, "Shift+Enter"),
+    (r#"button "Plain""#, "Alt+Enter"),
+    (r#"button "Plain""#, "Meta+Enter"),
+    (r#"button "Leaves""#, "Enter"),
+    (r#"button "Prevents""#, "Enter"),
+    (r#"button "Prevents""#, "Space"),
+    (r#"button "Moves""#, "Enter"),
+    (r#"button "Moves""#, "Space"),
+    (r#"button "Later""#, "Enter"),
+    (r#"button "Later""#, "Space"),
+    (r#"checkbox "Check""#, "Enter"),
+    (r#"checkbox "Check""#, "Space"),
+    (r#"link "Link""#, "Enter"),
+    (r#"button "Opens""#, "Enter"),
+];
+const PRESSED: &str = "plain plain plain plain plain leaves later later check link";
+
+fn keys_page() -> String {
+    let page = "/tests/keys-behind.html";
+    format!("file://{}{page}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Presses `controls` as an agent does.
+async fn press_all(context: &FirefoxContext, tab: &TabId, controls: &[(&str, &str)]) {
+    let page = context.snapshot(tab).await.unwrap().text;
+    for (line, key) in controls {
+        let (r, key) = (ref_of(&page, line), key.parse().unwrap());
+        context.press(tab, Some(&r), &key).await.unwrap();
+    }
+}
+
+/// #845: Firefox presses a button with a key and tells of a focus only in the tab
+/// that has the focus. An agent's input gives it to its tab.
+#[tokio::test]
+async fn an_agents_keys_work_in_a_tab_behind_another() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let behind = context.open_tab(Some(&keys_page())).await.unwrap();
+    let front = context.open_tab(Some(&keys_page())).await.unwrap();
+    press_all(&context, &behind, &CONTROLS).await;
+    let pressed = &format!("focus {PRESSED} opens opened refused");
+    titles(&context, [&behind, &front], [pressed, ""]).await;
+    press_all(&context, &front, &[(r#"textbox "Editor""#, "x")]).await;
+    titles(&context, [&behind, &front], [pressed, r#""x""#]).await;
+}
+
+/// The same while a person types in another tab, whose page does not notice.
+#[tokio::test]
+async fn an_agents_keys_take_no_focus_from_a_person() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<input autofocus><script>\
+        const got = []; for (const type of ['focus', 'blur', 'keydown', 'click'])\
+        addEventListener(type, () => { got.push(type); document.title = got.join(` `) })\
+        </script>";
+    let typed_in = context.open_tab(Some(page)).await.unwrap();
+    let behind = context.open_tab(Some(&keys_page())).await.unwrap();
+    send(&context, &typed_in, CLICK).await;
+    send(&context, &typed_in, DriveInput::Text("a".into())).await;
+    let before = &context.tab_info(&typed_in).await.unwrap().title;
+    assert!(before.ends_with("focus click keydown"), "{before}");
+    let (opens, others) = CONTROLS.split_last().unwrap();
+    press_all(&context, &behind, others).await;
+    titles(&context, [&behind], [PRESSED]).await;
+    send(&context, &typed_in, DriveInput::Text("b".into())).await;
+    titles(&context, [&typed_in], [&format!("{before} keydown")]).await;
+    press_all(&context, &behind, &[*opens]).await;
+    let pressed = &format!("{PRESSED} opens opened refused");
+    titles(&context, [&behind], [pressed]).await;
+
+    // An agent acts in the person's tab again: they handed it back.
+    press_all(&context, &typed_in, &[("textbox", "c")]).await;
+    press_all(&context, &behind, &CONTROLS[..1]).await;
+    titles(&context, [&behind], [&format!("{pressed} focus plain")]).await;
+}
+
+/// In a frame, too, the engine presses what Firefox would: a button, unless its
+/// handler moves the focus out of the frame.
+#[tokio::test]
+async fn an_agents_key_presses_in_a_frame_unless_the_focus_leaves_it() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let persons = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    for (handler, behind_a_person, wanted) in [
+        ("", false, "click up"),
+        ("parent.field.focus()", false, ""),
+        ("", true, "click up"),
+        ("parent.field.focus()", true, ""),
+    ] {
+        let page = format!(
+            "data:text/html,<input id=field><iframe srcdoc=\"<button onkeypress='{handler}' \
+            onkeyup='event.key === `Enter` %26%26 parent.got(`up`)' \
+            onclick='parent.got(`click`)'>Go</button>\"></iframe><script>\
+            var got = (what) => document.title = `${{document.title}} ${{what}}`</script>"
+        );
+        let tab = context.open_tab(Some(&page)).await.unwrap();
+        if behind_a_person {
+            send(&context, &persons, CLICK).await;
+        }
+        let field = context.snapshot(&tab).await.unwrap().text;
+        let field = ref_of(&field, "textbox");
+        let (into, enter) = ("Tab".parse().unwrap(), "Enter".parse().unwrap());
+        context.press(&tab, Some(&field), &into).await.unwrap();
+        context.press(&tab, None, &enter).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        titles(&context, [&tab], [wanted]).await;
+    }
+    titles(&context, [&persons], ["true"]).await;
+}
+
+/// Of a person's click and an agent's key in two tabs at once, neither is lost or
+/// doubled.
+#[tokio::test]
+async fn an_agents_key_and_a_persons_click_cross() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='document.title = ++n'>Count</button>\
+        <script>let n = 0</script>";
+    let agents = context.open_tab(Some(page)).await.unwrap();
+    let page = "data:text/html,<input><script>let n = 0;\
+        onclick = (event) => { n += event.isTrusted };\
+        setInterval(() => document.title = `${document.hasFocus()} ${n}`)</script>";
+    let persons = context.open_tab(Some(page)).await.unwrap();
+    let text = context.snapshot(&agents).await.unwrap().text;
+    let (count, enter) = (ref_of(&text, "button"), "Enter".parse().unwrap());
+    let text = context.snapshot(&persons).await.unwrap().text;
+    let field = ref_of(&text, "textbox");
+    for round in 1..=12_u64 {
+        // Handed back: the agent's next key gives its tab the focus.
+        context.click(&persons, &field).await.unwrap();
+        let click = async {
+            tokio::time::sleep(Duration::from_millis(round * 3)).await;
+            send(&context, &persons, CLICK).await;
+        };
+        let (pressed, ()) = tokio::join!(context.press(&agents, Some(&count), &enter), click);
+        pressed.unwrap();
+        let (agents_got, persons_got) = (round.to_string(), format!("true {round}"));
+        titles(&context, [&agents, &persons], [&agents_got, &persons_got]).await;
+    }
+}
+
+/// A press that its deadline cuts short in a page that hangs: the next one waits
+/// until its keys are up, and gets its own.
+#[tokio::test]
+async fn an_agents_next_key_waits_for_one_that_was_cut_short() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let tab = context.open_tab(Some(&keys_page())).await.unwrap();
+    let text = context.snapshot(&tab).await.unwrap().text;
+    let hangs = ref_of(&text, r#"button "Hangs""#);
+    let shift = "Shift+Enter".parse().unwrap();
+    let first = context.press(&tab, Some(&hangs), &shift);
+    let cut = tokio::time::timeout(Duration::from_millis(1200), first).await;
+    assert!(cut.is_err(), "{cut:?}");
+    context.press(&tab, None, &shift).await.unwrap();
+    let both = "hangs Enter-up Shift-up hangs Enter-up Shift-up";
+    titles(&context, [&tab], [both]).await;
+}
+
+/// A dialog that the key opens leaves no key down, in front or behind a person's
+/// tab, and the next key presses its control once.
+#[tokio::test]
+async fn an_agents_key_that_opens_a_dialog_is_over_with_it() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let tab = context.open_tab(Some(&keys_page())).await.unwrap();
+    let persons = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let text = context.snapshot(&tab).await.unwrap().text;
+    let asks = ref_of(&text, r#"button "Asks""#);
+    for (key, pressed) in [
+        ("Shift+Enter", "asks \"x\" focus plain"),
+        (
+            "Shift+Space",
+            "asks \"x\" focus plain asks \"xx\" focus plain",
+        ),
+    ] {
+        let cut = context
+            .press(&tab, Some(&asks), &key.parse().unwrap())
+            .await;
+        let opened = matches!(cut, Err(EngineError::DialogOpened(_)));
+        assert!(opened, "{key}: {cut:?}");
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        press_all(&context, &tab, &[(r#"textbox "Editor""#, "x")]).await;
+        press_all(&context, &tab, &CONTROLS[..1]).await;
+        titles(&context, [&tab], [pressed]).await;
+    }
+    send(&context, &persons, CLICK).await;
+    let shift = "Shift+Enter".parse().unwrap();
+    let cut = context.press(&tab, Some(&asks), &shift).await;
+    assert!(matches!(cut, Err(EngineError::DialogOpened(_))), "{cut:?}");
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    press_all(&context, &tab, &[(r#"textbox "Editor""#, "x")]).await;
+    let all = "asks \"x\" focus plain asks \"xx\" focus plain asks \"xxx\"";
+    titles(&context, [&tab, &persons], [all, "true"]).await;
+}
+
 /// The rest of a click that a dialog cut short waits for the answer, and lands
 /// in its own page.
 #[tokio::test]
@@ -1063,7 +1264,7 @@ async fn a_late_press_takes_no_drag_from_another_tab() {
 
 /// A page whose title tells whether it has the focus. Its `h` key hangs it for a
 /// second, 200 ms later.
-const FOCUS_PAGE: &str = "data:text/html,<script>\
+const FOCUS_PAGE: &str = "data:text/html,<input><script>\
     setInterval(() => document.title = document.hasFocus());\
     onkeydown = (event) => event.key === 'h' && setTimeout(() => {\
         const until = Date.now() + 1000; while (Date.now() < until);\
