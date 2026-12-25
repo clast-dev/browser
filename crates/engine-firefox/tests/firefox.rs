@@ -766,16 +766,10 @@ async fn a_double_click_selects_the_word_before_the_page_looks() {
 /// second press in the frame for two. Each tells what a double-click there
 /// selected.
 async fn page_beside_a_busy_frame() -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let page = format!(
-        "<body>alpha<iframe style='position:absolute;left:0;top:50px;border:0' \
-         src='http://localhost:{port}/frame'></iframe><script>\
+    let page = "<body>alpha<iframe style='position:absolute;left:0;top:50px;border:0'></iframe><script>\
          onmessage = (event) => document.title = event.data;\
          onclick = () => frames[0].postMessage('', '*');\
-         ondblclick = () => document.title = 'page:' + getSelection();</script>"
-    );
+         ondblclick = () => document.title = 'page:' + getSelection();</script>";
     let frame = "<body>bravo<script>\
          const busy = (ms) => setTimeout(() => { for (const t = Date.now() + ms; Date.now() < t;); }, 50);\
          onmessage = () => { parent.postMessage('holds', '*'); busy(5000); };\
@@ -783,6 +777,16 @@ async fn page_beside_a_busy_frame() -> String {
          onmousedown = () => ++presses === 2 && busy(2000);\
          ondblclick = () => parent.postMessage('frame:' + getSelection(), '*');\
          parent.postMessage('ready', '*');</script>";
+    serve_framed(page, frame).await
+}
+
+/// Serves `page` with `frame` from another site in its `<iframe`.
+async fn serve_framed(page: &str, frame: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let framed = format!("<iframe src='http://localhost:{port}/frame'");
+    let page = page.replace("<iframe", &framed);
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut request = [0; 4096];
@@ -1101,6 +1105,107 @@ async fn lets_go_quietly(context: &FirefoxContext, shop: &str) {
     until(context, &tab, "\"0\"").await;
     press(context, &tab, at, 1).await;
     until(context, &tab, "\"1\"").await;
+}
+
+/// A page and a frame of another site below 50 pixels, which tell each click.
+/// The first press in the page has the frame tell it `holds` and then be busy for
+/// five seconds. One in the frame moves it, and the drag that follows has it tell
+/// `stalls` and be busy for two.
+async fn page_that_tells_clicks() -> String {
+    let page = "<body style='margin:0'>alpha\
+         <iframe style='position:absolute;left:0;top:50px;border:0'></iframe><script>\
+         const told = [];\
+         const tell = (what) => document.title = told.push(what) && told.join(' ');\
+         onmessage = ({ data }) => data === 'moves'\
+             ? document.querySelector('iframe').style.top = '250px' : tell(data);\
+         addEventListener('mousedown', () => frames[0].postMessage('', '*'), { once: true });\
+         onclick = () => tell('page');</script>";
+    let frame = "<body>bravo<script>\
+         const tell = (what) => parent.postMessage(what, '*');\
+         const busy = (ms) => setTimeout(() => { for (const t = Date.now() + ms; Date.now() < t;); }, 50);\
+         onmessage = () => { tell('holds'); busy(5000); };\
+         onmousedown = () => tell('moves');\
+         onmousemove = (event) => {\
+             if (event.buttons) { onmousemove = null; tell('stalls'); busy(2000); }\
+         };\
+         onclick = () => tell('frame');\
+         tell('ready');</script>";
+    serve_framed(page, frame).await
+}
+
+/// The button goes down at `down` and comes up outside the page once the frame
+/// has told `busy` and is. Then nothing is clicked, and the next press at `next`
+/// has `clicked` told. Answers how long letting go took.
+async fn let_go_while(
+    down: [f64; 2],
+    busy: &str,
+    next: [f64; 2],
+    clicked: &str,
+    popups: bool,
+) -> Duration {
+    let firefox = firefox().await;
+    let context = &firefox.create_context().await.unwrap();
+    let url = page_that_tells_clicks().await;
+    let tab = &context.open_tab(Some(&url)).await.unwrap();
+    title(context, tab, "ready").await;
+    let drive = async |input| {
+        let sent = match popups {
+            true => context.drive_popups(tab, &input).await,
+            false => context.drive(tab, &input).await,
+        };
+        assert_eq!(sent.unwrap(), Driven::Done);
+    };
+    let out = [-1.0, -1.0];
+    let away = DriveInput::Move {
+        at: out,
+        pressed: true,
+    };
+    drive(DriveInput::Down { at: down, count: 1 }).await;
+    let mut began = std::time::Instant::now();
+    if busy == "stalls" {
+        drive(away.clone()).await;
+    }
+    let told = format!("ready {busy}");
+    title(context, tab, &told).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if busy == "holds" {
+        began = std::time::Instant::now();
+        drive(away).await;
+    }
+    drive(DriveInput::Up { at: out, count: 0 }).await;
+    let took = began.elapsed();
+    println!("{busy}, popups {popups}: let go after {took:?}");
+    title(context, tab, &told).await;
+    for input in [
+        DriveInput::Down { at: next, count: 1 },
+        DriveInput::Up { at: next, count: 1 },
+    ] {
+        drive(input).await;
+    }
+    title(context, tab, &format!("{told} {clicked}")).await;
+    took
+}
+
+/// #873: letting go of a button waited for a frame that has nothing to do with it.
+#[tokio::test]
+async fn a_busy_frame_does_not_hold_back_a_release_beside_it() {
+    let page = [20.0, 15.0];
+    let let_go = |popups| let_go_while(page, "holds", page, "page", popups);
+    let (with, without) = tokio::join!(let_go(true), let_go(false));
+    for took in [with, without] {
+        // Up to half a second, more on a busy machine. The frame holds for 5.
+        assert!(took < Duration::from_secs(3), "let go after {took:?}");
+    }
+}
+
+/// The frame begins to be busy between the last move and the release, which it
+/// could then handle before a script sent to it earlier. It also moved since the
+/// press, so the place of the press no longer finds it.
+#[tokio::test]
+async fn a_release_outside_waits_for_the_busy_frame_it_would_click_in() {
+    let (frame, moved) = ([20.0, 65.0], [20.0, 265.0]);
+    let let_go = |popups| let_go_while(frame, "stalls", moved, "frame", popups);
+    tokio::join!(let_go(true), let_go(false));
 }
 
 /// A page whose title lists the mouse events it got.

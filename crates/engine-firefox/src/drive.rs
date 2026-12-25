@@ -17,13 +17,13 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::bidi::Bidi;
-use crate::{CALL, FirefoxContext, LOAD, SANDBOX, chord_actions, engine, lock};
+use crate::{CALL, FirefoxContext, LOAD, Page, SANDBOX, chord_actions, engine, lock};
 
 /// How long a load that cannot start gets to say so.
 const QUICK_FAILURE: Duration = Duration::from_millis(500);
 /// How long an input or a dialog's report waits for a document that is not
 /// the tab's own, or that may not answer.
-const FRAME_WITHIN: Duration = Duration::from_millis(250);
+pub(crate) const FRAME_WITHIN: Duration = Duration::from_millis(250);
 /// How long the documents that did not say within [`FRAME_WITHIN`] whether they
 /// hold the focus get, when no other one does. On a loaded machine what is
 /// pasted or copied would otherwise miss the frame it belongs to.
@@ -214,7 +214,7 @@ const SWALLOW: &str = "(() => {
     for (const type of ['click', 'drop']) addEventListener(type, clastSwallow, true);
 })()";
 
-pub(crate) const UNSWALLOW: &str = "(() => {
+const UNSWALLOW: &str = "(() => {
     for (const type of ['click', 'drop']) removeEventListener(type, clastSwallow, true);
 })()";
 
@@ -335,6 +335,20 @@ struct Armed {
     armed: Vec<(String, popup::Place)>,
     /// The frame the input goes to, when it did not answer in time.
     late: Option<String>,
+}
+
+impl Armed {
+    /// The document the input goes to, if any was armed.
+    fn target(&self) -> Option<String> {
+        let last = || self.armed.last().map(|(document, _)| document);
+        self.late.as_ref().or_else(last).cloned()
+    }
+}
+
+/// Where the person's button went down.
+pub(crate) struct Pressed {
+    at: [f64; 2],
+    document: String,
 }
 
 /// Disarms what an input leaves armed, once it is over: a frame that has not
@@ -581,29 +595,46 @@ impl FirefoxContext {
         }
         match input {
             DriveInput::Down { at, count } => {
-                self.set_pressed(context, Some(*at));
                 self.note_press(context, *count == 2).await;
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))
                     .await?;
-                let pressed = self.mouse(context, *at, &[button("pointerDown", 0)]).await;
+                let document = match armed.target() {
+                    Some(document) => document,
+                    None => self.document_at(context, *at, mouse_by).await,
+                };
+                let at = *at;
+                self.set_pressed(context, Some(Pressed { at, document }));
+                let pressed = self.mouse(context, at, &[button("pointerDown", 0)]).await;
                 return self.taken(context, armed, pressed).await;
             }
             // The service lets go of a press outside the page when it takes the
             // tab back: the button comes up, and nothing is clicked or dropped.
             DriveInput::Up { at, .. } if at[0] < 0.0 || at[1] < 0.0 => {
-                self.set_pressed(context, None);
-                self.set_swallowing(context, true);
-                self.each_document(context, SWALLOW).await;
+                // Firefox clicks in the document the button went down in,
+                // wherever it comes up. Noted until it is up: a call cut short
+                // before that is made again.
+                let pressed_in =
+                    |page: &Page| page.pressed.as_ref().map(|press| press.document.clone());
+                let target = self.page(context, pressed_in)?;
+                let target = target.unwrap_or_else(|| context.to_owned());
+                self.set_swallowing(context, Some(target.clone()));
+                let all = self
+                    .each_but_busy(context, &target, SWALLOW, mouse_by, FRAME_WITHIN)
+                    .await;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
-                self.each_document(context, UNSWALLOW).await;
-                self.set_swallowing(context, false);
+                self.set_pressed(context, None);
+                let others = if all { FRAME_WITHIN } else { Duration::ZERO };
+                self.unswallow(context, &target, others).await;
+                self.set_swallowing(context, None);
                 released?;
             }
             DriveInput::Up { at, count } => {
-                let still = self
-                    .set_pressed(context, None)
-                    .is_some_and(|from| (from[0] - at[0]).hypot(from[1] - at[1]) <= CLICK_SLOP);
+                let still =
+                    self.set_pressed(context, None)
+                        .is_some_and(|Pressed { at: from, .. }| {
+                            (from[0] - at[0]).hypot(from[1] - at[1]) <= CLICK_SLOP
+                        });
                 let second = *count == 2 && still;
                 let noted = self.note_click(context, second, *at, mouse_by).await;
                 let armed = self
@@ -761,10 +792,10 @@ impl FirefoxContext {
             .map_err(|e| engine(format!("invalid page script result: {e}")))
     }
 
-    fn set_pressed(&self, context: &str, at: Option<[f64; 2]>) -> Option<[f64; 2]> {
+    fn set_pressed(&self, context: &str, pressed: Option<Pressed>) -> Option<Pressed> {
         let mut tabs = lock(&self.tabs);
         let page = tabs.0.get_mut(context)?;
-        std::mem::replace(&mut page.pressed, at)
+        std::mem::replace(&mut page.pressed, pressed)
     }
 
     fn composing(&self, context: &str) -> Option<String> {
@@ -786,12 +817,19 @@ impl FirefoxContext {
         }
     }
 
-    /// Notes whether the page's clicks are swallowed; answers what was noted.
-    pub(crate) fn set_swallowing(&self, context: &str, on: bool) -> bool {
-        lock(&self.tabs)
-            .0
-            .get_mut(context)
-            .is_some_and(|page| std::mem::replace(&mut page.swallowing, on))
+    /// Notes the document whose click is swallowed; answers the one noted.
+    pub(crate) fn set_swallowing(&self, context: &str, target: Option<String>) -> Option<String> {
+        let mut tabs = lock(&self.tabs);
+        let page = tabs.0.get_mut(context)?;
+        std::mem::replace(&mut page.swallowing, target)
+    }
+
+    /// Ends [`SWALLOW`], which `target` ran for its click. The other documents
+    /// get `others`.
+    pub(crate) async fn unswallow(&self, context: &str, target: &str, others: Duration) {
+        let by = Instant::now() + CALL;
+        self.each_but_busy(context, target, UNSWALLOW, by, others)
+            .await;
     }
 
     /// The whole pixels to scroll by, all BiDi takes; the rest is kept for
@@ -906,16 +944,10 @@ impl FirefoxContext {
 
     /// Runs `script` in the tab's document and those of its frames: a click
     /// in a frame reaches no listener outside it. One that cannot run it, as
-    /// it is being replaced, has no click to handle.
-    pub(crate) async fn each_document(&self, context: &str, script: &str) {
-        for document in self.documents(context) {
-            let _ = self.read::<Value>(&document, script).await;
-        }
-    }
-
-    /// [`Self::each_document`] for a click in `target`, which gets until `by`.
-    /// The others, a frame in the target's process among them, get `within` from
-    /// then on: one that is busy runs `script` later. Answers whether none was.
+    /// it is being replaced, has no click to handle. `target`, the one the click
+    /// goes to, gets until `by`. The others, a frame in the target's process
+    /// among them, get `within` from then on: one that is busy runs `script`
+    /// later. Answers whether none was.
     async fn each_but_busy(
         &self,
         context: &str,
@@ -945,9 +977,7 @@ impl FirefoxContext {
     async fn document_at(&self, context: &str, at: [f64; 2], by: Instant) -> String {
         let _disarm = Disarm(self, context);
         let found = self.arm(context, true, false, Some((at, by))).await;
-        let found = found.ok().and_then(|Armed { mut armed, late }| {
-            late.or_else(|| armed.pop().map(|(document, _)| document))
-        });
+        let found = found.ok().and_then(|armed| armed.target());
         found.unwrap_or_else(|| context.to_owned())
     }
 

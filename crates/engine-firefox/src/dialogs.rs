@@ -11,7 +11,7 @@ use clast_browser_engine::{Dialog, DialogKind, EngineError, Result, TabId};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::drive::UNSWALLOW;
+use crate::drive::FRAME_WITHIN;
 use crate::{CALL, FirefoxContext, bounded, lock};
 
 /// How long Firefox gets to report that an answered dialog is gone.
@@ -71,8 +71,8 @@ impl FirefoxContext {
             return Err(EngineError::DialogOpen(open.dialog.clone()));
         }
         // A release a dialog cut short left the page's clicks swallowed.
-        if self.set_swallowing(context, false) {
-            self.each_document(context, UNSWALLOW).await;
+        if let Some(target) = self.set_swallowing(context, None) {
+            self.unswallow(context, &target, FRAME_WITHIN).await;
         }
         let opened = async {
             let open = shown.wait_for(Option::is_some).await;
