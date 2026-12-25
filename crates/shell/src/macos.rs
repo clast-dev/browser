@@ -2929,17 +2929,19 @@ impl Render for Shell {
                                 .py_1()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
+                                // Its text alone has the hint, not the room beside it.
                                 .child(
-                                    div()
-                                        .id("watch-banner-text")
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .tooltip(move |window, cx| {
-                                            let place = sidebar_hint::Place::Toolbar;
-                                            sidebar_hint::build(&full, None, place, window, cx)
-                                        })
-                                        .child(banner),
+                                    div().flex().flex_1().min_w_0().child(
+                                        div()
+                                            .id("watch-banner-text")
+                                            .min_w_0()
+                                            .truncate()
+                                            .tooltip(move |window, cx| {
+                                                let place = sidebar_hint::Place::Toolbar;
+                                                sidebar_hint::build(&full, None, place, window, cx)
+                                            })
+                                            .child(banner),
+                                    ),
                                 )
                                 .children(self.file_strip(cx))
                                 .child(
