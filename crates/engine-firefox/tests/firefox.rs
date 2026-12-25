@@ -1107,7 +1107,8 @@ async fn lets_go_quietly(context: &FirefoxContext, shop: &str) {
     until(context, &tab, "\"1\"").await;
 }
 
-/// A page and a frame of another site below 50 pixels, which tell each click.
+/// A page and a frame of another site below 50 pixels, which tell each click, as
+/// a listener hears it that was there before the engine's calls (#876).
 /// The first press in the page has the frame tell it `holds` and then be busy for
 /// five seconds. One in the frame moves it, and the drag that follows has it tell
 /// `stalls` and be busy for two. A key in the frame has it tell `types` and be
@@ -1120,7 +1121,7 @@ async fn page_that_tells_clicks() -> String {
          onmessage = ({ data }) => data === 'moves'\
              ? document.querySelector('iframe').style.top = '250px' : tell(data);\
          addEventListener('mousedown', () => frames[0].postMessage('', '*'), { once: true });\
-         onclick = () => tell('page');</script>";
+         addEventListener('click', () => tell('page'), true);</script>";
     let frame = "<body>bravo<script>\
          const tell = (what) => parent.postMessage(what, '*');\
          const busy = (ms) => setTimeout(() => { for (const t = Date.now() + ms; Date.now() < t;); }, 50);\
@@ -1130,7 +1131,7 @@ async fn page_that_tells_clicks() -> String {
          onmousemove = (event) => {\
              if (event.buttons) { onmousemove = null; tell('stalls'); busy(2000); }\
          };\
-         onclick = () => tell('frame');\
+         addEventListener('click', () => tell('frame'), true);\
          tell('ready');</script>";
     serve_framed(page, frame).await
 }
