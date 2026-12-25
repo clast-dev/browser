@@ -3035,7 +3035,10 @@ impl Service {
                     .await;
             }
             let io = (&mut reader, &mut ahead, &mut write);
-            let arrived = self.arrival(grant, conn, &mut op).await;
+            let arrived = match arrival(grant, conn, &mut op) {
+                None => self.replay_arrival(grant, conn, &op).await,
+                arrived => arrived,
+            };
             let Some((response, unheard)) = self
                 .respond(grant, conn, &agent, (id, op, action), arrived, Some(io))
                 .await?
@@ -7619,25 +7622,27 @@ impl Service {
         *lock(&self.end_grace) = grace;
     }
 
-    /// The takeovers so far of the tab `op` names, for a call of `conn` that
-    /// arrives, or its refusal if another connection holds the tab: a call that
-    /// then queues must not start once the tab is handed back.
-    async fn arrival(
+    /// [`arrival`] of a saved workflow on the owner's connection, whose
+    /// workspace has to be looked up.
+    async fn replay_arrival(
         &self,
         grant: &Grant<Ctx<DynContext>>,
         conn: u64,
-        op: &mut Op,
+        op: &Op,
     ) -> Option<Result<lease::Mark, ErrorBody>> {
-        let ws = match (grant, &*op) {
-            (Grant::Workspace(w, _), _) => w.clone(),
-            (Grant::Owner, Op::RunSaved { session, .. }) => {
-                self.find_session(session).await.ok()?
-            }
-            _ => return None,
+        let (
+            Grant::Owner,
+            Op::RunSaved {
+                session,
+                tab: Some(tab),
+                ..
+            },
+        ) = (grant, op)
+        else {
+            return None;
         };
-        let tab = canonical_tab(tab_of(op)?);
-        let mark = ws.leases.mark(&tab);
-        Some(ws.leases.check(conn, &tab).map(|()| mark))
+        let ws = self.find_session(session).await.ok()?;
+        Some(arrival_in(&ws, conn, tab))
     }
 
     async fn find_session(
@@ -10919,8 +10924,8 @@ pub(crate) struct Dispatch {
     /// Set by the caller of a journaled change: read its target's label,
     /// text and test id just before the change runs (#967).
     describe: bool,
-    /// What [`Service::arrival`] found: a takeover then or later refuses a
-    /// change that has not started, and stops a workflow, also once it ended.
+    /// What [`arrival`] found: a takeover then or later refuses a change that
+    /// has not started, and stops a workflow, also once it ended.
     arrived: Option<Result<lease::Mark, ErrorBody>>,
     described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
     /// The origin of the frame document the target is in, if it is in one.
@@ -10973,6 +10978,22 @@ async fn certificate_hosts(
     let changed = ws.change_certificate_hosts(change).await.map_err(fail)?;
     let hosts = changed.map_err(|why| err(ErrorCode::BadRequest, &why))?;
     Ok(Reply::CertificateHosts(hosts))
+}
+
+/// The takeovers so far of the tab `op` names, for a call of `conn` that
+/// arrives, or its refusal if another connection holds the tab: a call that
+/// then queues must not start once the tab is handed back.
+fn arrival<C>(grant: &Grant<C>, conn: u64, op: &mut Op) -> Option<Result<lease::Mark, ErrorBody>> {
+    match (grant, tab_of(op)) {
+        (Grant::Workspace(w, _), Some(tab)) => Some(arrival_in(w, conn, tab)),
+        _ => None,
+    }
+}
+
+fn arrival_in<C>(ws: &WorkspaceEntry<C>, conn: u64, tab: &str) -> Result<lease::Mark, ErrorBody> {
+    let tab = canonical_tab(tab);
+    let mark = ws.leases.mark(&tab);
+    ws.leases.check(conn, &tab).map(|()| mark)
 }
 
 /// The tab an operation names.

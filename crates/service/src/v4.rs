@@ -343,14 +343,18 @@ impl<'a> Connection<'a> {
             _ => {}
         }
 
+        // Before the wait for the calls ahead of it.
+        let arrived = arrival(grant, conn, &mut op);
         let lane = Lane::for_op(grant, &mut op);
         self.turns.retain(|_, turn| turn.receiver_count() > 0);
         let turn = lane.map(|lane| Turn::new(id, self.turns.entry(lane).or_default().clone()));
         let agent = self.agent;
         let clips = self.clips;
         self.start(id, Kind::Request, async move {
-            // Before the wait for the calls ahead of it.
-            let arrived = service.arrival(grant, conn, &mut op).await;
+            let arrived = match arrived {
+                None => service.replay_arrival(grant, conn, &op).await,
+                arrived => arrived,
+            };
             let turn = if let Some(mut turn) = turn {
                 turn.ready().await;
                 Some(turn)

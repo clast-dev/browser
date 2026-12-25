@@ -490,9 +490,14 @@ async fn a_workflow_queued_during_a_takeover_stops_at_its_first_step() {
         let person = async {
             read().await;
             // The first workflow runs, and its second step waits.
-            while shared.person.tab_info(&tab).await.unwrap().url != slow {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            let running = async {
+                while shared.person.tab_info(&tab).await.unwrap().url != slow {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), running)
+                .await
+                .expect("the first workflow never ran");
             shared.person.browser().take_over(&tab).await.unwrap();
             let hand_back = async {
                 read().await;
