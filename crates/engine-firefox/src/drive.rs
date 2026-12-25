@@ -52,47 +52,76 @@ const MAX_FRAME_DEPTH: usize = 8;
 /// How far the pointer may move during a press that still counts as a click.
 const CLICK_SLOP: f64 = 4.0;
 
-/// Remembers the next click in this document, for [`DOUBLE_CLICK`].
+/// Run before the second press of a double-click: remembers it for
+/// [`NOTE_CLICK`]. A page that prevents the press gets no word selected.
+const NOTE_PRESS: &str = "(() => {
+    globalThis.clastPress = null;
+    globalThis.clastNotePress ??= (event) => {
+        if (!event.isTrusted) return;
+        removeEventListener('mousedown', clastNotePress, true);
+        globalThis.clastPress = event;
+    };
+    addEventListener('mousedown', clastNotePress, true);
+})()";
+
+/// Makes the next click in this document the second of a double-click: right
+/// after it, selects the word there and sends the `dblclick` Firefox does not.
+/// The page does this itself, since a call after the click comes too late for a
+/// page that reads the selection.
 const NOTE_CLICK: &str = "(() => {
-    globalThis.clastClicked = null;
+    globalThis.clastClick = null;
+    globalThis.clastSelectWord ??= (el, x, y) => {
+        const word = (text, at) => {
+            const segments = new Intl.Segmenter(undefined, { granularity: 'word' }).segment(text);
+            const found = segments.containing(Math.min(at, text.length - 1));
+            return found && [found.index, found.index + found.segment.length];
+        };
+        if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+            if (el.selectionStart === null || el.type === 'password') return el.select();
+            const range = word(el.value, el.selectionStart);
+            if (range) el.setSelectionRange(...range);
+            return;
+        }
+        if (getComputedStyle(el).userSelect === 'none') return;
+        const roots = [];
+        for (let root = el.getRootNode(); root.host; root = root.host.getRootNode()) roots.push(root);
+        const at = document.caretPositionFromPoint(x, y, { shadowRoots: roots });
+        if (at?.offsetNode?.nodeType !== Node.TEXT_NODE) return;
+        const range = word(at.offsetNode.data, at.offset);
+        if (range) getSelection().setBaseAndExtent(at.offsetNode, range[0], at.offsetNode, range[1]);
+    };
+    globalThis.clastDoubleClick ??= () => {
+        // In a dialog the page opened from its handler, the click is not over;
+        // a timer waits for that.
+        if (clastClick?.event.eventPhase) return void setTimeout(clastDoubleClick);
+        removeEventListener('click', clastNoteClick, true);
+        if (!clastClick) return;
+        const { el, event: { clientX, clientY } } = clastClick;
+        const prevented = globalThis.clastPress?.defaultPrevented;
+        globalThis.clastClick = globalThis.clastPress = null;
+        if (!prevented) clastSelectWord(el, clientX, clientY);
+        el.dispatchEvent(new MouseEvent('dblclick', {
+            bubbles: true, cancelable: true, composed: true, view: window,
+            detail: 2, clientX, clientY,
+        }));
+    };
     globalThis.clastNoteClick ??= (event) => {
-        if (event.isTrusted) clastClicked = [event.composedPath()[0], event.clientX, event.clientY];
+        if (!event.isTrusted) return;
+        clastClick = { event, el: event.composedPath()[0] };
+        // Ahead of the timers the page sets.
+        scheduler.postTask(clastDoubleClick, { priority: 'user-blocking' });
     };
     addEventListener('click', clastNoteClick, true);
 })()";
 
-/// Run in each document of the tab after the second click: the one it
-/// landed in sends the `dblclick` Firefox does not, and selects the word
-/// unless the page prevents it.
-const DOUBLE_CLICK: &str = "(() => {
-    removeEventListener('click', clastNoteClick, true);
-    if (!clastClicked) return;
-    const [el, x, y] = clastClicked;
-    clastClicked = null;
-    const roots = [];
-    for (let root = el.getRootNode(); root.host; root = root.host.getRootNode()) roots.push(root);
-    const event = new MouseEvent('dblclick', {
-        bubbles: true, cancelable: true, composed: true, view: window,
-        detail: 2, clientX: x, clientY: y,
-    });
-    if (!el.dispatchEvent(event)) return;
-    const word = (text, at) => {
-        const segments = new Intl.Segmenter(undefined, { granularity: 'word' }).segment(text);
-        const found = segments.containing(Math.min(at, text.length - 1));
-        return found && [found.index, found.index + found.segment.length];
-    };
-    const field = el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement;
-    if (field) {
-        if (el.selectionStart === null || el.type === 'password') return el.select();
-        const range = word(el.value, el.selectionStart);
-        if (range) el.setSelectionRange(...range);
-        return;
-    }
-    if (getComputedStyle(el).userSelect === 'none') return;
-    const at = document.caretPositionFromPoint(x, y, { shadowRoots: roots });
-    if (at?.offsetNode?.nodeType !== Node.TEXT_NODE) return;
-    const range = word(at.offsetNode.data, at.offset);
-    if (range) getSelection().setBaseAndExtent(at.offsetNode, range[0], at.offsetNode, range[1]);
+/// Run in each document of the tab after the second click, so that the next
+/// input finds the word selected also when the page was slow to get to it.
+const DOUBLE_CLICK: &str = "globalThis.clastDoubleClick?.()";
+
+/// Ends [`NOTE_CLICK`] without a double-click.
+const FORGET_CLICK: &str = "(() => {
+    globalThis.clastClick = null;
+    removeEventListener('click', globalThis.clastNoteClick ?? null, true);
 })()";
 
 /// Called with text to insert where the focus is, followed into open shadow
@@ -326,6 +355,36 @@ impl Drop for Disarm<'_> {
     }
 }
 
+/// Ends [`NOTE_CLICK`] when a dialog or the caller's deadline cuts the click
+/// short: a later click would become a double-click.
+struct Noted<'a> {
+    tab: &'a FirefoxContext,
+    context: &'a str,
+    done: bool,
+}
+
+impl Noted<'_> {
+    async fn double_click(mut self) {
+        self.tab.each_document(self.context, DOUBLE_CLICK).await;
+        self.done = true;
+    }
+}
+
+impl Drop for Noted<'_> {
+    fn drop(&mut self) {
+        if self.done || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        for document in self.tab.documents(self.context) {
+            // The first poll sends it, ahead of any later input.
+            let _ = self
+                .tab
+                .read::<Value>(&document, FORGET_CLICK)
+                .now_or_never();
+        }
+    }
+}
+
 /// Firefox's one mouse. While a button is down, the window it went down in gets
 /// the mouse, also over another one, until another window comes to the front.
 #[derive(Default)]
@@ -513,8 +572,11 @@ impl FirefoxContext {
             self.composed(context).await;
         }
         match input {
-            DriveInput::Down { at, .. } => {
+            DriveInput::Down { at, count } => {
                 self.set_pressed(context, Some(*at));
+                if *count == 2 {
+                    self.note_press(context).await;
+                }
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))
                     .await?;
@@ -536,30 +598,28 @@ impl FirefoxContext {
                 let still = self
                     .set_pressed(context, None)
                     .is_some_and(|from| (from[0] - at[0]).hypot(from[1] - at[1]) <= CLICK_SLOP);
-                let second = *count == 2 && still;
-                if second {
-                    self.each_document(context, NOTE_CLICK).await;
-                }
+                let noted = self.note_click(context, *count == 2 && still).await;
                 let armed = self
                     .arm(context, popups, false, Some((*at, mouse_by)))
                     .await?;
                 let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
-                if second {
-                    self.each_document(context, DOUBLE_CLICK).await;
+                if let Some(noted) = noted {
+                    noted.double_click().await;
                 }
                 return self.taken(context, armed, released).await;
             }
             DriveInput::Click { at, count } => {
                 if *count == 2 {
-                    self.each_document(context, NOTE_CLICK).await;
+                    self.note_press(context).await;
                 }
+                let noted = self.note_click(context, *count == 2).await;
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))
                     .await?;
                 let click = [button("pointerDown", 0), button("pointerUp", 0)];
                 let clicked = self.mouse(context, *at, &click).await;
-                if *count == 2 {
-                    self.each_document(context, DOUBLE_CLICK).await;
+                if let Some(noted) = noted {
+                    noted.double_click().await;
                 }
                 return self.taken(context, armed, clicked).await;
             }
@@ -844,6 +904,32 @@ impl FirefoxContext {
         for document in self.documents(context) {
             let _ = self.read::<Value>(&document, script).await;
         }
+    }
+
+    /// Has the documents of the tab remember the next press. A frame that is
+    /// busy does not hold the press back: it may be for another one.
+    async fn note_press(&self, context: &str) {
+        let documents = self.documents(context);
+        let noted = documents.iter().map(|document| {
+            let note = self.read::<Value>(document, NOTE_PRESS);
+            tokio::time::timeout(FRAME_WITHIN, note)
+        });
+        join_all(noted).await;
+    }
+
+    /// Has the documents of the tab take the next click as the second of a
+    /// double-click, if it is one.
+    async fn note_click<'a>(&'a self, context: &'a str, second: bool) -> Option<Noted<'a>> {
+        if !second {
+            return None;
+        }
+        let noted = Noted {
+            tab: self,
+            context,
+            done: false,
+        };
+        self.each_document(context, NOTE_CLICK).await;
+        Some(noted)
     }
 
     /// Types `text` key by key, so a date field takes it too. A line break

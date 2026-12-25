@@ -157,8 +157,11 @@ What differs from Chromium:
 - HTML5 drag and drop does not work: headless Firefox ends the drag as soon as
   it starts. Dragging with mouse events does.
 - Firefox counts a double-click only within one BiDi call. The engine sends the
-  `dblclick` event itself (`isTrusted` false) and selects the word, and both
-  `click` events report a `detail` of 1.
+  `dblclick` event itself (`isTrusted` false) right after the second `click`,
+  and both `click` events report a `detail` of 1. The word is selected before
+  the `dblclick`, but after the handlers of `mouseup` and `click`. As in any
+  browser, a page that prevents the `mousedown` gets no word selected, and one
+  that prevents the `dblclick` does.
 - A page that cannot load shows Firefox's own error page.
 
 ## Bumping

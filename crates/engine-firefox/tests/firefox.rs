@@ -691,6 +691,173 @@ async fn a_person_points_drags_and_double_clicks() {
     assert!(!text.contains("Grüße"), "{text}");
 }
 
+/// The page writes what is selected into its title: at the `dblclick`, and in a
+/// timer from every second `click`, set before the engine hears of that click.
+/// The paragraph with a `keep` prevents the `mousedown` with the whole first one
+/// selected, and `ask` opens a dialog at the second click. A key keeps the page
+/// busy for three seconds.
+const WORDS: &str = "data:text/html,<body style='margin:0;font:20px monospace'>\
+    <p style='margin:0'>alpha bravo</p><textarea style='display:block;font:inherit'>delta echo</textarea>\
+    <p style='margin:0' id=keep>button</p><p style='margin:0' id=ask>question</p><script>\
+    const got = [], field = document.querySelector('textarea');\
+    const note = (name) => {\
+        const text = document.activeElement === field\
+            ? field.value.slice(field.selectionStart, field.selectionEnd) : getSelection();\
+        document.title = got.push(name + ':' + text) && got.join(' ');\
+    };\
+    let clicks = 0;\
+    addEventListener('mousedown', (event) => {\
+        if (event.target.id !== 'keep') return;\
+        event.preventDefault();\
+        getSelection().selectAllChildren(document.querySelector('p'));\
+    });\
+    addEventListener('click', () => { if (++clicks % 2 === 0) setTimeout(() => note('timer')); }, true);\
+    addEventListener('click', (event) => {\
+        if (event.target.id === 'ask' && clicks === 2) { alert('Sure?'); note('answered'); }\
+    });\
+    addEventListener('dblclick', (event) => { event.preventDefault(); note('dblclick'); });\
+    addEventListener('keydown', () => { for (const t = Date.now() + 3000; Date.now() < t;); });</script>";
+
+async fn title(context: &FirefoxContext, tab: &TabId, wanted: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let title = context.tab_info(tab).await.unwrap().title;
+        if title == wanted {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{title:?}, not {wanted:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #842: the word was selected by a call after the click, so later than the page
+/// looked, and after its `dblclick`.
+#[tokio::test]
+async fn a_double_click_selects_the_word_before_the_page_looks() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    // In the text, in the field, and where the page prevents the press.
+    for (y, selected) in [
+        (12.0, "dblclick:alpha timer:alpha"),
+        (38.0, "dblclick:delta timer:delta"),
+        (92.0, "dblclick:alpha bravo timer:alpha bravo"),
+    ] {
+        for whole in [true, false] {
+            let tab = context.open_tab(Some(WORDS)).await.unwrap();
+            for count in [1, 2] {
+                let at = [20.0, y];
+                if whole {
+                    send(&context, &tab, DriveInput::Click { at, count }).await;
+                } else {
+                    press(&context, &tab, at, count).await;
+                }
+            }
+            title(&context, &tab, selected).await;
+            context.close_tab(&tab).await.unwrap();
+        }
+    }
+}
+
+/// Serves a page and, from another site, its frame. The first click has the frame
+/// tell the page `holds` and then be busy for five seconds.
+async fn page_beside_a_busy_frame() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let page = format!(
+        "<body>alpha<iframe src='http://localhost:{port}/frame'></iframe><script>\
+         onmessage = (event) => document.title = event.data;\
+         onclick = () => frames[0].postMessage('', '*');</script>"
+    );
+    let frame = "<script>onmessage = () => {\
+         parent.postMessage('holds', '*');\
+         setTimeout(() => { for (const t = Date.now() + 5000; Date.now() < t;); }, 50);\
+         }; parent.postMessage('ready', '*');</script>";
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).await.unwrap_or(0);
+            let framed = request[..read].starts_with(b"GET /frame");
+            let body = if framed { frame } else { &page };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    format!("http://127.0.0.1:{port}/")
+}
+
+#[tokio::test]
+async fn a_busy_frame_does_not_hold_back_the_press_of_a_double_click() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = page_beside_a_busy_frame().await;
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    title(&context, &tab, "ready").await;
+    let at = [20.0, 15.0];
+    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+    title(&context, &tab, "holds").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let began = std::time::Instant::now();
+    send(&context, &tab, DriveInput::Down { at, count: 2 }).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// A dialog the second click opens ends the call. No `dblclick` comes while the
+/// page still handles that click.
+#[tokio::test]
+async fn a_double_click_waits_for_a_dialog_of_its_click() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let tab = context.open_tab(Some(WORDS)).await.unwrap();
+    let click = |count| DriveInput::Click {
+        at: [20.0, 116.0],
+        count,
+    };
+    send(&context, &tab, click(1)).await;
+    let cut = context.drive_popups(&tab, &click(2)).await;
+    assert!(matches!(cut, Err(EngineError::DialogOpened(_))), "{cut:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    title(&context, &tab, "answered: timer:").await;
+}
+
+/// A second click whose call ends before the mouse was sent leaves nothing for
+/// the next click.
+#[tokio::test]
+async fn a_double_click_cut_short_does_not_double_the_next_click() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let tab = context.open_tab(Some(WORDS)).await.unwrap();
+    let at = [20.0, 12.0];
+    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+    // The page is busy while the key is down.
+    let key = DriveInput::Key("a".parse().unwrap());
+    let second = DriveInput::Click { at, count: 2 };
+    let hangs = context.drive_popups(&tab, &key);
+    let cut = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let clicked = context.drive_popups(&tab, &second);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), clicked)
+                .await
+                .is_err()
+        );
+    };
+    let (typed, ()) = tokio::join!(hangs, cut);
+    typed.unwrap();
+    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+    title(&context, &tab, "timer:").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    title(&context, &tab, "timer:").await;
+}
+
 #[tokio::test]
 async fn a_person_edits_copies_and_pastes() {
     let firefox = firefox().await;
