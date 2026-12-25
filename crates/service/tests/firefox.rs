@@ -869,12 +869,14 @@ async fn a_crashed_firefox_tab_says_why_an_address_was_refused() {
     let (mut ws, base) = (service.firefox_workspace().await, fixtures().await);
     let url = format!("{base}/counter.html");
     let tab = ws.open_tab(Some(&url)).await.unwrap();
-    let healthy = ws.navigate(&tab, "about:config").await.unwrap_err();
+    // Firefox's reason holds the address, and a crash is known by this word.
+    let address = "about:config?tabcrashed";
+    let healthy = ws.navigate(&tab, address).await.unwrap_err();
 
     crash_pages(&service);
     let crashed = ws.snapshot(&tab).await.unwrap_err();
     assert_eq!(crashed.code(), Some(ErrorCode::PageCrashed), "{crashed}");
-    let refused = ws.navigate(&tab, "about:config").await.unwrap_err();
+    let refused = ws.navigate(&tab, address).await.unwrap_err();
     let code = Some(ErrorCode::NavigationFailed);
     assert_eq!(refused.code(), code, "{refused}");
     assert_eq!(refused.to_string(), healthy.to_string());

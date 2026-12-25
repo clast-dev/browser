@@ -194,9 +194,10 @@ impl Bidi {
             let frame_went = m.starts_with("no such frame") && self.crashed(context);
             // Firefox has many answers for a page that crashed, also in the
             // moment before it tells of the crash. A load can fail on its own.
-            let refused = m.starts_with("unsupported operation") && !loads_nowhere(m)
-                || m.starts_with("unknown error") && ends_with_page
-                || m.contains("tabcrashed");
+            let refused = !loads_nowhere(m)
+                && (m.starts_with("unsupported operation")
+                    || m.starts_with("unknown error") && ends_with_page
+                    || m.contains("tabcrashed"));
             let may_tell = refused && !lock(&self.state).firefoxs_own.contains(context);
             if frame_went || (may_tell && self.tells_of_crash(context).await) {
                 return Err(EngineError::PageCrashed);
