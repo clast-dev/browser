@@ -4475,6 +4475,12 @@ impl Shared {
             .map(drop)
     }
 
+    /// What [`HIT_CHECK`] says of `object` and a point in its document.
+    async fn hit_check(&self, tab: &Tab, object: &Object, [x, y]: [f64; 2]) -> Result<String> {
+        let at = json!([{ "value": x }, { "value": y }]);
+        self.on_isolated(tab, object, &script(HIT_CHECK), at).await
+    }
+
     /// Checks the element (see [`HIT_CHECK`]), then presses and releases at
     /// (x, y).
     async fn checked_click(
@@ -4487,14 +4493,7 @@ impl Shared {
     ) -> Result<()> {
         let group = "clast-click";
         let object = self.isolated_element(tab, r, element, group).await?;
-        let checked = self
-            .on_isolated(
-                tab,
-                &object,
-                &script(HIT_CHECK),
-                json!([{ "value": x }, { "value": y }]),
-            )
-            .await;
+        let checked = self.hit_check(tab, &object, [x, y]).await;
         self.release(tab, element, group).await;
         verdict(r, &checked?, "ok")?;
         self.element(tab, r).await?;

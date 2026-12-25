@@ -16,9 +16,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::snapshot::{self, Document};
-use crate::{
-    HIT_CHECK, INPUT_WORLD, MAX_FRAME_DEPTH, Shared, Tab, keys, lock_held, str_field, verdict,
-};
+use crate::{INPUT_WORLD, MAX_FRAME_DEPTH, Shared, Tab, keys, lock_held, str_field, verdict};
 
 /// How many frames of a page a snapshot reads; it marks the others unread.
 const MAX_FRAMES: usize = 64;
@@ -587,10 +585,8 @@ impl Shared {
         points.reverse();
 
         let hits = async || {
-            for (object, [x, y]) in objects.iter().zip(&points) {
-                let at = json!([{ "value": x }, { "value": y }]);
-                let hit = self.on_isolated(tab, object, HIT_CHECK, at).await?;
-                verdict(r, &hit, "ok")?;
+            for (object, point) in objects.iter().zip(&points) {
+                verdict(r, &self.hit_check(tab, object, *point).await?, "ok")?;
             }
             Ok::<_, EngineError>(())
         };
