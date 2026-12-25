@@ -6427,7 +6427,9 @@ impl Service {
         }
         // Opening a dialog during dispatch still applies the input.
         let applied = matches!(reply, Ok(_) | Err(EngineError::DialogOpened(_)));
-        if matches!(input, D::Up { .. }) && applied {
+        // Nor does a page that crashed hold the button.
+        let crashed = matches!(reply, Err(EngineError::PageCrashed));
+        if matches!(input, D::Up { .. }) && (applied || crashed) {
             lock(&state.open).pressed = None;
         }
         // Wake a watch waiting on the snapshot timer or a quiet stream.
@@ -7126,7 +7128,9 @@ impl Service {
             .into_iter()
             .map(|(tab, info)| self.tab_entry(ws, epoch, tab, info))
             .collect();
-        if let Some(context) = context {
+        if let Some(h) = &ws.hosted {
+            mark_crashed(&**h, &mut tabs).await;
+        } else if let Some(context) = context {
             mark_crashed(&*context, &mut tabs).await;
         }
         Ok(client_tabs(Reply::Tabs { tabs }, epoch, &ws.id))
