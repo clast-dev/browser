@@ -849,12 +849,14 @@ async fn a_double_click_in_a_busy_frame_selects_its_word() {
                     false => context.drive(&tab, &input).await,
                 };
                 assert_eq!(sent.unwrap(), Driven::Done);
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                if matches!(input, DriveInput::Down { .. }) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
             }
         }
-        title(&context, &tab, "frame:bravo").await;
         let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
         assert_eq!(copied, Driven::Text("bravo".into()), "popups {popups}");
+        title(&context, &tab, "frame:bravo").await;
         context.close_tab(&tab).await.unwrap();
     }
 }
