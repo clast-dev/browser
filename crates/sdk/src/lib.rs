@@ -1395,6 +1395,7 @@ impl Client {
         // The action id is the commit's: staging is no change, and a call
         // that fails before the commit must not leave it to the next one.
         let action = self.action.take();
+        self.forget_reply();
         let total: u64 = files.iter().map(|f| f.bytes.len() as u64).sum();
         check_upload_size(files.len(), total)?;
         let mut uploads = Vec::with_capacity(files.len());
@@ -1417,6 +1418,12 @@ impl Client {
             self.discard(uploads).await;
         }
         committed
+    }
+
+    /// For a call that can end before its first request, which would clear what
+    /// the last reply said, maybe of another tab.
+    fn forget_reply(&mut self) {
+        (self.notice, self.identity, self.close_reason) = (None, None, None);
     }
 
     /// Best-effort `upload_discard` that keeps the notice, identity and
@@ -1470,9 +1477,8 @@ impl Client {
     /// sizes are checked before any file is read whole.
     pub async fn upload_paths(&mut self, tab: &Tab, r: &str, paths: &[&Path]) -> Result<()> {
         let action = self.action.take();
-        // A refused file ends the call before a request clears what the last
-        // reply said, maybe of another tab.
-        (self.notice, self.identity, self.close_reason) = (None, None, None);
+        self.forget_reply();
+        check_upload_size(paths.len(), 0)?;
         let mut total = 0;
         for path in paths {
             let meta = tokio::fs::metadata(path).await;

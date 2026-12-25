@@ -1526,11 +1526,20 @@ async fn key_down_and_key_up_hold_and_release_a_key() {
     // The connection also stays for files it can read and does not send (#835).
     let large = browser.state.path().join("large.bin");
     let file = std::fs::File::create(&large).unwrap();
-    file.set_len(50_000_000).unwrap();
-    for (files, said) in [
-        (33, "bad_request: an upload sets 1 to 32 files, not 33"),
-        (3, "bad_request: the files have 150000000 bytes; at most"),
+    for (size, files, said) in [
+        // Too many files, however large each is.
+        (
+            50_000_001,
+            33,
+            "bad_request: an upload sets 1 to 32 files, not 33",
+        ),
+        (
+            50_000_000,
+            3,
+            "bad_request: the files have 150000000 bytes; at most",
+        ),
     ] {
+        file.set_len(size).unwrap();
         let paths = vec![large.to_str().unwrap(); files];
         let upload = json!({ "tab": "t1", "ref": "e1", "paths": paths });
         let refused = mcp.err("upload", upload).await;
