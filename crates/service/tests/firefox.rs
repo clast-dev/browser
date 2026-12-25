@@ -585,6 +585,17 @@ async fn a_hung_tab_holds_up_no_other_tab_in_firefox() {
         "the hung tab held them up: {took:?}"
     );
     assert!(!stuck.is_finished(), "the hung page answered");
+    // The service learns a tab's page from the host's events only, so they
+    // came before the reply.
+    for (name, title) in [("hang.html", "Hang"), ("counter.html", "Counter")].repeat(5) {
+        ws.navigate(&fine, &format!("{other}/{name}"))
+            .await
+            .unwrap();
+        let tabs = ws.list_tabs().await.unwrap();
+        let tab = tabs.iter().find(|t| t.tab == fine).unwrap();
+        assert_eq!((&*tab.title.text, tab.url.ends_with(name)), (title, true));
+    }
+    assert!(!stuck.is_finished(), "the hung page answered");
 
     let error = stuck.await.unwrap().unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Timeout), "{error:?}");

@@ -29,6 +29,7 @@ use clast_browser_sdk::host::{
     Host, HostCall, HostCalls, HostConsoleMessage, HostEvent, HostOp, HostResult, HostSender,
 };
 use futures_util::StreamExt as _;
+use futures_util::future::try_join_all;
 use futures_util::stream::FuturesUnordered;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
@@ -267,8 +268,6 @@ const REPLY_MARGIN: Duration = Duration::from_millis(500);
 
 /// How often the host looks for tabs a page opened or closed on its own.
 const POPUP_POLL: Duration = Duration::from_millis(500);
-/// How long one such look may take; a hung page must not stall the next.
-const DISCOVER_WITHIN: Duration = Duration::from_secs(2);
 
 /// Polls that re-read a tab discovery found, while it loads.
 const REFRESHES: u8 = 20;
@@ -453,8 +452,12 @@ impl Session {
         let mut popups = tokio::time::interval(POPUP_POLL);
         loop {
             popups.tick().await;
-            self.discover(tokio::time::Instant::now() + DISCOVER_WITHIN)
-                .await?;
+            self.discover().await?;
+            // A new tab is read as it loads, each time within its own bound: a
+            // page that does not answer is left alone, and costs the others
+            // nothing.
+            let loading = self.names(|tab| tab.refreshes > 0);
+            try_join_all(loading.iter().map(|name| self.refresh(name))).await?;
         }
     }
 
@@ -493,9 +496,9 @@ impl Session {
             ))),
         };
         if matches!(call.call, HostOp::Click { .. } | HostOp::Press { .. }) {
-            // A popup the input opened is announced before the reply; when
-            // the budget is spent, the next poll announces it.
-            self.discover(deadline).await?;
+            // A popup the input opened is announced before the reply. The next
+            // poll reads its title.
+            self.discover().await?;
         }
         // What the call changed reaches the service before its reply; when
         // the budget is spent, the next call publishes it.
@@ -742,29 +745,17 @@ impl Session {
 
     /// Tells the service about tabs a page opened on its own (a popup, as a
     /// tab named `p<n>`) and tabs that closed without a call.
-    /// Only Firefox reads are bounded (by `deadline`, at most
-    /// [`DISCOVER_WITHIN`] away); event sends are never cut off.
-    async fn discover(&self, deadline: tokio::time::Instant) -> clast_browser_sdk::Result<()> {
-        let deadline = deadline.min(tokio::time::Instant::now() + DISCOVER_WITHIN);
+    async fn discover(&self) -> clast_browser_sdk::Result<()> {
         // Membership comes from the engine's tracked tabs, with no page
         // script: a page that never answers cannot hide another's close or
-        // popup.
+        // popup, or hold up the call that looks.
         let listed = self.context.tab_ids();
         let gone = self.names(|tab| !listed.contains(&tab.page));
-        {
-            let events = self.events.lock().await;
-            for name in gone {
-                self.close(&events, &name).await?;
-            }
-            self.announce_popups(&events).await?;
+        let events = self.events.lock().await;
+        for name in gone {
+            self.close(&events, &name).await?;
         }
-        // A new tab is read as it loads, each time within its own bound: a
-        // page that does not answer is left alone, and costs the others
-        // nothing.
-        for name in self.names(|tab| tab.refreshes > 0) {
-            self.refresh(&name, deadline).await?;
-        }
-        Ok(())
+        self.announce_popups(&events).await
     }
 
     /// The names of the tabs `wanted` accepts.
@@ -827,16 +818,8 @@ impl Session {
     }
 
     /// One more read of a tab discovery found, until it has loaded.
-    async fn refresh(
-        &self,
-        name: &str,
-        deadline: tokio::time::Instant,
-    ) -> clast_browser_sdk::Result<()> {
-        let within = deadline.min(tokio::time::Instant::now() + self.publish_within());
-        // No time left to read: a later poll tries, at no cost to its retries.
-        if within <= tokio::time::Instant::now() {
-            return Ok(());
-        }
+    async fn refresh(&self, name: &str) -> clast_browser_sdk::Result<()> {
+        let within = tokio::time::Instant::now() + self.publish_within();
         // Another reader can have ended them since the poll listed the tab.
         self.tab(name, |tab| tab.refreshes = tab.refreshes.saturating_sub(1));
         // `publish` bounds its own read by `within`. A read that was not
@@ -854,21 +837,24 @@ impl Session {
 
     /// Tells the service about each tab that changed without a call.
     async fn publish_changes(&self) -> clast_browser_sdk::Result<()> {
-        for name in self.names(|_| true) {
-            let Some(status) = self.status(&name) else {
-                continue;
-            };
-            let news = self.tab(&name, |tab| {
-                tab.told != Told::of(&status)
-                    || tab.seen.as_ref().map(|s| s.revision) != Some(status.revision)
-            });
-            if news == Some(true) {
-                let within = tokio::time::Instant::now() + self.publish_within();
-                self.publish(&name, within).await?;
-            }
-            self.publish_picks(&name).await?;
-        }
+        let names = self.names(|_| true);
+        try_join_all(names.iter().map(|name| self.publish_change(name))).await?;
         Ok(())
+    }
+
+    async fn publish_change(&self, name: &str) -> clast_browser_sdk::Result<()> {
+        let Some(status) = self.status(name) else {
+            return Ok(());
+        };
+        let news = self.tab(name, |tab| {
+            tab.told != Told::of(&status)
+                || tab.seen.as_ref().map(|s| s.revision) != Some(status.revision)
+        });
+        if news == Some(true) {
+            let within = tokio::time::Instant::now() + self.publish_within();
+            self.publish(name, within).await?;
+        }
+        self.publish_picks(name).await
     }
 
     /// Tells the service how the tab's picks ended.
