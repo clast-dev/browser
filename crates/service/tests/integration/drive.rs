@@ -2,6 +2,7 @@
 //! socket with the fake engine. The owner token drives and watches; agents
 //! use the workspace token. What the engine saw is read from its log.
 
+mod hanging;
 mod multiplex;
 
 use std::sync::Arc;
