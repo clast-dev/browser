@@ -96,6 +96,12 @@ person's [watch and takeover](#a-person-at-the-tab) and
   the live view takes too, does not hold up the calls after it: it waits for
   every frame, and a frame of another site can be busy while the page around it
   takes input.
+- Each tab is the only one of its own Firefox window, because Firefox sends the
+  mouse to the tab in front of a window. So a page is always `visible`, also
+  behind other tabs: its timers and animations keep running, and use the
+  processor. A popup is the exception. It opens behind its opener in the same
+  window and is `hidden` until a person points at it; while the page of one of
+  the two hangs, the mouse in the other waits.
 - A popup a page opens (`window.open`, a `_blank` link) is a tab of the
   context it came from: it is listed after its opener, usable by later calls,
   and freed when closed or with the context. Through a workspace the host

@@ -117,6 +117,9 @@ struct Frame {
 #[derive(Default)]
 struct Page {
     url: String,
+    /// Held while the mouse acts in this tab's window. Firefox sends the mouse
+    /// to the tab in front of a window, and a popup shares its opener's.
+    window: Arc<tokio::sync::Mutex<()>>,
     sizing: Arc<tokio::sync::Mutex<ViewportSizing>>,
     revision: u64,
     issued: VecDeque<Range<u64>>,
@@ -207,6 +210,7 @@ pub struct Firefox {
     tabs: Arc<Mutex<Tabs>>,
     next_ref: Arc<AtomicU64>,
     changes: Arc<Notify>,
+    mouse: Arc<drive::Mouse>,
     exited: Arc<AtomicBool>,
     pid: Option<u32>,
     /// The BiDi server's loopback port.
@@ -327,6 +331,7 @@ impl Firefox {
             tabs,
             next_ref: Arc::new(AtomicU64::new(1)),
             changes,
+            mouse: Arc::default(),
             exited,
             pid,
             ports: [port],
@@ -457,12 +462,15 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                 // `_blank` link). One the engine opens has no opener. A
                 // frame's popup is opened by the frame's tab.
                 let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
+                let window = opener.as_ref().and_then(|o| tabs.0.get(o));
+                let window = window.map(|page| page.window.clone());
                 tabs.0.insert(
                     context.to_owned(),
                     Page {
                         url: p["url"].as_str().unwrap_or("about:blank").to_owned(),
                         revision: 1,
                         opener,
+                        window: window.unwrap_or_default(),
                         ..Page::default()
                     },
                 );
@@ -673,6 +681,7 @@ impl Engine for Firefox {
             tabs: self.tabs.clone(),
             next_ref: self.next_ref.clone(),
             changes: self.changes.clone(),
+            mouse: self.mouse.clone(),
             user_context,
             opened: Mutex::default(),
         })
@@ -688,6 +697,7 @@ pub struct FirefoxContext {
     tabs: Arc<Mutex<Tabs>>,
     next_ref: Arc<AtomicU64>,
     changes: Arc<Notify>,
+    mouse: Arc<drive::Mouse>,
     user_context: String,
     /// This context's tabs in the order they opened: service tab id and
     /// BiDi browsing context, and the counter for the next id.
@@ -1102,11 +1112,13 @@ fn chord_actions(chord: &Chord) -> Vec<Value> {
 
 impl Context for FirefoxContext {
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
-        // One created in front waits for the page there now, which can hang.
+        // A window of its own: Firefox sends the mouse to the tab in front of
+        // a window. One created behind the others keeps the focus in its
+        // address bar.
         let params = json!({
-            "type": "tab",
+            "type": "window",
             "userContext": self.user_context,
-            "background": true,
+            "background": false,
         });
         let created = self
             .bidi
@@ -1116,7 +1128,7 @@ impl Context for FirefoxContext {
             .as_str()
             .ok_or_else(|| engine("browsingContext.create gave no context"))?
             .to_owned();
-        self.front(&context).await?;
+        self.mouse.set_front(Some(&context));
         lock(&self.tabs).0.insert(
             context.clone(),
             Page {

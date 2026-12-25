@@ -406,10 +406,8 @@ struct Drive {
 #[derive(Default)]
 struct DrivenTab {
     /// Held through each input to the tab and its hand back, so none ends
-    /// its drive before an input lands. The tabs of a hosted workspace share
-    /// one: Firefox sends the mouse to the tab in front, so the release of an
-    /// earlier tab would land in the next one.
-    input: Arc<tokio::sync::Mutex<()>>,
+    /// its drive before an input lands.
+    input: tokio::sync::Mutex<()>,
     /// What the person has left open in the page (#14, #15); the hand back
     /// undoes it, so no agent inherits it.
     open: std::sync::Mutex<Open>,
@@ -6311,14 +6309,6 @@ impl Service {
                     return Err(fail(none));
                 }
             }
-            // This call holds the lock the earlier tab of a hosted workspace
-            // needs for its hand back.
-            let earlier = self.drive.borrow().clone();
-            if let Some(earlier) = earlier
-                .filter(|d| d.driven.tab != driven.tab && Arc::ptr_eq(&d.tab.input, &state.input))
-            {
-                self.end_drive(&earlier.driven, &earlier.tab, false).await?;
-            }
             let taking = Arc::new(());
             {
                 let _replacing = self.replacing.lock().await;
@@ -6532,14 +6522,7 @@ impl Service {
             return tab;
         }
         tabs.retain(|_, tab| tab.strong_count() > 0);
-        let beside = tabs
-            .iter()
-            .filter(|((session, _), _)| entry.hosted.is_some() && *session == entry.id)
-            .find_map(|(_, tab)| tab.upgrade());
-        let tab = Arc::new(DrivenTab {
-            input: beside.map(|tab| tab.input.clone()).unwrap_or_default(),
-            open: Default::default(),
-        });
+        let tab = Arc::<DrivenTab>::default();
         tabs.insert(key, Arc::downgrade(&tab));
         tab
     }
@@ -6613,6 +6596,9 @@ impl Service {
             if let Some((ws, id)) = &live {
                 self.settle_driven(driven, tab, ws, id).await;
             }
+            // The cleanup can wait for the page, and the connection close
+            // meanwhile.
+            let disconnected = disconnected || !lock(&self.peers).contains_key(&driven.conn);
             let owner = Some((driven.conn, held));
             hand_back(&entry, live, driven.tab.clone(), disconnected, owner).await?;
         }

@@ -4,6 +4,7 @@
 //! picker the window shows, and the second click of a double-click, which
 //! Firefox counts only within one action chain.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
@@ -39,6 +40,9 @@ const ARMED_WITHIN: Duration = Duration::from_secs(2);
 const MOUSE_ARMED_WITHIN: Duration = Duration::from_secs(20);
 /// How long the page that was in front gets to say that it is hidden.
 const FRONT_WITHIN: Duration = Duration::from_secs(1);
+/// How long the mouse waits for what it still does in another window, whose
+/// page may hang.
+const OTHER_WINDOW_WITHIN: Duration = Duration::from_millis(250);
 /// How many documents of other origins an input is followed through.
 const MAX_FRAME_DEPTH: usize = 8;
 /// How far the pointer may move during a press that still counts as a click.
@@ -218,6 +222,38 @@ impl Drop for Disarm<'_> {
     }
 }
 
+/// Firefox's one mouse. While a button is down, the window it went down in gets
+/// the mouse, also over another one, until another window comes to the front.
+#[derive(Default)]
+pub(crate) struct Mouse {
+    /// Held while the mouse acts, by one that did not wait too long for it.
+    busy: tokio::sync::Mutex<()>,
+    /// When the holder of `busy` got it.
+    since: Mutex<Option<Instant>>,
+    /// The browsing context brought to the front last.
+    front: Mutex<Option<String>>,
+}
+
+impl Mouse {
+    pub(crate) fn set_front(&self, context: Option<&str>) {
+        *lock(&self.front) = context.map(str::to_owned);
+    }
+
+    fn is_front(&self, context: &str) -> bool {
+        lock(&self.front).as_deref() == Some(context)
+    }
+
+    /// The mouse once what it does is over, or without it when that already
+    /// took [`OTHER_WINDOW_WITHIN`].
+    async fn turn(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let since = lock(&self.since).unwrap_or_else(Instant::now);
+        let turn = tokio::time::timeout_at(since + OTHER_WINDOW_WITHIN, self.busy.lock());
+        let turn = turn.await.ok()?;
+        *lock(&self.since) = Some(Instant::now());
+        Some(turn)
+    }
+}
+
 impl FirefoxContext {
     pub(crate) async fn drive_input(
         &self,
@@ -283,7 +319,6 @@ impl FirefoxContext {
         }
         match input {
             DriveInput::Down { at, .. } => {
-                self.front(context).await?;
                 self.set_pressed(context, Some(*at));
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))
@@ -320,7 +355,6 @@ impl FirefoxContext {
                 return self.taken(context, armed, released).await;
             }
             DriveInput::Click { at, count } => {
-                self.front(context).await?;
                 if *count == 2 {
                     self.each_document(context, NOTE_CLICK).await;
                 }
@@ -335,7 +369,6 @@ impl FirefoxContext {
                 return self.taken(context, armed, clicked).await;
             }
             DriveInput::RightClick { at } => {
-                self.front(context).await?;
                 let click = [button("pointerDown", 2), button("pointerUp", 2)];
                 self.mouse(context, *at, &click).await?;
             }
@@ -358,7 +391,7 @@ impl FirefoxContext {
                     "deltaX": dx,
                     "deltaY": dy,
                 });
-                self.act(context, "wheel", vec![scroll]).await?;
+                self.point(context, "wheel", vec![scroll], false).await?;
             }
             DriveInput::Text(text) => self.type_keys(context, text).await?,
             DriveInput::Key(chord) => {
@@ -373,6 +406,8 @@ impl FirefoxContext {
             DriveInput::Compose { text, selection } => {
                 if text.is_empty() {
                     self.composed(context).await;
+                    let window = self.page(context, |page| page.window.clone())?;
+                    let _turn = window.lock().await;
                     self.front(context).await?;
                 } else {
                     let focused = self.focused(context).await;
@@ -466,7 +501,8 @@ impl FirefoxContext {
     /// Brings the tab to the front, where Firefox gives a page the focus. It
     /// is there at once, but Firefox answers only when the page that was in
     /// front says that it is hidden, which a page that hangs never does.
-    pub(crate) async fn front(&self, context: &str) -> Result<()> {
+    async fn front(&self, context: &str) -> Result<()> {
+        self.mouse.set_front(Some(context));
         let params = json!({ "context": context });
         let activated = self.call("browsingContext.activate", params, FRONT_WITHIN);
         match activated.await {
@@ -545,7 +581,34 @@ impl FirefoxContext {
         let [x, y] = self.inside(context, at).await?;
         let mut actions = vec![json!({ "type": "pointerMove", "x": x, "y": y })];
         actions.extend_from_slice(then);
-        self.act(context, "pointer", actions).await
+        let presses = then.iter().any(|a| a["type"] == "pointerDown");
+        self.point(context, "pointer", actions, presses).await
+    }
+
+    /// Does `actions` with the mouse in this tab, brought to the front for a
+    /// press, which gives it the focus, and when another tab is there. The next
+    /// tab of the same window waits until they are over: Firefox can send the
+    /// rest of them only once the page answered the first.
+    async fn point(
+        &self,
+        context: &str,
+        device: &str,
+        actions: Vec<Value>,
+        presses: bool,
+    ) -> Result<()> {
+        let window = self.page(context, |page| page.window.clone())?;
+        let _window = window.lock().await;
+        let _turn = self.mouse.turn().await;
+        if presses || !self.mouse.is_front(context) {
+            self.front(context).await?;
+        }
+        let done = self.act(context, device, actions).await;
+        if !self.mouse.is_front(context) {
+            // Another tab came to the front meanwhile, and a press sent after
+            // that has the mouse now. The next one there frees it.
+            self.mouse.set_front(None);
+        }
+        done
     }
 
     async fn inside(&self, context: &str, at: [f64; 2]) -> Result<[f64; 2]> {

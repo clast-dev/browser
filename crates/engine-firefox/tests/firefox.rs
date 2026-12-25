@@ -884,6 +884,95 @@ async fn lets_go_quietly(context: &FirefoxContext, shop: &str) {
     until(context, &tab, "\"1\"").await;
 }
 
+/// A page whose title lists the mouse events it got.
+fn mouse_page() -> String {
+    let page = "/tests/mouse-events.html";
+    format!("file://{}{page}", env!("CARGO_MANIFEST_DIR"))
+}
+
+async fn titles<const N: usize>(context: &FirefoxContext, tabs: [&TabId; N], wanted: [&str; N]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut shown = Vec::new();
+        for tab in tabs {
+            shown.push(context.tab_info(tab).await.unwrap().title);
+        }
+        if shown == wanted {
+            return;
+        }
+        let late = std::time::Instant::now() > deadline;
+        assert!(!late, "{shown:?}, not {wanted:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+const AT: [f64; 2] = [50.0, 50.0];
+
+/// #832: Firefox sends the mouse to the tab in front, and to the one a button
+/// is down in.
+#[tokio::test]
+async fn a_hover_and_a_wheel_reach_the_tab_behind_another() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = mouse_page();
+    let behind = context.open_tab(Some(&page)).await.unwrap();
+    let front = context.open_tab(Some(&page)).await.unwrap();
+    let hover = |at| DriveInput::Move { at, pressed: false };
+    send(&context, &behind, DriveInput::Text("a".into())).await;
+    send(&context, &behind, hover(AT)).await;
+    send(&context, &behind, DriveInput::Wheel(AT, [0.0, 40.0])).await;
+    titles(&context, [&behind, &front], ["mousemove wheel", "none"]).await;
+
+    send(&context, &behind, DriveInput::Down { at: AT, count: 1 }).await;
+    send(&context, &front, hover([60.0, 60.0])).await;
+    let up = DriveInput::Up {
+        at: [70.0, 70.0],
+        count: 1,
+    };
+    send(&context, &behind, up).await;
+    let all = "mousemove wheel mousedown mousemove mouseup click";
+    titles(&context, [&behind, &front], [all, "mousemove"]).await;
+}
+
+/// A popup shares its opener's window: the rest of a click the opener has not
+/// taken yet does not land in the popup.
+#[tokio::test]
+async fn a_popup_and_its_opener_get_their_own_mouse_events() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let opener = context
+        .open_tab(Some(&format!("{}?busy", mouse_page())))
+        .await
+        .unwrap();
+    send(&context, &opener, DriveInput::Key("b".parse().unwrap())).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let popup = loop {
+        let tabs = context.list_tabs().await.unwrap();
+        let mut popups = tabs.into_iter().filter(|(id, _)| *id != opener);
+        if let Some((id, _)) = popups.find(|(_, info)| info.title == "none") {
+            break id;
+        }
+        assert!(std::time::Instant::now() < deadline, "no popup");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let click = || DriveInput::Click { at: AT, count: 1 };
+    let first = send(&context, &opener, click());
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        send(&context, &popup, click()).await
+    };
+    tokio::join!(first, second);
+    let clicked = "mousemove mousedown mouseup click";
+    titles(&context, [&opener, &popup], [clicked, clicked]).await;
+    let hover = DriveInput::Move {
+        at: [60.0, 60.0],
+        pressed: false,
+    };
+    send(&context, &opener, hover).await;
+    let hovered = &format!("{clicked} mousemove");
+    titles(&context, [&opener, &popup], [hovered, clicked]).await;
+}
+
 /// A touchpad scrolls by fractions of a pixel.
 #[tokio::test]
 async fn small_scrolls_add_up() {

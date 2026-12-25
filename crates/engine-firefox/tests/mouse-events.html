@@ -1,0 +1,20 @@
+<!doctype html>
+<title>none</title>
+<body style="height: 5000px">
+    <script>
+        // The title lists the mouse events the page got. With `?busy` the first
+        // one hangs it for a second. The `b` key opens this page as a popup.
+        const got = [];
+        for (const type of ['mousemove', 'mousedown', 'mouseup', 'click', 'wheel']) {
+            addEventListener(type, () => {
+                got.push(type);
+                document.title = got.join(' ');
+                const until = performance.now() + 1000;
+                while (got.length === 1 && location.search === '?busy' && performance.now() < until);
+            });
+        }
+        addEventListener('keydown', (event) => {
+            if (event.key === 'b') open(location.pathname);
+        });
+    </script>
+</body>
