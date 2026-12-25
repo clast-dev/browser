@@ -318,6 +318,10 @@ pub struct Service {
     build: std::sync::Mutex<String>,
     /// The one tab a connection drives ([`Op::Drive`]); watches of it stream.
     drive: tokio::sync::watch::Sender<Option<Arc<Drive>>>,
+    /// When the newest input came that took a tab, or would have if its
+    /// connection had not driven it already. It outlives the drive: an input
+    /// that waited since before then is old, also once the tab went back.
+    newest_drive: std::sync::Mutex<Option<Instant>>,
     /// Held while one drive replaces another, so two never both do. It waits
     /// for a page at most [`HAND_BACK_WAIT`]: one that hangs would otherwise
     /// keep every tab from the person.
@@ -396,8 +400,6 @@ struct Driven {
 struct Drive {
     driven: Driven,
     tab: Arc<DrivenTab>,
-    /// When its newest input came that would have taken the tab.
-    asked: std::sync::Mutex<Instant>,
     /// Alive while the first input still takes the tab, which can wait for an
     /// agent's call: the connection has no lease yet.
     taking: std::sync::Weak<()>,
@@ -1277,6 +1279,7 @@ impl Service {
             stop: tokio::sync::Notify::new(),
             build: std::sync::Mutex::new(BUILD_ID.to_owned()),
             drive: tokio::sync::watch::Sender::new(None),
+            newest_drive: Default::default(),
             replacing: Default::default(),
             driven_tabs: Default::default(),
             stranded: Default::default(),
@@ -6278,12 +6281,9 @@ impl Service {
         self.check_other_driver(conn, access).await?;
         let held = entry.leases.holder(&client) == Some(conn);
         let driving = held && self.drives(&driven);
-        if driving
-            && !continues(&input)
-            && let Some(drive) = self.drive.borrow().as_ref().filter(|d| d.driven == driven)
-        {
-            let mut newest = lock(&drive.asked);
-            *newest = asked.max(*newest);
+        if driving && !continues(&input) {
+            let mut newest = lock(&self.newest_drive);
+            *newest = (*newest).max(Some(asked));
         }
         // The rest of a gesture, a scroll or a density belongs to whoever
         // drives the tab now: a driver that lost it (evicted, handed back)
@@ -6334,14 +6334,18 @@ impl Service {
                 let _replacing = self.replacing.lock().await;
                 // Another connection may have taken a tab since.
                 self.check_other_driver(conn, access).await?;
+                {
+                    // A person who went on to another tab while this waited
+                    // does not expect this input any more.
+                    let mut newest = lock(&self.newest_drive);
+                    if *newest > Some(asked) {
+                        return Err(replaced().into());
+                    }
+                    *newest = Some(asked);
+                }
                 let earlier = self.drive.borrow().clone();
                 let elsewhere = |e: &Driven| e.session != driven.session || e.tab != driven.tab;
                 if let Some(earlier) = earlier.filter(|d| elsewhere(&d.driven)) {
-                    // A person who went on to another tab while this waited
-                    // does not expect this input any more.
-                    if *lock(&earlier.asked) > asked && self.is_live(&earlier).await {
-                        return Err(replaced().into());
-                    }
                     self.end_earlier_drive(earlier).await;
                 }
                 // A new drive picks from no popup of an earlier one.
@@ -6351,7 +6355,6 @@ impl Service {
                 self.drive.send_replace(Some(Arc::new(Drive {
                     driven: driven.clone(),
                     tab: state.clone(),
-                    asked: asked.into(),
                     taking: Arc::downgrade(&taking),
                 })));
             }
@@ -6367,6 +6370,12 @@ impl Service {
                 taken = take_tab(entry, ws, epoch, conn, tab.clone(), access) => taken,
                 () = gone_on => Err(replaced().into()),
             };
+            // That call can end just as the person goes on. The newer drive then
+            // hands this tab back once this input is over.
+            let taken = taken.and_then(|()| match self.drives(&driven) {
+                true => Ok(()),
+                false => Err(replaced().into()),
+            });
             if let Err(e) = taken {
                 self.forget_drive(&driven);
                 return Err(e);
