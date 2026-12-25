@@ -1,0 +1,10 @@
+<!doctype html>
+<title>Hang when told</title>
+<script>
+	// The server answers `/told` once the test wants the page to hang, and
+	// hears `/hangs` from the page's last act.
+	fetch("told").then(() => {
+		navigator.sendBeacon("hangs");
+		for (;;);
+	});
+</script>

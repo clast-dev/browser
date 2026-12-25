@@ -4,6 +4,9 @@
 //! `CLAST_CURSOR_CAPTURE=<dir> cargo test -p clast-browser-cursor --test
 //! render` also writes the frames, composited over their pages, as PNGs.
 
+use std::ops::{Deref, DerefMut};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use clast_browser_cursor::{Backdrop, Cursor, Pose, Renderer, Scene, Settings};
 
 const SIZE: u32 = 240;
@@ -71,12 +74,8 @@ fn pixel(image: &[u8], x: u32, y: u32) -> [u8; 4] {
 
 #[test]
 fn the_glass_is_drawn_over_a_transparent_surface() {
-    let mut renderer = match Renderer::new() {
-        Ok(renderer) => renderer,
-        Err(error) => {
-            eprintln!("SKIP cursor render test: {error}");
-            return;
-        }
+    let Some(mut renderer) = renderer() else {
+        return;
     };
     let settings = Settings::default();
     let mut cursor = Cursor::default();
@@ -184,10 +183,43 @@ fn the_glass_is_drawn_over_a_transparent_surface() {
     assert_eq!(pixel(&frame, 200, 180)[3], 0, "not inside it");
 }
 
-fn renderer() -> Option<Renderer> {
-    Renderer::new()
+/// The program's only renderer until it is dropped.
+///
+/// Vulkan's loader up to at least 1.4.309 (Debian 13) crashes when a device is
+/// created or destroyed while another thread uses one, of any instance: it
+/// reads its list of devices under another lock than it changes it
+/// (KhronosGroup/Vulkan-Loader#2018, #830 here).
+struct Alone {
+    // Dropped first, still under the lock.
+    renderer: Renderer,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Deref for Alone {
+    type Target = Renderer;
+
+    fn deref(&self) -> &Renderer {
+        &self.renderer
+    }
+}
+
+impl DerefMut for Alone {
+    fn deref_mut(&mut self) -> &mut Renderer {
+        &mut self.renderer
+    }
+}
+
+fn renderer() -> Option<Alone> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    // A test that failed says nothing about the next one.
+    let lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let renderer = Renderer::new()
         .inspect_err(|error| eprintln!("SKIP cursor render test: {error}"))
-        .ok()
+        .ok()?;
+    Some(Alone {
+        renderer,
+        _lock: lock,
+    })
 }
 
 fn at_rest(at: [f32; 2]) -> Pose {
