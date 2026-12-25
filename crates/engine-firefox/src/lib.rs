@@ -713,6 +713,57 @@ impl Drop for FirefoxContext {
     }
 }
 
+/// A tab Firefox created for an open. Dropped before it is `opened`, it closes
+/// the tab: whoever asked for it never gets its id.
+struct NewTab {
+    bidi: Arc<Bidi>,
+    tabs: Arc<Mutex<Tabs>>,
+    context: String,
+    opened: bool,
+}
+
+impl NewTab {
+    async fn create(bidi: Arc<Bidi>, tabs: Arc<Mutex<Tabs>>, params: Value) -> Result<Self> {
+        // However late the answer comes; it fails once Firefox is gone.
+        let created = bidi
+            .call("browsingContext.create", params, Duration::MAX)
+            .await?;
+        let context = created["context"]
+            .as_str()
+            .ok_or_else(|| engine("browsingContext.create gave no context"))?
+            .to_owned();
+        lock(&tabs).0.insert(
+            context.clone(),
+            Page {
+                url: "about:blank".into(),
+                revision: 1,
+                ..Page::default()
+            },
+        );
+        Ok(Self {
+            bidi,
+            tabs,
+            context,
+            opened: false,
+        })
+    }
+}
+
+impl Drop for NewTab {
+    fn drop(&mut self) {
+        if self.opened {
+            return;
+        }
+        lock(&self.tabs).0.remove(&self.context);
+        let (bidi, params) = (self.bidi.clone(), json!({ "context": self.context }));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = bidi.call("browsingContext.close", params, CALL).await;
+            });
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Projection {
     url: String,
@@ -1157,23 +1208,15 @@ impl Context for FirefoxContext {
             "userContext": self.user_context,
             "background": false,
         });
-        let created = self
-            .bidi
-            .call("browsingContext.create", params, CALL)
-            .await?;
-        let context = created["context"]
-            .as_str()
-            .ok_or_else(|| engine("browsingContext.create gave no context"))?
-            .to_owned();
+        // In a task, which takes the answer also when this call is dropped or
+        // gives up first: only the answer names the tab to close then.
+        let creating = tokio::spawn(NewTab::create(self.bidi.clone(), self.tabs.clone(), params));
+        let mut new = tokio::time::timeout(CALL, creating)
+            .await
+            .map_err(|_| EngineError::Timeout(format!("opening a tab took over {CALL:?}")))?
+            .map_err(|e| engine(format!("open a tab: {e}")))??;
+        let context = new.context.clone();
         *lock(&self.mouse.front) = Some(context.clone());
-        lock(&self.tabs).0.insert(
-            context.clone(),
-            Page {
-                url: "about:blank".into(),
-                revision: 1,
-                ..Page::default()
-            },
-        );
         let tab = {
             let mut opened = lock(&self.opened);
             opened.1 += 1;
@@ -1186,9 +1229,9 @@ impl Context for FirefoxContext {
             // A page that opened a dialog as it loaded is there.
             && !matches!(e, EngineError::DialogOpened(_))
         {
-            let _ = self.close_tab(&tab).await;
             return Err(e);
         }
+        new.opened = true;
         Ok(tab)
     }
 
@@ -1479,6 +1522,9 @@ impl Context for FirefoxContext {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
 
@@ -1487,9 +1533,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_session_may_take_longer_than_an_ordinary_call() {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message;
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
@@ -1522,6 +1565,105 @@ mod tests {
         });
 
         Firefox::launch(&exe).await.unwrap();
+    }
+
+    /// A context whose Firefox creates the tabs 1, 2, … each once `create` lets
+    /// it, never answers a load of `http://hangs` and fails one of
+    /// `http://fails`, and the calls this Firefox gets, each with its tab.
+    async fn fake_firefox(
+        create: Arc<Notify>,
+    ) -> (FirefoxContext, mpsc::UnboundedReceiver<(String, Value)>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = format!("ws://{}", listener.local_addr().unwrap());
+        let (called, calls) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut created = 0;
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let call: Value = serde_json::from_str(&text).unwrap();
+                let (method, params) = (call["method"].as_str().unwrap(), &call["params"]);
+                let _ = called.send((method.to_owned(), params["context"].clone()));
+                if method == "browsingContext.create" {
+                    create.notified().await;
+                    created += 1;
+                }
+                let answer = match params["url"].as_str() {
+                    Some("http://hangs") => continue,
+                    Some("http://fails") => {
+                        json!({ "type": "error", "id": call["id"], "error": "unknown error" })
+                    }
+                    _ => {
+                        let result = json!({ "context": created.to_string() });
+                        json!({ "type": "success", "id": call["id"], "result": result })
+                    }
+                };
+                let _ = socket.send(Message::text(answer.to_string())).await;
+            }
+        });
+        let bidi = Bidi::connect(&ws, Box::new(|_, _| {})).await.unwrap();
+        let context = FirefoxContext {
+            bidi: Arc::new(bidi),
+            tabs: Arc::default(),
+            next_ref: Arc::default(),
+            changes: Arc::default(),
+            mouse: Arc::default(),
+            user_context: "user".into(),
+            opened: Mutex::default(),
+        };
+        (context, calls)
+    }
+
+    /// Waits until Firefox gets `method`; the tab it names.
+    async fn gets(calls: &mut mpsc::UnboundedReceiver<(String, Value)>, method: &str) -> Value {
+        let got = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some((called, context)) = calls.recv().await {
+                if called == method {
+                    return context;
+                }
+            }
+            panic!("the connection closed before {method}");
+        });
+        got.await.unwrap_or_else(|_| panic!("no {method}"))
+    }
+
+    #[tokio::test]
+    async fn an_open_cut_off_before_firefox_answers_leaves_no_tab() {
+        let create = Arc::new(Notify::new());
+        let (context, mut calls) = fake_firefox(create.clone()).await;
+        tokio::select! {
+            opened = context.open_tab(None) => panic!("no answer yet: {opened:?}"),
+            _ = gets(&mut calls, "browsingContext.create") => {}
+        }
+        create.notify_one();
+        assert_eq!(gets(&mut calls, "browsingContext.close").await, "1");
+        assert!(context.tab_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_open_whose_load_is_cut_off_or_fails_leaves_no_tab() {
+        let create = Arc::new(Notify::new());
+        let (context, mut calls) = fake_firefox(create.clone()).await;
+        create.notify_one();
+        tokio::select! {
+            opened = context.open_tab(Some("http://hangs")) => panic!("loaded: {opened:?}"),
+            _ = gets(&mut calls, "browsingContext.navigate") => {}
+        }
+        assert_eq!(gets(&mut calls, "browsingContext.close").await, "1");
+        assert!(context.tab_ids().is_empty());
+
+        create.notify_one();
+        let failed = context.open_tab(Some("http://fails")).await.unwrap_err();
+        assert!(
+            matches!(failed, EngineError::NavigationFailed(_)),
+            "{failed:?}"
+        );
+        assert_eq!(gets(&mut calls, "browsingContext.close").await, "2");
+        assert!(context.tab_ids().is_empty());
+
+        create.notify_one();
+        let kept = context.open_tab(Some("http://loads")).await.unwrap();
+        assert_eq!(context.tab_ids(), [kept]);
     }
 
     #[test]
