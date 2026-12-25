@@ -244,8 +244,9 @@ Limits:
 - If only the page of a Chromium or Firefox tab crashes, the tab stays. Calls
   that need the page, also one running at the crash, fail at once with
   `page_crashed`, and the tab's info and the tab list say `crashed` until a
-  navigation or a reload gives the tab a page again. A popup and its opener can
-  share a process and then crash together.
+  navigation or a reload gives the tab a page again. In Firefox only a person
+  can reload; an agent navigates. A popup and its opener can share a process and
+  then crash together.
 
 ### Settings
 

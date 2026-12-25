@@ -26,8 +26,10 @@ struct State {
     pending: HashMap<u64, Waiting>,
     /// The browsing contexts whose page crashed and that loaded none since.
     crashed: HashSet<String>,
+    /// The browsing contexts that are or were tabs. Any other is a frame's.
+    tabs: HashSet<String>,
     /// The frames, also those gone since their tab's last document: a command
-    /// can still name them.
+    /// under way can still name them.
     frames: HashMap<String, Frame>,
 }
 
@@ -192,9 +194,9 @@ impl Bidi {
             // can go while its tab stays.
             Ok(Ok(Err(EngineError::Engine(m)))) if m.starts_with("no such frame") => {
                 let context = context.unwrap_or_default();
-                match lock(&self.state).frames.contains_key(&context) {
-                    true => Err(EngineError::Engine(m)),
-                    false => Err(EngineError::UnknownTab(context)),
+                match lock(&self.state).tabs.contains(&context) {
+                    true => Err(EngineError::UnknownTab(context)),
+                    false => Err(EngineError::Engine(m)),
                 }
             }
             Ok(Ok(result)) => result,
@@ -259,6 +261,8 @@ fn note_crash(state: &mut State, method: &str, params: &Value) {
                 let tab = state.top(parent).to_owned();
                 let frame = Frame { tab, gone: false };
                 state.frames.insert(context.to_owned(), frame);
+            } else {
+                state.tabs.insert(context.to_owned());
             }
         }
         "browsingContext.navigationCommitted" if url.starts_with(CRASHED) => {
@@ -306,6 +310,58 @@ pub(crate) fn engine(message: impl Into<String>) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that names a frame its page has left behind fails; one that
+    /// names a tab says that the tab is gone.
+    #[tokio::test]
+    async fn a_missing_frame_is_no_missing_tab() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let event = |method: &str, params: Value| {
+                let event = json!({ "type": "event", "method": method, "params": params });
+                Message::text(event.to_string())
+            };
+            let created = "browsingContext.contextCreated";
+            for (method, params) in [
+                (created, json!({ "context": "tab", "parent": null })),
+                (created, json!({ "context": "frame", "parent": "tab" })),
+                (
+                    "browsingContext.contextDestroyed",
+                    json!({ "context": "frame", "parent": "tab" }),
+                ),
+                (
+                    "browsingContext.navigationCommitted",
+                    json!({ "context": "tab", "url": "http://a.test/" }),
+                ),
+            ] {
+                socket.send(event(method, params)).await.unwrap();
+            }
+            while let Some(Ok(Message::Text(command))) = socket.next().await {
+                let command: Value = serde_json::from_str(&command).unwrap();
+                let answer =
+                    json!({ "type": "error", "id": command["id"], "error": "no such frame" });
+                socket
+                    .send(Message::text(answer.to_string()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let bidi = Bidi::connect(&ws, Box::new(|_, _| {})).await.unwrap();
+        let ask = |context| {
+            let params = json!({ "context": context });
+            bidi.call("browsingContext.activate", params, Duration::from_secs(5))
+        };
+        let frame = ask("frame").await.unwrap_err();
+        assert!(matches!(frame, EngineError::Engine(_)), "{frame}");
+        let tab = ask("tab").await.unwrap_err();
+        assert!(
+            matches!(tab, EngineError::UnknownTab(ref id) if id == "tab"),
+            "{tab}"
+        );
+    }
 
     #[test]
     fn a_crash_ends_the_commands_of_the_tab_and_its_frames() {
