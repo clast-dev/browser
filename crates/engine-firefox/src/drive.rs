@@ -224,9 +224,9 @@ const NOTE_KEY: &str = "(() => {
 })()";
 
 /// Run once Enter is down or Space is up again: clicks the control Firefox would
-/// have pressed with the focus. Enter presses at its `keypress`, or with Alt,
-/// which has none, at its `keydown`. Space presses where it went down. Neither
-/// does when the page prevents that event.
+/// have pressed with the focus. Enter presses at its `keypress`, or with Alt or
+/// Meta, which have none, at its `keydown`. Space presses where it went down.
+/// Neither does when the page prevents that event.
 const PRESS_UNFOCUSED: &str = "(() => {
     const { events, stop } = globalThis.clastKey ?? {};
     stop?.abort();
@@ -234,7 +234,7 @@ const PRESS_UNFOCUSED: &str = "(() => {
     if (!events || events.some(({ event }) => event.type === 'click')) return;
     const of = (type, name) => events.find(({ event }) => event.type === type && event.key === name);
     const down = of('keydown', 'Enter');
-    const enter = of('keypress', 'Enter') ?? (down?.event.altKey ? down : null);
+    const enter = of('keypress', 'Enter') ?? (down?.event.altKey || down?.event.metaKey ? down : null);
     const space = of('keyup', ' ');
     const last = enter ?? space;
     const first = enter ?? of('keydown', ' ');
@@ -246,16 +246,18 @@ const PRESS_UNFOCUSED: &str = "(() => {
     if (last.el.isConnected && last.el.matches(presses)) last.el.click();
 })()";
 
-/// Ends [`NOTE_KEY`] when a dialog or the caller's deadline cuts the key short.
-struct ForgetKey<'a>(&'a FirefoxContext, &'a str);
+/// Ends [`NOTE_KEY`] and lets go of the keys when a dialog or the caller's
+/// deadline cuts the press short. Firefox does it once the dialog is answered.
+struct LetGo<'a>(&'a FirefoxContext, &'a str);
 
-impl Drop for ForgetKey<'_> {
+impl Drop for LetGo<'_> {
     fn drop(&mut self) {
         let Self(tab, context) = self;
         if tokio::runtime::Handle::try_current().is_ok() {
-            // The first poll sends it.
+            // The first poll sends each.
             let forget = "globalThis.clastKey?.stop.abort()";
             let _ = tab.read::<Value>(context, forget).now_or_never();
+            let _ = tab.release_keys_of(context).now_or_never();
         }
     }
 }
@@ -712,7 +714,7 @@ impl FirefoxContext {
     /// them only in the tab that has the focus. A person can take it meanwhile,
     /// so the page tells afterwards whether it had it.
     pub(crate) async fn press_control(&self, context: &str, chord: &Chord) -> Result<()> {
-        let forget = ForgetKey(self, context);
+        let let_go = LetGo(self, context);
         // Between two documents there is no control to press.
         lenient(self.read::<Value>(context, NOTE_KEY).await)?;
         let mut keys = chord_actions(chord);
@@ -722,15 +724,14 @@ impl FirefoxContext {
             up = keys.split_off(first_up.unwrap_or(keys.len()));
         }
         self.type_in(context, context, "keyboard", keys).await?;
-        // With the user activation the key gives a page, which it may have had
-        // replaced.
-        let press = format!("String({PRESS_UNFOCUSED})");
-        lenient(self.evaluate_as(context, press, true).await)?;
-        std::mem::forget(forget);
-        if up.is_empty() {
-            return Ok(());
+        // The key may have had the page replaced. Its user activation is the
+        // click's too: one popup for the two.
+        lenient(self.read::<Value>(context, PRESS_UNFOCUSED).await)?;
+        if !up.is_empty() {
+            self.type_in(context, context, "keyboard", up).await?;
         }
-        self.type_in(context, context, "keyboard", up).await
+        std::mem::forget(let_go);
+        Ok(())
     }
 
     /// Types in `target`, the tab `context` or a frame of it, with the tab in

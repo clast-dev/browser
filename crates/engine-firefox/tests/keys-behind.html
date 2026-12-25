@@ -18,8 +18,9 @@
     plain.onfocus = () => note('focus');
     prevents.onkeydown = (event) => event.preventDefault();
     leaves.onkeyup = () => leaves.remove();
-    asks.onkeydown = () => alert('Sure?');
+    asks.onclick = () => alert('Sure?');
     opens.onclick = () => note(window.open('about:blank') ? 'opened' : 'refused');
+    opens.onkeyup = opens.onclick;
     const editor = document.querySelector('[contenteditable]');
     editor.oninput = () => note(`"${editor.textContent}"`);
 </script>

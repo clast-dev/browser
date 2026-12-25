@@ -1018,12 +1018,13 @@ async fn a_popup_takes_no_focus_from_a_third_tab() {
 }
 
 /// Controls of `keys-behind.html` with the key to press each with. The last one
-/// opens a popup.
-const CONTROLS: [(&str, &str); 11] = [
+/// opens a popup, and gets no second one when the key comes up.
+const CONTROLS: [(&str, &str); 12] = [
     (r#"button "Plain""#, "Enter"),
     (r#"button "Plain""#, "Space"),
     (r#"button "Plain""#, "Shift+Enter"),
     (r#"button "Plain""#, "Alt+Enter"),
+    (r#"button "Plain""#, "Meta+Enter"),
     (r#"button "Leaves""#, "Enter"),
     (r#"button "Prevents""#, "Enter"),
     (r#"button "Prevents""#, "Space"),
@@ -1032,7 +1033,7 @@ const CONTROLS: [(&str, &str); 11] = [
     (r#"link "Link""#, "Enter"),
     (r#"button "Opens""#, "Enter"),
 ];
-const PRESSED: &str = "plain plain plain plain leaves check link";
+const PRESSED: &str = "plain plain plain plain plain leaves check link";
 
 fn keys_page() -> String {
     let page = "/tests/keys-behind.html";
@@ -1057,7 +1058,7 @@ async fn an_agents_keys_work_in_a_tab_behind_another() {
     let behind = context.open_tab(Some(&keys_page())).await.unwrap();
     let front = context.open_tab(Some(&keys_page())).await.unwrap();
     press_all(&context, &behind, &CONTROLS).await;
-    let pressed = &format!("focus {PRESSED} opens opened");
+    let pressed = &format!("focus {PRESSED} opens opened refused");
     titles(&context, [&behind, &front], [pressed, ""]).await;
     press_all(&context, &front, &[(r#"textbox "Editor""#, "x")]).await;
     titles(&context, [&behind, &front], [pressed, r#""x""#]).await;
@@ -1084,7 +1085,7 @@ async fn an_agents_keys_take_no_focus_from_a_person() {
     send(&context, &typed_in, DriveInput::Text("b".into())).await;
     titles(&context, [&typed_in], [&format!("{before} keydown")]).await;
     press_all(&context, &behind, &[*opens]).await;
-    let pressed = &format!("{PRESSED} opens opened");
+    let pressed = &format!("{PRESSED} opens opened refused");
     titles(&context, [&behind], [pressed]).await;
 
     // An agent acts in the person's tab again: they handed it back.
@@ -1120,22 +1121,41 @@ async fn an_agents_key_and_a_persons_click_cross() {
     }
 }
 
-/// A dialog that the key opens leaves no more than the answer to do: the control
-/// is pressed by the next key, once.
+/// A dialog that the key opens leaves no key down, in front or behind a person's
+/// tab, and the next key presses its control once.
 #[tokio::test]
 async fn an_agents_key_that_opens_a_dialog_is_over_with_it() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
-    let behind = context.open_tab(Some(&keys_page())).await.unwrap();
+    let tab = context.open_tab(Some(&keys_page())).await.unwrap();
     let persons = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let text = context.snapshot(&tab).await.unwrap().text;
+    let asks = ref_of(&text, r#"button "Asks""#);
+    for (key, pressed) in [
+        ("Shift+Enter", "asks \"x\" focus plain"),
+        (
+            "Shift+Space",
+            "asks \"x\" focus plain asks \"xx\" focus plain",
+        ),
+    ] {
+        let cut = context
+            .press(&tab, Some(&asks), &key.parse().unwrap())
+            .await;
+        let opened = matches!(cut, Err(EngineError::DialogOpened(_)));
+        assert!(opened, "{key}: {cut:?}");
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        press_all(&context, &tab, &[(r#"textbox "Editor""#, "x")]).await;
+        press_all(&context, &tab, &CONTROLS[..1]).await;
+        titles(&context, [&tab], [pressed]).await;
+    }
     send(&context, &persons, CLICK).await;
-    let text = context.snapshot(&behind).await.unwrap().text;
-    let (asks, enter) = (ref_of(&text, r#"button "Asks""#), "Enter".parse().unwrap());
-    let cut = context.press(&behind, Some(&asks), &enter).await;
+    let shift = "Shift+Enter".parse().unwrap();
+    let cut = context.press(&tab, Some(&asks), &shift).await;
     assert!(matches!(cut, Err(EngineError::DialogOpened(_))), "{cut:?}");
-    context.answer_dialog(&behind, true, None).await.unwrap();
-    press_all(&context, &behind, &CONTROLS[..1]).await;
-    titles(&context, [&behind, &persons], ["plain", "true"]).await;
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    press_all(&context, &tab, &[(r#"textbox "Editor""#, "x")]).await;
+    let all = "asks \"x\" focus plain asks \"xx\" focus plain asks \"xxx\"";
+    titles(&context, [&tab, &persons], [all, "true"]).await;
 }
 
 /// The rest of a click that a dialog cut short waits for the answer, and lands

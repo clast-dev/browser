@@ -1020,6 +1020,7 @@ impl FirefoxContext {
         }
     }
 
+    /// Lets go of what an agent's keys left down in the tab.
     async fn release_keys_of(&self, context: &str) -> Result<()> {
         let params = json!({ "context": context });
         self.call("input.releaseActions", params, CALL).await?;
