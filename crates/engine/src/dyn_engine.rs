@@ -248,6 +248,10 @@ macro_rules! context_methods {
         tab: &$a TabId,
         root: Option<&$a str>
     ) -> Result<PageSnapshot>;
+    fn snapshot_and_short(
+        tab: &$a TabId,
+        root: Option<&$a str>
+    ) -> Result<(PageSnapshot, Vec<String>)>;
     fn click(tab: &$a TabId, r: &$a str) -> Result<()>;
     fn type_text(tab: &$a TabId, r: &$a str, text: &$a str) -> Result<()>;
     fn press(tab: &$a TabId, r: Option<&$a str>, key: &$a Chord) -> Result<()>;

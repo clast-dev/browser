@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::DynEngine;
 use clast_browser_engine_fake::{FAKE_BLOCKING_URL, FakeEngine};
-use clast_browser_sdk::{Client, ErrorCode, Event, Step, Subscription, Tab};
+use clast_browser_sdk::{Client, ErrorCode, Event, Op, ReceiptState, Step, Subscription, Tab};
 use clast_browser_service::Service;
 use serde_json::json;
 
@@ -82,6 +82,18 @@ async fn lease_event(events: &mut Subscription) -> Event {
 fn under_control<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) {
     let err = result.expect_err("a mutation ran on a taken-over tab");
     assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
+}
+
+/// Waits until the service runs the change sent with `action`.
+async fn until_running(client: &mut Client, action: &str) {
+    let running = async {
+        while client.automation().receipt(action).await.unwrap().state != ReceiptState::Running {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap_or_else(|_| panic!("{action} never ran"));
 }
 
 #[tokio::test]
@@ -332,6 +344,111 @@ async fn a_change_that_has_not_started_is_refused_after_a_takeover() {
             "{change}"
         );
     }
+}
+
+/// #772: an agent's change that waits while a person takes the tab and hands
+/// it back does not start: it would end what the person left there.
+#[tokio::test]
+async fn a_change_that_waits_through_a_takeover_does_not_start_after_the_hand_back() {
+    let mut shared = shared().await;
+    let mut person = shared.person;
+    for change in ["navigate", "stop", "reload", "close"] {
+        let mut agent = Client::connect(&shared.socket, &shared.token)
+            .await
+            .unwrap();
+        let url = Some("http://fixture.test/slowstart");
+        let tab = agent.open_tab(url).await.unwrap();
+        let before = person.tab_info(&tab).await.unwrap();
+        let changed = tab.clone();
+        agent.set_action(change);
+        let call = tokio::spawn(async move {
+            let refused = match change {
+                "navigate" => agent.navigate(&changed, "http://fixture.test/b").await,
+                "stop" => agent.stop(&changed).await,
+                "reload" => agent.reload(&changed).await,
+                _ => agent.close_tab(&changed).await,
+            };
+            under_control(refused);
+            agent
+        });
+        until_running(&mut shared.agent, change).await;
+        person.browser().take_over(&tab).await.unwrap();
+        person.browser().hand_back(&tab).await.unwrap();
+        assert!(
+            !call.is_finished(),
+            "{change} was over before the hand-back"
+        );
+
+        let mut agent = call.await.unwrap();
+        let after = person.tab_info(&tab).await.unwrap();
+        assert_eq!(
+            (after.url, after.revision),
+            (before.url, before.revision),
+            "{change}"
+        );
+        // A call made after the hand-back runs.
+        agent.navigate(&tab, "http://fixture.test/b").await.unwrap();
+    }
+}
+
+/// #772: also one that waits behind another call of its connection, whether
+/// it came before the takeover or during it.
+#[tokio::test]
+async fn a_change_queued_during_a_takeover_does_not_start_after_the_hand_back() {
+    let mut shared = shared().await;
+    let url = Some("http://fixture.test/slowstart");
+    let tab = shared.agent.open_tab(url).await.unwrap();
+    let agent = Client::connect_negotiated(&shared.socket, &shared.token)
+        .await
+        .unwrap();
+    let agent = agent.multiplex().expect("the service supports v4");
+    let navigate = |action: &str| {
+        let op = Op::Navigate {
+            tab: tab.0.clone(),
+            url: "http://fixture.test/b".into(),
+        };
+        agent.request_with_action(op, Some(action.to_owned()))
+    };
+    let person = async {
+        // Read after the two navigations.
+        agent.request(Op::ListTabs).await.unwrap().result.unwrap();
+        until_running(&mut shared.agent, "first").await;
+        shared.person.browser().take_over(&tab).await.unwrap();
+        let hand_back = async {
+            // Read after the late navigation.
+            agent.request(Op::ListTabs).await.unwrap().result.unwrap();
+            shared.person.browser().hand_back(&tab).await.unwrap();
+            let queued = shared.agent.automation().receipt("queued").await.unwrap();
+            assert_eq!(queued.state, ReceiptState::NotFound, "it started already");
+        };
+        tokio::join!(navigate("late"), hand_back).0
+    };
+    let calls = tokio::join!(navigate("first"), navigate("queued"), person);
+    for refused in [calls.0, calls.1, calls.2] {
+        under_control(refused.unwrap().result);
+    }
+    assert_eq!(Some(&*shared.person.tab_info(&tab).await.unwrap().url), url);
+}
+
+/// #772: the person's own changes run while they hold the tab and after.
+#[tokio::test]
+async fn a_person_changes_the_tab_during_and_after_their_own_takeover() {
+    let Shared {
+        mut person,
+        mut agent,
+        ..
+    } = shared().await;
+    let url = "http://fixture.test/slowstart";
+    let tab = agent.open_tab(Some(url)).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
+    person.navigate(&tab, url).await.unwrap();
+    person.stop(&tab).await.unwrap();
+    person.browser().hand_back(&tab).await.unwrap();
+    person.stop(&tab).await.unwrap();
+    person
+        .navigate(&tab, "http://fixture.test/b")
+        .await
+        .unwrap();
 }
 
 /// #501: a load that is under way does not hold up a takeover.

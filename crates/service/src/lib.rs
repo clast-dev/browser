@@ -14,7 +14,7 @@
 //! of a workspace's earlier browsers stay retired.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -2822,7 +2822,7 @@ impl Service {
     ) -> std::io::Result<()> {
         let mut clip_session: Option<ClipSession> = None;
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
-            let (id, op, action) = match msg {
+            let (id, mut op, action) = match msg {
                 Ok(ClientMessage::Request { id, op, action }) => (id, op, action),
                 Ok(
                     ClientMessage::Hello { .. }
@@ -3032,15 +3032,18 @@ impl Service {
                     .await;
             }
             let io = (&mut reader, &mut ahead, &mut write);
+            let arrived = arrival(grant, conn, &mut op);
             let Some((response, unheard)) = self
-                .respond(grant, conn, &agent, (id, op, action), Some(io))
+                .respond(grant, conn, &agent, (id, op, action), arrived, Some(io))
                 .await?
             else {
                 return Ok(());
             };
-            send(&mut write, &response).await?;
             if let Some(unheard) = unheard {
+                local::write_taken(&mut write, &json_line(&response)?).await?;
                 unheard.disarm();
+            } else {
+                send(&mut write, &response).await?;
             }
         }
         Ok(())
@@ -3054,6 +3057,7 @@ impl Service {
         conn: u64,
         agent: &Option<JournalAgent>,
         (id, mut op, action): (u64, Op, Option<String>),
+        arrived: Option<Result<lease::Mark, ErrorBody>>,
         v3_io: Option<(&mut BufReader<ReadHalf>, &mut Vec<u8>, &mut WriteHalf)>,
     ) -> std::io::Result<Option<(ServerMessage, Option<Unstarted>)>> {
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
@@ -3169,6 +3173,7 @@ impl Service {
         let dispatched = Dispatch {
             action: receipt.as_ref().ok().and(sent_as),
             describe: audit.is_some(),
+            arrived,
             ..Dispatch::default()
         };
         let (mut result, notice, pending) = match receipt {
@@ -3240,7 +3245,10 @@ impl Service {
             if let Some(origin) = lock(&dispatched.frame).take() {
                 audit.in_frame(origin);
             }
-            audit.hide(std::mem::take(&mut lock(&dispatched.passwords)));
+            audit.hide(
+                std::mem::take(&mut lock(&dispatched.passwords)),
+                std::mem::take(&mut lock(&dispatched.short)),
+            );
             audit.hide_checks(&lock(&dispatched.revealed));
             if let Some(event) = audit.finish(&w.events.journal, &result, retained) {
                 self.journal.append(event).await;
@@ -4201,6 +4209,7 @@ impl Service {
             && caps.contains(&Capability::Dialogs);
         let closes = matches!(op, Op::CloseTab { .. });
         let mut person_closes = None;
+        let mut mark = None;
         let input = holds::is_input(&op);
         let runs_steps = matches!(op, Op::Workflow { .. } | Op::RunSaved { .. });
         let presses = matches!(op, Op::Click { .. } | Op::Pointer { .. });
@@ -4221,17 +4230,23 @@ impl Service {
                     {
                         return (Err(error(EngineError::UnknownTab(client))), restarted);
                     }
-                    if mutates && let Err(e) = ws.leases.check(conn, &client) {
-                        // A tab that closed by itself, or while it was
-                        // being taken, leaves its lease behind.
-                        // `list_tabs` drops targets that are gone, as
-                        // `tab_info` does not for a page that closed itself.
-                        let open = context.list_tabs().await;
-                        let gone = open.is_ok_and(|tabs| tabs.iter().all(|(t, _)| t.0 != id));
-                        if !gone {
-                            return (Err(e), restarted);
+                    if mutates {
+                        let now = || Ok(ws.leases.mark(&client));
+                        let arrived = dispatched.arrived.clone().unwrap_or_else(now);
+                        let since = |mark| ws.leases.check_since(conn, &client, mark);
+                        if let Err(e) = arrived.clone().and_then(since) {
+                            // A tab that closed by itself, or while it was
+                            // being taken, leaves its lease behind.
+                            // `list_tabs` drops targets that are gone, as
+                            // `tab_info` does not for a page that closed itself.
+                            let open = context.list_tabs().await;
+                            let gone = open.is_ok_and(|tabs| tabs.iter().all(|(t, _)| t.0 != id));
+                            if !gone {
+                                return (Err(e), restarted);
+                            }
+                            ws.leases.remove(&client);
                         }
-                        ws.leases.remove(&client);
+                        mark = arrived.or_else(|_| now()).ok();
                     }
                     if input && let Err(e) = ws.check_input(conn, &client) {
                         return (Err(e), restarted);
@@ -4343,14 +4358,16 @@ impl Service {
             // The person can take the tab after the check above.
             let changes = tab_of(&mut op)
                 .filter(|_| mutates)
-                .map(|tab| client_tab(tab.clone(), epoch));
+                .map(|tab| client_tab(tab.clone(), epoch))
+                .zip(mark);
             let executing = self.executing(ws, &context, epoch, conn, access, op, dispatched);
             let result = match changes {
-                Some(tab) => {
+                Some((tab, mark)) => {
                     let (entry, refused) = (ws.clone(), Arc::new(AtomicBool::new(false)));
                     let refuses = refused.clone();
                     let check = move || {
-                        let checked = entry.leases.check(conn, &tab).map_err(taken);
+                        let checked = entry.leases.check_since(conn, &tab, mark);
+                        let checked = checked.map_err(taken);
                         refuses.store(checked.is_err(), Ordering::Relaxed);
                         checked
                     };
@@ -4574,7 +4591,12 @@ impl Service {
     /// dialog is a reply.
     async fn failed(&self, shown: Option<&Shown<'_>>, failure: Failure) -> ErrorBody {
         let dialog = match failure {
-            Failure::Error(e) | Failure::Moved(e) => return e,
+            Failure::Error(e) | Failure::Moved(e) => {
+                return match shown {
+                    Some(shown) => shown.error(e).await,
+                    None => e,
+                };
+            }
             // A workflow step that opened one failed there, and says why.
             Failure::Refused(dialog) | Failure::Opened(dialog) => dialog,
         };
@@ -4711,12 +4733,18 @@ impl Service {
             Ok(())
         };
         let tab = TabId(tab);
-        let snapshot = |snap: &clast_browser_engine::PageSnapshot| {
+        let snapshot = |snap: &clast_browser_engine::PageSnapshot, short: &[String]| {
             if self.journal.recording() {
-                entry.events.journal.snapshot(&client, snap, false);
+                entry.events.journal.snapshot(&client, snap, short, false);
+                let mut reads = lock(&dispatched.short);
+                // More hide the event whole.
+                if reads.len() <= secrets::MAX_READS {
+                    reads.insert(short.into());
+                }
             }
         };
         let revealed = |text: &str| lock(&dispatched.revealed).push(text.to_owned());
+        let hides = Self::hides_passwords(entry, access);
         let running = Box::pin(workflow::run_planned(
             ws.as_ref(),
             &caps,
@@ -4727,6 +4755,7 @@ impl Service {
             items,
             &secrets,
             entry.events.tab_secrets.typed(&client),
+            hides,
             &snapshot,
             observe_selectors,
             entry.show_revealed_passwords.then_some(&revealed),
@@ -4742,7 +4771,6 @@ impl Service {
         if !ran.selectors.is_empty() {
             lock(&entry.events.brief).workflow(&client, ran.selectors);
         }
-        let hides = Self::hides_passwords(entry, access);
         let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
         let failed = match ran.failed {
             Some((step, failure)) => Some(FailedStep {
@@ -5088,10 +5116,12 @@ impl Service {
                     Some(_) => ws.typed_passwords(&tab).await.map_err(fail)?,
                     None => Vec::new(),
                 };
-                let snap = match (entry.show_revealed_passwords, root.as_deref()) {
-                    (true, root) => ws.snapshot_with_revealed_passwords(&tab, root).await,
-                    (false, Some(r)) => ws.snapshot_root(&tab, r).await,
-                    (false, None) => ws.snapshot(&tab).await,
+                let root = root.as_deref();
+                let (snap, short) = if entry.show_revealed_passwords {
+                    let shown = ws.snapshot_with_revealed_passwords(&tab, root).await;
+                    shown.map(|snap| (snap, Vec::new()))
+                } else {
+                    ws.snapshot_and_short(&tab, root).await
                 }
                 .map_err(fail)?;
                 // Revealed values belong only in the explicit test reply.
@@ -5100,7 +5130,7 @@ impl Service {
                     entry
                         .events
                         .journal
-                        .snapshot(&client, &snap, root.is_some());
+                        .snapshot(&client, &snap, &short, root.is_some());
                 }
                 let scoped = scope::apply(&snap.text, &scope);
                 let omitted = scoped.omitted;
@@ -6663,13 +6693,14 @@ impl Service {
         // A hung page must not hold the reply for two more call deadlines.
         let deadline = tokio::time::Instant::now() + CAPTURE_TIME;
         if caps.contains(&Capability::Snapshot)
-            && let Ok(Ok(snap)) = tokio::time::timeout_at(deadline, ws.snapshot(tab)).await
+            && let read = tokio::time::timeout_at(deadline, ws.snapshot_and_short(tab, None))
+            && let Ok(Ok((snap, short))) = read.await
             // Not kept without them: its address could show one.
             && let Ok(passwords) = ws.typed_passwords(tab).await
         {
             if self.journal.recording() {
                 let client = client_tab(tab.0.clone(), epoch);
-                entry.events.journal.snapshot(&client, &snap, false);
+                entry.events.journal.snapshot(&client, &snap, &short, false);
             }
             let mut url = snap.url;
             secrets::hide_address(&passwords, redactor.as_deref(), &mut url);
@@ -6683,7 +6714,8 @@ impl Service {
             });
             // Redacting a large snapshot takes a while: off the runtime's
             // threads and within the deadline, or the snapshot is not kept.
-            let reply = match redactor.as_ref().and_then(|r| r.over(&passwords)) {
+            let over = |r: &Arc<secrets::Redactor>| r.over(&passwords, [&short[..]]);
+            let reply = match redactor.as_ref().and_then(over) {
                 None => Some(reply),
                 Some(r) => {
                     let redacting = tokio::task::spawn_blocking(move || {
@@ -9341,10 +9373,14 @@ fn take_line(buf: &mut Vec<u8>, scanned: &mut usize) -> Option<Vec<u8>> {
     Some(std::mem::replace(buf, rest))
 }
 
-async fn send(write: &mut WriteHalf, msg: &ServerMessage) -> std::io::Result<()> {
+fn json_line(msg: &ServerMessage) -> std::io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    write.write_all(&line).await
+    Ok(line)
+}
+
+async fn send(write: &mut WriteHalf, msg: &ServerMessage) -> std::io::Result<()> {
+    write.write_all(&json_line(msg)?).await
 }
 
 /// Frames a second of a watch when `view.watch_fps` cannot be read.
@@ -10108,6 +10144,17 @@ impl<'a> Shown<'a> {
         }
     }
 
+    /// The error `e` of a call on the tab.
+    async fn error(&self, e: ErrorBody) -> ErrorBody {
+        if !self.hides {
+            return e;
+        }
+        // First: a close of the tab takes them with it.
+        let typed = self.entry.events.tab_secrets.typed(&self.client);
+        let passwords = self.ws.typed_passwords(&self.tab).await;
+        hidden_error(e, passwords, typed.as_deref())
+    }
+
     /// An address of the tab, with the one [`Op::TabInfo`] would answer.
     async fn address(&self, url: &str) -> (String, String) {
         let mut shown = url.to_owned();
@@ -10122,6 +10169,36 @@ impl<'a> Shown<'a> {
         }
         (url.to_owned(), shown)
     }
+}
+
+/// The error `e` of a call on a tab, which can name an address or an element of
+/// the page, without the values of `known` and what the tab's password fields
+/// held. When that is not known, why is all the error says next to its code.
+pub(crate) fn hidden_error(
+    mut e: ErrorBody,
+    passwords: clast_browser_engine::Result<Vec<String>>,
+    known: Option<&secrets::Redactor>,
+) -> ErrorBody {
+    // The service's and the browser's own words.
+    if matches!(
+        e.code,
+        ErrorCode::UnknownTab
+            | ErrorCode::TabClosed
+            | ErrorCode::BrowserCrashed
+            | ErrorCode::PageCrashed
+            | ErrorCode::HostUnavailable
+            | ErrorCode::UnderHumanControl
+            | ErrorCode::StaleRef
+            | ErrorCode::UnknownRef
+    ) {
+        return e;
+    }
+    match passwords {
+        Ok(passwords) => secrets::hide_error(&passwords, known, &mut e),
+        Err(EngineError::UnknownTab(_)) => e.message = "the tab closed during the call".into(),
+        Err(gone) => e.message = error(gone).message,
+    }
+    e
 }
 
 /// Hides in a reply what the password fields of its tab, `shown`, held. Each
@@ -10800,11 +10877,17 @@ pub(crate) struct Dispatch {
     /// Set by the caller of a journaled change: read its target's label,
     /// text and test id just before the change runs (#967).
     describe: bool,
+    /// What [`arrival`] found: a takeover then or later refuses a change that
+    /// has not started, also once it ended.
+    arrived: Option<Result<lease::Mark, ErrorBody>>,
     described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
     /// The origin of the frame document the target is in, if it is in one.
     frame: std::sync::Mutex<Option<String>>,
     /// What the password fields of the journaled change's tab held.
     passwords: std::sync::Mutex<Vec<String>>,
+    /// The short passwords the engine hid in the snapshots a journaled workflow
+    /// checked, once for each time it hid others.
+    short: std::sync::Mutex<BTreeSet<Arc<[String]>>>,
     /// The texts a workflow checked for that only a snapshot with revealed
     /// passwords shows.
     revealed: std::sync::Mutex<Vec<String>>,
@@ -10848,6 +10931,20 @@ async fn certificate_hosts(
     let changed = ws.change_certificate_hosts(change).await.map_err(fail)?;
     let hosts = changed.map_err(|why| err(ErrorCode::BadRequest, &why))?;
     Ok(Reply::CertificateHosts(hosts))
+}
+
+/// The takeovers so far of the tab `op` names, for a call of `conn` that
+/// arrives, or its refusal if another connection holds the tab: a call that
+/// then queues must not start once the tab is handed back.
+fn arrival<C>(grant: &Grant<C>, conn: u64, op: &mut Op) -> Option<Result<lease::Mark, ErrorBody>> {
+    match (grant, tab_of(op)) {
+        (Grant::Workspace(w, _), Some(tab)) => {
+            let tab = canonical_tab(tab);
+            let mark = w.leases.mark(&tab);
+            Some(w.leases.check(conn, &tab).map(|()| mark))
+        }
+        _ => None,
+    }
 }
 
 /// The tab an operation names.

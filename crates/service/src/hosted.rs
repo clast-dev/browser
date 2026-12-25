@@ -93,6 +93,7 @@ impl<C: Context> Context for Ctx<C> {
         snapshot(tab: &TabId) -> PageSnapshot;
         snapshot_root(tab: &TabId, r: &str) -> PageSnapshot;
         snapshot_with_revealed_passwords(tab: &TabId, root: Option<&str>) -> PageSnapshot;
+        snapshot_and_short(tab: &TabId, root: Option<&str>) -> (PageSnapshot, Vec<String>);
         click(tab: &TabId, r: &str) -> ();
         type_text(tab: &TabId, r: &str, text: &str) -> ();
         press(tab: &TabId, r: Option<&str>, key: &Chord) -> ();
