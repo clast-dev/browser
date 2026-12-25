@@ -3076,7 +3076,14 @@ impl Service {
                 arrived => arrived,
             };
             let Some((response, unheard)) = self
-                .respond(grant, conn, &agent, (id, op, action), arrived, Some(io))
+                .respond(
+                    grant,
+                    conn,
+                    &agent,
+                    (id, op, action),
+                    (Instant::now(), arrived),
+                    Some(io),
+                )
                 .await?
             else {
                 return Ok(());
@@ -3099,7 +3106,7 @@ impl Service {
         conn: u64,
         agent: &Option<JournalAgent>,
         (id, mut op, action): (u64, Op, Option<String>),
-        arrived: Option<Result<lease::Mark, ErrorBody>>,
+        (came, arrived): (Instant, Option<Result<lease::Mark, ErrorBody>>),
         v3_io: Option<(&mut BufReader<ReadHalf>, &mut Vec<u8>, &mut WriteHalf)>,
     ) -> std::io::Result<Option<(ServerMessage, Option<Unstarted>)>> {
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
@@ -3215,6 +3222,7 @@ impl Service {
         let dispatched = Dispatch {
             action: receipt.as_ref().ok().and(sent_as),
             describe: audit.is_some(),
+            came: Some(came),
             arrived,
             ..Dispatch::default()
         };
@@ -5968,7 +5976,11 @@ impl Service {
             }
             Op::Drive {
                 tab, input, popups, ..
-            } => Box::pin(self.drive(entry, ws, epoch, conn, tab, &input, popups, access)).await,
+            } => {
+                let asked = dispatched.came.unwrap_or_else(Instant::now);
+                Box::pin(self.drive(entry, ws, epoch, conn, tab, &input, popups, access, asked))
+                    .await
+            }
             Op::WatchedDialog { tab, answer, .. } => {
                 let driven = Driven {
                     session: entry.id.clone(),
@@ -6235,7 +6247,8 @@ impl Service {
     /// [`Op::Drive`]: takes the tab for `conn` unless it drives it already,
     /// handing the machine's earlier drive back first, then sends `input`
     /// once, after any call running in the tab. With `popups`, the engine
-    /// keeps the popups `input` would open closed and answers them.
+    /// keeps the popups `input` would open closed and answers them. `asked` is
+    /// when the input came.
     #[allow(clippy::too_many_arguments)]
     async fn drive(
         &self,
@@ -6247,6 +6260,7 @@ impl Service {
         input: &DriveInput,
         popups: bool,
         access: &Access,
+        asked: Instant,
     ) -> Result<Reply, Failure> {
         use clast_browser_engine::DriveInput as D;
 
@@ -6260,7 +6274,6 @@ impl Service {
         // Held until the input is in: the tab is not handed back between the
         // check that this connection drives it and the dispatch.
         let state = self.driven_tab(entry, &client);
-        let asked = Instant::now();
         let _input = state.input.lock().await;
         self.check_other_driver(conn, access).await?;
         let held = entry.leases.holder(&client) == Some(conn);
@@ -11072,6 +11085,9 @@ pub(crate) struct Dispatch {
     /// Set by the caller of a journaled change: read its target's label,
     /// text and test id just before the change runs (#967).
     describe: bool,
+    /// When the call came, before it waited for the ones ahead of it on its
+    /// connection.
+    came: Option<Instant>,
     /// What [`arrival`] found: a takeover then or later refuses a change that
     /// has not started, and stops a workflow, also once it ended.
     arrived: Option<Result<lease::Mark, ErrorBody>>,
