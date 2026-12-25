@@ -1341,6 +1341,37 @@ async fn a_popup_has_full_size_and_leaves_the_focus_to_its_opener() {
     titles(&context, [&opener], ["2 true 1366"]).await;
 }
 
+/// #883: Firefox gives a popup the size its page asked for only some time after
+/// it told of the popup, which a host sizes at once.
+#[tokio::test]
+async fn a_popup_sized_at_once_keeps_the_full_size() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='popups[1]?.resizeTo(800, 600); popups.push(open(``, ``, `width=350,height=250`))'>\
+        Open</button><script>const popups = [];\
+        const size = w => `${w.innerWidth} ${w.outerHeight}`;\
+        setInterval(() => document.title = `${document.hasFocus()} ${popups.map(size)}`)</script>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    let host = async {
+        loop {
+            context.changed().await;
+            context.tab_ids();
+        }
+    };
+    let clicks = async {
+        for _ in 0..3 {
+            context.click(&opener, &button).await.unwrap();
+            // Longer than Firefox takes to apply the size the page asked for.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // The third click resized the second popup, which stays as it is.
+        titles(&context, [&opener], ["true 1366 768,800 600,1366 768"]).await;
+    };
+    tokio::select! { () = host => {}, () = clicks => {} }
+}
+
 /// A popup that an agent's click opens leaves the focus where it was: in the
 /// tab a person types in.
 #[tokio::test]
@@ -1362,6 +1393,100 @@ async fn a_popup_takes_no_focus_from_a_third_tab() {
     // An input waits until the popup's window is settled.
     send(&context, &typed_in, DriveInput::Text("a".into())).await;
     titles(&context, [&typed_in], ["true"]).await;
+}
+
+/// Also one that opened with the full size, once Firefox had its time to size it.
+#[tokio::test]
+async fn a_popup_keeps_the_size_its_page_gives_it_later() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='popups[0]?.resizeTo(800, 600); popups.push(window.open(``))'>\
+        Open</button><script>const popups = [];\
+        setInterval(() => document.title = popups.map(w => `${w.innerWidth} ${w.outerHeight}`))\
+        </script>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    let wheel = || DriveInput::Wheel(AT, [0.0, 40.0]);
+    context.click(&opener, &button).await.unwrap();
+    titles(&context, [&opener], ["1366 768"]).await;
+    // An input waits until the popup is settled.
+    send(&context, &opener, wheel()).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    context.click(&opener, &button).await.unwrap();
+    send(&context, &opener, wheel()).await;
+    titles(&context, [&opener], ["800 600,1366 768"]).await;
+}
+
+/// Firefox sizes the first of several popups only once the last has loaded.
+#[tokio::test]
+async fn popups_of_three_tabs_at_once_all_get_the_full_size() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='popups.push(open(``, ``, `width=350,height=250`))'>\
+        Open</button><script>const popups = [];\
+        setInterval(() => document.title = popups.map(w => `${w.innerWidth} ${w.outerHeight}`))\
+        </script>";
+    let mut openers = Vec::new();
+    for _ in 0..3 {
+        let tab = context.open_tab(Some(page)).await.unwrap();
+        let button = context.snapshot(&tab).await.unwrap().text;
+        openers.push((ref_of(&button, "button"), tab));
+    }
+    let host = async {
+        loop {
+            context.changed().await;
+            context.tab_ids();
+        }
+    };
+    let clicks = async {
+        for _ in 0..4 {
+            let clicks = openers
+                .iter()
+                .map(|(button, tab)| context.click(tab, button));
+            for clicked in futures_util::future::join_all(clicks).await {
+                clicked.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        let full = "1366 768,1366 768,1366 768,1366 768";
+        let openers = [&openers[0].1, &openers[1].1, &openers[2].1];
+        titles(&context, openers, [full; 3]).await;
+    };
+    tokio::select! { () = host => {}, () = clicks => {} }
+}
+
+/// A tab that opens while a popup is settled comes to the front all the same.
+#[tokio::test]
+async fn a_tab_opened_beside_a_popup_gets_the_focus() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page =
+        "data:text/html,<button onclick='open(``, ``, `width=350,height=250`)'>Open</button>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    for wait in [0, 20, 40, 60, 80, 100] {
+        let host = async {
+            loop {
+                context.changed().await;
+                context.tab_ids();
+            }
+        };
+        let both = async {
+            let new = async {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                context.open_tab(Some(FOCUS_PAGE)).await.unwrap()
+            };
+            let (clicked, new) = tokio::join!(context.click(&opener, &button), new);
+            clicked.unwrap();
+            // Longer than it takes to settle the popup.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            println!("opened {wait} ms after the click");
+            titles(&context, [&new], ["true"]).await;
+        };
+        tokio::select! { () = host => {}, () = both => {} }
+    }
 }
 
 /// The tab an agent opens takes neither the focus nor a drag from the one a
