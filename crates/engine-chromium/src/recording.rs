@@ -202,6 +202,8 @@ impl Shared {
                     "the element crop exceeds 2048 pixels per side or 2,073,600 pixels in area".into(),
                 ));
             }
+            tab.captured
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             let shot = self
                 .call(
                     tab,

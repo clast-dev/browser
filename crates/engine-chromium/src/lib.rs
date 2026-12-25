@@ -62,7 +62,7 @@ use clast_browser_engine::{
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 pub use download::{
     CHROME_VERSION, HeldChrome, UpdateOutcome, default_cache_dir, ensure_chrome, hold_chrome,
@@ -1258,6 +1258,9 @@ struct Tab {
     /// Held until the browser has answered a screenshot, so no other one, no
     /// press and no density change starts while one is still being taken.
     capture: Arc<Mutex<()>>,
+    /// A screenshot was taken since the last input to a point
+    /// ([`Shared::aim`]).
+    captured: AtomicBool,
     /// Where overlay layers were last drawn.
     drawn: Mutex<Option<overlay::Drawn>>,
     /// Where note markers are drawn. Held by a capture that hides them and by
@@ -1312,6 +1315,11 @@ struct Clips {
 }
 
 impl Tab {
+    fn is_scaled(&self) -> bool {
+        let scaled = self.scaled.lock().unwrap_or_else(|e| e.into_inner());
+        scaled.is_some()
+    }
+
     /// Waits until the view shows the page as it was before its [`Clips`]. The
     /// caller holds the capture lock, so that no other opens.
     async fn leave_clips(&self, cdp: &Cdp) {
@@ -1328,6 +1336,7 @@ impl Tab {
         } else {
             let revision = self.revision.get();
             let picture = json!({ "format": "jpeg", "quality": 1 });
+            self.captured.store(true, Ordering::Relaxed);
             let shot = cdp.call(Some(&self.session), "Page.captureScreenshot", picture);
             unless_left(|| self.revision.get() != revision, shot).await;
         }
@@ -3071,6 +3080,7 @@ impl Shared {
             resized: Default::default(),
             clips: Default::default(),
             pressed: AtomicBool::default(),
+            captured: AtomicBool::default(),
             capture: Arc::default(),
             drawn: Mutex::default(),
             notes_drawn: Mutex::default(),
@@ -3626,6 +3636,39 @@ impl Shared {
                 Ok(())
             }
             released => released.map(drop),
+        }
+    }
+
+    /// Keeps screenshots of the tab away while input goes to a point in it.
+    /// For one at another density or with a clip, Chromium draws the page
+    /// larger or moved, and takes the point for one on that: at density 2 a
+    /// click landed at half its coordinates (#850). `None` under a dialog,
+    /// which refuses the input too.
+    async fn aim<'a>(&self, tab: &'a Tab) -> Option<MutexGuard<'a, ()>> {
+        let free = self.unless_dialog(tab, async { Ok(tab.capture.lock().await) });
+        let free = free.await.ok()?;
+        // Chromium answers before the page is drawn as it was, and a dialog
+        // cuts the wait for the answer short.
+        if tab.captured.load(Ordering::Relaxed) {
+            let mut clips = tab.clips.subscribe();
+            let restored = async {
+                let _ = clips.wait_for(|clips| clips.open == 0).await;
+                self.until_frame(tab, "requestAnimationFrame(done)").await
+            };
+            // Else the next input waits again.
+            if let Ok(Ok(_)) = tokio::time::timeout(FRAME_WAIT, restored).await {
+                tab.captured.store(false, Ordering::Relaxed);
+            }
+        }
+        Some(free)
+    }
+
+    /// Lets the page hear of a wheel before the next screenshot at another
+    /// density: Chromium answers one earlier.
+    async fn wheel_lands(&self, tab: &Tab) {
+        if tab.is_scaled() {
+            let frame = self.until_frame(tab, "requestAnimationFrame(done)");
+            let _ = tokio::time::timeout(FRAME_WAIT, frame).await;
         }
     }
 
@@ -4760,14 +4803,20 @@ impl Shared {
         in_page(r, self.element(tab, r).await?)
     }
 
-    /// Lets the page paint what it was told before. One that paints nothing
-    /// gets a quarter of a second.
+    /// Lets the page paint what it was told before.
     async fn paint(&self, tab: &Tab) -> Result<Value> {
+        self.until_frame(
+            tab,
+            "requestAnimationFrame(() => requestAnimationFrame(done))",
+        )
+        .await
+    }
+
+    /// Waits until `script` calls `done` from a frame of the page. One that
+    /// paints nothing gets a quarter of a second.
+    async fn until_frame(&self, tab: &Tab, script: &str) -> Result<Value> {
         let context = self.isolated_world(tab).await?;
-        let painted = "new Promise((done) => {
-            requestAnimationFrame(() => requestAnimationFrame(done));
-            setTimeout(done, 250);
-        })";
+        let painted = format!("new Promise((done) => {{ {script}; setTimeout(done, 250); }})");
         let painted = json!({ "expression": painted, "contextId": context, "awaitPromise": true });
         self.call(tab, "Runtime.evaluate", painted).await
     }
@@ -5709,6 +5758,24 @@ impl ChromiumContext {
             self.hear_stops(&tab, &tab.session).await?;
         }
         tab.mark_input();
+        if matches!(input, DriveInput::Down { .. }) {
+            tab.pressed.store(true, Ordering::Relaxed);
+            // Ends the stream's idle wait.
+            tab.restyled.notify_one();
+        }
+        let _aimed = match input {
+            DriveInput::Click { .. }
+            | DriveInput::RightClick { .. }
+            | DriveInput::Wheel(..)
+            | DriveInput::Down { .. } => self.aim(&tab).await,
+            // A hand back sends these to let go of the button. A screenshot
+            // that takes long must not keep the tab from the agent.
+            DriveInput::Move { .. } | DriveInput::Up { .. } => {
+                let aimed = tokio::time::timeout(RELEASE_WAIT, self.aim(&tab));
+                aimed.await.ok().flatten()
+            }
+            _ => None,
+        };
         let mouse = "Input.dispatchMouseEvent";
         match input {
             DriveInput::Click { at: [x, y], count } => {
@@ -5759,13 +5826,9 @@ impl ChromiumContext {
                 let wheel =
                     json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy });
                 self.call(&tab, mouse, wheel).await?;
+                self.wheel_lands(&tab).await;
             }
             DriveInput::Down { at: [x, y], count } => {
-                tab.pressed.store(true, Ordering::Relaxed);
-                // Input is never held up by a capture for long, and ends
-                // the stream's idle wait.
-                tab.restyled.notify_one();
-                drop(tab.capture.lock().await);
                 // Over the point first, so :hover and enter events precede
                 // the press as a pointer's travel does.
                 self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
@@ -6040,6 +6103,7 @@ impl ChromiumContext {
             let mut capturing: Capturing = capturing;
             let left = || captured.revision.get() != revision;
             let method = "Page.captureScreenshot";
+            captured.captured.store(true, Ordering::Relaxed);
             let cdp = Arc::clone(&engine.cdp);
             let sent = cdp.call_within(Some(&captured.session), method, params, CLIP_ANSWER);
             let mut sent = std::pin::pin!(sent);
@@ -6947,6 +7011,7 @@ impl Context for ChromiumContext {
         let tab = self.tab(tab).await?;
         let _busy = tab.turn().await?;
         let element = self.input_element(&tab, r).await?;
+        let _aimed = self.aim(&tab).await;
         tab.mark_input();
         if element.frame.is_some() {
             return self.click_in_frame(&tab, r, &element).await;
@@ -7005,9 +7070,12 @@ impl Context for ChromiumContext {
         }
         // A watch can read the viewport without taking the busy lock. Do
         // not let that read interleave with an agent's pointer gesture.
-        let _capture = tab.capture.lock().await;
+        let _aimed = self.aim(&tab).await;
         tab.mark_input();
         let pointed = self.point(&tab, r, pointer, frame).await;
+        if matches!(pointer, Pointer::Wheel(..)) {
+            self.wheel_lands(&tab).await;
+        }
         // A dialog opened before the release went out, if it is still down.
         if matches!(pointer, Pointer::Up(_)) && matches!(pointed, Err(EngineError::DialogOpened(_)))
         {
@@ -8397,6 +8465,7 @@ async fn stream_frames(
                     // browser answers, even when the stream stops waiting
                     // for it: a press started meanwhile would race it.
                     false => {
+                        live.captured.store(true, Ordering::Relaxed);
                         let (cdp, session) = (cdp.clone(), session.clone());
                         let (done, shot) = tokio::sync::oneshot::channel();
                         let tab = tab.clone();
@@ -8559,6 +8628,13 @@ const CLIP_TURN: Duration = Duration::from_millis(500);
 /// How long a view takes at most to show what its page has painted, where
 /// nothing can tell.
 const PRESSED_CLIP_WAIT: Duration = Duration::from_millis(100);
+
+/// Longest input to a point waits for a frame of a page that hangs. Longer
+/// than [`Shared::until_frame`] gives one that paints nothing.
+const FRAME_WAIT: Duration = Duration::from_millis(400);
+
+/// Longest a release or a move waits for a screenshot.
+const RELEASE_WAIT: Duration = Duration::from_millis(500);
 
 /// Longest the stream drops frames of another size after an override
 /// ended ([`stream_frames`]).
@@ -12053,6 +12129,55 @@ mod tests {
             matches!(click, Err(EngineError::StaleBeforeInput(_))),
             "{click:?}"
         );
+    }
+
+    /// A screenshot can take until Chromium's deadline, also once its caller
+    /// has gone. A hand back lets go of the button and goes on.
+    #[tokio::test]
+    async fn a_release_does_not_wait_out_a_long_screenshot() {
+        let (_chromium, context) = capped_context(1).await;
+        let page = "data:text/html,<script>onmouseup = () => document.title = 'up'</script>";
+        let a = context.open_tab(Some(page)).await.unwrap();
+        let at = [300.0, 300.0];
+        let down = DriveInput::Down { at, count: 1 };
+        context.drive(&a, &down).await.unwrap();
+        let tab = context.tab(&a).await.unwrap();
+        let _shot = tab.capture.lock().await;
+        for input in [
+            DriveInput::Move { at, pressed: true },
+            DriveInput::Up { at, count: 1 },
+        ] {
+            let sent = context.drive(&a, &input);
+            let sent = tokio::time::timeout(Duration::from_secs(5), sent).await;
+            sent.expect("no wait for the screenshot").unwrap();
+        }
+        assert_eq!(context.tab_info(&a).await.unwrap().title, "up");
+    }
+
+    /// Input that ends before the page is drawn as it was leaves the wait to
+    /// the next one.
+    #[tokio::test]
+    async fn an_input_cut_off_after_a_screenshot_leaves_the_wait_to_the_next() {
+        let (_chromium, context) = capped_context(1).await;
+        let a = context
+            .open_tab(Some("data:text/html,<p>page"))
+            .await
+            .unwrap();
+        context.screenshot(&a, &Area::Viewport).await.unwrap();
+        let tab = context.tab(&a).await.unwrap();
+        assert!(tab.captured.load(Ordering::Relaxed));
+        // The page is still as it was drawn for a clip.
+        tab.clips.send_modify(|clips| clips.open += 1);
+        let click = DriveInput::Click {
+            at: [300.0, 300.0],
+            count: 1,
+        };
+        let cut = tokio::time::timeout(Duration::from_millis(100), context.drive(&a, &click));
+        assert!(cut.await.is_err());
+        assert!(tab.captured.load(Ordering::Relaxed));
+        tab.clips.send_modify(|clips| clips.open -= 1);
+        context.drive(&a, &click).await.unwrap();
+        assert!(!tab.captured.load(Ordering::Relaxed));
     }
 
     /// A call that waits for its turn while the tab closes fails like any

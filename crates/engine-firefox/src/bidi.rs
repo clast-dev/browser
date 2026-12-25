@@ -92,6 +92,14 @@ impl Bidi {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// Sends `method`, whose result nobody needs. Works in a drop, also outside
+    /// a runtime.
+    pub(crate) fn tell(&self, method: &str, params: Value) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let command = json!({ "id": id, "method": method, "params": params });
+        let _ = self.out.send(Message::text(command.to_string()));
+    }
+
     /// Sends `method` and waits up to `timeout` for its result.
     pub(crate) async fn call(
         &self,
