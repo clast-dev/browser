@@ -1356,6 +1356,29 @@ async fn a_popup_takes_no_focus_from_a_third_tab() {
     titles(&context, [&typed_in], ["true"]).await;
 }
 
+/// The tab an agent opens takes neither the focus nor a drag from the one a
+/// person is in.
+#[tokio::test]
+async fn an_agents_new_tab_leaves_the_person_in_theirs() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let typed_in = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let new = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    titles(&context, [&typed_in, &new], ["false", "true"]).await;
+    send(&context, &typed_in, CLICK).await;
+    let new = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    titles(&context, [&typed_in, &new], ["true", "false"]).await;
+
+    let held = context.open_tab(Some(&mouse_page())).await.unwrap();
+    send(&context, &held, DriveInput::Down { at: AT, count: 1 }).await;
+    let new = context.open_tab(Some(&mouse_page())).await.unwrap();
+    let at = [90.0, 90.0];
+    send(&context, &held, DriveInput::Move { at, pressed: true }).await;
+    send(&context, &held, DriveInput::Up { at, count: 1 }).await;
+    let dragged = "mousemove mousedown mousemove mouseup click";
+    titles(&context, [&held, &new], [dragged, "none"]).await;
+}
+
 /// Controls of `keys-behind.html` with the key to press each with. The last one
 /// opens a popup, and gets no second one when the key comes up.
 const CONTROLS: [(&str, &str); 16] = [

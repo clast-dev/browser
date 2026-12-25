@@ -1220,7 +1220,7 @@ impl Context for FirefoxContext {
             .map_err(|_| EngineError::Timeout(format!("opening a tab took over {CALL:?}")))?
             .map_err(|e| engine(format!("open a tab: {e}")))??;
         let context = new.context.clone();
-        *lock(&self.mouse.front) = Some(context.clone());
+        self.mouse.opened(&self.bidi, &context).await;
         let tab = {
             let mut opened = lock(&self.opened);
             opened.1 += 1;
