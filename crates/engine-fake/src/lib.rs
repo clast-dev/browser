@@ -651,6 +651,11 @@ impl FakeContext {
         }
     }
 
+    fn logged(&self, line: &str) -> bool {
+        let log = self.log.as_ref();
+        log.is_some_and(|log| lock(log).iter().any(|l| l == line))
+    }
+
     fn with_tab<T>(
         &self,
         tab: &TabId,
@@ -688,10 +693,16 @@ impl FakeContext {
     /// contains `select` answers [`fake_select`] with the next id;
     /// `drive_choose t1 <popup> <index>` and `drive_color t1 <popup>
     /// <value>` log a pick, and a choose of index 2 or beyond is not
-    /// interactable.
+    /// interactable. Input to a tab whose URL contains `hangs` waits until a
+    /// test adds the line `awake` to the log.
     async fn drive_fake(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
         if !self.shows {
             return Err(EngineError::Unsupported(Capability::Drive));
+        }
+        while self.with_page(tab, |page| page.history[page.index].0.contains("hangs"))?
+            && !self.logged("awake")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let (refusals, select, closes) = self.with_page(tab, |page| {
             let url = &page.history[page.index].0;

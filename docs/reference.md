@@ -3045,7 +3045,9 @@ and queued moves and wheel deltas are folded into one so a drag or a trackpad
 fling does not lag behind the hand.
 
 One tab on the machine is driven at a time: a drive of another tab, from
-any connection or session, hands the earlier one back first. While driven,
+any connection or session, hands the earlier one back first. An earlier tab
+whose page hangs does not hold up the new one: its agents get it back once the
+person's last input to it is over. While driven,
 a watch of the tab sends Chromium's frame stream at `view.drive_fps`; after
 the hand-back it returns to `view.watch_fps`. Firefox has no such stream: its
 tab is captured at `view.drive_fps` while it changes, and up to twelve times
