@@ -908,6 +908,7 @@ impl Drop for TargetGuard {
         if let Some(target) = self.target.take() {
             self.cdp
                 .send_and_forget(None, "Target.closeTarget", json!({ "targetId": target }));
+            follow_close(&self.cdp, target);
         }
     }
 }
@@ -921,17 +922,21 @@ const CLOSE_AGAIN: usize = 5;
 /// another document as the close comes can stay, although Chromium answered that
 /// it closes (#868).
 fn follow_close(cdp: &Arc<Cdp>, target: String) {
+    // A guard can be dropped as the runtime ends, and the browser with it.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
     let cdp = Arc::downgrade(cdp);
-    tokio::spawn(async move {
+    runtime.spawn(async move {
         for _ in 0..CLOSE_AGAIN {
             tokio::time::sleep(CLOSED_WITHIN).await;
             let Some(cdp) = cdp.upgrade() else { return };
             let page = json!({ "targetId": target });
-            // It fails for a page that is gone.
-            if (cdp.call(None, "Target.getTargetInfo", page.clone()).await).is_err() {
-                return;
+            match cdp.call(None, "Target.getTargetInfo", page.clone()).await {
+                // The page is gone, or the browser.
+                Err(e) if !e.timed_out => return,
+                _ => drop(cdp.call(None, "Target.closeTarget", page).await),
             }
-            let _ = cdp.call(None, "Target.closeTarget", page).await;
         }
     });
 }
@@ -11860,6 +11865,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         // The page comes at once, and waits for its image for good.
+        let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut images = Vec::new();
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -11869,14 +11875,25 @@ mod tests {
                     images.push(stream);
                     continue;
                 }
+                let _ = asked.send(());
                 let page = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
                             connection: close\r\n\r\n<img src='image'>";
                 let _ = stream.write_all(page.as_bytes()).await;
             }
         });
+        // How long this machine takes from an open to its request. The cuts
+        // go from the start of an open to a while after that.
+        let mut takes = Duration::ZERO;
+        for _ in 0..5 {
+            let started = Instant::now();
+            tokio::select! {
+                _ = asks.recv() => takes = started.elapsed(),
+                opened = context.open_tab(Some(&url)) => panic!("loaded: {opened:?}"),
+            }
+        }
         for round in 0..50 {
             let cuts = (0..4).map(|i| {
-                let cut = Duration::from_millis(20 + round + i * 25);
+                let cut = takes * (round + i * 50) / 100;
                 tokio::time::timeout(cut, context.open_tab(Some(&url)))
             });
             futures_util::future::join_all(cuts).await;
