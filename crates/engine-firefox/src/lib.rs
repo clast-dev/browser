@@ -127,7 +127,7 @@ struct Page {
     /// Held for an agent's keys until they are up again.
     keys: Arc<tokio::sync::Mutex<()>>,
     /// Where the person's button went down, while it is.
-    pressed: Option<[f64; 2]>,
+    pressed: Option<drive::Pressed>,
     /// What the person scrolled that made no whole pixel yet.
     scrolled: [f64; 2],
     /// The browsing contexts armed for the input being sent.
@@ -143,8 +143,9 @@ struct Page {
     opening: Option<Opening>,
     /// The document has not finished loading.
     unfinished: bool,
-    /// The page's clicks are swallowed, as a release outside it needs.
-    swallowing: bool,
+    /// The document whose click is swallowed, as a release outside the page
+    /// needs.
+    swallowing: Option<String>,
     /// The browsing context whose page opened this tab, for a popup.
     opener: Option<String>,
     picking: Option<pick::Picking>,
