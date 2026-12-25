@@ -5,7 +5,9 @@
 use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Context, DriveInput, Engine, EngineError, PageScriptValue, Viewport};
-use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
+use clast_browser_engine_chromium::{
+    Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn launch() -> Chromium {
@@ -476,6 +478,208 @@ async fn a_blank_page_is_shown_at_its_view_size() {
         "{} of 40 missed: {missed:?}",
         missed.len()
     );
+}
+
+/// A striped element that a scrolling part cuts off, and a sign that turns
+/// striped when the page calls `signal`. Stripes make a frame far larger.
+const PART: &str = "data:text/html,<style>*{margin:0}::-webkit-scrollbar{display:none}\
+    .striped{background:repeating-linear-gradient(90deg,red 0 3px,blue 3px 6px)}</style>\
+    <div id=part style='overflow:auto;width:600px;height:400px'>\
+      <div style='box-sizing:border-box;height:3000px;padding-top:1500px'>\
+        <div role=button tabindex=0 class=striped style='width:600px;height:400px'></div>\
+      </div></div>\
+    <div id=sign style='width:150px;height:100px'></div>\
+    <script>const signal = () => { sign.className = 'striped' }</script>";
+
+/// [`PART`] in a stream, and what its frames may show.
+struct Watched {
+    tab: clast_browser_engine::TabId,
+    element: clast_browser_engine::Area,
+    stream: clast_browser_engine::FrameStream,
+    viewport: [f64; 2],
+    scale: f64,
+    /// Size in bytes of a frame of the page as it opened.
+    still: usize,
+}
+
+impl Watched {
+    async fn open(context: &ChromiumContext, scale: f64) -> Self {
+        let tab = context.open_tab(Some(PART)).await.unwrap();
+        let viewport = [700.0, 550.0];
+        context.set_view(&tab, viewport, scale).await.unwrap();
+        let text = context.snapshot(&tab).await.unwrap().text;
+        let r = text.split("[ref=").nth(1).unwrap().split(']').next();
+        let element = clast_browser_engine::Area::Element(r.unwrap().to_owned());
+        let stream = context.frames(&tab).await.unwrap();
+        let mut watched = Self {
+            tab,
+            element,
+            stream,
+            viewport,
+            scale,
+            still: 0,
+        };
+        watched.measure().await;
+        watched
+    }
+
+    /// Takes the page as the next frames show it for `still`.
+    async fn measure(&mut self) {
+        self.still = usize::MAX / 8;
+        let first = tokio::time::timeout(Duration::from_secs(10), self.next()).await;
+        let first = first.expect("a frame in time");
+        self.still = self.last().await.unwrap_or(first);
+    }
+
+    /// Checks the next frame and returns its size.
+    async fn next(&mut self) -> usize {
+        self.stream.changed().await.expect("the stream is open");
+        let frame = self.stream.borrow_and_update().clone().expect("a frame");
+        assert_eq!(frame.css_size, self.viewport);
+        // Chromium's own frames have a pixel per CSS pixel at any density.
+        let pixels = jpeg_size(&frame.jpeg);
+        let whole = [1.0, self.scale].map(|scale| self.viewport.map(|side| side * scale));
+        assert!(whole.contains(&pixels), "{pixels:?}");
+        let size = frame.jpeg.len();
+        assert!(size < self.still * 5, "{size} bytes show the element");
+        size
+    }
+
+    /// The size of the last frame before none came for half a second.
+    async fn last(&mut self) -> Option<usize> {
+        let mut last = None;
+        while let Ok(size) = tokio::time::timeout(Duration::from_millis(500), self.next()).await {
+            last = Some(size);
+        }
+        last
+    }
+
+    /// Waits for a frame with the sign.
+    async fn signalled(&mut self) {
+        let sign = async { while self.next().await < self.still * 3 / 2 {} };
+        let sign = tokio::time::timeout(Duration::from_secs(10), sign).await;
+        sign.expect("a frame shows the sign");
+    }
+
+    /// Waits for a frame with the sign that `signals` brings up, while one
+    /// screenshot of the element follows the other without a pause.
+    async fn signalled_during_shots(
+        &mut self,
+        context: &ChromiumContext,
+        signals: impl Future<Output = ()>,
+    ) {
+        let (tab, element) = (self.tab.clone(), self.element.clone());
+        let mut signals = Some(signals);
+        let shots = async {
+            for round in 0..200 {
+                let shot = context.screenshot(&tab, &element).await;
+                shot.unwrap_or_else(|error| panic!("{round}: {error}"));
+                if round == 3 {
+                    signals.take().expect("one round").await;
+                }
+            }
+        };
+        tokio::select! {
+            () = self.signalled() => {}
+            () = shots => panic!("the screenshots leave the stream no frame"),
+        }
+        self.last().await;
+    }
+}
+
+async fn run(context: &impl Context, tab: &clast_browser_engine::TabId, script: &str) {
+    let ran = context.run_page_script(tab, script, Duration::from_secs(5));
+    ran.await.unwrap();
+}
+
+/// #813: an element's screenshot moves the part of the page that cuts the
+/// element off, and Chromium sends frames of that. A person who watches never
+/// sees it, and still what the page changes meanwhile.
+#[tokio::test]
+async fn a_watch_shows_no_part_that_moves_for_an_elements_screenshot() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let mut watched = Watched::open(&context, 1.0).await;
+    let (tab, element) = (watched.tab.clone(), watched.element.clone());
+    for round in 0..15 {
+        let (shot, _) = tokio::join!(context.screenshot(&tab, &element), watched.last());
+        shot.unwrap_or_else(|error| panic!("{round}: {error}"));
+    }
+    let signals = async {
+        run(&context, &tab, "signal(); 1").await;
+    };
+    watched.signalled_during_shots(&context, signals).await;
+}
+
+#[tokio::test]
+async fn a_drag_goes_on_in_the_stream_during_an_elements_screenshot() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    for scale in [1.0, 2.0] {
+        let mut watched = Watched::open(&context, scale).await;
+        let (tab, element) = (watched.tab.clone(), watched.element.clone());
+        run(
+            &context,
+            &tab,
+            "onpointermove = (event) => { if (event.clientX > 350) signal() }; 1",
+        )
+        .await;
+        let at = [300.0, 450.0];
+        let down = DriveInput::Down { at, count: 1 };
+        context.drive(&tab, &down).await.unwrap();
+        // The stream takes no picture of its own while the button is down:
+        // Chromium's frames stand in, which have their own size.
+        run(&context, &tab, "document.body.style.background = 'snow'; 1").await;
+        watched.measure().await;
+        let (shot, _) = tokio::join!(context.screenshot(&tab, &element), watched.last());
+        shot.unwrap();
+        let at = [400.0, 450.0];
+        let signals = async {
+            let moved = DriveInput::Move { at, pressed: true };
+            context.drive(&tab, &moved).await.unwrap();
+        };
+        watched.signalled_during_shots(&context, signals).await;
+        let up = DriveInput::Up { at, count: 1 };
+        context.drive(&tab, &up).await.unwrap();
+    }
+}
+
+/// The page is back only once the dialog is gone. Until then the stream has
+/// nothing to show, and can still end.
+#[tokio::test]
+async fn a_dialog_during_an_elements_screenshot_holds_up_no_stream() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let mut watched = Watched::open(&context, 1.0).await;
+    let (tab, element) = (watched.tab.clone(), watched.element.clone());
+    let asks = "part.onscroll = () => { part.onscroll = null; signal(); alert('Sure?') }; 1";
+    run(&context, &tab, asks).await;
+    let (shot, _) = tokio::join!(context.screenshot(&tab, &element), watched.last());
+    assert!(
+        matches!(
+            shot,
+            Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_))
+        ),
+        "{shot:?}"
+    );
+    let view = context.screenshot(&tab, &clast_browser_engine::Area::Viewport);
+    let view = tokio::time::timeout(Duration::from_secs(2), view).await;
+    assert!(
+        matches!(view, Ok(Err(EngineError::DialogOpen(_)))),
+        "{view:?}"
+    );
+
+    // The stream ends at once: only the dialog keeps another from starting.
+    let (_, unused) = tokio::sync::watch::channel(None);
+    drop(std::mem::replace(&mut watched.stream, unused));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Err(EngineError::Busy(_)) = context.frames(&tab).await {
+        assert!(Instant::now() < deadline, "the old stream keeps the tab");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    watched.stream = context.frames(&tab).await.unwrap();
+    watched.signalled().await;
 }
 
 /// The count once it stayed the same for half a second.

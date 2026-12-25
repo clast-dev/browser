@@ -120,7 +120,7 @@ merging, including changes from dependency updates.
 
 | Journey | Start | Success signal | Test | Service check | Paths |
 | --- | --- | --- | --- | --- | --- |
-| Capture an element without moving the page | Scroll a long page in a Chromium workspace, then take a screenshot of an element near its top and of one inside a part that scrolls | Both pictures show the whole element. The page and the part are where they were, also when a person scrolls during a stream of such screenshots. | `an_elements_screenshot_leaves_the_page_where_it_was_scrolled`, `a_person_scrolls_on_while_an_element_is_captured_over_and_over` | Run `clast-browser screenshot TAB FILE --ref REF` for both, and read the scroll positions before and after. A ref that is gone is refused and moves nothing. | `crates/engine-chromium/src/element_box.rs` |
+| Capture an element without moving the page | Scroll a long page in a Chromium workspace, then take a screenshot of an element near its top and of one inside a part that scrolls | Both pictures show the whole element. The page and the part are where they were, also when a person scrolls during a stream of such screenshots. A person who drives the tab meanwhile never sees the part move. | `an_elements_screenshot_leaves_the_page_where_it_was_scrolled`, `a_person_scrolls_on_while_an_element_is_captured_over_and_over`, `a_watch_shows_no_part_that_moves_for_an_elements_screenshot` | Run `clast-browser screenshot TAB FILE --ref REF` for both, and read the scroll positions before and after. A ref that is gone is refused and moves nothing. Repeat while a client drives the tab, and look at each frame it gets. | `crates/engine-chromium/src/element_box.rs`, `crates/engine-chromium/src/lib.rs` |
 
 ## Snapshot changes
 
