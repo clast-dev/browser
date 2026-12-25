@@ -12227,7 +12227,12 @@ mod tests {
             let sent = tokio::time::timeout(Duration::from_secs(5), sent).await;
             sent.expect("no wait for the screenshot").unwrap();
         }
-        assert_eq!(context.tab_info(&a).await.unwrap().title, "up");
+        // The browser hears of the title a moment after the page sets it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while context.tab_info(&a).await.unwrap().title != "up" {
+            assert!(Instant::now() < deadline, "the page got no release");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Input that ends before the page is drawn as it was leaves the wait to
