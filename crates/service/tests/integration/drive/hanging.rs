@@ -334,6 +334,80 @@ async fn a_click_in_the_driven_tab_ends_one_that_waits_in_another() {
     assert_eq!(env.lines("drive_click t1"), ["drive_click t1 1,2 1"]);
 }
 
+/// The person hands the other tab back while clicks still wait in the first
+/// one: a click from before they went on stays old, one they made after their
+/// last input there lands.
+#[tokio::test]
+async fn a_hand_back_makes_no_waiting_click_new_again() {
+    for click_back in [false, true] {
+        let (env, other) = start_hanging().await;
+        let client = connect(&env).await;
+        let mut events = env.events().await;
+        let click_at = |x| client.request(drive_op(&env, &env.tab, click(x, 2.0)));
+        let mut hanging = pin!(click_at(1.0));
+        tokio::select! {
+            _ = &mut hanging => panic!("the page hangs"),
+            event = lease_event(&mut events) => assert_eq!(event, taken(&env.tab)),
+        }
+        let mut older = pin!(click_at(2.0));
+        still_waits(&mut older).await;
+        take_at_once(&client, &env, &other).await;
+        assert_eq!(lease_event(&mut events).await, taken(&other));
+        let mut newest = pin!(click_at(3.0));
+        if click_back {
+            still_waits(&mut newest).await;
+        }
+        let end = Op::DriveEnd {
+            session: env.session.clone(),
+            tab: other.0.clone(),
+        };
+        client.request(end).await.unwrap().result.unwrap();
+        assert_eq!(lease_event(&mut events).await, handed_back(&other));
+
+        awake(&env);
+        hanging.await.unwrap().result.unwrap();
+        assert_eq!(lease_event(&mut events).await, handed_back(&env.tab));
+        let ended = older.await.unwrap().result.unwrap_err();
+        assert_eq!(ended.code(), Some(ErrorCode::Interrupted));
+        let mut landed = vec!["drive_click t1 1,2 1"];
+        if click_back {
+            newest.await.unwrap().result.unwrap();
+            landed.push("drive_click t1 3,2 1");
+            assert!(drives(&env, &client, &env.tab).await);
+            agent_is_refused(&env, &env.tab).await;
+        } else {
+            let mut agent = env.agent().await;
+            agent.navigate(&env.tab, HANGS).await.unwrap();
+        }
+        assert_eq!(env.lines("drive_click t1"), landed);
+    }
+}
+
+/// Nor does closing the window that took the other tab.
+#[tokio::test]
+async fn a_closed_window_makes_no_waiting_click_new_again() {
+    let (env, other) = start_hanging().await;
+    let (first, second) = (connect(&env).await, connect(&env).await);
+    let mut events = env.events().await;
+    let click_at = |x| first.request(drive_op(&env, &env.tab, click(x, 2.0)));
+    let mut hanging = pin!(click_at(1.0));
+    still_waits(&mut hanging).await;
+    let mut older = pin!(click_at(2.0));
+    still_waits(&mut older).await;
+    assert_eq!(lease_event(&mut events).await, taken(&env.tab));
+    take_at_once(&second, &env, &other).await;
+    assert_eq!(lease_event(&mut events).await, taken(&other));
+    drop(second);
+    let back = lease_event(&mut events).await;
+    assert!(matches!(back, Event::HandedBack { tab, .. } if tab == other.0));
+
+    awake(&env);
+    hanging.await.unwrap().result.unwrap();
+    let ended = older.await.unwrap().result.unwrap_err();
+    assert_eq!(ended.code(), Some(ErrorCode::Interrupted));
+    assert_eq!(env.lines("drive_click t1"), ["drive_click t1 1,2 1"]);
+}
+
 /// The late cleanup of the first tab lets go of no button in the next one.
 #[tokio::test]
 async fn a_button_down_in_the_next_tab_stays_down_through_a_late_hand_back() {
