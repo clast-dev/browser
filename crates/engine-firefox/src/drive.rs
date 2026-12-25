@@ -420,6 +420,21 @@ impl Mouse {
         }
     }
 
+    /// Notes that the new tab `context` came up in front, and gives the front
+    /// back to the tab a person is in.
+    pub(crate) async fn opened(&self, bidi: &Bidi, context: &str) {
+        let _turn = self.turn.lock().await;
+        let person = lock(&self.person_in).clone();
+        let kept = match person {
+            Some(person) => self.bring_to_front(bidi, &person).await.is_ok(),
+            None => false,
+        };
+        if !kept {
+            // Nobody is in a tab, or theirs is gone.
+            *lock(&self.front) = Some(context.to_owned());
+        }
+    }
+
     /// Brings the tab an input goes to, `context`, to the front, or the one a
     /// person went on to, unless the mouse is at it.
     pub(crate) async fn front_for(&self, bidi: &Bidi, context: &str) {
