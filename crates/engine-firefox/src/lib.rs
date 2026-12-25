@@ -90,13 +90,13 @@ pub const CAPABILITIES: &[Capability] = &[
 #[derive(Default)]
 /// The second map holds each frame, by its context.
 /// The third lists popups a page opened that no [`FirefoxContext`] has
-/// taken yet: (user context, top-level context). The fourth lists the windows of
-/// new popups, which are in front: (window, opener).
+/// taken yet: (user context, top-level context). The fourth lists new popups,
+/// whose windows are about to come to the front: (window, context, opener).
 struct Tabs(
     HashMap<String, Page>,
     HashMap<String, Frame>,
     Vec<(String, String)>,
-    Vec<(String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
 );
 
 impl Tabs {
@@ -487,7 +487,8 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                 // frame's popup is opened by the frame's tab.
                 let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
                 if let Some(window) = p["clientWindow"].as_str() {
-                    tabs.3.push((window.to_owned(), opener.clone()));
+                    let popup = (window.to_owned(), context.to_owned(), opener.clone());
+                    tabs.3.push(popup);
                 }
                 tabs.0.insert(
                     context.to_owned(),
@@ -939,22 +940,17 @@ impl FirefoxContext {
         let (bidi, tabs) = (self.bidi.clone(), self.tabs.clone());
         let mouse = self.mouse.clone();
         Some(tokio::spawn(async move {
-            let _settling = mouse.popups.lock().await;
+            let mut unsized_yet = mouse.popups.lock().await;
             let new = std::mem::take(&mut lock(&tabs).3);
-            for (window, opener) in new {
-                let [width, height] = WINDOW;
-                let params = json!({
-                    "clientWindow": window,
-                    "state": "normal",
-                    "x": 0,
-                    "y": 0,
-                    "width": width,
-                    "height": height,
-                });
-                let _ = bidi
-                    .call("browser.setClientWindowState", params, drive::FRONT_WITHIN)
+            let any = !new.is_empty();
+            for (window, popup, opener) in new {
+                mouse
+                    .settle_popup(&bidi, window, &popup, opener, &mut unsized_yet)
                     .await;
-                mouse.front_after_popup(&bidi, opener).await;
+            }
+            drop(unsized_yet);
+            if any {
+                tokio::spawn(async move { mouse.settle_late_popups(&bidi).await });
             }
         }))
     }
