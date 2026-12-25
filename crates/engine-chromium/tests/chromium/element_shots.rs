@@ -174,7 +174,9 @@ fn decode(png: &[u8]) -> (u32, u32, Vec<[u8; 3]>) {
     (info.width, info.height, pixels)
 }
 
-/// Panics unless `png` is a whole button.
+/// Panics unless `png` is a whole button. On macOS Chromium blends a little
+/// across the edges of a part that a motion path turns; a picture off by a pixel
+/// has the other colour.
 fn assert_whole(png: &[u8], name: &str) {
     let (width, height, pixels) = decode(png);
     assert_eq!((width, height), (80, 60), "{name}");
@@ -182,7 +184,8 @@ fn assert_whole(png: &[u8], name: &str) {
         let (x, y) = (i % 80, i / 80);
         let border = !(5..75).contains(&x) || !(5..55).contains(&y);
         let want = if border { [0, 0, 255] } else { [255, 0, 0] };
-        assert_eq!(pixel, want, "{name}: pixel {x},{y}");
+        let near = pixel.iter().zip(want).all(|(p, w)| p.abs_diff(w) <= 32);
+        assert!(near, "{name}: pixel {x},{y} is {pixel:?}, not {want:?}");
     }
 }
 
