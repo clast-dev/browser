@@ -860,7 +860,7 @@ async fn a_screenshot_outlasts_the_crash_of_a_frame() {
         };
 
         let crash = async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
             let killed = std::process::Command::new("kill")
                 .args(["-KILL", &frame.to_string()])
                 .status()

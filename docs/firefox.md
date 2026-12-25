@@ -131,8 +131,9 @@ person's [watch and takeover](#a-person-at-the-tab) and
   page answer `page_crashed` and the tab says `crashed`, as for Chromium, until
   it loads a page. In the moment before Firefox reports the crash, a screenshot
   can show a blank page.
-- When only the process of a frame of another site ends, the page goes on. A
-  screenshot under way is then taken once more, about half a second later.
+- When only the process of a frame of another site ends, the page goes on. If
+  Firefox gives a screenshot up over it, the engine waits half a second whether
+  the page itself crashed, and then takes it once more.
 - A pin past its update window warns: eight weeks, counted from the release
   date next to `FIREFOX_VERSION` in `download.rs` (Mozilla ships every four
   weeks, so two releases behind; Chromium's window is the same). Each start
