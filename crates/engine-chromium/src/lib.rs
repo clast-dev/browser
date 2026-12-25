@@ -8044,8 +8044,8 @@ fn screencast(max_side: u32) -> Value {
 }
 
 /// Starts `session`'s screencast anew, which sends a picture also of a page
-/// that stands still.
-async fn restart_screencast(cdp: &Cdp, session: &str, max_side: u32) {
+/// that stands still. Whether it runs.
+async fn restart_screencast(cdp: &Cdp, session: &str, max_side: u32) -> bool {
     let call = async |method, params| {
         let sent = cdp.call(Some(session), method, params);
         sent.await.map_err(engine)
@@ -8053,7 +8053,7 @@ async fn restart_screencast(cdp: &Cdp, session: &str, max_side: u32) {
     // Chromium refuses to start one that still runs.
     let _ = call("Page.stopScreencast", json!({})).await;
     let start = || call("Page.startScreencast", screencast(max_side));
-    let _ = past_swap(SCREENCAST_WAIT, start).await;
+    past_swap(SCREENCAST_WAIT, start).await.is_ok()
 }
 
 /// Which screencast of its session sent `frame`: Chromium counts them.
@@ -8068,9 +8068,11 @@ struct PastClips {
     frame: Value,
     /// The screencast that sent it, or the last one before.
     cast: i64,
+    /// When that screencast started, in seconds since 1970.
+    since: f64,
     /// The tab's capture lock, until the frame is shown: an agent that takes
     /// one screenshot after the other would leave the stream none.
-    turn: tokio::sync::OwnedMutexGuard<()>,
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// Waits until `tab` shows its page as it was before its [`Clips`], and starts
@@ -8104,14 +8106,19 @@ async fn past_clips(
         let _ = clips.wait_for(|clips| clips.open == 0).await;
     };
     let over = clips.borrow_and_update().over;
-    let mut frame = Value::Null;
+    let mut turn = Some(turn);
+    let (mut frame, mut since) = (Value::Null, 0.0);
     // Chromium numbers a frame when it sends it, so one from before can come
     // with the next number. The time it was painted tells; in case the clocks
     // disagree, the third is taken as it is.
     for last in [false, false, true] {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let now = now.unwrap_or_default().as_secs_f64();
-        restart_screencast(cdp, &tab.session, STREAM_MAX_SIDE).await;
+        since = now.unwrap_or_default().as_secs_f64();
+        if !restart_screencast(cdp, &tab.session, STREAM_MAX_SIDE).await {
+            // The page is on its way to another renderer.
+            turn = None;
+            continue;
+        }
         let next = async {
             while let Some(frame) = frames.rx.recv().await {
                 ack_frame(cdp, &tab.session, &frame);
@@ -8124,8 +8131,7 @@ async fn past_clips(
         let next = tokio::time::timeout(CLIP_TURN, next).await;
         frame = next.unwrap_or_default();
         cast = cast_of(&frame).unwrap_or(cast);
-        let painted = frame.pointer("/metadata/timestamp").and_then(Value::as_f64);
-        if last || painted.is_none_or(|at| at >= now) {
+        if last || !painted_before(&frame, since) {
             break;
         }
     }
@@ -8133,8 +8139,15 @@ async fn past_clips(
         over,
         frame,
         cast,
+        since,
         turn,
     }
+}
+
+/// Whether `frame` was painted before `time`, in seconds since 1970.
+fn painted_before(frame: &Value, time: f64) -> bool {
+    let painted = frame.pointer("/metadata/timestamp").and_then(Value::as_f64);
+    painted.is_some_and(|at| at < time)
 }
 
 /// Chromium sends the next frame only after this.
@@ -8227,6 +8240,7 @@ async fn stream_frames(
     let mut last_css = None;
     // Also past those from before it: its first picture can be an old one too.
     let mut over = 0;
+    let mut late = None;
     loop {
         let clipped = clips.borrow_and_update().open > 0;
         let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.clamp(1, 25)));
@@ -8271,7 +8285,12 @@ async fn stream_frames(
             painted = Some((before, f64::INFINITY));
             // It is no echo of an earlier picture.
             unchanged = 0;
-            turn = Some(past.turn);
+            // Its first frame can still come, and one from before it too.
+            late = frame.is_null().then_some(past.since);
+            turn = past.turn;
+        }
+        if late.is_some_and(|since| painted_before(&frame, since)) {
+            frame = Value::Null;
         }
         // Read after the frame arrived: an override is published before it
         // is sent, so a frame it painted is never taken as unscaled.
