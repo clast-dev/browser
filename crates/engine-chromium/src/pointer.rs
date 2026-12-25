@@ -151,7 +151,7 @@ impl ChromiumContext {
         if !matches!(event, Mouse::Up(_)) {
             self.hear_stops(&tab, &tab.session).await?;
         }
-        let _capture = tab.capture.lock().await;
+        let _aimed = self.aim(&tab).await;
         tab.mark_input();
         let modifiers = keys::modifiers(&lock_held(&tab));
         let send = |params: Value| self.call(&tab, "Input.dispatchMouseEvent", params);
@@ -190,12 +190,15 @@ impl ChromiumContext {
                 *lock_button(&tab) = Button { down: true, at };
                 self.release_button(&tab).await
             }
-            Mouse::Wheel(at, [dx, dy]) => send(json!({
-                "type": "mouseWheel", "x": at[0], "y": at[1],
-                "deltaX": dx, "deltaY": dy, "modifiers": modifiers,
-            }))
-            .await
-            .map(drop),
+            Mouse::Wheel(at, [dx, dy]) => {
+                send(json!({
+                    "type": "mouseWheel", "x": at[0], "y": at[1],
+                    "deltaX": dx, "deltaY": dy, "modifiers": modifiers,
+                }))
+                .await?;
+                self.wheel_lands(&tab).await;
+                Ok(())
+            }
         }
     }
 
