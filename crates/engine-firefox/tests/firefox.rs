@@ -1381,8 +1381,7 @@ async fn an_agents_new_tab_leaves_the_person_in_theirs() {
 
 /// A hand back cancels what the person composed with an empty composition. One
 /// that comes late, also when the page got other input since, takes the focus
-/// from no tab they went on to. Without one to cancel it is the person's, who
-/// takes the tab.
+/// from no tab they went on to. Their own empty one takes the tab.
 #[tokio::test]
 async fn a_late_cancel_leaves_the_person_in_the_tab_they_went_on_to() {
     let firefox = firefox().await;
@@ -1401,7 +1400,7 @@ async fn a_late_cancel_leaves_the_person_in_the_tab_they_went_on_to() {
         }
         send(&context, &typed_in, CLICK).await;
         titles(&context, [&left, &typed_in], ["false", "true"]).await;
-        send(&context, &left, compose("")).await;
+        context.undo(&left, &compose("")).await.unwrap();
         // Time for the focus to move.
         tokio::time::sleep(Duration::from_millis(300)).await;
         titles(&context, [&left, &typed_in], ["false", "true"]).await;
@@ -1693,8 +1692,12 @@ async fn a_late_release_leaves_the_focus_in_the_next_tab() {
     titles(&context, [&earlier, &next], ["true", "false"]).await;
     send(&context, &next, CLICK).await;
     let at = [-1.0, -1.0];
-    send(&context, &earlier, DriveInput::Move { at, pressed: true }).await;
-    send(&context, &earlier, DriveInput::Up { at, count: 0 }).await;
+    for input in [
+        DriveInput::Move { at, pressed: true },
+        DriveInput::Up { at, count: 0 },
+    ] {
+        context.undo(&earlier, &input).await.unwrap();
+    }
     titles(&context, [&earlier, &next], ["false", "true"]).await;
 }
 

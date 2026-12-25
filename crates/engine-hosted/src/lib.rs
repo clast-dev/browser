@@ -1395,9 +1395,18 @@ impl HostedContext {
         }
     }
 
-    async fn drive_call(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
-        let input = drive::wire_input(input);
-        let op = wire::HostOp::Drive { input, popups };
+    async fn drive_call(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+        popups: bool,
+        undo: bool,
+    ) -> Result<Driven> {
+        let op = wire::HostOp::Drive {
+            input: drive::wire_input(input),
+            popups,
+            undo,
+        };
         match self.page_call(tab, op).await?.result {
             wire::HostResult::Done => Ok(Driven::Done),
             wire::HostResult::Text { text } => Ok(Driven::Text(text)),
@@ -2565,11 +2574,15 @@ impl Context for HostedContext {
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.drive_call(tab, input, false).await
+        self.drive_call(tab, input, false, false).await
+    }
+
+    async fn undo(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.drive_call(tab, input, false, true).await
     }
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.drive_call(tab, input, true).await
+        self.drive_call(tab, input, true, false).await
     }
 
     async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {

@@ -875,11 +875,16 @@ pub enum HostOp {
     /// [`Op::Drive`] sends it; answers [`HostResult::Done`],
     /// [`HostResult::Text`] or [`HostResult::Popup`]. Hosts that declare
     /// `drive`: their tabs are in no window, so the service lets an owner
-    /// watch and drive them.
+    /// watch and drive them. With `undo`, the service closes what the person
+    /// left open (a composition, a held button, their display's density),
+    /// maybe after they went on to another tab: it is not their input. A host
+    /// older than the field ignores it.
     Drive {
         input: DriveInput,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         popups: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        undo: bool,
     },
     /// The tab's viewport in CSS pixels; answers [`HostResult::Viewport`].
     /// Hosts that declare `drive`.

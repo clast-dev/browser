@@ -9928,7 +9928,7 @@ async fn settle<C: Context>(
     let time_left = || deadline.is_none_or(|end| tokio::time::Instant::now() < end);
     if open.composing && time_left() {
         match ws
-            .drive(
+            .undo(
                 id,
                 &D::Compose {
                     text: String::new(),
@@ -9956,7 +9956,7 @@ async fn settle<C: Context>(
                 at: RELEASE_AT,
                 pressed: true,
             };
-            match ws.drive(id, &away).await {
+            match ws.undo(id, &away).await {
                 Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed) => {
                     open.pressed = Some(RELEASE_AT);
                 }
@@ -9974,7 +9974,7 @@ async fn settle<C: Context>(
             at: RELEASE_AT,
             count: 0,
         };
-        match ws.drive(id, &up).await {
+        match ws.undo(id, &up).await {
             Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed) => {
                 open.pressed = None;
             }
@@ -9986,7 +9986,7 @@ async fn settle<C: Context>(
         }
     }
     if open.scaled && time_left() {
-        match ws.drive(id, &D::Scale(1.0)).await {
+        match ws.undo(id, &D::Scale(1.0)).await {
             Ok(_) => open.scaled = false,
             Err(e) if gone(&e) => *open = Open::default(),
             Err(e) => return Err(e),

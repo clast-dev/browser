@@ -1975,6 +1975,14 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Drive)) }
     }
 
+    /// [`Context::drive`] for what the service sends to close what a person
+    /// left open in a tab: an empty composition, a release outside the page or
+    /// the tab's own density. It can come after the person went on to another
+    /// tab, so it does not count as their input.
+    fn undo(&self, tab: &TabId, input: &DriveInput) -> impl Future<Output = Result<Driven>> + Send {
+        self.drive(tab, input)
+    }
+
     /// [`Context::drive`] for a client that shows popups itself (#15): a
     /// press, release or arrow key that would open a `<select>`'s menu or a
     /// color picker keeps it closed and answers [`Driven::Popup`]; one that
