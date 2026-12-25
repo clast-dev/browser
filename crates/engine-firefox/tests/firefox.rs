@@ -994,6 +994,29 @@ async fn a_popup_has_full_size_and_leaves_the_focus_to_its_opener() {
     titles(&context, [&opener], ["2 true 1366"]).await;
 }
 
+/// A popup that an agent's click opens leaves the focus where it was: in the
+/// tab a person types in.
+#[tokio::test]
+async fn a_popup_takes_no_focus_from_a_third_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='window.open(``)'>Open</button>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let typed_in = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    send(&context, &typed_in, CLICK).await;
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    context.click(&opener, &button).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while context.list_tabs().await.unwrap().len() < 3 {
+        assert!(std::time::Instant::now() < deadline, "no popup");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // An input waits until the popup's window is settled.
+    send(&context, &typed_in, DriveInput::Text("a".into())).await;
+    titles(&context, [&typed_in], ["true"]).await;
+}
+
 /// The rest of a click that a dialog cut short waits for the answer, and lands
 /// in its own page.
 #[tokio::test]

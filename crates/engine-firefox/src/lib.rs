@@ -815,13 +815,15 @@ impl FirefoxContext {
     }
 
     /// Gives the windows of new popups the size of the others, whatever the page
-    /// asked for, and the front back to their openers: Enter presses a button
-    /// and an element tells of its focus only in the window in front. An input
-    /// waits for that; what is under way goes on when its call is dropped.
+    /// asked for, and the front back to the tab that had it: Enter presses a
+    /// button and an element tells of its focus only in the window in front. An
+    /// input waits for that; what is under way goes on when its call is dropped.
     async fn settle_popups(&self) {
         if let Some(settling) = self.settling_popups() {
             let _ = settling.await;
         }
+        // Firefox tells of a popup only some time after it opened its window.
+        self.mouse.keep_front(&self.bidi).await;
     }
 
     fn settling_popups(&self) -> Option<tokio::task::JoinHandle<()>> {
@@ -838,9 +840,7 @@ impl FirefoxContext {
                 let _ = bidi
                     .call("browser.setClientWindowState", params, drive::FRONT_WITHIN)
                     .await;
-                if let Some(opener) = opener {
-                    mouse.bring_to_front(&bidi, &opener).await;
-                }
+                mouse.front_after_popup(&bidi, opener).await;
             }
         }))
     }
@@ -1165,6 +1165,7 @@ impl Context for FirefoxContext {
             .as_str()
             .ok_or_else(|| engine("browsingContext.create gave no context"))?
             .to_owned();
+        *lock(&self.mouse.front) = Some(context.clone());
         lock(&self.tabs).0.insert(
             context.clone(),
             Page {

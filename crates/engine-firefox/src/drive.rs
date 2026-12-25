@@ -235,13 +235,47 @@ pub(crate) struct Mouse {
     pub(crate) popups: tokio::sync::Mutex<()>,
     /// The browsing context of the person's newest input, which keeps the focus.
     person_in: Mutex<Option<String>>,
+    /// The browsing context in front, as far as the engine put one there.
+    pub(crate) front: Mutex<Option<String>>,
 }
 
 impl Mouse {
-    /// Brings the tab to the front between two events of the mouse.
-    pub(crate) async fn bring_to_front(&self, bidi: &Bidi, context: &str) {
+    /// Gives the front back after a popup took it, between two events of the
+    /// mouse: to the tab that had it, or to `opener` when that one is gone.
+    pub(crate) async fn front_after_popup(&self, bidi: &Bidi, opener: Option<String>) {
         let _turn = self.turn.lock().await;
-        let _ = bring_to_front(bidi, context).await;
+        let had_it = lock(&self.front).clone();
+        for context in had_it.into_iter().chain(opener) {
+            if self.bring_to_front(bidi, &context).await.is_ok() {
+                break;
+            }
+        }
+    }
+
+    /// Brings the tab that should be in front there again, unless the mouse is
+    /// at it.
+    pub(crate) async fn keep_front(&self, bidi: &Bidi) {
+        let Ok(_turn) = self.turn.try_lock() else {
+            return;
+        };
+        let front = lock(&self.front).clone();
+        if let Some(front) = front
+            && self.bring_to_front(bidi, &front).await.is_err()
+        {
+            *lock(&self.front) = None;
+        }
+    }
+
+    /// Brings the tab's window to the front, where Firefox gives a page the
+    /// focus. A page that is there already does not notice.
+    async fn bring_to_front(&self, bidi: &Bidi, context: &str) -> Result<()> {
+        *lock(&self.front) = Some(context.to_owned());
+        let params = json!({ "context": context });
+        let activated = bidi.call("browsingContext.activate", params, FRONT_WITHIN);
+        match activated.await {
+            Ok(_) | Err(EngineError::Timeout(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Brings the tab the person went on to back to the front after an event in
@@ -249,7 +283,7 @@ impl Mouse {
     async fn back_to_person(&self, bidi: &Bidi, context: &str) {
         let newest = lock(&self.person_in).clone();
         if let Some(newest) = newest.filter(|newest| newest != context) {
-            let _ = bring_to_front(bidi, &newest).await;
+            let _ = self.bring_to_front(bidi, &newest).await;
         }
     }
 }
@@ -269,7 +303,7 @@ impl Pointer {
     async fn run(self, device: &'static str, actions: Vec<Value>) -> Result<()> {
         for action in actions {
             let turn = self.mouse.turn.lock().await;
-            bring_to_front(&self.bidi, &self.context).await?;
+            self.mouse.bring_to_front(&self.bidi, &self.context).await?;
             let source = json!({
                 "type": device,
                 "id": format!("person-{device}"),
@@ -289,17 +323,6 @@ impl Pointer {
             };
         }
         Ok(())
-    }
-}
-
-/// Brings the tab's window to the front, where Firefox gives a page the focus. A
-/// page that is there already does not notice.
-async fn bring_to_front(bidi: &Bidi, context: &str) -> Result<()> {
-    let params = json!({ "context": context });
-    let activated = bidi.call("browsingContext.activate", params, FRONT_WITHIN);
-    match activated.await {
-        Ok(_) | Err(EngineError::Timeout(_)) => Ok(()),
-        Err(e) => Err(e),
     }
 }
 
@@ -468,7 +491,7 @@ impl FirefoxContext {
                 if text.is_empty() {
                     self.composed(context).await;
                     let _turn = self.mouse.turn.lock().await;
-                    let shown = bring_to_front(&self.bidi, context).await;
+                    let shown = self.mouse.bring_to_front(&self.bidi, context).await;
                     self.mouse.back_to_person(&self.bidi, context).await;
                     self.named(shown)?;
                 } else {

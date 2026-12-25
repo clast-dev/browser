@@ -114,7 +114,7 @@ person's [watch and takeover](#a-person-at-the-tab) and
   the user activation a person's click does, once the element is found. Every
   popup is a tab, one that asks for a size too. It takes the focus for a moment,
   until the engine gave its window the size of the others and the focus back to
-  its opener. Firefox refuses the others without telling the
+  the tab that had it. Firefox refuses the others without telling the
   service, so it sends no `popup_refused` event. The profile hides the bar
   Firefox would show for a refused one, which would resize the page.
 - A pin past its update window warns: eight weeks, counted from the release
