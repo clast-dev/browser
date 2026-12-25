@@ -65,8 +65,15 @@ const MEASURE: &str = "function (reveal, ...slotted) {
             const was = [own, style.getPropertyValue(own), style.getPropertyPriority(own)];
             return { name, value, was };
         });
-        revealed.styled.push({ n, style, bare, set });
+        // With an `overflow-x` beside it, `overflow` reads as empty too. Then
+        // only the attribute's text says what the page wrote.
+        const text = Element.prototype.getAttribute.call(n, 'style');
+        const unread = set.some(({ was }) => was[0] === 'overflow' && !was[1])
+            && /var\\(/.test(text);
+        const styled = { n, style, bare, set, text: unread ? text : null };
+        revealed.styled.push(styled);
         for (const { name, value } of set) style.setProperty(name, value, 'important');
+        styled.during = Element.prototype.getAttribute.call(n, 'style');
     };
     const showInside = (root) => {
         const kind = root instanceof ShadowRoot ? DocumentFragment : Element;
@@ -155,9 +162,12 @@ const ABOVE: &str = "function (within) {
 /// part meanwhile, that stays.
 const PUT_BACK: &str =
     "for (const shown of globalThis.__clastRevealed?.shown ?? []) shown.cancel();
-for (const { n, style, bare, set } of globalThis.__clastRevealed?.styled ?? []) {
+for (const { n, style, bare, set, text, during } of globalThis.__clastRevealed?.styled ?? []) {
+    const edited = Element.prototype.getAttribute.call(n, 'style') !== during;
     for (const { name } of set) style.removeProperty(name);
     for (const { was } of set) if (was[1]) style.setProperty(...was);
+    // Last: a page's policy can refuse a style given as text.
+    if (text !== null && !edited) Element.prototype.setAttribute.call(n, 'style', text);
     // Chromium removes only an attribute it has written, which reading it does.
     if (bare && Element.prototype.getAttribute.call(n, 'style') === '') {
         Element.prototype.removeAttribute.call(n, 'style');
