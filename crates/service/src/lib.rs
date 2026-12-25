@@ -3750,7 +3750,9 @@ impl Service {
             }
             (Grant::Owner, Op::Settings) => {
                 let mut values = self.settings.clone();
-                let file = settings::File::read(&self.files_dir).unwrap_or_default();
+                let read = settings::File::read(&self.files_dir);
+                let unreadable = read.is_err();
+                let file = read.unwrap_or_default();
                 // Keys with no flag or variable, and `auto_allow_join` when
                 // neither set it, are read when used, not at start: the file
                 // holds the value in effect.
@@ -3760,7 +3762,12 @@ impl Service {
                 };
                 for key in Key::ALL.into_iter().filter(live) {
                     values.retain(|setting| setting.key != key.name());
-                    if let Ok((value, _)) = settings::resolve(key, None, None, &file) {
+                    if let Ok((mut value, _)) = settings::resolve(key, None, None, &file) {
+                        // Joins ask while the file cannot be read.
+                        if key == Key::AutoAllowJoin && unreadable {
+                            value.value = "off".into();
+                            value.source = settings::Source::File;
+                        }
                         values.push(value);
                     }
                 }

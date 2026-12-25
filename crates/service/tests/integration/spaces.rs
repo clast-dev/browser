@@ -525,6 +525,11 @@ async fn auto_allow_opens_a_space_from_every_window() {
         let window = daemon.window(profile).await;
         let joined = daemon.ask(&window, "/a", true).await.unwrap().unwrap();
         assert_eq!(joined.workspace, first.workspace);
+        let mut owner = daemon.client(&daemon.owner).await;
+        let grants = owner.browser().grants(Some(&first.workspace)).await;
+        let grants = grants.unwrap();
+        let grant = grants.iter().find(|g| g.grant == joined.grant).unwrap();
+        assert_eq!(grant.scope, Some(JoinScope::ThisTime));
     }
 }
 

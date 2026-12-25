@@ -338,7 +338,8 @@ the history removes the engines found in that time that you did not enable.
 
 Matching settings also appear in the address suggestions. Select one to
 jump to its row. A switch that applies at once also has an On/Off button
-there; one that needs a restart opens its row instead. The search
+there; one that needs a restart, or that a flag or variable can override,
+opens its row instead. The search
 field in Settings finds the same rows.
 
 Use `chrome:` (`ch:`) or `webkit:` (`wk:`) to open a new tab in that
@@ -508,7 +509,9 @@ protocol names the project in `space`.
   browser. A URL that holds a value a secret workflow typed is kept as its
   origin only, or as `about:blank` when the origin holds it too.
 - The join grants to it do not survive a service restart: the next agent needs
-  the person's approval again, unless `sessions.auto_allow_join` is on.
+  the person's approval again, unless `sessions.auto_allow_join` is on. A join
+  that setting let in lasts `this_time`: it ends 2 minutes after no connection
+  holds it, or after 24 hours.
 - A settled space does not keep the service running, so an update can replace
   the service under it.
 - `revive_session` also hands it to the app when the app that hosted it quit.

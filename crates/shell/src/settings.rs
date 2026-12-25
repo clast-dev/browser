@@ -277,8 +277,8 @@ pub fn key_hint(key: Key) -> &'static str {
         Key::PersonalEngine => "Automatic uses WebKit. Chromium has a separate profile.",
         Key::AgentEngine => "Flags and environment override this. Firefox requires Linux.",
         Key::UpdateAgents => "Checked each time the app starts",
-        Key::AutoAllowJoin
-        | Key::CursorRefActions
+        Key::AutoAllowJoin => "Also into your signed-in windows. Agents already in stay",
+        Key::CursorRefActions
         | Key::JournalFullUrls
         | Key::ScanPorts
         | Key::SearchSuggest

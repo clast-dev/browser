@@ -840,15 +840,18 @@ async fn turning_auto_allow_off_applies_to_the_next_join() {
     let files = env._dir.path().join("files");
     std::fs::create_dir_all(&files).unwrap();
     settings::set(&files, "sessions.auto_allow_join", "off").unwrap();
-    let shown = env
-        .client(&env.owner)
-        .await
-        .browser()
-        .settings()
-        .await
-        .unwrap();
-    let shown = shown.iter().find(|s| s.key == "sessions.auto_allow_join");
-    assert_eq!(shown.unwrap().value, "off");
+    let shown = async || {
+        let mut owner = env.client(&env.owner).await;
+        let all = owner.browser().settings().await.unwrap();
+        let key = "sessions.auto_allow_join";
+        all.into_iter().find(|s| s.key == key).unwrap().value
+    };
+    assert_eq!(shown().await, "off");
+    // A file that cannot be read asks too, and says so.
+    settings::set(&files, "sessions.auto_allow_join", "on").unwrap();
+    assert_eq!(shown().await, "on");
+    std::fs::write(settings::path(&files), "not toml [").unwrap();
+    assert_eq!(shown().await, "off");
     let asking = ask(&env, &profile.grant.workspace, "agent");
     let request = requested(&mut profile.requests, "agent").await;
     profile

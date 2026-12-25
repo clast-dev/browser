@@ -57,10 +57,11 @@ be detected only by the Space check.
 With `view.agent_open` at `notify` or `none`, a window the service asks for is
 opened off screen and the app stays in the menu bar. Agents work in its tabs
 all the same. With `sessions.auto_allow_join` off, their join requests are
-asked in a notification with **Allow**
-and **Deny** and in the menu-bar item, with the window's own default scope
-(“this time” on your profile). So is a request that arrives while the window
-is closed to the Dock or hidden, whatever the setting. Allow on a locked Mac
+asked in a notification with **Allow** and **Deny** and in the menu-bar item,
+with the window's own default scope (“this time” on your profile). So is a
+request that waits for you while the window is closed to the Dock or hidden,
+whatever `view.agent_open` says. An agent that joins without asking while the
+window is hidden is not announced; **Manage Approved Agents** lists it. Allow on a locked Mac
 asks for your password. Without notifications, the number beside the menu-bar
 icon is the only sign of a waiting agent. Site sign-in and saved-login
 requests are still asked only in the window.
