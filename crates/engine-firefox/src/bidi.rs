@@ -26,14 +26,20 @@ struct State {
     pending: HashMap<u64, Waiting>,
     /// The browsing contexts whose page crashed and that loaded none since.
     crashed: HashSet<String>,
-    /// Each frame's tab, until that has another document.
-    frames: HashMap<String, String>,
+    /// The frames, also those gone since their tab's last document: a command
+    /// can still name them.
+    frames: HashMap<String, Frame>,
+}
+
+struct Frame {
+    tab: String,
+    gone: bool,
 }
 
 impl State {
     /// The tab of `context`, a frame's or its own.
     fn top<'a>(&'a self, context: &'a str) -> &'a str {
-        self.frames.get(context).map_or(context, String::as_str)
+        self.frames.get(context).map_or(context, |frame| &frame.tab)
     }
 
     /// Whether the page `context` belongs to crashed, and the tab has loaded
@@ -45,6 +51,7 @@ impl State {
 
 /// A command without its answer.
 struct Waiting {
+    /// Whose crash ends it.
     context: Option<String>,
     reply: oneshot::Sender<Result<Value>>,
 }
@@ -156,7 +163,10 @@ impl Bidi {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
         let waiting = Waiting {
-            context: context.clone(),
+            // Firefox closes a crashed tab like any other.
+            context: context
+                .clone()
+                .filter(|_| method != "browsingContext.close"),
             reply,
         };
         lock(&self.state).pending.insert(id, waiting);
@@ -246,8 +256,9 @@ fn note_crash(state: &mut State, method: &str, params: &Value) {
     match method {
         "browsingContext.contextCreated" => {
             if let Some(parent) = params["parent"].as_str() {
-                let top = state.top(parent).to_owned();
-                state.frames.insert(context.to_owned(), top);
+                let tab = state.top(parent).to_owned();
+                let frame = Frame { tab, gone: false };
+                state.frames.insert(context.to_owned(), frame);
             }
         }
         "browsingContext.navigationCommitted" if url.starts_with(CRASHED) => {
@@ -262,9 +273,19 @@ fn note_crash(state: &mut State, method: &str, params: &Value) {
             }
             state.pending = pending;
         }
-        "browsingContext.navigationCommitted" | "browsingContext.contextDestroyed" => {
+        "browsingContext.navigationCommitted" => {
             state.crashed.remove(context);
-            state.frames.retain(|_, top| top != context);
+            // A frame of the new document can be told of before it.
+            let stays = |frame: &Frame| frame.tab != context || !frame.gone;
+            state.frames.retain(|_, frame| stays(frame));
+        }
+        "browsingContext.contextDestroyed" => {
+            if let Some(frame) = state.frames.get_mut(context) {
+                frame.gone = true;
+            } else {
+                state.crashed.remove(context);
+                state.frames.retain(|_, frame| frame.tab != context);
+            }
         }
         _ => {}
     }
@@ -325,7 +346,13 @@ mod tests {
             "another tab's command goes on"
         );
         assert!(lock(&state).crashed("inner") && !lock(&state).crashed("other"));
+        // A frame of the next document, told of before it.
+        event("browsingContext.contextCreated", created("next", "tab"));
         event(method, commit("http://a.test/"));
         assert!(!lock(&state).crashed("tab"));
+        assert_eq!(lock(&state).top("next"), "tab");
+        assert_eq!(lock(&state).top("frame"), "frame", "it is forgotten");
+        event("browsingContext.contextDestroyed", created("tab", ""));
+        assert_eq!(lock(&state).top("next"), "next");
     }
 }

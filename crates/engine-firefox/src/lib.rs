@@ -963,9 +963,8 @@ impl FirefoxContext {
 
     pub fn status(&self, tab: &TabId) -> Result<Status> {
         let context = self.context(tab)?;
-        let crashed = self.bidi.crashed(&context);
-        self.page(&context, |page| Status {
-            crashed,
+        let status = self.page(&context, |page| Status {
+            crashed: false,
             url: page.url.clone(),
             revision: page.revision,
             dialog: page
@@ -975,7 +974,10 @@ impl FirefoxContext {
                 .map(|d| (d.id, d.dialog.clone())),
             opening: page.opening.as_ref().map(|opening| opening.url.clone()),
             unfinished: page.unfinished,
-        })
+        })?;
+        // Read last: a new document ends the crash before it changes the rest.
+        let crashed = self.bidi.crashed(&context);
+        Ok(Status { crashed, ..status })
     }
 
     /// The tab id the service knows a browsing context by.
