@@ -276,48 +276,62 @@ async fn a_click_that_waits_for_a_cleanup_takes_no_tab_from_a_newer_one() {
 /// click that came before the other tab was taken ends, a later one lands.
 #[tokio::test]
 async fn a_click_behind_a_hanging_one_takes_no_tab_from_a_newer_one() {
+    for click_back in [false, true] {
+        let (env, other) = start_hanging().await;
+        let client = connect(&env).await;
+        let mut events = env.events().await;
+        let click_at = |x| client.request(drive_op(&env, &env.tab, click(x, 2.0)));
+        let mut hanging = pin!(click_at(1.0));
+        tokio::select! {
+            _ = &mut hanging => panic!("the page hangs"),
+            event = lease_event(&mut events) => assert_eq!(event, taken(&env.tab)),
+        }
+        let mut older = pin!(click_at(2.0));
+        still_waits(&mut older).await;
+        take_at_once(&client, &env, &other).await;
+        let mut newest = pin!(click_at(3.0));
+        if click_back {
+            still_waits(&mut newest).await;
+        }
+
+        awake(&env);
+        hanging.await.unwrap().result.unwrap();
+        let ended = older.await.unwrap().result.unwrap_err();
+        assert_eq!(ended.code(), Some(ErrorCode::Interrupted));
+        let mut landed = vec!["drive_click t1 1,2 1"];
+        if click_back {
+            newest.await.unwrap().result.unwrap();
+            landed.push("drive_click t1 3,2 1");
+        }
+        let driven = if click_back { &env.tab } else { &other };
+        assert!(drives(&env, &client, driven).await);
+        assert_eq!(env.lines("drive_click t1"), landed);
+    }
+}
+
+/// The person clicks back in the first tab, then again in the one they still
+/// drive: that is their newest click.
+#[tokio::test]
+async fn a_click_in_the_driven_tab_ends_one_that_waits_in_another() {
     let (env, other) = start_hanging().await;
     let client = connect(&env).await;
-    let click_at = |x| client.request(drive_op(&env, &env.tab, click(x, 2.0)));
-    let mut hanging = pin!(click_at(1.0));
-    still_waits(&mut hanging).await;
-    let mut older = pin!(click_at(2.0));
-    still_waits(&mut older).await;
+    let mut events = env.events().await;
+    let mut hanging = pin!(drive(&client, &env, &env.tab, click(1.0, 2.0)));
+    tokio::select! {
+        () = &mut hanging => panic!("the page hangs"),
+        event = lease_event(&mut events) => assert_eq!(event, taken(&env.tab)),
+    }
+    take_at_once(&client, &env, &other).await;
+    let mut back = pin!(client.request(drive_op(&env, &env.tab, click(5.0, 6.0))));
+    still_waits(&mut back).await;
     take_at_once(&client, &env, &other).await;
 
     awake(&env);
-    hanging.await.unwrap().result.unwrap();
-    let ended = older.await.unwrap().result.unwrap_err();
+    hanging.await;
+    let ended = back.await.unwrap().result.unwrap_err();
     assert_eq!(ended.code(), Some(ErrorCode::Interrupted));
     assert!(drives(&env, &client, &other).await);
     assert_eq!(env.lines("drive_click t1"), ["drive_click t1 1,2 1"]);
-}
-
-/// Both wait behind the hanging click when the page wakes up.
-#[tokio::test]
-async fn a_click_back_in_a_hanging_tab_lands_after_an_older_one_ended() {
-    let (env, other) = start_hanging().await;
-    let client = connect(&env).await;
-    let click_at = |x| client.request(drive_op(&env, &env.tab, click(x, 2.0)));
-    let mut hanging = pin!(click_at(1.0));
-    still_waits(&mut hanging).await;
-    let mut older = pin!(click_at(2.0));
-    still_waits(&mut older).await;
-    take_at_once(&client, &env, &other).await;
-    let mut newest = pin!(click_at(3.0));
-    still_waits(&mut newest).await;
-
-    awake(&env);
-    let (hanging, older, newest) = tokio::join!(hanging, older, newest);
-    hanging.unwrap().result.unwrap();
-    let ended = older.unwrap().result.unwrap_err();
-    assert_eq!(ended.code(), Some(ErrorCode::Interrupted));
-    newest.unwrap().result.unwrap();
-    assert!(drives(&env, &client, &env.tab).await);
-    assert_eq!(
-        env.lines("drive_click t1"),
-        ["drive_click t1 1,2 1", "drive_click t1 3,2 1"]
-    );
 }
 
 /// The late cleanup of the first tab lets go of no button in the next one.

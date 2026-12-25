@@ -396,8 +396,8 @@ struct Driven {
 struct Drive {
     driven: Driven,
     tab: Arc<DrivenTab>,
-    /// When the input that took the tab came.
-    asked: Instant,
+    /// When its newest input came that would have taken the tab.
+    asked: std::sync::Mutex<Instant>,
     /// Alive while the first input still takes the tab, which can wait for an
     /// agent's call: the connection has no lease yet.
     taking: std::sync::Weak<()>,
@@ -6278,6 +6278,13 @@ impl Service {
         self.check_other_driver(conn, access).await?;
         let held = entry.leases.holder(&client) == Some(conn);
         let driving = held && self.drives(&driven);
+        if driving
+            && !continues(&input)
+            && let Some(drive) = self.drive.borrow().as_ref().filter(|d| d.driven == driven)
+        {
+            let mut newest = lock(&drive.asked);
+            *newest = asked.max(*newest);
+        }
         // The rest of a gesture, a scroll or a density belongs to whoever
         // drives the tab now: a driver that lost it (evicted, handed back)
         // must not take it again with a late move.
@@ -6332,7 +6339,7 @@ impl Service {
                 if let Some(earlier) = earlier.filter(|d| elsewhere(&d.driven)) {
                     // A person who went on to another tab while this waited
                     // does not expect this input any more.
-                    if earlier.asked > asked && self.is_live(&earlier).await {
+                    if *lock(&earlier.asked) > asked && self.is_live(&earlier).await {
                         return Err(replaced().into());
                     }
                     self.end_earlier_drive(earlier).await;
@@ -6344,7 +6351,7 @@ impl Service {
                 self.drive.send_replace(Some(Arc::new(Drive {
                     driven: driven.clone(),
                     tab: state.clone(),
-                    asked,
+                    asked: asked.into(),
                     taking: Arc::downgrade(&taking),
                 })));
             }
