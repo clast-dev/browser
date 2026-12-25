@@ -243,6 +243,7 @@ impl Shell {
                             .and_then(|access| access.agent.as_ref())
                             .map(|agent| agent_chip(&agent.mark));
                         let held = access.is_some_and(|access| access.held);
+                        let asks = !active && self.personal.asks(&tab);
                         let title = page
                             .info
                             .as_ref()
@@ -288,6 +289,12 @@ impl Shell {
                             )
                             .children(chip)
                             .when(held, |row| row.child(held_marker()))
+                            .when(asks, |row| {
+                                let id = SharedString::from(format!("asks-{}", page.tab.0));
+                                let marker = row_marker(IconName::Download, theme::INFO);
+                                let hint = "Waiting for your answer";
+                                row.child(hinted(id, hint, Place::Pointer, marker))
+                            })
                             .when(!self.sidebar_collapsed, |row| {
                                 row.child(
                                     Button::new(SharedString::from(format!(

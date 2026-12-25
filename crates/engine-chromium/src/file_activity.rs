@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use clast_browser_engine::{
     AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, TabId,
@@ -16,6 +17,8 @@ use crate::cdp::{Cdp, Event};
 use crate::download_target::{self, Saves, Staging};
 
 const RECENT_DOWNLOADS: usize = 256;
+/// How long a new tab that shows a page may take to become a tab here.
+const ADOPTED_WITHIN: Duration = Duration::from_secs(2);
 
 pub(super) fn intercept_picker() -> (&'static str, Value) {
     (
@@ -30,6 +33,7 @@ pub(super) struct Files {
     ready: watch::Receiver<bool>,
     open: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
+    closes: Arc<AtomicBool>,
     // Dropping the context ends the receiver in the actor.
     _lifetime: watch::Sender<()>,
 }
@@ -85,6 +89,7 @@ impl Files {
         let roots = Arc::default();
         let open = Arc::new(AtomicBool::new(true));
         let active = Arc::default();
+        let closes = Arc::default();
         let (ready, setup) = watch::channel(false);
         let (lifetime, ending) = watch::channel(());
         let events = cdp.subscribe_files();
@@ -103,6 +108,7 @@ impl Files {
             staging: None,
             open: open.clone(),
             active: Arc::clone(&active),
+            closes: Arc::clone(&closes),
             work: JoinSet::new(),
         };
         tokio::spawn(actor.run(events, ending, ready));
@@ -112,6 +118,7 @@ impl Files {
             ready: setup,
             open,
             active,
+            closes,
             _lifetime: lifetime,
         }
     }
@@ -141,6 +148,26 @@ impl Files {
         if let Some(root) = lock(&self.roots).get_mut(session) {
             root.opening = opening;
         }
+    }
+
+    pub(super) fn shown(&self, session: &str) {
+        if let Some(root) = lock(&self.roots).get_mut(session) {
+            root.shown = true;
+        }
+    }
+
+    pub(super) fn keep_tab(&self, tab: &TabId) {
+        for root in lock(&self.roots).values_mut() {
+            root.shown |= &root.tab == tab;
+        }
+    }
+
+    pub(super) fn closes_download_tabs(&self) -> bool {
+        self.closes.load(Ordering::Acquire)
+    }
+
+    pub(super) fn close_download_tabs(&self) {
+        self.closes.store(true, Ordering::Release);
     }
 
     pub(super) fn close_tab(&self, tab: &TabId) {
@@ -176,6 +203,8 @@ struct Actor {
     staging: Option<Arc<Staging>>,
     open: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
+    /// Whether a tab that only downloads closes.
+    closes: Arc<AtomicBool>,
     work: JoinSet<Job>,
 }
 
@@ -506,8 +535,12 @@ impl Actor {
         };
         let Some(node) = p["backendNodeId"].as_u64() else {
             // showOpenFilePicker has already rejected; there is no input to fill.
-            self.apps
-                .report(&source.tab, FileActivity::FilePicker, FileOutcome::Refused);
+            self.apps.report(
+                &source.tab,
+                FileActivity::FilePicker,
+                FileOutcome::Refused,
+                None,
+            );
             return;
         };
         let key = (session.to_owned(), node);
@@ -554,31 +587,43 @@ impl Actor {
                 .map(|doc| doc.source.clone())
                 .or_else(|| session.and_then(|session| self.session(session)))
         };
-        let Some(from) = from else { return };
+        let Some(mut from) = from else { return };
+        // Empty, or with a page that this has not heard of yet.
+        let unknown = opener.is_some() || (root.is_some() && document.is_none());
+        let tab =
+            (frame.filter(|_| unknown && self.closes.load(Ordering::Acquire))).map(|target| {
+                NewTab {
+                    cdp: self.cdp.clone(),
+                    roots: self.roots.clone(),
+                    target: target.to_owned(),
+                }
+            });
         if self.seen.len() == RECENT_DOWNLOADS {
             self.seen.pop_front();
         }
         self.seen.push_back(guid.to_owned());
         let opening = root.is_some_and(|root| root.opening);
-        let answer = match (attached, allowed && !opening) {
-            (true, true) => self.apps.request(
-                &from.tab,
-                from.origin,
-                AppWant::Download {
-                    url: p["url"].as_str().unwrap_or_default().into(),
-                    filename: p["suggestedFilename"].as_str().unwrap_or_default().into(),
-                },
-                &from.passwords.read().values(),
-            ),
-            _ => {
-                let outcome = if attached || opening {
-                    FileOutcome::Refused
-                } else {
-                    FileOutcome::NoApp
-                };
-                self.apps.report(&from.tab, FileActivity::Download, outcome);
-                None
-            }
+        let asks = attached && allowed && !opening;
+        if !asks {
+            let outcome = if attached || opening {
+                FileOutcome::Refused
+            } else {
+                FileOutcome::NoApp
+            };
+            self.apps
+                .report(&from.tab, FileActivity::Download, outcome, None);
+        }
+        let want = AppWant::Download {
+            url: p["url"].as_str().unwrap_or_default().into(),
+            filename: p["suggestedFilename"].as_str().unwrap_or_default().into(),
+        };
+        let ask = |apps: &dyn AppRequests, from: &Source, want| {
+            let passwords = from.passwords.read().values();
+            apps.request(&from.tab, from.origin.clone(), want, &passwords)
+        };
+        let asked = match &tab {
+            None if asks => ask(&*self.apps, &from, want.clone()),
+            _ => None,
         };
         let Some(staging) = &self.staging else { return };
         let job = Transfer {
@@ -589,11 +634,14 @@ impl Actor {
             guid: guid.to_owned(),
             running: true,
         };
-        let Some(answer) = answer else {
-            // Drop asks Chromium to cancel and removes anything already on
-            // disk. Terminal progress also cleans up a racing write.
+        if asked.is_none() && !(asks && tab.is_some()) {
+            // Dropping the job asks Chromium to cancel and removes anything
+            // already on disk. Terminal progress also cleans up a racing write.
+            if let Some(tab) = tab {
+                tokio::spawn(async move { tab.settle(&mut from).await });
+            }
             return;
-        };
+        }
         let (progress, terminal) = watch::channel(Progress::Running);
         self.downloads.insert(guid.to_owned(), progress);
         let (apps, open, active) = (self.apps.clone(), self.open.clone(), self.active.clone());
@@ -602,8 +650,18 @@ impl Actor {
         self.work.spawn(async move {
             let _active = active;
             let guid = job.guid.clone();
-            if let Some(outcome) = job.finish(answer, terminal, open).await {
-                apps.report(&from.tab, FileActivity::Download, outcome);
+            let asked = match tab {
+                Some(tab) => {
+                    tab.settle(&mut from).await;
+                    ask(&*apps, &from, want)
+                }
+                None => asked,
+            };
+            if let Some(mut answer) = asked
+                && let Some(outcome) = job.finish(&mut answer, terminal, open).await
+            {
+                let request = Some(answer.request());
+                apps.report(&from.tab, FileActivity::Download, outcome, request);
             }
             Job::Download(guid)
         });
@@ -632,6 +690,50 @@ impl Actor {
                     json!({ "browserContextId": self.context, "guid": guid }),
                 );
             }
+        }
+    }
+}
+
+/// A new tab that began a download before its page was known.
+struct NewTab {
+    cdp: Arc<Cdp>,
+    roots: Arc<Mutex<HashMap<String, Root>>>,
+    target: String,
+}
+
+impl NewTab {
+    /// Closes it if it is empty. If it came to show a page after all, that
+    /// page asks and not the one that opened it: `from` becomes that page.
+    async fn settle(self, from: &mut Source) {
+        let target = json!({ "targetId": self.target });
+        let info = self.cdp.call(None, "Target.getTargetInfo", target.clone());
+        let info = info.await.unwrap_or_default();
+        match info.pointer("/targetInfo/url").and_then(Value::as_str) {
+            None => {}
+            Some("" | "about:blank") => {
+                let used = |root: &Root| root.frame == self.target && root.shown;
+                if !lock(&self.roots).values().any(used) {
+                    (self.cdp).send_and_forget(None, "Target.closeTarget", target);
+                }
+            }
+            Some(url) => {
+                // The window is adding the tab now, or it closed again.
+                let root = tokio::time::timeout(ADOPTED_WITHIN, self.adopted());
+                if let Ok(root) = root.await {
+                    *from = root.source();
+                }
+                from.origin = security_origin(&json!(url));
+            }
+        }
+    }
+
+    async fn adopted(&self) -> Root {
+        loop {
+            let root = |root: &&Root| root.frame == self.target;
+            if let Some(root) = lock(&self.roots).values().find(root) {
+                return root.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -678,13 +780,13 @@ struct Transfer {
 impl Transfer {
     async fn finish(
         mut self,
-        mut answer: AppDecision,
+        answer: &mut AppDecision,
         mut progress: watch::Receiver<Progress>,
         open: Arc<AtomicBool>,
     ) -> Option<FileOutcome> {
         let settled = tokio::select! {
             biased;
-            answer = answer.wait() => Some(answer),
+            given = answer.wait() => Some(given),
             _ = progress.wait_for(|p| *p == Progress::Failed) => None,
         };
         let Some(answer) = settled else {
@@ -755,10 +857,13 @@ async fn choose(
     multiple: bool,
 ) {
     let mut notified = false;
-    let refuse = || apps.report(&source.tab, FileActivity::FilePicker, FileOutcome::Refused);
+    let refuse = |request| {
+        let refused = FileOutcome::Refused;
+        apps.report(&source.tab, FileActivity::FilePicker, refused, request);
+    };
     let work = async {
         let Some(input) = Input::resolve(&cdp, session, frame, *node).await else {
-            refuse();
+            refuse(None);
             return;
         };
         let attrs = cdp
@@ -778,19 +883,20 @@ async fn choose(
                     .any(|name| name == "webkitdirectory")
         });
         notified = true;
-        let answer = if supported {
-            match apps.request(
+        let mut pending = if supported {
+            apps.request(
                 &source.tab,
                 source.origin,
                 AppWant::Files { multiple },
                 &source.passwords.read().values(),
-            ) {
-                Some(mut pending) => pending.wait().await,
-                None => None,
-            }
+            )
         } else {
-            refuse();
+            refuse(None);
             None
+        };
+        let answer = match &mut pending {
+            Some(pending) => pending.wait().await,
+            None => None,
         };
         if let Some(AppAnswer::Files { paths }) = answer {
             let files: Vec<_> = paths.into_iter().map(|path| path.0).collect();
@@ -805,7 +911,7 @@ async fn choose(
             {
                 return;
             }
-            refuse();
+            refuse(pending.as_ref().map(AppDecision::request));
         }
         input.cancel().await;
     };
@@ -815,7 +921,7 @@ async fn choose(
         () = work => false,
     };
     if interrupted && !notified {
-        refuse();
+        refuse(None);
     }
 }
 
@@ -854,15 +960,35 @@ impl<'a> Input<'a> {
             .await
             .ok()?;
         let id = element["object"]["objectId"].as_str()?.to_owned();
-        Some(Self { cdp, session, id })
+        let input = Self { cdp, session, id };
+        // Only this isolated world sees the property.
+        input
+            .run("function () { this.clastFilesBefore = this.files; }")
+            .await;
+        Some(input)
+    }
+
+    async fn run(&self, function: &str) {
+        let call = json!({
+            "objectId": self.id,
+            "functionDeclaration": function,
+            "returnByValue": true,
+        });
+        let _ = (self.cdp)
+            .call(Some(self.session), "Runtime.callFunctionOn", call)
+            .await;
     }
 
     async fn cancel(&self) {
-        let _ = self.cdp.call(Some(self.session), "Runtime.callFunctionOn", json!({
-            "objectId": self.id,
-            "functionDeclaration": "function () { this.dispatchEvent(new Event('cancel', { bubbles: true })); }",
-            "returnByValue": true,
-        })).await;
+        // Files that came another way meanwhile, by an agent's upload, are
+        // the page's answer: a cancel after them could make it drop them.
+        self.run(
+            "function () { \
+                if (this.files !== this.clastFilesBefore) return; \
+                this.dispatchEvent(new Event('cancel', { bubbles: true })); \
+            }",
+        )
+        .await;
     }
 }
 
@@ -915,7 +1041,7 @@ mod tests {
             self.2.fetch_add(1, Ordering::Relaxed);
         }
 
-        fn report(&self, _: &TabId, _: FileActivity, _: FileOutcome) {}
+        fn report(&self, _: &TabId, _: FileActivity, _: FileOutcome, _: Option<u64>) {}
     }
 
     /// Tab `t1` shows a page of `one.test` in target `A` and opened target
@@ -943,6 +1069,7 @@ mod tests {
             staging: None,
             open: Arc::new(AtomicBool::new(true)),
             active: Arc::default(),
+            closes: Arc::default(),
             work: JoinSet::new(),
         };
         let root = |frame: &str, tab: &str, shown| Root {

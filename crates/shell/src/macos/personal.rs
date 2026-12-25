@@ -1,13 +1,17 @@
 //! The service reaches a personal tab only while the person shares it
 //! ([`share`]). Only this window has the sender for its Chromium process and
 //! the input channel for its view.
+mod files;
 pub(super) mod share;
 
 use self::share::{Access, Command as ShareCommand, Relays, ShareReply, Shared};
 use super::*;
 use crate::{PERSONAL_COPIED, share_notice, share_text};
 use clast_browser_sdk::settings::{File, Key};
-use clast_browser_view::personal::{EngineError, Personal, PersonalContext, TabId, TabInfo};
+use clast_browser_view::personal::{
+    DOWNLOAD_STARTED, EngineError, FileAnswers, FileEvent, Personal, PersonalContext, TabId,
+    TabInfo,
+};
 
 pub(super) fn prefers_chromium(dir: Option<&std::path::Path>) -> bool {
     dir.and_then(|dir| File::read(dir).ok())
@@ -33,6 +37,7 @@ pub(super) enum Reply {
     Closed(Tab),
     Failed(String),
     Exited,
+    File(FileEvent, FileAnswers),
     Share(Tab, ShareReply),
     /// The workspace of the shared and annotated tabs, which is no session
     /// to list.
@@ -52,12 +57,16 @@ pub(super) fn start(
 ) -> (mpsc::Sender<Request>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel(32);
     let task = tokio::spawn(async move {
-        let mut runtime = dir.map(Personal::new);
+        let mut runtime = dir.map(|dir| {
+            let mut browser = Personal::new(dir);
+            let files = browser.answer_files();
+            (browser, files)
+        });
         let mut stream: Option<(Tab, Stream)> = None;
         let mut relays = Relays::new(service, updates.clone());
         let mut loads = std::collections::HashMap::<String, tokio::task::JoinHandle<()>>::new();
         loop {
-            let Some(browser) = runtime.as_mut() else {
+            let Some((browser, (answers, files))) = runtime.as_mut() else {
                 if rx.recv().await.is_none() {
                     break;
                 }
@@ -72,6 +81,15 @@ pub(super) fn start(
                 request = rx.recv() => {
                     let Some(request) = request else { break };
                     Some(request)
+                }
+                Some(event) = files.recv() => {
+                    let over = matches!(event, FileEvent::Saved(..));
+                    let event = Reply::File(event, answers.clone());
+                    let _ = updates.send(Update::Personal(event)).await;
+                    if over {
+                        browser.end_unused().await;
+                    }
+                    continue;
                 }
                 () = browser.pages_changed() => if browser.exited() {
                     None
@@ -194,7 +212,7 @@ pub(super) fn start(
             task.abort();
         }
         relays.end().await;
-        if let Some(browser) = runtime.as_mut() {
+        if let Some((browser, _)) = runtime.as_mut() {
             browser.shutdown().await;
         }
     });
@@ -249,6 +267,8 @@ async fn navigate(
     };
     match result {
         Ok(()) | Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_)) => {}
+        // The window asks about it.
+        Err(EngineError::NavigationFailed(why)) if why == DOWNLOAD_STARTED => {}
         Err(error) => {
             let reply = Reply::NavigationFailed(tab, error.to_string());
             let _ = updates.send(Update::Personal(reply)).await;
@@ -261,6 +281,8 @@ pub(super) struct Page {
     pub(super) info: Option<TabInfo>,
     pub(super) webkit: Option<open_in::NativePage>,
     pub(super) isolated: bool,
+    /// The tab on show when a page opened this one.
+    from: Option<Tab>,
 }
 
 impl Page {
@@ -270,6 +292,7 @@ impl Page {
             info: None,
             webkit: None,
             isolated: false,
+            from: None,
         }
     }
 }
@@ -289,6 +312,7 @@ pub(super) struct Ui {
     lent: Option<String>,
     /// The tabs the person annotated, which that one knows for their notes.
     pub(super) noted: std::collections::HashSet<Tab>,
+    files: files::Files,
     /// The tab the paste notice is about.
     pub(super) share_notice: Option<Tab>,
     _events: gpui::Subscription,
@@ -342,6 +366,7 @@ impl Ui {
             workspaces: Default::default(),
             lent: None,
             noted: Default::default(),
+            files: Default::default(),
             share_notice: None,
             _events: events,
         }
@@ -361,6 +386,11 @@ impl Ui {
         let mut claimed = self.shares.iter().filter(|(_, shared)| shared.claimed);
         let owner = claimed.find(|(_, shared)| shared.pages.contains_key(tab));
         owner.map(|(owner, _)| owner.clone())
+    }
+
+    /// Whether the page of `tab` waits for the person's answer.
+    pub(super) fn asks(&self, tab: &Tab) -> bool {
+        self.files.asks(tab)
     }
 
     /// What an agent has of `tab`, shared itself or opened by a shared one.
@@ -577,6 +607,7 @@ impl Shell {
             Reply::Popup(tab, isolated) => {
                 let mut page = Page::new(tab.clone());
                 page.isolated = isolated;
+                page.from = self.personal_tab().cloned();
                 self.personal.tabs.push(page);
                 if self.personal_tab().is_some() {
                     self.select_personal(tab, window, cx);
@@ -588,10 +619,14 @@ impl Shell {
                 self.select_personal(tab, window, cx);
             }
             Reply::Closed(tab) => {
-                self.personal.tabs.retain(|p| p.tab != tab);
+                let tabs = &mut self.personal.tabs;
+                let gone = tabs.iter().position(|p| p.tab == tab);
+                let from = gone.and_then(|at| tabs.remove(at).from);
                 if self.personal_tab() == Some(&tab) {
                     self.stop_watching(cx);
-                    if let Some(page) = self.personal.tabs.last() {
+                    let tabs = &self.personal.tabs;
+                    let back = tabs.iter().find(|p| Some(&p.tab) == from.as_ref());
+                    if let Some(page) = back.or(tabs.last()) {
                         self.select_personal(page.tab.clone(), window, cx);
                     } else if self.frame.active().is_none() {
                         self.show_home(window, cx);
@@ -607,6 +642,7 @@ impl Shell {
                 self.personal.opening = false;
                 self.error = Some(format!("Chromium: {error}"));
             }
+            Reply::File(event, answers) => self.personal_file(event, answers, window, cx),
             Reply::Share(tab, reply) => self.personal_share(tab, reply, cx),
             Reply::Lent(id) => {
                 self.personal.workspaces.insert(id.clone());
@@ -1293,6 +1329,33 @@ mod tests {
             shell.personal_reply(noted("old"), window, cx);
             shell.select_personal(tab, window, cx);
             assert_eq!(annotated(), []);
+        });
+        shown.unwrap();
+    }
+
+    #[gpui::test]
+    fn a_tab_a_page_opened_closes_back_to_where_it_came_from(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let shown = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(16);
+            shell.personal.requests = Some(requests);
+            let [opener, other, popup] = ["t1", "t2", "t3"].map(|id| Tab(id.into()));
+            for id in [&opener, &other] {
+                shell.personal.tabs.push(Page::new(id.clone()));
+            }
+            shell.select_personal(opener.clone(), window, cx);
+            shell.personal_reply(Reply::Popup(popup.clone(), false), window, cx);
+            assert_eq!(shell.personal_tab(), Some(&popup));
+            shell.personal_reply(Reply::Closed(popup), window, cx);
+            assert_eq!(shell.personal_tab(), Some(&opener));
+            shell.personal_reply(Reply::Closed(opener), window, cx);
+            assert_eq!(shell.personal_tab(), Some(&other));
         });
         shown.unwrap();
     }
