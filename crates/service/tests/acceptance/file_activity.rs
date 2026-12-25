@@ -74,7 +74,8 @@ async fn workspace(socket: &Path, owner: &str) -> Workspace {
 }
 
 async fn click(agent: &mut Client, tab: &Tab, name: &str) {
-    let text = agent.snapshot(tab).await.unwrap().content.text;
+    // A page a link opened is listed before its content arrives.
+    let text = snapshot_with(agent, tab, name).await;
     agent.click(tab, &ref_of(&text, name)).await.unwrap();
 }
 
