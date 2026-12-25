@@ -377,7 +377,10 @@ A host that runs a tab's calls one at a time, in the order they come, declares
 service keeps a page load, `stop`, `close_tab` or `set_viewport` until the host
 has answered the tab's earlier calls, except screenshots of the viewport, and
 refuses it when a person takes the tab meanwhile. The tab's later calls wait
-behind it.
+behind it. One `close_tab` comes sooner: when the client of an `open_tab` is
+gone before the host answered it, the service closes the tab at once. The host
+should then stop the load, not finish it first. A host without `tab_order` gets
+no such call, because it could run the close before the open.
 
 A host that declares `drive` can get a person's input for one tab while it still
 handles an input for another, as when the first one's page hangs. Each input

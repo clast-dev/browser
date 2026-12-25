@@ -238,6 +238,7 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
         events: tokio::sync::Mutex::new(sender.clone()),
         sender,
         tabs: Default::default(),
+        closes: Default::default(),
         driven: Default::default(),
     };
     let terminated = crate::daemon::terminated().map_err(|e| format!("signal handler: {e}"))?;
@@ -372,7 +373,7 @@ struct Tabs {
     open: HashMap<String, Tab>,
     /// Popups announced so far; names the next one `p<n>`.
     popups: u64,
-    /// The tabs a call closes, until it is answered.
+    /// The tabs a call closes, from its arrival until it is answered.
     closing: HashSet<String>,
 }
 
@@ -403,6 +404,8 @@ struct Session {
     /// between: [`Self::announce_popups`] takes one it finds only there for a
     /// popup.
     tabs: std::sync::Mutex<Tabs>,
+    /// Woken when a call that closes a tab comes ([`Tabs::closing`]).
+    closes: tokio::sync::Notify,
     /// When a person last sent input. The popup it opened is announced by
     /// the next poll, which must not hold up their next one.
     driven: std::sync::Mutex<Option<tokio::time::Instant>>,
@@ -416,7 +419,13 @@ impl Session {
         loop {
             let mut next = tokio::select! {
                 call = calls.next_call() => match call? {
-                    Some(call) => lanes.arrived(call),
+                    Some(call) => {
+                        if matches!(call.call, HostOp::CloseTab) {
+                            lock(&self.tabs).closing.insert(call.tab.clone());
+                            self.closes.notify_waiters();
+                        }
+                        lanes.arrived(call)
+                    }
                     None => return Ok(()),
                 },
                 Some(done) = running.next() => {
@@ -477,7 +486,16 @@ impl Session {
         let closes = matches!(call.call, HostOp::CloseTab);
         let _closing = closes.then(|| Closing::new(self, &call.tab));
         let dialogs = self.tab(&call.tab, |tab| tab.dialogs).unwrap_or_default();
-        let mut result = match tokio::time::timeout_at(deadline, self.run(&call)).await {
+        let run = async {
+            match call.call {
+                HostOp::OpenTab { .. } => tokio::select! {
+                    opened = self.run(&call) => opened,
+                    () = self.closes(&call.tab) => Err(EngineError::UnknownTab(call.tab.clone())),
+                },
+                _ => self.run(&call).await,
+            }
+        };
+        let mut result = match tokio::time::timeout_at(deadline, run).await {
             Ok(result) => result,
             Err(_) => Err(EngineError::Timeout(format!(
                 "Firefox did not finish within the call's {} ms",
@@ -539,6 +557,17 @@ impl Session {
             let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
         }
         Ok(())
+    }
+
+    /// Returns once a call that closes `tab` has come.
+    async fn closes(&self, tab: &str) {
+        loop {
+            let more = self.closes.notified();
+            if lock(&self.tabs).closing.contains(tab) {
+                return;
+            }
+            more.await;
+        }
     }
 
     /// Closes the Firefox tab behind `tab`, if it is open.

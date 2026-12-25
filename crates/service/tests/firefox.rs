@@ -1320,6 +1320,38 @@ async fn a_page_that_never_loads_times_out_and_the_workspace_stays() {
     ws.snapshot(&tab).await.unwrap();
 }
 
+/// An open cut off while its page loads leaves no tab: nobody got its id.
+/// The page's own connection ends too, so Firefox closed the tab.
+#[tokio::test]
+async fn an_open_cut_off_by_its_client_leaves_no_firefox_tab() {
+    let service = Service::start().await;
+    let token = service.firefox_token().await;
+    let connect = || Client::connect_negotiated(&service.socket, &token);
+    let mut watcher = connect().await.unwrap();
+    let kept = watcher.open_tab(None).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hang", listener.local_addr().unwrap());
+
+    for hangs_up in [false, true] {
+        let mut agent = connect().await.unwrap();
+        let mut page = tokio::select! {
+            page = listener.accept() => page.unwrap().0,
+            opened = agent.open_tab(Some(&url)) => panic!("loaded: {opened:?}"),
+        };
+        // The call is dropped here, its connection only when it `hangs_up`.
+        let _agent = (!hangs_up).then_some(agent);
+
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            let _ = page.read_to_end(&mut Vec::new()).await;
+        });
+        assert!(closed.await.is_ok(), "still loads (hangs_up: {hangs_up})");
+        let tabs = watcher.list_tabs().await.unwrap();
+        let tabs: Vec<_> = tabs.into_iter().map(|t| t.tab).collect();
+        assert_eq!(tabs, [kept.clone()], "hangs_up: {hangs_up}");
+    }
+    watcher.snapshot(&kept).await.unwrap();
+}
+
 /// A page's `window.open` makes a tab: the service lists it, announces it
 /// to subscribers, serves it like any tab and frees it when it closes.
 #[tokio::test]

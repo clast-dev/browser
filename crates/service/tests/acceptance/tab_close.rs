@@ -85,6 +85,33 @@ async fn a_call_running_while_its_tab_closes_says_so() {
     assert!(cut > 0, "no call was still running at any close");
 }
 
+/// #862: as in Firefox (`an_open_cut_off_by_its_client_leaves_no_firefox_tab`).
+#[tokio::test]
+async fn an_open_cut_off_by_its_client_leaves_no_tab() {
+    let (service, (base, mut slow)) = (Service::start().await, serve().await);
+    let owner = service.owner_token();
+    let mut owner = Client::connect(&service.socket, &owner).await.unwrap();
+    let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
+    let token = owner.create_workspace_on(options).await.unwrap().token;
+    let connect = || Client::connect_negotiated(&service.socket, &token);
+    let mut watcher = connect().await.unwrap();
+    for hangs_up in [false, true] {
+        let mut agent = connect().await.unwrap();
+        let url = format!("{base}/slow");
+        tokio::select! {
+            _ = slow.recv() => {}
+            opened = agent.open_tab(Some(&url)) => panic!("loaded: {opened:?}"),
+        }
+        // The call is dropped here, its connection only when it `hangs_up`.
+        let _agent = (!hangs_up).then_some(agent);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !watcher.list_tabs().await.unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "hangs_up: {hangs_up}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_load_under_way_ends_with_its_tab() {
     let (service, (base, mut slow)) = (Service::start().await, serve().await);
