@@ -1244,6 +1244,7 @@ struct Tab {
     /// screenshot. Chromium drops a screencast frame the resize overtook,
     /// and a page that does not change paints no other (#423).
     resized: std::sync::Mutex<Option<Scaled>>,
+    clips: tokio::sync::watch::Sender<Clips>,
     /// A person's button is down ([`DriveInput::Down`]): a scaled stream
     /// takes no screenshot meanwhile.
     pressed: AtomicBool,
@@ -1288,6 +1289,82 @@ struct Returning {
 struct Scaled {
     scale: f64,
     css: [f64; 2],
+}
+
+/// A tab's screenshots of something else than the view. Chromium's own frames
+/// show those too, with the part of the page that moved for one, and on a page
+/// that stands still no other frame follows (#813).
+#[derive(Clone, Copy, Default)]
+struct Clips {
+    /// Those whose page may not be as it was before.
+    open: usize,
+    over: u64,
+    /// How many were over when the view was last known to show that
+    /// ([`Tab::leave_clips`]).
+    left: u64,
+}
+
+impl Tab {
+    /// Waits until the view shows the page as it was before its [`Clips`]. The
+    /// caller holds the capture lock, so that no other opens.
+    async fn leave_clips(&self, cdp: &Cdp) {
+        let mut clips = self.clips.subscribe();
+        let over = match clips.wait_for(|clips| clips.open == 0).await {
+            Ok(clips) if clips.left != clips.over => clips.over,
+            _ => return,
+        };
+        // The page has painted, but Chromium can still show the picture before
+        // that. It shows the new one once a screenshot is done; what that one
+        // has in it does not matter. None during a person's drag (`pressed`).
+        if self.pressed.load(Ordering::Relaxed) {
+            tokio::time::sleep(PRESSED_CLIP_WAIT).await;
+        } else {
+            let revision = self.revision.get();
+            let picture = json!({ "format": "jpeg", "quality": 1 });
+            let shot = cdp.call(Some(&self.session), "Page.captureScreenshot", picture);
+            unless_left(|| self.revision.get() != revision, shot).await;
+        }
+        // Nothing changes for who waits for them.
+        self.clips.send_if_modified(|clips| {
+            clips.left = over;
+            false
+        });
+    }
+}
+
+/// One of a tab's [`Clips`]. Dropped once the page was told to be as before, it
+/// lasts until the page has painted that.
+struct Clipping {
+    engine: Arc<Shared>,
+    tab: Arc<Tab>,
+}
+
+impl Clipping {
+    /// Before anything moves.
+    fn new(engine: &Arc<Shared>, tab: &Arc<Tab>) -> Self {
+        tab.clips.send_modify(|clips| clips.open += 1);
+        Self {
+            engine: Arc::clone(engine),
+            tab: Arc::clone(tab),
+        }
+    }
+}
+
+impl Drop for Clipping {
+    fn drop(&mut self) {
+        let (engine, tab) = (Arc::clone(&self.engine), Arc::clone(&self.tab));
+        // None while the program ends.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            engine.painted_again(&tab).await;
+            tab.clips.send_modify(|clips| {
+                clips.open -= 1;
+                clips.over += 1;
+            });
+        });
+    }
 }
 
 #[derive(Default)]
@@ -2964,6 +3041,7 @@ impl Shared {
             rules_turn: Arc::default(),
             view_size: std::sync::Mutex::new(None),
             resized: Default::default(),
+            clips: Default::default(),
             pressed: AtomicBool::default(),
             capture: Arc::default(),
             drawn: Mutex::default(),
@@ -4654,6 +4732,33 @@ impl Shared {
         in_page(r, self.element(tab, r).await?)
     }
 
+    /// Returns once the page shows what it was told before. Its answer alone
+    /// comes too early: Chromium can still show the picture before that. A
+    /// page that paints nothing gets a quarter of a second, and one with a
+    /// dialog as long as that is open, since it does nothing until then.
+    async fn painted_again(&self, tab: &Tab) {
+        let mut shown = tab.revision.dialog();
+        while shown.wait_for(Option::is_none).await.is_ok() {
+            let painted = async {
+                let context = self.isolated_world(tab).await?;
+                let painted = "new Promise((done) => {
+                    requestAnimationFrame(() => requestAnimationFrame(done));
+                    setTimeout(done, 250);
+                })";
+                let painted = json!({
+                    "expression": painted, "contextId": context, "awaitPromise": true,
+                });
+                self.call(tab, "Runtime.evaluate", painted).await
+            };
+            if !matches!(
+                painted.await,
+                Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_))
+            ) {
+                return;
+            }
+        }
+    }
+
     async fn viewport_sample(&self, tab: &Tab) -> Result<[f64; 6]> {
         // innerWidth counts the scrollbar shown in the PNG. The isolated
         // world's reads are the page's, out of its scripts' reach.
@@ -5842,9 +5947,18 @@ impl ChromiumContext {
                 if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
                     return Err(EngineError::CannotCapture("pointer button held".into()));
                 }
+                let left = async {
+                    tab.leave_clips(&self.cdp).await;
+                    Ok(())
+                };
+                self.unless_dialog(&tab, left).await?;
                 Some(Capturing::from(guard))
             }
-            Area::Element(_) => Some(tab.capture.clone().lock_owned().await.into()),
+            Area::Element(_) => {
+                let mut capturing = Capturing::from(tab.capture.clone().lock_owned().await);
+                capturing.clipping = Some(Clipping::new(&self.0, &tab.0));
+                Some(capturing)
+            }
             _ => None,
         };
         let revision = tab.revision.get();
@@ -5908,14 +6022,44 @@ impl ChromiumContext {
         // the lock stays until it answers, also when the caller has gone.
         let capturing = match capturing {
             Some(capturing) => capturing,
-            None => tab.capture.clone().lock_owned().await.into(),
+            None => {
+                let mut capturing = Capturing::from(tab.capture.clone().lock_owned().await);
+                capturing.clipping = Some(Clipping::new(&self.0, &tab.0));
+                capturing
+            }
         };
         let settled = self.settle_notes(&tab, notes).await?;
         let (engine, captured) = (self.0.clone(), Arc::clone(&tab.0));
-        let shot = tokio::spawn(async move {
+        let (done, shot) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut capturing: Capturing = capturing;
             let left = || captured.revision.get() != revision;
-            let shot = engine.call(&captured, "Page.captureScreenshot", params);
-            (unless_left(left, shot).await, capturing)
+            let method = "Page.captureScreenshot";
+            let sent = engine
+                .cdp
+                .call_within(Some(&captured.session), method, params, CLIP_ANSWER);
+            let mut sent = std::pin::pin!(sent);
+            let within = engine.cdp.timeout();
+            let answer = async {
+                match tokio::time::timeout(within, &mut sent).await {
+                    Ok(shot) => shot.map_err(self::engine),
+                    Err(_) => Err(EngineError::Timeout(format!(
+                        "{method}: no reply within {within:?}"
+                    ))),
+                }
+            };
+            let shot = unless_left(left, engine.unless_dialog(&captured, answer)).await;
+            // Chromium goes on with it once the dialog is gone, and only then
+            // puts the view back.
+            let unanswered = matches!(
+                shot,
+                Some(Err(EngineError::DialogOpened(_) | EngineError::Timeout(_)))
+            );
+            let clipping = capturing.clipping.take_if(|_| unanswered);
+            let _ = done.send((shot, capturing));
+            if clipping.is_some() {
+                let _ = unless_left(left, sent).await;
+            }
         });
         let (shot, _capturing) = shot
             .await
@@ -7831,7 +7975,7 @@ impl Context for ChromiumContext {
             tab.session.clone(),
             (routed, restarts),
             sender,
-            tab.restyled.clone(),
+            (tab.restyled.clone(), tab.clips.subscribe()),
         ));
         Ok(frames)
     }
@@ -7893,6 +8037,73 @@ fn screencast(max_side: u32) -> Value {
     })
 }
 
+/// Starts `session`'s screencast anew, which sends a picture also of a page
+/// that stands still.
+async fn restart_screencast(cdp: &Cdp, session: &str, max_side: u32) {
+    let call = async |method, params| {
+        let sent = cdp.call(Some(session), method, params);
+        sent.await.map_err(engine)
+    };
+    // Chromium refuses to start one that still runs.
+    let _ = call("Page.stopScreencast", json!({})).await;
+    let start = || call("Page.startScreencast", screencast(max_side));
+    let _ = past_swap(SCREENCAST_WAIT, start).await;
+}
+
+/// Which screencast of its session sent `frame`: Chromium counts them.
+fn cast_of(frame: &Value) -> Option<i64> {
+    frame.get("sessionId")?.as_i64()
+}
+
+/// Waits until `tab` shows its page as it was before its [`Clips`], and starts
+/// its screencast anew: frames of the next one show that. `cast` becomes the
+/// last one before it. Returns how many are over, and the tab's capture lock,
+/// to keep until the first frame: an agent that takes one screenshot after the
+/// other would leave the stream none.
+async fn past_clips(
+    cdp: &Cdp,
+    tab: &Tab,
+    clips: &mut tokio::sync::watch::Receiver<Clips>,
+    (frames, cast): (&mut Routed, &mut i64),
+) -> (u64, tokio::sync::OwnedMutexGuard<()>) {
+    let turn = loop {
+        let turn = Arc::clone(&tab.capture).lock_owned().await;
+        let mut shown = tab.revision.dialog();
+        let back = tokio::select! {
+            biased;
+            _ = blocked(&mut shown) => false,
+            _ = clips.wait_for(|clips| clips.open == 0) => true,
+            () = tokio::time::sleep(CLIP_TURN) => false,
+        };
+        if back {
+            tokio::select! {
+                biased;
+                _ = blocked(&mut shown) => {}
+                () = tab.leave_clips(cdp) => break turn,
+            }
+        }
+        // A page that hangs or has a dialog keeps nobody else waiting.
+        drop(turn);
+        let _ = shown.wait_for(Option::is_none).await;
+        let _ = clips.wait_for(|clips| clips.open == 0).await;
+    };
+    let over = clips.borrow_and_update().over;
+    while let Ok(frame) = frames.rx.try_recv() {
+        ack_frame(cdp, &tab.session, &frame);
+        *cast = cast_of(&frame).map_or(*cast, |of| of.max(*cast));
+    }
+    restart_screencast(cdp, &tab.session, STREAM_MAX_SIDE).await;
+    (over, turn)
+}
+
+/// Chromium sends the next frame only after this.
+fn ack_frame(cdp: &Cdp, session: &str, frame: &Value) {
+    if let Some(id) = cast_of(frame) {
+        let id = json!({ "sessionId": id });
+        cdp.send_and_forget(Some(session), "Page.screencastFrameAck", id);
+    }
+}
+
 /// The event that a crashed page has a renderer again.
 const REVIVED: &str = "Inspector.targetReloadedAfterCrash";
 
@@ -7905,15 +8116,8 @@ struct Restarts(tokio::task::JoinHandle<()>);
 impl Restarts {
     fn new(cdp: Arc<Cdp>, session: String, max_side: u32, mut revived: Routed) -> Self {
         Self(tokio::spawn(async move {
-            let call = async |method, params| {
-                let sent = cdp.call(Some(&session), method, params);
-                sent.await.map_err(engine)
-            };
             while revived.rx.recv().await.is_some() {
-                // Chromium refuses to start one that still runs.
-                let _ = call("Page.stopScreencast", json!({})).await;
-                let start = || call("Page.startScreencast", screencast(max_side));
-                let _ = past_swap(SCREENCAST_WAIT, start).await;
+                restart_screencast(&cdp, &session, max_side).await;
             }
         }))
     }
@@ -7941,17 +8145,12 @@ async fn stream_frames(
     session: String,
     (mut routed, restarts): (Routed, Restarts),
     sender: tokio::sync::watch::Sender<Option<StreamFrame>>,
-    restyled: Arc<tokio::sync::Notify>,
+    (restyled, mut clips): (
+        Arc<tokio::sync::Notify>,
+        tokio::sync::watch::Receiver<Clips>,
+    ),
 ) {
-    let ack = |frame: &Value| {
-        if let Some(id) = frame.get("sessionId").and_then(Value::as_i64) {
-            cdp.send_and_forget(
-                Some(&session),
-                "Page.screencastFrameAck",
-                json!({ "sessionId": id }),
-            );
-        }
-    };
+    let ack = |frame: &Value| ack_frame(&cdp, &session, frame);
     // The screencast stays at CSS size whatever the tab's density, so at a
     // density other than 1 each frame is taken as a screenshot instead,
     // which has it. That screenshot makes Chromium paint, so the stream
@@ -7970,20 +8169,27 @@ async fn stream_frames(
     let (mut was_scaled, mut unscaling) = (None::<Scaled>, None);
     // When the newest frame used was painted. Chromium encodes up to three
     // frames at once and sends each when it is done, so an older frame can
-    // arrive after a newer one: it never replaces it. A frame without the
+    // arrive after a newer one: it never replaces it. The first of the next
+    // screencast can have an earlier time and is newer. A frame without the
     // time is not ordered.
     let painted_at = |frame: &Value| {
-        let at = frame.pointer("/metadata/monotonicTimestamp");
-        at.and_then(Value::as_f64)
+        let at = frame.pointer("/metadata/monotonicTimestamp")?.as_f64()?;
+        Some((cast_of(frame)?, at))
     };
-    let older = |frame: &Value, than: Option<f64>| matches!((painted_at(frame), than), (Some(at), Some(than)) if at < than);
+    let older = |frame: &Value, than: Option<(i64, f64)>| matches!((painted_at(frame), than), (Some(at), Some(than)) if at < than);
     let mut painted = None;
+    let mut cast = 0;
     // A screenshot at the view's new size ([`Tab::resized`]), until taken.
     let mut owed: Option<Scaled> = None;
     // The CSS size `last` was sent with. A resize during a screenshot gives
     // the new picture the old size: the same picture at its own size is news.
     let mut last_css = None;
+    // Also past those from before it: its first picture can be an old one too.
+    let mut over = 0;
+    let mut turn = None;
     loop {
+        let clipped = clips.borrow_and_update().open > 0;
+        let turn_ends = turn.as_ref().map(|(_, ends)| *ends);
         let recheck = settled + Duration::from_millis(40 * u64::from(unchanged.clamp(1, 25)));
         // A frame, a change of density or button that may bring none, or
         // the wait after a capture running out.
@@ -7992,8 +8198,17 @@ async fn stream_frames(
                 Some(frame) => frame,
                 None => break,
             },
+            changed = clips.changed() => match changed {
+                Ok(()) => Value::Null,
+                Err(_) => break,
+            },
             () = restyled.notified() => Value::Null,
-            () = tokio::time::sleep_until(recheck), if owed.is_some() || !last.is_empty() => Value::Null,
+            () = tokio::time::sleep_until(recheck),
+                if !clipped && (owed.is_some() || !last.is_empty()) => Value::Null,
+            () = tokio::time::sleep_until(turn_ends.unwrap_or(recheck)), if turn_ends.is_some() => {
+                turn = None;
+                Value::Null
+            }
             () = sender.closed() => break,
         };
         let Some(live) = tab.upgrade() else { break };
@@ -8005,6 +8220,21 @@ async fn stream_frames(
             if frame.is_null() || !older(&next, painted_at(&frame)) {
                 frame = next;
             }
+        }
+        cast = cast_of(&frame).map_or(cast, |of| cast.max(of));
+        // Read after the frame arrived: nothing moves before a clip is open.
+        let clipped = *clips.borrow_and_update();
+        if clipped.open > 0 || clipped.over != over {
+            let past = tokio::select! {
+                past = past_clips(&cdp, &live, &mut clips, (&mut routed, &mut cast)) => past,
+                () = sender.closed() => break,
+            };
+            over = past.0;
+            turn = Some((past.1, tokio::time::Instant::now() + CLIP_TURN));
+            painted = Some((cast, f64::INFINITY));
+            // What woke the stream can be a change without a frame.
+            restyled.notify_one();
+            continue;
         }
         // Read after the frame arrived: an override is published before it
         // is sent, so a frame it painted is never taken as unscaled.
@@ -8027,7 +8257,11 @@ async fn stream_frames(
         if older(&frame, painted) {
             frame = Value::Null;
         }
-        if unchanged > 0 && !frame.is_null() && settled.elapsed() < SELF_PAINT {
+        // Kept until this frame is shown.
+        let mut held = (!frame.is_null()).then(|| turn.take()).flatten();
+        // No capture follows for it while the person's button is down.
+        let echo = unchanged > 0 && settled.elapsed() < SELF_PAINT;
+        if echo && !frame.is_null() && !live.pressed.load(Ordering::Relaxed) {
             continue;
         }
         // Under an override the screencast's size is in device pixels, and
@@ -8082,22 +8316,24 @@ async fn stream_frames(
         } else if owed.is_some() {
             frame = Value::Null;
         }
-        if let Some(at) = painted_at(&frame) {
-            painted = Some(painted.map_or(at, |was: f64| was.max(at)));
-        }
+        painted = painted_at(&frame).or(painted);
         let css = scaled.map(|scaled| scaled.css).or(known);
         let mut resize_waits_for_release = false;
         let shot = match scaled.or(owed) {
             Some(Scaled { scale, css }) => {
                 // Held, so a press waits for a capture already running.
-                let capturing = Arc::clone(&live.capture).lock_owned().await;
+                let capturing = match held.take().or_else(|| turn.take()) {
+                    Some((turn, _)) => turn,
+                    None => Arc::clone(&live.capture).lock_owned().await,
+                };
                 // The page may have changed during the wait.
                 let captured = live.revision.get();
                 // A density change that went first decides again.
                 let current = *live.scaled.lock().unwrap_or_else(|e| e.into_inner());
                 let pressed = live.pressed.load(Ordering::Relaxed);
                 resize_waits_for_release = pressed && current == scaled && owed.is_some();
-                match pressed || current != scaled {
+                let clipped = clips.borrow().open > 0;
+                match pressed || clipped || current != scaled {
                     true => None,
                     // The capture runs on, holding the lock, until the
                     // browser answers, even when the stream stops waiting
@@ -8253,6 +8489,18 @@ const SELF_PAINT: Duration = Duration::from_millis(150);
 /// and its frame falls back to the screencast's. The capture itself still
 /// holds the tab's capture lock until the browser answers.
 const SHOT_BUDGET: Duration = Duration::from_millis(300);
+
+/// Longest a tab waits for the answer to a clipped screenshot that a dialog
+/// cut short: a person can leave the dialog open for as long as they like.
+const CLIP_ANSWER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Longest a stream keeps an agent's next screenshot waiting after one that
+/// moved the page: until the page is back, and then for a frame.
+const CLIP_TURN: Duration = Duration::from_millis(500);
+
+/// How long a view takes at most to show what its page has painted, where
+/// nothing can tell.
+const PRESSED_CLIP_WAIT: Duration = Duration::from_millis(100);
 
 /// Longest the stream drops frames of another size after an override
 /// ended ([`stream_frames`]).
