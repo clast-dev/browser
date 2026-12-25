@@ -17,12 +17,12 @@ pub fn build_daemon() -> PathBuf {
     DAEMON
         .get_or_init(|| {
             if let Some(path) = std::env::var_os("CLAST_TEST_DAEMON_BIN") {
-                return keep(Path::new(&path)).expect("keep CLAST_TEST_DAEMON_BIN");
+                return keep_locked(Path::new(&path)).expect("keep CLAST_TEST_DAEMON_BIN");
             }
             // A build in another process can remove the binary before it is
             // linked; building again brings it back.
             for _ in 0..10 {
-                match keep(&cargo_build()) {
+                match keep_locked(&cargo_build()) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     kept => return kept.unwrap(),
                 }
@@ -30,6 +30,17 @@ pub fn build_daemon() -> PathBuf {
             panic!("other builds kept removing the daemon binary");
         })
         .clone()
+}
+
+/// [`keep`] with one test process at a time. Nextest starts a process per
+/// test: without the lock several relinked the copy while others started it,
+/// and macOS (`syspolicyd`) killed a daemon whose path went missing during
+/// its launch check. With it, the first process links this build and the
+/// rest find it in place.
+fn keep_locked(built: &Path) -> std::io::Result<PathBuf> {
+    let lock = std::fs::File::create(built.with_file_name("clast-browserd-for-tests.lock"))?;
+    lock.lock()?;
+    keep(built)
 }
 
 /// Links `built` to a name Cargo does not write, in the same directory: the
