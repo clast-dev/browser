@@ -1057,10 +1057,13 @@ impl Session {
             })
             .map(|info| info.title);
         if title.is_none() {
-            if told == Some(status.revision) {
+            // The address a page took before it crashed is told all the same.
+            if told == Some(status.revision) && !status.crashed {
                 return Ok(told);
             }
-            self.tab(tab, |open| open.refreshes = REFRESHES);
+            if !status.crashed {
+                self.tab(tab, |open| open.refreshes = REFRESHES);
+            }
         }
         let now = Seen {
             url: status.url,

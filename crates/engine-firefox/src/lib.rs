@@ -516,7 +516,9 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
             // The tab keeps the page's address, which a reload loads again.
             page.opening = None;
             page.unfinished = false;
+            page.pressed = None;
             page.composing = None;
+            page.popup_in = None;
             page.dialog.send_replace(None);
             page.leave_pick();
             return true;

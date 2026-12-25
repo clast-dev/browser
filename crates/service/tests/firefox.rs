@@ -844,22 +844,38 @@ async fn a_press_that_crashes_a_firefox_page_ends_at_once() {
     let (pressed, crashed) = tokio::join!(press, crash);
     let pressed = pressed.unwrap_err();
     assert_eq!(pressed.code(), Some(ErrorCode::PageCrashed), "{pressed}");
+    // The person lets go, and opens the page again in the same drive.
+    let up = |y| DriveInput::Up {
+        x: 20.0,
+        y,
+        count: 1,
+    };
+    let released = person.browser().drive(&grant.workspace, &tab, up(100.0));
+    let released = released.await.unwrap_err();
+    assert_eq!(released.code(), Some(ErrorCode::PageCrashed), "{released}");
+    assert!(crashed.elapsed() < Duration::from_secs(1), "{crashed:?}");
+    // The press had reached the page, whose new address stays.
+    let info = agent.tab_info(&tab).await.unwrap();
+    assert!(
+        info.crashed && info.url == format!("{url}#held"),
+        "{info:?}"
+    );
+    let open = DriveInput::Navigate { url: url.clone() };
+    let right = DriveInput::RightClick { x: 20.0, y: 20.0 };
+    for input in [open, right] {
+        let sent = person.browser().drive(&grant.workspace, &tab, input);
+        sent.await.unwrap();
+    }
     person
         .browser()
         .drive_end(&grant.workspace, &tab)
         .await
         .unwrap();
-    assert!(crashed.elapsed() < Duration::from_secs(1), "{crashed:?}");
+    let page = agent.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("contextmenu"), "{page}");
 
     agent.navigate(&tab, &url).await.unwrap();
-    for input in [
-        down(20.0),
-        DriveInput::Up {
-            x: 20.0,
-            y: 20.0,
-            count: 1,
-        },
-    ] {
+    for input in [down(20.0), up(20.0)] {
         let sent = person.browser().drive(&grant.workspace, &tab, input);
         sent.await.unwrap();
     }

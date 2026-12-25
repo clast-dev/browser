@@ -26,6 +26,21 @@ struct State {
     pending: HashMap<u64, Waiting>,
     /// The browsing contexts whose page crashed and that loaded none since.
     crashed: HashSet<String>,
+    /// Each frame's tab, until that has another document.
+    frames: HashMap<String, String>,
+}
+
+impl State {
+    /// The tab of `context`, a frame's or its own.
+    fn top<'a>(&'a self, context: &'a str) -> &'a str {
+        self.frames.get(context).map_or(context, String::as_str)
+    }
+
+    /// Whether the page `context` belongs to crashed, and the tab has loaded
+    /// none since.
+    fn crashed(&self, context: &str) -> bool {
+        self.crashed.contains(self.top(context))
+    }
 }
 
 /// A command without its answer.
@@ -105,7 +120,7 @@ impl Bidi {
 
     /// Whether the page of `context` crashed and it has loaded none since.
     pub(crate) fn crashed(&self, context: &str) -> bool {
-        lock(&self.state).crashed.contains(context)
+        lock(&self.state).crashed(context)
     }
 
     /// [`Self::crashed`], within a moment.
@@ -154,17 +169,23 @@ impl Bidi {
             return Err(gone());
         }
         match tokio::time::timeout(timeout, answer).await {
-            // The tab closed after the caller looked it up. The id is the
-            // browsing context's; the context names it for its caller.
-            Ok(Ok(Err(EngineError::Engine(m)))) if m.starts_with("no such frame") => {
-                Err(EngineError::UnknownTab(context.unwrap_or_default()))
-            }
-            // The page Firefox shows for a crashed one is closed to clients.
+            // The page Firefox shows for a crashed one is closed to clients, and
+            // the frames of the one before are gone.
             Ok(Ok(Err(EngineError::Engine(m))))
-                if m.starts_with("unsupported operation")
-                    && context.is_some_and(|context| self.crashed(&context)) =>
+                if (m.starts_with("unsupported operation") || m.starts_with("no such frame"))
+                    && context.as_deref().is_some_and(|c| self.crashed(c)) =>
             {
                 Err(EngineError::PageCrashed)
+            }
+            // The tab closed after the caller looked it up. The id is the
+            // browsing context's; the context names it for its caller. A frame
+            // can go while its tab stays.
+            Ok(Ok(Err(EngineError::Engine(m)))) if m.starts_with("no such frame") => {
+                let context = context.unwrap_or_default();
+                match lock(&self.state).frames.contains_key(&context) {
+                    true => Err(EngineError::Engine(m)),
+                    false => Err(EngineError::UnknownTab(context)),
+                }
             }
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(gone()),
@@ -223,15 +244,27 @@ fn note_crash(state: &mut State, method: &str, params: &Value) {
     };
     let url = params["url"].as_str().unwrap_or_default();
     match method {
+        "browsingContext.contextCreated" => {
+            if let Some(parent) = params["parent"].as_str() {
+                let top = state.top(parent).to_owned();
+                state.frames.insert(context.to_owned(), top);
+            }
+        }
         "browsingContext.navigationCommitted" if url.starts_with(CRASHED) => {
             state.crashed.insert(context.to_owned());
-            let within = |waiting: &Waiting| waiting.context.as_deref() == Some(context);
-            for (_, waiting) in state.pending.extract_if(|_, waiting| within(waiting)) {
+            let mut pending = std::mem::take(&mut state.pending);
+            let within = |waiting: &Waiting| {
+                let asked = waiting.context.as_deref();
+                asked.is_some_and(|asked| state.top(asked) == context)
+            };
+            for (_, waiting) in pending.extract_if(|_, waiting| within(waiting)) {
                 let _ = waiting.reply.send(Err(EngineError::PageCrashed));
             }
+            state.pending = pending;
         }
         "browsingContext.navigationCommitted" | "browsingContext.contextDestroyed" => {
             state.crashed.remove(context);
+            state.frames.retain(|_, top| top != context);
         }
         _ => {}
     }
@@ -247,4 +280,52 @@ fn gone() -> EngineError {
 
 pub(crate) fn engine(message: impl Into<String>) -> EngineError {
     EngineError::Engine(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crash_ends_the_commands_of_the_tab_and_its_frames() {
+        let state = Mutex::new(State::default());
+        let event = |method: &str, params: Value| {
+            let event = json!({ "type": "event", "method": method, "params": params });
+            dispatch(
+                &event,
+                &state,
+                &(Box::new(|_: &str, _: &Value| {}) as OnEvent),
+            );
+        };
+        let created = |context, parent| json!({ "context": context, "parent": parent });
+        event("browsingContext.contextCreated", created("frame", "tab"));
+        event("browsingContext.contextCreated", created("inner", "frame"));
+        let mut answers = Vec::new();
+        for (id, context) in ["tab", "frame", "inner", "other"].into_iter().enumerate() {
+            let (reply, answer) = oneshot::channel();
+            let context = Some(context.to_owned());
+            let waiting = Waiting { context, reply };
+            lock(&state).pending.insert(id as u64, waiting);
+            answers.push(answer);
+        }
+        // Firefox takes the frames away before it tells of the crash.
+        let commit = |url| json!({ "context": "tab", "url": url });
+        event("browsingContext.contextDestroyed", created("frame", "tab"));
+        let method = "browsingContext.navigationCommitted";
+        event(
+            method,
+            commit("about:tabcrashed?e=tabcrashed&u=http%3A//a.test/"),
+        );
+        for answer in &mut answers[..3] {
+            let ended = answer.try_recv().unwrap();
+            assert!(matches!(ended, Err(EngineError::PageCrashed)), "{ended:?}");
+        }
+        assert!(
+            answers[3].try_recv().is_err(),
+            "another tab's command goes on"
+        );
+        assert!(lock(&state).crashed("inner") && !lock(&state).crashed("other"));
+        event(method, commit("http://a.test/"));
+        assert!(!lock(&state).crashed("tab"));
+    }
 }
