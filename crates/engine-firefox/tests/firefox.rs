@@ -762,8 +762,9 @@ async fn a_double_click_selects_the_word_before_the_page_looks() {
 }
 
 /// Serves a page and, from another site, its frame, below 50 pixels. A click on
-/// the page has the frame tell it `holds` and then be busy for five seconds, one
-/// in the frame for two. Each tells what a double-click there selected.
+/// the page has the frame tell it `holds` and then be busy for five seconds, the
+/// second press in the frame for two. Each tells what a double-click there
+/// selected.
 async fn page_beside_a_busy_frame() -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -778,7 +779,8 @@ async fn page_beside_a_busy_frame() -> String {
     let frame = "<body>bravo<script>\
          const busy = (ms) => setTimeout(() => { for (const t = Date.now() + ms; Date.now() < t;); }, 50);\
          onmessage = () => { parent.postMessage('holds', '*'); busy(5000); };\
-         onclick = () => busy(2000);\
+         let presses = 0;\
+         onmousedown = () => ++presses === 2 && busy(2000);\
          ondblclick = () => parent.postMessage('frame:' + getSelection(), '*');\
          parent.postMessage('ready', '*');</script>";
     tokio::spawn(async move {
@@ -820,7 +822,7 @@ async fn a_busy_frame_does_not_hold_back_a_double_click_beside_it() {
             send(&context, &tab, input.clone()).await;
             let took = began.elapsed();
             println!("{input:?} took {took:?}");
-            // Under a second, and more on a busy machine: the frame holds for 5.
+            // Up to half a second, more on a busy machine. The frame holds for 5.
             assert!(took < Duration::from_secs(3), "{input:?} took {took:?}");
         }
         title(&context, &tab, "page:alpha").await;
@@ -828,8 +830,9 @@ async fn a_busy_frame_does_not_hold_back_a_double_click_beside_it() {
     }
 }
 
-/// The frame gets the second click once it goes on, and the next input finds the
-/// word selected, also when no window shows the page's popups.
+/// The frame is busy when the second click comes up and gets it once it goes on.
+/// The next input finds the word selected, also when no window shows the page's
+/// popups.
 #[tokio::test]
 async fn a_double_click_in_a_busy_frame_selects_its_word() {
     let firefox = firefox().await;
@@ -846,14 +849,12 @@ async fn a_double_click_in_a_busy_frame_selects_its_word() {
                     false => context.drive(&tab, &input).await,
                 };
                 assert_eq!(sent.unwrap(), Driven::Done);
-            }
-            if count == 1 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
-        let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
-        assert_eq!(copied, Driven::Text("bravo".into()));
         title(&context, &tab, "frame:bravo").await;
+        let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
+        assert_eq!(copied, Driven::Text("bravo".into()), "popups {popups}");
         context.close_tab(&tab).await.unwrap();
     }
 }

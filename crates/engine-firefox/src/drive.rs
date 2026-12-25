@@ -4,6 +4,7 @@
 //! picker the window shows, and the second click of a double-click, which
 //! Firefox counts only within one action chain.
 
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -360,21 +361,18 @@ impl Drop for Disarm<'_> {
 struct Noted<'a> {
     tab: &'a FirefoxContext,
     context: &'a str,
-    /// Whether every document answered in time.
-    all: bool,
+    /// The document the click goes to.
+    target: String,
+    /// How long the others get after it: none once one of them was busy.
+    others: Duration,
     done: bool,
 }
 
 impl Noted<'_> {
     async fn double_click(mut self) {
-        // One that is still busy is not waited for again.
-        let within = if self.all {
-            FRAME_WITHIN
-        } else {
-            Duration::ZERO
-        };
+        let by = Instant::now() + CALL;
         self.tab
-            .each_within(self.context, DOUBLE_CLICK, within)
+            .each_but_busy(self.context, &self.target, DOUBLE_CLICK, by, self.others)
             .await;
         self.done = true;
     }
@@ -606,7 +604,8 @@ impl FirefoxContext {
                 let still = self
                     .set_pressed(context, None)
                     .is_some_and(|from| (from[0] - at[0]).hypot(from[1] - at[1]) <= CLICK_SLOP);
-                let noted = self.note_click(context, *count == 2 && still).await;
+                let second = *count == 2 && still;
+                let noted = self.note_click(context, second, *at, mouse_by).await;
                 let armed = self
                     .arm(context, popups, false, Some((*at, mouse_by)))
                     .await?;
@@ -619,7 +618,8 @@ impl FirefoxContext {
             DriveInput::Click { at, count } => {
                 let second = *count == 2;
                 let press = self.note_press(context, second);
-                let (noted, ()) = tokio::join!(self.note_click(context, second), press);
+                let (noted, ()) =
+                    tokio::join!(self.note_click(context, second, *at, mouse_by), press);
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))
                     .await?;
@@ -913,40 +913,84 @@ impl FirefoxContext {
         }
     }
 
-    /// Runs `script` in the documents of the tab and waits up to `within` for
-    /// them; answers whether that was enough. A frame that is busy does not hold
-    /// the mouse back, which may be for another one: it runs `script` later, and
-    /// before an event for it, as Firefox first has it handle the move there.
-    async fn each_within(&self, context: &str, script: &str, within: Duration) -> bool {
+    /// [`Self::each_document`] for a click in `target`, which gets until `by`.
+    /// The others, a frame in the target's process among them, get `within` from
+    /// then on: one that is busy runs `script` later. Answers whether none was.
+    async fn each_but_busy(
+        &self,
+        context: &str,
+        target: &str,
+        script: &str,
+        by: Instant,
+        within: Duration,
+    ) -> bool {
         let documents = self.documents(context);
-        let run = documents.iter().map(|document| {
-            let ran = self.read::<Value>(document, script);
-            tokio::time::timeout(within, ran)
-        });
-        join_all(run).await.iter().all(|ran| ran.is_ok())
-    }
-
-    /// Has the documents of the tab remember the next press, if it is the second
-    /// of a double-click.
-    async fn note_press(&self, context: &str, second: bool) {
-        if second {
-            self.each_within(context, NOTE_PRESS, FRAME_WITHIN).await;
+        let others = documents.iter().filter(|document| *document != target);
+        let mut others = pin!(join_all(
+            others.map(|document| self.read::<Value>(document, script))
+        ));
+        let wanted = self.read::<Value>(target, script);
+        let mut wanted = pin!(tokio::time::timeout_at(by, wanted));
+        tokio::select! {
+            biased;
+            _ = &mut others => {
+                let _ = wanted.await;
+                true
+            }
+            _ = &mut wanted => tokio::time::timeout(within, others).await.is_ok(),
         }
     }
 
-    /// Has the documents of the tab take the next click as the second of a
-    /// double-click, if it is one.
-    async fn note_click<'a>(&'a self, context: &'a str, second: bool) -> Option<Noted<'a>> {
+    /// The document a click at `at` goes to, as [`popup::ARM`] finds it.
+    async fn document_at(&self, context: &str, at: [f64; 2], by: Instant) -> String {
+        let _disarm = Disarm(self, context);
+        let found = self.arm(context, true, false, Some((at, by))).await;
+        let found = found.ok().and_then(|Armed { mut armed, late }| {
+            late.or_else(|| armed.pop().map(|(document, _)| document))
+        });
+        found.unwrap_or_else(|| context.to_owned())
+    }
+
+    /// Has the documents of the tab remember the next press, if it is the second
+    /// of a double-click. A frame that is busy does not hold the press back: it
+    /// may be for another one.
+    async fn note_press(&self, context: &str, second: bool) {
+        if !second {
+            return;
+        }
+        let documents = self.documents(context);
+        let noted = documents.iter().map(|document| {
+            let note = self.read::<Value>(document, NOTE_PRESS);
+            tokio::time::timeout(FRAME_WITHIN, note)
+        });
+        join_all(noted).await;
+    }
+
+    /// Has the documents of the tab take the next click, at `at`, as the second
+    /// of a double-click, if it is one. The one it goes to gets until `by`: once
+    /// it is no longer busy, it could handle the click before a script sent to it
+    /// earlier.
+    async fn note_click<'a>(
+        &'a self,
+        context: &'a str,
+        second: bool,
+        at: [f64; 2],
+        by: Instant,
+    ) -> Option<Noted<'a>> {
         if !second {
             return None;
         }
         let mut noted = Noted {
             tab: self,
             context,
-            all: false,
+            target: self.document_at(context, at, by).await,
+            others: FRAME_WITHIN,
             done: false,
         };
-        noted.all = self.each_within(context, NOTE_CLICK, FRAME_WITHIN).await;
+        let all = self.each_but_busy(context, &noted.target, NOTE_CLICK, by, FRAME_WITHIN);
+        if !all.await {
+            noted.others = Duration::ZERO;
+        }
         Some(noted)
     }
 
