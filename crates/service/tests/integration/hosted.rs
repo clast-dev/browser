@@ -4838,70 +4838,148 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
     .expect("an input wakes the watch");
 }
 
+/// A hosted workspace with two tabs, whose host sends each drive input it
+/// gets to the test, which answers it.
+struct Driven {
+    session: String,
+    a: Tab,
+    b: Tab,
+    host: HostSender,
+    inputs: tokio::sync::mpsc::UnboundedReceiver<(String, u64)>,
+}
+
+impl Driven {
+    async fn start(env: &Env) -> Self {
+        let mut owner = env.client(&env.owner).await;
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+            .await
+            .unwrap();
+        let (mut calls, host) =
+            Host::connect(&env.socket, &grant.host_token, "fake", &["open", "drive"])
+                .await
+                .unwrap();
+        let (sent, inputs) = tokio::sync::mpsc::unbounded_channel();
+        let replies = host.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(call)) = calls.next_call().await {
+                if matches!(call.call, HostOp::Drive { .. }) {
+                    let _ = sent.send((call.tab, call.id));
+                    continue;
+                }
+                let done = Ok(HostResult::Done);
+                replies.reply(call.id, 1, done).await.unwrap();
+            }
+        });
+        let mut agent = env.client(&grant.token).await;
+        Self {
+            session: grant.workspace,
+            a: agent.open_tab(Some("http://fixture.test/a")).await.unwrap(),
+            b: agent.open_tab(Some("http://fixture.test/b")).await.unwrap(),
+            host,
+            inputs,
+        }
+    }
+
+    /// The next input the host gets: its tab and call.
+    async fn input(&mut self) -> (String, u64) {
+        within("an input", self.inputs.recv()).await.unwrap()
+    }
+
+    async fn answer(&mut self, call: u64) {
+        let done = Ok(HostResult::Done);
+        self.host.reply(call, 1, done).await.unwrap();
+    }
+
+    /// Sends `input` to `tab` on a connection of its own, which stays open.
+    async fn drive(
+        &self,
+        env: &Env,
+        tab: &Tab,
+        input: DriveInput,
+    ) -> JoinHandle<(Client, clast_browser_sdk::Result<()>)> {
+        let mut person = env.client(&env.owner).await;
+        let (session, tab) = (self.session.clone(), tab.clone());
+        tokio::spawn(async move {
+            let done = person.browser().drive(&session, &tab, input).await;
+            (person, done)
+        })
+    }
+}
+
+fn click() -> DriveInput {
+    DriveInput::Click {
+        x: 1.0,
+        y: 1.0,
+        count: 1,
+    }
+}
+
 /// Tabs of one hosted workspace take turns: its host sends the mouse to the
 /// tab in front. Presses that wait for a page that hangs land in their order,
 /// also one back on the first tab.
 #[tokio::test]
 async fn presses_on_hosted_tabs_land_in_turn() {
     let env = start().await;
-    let mut owner = env.client(&env.owner).await;
-    let grant = owner
-        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
-        .await
-        .unwrap();
-    let (mut calls, sender) =
-        Host::connect(&env.socket, &grant.host_token, "fake", &["open", "drive"])
-            .await
-            .unwrap();
-    let (pressed, mut presses) = tokio::sync::mpsc::unbounded_channel();
-    let replies = sender.clone();
-    tokio::spawn(async move {
-        while let Ok(Some(call)) = calls.next_call().await {
-            if matches!(call.call, HostOp::Drive { .. }) {
-                // Answered only when the test says so.
-                pressed.send((call.tab, call.id)).unwrap();
-                continue;
-            }
-            let done = Ok(HostResult::Done);
-            replies.reply(call.id, 1, done).await.unwrap();
-        }
-    });
-    let mut agent = env.client(&grant.token).await;
-    let a = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
-    let b = agent.open_tab(Some("http://fixture.test/b")).await.unwrap();
-    let mut waiting = Vec::new();
-    let mut first = None;
-    for tab in [&a, &b, &a] {
-        let mut person = env.client(&env.owner).await;
-        let (session, tab) = (grant.workspace.clone(), tab.clone());
-        waiting.push(tokio::spawn(async move {
-            let click = DriveInput::Click {
-                x: 1.0,
-                y: 1.0,
-                count: 1,
-            };
-            let done = person.browser().drive(&session, &tab, click).await;
-            (person, done)
-        }));
-        if first.is_none() {
-            first = within("the first press", presses.recv()).await;
-        }
+    let mut driven = Driven::start(&env).await;
+    let (a, b) = (driven.a.clone(), driven.b.clone());
+    let mut waiting = vec![driven.drive(&env, &a, click()).await];
+    let mut next = driven.input().await;
+    for tab in [&b, &a] {
+        waiting.push(driven.drive(&env, tab, click()).await);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(presses.try_recv().is_err(), "the page still hangs");
+    assert!(driven.inputs.try_recv().is_err(), "the page still hangs");
 
-    let mut landed = Vec::new();
-    let mut next = first;
-    while let Some((tab, id)) = next {
-        landed.push(tab);
-        sender.reply(id, 1, Ok(HostResult::Done)).await.unwrap();
-        next = match landed.len() {
-            3 => None,
-            _ => within("the next press", presses.recv()).await,
-        };
+    let mut landed = vec![next.0];
+    while landed.len() < 3 {
+        driven.answer(next.1).await;
+        next = driven.input().await;
+        landed.push(next.0);
     }
+    driven.answer(next.1).await;
     for press in waiting {
         press.await.unwrap().1.unwrap();
     }
     assert_eq!(landed, [a.0.clone(), b.0, a.0]);
+}
+
+/// A press that waits until the tab before it is cleaned up ends when the
+/// person takes a third tab meanwhile.
+#[tokio::test]
+async fn a_press_that_waited_for_a_cleanup_takes_no_tab_from_a_newer_one() {
+    let env = start().await;
+    let (mut driven, mut elsewhere) = (Driven::start(&env).await, Driven::start(&env).await);
+    let (a, b, c) = (driven.a.clone(), driven.b.clone(), elsewhere.a.clone());
+    let down = DriveInput::Down {
+        x: 1.0,
+        y: 1.0,
+        count: 1,
+    };
+    let pressed = driven.drive(&env, &a, down).await;
+    let press = driven.input().await;
+    driven.answer(press.1).await;
+    let (_first, done) = pressed.await.unwrap();
+    done.unwrap();
+
+    let waiting = driven.drive(&env, &b, click()).await;
+    // The first tab's button is let go in two steps, and its page hangs.
+    let mut cleanup = driven.input().await;
+    assert_eq!(cleanup.0, a.0);
+    let newest = elsewhere.drive(&env, &c, click()).await;
+    let landed = elsewhere.input().await;
+    elsewhere.answer(landed.1).await;
+    let (_third, done) = newest.await.unwrap();
+    done.unwrap();
+
+    driven.answer(cleanup.1).await;
+    cleanup = driven.input().await;
+    assert_eq!(cleanup.0, a.0);
+    driven.answer(cleanup.1).await;
+    let (_second, ended) = waiting.await.unwrap();
+    assert_eq!(ended.unwrap_err().code(), Some(ErrorCode::Interrupted));
+    assert!(
+        driven.inputs.try_recv().is_err(),
+        "no press on the second tab"
+    );
 }

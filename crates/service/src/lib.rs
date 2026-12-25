@@ -6259,14 +6259,6 @@ impl Service {
         self.check_other_driver(conn, access).await?;
         let held = entry.leases.holder(&client) == Some(conn);
         let driving = held && self.drives(&driven);
-        let now = self.drive.borrow().clone();
-        // A person who went on to another tab while this waited does not
-        // expect this input any more.
-        if let Some(now) = now.filter(|now| now.driven != driven && now.asked > asked)
-            && self.is_live(&now).await
-        {
-            return Err(replaced().into());
-        }
         // The rest of a gesture, a scroll or a density belongs to whoever
         // drives the tab now: a driver that lost it (evicted, handed back)
         // must not take it again with a late move.
@@ -6327,6 +6319,11 @@ impl Service {
                 let earlier = self.drive.borrow().clone();
                 let elsewhere = |e: &Driven| e.session != driven.session || e.tab != driven.tab;
                 if let Some(earlier) = earlier.filter(|d| elsewhere(&d.driven)) {
+                    // A person who went on to another tab while this waited
+                    // does not expect this input any more.
+                    if earlier.asked > asked && self.is_live(&earlier).await {
+                        return Err(replaced().into());
+                    }
                     self.end_earlier_drive(earlier).await;
                 }
                 // A new drive picks from no popup of an earlier one.
