@@ -34,6 +34,8 @@ struct State {
     pending: HashMap<u64, Waiting>,
     /// The browsing contexts whose page crashed and that loaded none since.
     crashed: HashSet<String>,
+    /// Those that show one of Firefox's own pages, which refuse most commands.
+    firefoxs_own: HashSet<String>,
     /// The browsing contexts that are or were tabs. Any other is a frame's.
     tabs: HashSet<String>,
     /// The frames, also those gone since their tab's last document: a command
@@ -195,7 +197,8 @@ impl Bidi {
             let refused = m.starts_with("unsupported operation")
                 || m.starts_with("unknown error") && ends_with_page
                 || m.contains("tabcrashed");
-            if frame_went || (refused && self.tells_of_crash(context).await) {
+            let may_tell = refused && !lock(&self.state).firefoxs_own.contains(context);
+            if frame_went || (may_tell && self.tells_of_crash(context).await) {
                 return Err(EngineError::PageCrashed);
             }
         }
@@ -278,6 +281,7 @@ fn note_crash(state: &mut State, method: &str, params: &Value) {
         }
         "browsingContext.navigationCommitted" if url.starts_with(CRASHED) => {
             state.crashed.insert(context.to_owned());
+            state.firefoxs_own.remove(context);
             let mut pending = std::mem::take(&mut state.pending);
             let within = |waiting: &Waiting| {
                 let asked = waiting.context.as_deref();
@@ -290,6 +294,10 @@ fn note_crash(state: &mut State, method: &str, params: &Value) {
         }
         "browsingContext.navigationCommitted" => {
             state.crashed.remove(context);
+            match url.starts_with("about:") && !url.starts_with("about:blank") {
+                true => state.firefoxs_own.insert(context.to_owned()),
+                false => state.firefoxs_own.remove(context),
+            };
             // A frame of the new document can be told of before it.
             let stays = |frame: &Frame| frame.tab != context || !frame.gone;
             state.frames.retain(|_, frame| stays(frame));
@@ -299,6 +307,7 @@ fn note_crash(state: &mut State, method: &str, params: &Value) {
                 frame.gone = true;
             } else {
                 state.crashed.remove(context);
+                state.firefoxs_own.remove(context);
                 state.frames.retain(|_, frame| frame.tab != context);
             }
         }

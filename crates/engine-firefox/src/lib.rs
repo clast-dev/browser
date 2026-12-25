@@ -1109,31 +1109,48 @@ impl FirefoxContext {
         }
     }
 
-    /// Why the page has no `r`. In the moment before Firefox tells of a crash
-    /// it shows a blank page, which has none.
-    async fn stale(&self, context: &str, r: &str, issued: bool) -> EngineError {
+    /// Whether a script ran in the blank page Firefox shows in the moment before
+    /// it tells of a crash.
+    async fn went_blank(&self, context: &str) -> bool {
         const BLANK: &str = "about:blank";
-        let was_blank = self.page(context, |page| page.url == BLANK);
-        if issued && matches!(was_blank, Ok(false)) {
-            let url = self.evaluate(context, "location.href".into());
-            let crashed = match tokio::time::timeout(drive::FRAME_WITHIN, url).await {
-                Ok(Ok(url)) => url == BLANK && self.bidi.tells_of_crash(context).await,
-                Ok(Err(EngineError::PageCrashed)) => true,
-                _ => false,
-            };
-            if crashed {
-                return EngineError::PageCrashed;
-            }
+        if !matches!(self.page(context, |page| page.url != BLANK), Ok(true)) {
+            return false;
+        }
+        let url = self.evaluate(context, "location.href".into());
+        match tokio::time::timeout(drive::FRAME_WITHIN, url).await {
+            Ok(Ok(url)) => url == BLANK && self.bidi.tells_of_crash(context).await,
+            Ok(Err(EngineError::PageCrashed)) => true,
+            _ => false,
+        }
+    }
+
+    /// Why the page has no `r`.
+    async fn stale(&self, context: &str, r: &str, issued: bool) -> EngineError {
+        if issued && self.went_blank(context).await {
+            return EngineError::PageCrashed;
         }
         stale(r, issued)
     }
 
     /// Sends a navigation, once more when Firefox gave it up because the page
-    /// before it crashed.
-    async fn go(&self, method: &str, params: Value) -> Result<Value> {
-        match self.call(method, params.clone(), LOAD).await {
-            Err(EngineError::PageCrashed) => self.call(method, params, LOAD).await,
-            result => result,
+    /// before it crashed. A page that crashes as it loads is not loaded again.
+    fn go(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value>> + Send + use<> {
+        let (bidi, tabs) = (self.bidi.clone(), self.tabs.clone());
+        async move {
+            let context = params["context"].as_str().unwrap_or_default().to_owned();
+            let document = || lock(&tabs).0.get(&context).map(|page| page.revision);
+            let before = document();
+            let sent = bidi.call(method, params.clone(), LOAD).await;
+            // Sent again, a step in the history would go one entry further.
+            let again = method != "browsingContext.traverseHistory" && document() == before;
+            match sent {
+                Err(EngineError::PageCrashed) if again => bidi.call(method, params, LOAD).await,
+                sent => sent,
+            }
         }
     }
 
@@ -1371,7 +1388,7 @@ impl Context for FirefoxContext {
         let params = json!({ "context": context, "url": url, "wait": "complete" });
         clast_browser_engine::may_start()?;
         let load = self.go("browsingContext.navigate", params);
-        match self.unless_dialog(&context, load).await {
+        match self.named(self.unless_dialog(&context, load).await) {
             Ok(_) => Ok(()),
             Err(EngineError::Engine(message)) => Err(EngineError::NavigationFailed(message)),
             Err(e) => Err(e),

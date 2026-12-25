@@ -871,9 +871,29 @@ async fn a_call_in_the_moment_of_a_firefox_crash_names_it() {
         let released = released.await.unwrap_err();
         let code = Some(ErrorCode::PageCrashed);
         assert_eq!(released.code(), code, "release after {after:?}: {released}");
+        for input in [
+            DriveInput::Copy { cut: false },
+            DriveInput::Navigate { url: url.clone() },
+        ] {
+            let ended = person.browser().drive_end(&grant.workspace, &tab);
+            ended.await.unwrap();
+            ws.navigate(&tab, &url).await.unwrap();
+            let copies = matches!(input, DriveInput::Copy { .. });
+            crash_pages(&service);
+            tokio::time::sleep(after).await;
+            let sent = person.browser().drive(&grant.workspace, &tab, input);
+            match sent.await {
+                Err(e) if copies => assert_eq!(e.code(), code, "copy after {after:?}: {e}"),
+                sent => assert!(sent.is_ok() && !copies, "after {after:?}: {sent:?}"),
+            }
+        }
         let ended = person.browser().drive_end(&grant.workspace, &tab);
         ended.await.unwrap();
-        ws.navigate(&tab, &url).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(ws.snapshot(&tab).await, Ok(page) if page.content.text.contains("Query")) {
+            assert!(Instant::now() < deadline, "the page did not come back");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 

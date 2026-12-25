@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::bidi::Bidi;
-use crate::{CALL, FirefoxContext, LOAD, SANDBOX, chord_actions, engine, lock};
+use crate::{CALL, FirefoxContext, SANDBOX, chord_actions, engine, lock};
 
 /// How long a load that cannot start gets to say so.
 const QUICK_FAILURE: Duration = Duration::from_millis(500);
@@ -750,6 +750,9 @@ impl FirefoxContext {
                 let focused = &self.focused(context).await;
                 let call = format!("({COPY_SELECTION})({cut})");
                 let (text, editable): (String, bool) = self.read(focused, &call).await?;
+                if text.is_empty() && self.went_blank(context).await {
+                    return Err(EngineError::PageCrashed);
+                }
                 if *cut && editable && !text.is_empty() {
                     let delete = "Backspace".parse().expect("a named key");
                     self.type_as_person(context, chord_actions(&delete)).await?;
@@ -1118,22 +1121,20 @@ impl FirefoxContext {
 
     /// Starts a load. Firefox answers once the server has, which may take
     /// long: waited for only as long as a failure to start takes.
-    async fn load(&self, method: &str, params: Value) -> Result<()> {
-        let started = async {
-            match method {
-                // Sent again, it would go one entry further.
-                "browsingContext.traverseHistory" => self.call(method, params, LOAD).await,
-                _ => self.go(method, params).await,
-            }
+    async fn load(&self, method: &'static str, params: Value) -> Result<()> {
+        // In a task, which sees to it also when this no longer waits.
+        let started = tokio::spawn(self.go(method, params));
+        let Ok(Ok(started)) = tokio::time::timeout(QUICK_FAILURE, started).await else {
+            return Ok(());
         };
-        match tokio::time::timeout(QUICK_FAILURE, started).await {
+        match self.named(started) {
             // A 204, a download or a newer load: the page stays, as in a
             // browser.
-            Ok(Err(EngineError::Engine(why))) if !why.contains("NS_BINDING_ABORTED") => {
+            Err(EngineError::Engine(why)) if !why.contains("NS_BINDING_ABORTED") => {
                 Err(EngineError::NavigationFailed(why))
             }
-            Ok(Err(EngineError::Engine(_))) | Err(_) => Ok(()),
-            Ok(result) => result.map(drop),
+            Err(EngineError::Engine(_)) => Ok(()),
+            result => result.map(drop),
         }
     }
 
