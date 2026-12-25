@@ -850,6 +850,12 @@ impl<C> WorkspaceEntry<C> {
             || self.events.human.any(|t| tabs.is_open(t))
     }
 
+    /// Whether the session's pages must run without calls: it is held or runs
+    /// a workflow.
+    fn keeps_awake(&self) -> bool {
+        self.held() || self.workflows.load(Ordering::Relaxed) > 0
+    }
+
     /// Takes the tab's gate and checks `conn`'s lease and input under it, so
     /// a takeover, hold or picker cannot start between the check and the
     /// dispatch the guard covers.
@@ -2820,7 +2826,10 @@ impl Service {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_millis() as u64);
                     let mono = monotonic_now_ms();
-                    let Some(left) = call.remaining() else { continue };
+                    let Some(left) = call.remaining() else {
+                        call.skip();
+                        continue;
+                    };
                     // Held until the line is written (or the write is dropped).
                     let Some(_writing) = call.begin() else {
                         continue;
@@ -7016,11 +7025,38 @@ impl Service {
     /// so idle pages stop using CPU long before they unload. Checks every
     /// quarter of `idle`, at least every minute; runs until dropped.
     pub async fn freeze_idle_tabs(self: Arc<Self>, idle: Duration) {
-        let mut tick = tokio::time::interval(check_period(idle));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            self.freeze_idle_once(idle).await;
+        let ticks = || {
+            let mut tick = tokio::time::interval(check_period(idle));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick
+        };
+        let freezing = async {
+            let mut tick = ticks();
+            loop {
+                tick.tick().await;
+                self.freeze_idle_once(idle).await;
+            }
+        };
+        // Apart from the freezing, which a browser that hangs holds up.
+        let keeping = async {
+            let mut tick = ticks();
+            loop {
+                tick.tick().await;
+                self.keep_awake_once().await;
+            }
+        };
+        tokio::join!(freezing, keeping);
+    }
+
+    /// Tells each host that puts idle tabs to rest by itself (Firefox) which
+    /// sessions keep theirs awake.
+    async fn keep_awake_once(&self) {
+        for w in workspaces(&*self.grants.read().await) {
+            if w.keeps_awake()
+                && let Some(hosted) = &w.hosted
+            {
+                hosted.keep_awake();
+            }
         }
     }
 
@@ -7032,9 +7068,8 @@ impl Service {
         let live = self.live_generations().await;
         let workspaces = workspaces(&*self.grants.read().await);
         let mut frozen = 0;
-        let awake = |w: &WorkspaceEntry<_>| w.held() || w.workflows.load(Ordering::Relaxed) > 0;
         for w in workspaces {
-            if awake(&w) {
+            if w.keeps_awake() {
                 continue;
             }
             let context = match &w.binding.lock().await.context {
@@ -7044,7 +7079,7 @@ impl Service {
             let tabs = context.freeze_idle(idle).await.unwrap_or_default();
             // Held, or a workflow started, while the pass ran: what started
             // before this check missed the freeze and wakes nothing itself.
-            if awake(&w) {
+            if w.keeps_awake() {
                 for tab in &tabs {
                     let _ = context.wake(tab).await;
                 }
@@ -7773,12 +7808,20 @@ impl Service {
     }
 
     /// Lets this service start Firefox workspaces: `exe` is the binary
-    /// that runs `firefox-host`, which connects back on `socket`.
-    pub fn set_firefox_host(&self, exe: PathBuf, socket: PathBuf, cache_dir: PathBuf) {
+    /// that runs `firefox-host`, which connects back on `socket` and puts a
+    /// tab to rest that no call has used for `freeze_after`.
+    pub fn set_firefox_host(
+        &self,
+        exe: PathBuf,
+        socket: PathBuf,
+        cache_dir: PathBuf,
+        freeze_after: Option<Duration>,
+    ) {
         *lock(&self.firefox) = Some(firefox_host::Launcher {
             exe,
             socket,
             cache_dir,
+            freeze_after,
         });
     }
 

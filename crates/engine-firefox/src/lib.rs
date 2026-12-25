@@ -36,6 +36,7 @@ mod dialogs;
 mod download;
 mod drive;
 mod pick;
+mod rest;
 
 use bidi::{Bidi, CRASHED, engine};
 use dialogs::{Shown, shown_of};
@@ -126,6 +127,7 @@ struct Page {
     requests: VecDeque<NetworkRequest>,
     /// Held for an agent's keys until they are up again.
     keys: Arc<tokio::sync::Mutex<()>>,
+    used: rest::Use,
     /// Where the person's button went down, while it is.
     pressed: Option<drive::Pressed>,
     /// What the person scrolled that made no whole pixel yet.
@@ -232,6 +234,8 @@ impl Firefox {
     pub async fn launch(exe: &Path) -> Result<Self> {
         let profile = new_profile(&std::env::temp_dir())?;
         std::fs::write(profile.path().join("user.js"), PREFS)
+            .map_err(|e| engine(format!("profile: {e}")))?;
+        std::fs::write(profile.path().join("xulstore.json"), window_store())
             .map_err(|e| engine(format!("profile: {e}")))?;
         let mut command = Command::new(exe);
         command
@@ -414,6 +418,23 @@ user_pref("dom.disable_open_during_load", true);
 user_pref("privacy.popups.showBrowserMessage", false);
 user_pref("browser.link.open_newwindow", 2);
 "#;
+
+/// The size of every window: that of the screen headless Firefox has.
+const WINDOW: [u32; 2] = [1366, 768];
+
+/// Where Firefox keeps the size of its windows. They fill the screen without
+/// being maximized: minimizing a maximized one gives its page another size.
+fn window_store() -> String {
+    let [width, height] = WINDOW.map(|side| side.to_string());
+    json!({ "chrome://browser/content/browser.xhtml": { "main-window": {
+        "screenX": "0",
+        "screenY": "0",
+        "width": width,
+        "height": height,
+        "sizemode": "normal",
+    } } })
+    .to_string()
+}
 
 const EVENTS: &[&str] = &[
     "browsingContext.navigationStarted",
@@ -921,7 +942,15 @@ impl FirefoxContext {
             let _settling = mouse.popups.lock().await;
             let new = std::mem::take(&mut lock(&tabs).3);
             for (window, opener) in new {
-                let params = json!({ "clientWindow": window, "state": "maximized" });
+                let [width, height] = WINDOW;
+                let params = json!({
+                    "clientWindow": window,
+                    "state": "normal",
+                    "x": 0,
+                    "y": 0,
+                    "width": width,
+                    "height": height,
+                });
                 let _ = bidi
                     .call("browser.setClientWindowState", params, drive::FRONT_WITHIN)
                     .await;
@@ -1169,7 +1198,7 @@ impl FirefoxContext {
         root: Option<&str>,
         show_revealed_passwords: bool,
     ) -> Result<PageSnapshot> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
         let root = root
             .map(|r| self.number(&context, r).map(|n| (r, n)))
@@ -1199,7 +1228,7 @@ impl FirefoxContext {
         }
         if projection.issued > 0 {
             let mut tabs = lock(&self.tabs);
-            if let Some(page) = tabs.0.get_mut(&context) {
+            if let Some(page) = tabs.0.get_mut(&*context) {
                 page.issue(first..first + projection.issued);
             }
         }
@@ -1383,9 +1412,18 @@ impl Context for FirefoxContext {
         Ok(())
     }
 
+    async fn wake(&self, tab: &TabId) -> Result<()> {
+        self.awake(tab).await.map(drop)
+    }
+
+    async fn freeze_idle(&self, idle: Duration) -> Result<Vec<TabId>> {
+        self.adopt_popups();
+        Ok(self.rest_unused(idle).await)
+    }
+
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
-        let context = self.context(tab)?;
-        let params = json!({ "context": context, "url": url, "wait": "complete" });
+        let context = self.awake(tab).await?;
+        let params = json!({ "context": *context, "url": url, "wait": "complete" });
         clast_browser_engine::may_start()?;
         let load = self.go("browsingContext.navigate", params);
         match self.named(self.unless_dialog(&context, load).await) {
@@ -1412,7 +1450,7 @@ impl Context for FirefoxContext {
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         self.unless_dialog(&context, async {
             // The click's user activation comes before its script runs, so
             // an element the probe rejects gets none; the click then reports
@@ -1429,13 +1467,13 @@ impl Context for FirefoxContext {
     }
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         self.unless_dialog(&context, self.input(&context, r, "type", json!([text])))
             .await
     }
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         self.unless_dialog(&context, async {
             let keys = self.agent_keys(&context).await?;
             match r {
@@ -1458,7 +1496,7 @@ impl Context for FirefoxContext {
     }
 
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         self.unless_dialog(&context, async {
             // Focus and select all of the field, then replace the selection.
             self.input(&context, r, "fill", json!([])).await?;
@@ -1483,7 +1521,7 @@ impl Context for FirefoxContext {
     }
 
     async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         let (number, issued) = self.number(&context, r)?;
         let choose = self.dom(&context, "select_option", json!([number, option]));
         match self.unless_dialog(&context, choose).await? {
@@ -1545,7 +1583,7 @@ impl Context for FirefoxContext {
     }
 
     async fn set_viewport(&self, tab: &TabId, viewport: Option<Viewport>) -> Result<()> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         let sizing = self.page(&context, |page| page.sizing.clone())?;
         let mut sizing = sizing.lock().await;
         if sizing.explicit == viewport && !sizing.unsure {
@@ -1553,7 +1591,7 @@ impl Context for FirefoxContext {
         }
         let size = viewport.map(|view| json!({ "width": view.width, "height": view.height }));
         let ratio = viewport.map(|view| view.scale).or(sizing.automatic_scale);
-        let params = json!({ "context": context, "viewport": size, "devicePixelRatio": ratio });
+        let params = json!({ "context": *context, "viewport": size, "devicePixelRatio": ratio });
         clast_browser_engine::may_start()?;
         sizing.unsure = true;
         self.call("browsingContext.setViewport", params, CALL)
@@ -1564,13 +1602,13 @@ impl Context for FirefoxContext {
     }
 
     async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {
-        self.viewport_size(&self.context(tab)?).await
+        self.viewport_size(&self.awake(tab).await?).await
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         let revision = self.page(&context, |p| p.revision)?;
-        let mut params = json!({ "context": context, "origin": "viewport" });
+        let mut params = json!({ "context": *context, "origin": "viewport" });
         match area {
             Area::Viewport => {}
             Area::FullPage => params["origin"] = json!("document"),
@@ -1613,7 +1651,7 @@ impl Context for FirefoxContext {
     }
 
     async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
-        let context = self.context(tab)?;
+        let context = self.in_use(tab)?;
         self.page(&context, |p| Recorded {
             entries: p.console.iter().cloned().collect(),
             missed_events: false,
@@ -1621,7 +1659,7 @@ impl Context for FirefoxContext {
     }
 
     async fn network(&self, tab: &TabId) -> Result<Recorded<NetworkRequest>> {
-        let context = self.context(tab)?;
+        let context = self.in_use(tab)?;
         self.page(&context, |p| Recorded {
             entries: p.requests.iter().cloned().collect(),
             missed_events: false,

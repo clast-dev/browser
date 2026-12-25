@@ -214,6 +214,11 @@ impl OutgoingCall {
             })
     }
 
+    /// The call will not be written: its time ran out.
+    pub fn skip(self) {
+        self.shared.lock().forget_unheard(self.id);
+    }
+
     /// The writer starts writing the call: from here it counts as sent, and
     /// its caller can no longer take it back. `None` when the caller gave
     /// up first or a takeover stopped it; the call must not be written. Keep
@@ -557,6 +562,8 @@ struct Host {
     generation: u64,
     ref_epoch: u64,
     pointer_hold: bool,
+    /// The host puts the pages of idle tabs to rest by itself.
+    freeze: bool,
     /// Woken when the host is dropped, so its connection can end.
     gone: Arc<Notify>,
     /// Ids of calls waiting in `pending`, in order.
@@ -597,6 +604,26 @@ impl State {
             .find(|(t, _)| t == id)
             .map(|(_, t)| t)
             .ok_or_else(|| EngineError::UnknownTab(id.0.clone()))
+    }
+
+    /// Forgets a call that is not sent and that nobody waits for, who would
+    /// have forgotten it.
+    fn forget_unheard(&mut self, id: u64) {
+        let unheard = |p: &Pending| matches!(&p.waiter, Waiter::Caller(tx) if tx.is_closed());
+        if self.pending.get(&id).is_some_and(unheard) {
+            self.pending.remove(&id);
+        }
+    }
+
+    /// Sends the call just queued as `id` without waiting for the tab's calls
+    /// before it, also when a person takes the tab.
+    fn send_at_once(&mut self, id: u64) -> &mut Pending {
+        let pending = self.pending.get_mut(&id).expect("just queued");
+        pending.claim.start = None;
+        if let Some(call) = &mut pending.outgoing {
+            call.claim.start = None;
+        }
+        pending
     }
 }
 
@@ -739,6 +766,22 @@ impl HostedContext {
         }
     }
 
+    /// Keeps every tab awake at a host that puts idle ones to rest, for a
+    /// session whose pages run without calls. To be repeated before a tab was
+    /// idle that long.
+    pub fn keep_awake(&self) {
+        let mut st = self.shared.lock();
+        // A call under way keeps its tab awake too.
+        let in_use: HashSet<TabId> = st.pending.values().map(|p| p.tab.clone()).collect();
+        let tabs: Vec<TabId> = (st.tabs.iter())
+            .filter(|(id, tab)| !tab.asleep && !in_use.contains(id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for tab in tabs {
+            self.shared.wake_soon(&mut st, &tab);
+        }
+    }
+
     /// The abilities the live host declared, or `None` while no host is
     /// connected.
     pub fn capabilities(&self) -> Option<Vec<Capability>> {
@@ -775,6 +818,7 @@ impl HostedContext {
         capabilities.extend([Capability::Events, Capability::Budget, Capability::Takeover]);
         capabilities.dedup();
         let pointer_hold = declared.iter().any(|n| n == "pointer_hold");
+        let freeze = declared.iter().any(|n| n == "freeze");
         let tab_order = declared.iter().any(|n| n == "tab_order");
         let gone = Arc::new(Notify::new());
         let answered = Arc::new(Notify::new());
@@ -782,6 +826,7 @@ impl HostedContext {
             generation,
             ref_epoch,
             pointer_hold,
+            freeze,
             gone: gone.clone(),
             calls: calls.clone(),
             capabilities,
@@ -956,14 +1001,20 @@ impl Shared {
         let Ok(close) = self.enqueue(st, tab, wire::HostOp::CloseTab) else {
             return false;
         };
-        let pending = st.pending.get_mut(&close.id).expect("just queued");
-        pending.waiter = Waiter::Cleanup;
         // Sent beside the open it ends, and whoever holds the tab.
-        pending.claim.start = None;
-        if let Some(call) = &mut pending.outgoing {
-            call.claim.start = None;
-        }
+        st.send_at_once(close.id).waiter = Waiter::Cleanup;
         true
+    }
+
+    /// Has a host that puts idle tabs to rest run the page of `tab`. Nobody
+    /// waits for the answer, which comes after the tab's calls before it: a
+    /// person takes a tab over also while its page hangs in one.
+    fn wake_soon(self: &Arc<Self>, st: &mut State, tab: &TabId) {
+        if st.host.as_ref().is_some_and(|host| host.freeze)
+            && let Ok(queued) = self.enqueue(st, tab, wire::HostOp::Wake)
+        {
+            st.send_at_once(queued.id);
+        }
     }
 
     /// [`HostedContext::enqueue`].
@@ -1695,6 +1746,7 @@ async fn next_live(queue: &mut Queue, shared: &Shared, generation: u64) -> Optio
             if !call.claim.cancelled() && call.remaining().is_some() {
                 return Some(call);
             }
+            call.skip();
         }
         tokio::select! {
             id = queue.ids.recv() => queue.waiting.push_back(id?),
@@ -3072,6 +3124,13 @@ impl Context for HostedContext {
         Ok(())
     }
 
+    /// A host that declares `freeze` runs the tab's page again if it is at
+    /// rest, and starts its idle time over.
+    async fn wake(&self, tab: &TabId) -> Result<()> {
+        self.shared.wake_soon(&mut self.shared.lock(), tab);
+        Ok(())
+    }
+
     /// Hosted tabs count here, but only the host can unload them: asleep
     /// ones are the unloaded ones.
     async fn usage(&self) -> Result<Usage> {
@@ -3668,6 +3727,66 @@ mod tests {
             vec![(tab, loaded(false))],
             "the view went with its host"
         );
+    }
+
+    /// #878: only a host that puts idle tabs to rest is asked to keep them
+    /// awake, and not while a call uses the tab already.
+    #[tokio::test]
+    async fn a_host_that_freezes_is_asked_to_keep_its_tabs_awake() {
+        let (ctx, mut plain, tab) = with_tab(Timing::default()).await;
+        ctx.keep_awake();
+        ctx.wake(&tab).await.unwrap();
+        assert!(written(&mut plain).await.is_none());
+
+        drop(plain);
+        let names = ["open", "snapshot", "tab_order", "freeze"].map(String::from);
+        let mut host = ctx.attach("firefox", &names).unwrap();
+        let (reopen, _) = written(&mut host).await.unwrap();
+        host.reply(reopen, 1, done());
+        ctx.keep_awake();
+        let (wake, op) = written(&mut host).await.unwrap();
+        assert_eq!(op, wire::HostOp::Wake);
+        ctx.keep_awake();
+        assert!(written(&mut host).await.is_none(), "asked twice");
+        host.reply(wake, 1, done());
+
+        // A person takes the tab while its page hangs: neither they nor the
+        // live view wait for the call that hangs too.
+        let stuck = snapshotting(&ctx, &tab);
+        let (_, op) = written(&mut host).await.unwrap();
+        assert!(matches!(op, wire::HostOp::Snapshot { .. }), "{op:?}");
+        ctx.wake(&tab).await.unwrap();
+        let (_, op) = written(&mut host).await.unwrap();
+        assert_eq!(op, wire::HostOp::Wake);
+        stuck.abort();
+    }
+
+    /// Nobody waits for a wake, so one whose time ran out in the queue must
+    /// not count as a call that uses the tab.
+    #[tokio::test]
+    async fn an_expired_wake_keeps_no_later_one_back() {
+        let timing = Timing {
+            deadline: Duration::from_millis(50),
+            ..Timing::default()
+        };
+        let (ctx, first, tab) = with_tab(timing).await;
+        drop(first);
+        let names = ["open", "tab_order", "freeze"].map(String::from);
+        let mut host = ctx.attach("firefox", &names).unwrap();
+        let (reopen, _) = written(&mut host).await.unwrap();
+        host.reply(reopen, 1, done());
+        ctx.wake(&tab).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(written(&mut host).await.is_none(), "sent too late");
+        // Nor one that the writer had taken by then.
+        ctx.keep_awake();
+        let late = host.next_call().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(late.remaining().is_none());
+        late.skip();
+        ctx.keep_awake();
+        let (_, op) = written(&mut host).await.unwrap();
+        assert_eq!(op, wire::HostOp::Wake);
     }
 
     /// Two calls on a sleeping tab wake it once: the second waits for the

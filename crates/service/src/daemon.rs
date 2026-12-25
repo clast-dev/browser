@@ -112,13 +112,15 @@ use clast_browser_protocol::settings::{self, Key, Parsed, Setting};
 /// workspace: the host of that workspace, on the pinned Firefox. Not for
 /// people; the host token arrives on stdin.
 pub fn firefox_host(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    let usage = "usage: clast-browser firefox-host --socket PATH --cache-dir DIR";
-    let (mut socket, mut cache_dir) = (None, None);
+    let usage = "usage: clast-browser firefox-host --socket PATH --cache-dir DIR \
+                 [--freeze-after MILLISECONDS]";
+    let (mut socket, mut cache_dir, mut freeze_after) = (None, None, None);
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
             Some("--socket") => &mut socket,
             Some("--cache-dir") => &mut cache_dir,
+            Some("--freeze-after") => &mut freeze_after,
             _ => {
                 eprintln!("unknown argument {flag:?}\n{usage}");
                 return ExitCode::from(2);
@@ -130,6 +132,9 @@ pub fn firefox_host(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         eprintln!("{usage}");
         return ExitCode::from(2);
     };
+    let freeze_after = freeze_after
+        .and_then(|ms| ms.to_str()?.parse().ok())
+        .map(Duration::from_millis);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -140,7 +145,7 @@ pub fn firefox_host(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(crate::firefox_host::run(&socket, cache_dir));
+    let result = runtime.block_on(crate::firefox_host::run(&socket, cache_dir, freeze_after));
     runtime.shutdown_background();
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -615,7 +620,12 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
         } else {
             service.set_app_socket(args.socket.clone(), Some(args.state_dir.clone()));
         }
-        service.set_firefox_host(exe, args.socket.clone(), args.cache_dir.clone());
+        service.set_firefox_host(
+            exe,
+            args.socket.clone(),
+            args.cache_dir.clone(),
+            args.settings.freeze_after,
+        );
         service.restore_spaces().await;
     }
     // Read now: an update may replace the file while this daemon runs.

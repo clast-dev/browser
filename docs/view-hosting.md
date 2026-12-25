@@ -383,6 +383,12 @@ should then stop the load, not finish it first, and run the close before the
 tab's calls that wait. A host without `tab_order` gets no such call, because it
 could run the close before the open.
 
+A host that puts the pages of idle tabs to rest by itself, and wakes one before
+a call that needs it, declares `freeze`, as Firefox's does. It also gets `wake`
+for a tab that is not asleep: when a person takes the tab or a workflow starts
+in it, and again and again for every tab of a session that has to stay awake
+without calls. Each `wake` runs the page again and starts its idle time over.
+
 A host that declares `drive` can get a person's input for one tab while it still
 handles an input for another, as when the first one's page hangs. Each input
 must reach its own tab. An input with `undo` closes what the person left open

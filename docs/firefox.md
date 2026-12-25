@@ -107,8 +107,19 @@ person's [watch and takeover](#a-person-at-the-tab) and
   takes input.
 - Each tab, a popup too, is the only one of its own Firefox window, because
   Firefox sends the mouse to the tab in front of a window. So a page is always
-  `visible`, also behind other tabs: its timers and animations keep running, and
-  use the processor.
+  `visible`, also behind other tabs, until nobody uses it.
+- A tab no call has used for the `--freeze-after` time (60 seconds) goes to
+  rest: the host minimizes its window. The page then reports `hidden`, and its
+  timers and animation frames run about once a second. It keeps its state and
+  its size. Unlike a frozen Chromium page it still runs: its workers, requests
+  and sound go on. The next call that needs the page restores the window first,
+  which takes about a quarter of a second. Neither step moves the focus.
+  A page at rest that opens a dialog stays hidden until that is answered. When a
+  session begins to keep its tabs awake (`docs/reference.md`), the service asks
+  for that every quarter of the `--freeze-after` time, so one at rest wakes a
+  little later. A time under a second is too short to keep tabs awake reliably.
+  Every window has the size of the headless screen without being maximized,
+  since minimizing a maximized one would give its page another size.
 - A popup a page opens (`window.open`, a `_blank` link) is a tab of the
   context it came from: it is listed after its opener, usable by later calls,
   and freed when closed or with the context. Through a workspace the host

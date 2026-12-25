@@ -1387,6 +1387,124 @@ async fn an_agents_new_tab_leaves_the_person_in_theirs() {
     titles(&context, [&held, &new], [dragged, "none"]).await;
 }
 
+/// Counts the times it was hidden and shown again and its other sizes.
+const REST_PAGE: &str = "data:text/html,<input><button onclick='alert()'>Ask</button><script>\
+    let hidden = 0, shown = 0, sizes = 0, frames = 0;\
+    addEventListener('resize', () => sizes++);\
+    document.addEventListener('visibilitychange', () => document.hidden ? hidden++ : shown++);\
+    (function draw() { frames++; requestAnimationFrame(draw); })();\
+    setInterval(() => document.title = `${document.visibilityState} ${hidden} ${shown} ${sizes}`);\
+    </script>";
+
+/// #878: the page of a tab nobody uses goes to rest, and the next call wakes it
+/// as it was. The person in another tab notices neither.
+#[tokio::test]
+async fn an_unused_tab_rests_until_its_next_call() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let person = context.open_tab(Some(&mouse_page())).await.unwrap();
+    let resting = context.open_tab(Some(REST_PAGE)).await.unwrap();
+    let snapshot = context.snapshot(&resting).await.unwrap().text;
+    let field = ref_of(&snapshot, "textbox");
+    context.fill(&resting, &field, "kept").await.unwrap();
+    let long = Duration::from_secs(600);
+    assert_eq!(context.freeze_idle(long).await.unwrap(), []);
+
+    // A button that is down keeps the tab, and the drag, as they are.
+    let down = DriveInput::Down { at: AT, count: 1 };
+    send(&context, &person, down).await;
+    let rested = context.freeze_idle(Duration::ZERO).await.unwrap();
+    assert_eq!(rested, std::slice::from_ref(&resting));
+    titles(&context, [&resting], ["hidden 1 0 0"]).await;
+    assert_eq!(context.freeze_idle(Duration::ZERO).await.unwrap(), []);
+
+    context.type_text(&resting, &field, " on").await.unwrap();
+    titles(&context, [&resting], ["visible 1 1 0"]).await;
+    let snapshot = context.snapshot(&resting).await.unwrap().text;
+    assert!(snapshot.contains("kept on"), "{snapshot}");
+
+    let at = [90.0, 90.0];
+    send(&context, &person, DriveInput::Move { at, pressed: true }).await;
+    send(&context, &person, DriveInput::Up { at, count: 1 }).await;
+    let dragged = "mousemove mousedown mousemove mouseup click";
+    titles(&context, [&person], [dragged]).await;
+
+    // So does a dialog, and a pick.
+    let button = ref_of(&snapshot, "button");
+    let asked = context.click(&resting, &button).await;
+    assert!(
+        matches!(asked, Err(EngineError::DialogOpened(_))),
+        "{asked:?}"
+    );
+    context.pick_start(&person).await.unwrap();
+    assert_eq!(context.freeze_idle(Duration::ZERO).await.unwrap(), []);
+    context.answer_dialog(&resting, true, None).await.unwrap();
+    context.pick_cancel(&person).await.unwrap();
+    assert_eq!(context.freeze_idle(Duration::ZERO).await.unwrap().len(), 2);
+}
+
+/// A page at rest that opens a dialog runs again once that is answered.
+#[tokio::test]
+async fn an_answered_dialog_wakes_its_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<script>document.onvisibilitychange = () => {\
+        if (document.hidden) alert('Hidden');\
+        document.title = document.visibilityState;\
+        }</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let rested = context.freeze_idle(Duration::ZERO).await.unwrap();
+    assert_eq!(rested, std::slice::from_ref(&tab));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while context.dialog(&tab).await.unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "no dialog");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    title(&context, &tab, "visible").await;
+}
+
+/// A popup that asked for a small window keeps the size it got, and a page that
+/// hangs goes to rest and wakes like another.
+#[tokio::test]
+async fn a_popup_and_a_hung_page_rest_too() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='open(``, ``, `width=200,height=150`)'>Open</button>\
+        <button onclick='setTimeout(() => {\
+            for (const t = Date.now() + 5000; Date.now() < t;);\
+        }, 100)'>Hang</button>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let snapshot = context.snapshot(&opener).await.unwrap().text;
+    let open = ref_of(&snapshot, r#"button "Open""#);
+    context.click(&opener, &open).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let popup = loop {
+        let tabs = context.list_tabs().await.unwrap();
+        if let Some((popup, _)) = tabs.into_iter().find(|(id, _)| *id != opener) {
+            break popup;
+        }
+        assert!(std::time::Instant::now() < deadline, "no popup");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Its window has its size by then.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let size = context.viewport(&popup).await.unwrap();
+
+    let hang = ref_of(&snapshot, r#"button "Hang""#);
+    context.click(&opener, &hang).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = std::time::Instant::now();
+    let rested = context.freeze_idle(Duration::ZERO).await.unwrap();
+    assert_eq!(rested, [opener.clone(), popup.clone()]);
+    context.wake(&opener).await.unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "waited for the page"
+    );
+    assert_eq!(context.viewport(&popup).await.unwrap(), size);
+}
+
 /// A hand back cancels what the person composed with an empty composition. One
 /// that comes late, also when the page got other input since, takes the focus
 /// from no tab they went on to. Their own empty one takes the tab.

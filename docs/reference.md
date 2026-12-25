@@ -186,7 +186,8 @@ Limits:
 - A tab no call has used for 60 seconds is frozen (`--freeze-after 30s`, or
   `off`): its page stops running timers, animation frames and scripts, so
   an idle tab stops using CPU, but it keeps its page state. The next call
-  that needs the page wakes it first, with no notice. A session where a
+  that needs the page wakes it first, with no notice. A Firefox page is
+  hidden instead and still runs a little (`docs/firefox.md`). A session where a
   person controls a tab, a tab is recorded, the agent waits for the person
   or a workflow runs keeps its tabs awake; so does a tab being traced or
   picked from, or one with keys held down or a dialog open.
