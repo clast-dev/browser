@@ -274,7 +274,9 @@ fn starts(op: &wire::HostOp) -> bool {
     use wire::HostOp as H;
     matches!(
         op,
-        H::CloseTab
+        // In a tab whose view was lost, a navigation opens the page.
+        H::OpenTab { .. }
+            | H::CloseTab
             | H::Navigate { .. }
             | H::Back
             | H::Forward
@@ -306,6 +308,12 @@ impl Claim {
             start: starts(op).then(StartCheck::current),
             ..Self::default()
         }
+    }
+
+    /// Fails once a takeover stopped the call. Takes the service's own locks,
+    /// so never called with the state's.
+    fn may_start(&self) -> Result<()> {
+        self.start.as_ref().map_or(Ok(()), StartCheck::run)
     }
 
     /// The writer may send the call.
@@ -1151,6 +1159,12 @@ impl HostedContext {
             if !must_send {
                 claim.cancel();
             }
+            // The writer may not have come to it since the tab was taken.
+            if !claim.written()
+                && let Err(refused) = claim.may_start()
+            {
+                return (false, refused);
+            }
             if mutates && (claim.written() || will_send) {
                 (
                     true,
@@ -1266,9 +1280,6 @@ impl HostedContext {
                     wire::HostOp::Navigate { url } => (url.clone(), true),
                     _ => (url, false),
                 };
-                if opens {
-                    clast_browser_engine::may_start()?;
-                }
                 let open = wire::HostOp::OpenTab { url: Some(url) };
                 // The answer marks the tab as opened.
                 let opened = self.call(tab, open).await?;
@@ -1627,8 +1638,12 @@ impl HostCalls {
 async fn next_live(queue: &mut Queue, shared: &Shared, generation: u64) -> Option<OutgoingCall> {
     loop {
         cookies::first_delete_done(shared, generation).await;
-        shared.refuse_stopped(&queue.waiting);
+        for id in &queue.waiting {
+            shared.refuse_if_stopped(*id);
+        }
         while let Some(call) = shared.take_due(&mut queue.waiting, generation) {
+            // Again, right before it is written.
+            shared.refuse_if_stopped(call.id);
             if !call.claim.cancelled() && call.remaining().is_some() {
                 return Some(call);
             }
@@ -1642,27 +1657,23 @@ async fn next_live(queue: &mut Queue, shared: &Shared, generation: u64) -> Optio
 }
 
 impl Shared {
-    /// Answers the calls in `waiting` that a takeover stopped.
-    fn refuse_stopped(&self, waiting: &VecDeque<u64>) {
-        for id in waiting {
-            let start = |p: &Pending| p.claim.start.clone();
-            let start = self.lock().pending.get(id).and_then(start);
-            // Without the lock: the check takes the service's own.
-            let Some(Err(refused)) = start.map(|start| start.run()) else {
-                continue;
+    /// Answers call `id`, which is not written yet, if a takeover stopped it.
+    fn refuse_if_stopped(&self, id: u64) {
+        let claim = self.lock().pending.get(&id).map(|p| p.claim.clone());
+        let Some(Err(refused)) = claim.map(|claim| claim.may_start()) else {
+            return;
+        };
+        let stopped = self.lock().pending.remove(&id);
+        if let Some(p) = stopped
+            && p.claim.cancel()
+            && let Waiter::Caller(tx) = p.waiter
+        {
+            let error = wire::ErrorBody {
+                code: wire::ErrorCode::UnderHumanControl,
+                message: refused.to_string(),
             };
-            let stopped = self.lock().pending.remove(id);
-            if let Some(p) = stopped
-                && p.claim.cancel()
-                && let Waiter::Caller(tx) = p.waiter
-            {
-                let error = wire::ErrorBody {
-                    code: wire::ErrorCode::UnderHumanControl,
-                    message: refused.to_string(),
-                };
-                let outcome = wire::HostOutcome::Error(error);
-                let _ = tx.send((0, p.ref_epoch, outcome, Some(refused)));
-            }
+            let outcome = wire::HostOutcome::Error(error);
+            let _ = tx.send((0, p.ref_epoch, outcome, Some(refused)));
         }
     }
 
@@ -3240,6 +3251,55 @@ mod tests {
         host.reply(load, 2, done());
         navigate.await.unwrap().unwrap();
         reading.abort();
+    }
+
+    #[tokio::test]
+    async fn a_takeover_refuses_a_load_the_writer_never_comes_to() {
+        let (ctx, _host, tab) = with_tab(timing(300, 5_000)).await;
+        let (navigate, taken) = navigating(&ctx, &tab);
+        while ctx.shared.lock().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        taken.store(true, Ordering::SeqCst);
+        let refused = navigate.await.unwrap();
+        assert!(
+            matches!(refused, Err(EngineError::UnderHumanControl(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_takeover_refuses_a_load_that_opens_a_lost_view() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        ctx.restore([("http://a/".to_owned(), "A".to_owned())]);
+        let names = ["open", "navigate"].map(String::from);
+        let mut host = ctx.attach("webkit", &names).unwrap();
+        let (reopen, _) = written(&mut host).await.unwrap();
+        let failed = wire::ErrorBody {
+            code: wire::ErrorCode::Engine,
+            message: "offline".into(),
+        };
+        host.reply(reopen, 0, wire::HostOutcome::Error(failed));
+        let tab = TabId("t1".into());
+
+        let (navigate, taken) = navigating(&ctx, &tab);
+        while ctx.shared.lock().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        taken.store(true, Ordering::SeqCst);
+        assert!(written(&mut host).await.is_none(), "it left after all");
+        let refused = navigate.await.unwrap();
+        assert!(
+            matches!(refused, Err(EngineError::UnderHumanControl(_))),
+            "{refused:?}"
+        );
+
+        let (navigate, _) = navigating(&ctx, &tab);
+        let (open, op) = written(&mut host).await.unwrap();
+        let url = Some("http://b/".to_owned());
+        assert_eq!(op, wire::HostOp::OpenTab { url });
+        host.reply(open, 1, done());
+        navigate.await.unwrap().unwrap();
     }
 
     #[tokio::test]

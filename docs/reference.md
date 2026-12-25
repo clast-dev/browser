@@ -2912,7 +2912,8 @@ connection that took it. While it lasts:
   only a drag stops early ([Pointer](#pointer), `interrupted`). A page load,
   `stop` or `close_tab` that still waits, as behind another call in the tab,
   has not started and gets `under_human_control`, also when the person handed
-  the tab back before it could start.
+  the tab back before it could start. One that the service already sent to the
+  Mac app for a WebKit tab still runs.
   A leased tab whose browser exited answers `unknown_tab` like any other.
 - Reads (snapshot, screenshot, tab info, console, network) still work.
 - The event stream says `taken_over`, then `handed_back` when the holder hands
