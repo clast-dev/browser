@@ -761,21 +761,28 @@ async fn a_double_click_selects_the_word_before_the_page_looks() {
     }
 }
 
-/// Serves a page and, from another site, its frame. The first click has the frame
-/// tell the page `holds` and then be busy for five seconds.
+/// Serves a page and, from another site, its frame, below 50 pixels. A click on
+/// the page has the frame tell it `holds` and then be busy for five seconds, the
+/// second press in the frame for two. Each tells what a double-click there
+/// selected.
 async fn page_beside_a_busy_frame() -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let page = format!(
-        "<body>alpha<iframe src='http://localhost:{port}/frame'></iframe><script>\
+        "<body>alpha<iframe style='position:absolute;left:0;top:50px;border:0' \
+         src='http://localhost:{port}/frame'></iframe><script>\
          onmessage = (event) => document.title = event.data;\
-         onclick = () => frames[0].postMessage('', '*');</script>"
+         onclick = () => frames[0].postMessage('', '*');\
+         ondblclick = () => document.title = 'page:' + getSelection();</script>"
     );
-    let frame = "<script>onmessage = () => {\
-         parent.postMessage('holds', '*');\
-         setTimeout(() => { for (const t = Date.now() + 5000; Date.now() < t;); }, 50);\
-         }; parent.postMessage('ready', '*');</script>";
+    let frame = "<body>bravo<script>\
+         const busy = (ms) => setTimeout(() => { for (const t = Date.now() + ms; Date.now() < t;); }, 50);\
+         onmessage = () => { parent.postMessage('holds', '*'); busy(5000); };\
+         let presses = 0;\
+         onmousedown = () => ++presses === 2 && busy(2000);\
+         ondblclick = () => parent.postMessage('frame:' + getSelection(), '*');\
+         parent.postMessage('ready', '*');</script>";
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut request = [0; 4096];
@@ -792,21 +799,66 @@ async fn page_beside_a_busy_frame() -> String {
     format!("http://127.0.0.1:{port}/")
 }
 
+/// #866: the second click waited for the frame, which has nothing to do with it.
 #[tokio::test]
-async fn a_busy_frame_does_not_hold_back_the_press_of_a_double_click() {
+async fn a_busy_frame_does_not_hold_back_a_double_click_beside_it() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
     let url = page_beside_a_busy_frame().await;
-    let tab = context.open_tab(Some(&url)).await.unwrap();
-    title(&context, &tab, "ready").await;
     let at = [20.0, 15.0];
-    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
-    title(&context, &tab, "holds").await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let began = std::time::Instant::now();
-    send(&context, &tab, DriveInput::Down { at, count: 2 }).await;
-    let took = began.elapsed();
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    let whole = vec![DriveInput::Click { at, count: 2 }];
+    let parts = vec![
+        DriveInput::Down { at, count: 2 },
+        DriveInput::Up { at, count: 2 },
+    ];
+    for second in [whole, parts] {
+        let tab = context.open_tab(Some(&url)).await.unwrap();
+        title(&context, &tab, "ready").await;
+        send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+        title(&context, &tab, "holds").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for input in second {
+            let began = std::time::Instant::now();
+            send(&context, &tab, input.clone()).await;
+            let took = began.elapsed();
+            println!("{input:?} took {took:?}");
+            // Up to half a second, more on a busy machine. The frame holds for 5.
+            assert!(took < Duration::from_secs(3), "{input:?} took {took:?}");
+        }
+        title(&context, &tab, "page:alpha").await;
+        context.close_tab(&tab).await.unwrap();
+    }
+}
+
+/// The frame is busy when the second click comes up and gets it once it goes on.
+/// The next input finds the word selected, also when no window shows the page's
+/// popups.
+#[tokio::test]
+async fn a_double_click_in_a_busy_frame_selects_its_word() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = page_beside_a_busy_frame().await;
+    for popups in [true, false] {
+        let tab = context.open_tab(Some(&url)).await.unwrap();
+        title(&context, &tab, "ready").await;
+        for count in [1, 2] {
+            let at = [20.0, 65.0];
+            for input in [DriveInput::Down { at, count }, DriveInput::Up { at, count }] {
+                let sent = match popups {
+                    true => context.drive_popups(&tab, &input).await,
+                    false => context.drive(&tab, &input).await,
+                };
+                assert_eq!(sent.unwrap(), Driven::Done);
+                if matches!(input, DriveInput::Down { .. }) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+        let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
+        assert_eq!(copied, Driven::Text("bravo".into()), "popups {popups}");
+        title(&context, &tab, "frame:bravo").await;
+        context.close_tab(&tab).await.unwrap();
+    }
 }
 
 /// A dialog the second click opens ends the call. No `dblclick` comes while the
