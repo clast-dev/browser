@@ -1599,7 +1599,7 @@ mod tests {
             fields.iter().for_each(|p| engine.add(p, 1));
             let left = engine.redact(secret).unwrap();
             let r = redactor(&[secret]);
-            let r = r.over([&engine.inside()[..]]).unwrap();
+            let r = r.over([&engine.into_inside()[..]]).unwrap();
             let mut s = format!("Key: {left}.");
             r.str(&mut s);
             (left, s)

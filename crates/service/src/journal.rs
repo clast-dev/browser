@@ -504,12 +504,15 @@ fn variable(index: usize) -> String {
 
 /// The passwords the engine hid in one read of a page
 /// ([`clast_browser_engine::Context::snapshot_and_hidden`]); `None` for more
-/// than [`HIDDEN_BYTES`], which hides an event with a text of that read whole.
+/// than is kept, which hides an event with a text of that read whole.
 pub(crate) type HiddenIn = Option<Arc<[String]>>;
 
 /// What is kept of them for one read: room for the 256 values a tab keeps, but
 /// not for the megabytes a page can fill in.
 const HIDDEN_BYTES: usize = 64 << 10;
+
+/// The same for all reads of parts of one page, whose targets stay together.
+const PAGE_HIDDEN_BYTES: usize = 1 << 20;
 
 struct Snapshot {
     revision: u64,
@@ -517,6 +520,8 @@ struct Snapshot {
     refs: HashMap<String, (JournalTarget, HiddenIn)>,
     /// Of the last read, which the next one mostly shares.
     hidden: HiddenIn,
+    /// The bytes of all that `refs` has of those.
+    hidden_bytes: usize,
 }
 
 impl Session {
@@ -566,13 +571,19 @@ impl Session {
         hidden: &[String],
         scoped: bool,
     ) -> HiddenIn {
-        let last = lock(&self.snapshots)
-            .get(tab)
-            .and_then(|s| s.hidden.clone());
+        let (last, kept) = match lock(&self.snapshots).get(tab) {
+            Some(s) if scoped && s.revision == snap.revision => (s.hidden.clone(), s.hidden_bytes),
+            Some(s) => (s.hidden.clone(), 0),
+            None => (None, 0),
+        };
         let bytes = |p: &String| p.len() + size_of::<String>();
-        let hidden = match last {
-            Some(last) if *last == *hidden => Some(last),
-            _ => (hidden.iter().map(bytes).sum::<usize>() <= HIDDEN_BYTES).then(|| hidden.into()),
+        let bytes: usize = hidden.iter().map(bytes).sum();
+        let (hidden, hidden_bytes) = match last {
+            Some(last) if *last == *hidden => (Some(last), kept.max(bytes)),
+            _ if bytes <= HIDDEN_BYTES && kept + bytes <= PAGE_HIDDEN_BYTES => {
+                (Some(hidden.into()), kept + bytes)
+            }
+            _ => (None, kept),
         };
         let refs = scope::refs(&snap.text)
             .map(|found| {
@@ -594,6 +605,7 @@ impl Session {
                 last.refs.extend(refs);
                 last.url.clone_from(&snap.url);
                 last.hidden.clone_from(&hidden);
+                last.hidden_bytes = hidden_bytes;
                 return hidden;
             }
         }
@@ -604,6 +616,7 @@ impl Session {
                 url: snap.url.clone(),
                 refs,
                 hidden: hidden.clone(),
+                hidden_bytes,
             },
         );
         hidden
@@ -1943,24 +1956,30 @@ mod tests {
     }
 
     #[test]
-    fn reads_that_hid_the_same_256_passwords_share_them() {
+    fn what_is_kept_of_256_passwords_is_bounded_for_a_read_and_a_page() {
         let session = Session::default();
-        let held: Vec<_> = (0..256)
-            .map(|i| format!("{i:03}{}", "x".repeat(60)))
-            .collect();
-        let read = |revision, scoped| {
+        let passwords = |first: usize| -> Vec<_> {
+            let long = |i| format!("{i:05}{}", "x".repeat(60));
+            (first..first + 256).map(long).collect()
+        };
+        let read = |held: &[String], revision, scoped| {
             let snap = PageSnapshot {
                 revision,
                 url: "https://shop.test".into(),
                 text: "- button \"Go\" [ref=e1]\n".into(),
             };
-            let kept = session.snapshot("t1", &snap, &held, scoped);
-            kept.expect("they fit")
+            session.snapshot("t1", &snap, held, scoped)
         };
-        let first = read(1, true);
-        for next in [read(1, true), read(1, false), read(2, false)] {
+        let held = passwords(0);
+        let first = read(&held, 1, true).unwrap();
+        for (revision, scoped) in [(1, true), (1, false), (2, false)] {
+            let next = read(&held, revision, scoped).unwrap();
             assert!(Arc::ptr_eq(&first, &next));
         }
+        // Others at each read of a part, until the page is read as a whole.
+        let kept = (1..100).filter(|i| read(&passwords(*i), 2, true).is_some());
+        assert!((10..64).contains(&kept.count()));
+        assert!(read(&passwords(100), 2, false).is_some());
     }
 
     #[tokio::test]

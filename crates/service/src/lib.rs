@@ -6716,13 +6716,12 @@ impl Service {
             });
             // Redacting a large snapshot takes a while: off the runtime's
             // threads and within the deadline, or the snapshot is not kept.
-            let over = |r: &Arc<secrets::Redactor>| r.over([&hidden[..]]);
-            let reply = match redactor.as_ref().and_then(over) {
+            let reply = match redactor.clone() {
                 None => Some(reply),
                 Some(r) => {
                     let redacting = tokio::task::spawn_blocking(move || {
                         let mut reply = reply;
-                        r.evidence(&mut reply);
+                        r.over([&hidden[..]]).unwrap_or(r).evidence(&mut reply);
                         reply
                     });
                     tokio::time::timeout_at(deadline, redacting)

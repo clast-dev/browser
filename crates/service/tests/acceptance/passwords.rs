@@ -31,7 +31,8 @@ const PASSWORD: &str = "Hunter22";
 /// another value after its first visit. `/telling` says the value in dialogs
 /// and opens it in other tabs, and `/working?q=` is busy when told to.
 /// `/held?q=` answers its first visit whole, later ones and any with `&now`
-/// never to the end. `/short` has
+/// never to the end. `/typing` changes its field for 3 seconds before it says
+/// so. `/short` has
 /// two short values in fields, and a key that holds both.
 async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -58,6 +59,11 @@ async fn serve() -> u16 {
                          <label>Old <input id=c type=password value=a></label>\
                          <button onclick=\"c.remove(); d.type = 'text'; this.textContent = 'Gone'\">Drop</button>\
                          <p>Key my-ab-data-key</p>"
+                        .to_owned(),
+                    "/typing" => "<title>Login</title><label>Code <input id=d type=password></label><p id=o></p>\
+                         <script>let n = 0; setInterval(() => { d.value = 'typed-' + n++;\
+                         d.dispatchEvent(new Event('input'));\
+                         if (n === 60) o.textContent = 'Ready'; }, 50)</script>"
                         .to_owned(),
                     "/framed" => "<title>Outer</title><p id=o></p>\
                          <iframe title=Login src=/frame></iframe>\
@@ -552,22 +558,49 @@ async fn checks_what_is_left_of_a_secret(then: Option<Step>) {
     shows(&mut agent, &tab, "Gone").await;
     let that = Condition::Text("Key my-[secret]-data-key".into());
     let steps = [Step::Assert { that }].into_iter().chain(then);
-    let secrets = [("s".into(), SecretValue("my-ab-data-key".into()))].into();
-    let report = agent.automation();
-    let report = report.workflow_with_secrets(&tab, steps, secrets).await;
-    assert_eq!(report.unwrap().failed, None);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let event = loop {
-        assert!(Instant::now() < deadline, "the journal never caught up");
-        let shown = owner.automation().journal_show(&session, None).await;
-        let mut events = shown.unwrap().0.into_iter();
-        if let Some(event) = events.find(|e| e.op == "workflow") {
-            break format!("{event:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let event = journaled(&mut owner, &mut agent, &session, &tab, steps).await;
     assert!(event.contains("[secret]"), "{event}");
     assert!(!event.contains("-key"), "{event}");
+}
+
+/// Each of its reads hides another password, and only the last has the text.
+#[tokio::test]
+async fn the_journal_keeps_the_text_of_a_wait_while_a_password_changes() {
+    let (service, port) = (journaling_service().await, serve().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let page = format!("http://a.localhost:{port}/typing");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let wait = Step::Wait {
+        until: Condition::Text("Ready".into()),
+        timeout_ms: Some(30_000),
+    };
+    let event = journaled(&mut owner, &mut agent, &session, &tab, [wait]).await;
+    assert!(event.contains("Ready"), "{event}");
+}
+
+/// The journal's event of a workflow with these steps and the secret
+/// `my-ab-data-key`.
+async fn journaled(
+    owner: &mut Client,
+    agent: &mut Client,
+    session: &str,
+    tab: &Tab,
+    steps: impl IntoIterator<Item = Step>,
+) -> String {
+    let secrets = [("s".into(), SecretValue("my-ab-data-key".into()))].into();
+    let report = agent.automation();
+    let report = report.workflow_with_secrets(tab, steps, secrets).await;
+    assert_eq!(report.unwrap().failed, None);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "the journal never caught up");
+        let shown = owner.automation().journal_show(session, None).await;
+        let mut events = shown.unwrap().0.into_iter();
+        if let Some(event) = events.find(|e| e.op == "workflow") {
+            return format!("{event:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A reload that runs into its timeout names no address, a navigation does.

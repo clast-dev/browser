@@ -56,13 +56,13 @@ impl Hidden {
     }
 
     /// The values that are hidden inside a longer text, in order.
-    pub fn inside(&self) -> Vec<String> {
-        let mut values: Vec<_> = self.anywhere.iter().cloned().collect();
+    pub fn into_inside(self) -> Vec<String> {
+        let mut values: Vec<_> = self.anywhere.into_iter().collect();
         values.sort_unstable();
         values
     }
 
-    /// Hides [`Self::inside`] of another again, as they are: a form of one can
+    /// Hides [`Self::into_inside`] of another again, as they are: a form of one can
     /// be too short to be hidden there. What `before` searched counts here too.
     pub fn again(inside: &[String], before: &Self) -> Self {
         Self {
