@@ -38,7 +38,7 @@ mod drive;
 mod pick;
 mod rest;
 
-use bidi::{Bidi, engine};
+use bidi::{Bidi, CRASHED, engine};
 use dialogs::{Shown, shown_of};
 pub use download::{FIREFOX_VERSION, ensure_firefox};
 
@@ -182,6 +182,8 @@ pub struct Status {
     pub dialog: Option<(u64, Dialog)>,
     /// The address of the document that is to replace the page.
     pub opening: Option<String>,
+    /// The page crashed, and the tab has loaded none since.
+    pub crashed: bool,
     /// The page has not finished loading.
     pub unfinished: bool,
 }
@@ -526,6 +528,22 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
         return false;
     };
     match method {
+        "browsingContext.navigationCommitted"
+            if top_level
+                && p["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with(CRASHED)) =>
+        {
+            // The tab keeps the page's address, which a reload loads again.
+            page.opening = None;
+            page.unfinished = false;
+            page.pressed = None;
+            page.composing = None;
+            page.popup_in = None;
+            page.dialog.send_replace(None);
+            page.leave_pick();
+            return true;
+        }
         // The tab's URL stays whole: a snapshot compares it with the
         // document's, and a long data: URL is still that document.
         "browsingContext.navigationCommitted" if top_level => {
@@ -973,7 +991,9 @@ impl FirefoxContext {
     }
 
     pub fn status(&self, tab: &TabId) -> Result<Status> {
-        self.page(&self.context(tab)?, |page| Status {
+        let context = self.context(tab)?;
+        let status = self.page(&context, |page| Status {
+            crashed: false,
             url: page.url.clone(),
             revision: page.revision,
             dialog: page
@@ -983,7 +1003,10 @@ impl FirefoxContext {
                 .map(|d| (d.id, d.dialog.clone())),
             opening: page.opening.as_ref().map(|opening| opening.url.clone()),
             unfinished: page.unfinished,
-        })
+        })?;
+        // Read last: a new document ends the crash before it changes the rest.
+        let crashed = self.bidi.crashed(&context);
+        Ok(Status { crashed, ..status })
     }
 
     /// The tab id the service knows a browsing context by.
@@ -1104,13 +1127,58 @@ impl FirefoxContext {
             .insert(0, number.into());
         match self.dom_as(context, operation, argument, activated).await? {
             InputResult::Ok => Ok(()),
-            InputResult::Stale => Err(stale(r, issued)),
+            InputResult::Stale => Err(self.stale(context, r, issued).await),
             InputResult::Hidden => Err(EngineError::NotInteractable(
                 r.to_owned(),
                 "element has no visible box".into(),
             )),
             InputResult::Rejected { reason } => {
                 Err(EngineError::NotInteractable(r.to_owned(), reason))
+            }
+        }
+    }
+
+    /// Whether a script ran in the blank page Firefox shows in the moment before
+    /// it tells of a crash.
+    async fn went_blank(&self, context: &str) -> bool {
+        const BLANK: &str = "about:blank";
+        if !matches!(self.page(context, |page| page.url != BLANK), Ok(true)) {
+            return false;
+        }
+        let url = self.evaluate(context, "location.href".into());
+        match tokio::time::timeout(drive::FRAME_WITHIN, url).await {
+            Ok(Ok(url)) => url == BLANK && self.bidi.tells_of_crash(context).await,
+            Ok(Err(EngineError::PageCrashed)) => true,
+            _ => false,
+        }
+    }
+
+    /// Why the page has no `r`.
+    async fn stale(&self, context: &str, r: &str, issued: bool) -> EngineError {
+        if issued && self.went_blank(context).await {
+            return EngineError::PageCrashed;
+        }
+        stale(r, issued)
+    }
+
+    /// Sends a navigation, once more when Firefox gave it up because the page
+    /// before it crashed. A page that crashes as it loads is not loaded again.
+    fn go(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value>> + Send + use<> {
+        let (bidi, tabs) = (self.bidi.clone(), self.tabs.clone());
+        async move {
+            let context = params["context"].as_str().unwrap_or_default().to_owned();
+            let document = || lock(&tabs).0.get(&context).map(|page| page.revision);
+            let before = document();
+            let sent = bidi.call(method, params.clone(), LOAD).await;
+            // Sent again, a step in the history would go one entry further.
+            let again = method != "browsingContext.traverseHistory" && document() == before;
+            match sent {
+                Err(EngineError::PageCrashed) if again => bidi.call(method, params, LOAD).await,
+                sent => sent,
             }
         }
     }
@@ -1145,6 +1213,10 @@ impl FirefoxContext {
         // As on WebKit: the document the script read must be the one the
         // events describe, whatever order the processes reported them in.
         if projection.url != url || self.page(&context, |p| p.revision)? != revision {
+            // Firefox shows a blank page before it tells of a crash.
+            if projection.url == "about:blank" && self.bidi.tells_of_crash(&context).await {
+                return Err(EngineError::PageCrashed);
+            }
             return Err(engine("page changed during snapshot; retry"));
         }
         if projection.stale {
@@ -1233,6 +1305,10 @@ fn chord_actions(chord: &Chord) -> Vec<Value> {
 }
 
 impl Context for FirefoxContext {
+    async fn crashed(&self, tab: &TabId) -> Result<bool> {
+        Ok(self.status(tab)?.crashed)
+    }
+
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         // A window of its own: Firefox sends the mouse to the tab in front of
         // a window. One created behind the others keeps the focus in its
@@ -1279,12 +1355,14 @@ impl Context for FirefoxContext {
         let until = Instant::now() + CALL;
         let (title, url, revision) = loop {
             let before = self.page(&context, |p| p.revision)?;
-            let title = from_page_json(
-                &self
-                    .evaluate(&context, "JSON.stringify(document.title)".into())
-                    .await?,
-            )
-            .map_err(|e| engine(format!("invalid title: {e}")))?;
+            let title = self.evaluate(&context, "JSON.stringify(document.title)".into());
+            let title = match title.await {
+                Ok(title) => {
+                    from_page_json(&title).map_err(|e| engine(format!("invalid title: {e}")))?
+                }
+                Err(EngineError::PageCrashed) => String::new(),
+                Err(e) => return Err(e),
+            };
             let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
             // Otherwise it can be the title of the document before.
             if revision == before {
@@ -1347,8 +1425,8 @@ impl Context for FirefoxContext {
         let context = self.awake(tab).await?;
         let params = json!({ "context": *context, "url": url, "wait": "complete" });
         clast_browser_engine::may_start()?;
-        let load = self.call("browsingContext.navigate", params, LOAD);
-        match self.unless_dialog(&context, load).await {
+        let load = self.go("browsingContext.navigate", params);
+        match self.named(self.unless_dialog(&context, load).await) {
             Ok(_) => Ok(()),
             Err(EngineError::Engine(message)) => Err(EngineError::NavigationFailed(message)),
             Err(e) => Err(e),
@@ -1438,7 +1516,7 @@ impl Context for FirefoxContext {
         let (number, issued) = self.number(&context, r)?;
         match self.dom(&context, "value", json!(number)).await? {
             ValueResult::Ok { value } => Ok(value),
-            ValueResult::Stale => Err(stale(r, issued)),
+            ValueResult::Stale => Err(self.stale(&context, r, issued).await),
         }
     }
 
@@ -1448,7 +1526,7 @@ impl Context for FirefoxContext {
         let choose = self.dom(&context, "select_option", json!([number, option]));
         match self.unless_dialog(&context, choose).await? {
             SelectResult::Ok { value, label } => Ok(SelectedOption { value, label }),
-            SelectResult::Stale => Err(stale(r, issued)),
+            SelectResult::Stale => Err(self.stale(&context, r, issued).await),
             SelectResult::Rejected { reason } => {
                 Err(EngineError::NotInteractable(r.to_owned(), reason))
             }
@@ -1542,7 +1620,7 @@ impl Context for FirefoxContext {
                     .map_err(|e| engine(format!("invalid element box: {e}")))?;
                 let [x, y, width, height] = match found {
                     BoxResult::Ok { rect } => rect,
-                    BoxResult::Stale => return Err(stale(r, issued)),
+                    BoxResult::Stale => return Err(self.stale(&context, r, issued).await),
                     BoxResult::Hidden => {
                         return Err(EngineError::NotInteractable(
                             r.clone(),

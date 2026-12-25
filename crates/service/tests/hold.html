@@ -1,0 +1,18 @@
+<!doctype html>
+<title>Hold</title>
+<body style="margin: 0">
+  <!-- Tells the mouse events of its first 50 pixels; a press below
+       changes the address and hangs the page. -->
+  <div id="told" style="height: 50px"></div>
+  <div id="hangs" style="height: 100px">Hangs</div>
+  <script>
+    for (const type of ["mousedown", "mouseup", "click", "contextmenu"]) {
+      told.addEventListener(type, () => (told.textContent += ` ${type.replace("mouse", "")}`));
+    }
+    hangs.addEventListener("mousedown", () => {
+      history.pushState(null, "", "#held");
+      const end = Date.now() + 20000;
+      while (Date.now() < end);
+    });
+  </script>
+</body>
