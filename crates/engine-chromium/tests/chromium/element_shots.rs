@@ -30,7 +30,7 @@ const PAGE: &str = "data:text/html,<style>\
         style='content-visibility:auto;width:80px;height:60px'>\
         <button tabindex=-1 style='left:0;top:0'></button></div></div>\
     <div role=button aria-label=insisted tabindex=0 class=insist \
-      style='position:absolute;top:800px;width:80px;height:60px'>\
+      style='position:absolute;top:800px;width:80px;height:60px;overflow-x:visible'>\
       <button tabindex=-1 style='left:0;top:0'></button></div>\
     <div role=button aria-label=bare tabindex=0 class='insist bare'>\
       <button tabindex=-1 style='left:0;top:0'></button></div>\
@@ -162,7 +162,7 @@ async fn an_elements_screenshot_leaves_the_page_where_it_was_scrolled() {
     let bare = "document.querySelector('.bare').hasAttribute('style')";
     assert_eq!(eval(&context, &tab, bare).await, json!(false));
     let style = "document.querySelector('.insist').getAttribute('style')";
-    let was = "position:absolute;top:800px;width:80px;height:60px";
+    let was = "position:absolute;top:800px;width:80px;height:60px;overflow-x:visible";
     let style = eval(&context, &tab, style).await;
     let style = style.as_str().unwrap().replace(' ', "");
     assert_eq!(style.trim_end_matches(';'), was);

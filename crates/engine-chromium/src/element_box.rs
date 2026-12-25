@@ -37,7 +37,8 @@ const MEASURE: &str = "function (reveal) {
         const frame = { contentVisibility: 'visible' };
         if (s.filter === 'none') frame.filter = 'opacity(1)';
         if (s.display === 'block') frame.display = 'flow-root';
-        if (s.overflow === 'visible') frame.overflow = 'clip';
+        // Not the shorthand, which reads as empty when the page set one of them.
+        if (s.overflow === 'visible') frame.overflowX = frame.overflowY = 'clip';
         const shown = Element.prototype.animate.call(n, [frame, frame], 1000);
         shown.pause();
         revealed.shown.push(shown);
