@@ -1315,6 +1315,9 @@ pub enum HostEvent {
     },
     /// The dialog ended: answered by anyone, or the document went away.
     DialogClosed,
+    /// The page's process ended. The tab stays, and its calls answer
+    /// [`ErrorCode::PageCrashed`] until the next [`HostEvent::Committed`].
+    Crashed,
 }
 
 /// A dialog as a host reports it; the page's text is plain here.

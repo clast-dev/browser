@@ -3,9 +3,9 @@
 //! the order Firefox sent them. An event that precedes a command's answer
 //! is handled before that answer is delivered.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use clast_browser_engine::{EngineError, Result};
@@ -18,11 +18,25 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 pub(crate) type OnEvent = Box<dyn Fn(&str, &Value) + Send + Sync>;
 
-type Pending = Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>;
+/// The address Firefox gives a tab whose page's process ended.
+pub(crate) const CRASHED: &str = "about:tabcrashed";
+
+#[derive(Default)]
+struct State {
+    pending: HashMap<u64, Waiting>,
+    /// The browsing contexts whose page crashed and that loaded none since.
+    crashed: HashSet<String>,
+}
+
+/// A command without its answer.
+struct Waiting {
+    context: Option<String>,
+    reply: oneshot::Sender<Result<Value>>,
+}
 
 pub(crate) struct Bidi {
     out: mpsc::UnboundedSender<Message>,
-    pending: Arc<Pending>,
+    state: Arc<Mutex<State>>,
     next: AtomicU64,
     closed: Arc<AtomicBool>,
 }
@@ -59,9 +73,9 @@ impl Bidi {
             }
         });
 
-        let pending: Arc<Pending> = Arc::default();
+        let state: Arc<Mutex<State>> = Arc::default();
         let closed = Arc::new(AtomicBool::new(false));
-        let (reader_pending, reader_closed) = (pending.clone(), closed.clone());
+        let (reader_state, reader_closed) = (state.clone(), closed.clone());
         tokio::spawn(async move {
             while let Some(Ok(message)) = source.next().await {
                 let Message::Text(text) = message else {
@@ -70,19 +84,16 @@ impl Bidi {
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
-                dispatch(&value, &reader_pending, &on_event);
+                dispatch(&value, &reader_state, &on_event);
             }
             reader_closed.store(true, Ordering::SeqCst);
             // Every caller still waiting learns the browser is gone.
-            reader_pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            lock(&reader_state).pending.clear();
         });
 
         Ok(Self {
             out,
-            pending,
+            state,
             next: AtomicU64::new(1),
             closed,
         })
@@ -90,6 +101,11 @@ impl Bidi {
 
     pub(crate) fn closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Whether the page of `context` crashed and it has loaded none since.
+    pub(crate) fn crashed(&self, context: &str) -> bool {
+        lock(&self.state).crashed.contains(context)
     }
 
     /// Sends `method`, whose result nobody needs. Works in a drop, also outside
@@ -113,10 +129,11 @@ impl Bidi {
             .map(str::to_owned);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, reply);
+        let waiting = Waiting {
+            context: context.clone(),
+            reply,
+        };
+        lock(&self.state).pending.insert(id, waiting);
         let _asked = Asked(self, id);
         if self.closed() {
             return Err(gone());
@@ -130,6 +147,13 @@ impl Bidi {
             // browsing context's; the context names it for its caller.
             Ok(Ok(Err(EngineError::Engine(m)))) if m.starts_with("no such frame") => {
                 Err(EngineError::UnknownTab(context.unwrap_or_default()))
+            }
+            // The page Firefox shows for a crashed one is closed to clients.
+            Ok(Ok(Err(EngineError::Engine(m))))
+                if m.starts_with("unsupported operation")
+                    && context.is_some_and(|context| self.crashed(&context)) =>
+            {
+                Err(EngineError::PageCrashed)
             }
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(gone()),
@@ -146,15 +170,15 @@ struct Asked<'a>(&'a Bidi, u64);
 
 impl Drop for Asked<'_> {
     fn drop(&mut self) {
-        let mut pending = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.remove(&self.1);
+        lock(&self.0.state).pending.remove(&self.1);
     }
 }
 
-fn dispatch(value: &Value, pending: &Pending, on_event: &OnEvent) {
+fn dispatch(value: &Value, state: &Mutex<State>, on_event: &OnEvent) {
     match value["type"].as_str() {
         Some("event") => {
             if let Some(method) = value["method"].as_str() {
+                note_crash(&mut lock(state), method, &value["params"]);
                 on_event(method, &value["params"]);
             }
         }
@@ -162,11 +186,8 @@ fn dispatch(value: &Value, pending: &Pending, on_event: &OnEvent) {
             let Some(id) = value["id"].as_u64() else {
                 return;
             };
-            let reply = pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            if let Some(reply) = reply {
+            let waiting = lock(state).pending.remove(&id);
+            if let Some(Waiting { reply, .. }) = waiting {
                 let result = if kind == "success" {
                     Ok(value["result"].clone())
                 } else {
@@ -181,6 +202,32 @@ fn dispatch(value: &Value, pending: &Pending, on_event: &OnEvent) {
         }
         _ => {}
     }
+}
+
+/// Keeps track of the crashed pages. Firefox never answers a command that was
+/// under way in one, so those end here.
+fn note_crash(state: &mut State, method: &str, params: &Value) {
+    let Some(context) = params["context"].as_str() else {
+        return;
+    };
+    let url = params["url"].as_str().unwrap_or_default();
+    match method {
+        "browsingContext.navigationCommitted" if url.starts_with(CRASHED) => {
+            state.crashed.insert(context.to_owned());
+            let within = |waiting: &Waiting| waiting.context.as_deref() == Some(context);
+            for (_, waiting) in state.pending.extract_if(|_, waiting| within(waiting)) {
+                let _ = waiting.reply.send(Err(EngineError::PageCrashed));
+            }
+        }
+        "browsingContext.navigationCommitted" | "browsingContext.contextDestroyed" => {
+            state.crashed.remove(context);
+        }
+        _ => {}
+    }
+}
+
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn gone() -> EngineError {

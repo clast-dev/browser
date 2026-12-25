@@ -439,6 +439,8 @@ struct Tab {
     opening: bool,
     /// The host said that the page has not finished loading.
     unfinished: bool,
+    /// The host said that the page crashed, and it has loaded none since.
+    crashed: bool,
     /// The host epoch and revision a running pointer gesture placed
     /// its points in: its mouse events go to that document only.
     gesture_document: Option<(u64, u64)>,
@@ -482,6 +484,7 @@ impl Tab {
             dialogs_opened: 0,
             opening: false,
             unfinished: false,
+            crashed: false,
             gesture_document: None,
             pointer_at: None,
             pointer_held: false,
@@ -681,6 +684,7 @@ impl Shared {
             }
         }
         for (id, tab) in &mut st.tabs {
+            tab.crashed = false;
             tab.picked.clear();
             if std::mem::take(&mut tab.picking) {
                 self.emit(id, TabEventKind::PickCancelled);
@@ -1978,7 +1982,7 @@ impl HostSession {
                 t.adopt(revision_hint);
                 // A dialog cannot outlive its document.
                 t.dialog = None;
-                (t.opening, t.unfinished) = (false, false);
+                (t.opening, t.unfinished, t.crashed) = (false, false, false);
                 t.can_go_back = can_go_back;
                 t.can_go_forward = can_go_forward;
                 let person = initiator == Some(wire::Initiator::Person);
@@ -2055,6 +2059,10 @@ impl HostSession {
                 Some(TabEventKind::DialogOpened(dialog))
             }
             H::DialogClosed => t.dialog.take().map(|_| TabEventKind::DialogClosed),
+            H::Crashed => {
+                t.crashed = true;
+                None
+            }
         };
         if early_pick_result
             && let Some((_, start)) = st
@@ -2518,6 +2526,10 @@ impl Context for HostedContext {
         let mut st = self.shared.lock();
         let t = st.tab(tab)?;
         Ok(t.opening || t.unfinished)
+    }
+
+    async fn crashed(&self, tab: &TabId) -> Result<bool> {
+        Ok(self.shared.lock().tab(tab)?.crashed)
     }
 
     /// Numbered by the dialogs the host has reported.

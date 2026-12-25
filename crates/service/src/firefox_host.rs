@@ -328,6 +328,7 @@ struct Told {
     dialog: Option<u64>,
     opening: Option<String>,
     unfinished: bool,
+    crashed: bool,
 }
 
 impl Told {
@@ -336,6 +337,7 @@ impl Told {
             dialog: status.dialog.as_ref().map(|(id, _)| *id),
             opening: status.opening.clone(),
             unfinished: status.unfinished,
+            crashed: status.crashed,
         }
     }
 }
@@ -972,6 +974,10 @@ impl Session {
             events.event(tab, HostEvent::LoadState { state }).await?;
             self.tab(tab, |open| open.told.unfinished = false);
         }
+        if now.crashed && !told.crashed {
+            events.event(tab, HostEvent::Crashed).await?;
+            self.tab(tab, |open| open.told.crashed = true);
+        }
         if told.dialog.is_none()
             && let Some((id, dialog)) = status.dialog
         {
@@ -1035,7 +1041,7 @@ impl Session {
         // waits for a later read; a new document is told all the same.
         let title = read
             .ok()
-            .filter(|info| info.revision == status.revision)
+            .filter(|info| info.revision == status.revision && !status.crashed)
             .filter(|_| {
                 let newest = |open: &mut Tab| {
                     let newer = turn > open.titled;
@@ -1076,6 +1082,7 @@ impl Session {
             self.tab(tab, |open| {
                 open.told.opening = None;
                 open.told.unfinished = unfinished;
+                open.told.crashed = false;
             });
         } else if previous.as_ref().is_some_and(|p| p.url != now.url) {
             let moved = HostEvent::UrlChanged {

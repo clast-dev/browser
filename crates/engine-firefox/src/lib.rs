@@ -37,7 +37,7 @@ mod download;
 mod drive;
 mod pick;
 
-use bidi::{Bidi, engine};
+use bidi::{Bidi, CRASHED, engine};
 use dialogs::{Shown, shown_of};
 pub use download::{FIREFOX_VERSION, ensure_firefox};
 
@@ -183,6 +183,8 @@ pub struct Status {
     pub dialog: Option<(u64, Dialog)>,
     /// The address of the document that is to replace the page.
     pub opening: Option<String>,
+    /// The page crashed, and the tab has loaded none since.
+    pub crashed: bool,
     /// The page has not finished loading.
     pub unfinished: bool,
 }
@@ -508,6 +510,20 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
         return false;
     };
     match method {
+        "browsingContext.navigationCommitted"
+            if top_level
+                && p["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with(CRASHED)) =>
+        {
+            // The tab keeps the page's address, which a reload loads again.
+            page.opening = None;
+            page.unfinished = false;
+            page.composing = None;
+            page.dialog.send_replace(None);
+            page.leave_pick();
+            return true;
+        }
         // The tab's URL stays whole: a snapshot compares it with the
         // document's, and a long data: URL is still that document.
         "browsingContext.navigationCommitted" if top_level => {
@@ -943,7 +959,10 @@ impl FirefoxContext {
     }
 
     pub fn status(&self, tab: &TabId) -> Result<Status> {
-        self.page(&self.context(tab)?, |page| Status {
+        let context = self.context(tab)?;
+        let crashed = self.bidi.crashed(&context);
+        self.page(&context, |page| Status {
+            crashed,
             url: page.url.clone(),
             revision: page.revision,
             dialog: page
@@ -1203,6 +1222,10 @@ fn chord_actions(chord: &Chord) -> Vec<Value> {
 }
 
 impl Context for FirefoxContext {
+    async fn crashed(&self, tab: &TabId) -> Result<bool> {
+        Ok(self.status(tab)?.crashed)
+    }
+
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         // A window of its own: Firefox sends the mouse to the tab in front of
         // a window. One created behind the others keeps the focus in its
@@ -1249,12 +1272,14 @@ impl Context for FirefoxContext {
         let until = Instant::now() + CALL;
         let (title, url, revision) = loop {
             let before = self.page(&context, |p| p.revision)?;
-            let title = from_page_json(
-                &self
-                    .evaluate(&context, "JSON.stringify(document.title)".into())
-                    .await?,
-            )
-            .map_err(|e| engine(format!("invalid title: {e}")))?;
+            let title = self.evaluate(&context, "JSON.stringify(document.title)".into());
+            let title = match title.await {
+                Ok(title) => {
+                    from_page_json(&title).map_err(|e| engine(format!("invalid title: {e}")))?
+                }
+                Err(EngineError::PageCrashed) => String::new(),
+                Err(e) => return Err(e),
+            };
             let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
             // Otherwise it can be the title of the document before.
             if revision == before {
