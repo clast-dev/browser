@@ -1217,32 +1217,37 @@ impl FirefoxContext {
         let (bidi, tabs) = (self.bidi.clone(), self.tabs.clone());
         async move {
             let context = params["context"].as_str().unwrap_or_default().to_owned();
-            let document = || lock(&tabs).0.get(&context).map(|page| page.revision);
-            let before = document();
-            let given_up = |sent: &Result<Value>| {
-                matches!(sent, Err(EngineError::PageCrashed)) && document() == before
+            let page = || {
+                let tabs = lock(&tabs);
+                let page = tabs.0.get(&context)?;
+                Some((page.revision, page.url.clone(), page.opening.is_some()))
             };
+            let revision = || page().map(|(revision, ..)| revision);
+            let before = revision();
             let sent = bidi.call(method, params.clone(), LOAD).await;
             // Sent again, a step in the history would go one entry further.
-            if method == "browsingContext.traverseHistory" || !given_up(&sent) {
+            let again = method != "browsingContext.traverseHistory" && revision() == before;
+            if !again || !matches!(sent, Err(EngineError::PageCrashed)) {
                 return sent;
             }
-            let sent = bidi.call(method, params.clone(), LOAD).await;
-            if !given_up(&sent) {
-                return sent;
+            // That of a reload is the address the tab kept.
+            let url = params["url"].as_str().map(str::to_owned);
+            let url = url.or_else(|| Some(page()?.1)).unwrap_or_default();
+            let data = |scheme: &str| scheme.eq_ignore_ascii_case("data:");
+            if !url.get(..5).is_some_and(data) {
+                return bidi.call(method, params, LOAD).await;
             }
-            // Firefox refuses to go from its crash page to a `data:` address,
-            // and to load one again there. From a blank page it does.
-            let url = match &params["url"] {
-                Value::Null => json!(lock(&tabs).0.get(&context).map(|page| page.url.clone())),
-                url => url.clone(),
-            };
-            let load = |url: Value, wait: Value| {
+            // Firefox's crash page takes no `data:` address. A blank page does.
+            let load = |url: &str, wait: &Value| {
                 let params = json!({ "context": context, "url": url, "wait": wait });
                 bidi.call("browsingContext.navigate", params, LOAD)
             };
-            load("about:blank".into(), "complete".into()).await?;
-            load(url, params["wait"].clone()).await
+            let blank = load("about:blank", &"complete".into()).await?;
+            match page() {
+                Some((_, now, false)) if now == "about:blank" => load(&url, &params["wait"]).await,
+                // A newer load took its place.
+                _ => Ok(blank),
+            }
         }
     }
 

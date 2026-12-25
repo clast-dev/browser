@@ -875,8 +875,11 @@ async fn a_crashed_tab_loads_a_data_address() {
     send(&context, &tab, DriveInput::Navigate(two.clone())).await;
     shows("two", &two).await;
 
-    // The address of the page that crashed.
+    // A refused address leaves the tab as it is, and a reload loads its page.
     crash(&firefox, &context, &tab).await;
+    let refused = context.navigate(&tab, "about:config").await;
+    assert!(refused.is_err());
+    assert!(context.crashed(&tab).await.unwrap());
     send(&context, &tab, DriveInput::Reload).await;
     shows("two", &two).await;
 }
@@ -1562,6 +1565,7 @@ async fn a_tab_takes_no_size_from_a_popup_its_page_resized() {
         Open</button><script>const popups = [];\
         setInterval(() => document.title = popups.map(w => `${w.outerWidth} ${w.outerHeight}`))\
         </script>";
+    let size = "data:text/html,<script>document.title = `${outerWidth} ${outerHeight}`</script>";
     let opener = context.open_tab(Some(page)).await.unwrap();
     let button = context.snapshot(&opener).await.unwrap().text;
     let button = ref_of(&button, "button");
@@ -1574,9 +1578,11 @@ async fn a_tab_takes_no_size_from_a_popup_its_page_resized() {
     context.click(&opener, &button).await.unwrap();
     titles(&context, [&opener], ["800 600"]).await;
 
-    let size = "data:text/html,<script>document.title = `${outerWidth} ${outerHeight}`</script>";
     let tab = context.open_tab(Some(size)).await.unwrap();
-    titles(&context, [&tab, &opener], ["1366 768", "800 600"]).await;
+    titles(&context, [&tab], ["1366 768"]).await;
+    // Longer than the opener takes to show another size.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    titles(&context, [&opener], ["800 600"]).await;
 }
 
 /// Firefox sizes the first of several popups only once the last has loaded.
