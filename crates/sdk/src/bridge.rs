@@ -8,6 +8,7 @@ use clast_browser_os::local::Stream;
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
+use tokio::sync::mpsc;
 
 use crate::endpoint::{no_state_dir, owner_token};
 use crate::{Endpoint, Error, Result};
@@ -18,6 +19,12 @@ const MAX_HELLO: usize = 8 << 10;
 /// At most this much is carried at once.
 const PART: usize = 64 << 10;
 
+/// This many parts wait for a service that is slow to take them.
+const MAX_WAITING: usize = 16;
+
+/// How long the service gets to take what came before the input ended.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+
 impl Endpoint {
     /// Carries one connection to the service on this endpoint between
     /// `input` and `output`, until either side ends.
@@ -27,55 +34,73 @@ impl Endpoint {
     /// holds the other end acts as the owner, and the token itself never
     /// leaves this machine. Any other message passes unchanged.
     ///
-    /// When `input` ends, the connection closes at once, without waiting for
-    /// replies: the person's machine is gone, and the service gives a tab
-    /// they drove back to its agent. A network can also fail without ending
-    /// `input`. With `silence_limit`, nothing from there for that long ends
-    /// the connection too, with an error, and so does a service that takes
-    /// nothing for that long. The other end then has to send some request
-    /// more often than that.
+    /// When `input` ends, the connection closes without waiting for replies:
+    /// the person's machine is gone, and the service gives a tab they drove
+    /// back to its agent. A network can also fail without ending `input`.
+    /// With `silence_limit`, nothing from there for that long ends the
+    /// connection too, with an error. The other end then has to send some
+    /// request more often than that.
     pub async fn bridge(
         &self,
         input: impl AsyncRead + Unpin,
         mut output: impl AsyncWrite + Unpin,
         silence_limit: Option<Duration>,
     ) -> Result<()> {
-        let silent = "the other side sent nothing";
         let mut input = BufReader::new(input);
         let mut first = Vec::new();
         while !first.ends_with(b"\n") {
-            let part = within(silence_limit, silent, input.fill_buf()).await??;
+            let part = within(silence_limit, input.fill_buf()).await??;
             if part.is_empty() && first.is_empty() {
                 return Ok(());
             }
             let end = part.iter().position(|b| *b == b'\n');
             let n = end.map_or(part.len(), |end| end + 1);
-            if n == 0 || first.len() + n > MAX_HELLO {
-                return Err(Error::Protocol("the first message has no end".into()));
-            }
             first.extend_from_slice(&part[..n]);
             input.consume(n);
+            if n == 0 || first.len() >= MAX_HELLO {
+                return Err(Error::Protocol("the first message has no end".into()));
+            }
         }
         let first = self.with_owner_token(first).await?;
         let (mut read, mut write) = Stream::connect(&self.socket).await?.into_split();
-        let up = async {
+        // Listening does not wait for the service to take what came before,
+        // or a service that is stuck would hide that the person is gone.
+        let (parts, mut waiting) = mpsc::channel::<Vec<u8>>(MAX_WAITING);
+        let listen = async move {
             let mut part = first;
-            let mut taken = true;
             loop {
-                if taken {
-                    let stuck = "the service took nothing";
-                    let sent = within(silence_limit, stuck, write.write_all(&part)).await?;
-                    // After the service hung up, what it said before, such as
-                    // why it refused, is still on its way down. Only the end
-                    // of `input` matters until then.
-                    taken = sent.is_ok();
-                }
-                part.resize(PART, 0);
-                match within(silence_limit, silent, input.read(&mut part)).await?? {
-                    0 => return Ok(()),
-                    n => part.truncate(n),
+                let next = async {
+                    // The receiver lives as long as this does.
+                    let _ = parts.send(part).await;
+                    let mut part = vec![0; PART];
+                    let n = input.read(&mut part).await?;
+                    part.truncate(n);
+                    io::Result::Ok(part)
+                };
+                part = within(silence_limit, next).await??;
+                if part.is_empty() {
+                    return Result::Ok(());
                 }
             }
+        };
+        let send = async {
+            let mut taken = true;
+            while let Some(part) = waiting.recv().await {
+                // After the service hung up, what it said before, such as why
+                // it refused, is still on its way down. Only the end of
+                // `input` matters until then.
+                taken = taken && write.write_all(&part).await.is_ok();
+            }
+        };
+        let up = async {
+            let mut send = std::pin::pin!(send);
+            tokio::select! {
+                ended = listen => ended?,
+                () = &mut send => {}
+            }
+            // What the person did last still counts, if the service takes it.
+            let _ = tokio::time::timeout(LAST_WORDS, send).await;
+            Ok(())
         };
         tokio::select! {
             ended = up => ended,
@@ -101,14 +126,16 @@ impl Endpoint {
     }
 }
 
-/// What `step` gives, or `why` when it takes longer than `limit`.
-async fn within<T>(limit: Option<Duration>, why: &str, step: impl Future<Output = T>) -> Result<T> {
+/// What `next` hears from the other end, unless that takes longer than
+/// `limit`.
+async fn within<T>(limit: Option<Duration>, next: impl Future<Output = T>) -> Result<T> {
     let Some(limit) = limit else {
-        return Ok(step.await);
+        return Ok(next.await);
     };
-    tokio::time::timeout(limit, step)
-        .await
-        .map_err(|_| Error::Protocol(format!("{why} for {} s", limit.as_secs_f64())))
+    tokio::time::timeout(limit, next).await.map_err(|_| {
+        let limit = limit.as_secs_f64();
+        Error::Protocol(format!("heard nothing from the other side for {limit} s"))
+    })
 }
 
 /// Copies until `from` ends, each part as soon as it is there.
@@ -170,6 +197,60 @@ mod tests {
         assert!(ended.expect("it ends").is_err());
         typing.abort();
         stuck.abort();
+    }
+
+    #[tokio::test]
+    async fn a_service_that_stops_reading_does_not_hide_that_the_person_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, listener) = endpoint(&dir);
+        let stuck = tokio::spawn(async move {
+            let accepted = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+            drop(accepted);
+        });
+        let (mut person, input) = duplex(PART);
+        let (output, _replies) = duplex(PART);
+        let typing = tokio::spawn(async move {
+            person.write_all(HELLO).await.unwrap();
+            // More than the socket keeps, less than may wait.
+            person.write_all(&vec![b'x'; 8 * PART]).await.unwrap();
+        });
+        let ended = tokio::time::timeout(SOON, endpoint.bridge(input, output, None)).await;
+        ended.expect("it ends").unwrap();
+        typing.await.unwrap();
+        stuck.abort();
+    }
+
+    #[tokio::test]
+    async fn what_a_person_did_just_before_leaving_arrives_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, listener) = endpoint(&dir);
+        let heard = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut heard = Vec::new();
+            // Windows ends a pipe with an error.
+            let _ = stream.read_to_end(&mut heard).await;
+            heard
+        });
+        let mut said = HELLO.to_vec();
+        said.extend((0..6 * PART).map(|i| u8::try_from(i % 251).unwrap()));
+        let (output, _replies) = duplex(PART);
+        let ended = endpoint.bridge(said.as_slice(), output, None);
+        let ended = tokio::time::timeout(SOON, ended).await;
+        ended.expect("it ends").unwrap();
+        assert!(heard.await.unwrap() == said, "lost or changed on the way");
+    }
+
+    #[tokio::test]
+    async fn a_first_message_as_long_as_allowed_and_not_over_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, _listener) = endpoint(&dir);
+        let (mut person, input) = duplex(PART);
+        let (output, _replies) = duplex(PART);
+        person.write_all(&[b'x'; MAX_HELLO]).await.unwrap();
+        let ended = tokio::time::timeout(SOON, endpoint.bridge(input, output, None)).await;
+        assert!(ended.expect("it ends").is_err());
+        drop(person);
     }
 
     #[tokio::test]

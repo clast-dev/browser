@@ -196,7 +196,8 @@ async fn a_bridge_starts_the_service_and_speaks_as_its_owner() {
     assert!(said.contains("\"owner\""), "{said}{}", log(state));
     assert_eq!(starts(state, ""), 1, "{}", log(state));
     drop(input);
-    assert!(child.wait().await.unwrap().success());
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
+    assert!(status.unwrap().unwrap().success());
     exits_unused(state).await;
 }
 
