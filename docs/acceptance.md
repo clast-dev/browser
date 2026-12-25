@@ -116,6 +116,12 @@ merging, including changes from dependency updates.
 | Submit an inline workflow | Serve `fixtures/` on loopback and open a Chromium tab in a CLI workspace | File and standard input produce equivalent reports and evidence. A failed assertion leaves the later click unrun. Malformed input runs no steps. | `inline_workflow_file_and_stdin_match_mcp_and_keep_partial_results` | Run navigation, fill, click, wait and extract against `workflow.html`. Run again with a failing assertion before the click and check stdout and the exit status. | `crates/cli/src/workflow.rs`, `crates/cli/src/main.rs` |
 | Read a tab's console independently | Open two tabs and load `crates/cli/tests/fixtures/cli-console.html` in one | The log includes exceptions and rejections in order. Filtering applies to that tab, terminal controls are escaped, secrets are redacted and a restricted tab grant is refused. | `tab_console_orders_filters_and_redacts_messages_for_that_tab`, `claim_prints_a_token_for_the_shared_tab_only` | Check `console --tab TAB` and `--min-level warning --json` after the workflow, then read the empty tab. | `crates/cli/src/main.rs`, `crates/cli/src/terminal.rs`, `crates/cli/tests/fixtures/cli-console.html` |
 
+## Element screenshots
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Capture an element without moving the page | Scroll a long page in a Chromium workspace, then take a screenshot of an element near its top and of one inside a part that scrolls | Both pictures show the whole element. The page and the part are where they were, also when a person scrolls during a stream of such screenshots. | `an_elements_screenshot_leaves_the_page_where_it_was_scrolled`, `a_person_scrolls_on_while_an_element_is_captured_over_and_over` | Run `clast-browser screenshot TAB FILE --ref REF` for both, and read the scroll positions before and after. A ref that is gone is refused and moves nothing. | `crates/engine-chromium/src/element_box.rs` |
+
 ## Snapshot changes
 
 | Journey | Start | Success signal | Test | Service check | Paths |

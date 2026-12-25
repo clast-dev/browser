@@ -6,6 +6,7 @@ mod cdp;
 mod certificates;
 mod download;
 mod download_target;
+mod element_box;
 mod events;
 mod evidence;
 mod file_activity;
@@ -137,6 +138,7 @@ pub const CAPABILITIES: &[Capability] = &[
 ];
 
 use cdp::{Browser, Cdp, CdpError, Routed};
+use element_box::Capturing;
 use frames::{Element, FrameDocument, Object};
 
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -4673,49 +4675,6 @@ impl Shared {
         serde_json::from_value(reply?["result"]["value"].take())
             .map_err(|_| EngineError::Engine("the viewport size could not be read".into()))
     }
-
-    /// Border box of the element behind `r` in document CSS pixels:
-    /// (x, y, width, height). Scrolls it into view first, as for a click.
-    /// Main-frame elements only: one inside a frame has other coordinates.
-    async fn element_box(&self, tab: &Tab, r: &str) -> Result<(f64, f64, f64, f64)> {
-        let node = self.page_element(tab, r).await?.node;
-        let target = json!({ "backendNodeId": node });
-        let session = &tab.session;
-        self.on_element(
-            tab,
-            r,
-            session,
-            "DOM.scrollIntoViewIfNeeded",
-            target.clone(),
-        )
-        .await?;
-        let model = self
-            .on_element(tab, r, session, "DOM.getBoxModel", target)
-            .await?;
-        let metrics = self.call(tab, "Page.getLayoutMetrics", json!({})).await?;
-        let scroll = |key: &str| {
-            metrics
-                .pointer(&format!("/cssVisualViewport/{key}"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-        };
-        let (left, top, right, bottom) = model
-            .pointer("/model/border")
-            .and_then(bounds)
-            .ok_or_else(|| EngineError::NotInteractable(r.to_owned(), "no box".into()))?;
-        if right - left < 1.0 || bottom - top < 1.0 {
-            return Err(EngineError::NotInteractable(
-                r.to_owned(),
-                "the element has no size".into(),
-            ));
-        }
-        Ok((
-            left + scroll("pageX"),
-            top + scroll("pageY"),
-            right - left,
-            bottom - top,
-        ))
-    }
 }
 
 /// How long adoption remembers a new popup until a scan decides on it
@@ -5874,16 +5833,19 @@ impl ChromiumContext {
             Area::Viewport => None,
             _ => Some(tab.turn().await?),
         };
-        // A clipped screenshot temporarily changes the compositor's origin.
-        // Never sample the viewport during that override or a live drag.
-        let viewport = if matches!(area, Area::Viewport) {
-            let guard = tab.with_page(&tab.capture).await?;
-            if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
-                return Err(EngineError::CannotCapture("pointer button held".into()));
+        // A clipped screenshot temporarily changes the compositor's origin,
+        // and one of an element what parts of the page show. Never sample the
+        // viewport during that or a live drag.
+        let mut capturing = match area {
+            Area::Viewport => {
+                let guard = tab.with_page(&tab.capture).await?;
+                if tab.pressed.load(Ordering::Relaxed) || lock_button(&tab).down {
+                    return Err(EngineError::CannotCapture("pointer button held".into()));
+                }
+                Some(Capturing::from(guard))
             }
-            Some(guard)
-        } else {
-            None
+            Area::Element(_) => Some(tab.capture.clone().lock_owned().await.into()),
+            _ => None,
         };
         let revision = tab.revision.get();
         // A clip is in document CSS pixels; captureBeyondViewport renders
@@ -5900,9 +5862,15 @@ impl ChromiumContext {
                             EngineError::Engine("layout metrics without a content size".into())
                         })
                 };
-                Some((0.0, 0.0, size("width")?, size("height")?))
+                Some([0.0, 0.0, size("width")?, size("height")?])
             }
-            Area::Element(r) => Some(self.element_box(&tab, r).await?),
+            Area::Element(r) => {
+                let (found, undo) = self.revealed_box(&tab, r).await?;
+                if let Some(capturing) = &mut capturing {
+                    capturing.put_back = undo;
+                }
+                Some(found)
+            }
             Area::Recording(r) => {
                 let shot = self.recording_frame(&tab, r, revision).await?;
                 return Ok((shot, None));
@@ -5917,7 +5885,7 @@ impl ChromiumContext {
         let mut geometry = None;
         let scale = observed.as_ref().map_or(1.0, |o| 1.0 / o.dpr.max(0.1));
         let mut cut = [0.0, 0.0];
-        if let Some((x, y, width, height)) = clip {
+        if let Some([x, y, width, height]) = clip {
             if let Some(o) = observed.as_ref().filter(|o| !o.transformed) {
                 // Measured a moment apart: a resize in between would give
                 // an image of one size with the mapping of another.
@@ -5938,20 +5906,18 @@ impl ChromiumContext {
         // Chromium changes the page's view for a clip and then puts back what
         // it found: a size set meanwhile, or the view of another capture. So
         // the lock stays until it answers, also when the caller has gone.
-        let capturing = match viewport {
-            Some(guard) => guard,
-            None => tab.capture.clone().lock_owned().await,
+        let capturing = match capturing {
+            Some(capturing) => capturing,
+            None => tab.capture.clone().lock_owned().await.into(),
         };
         let settled = self.settle_notes(&tab, notes).await?;
         let (engine, captured) = (self.0.clone(), Arc::clone(&tab.0));
         let shot = tokio::spawn(async move {
             let left = || captured.revision.get() != revision;
             let shot = engine.call(&captured, "Page.captureScreenshot", params);
-            let shot = unless_left(left, shot).await;
-            drop(capturing);
-            shot
+            (unless_left(left, shot).await, capturing)
         });
-        let shot = shot
+        let (shot, _capturing) = shot
             .await
             .map_err(|error| EngineError::Engine(error.to_string()))?;
         drop(settled);
@@ -5983,8 +5949,8 @@ impl ChromiumContext {
                 // And one that moved would leave the clip on its old place:
                 // the image would be shifted off the frame the observation
                 // names. The observation itself ignores position.
-                let (x0, y0, w0, h0) = clip.expect("an element has a clip");
-                let (x1, y1, w1, h1) = self.element_box(&tab, r).await?;
+                let [x0, y0, w0, h0] = clip.expect("an element has a clip");
+                let [x1, y1, w1, h1] = self.element_box(&tab, r).await?;
                 let moved = [(x0, x1), (y0, y1), (w0, w1), (h0, h1)]
                     .iter()
                     .any(|(a, b)| (a - b).abs() > 0.5);
