@@ -344,6 +344,7 @@ impl<'a> Connection<'a> {
         }
 
         // Before the wait for the calls ahead of it.
+        let came = Instant::now();
         let arrived = arrival(grant, conn, &mut op);
         let lane = Lane::for_op(grant, &mut op);
         self.turns.retain(|_, turn| turn.receiver_count() > 0);
@@ -395,7 +396,7 @@ impl<'a> Connection<'a> {
                 },
                 unheard,
             )) = service
-                .respond(grant, conn, agent, (id, op, action), arrived, None)
+                .respond(grant, conn, agent, (id, op, action), (came, arrived), None)
                 .await?
             else {
                 unreachable!("respond returns a response without v3 socket handling");
