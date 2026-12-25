@@ -155,6 +155,12 @@ fn downloads() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("HOME")?).join("Downloads"))
 }
 
+/// Whether `path` is one of `taken`. A Mac's disk ignores case as a rule.
+fn reserved(taken: &[PathBuf], path: &Path) -> bool {
+    let name = |path: &Path| path.to_string_lossy().to_lowercase();
+    taken.iter().any(|taken| name(taken) == name(path))
+}
+
 /// Where `name` goes in `folder` without replacing anything, and without
 /// taking a name that a running download has.
 fn free_name(folder: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
@@ -169,7 +175,7 @@ fn free_name(folder: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
             1 => folder.join(name),
             n => folder.join(format!("{stem} ({n}){extension}")),
         })
-        .find(|path| !taken.contains(path) && path.symlink_metadata().is_err())
+        .find(|path| !reserved(taken, path) && path.symlink_metadata().is_err())
         .expect("some number is free")
 }
 
@@ -320,7 +326,7 @@ impl Shell {
                     return;
                 }
                 // Another download may have got the name meanwhile.
-                match shell.personal.files.taken().contains(&path) {
+                match reserved(&shell.personal.files.taken(), &path) {
                     true => shell.save_into(id, folder, cx),
                     false => shell.save_file(id, path, false, cx),
                 }
@@ -519,6 +525,8 @@ mod tests {
         assert_eq!(free("report.pdf", &[]), "report (2).pdf");
         let running = [folder.join("report (2).pdf")];
         assert_eq!(free("report.pdf", &running), "report (3).pdf");
+        let running = [folder.join("Ärger.PDF")];
+        assert_eq!(free("ärger.pdf", &running), "ärger (2).pdf");
         // A link to nowhere is not free either.
         std::os::unix::fs::symlink("nowhere", folder.join("notes")).unwrap();
         assert_eq!(free("notes", &[]), "notes (2)");
@@ -672,8 +680,8 @@ mod tests {
         let (answers, _events) = Personal::new(state.path().into()).answer_files();
         let folder = state.path().join("Downloads");
         let saving = window.update(cx, |shell, window, cx| {
-            for id in [1, 2, 3, 4] {
-                let event = Reply::File(download(id, "t1", "a.pdf"), answers.clone());
+            for (id, name) in [(1, "a.pdf"), (2, "a.pdf"), (3, "A.pdf"), (4, "a.pdf")] {
+                let event = Reply::File(download(id, "t1", name), answers.clone());
                 shell.personal_reply(event, window, cx);
             }
             for id in [1, 2, 3, 4] {
@@ -693,7 +701,16 @@ mod tests {
         });
         let mut taken = end.unwrap();
         taken.sort();
-        let names = ["a (2).pdf", "a (3).pdf", "a.pdf"];
-        assert_eq!(taken, names.map(|name| folder.join(name)));
+        // Which of the two looks first is open.
+        let names = taken
+            .iter()
+            .map(|path| path.to_string_lossy().to_lowercase());
+        let wanted = ["a (2).pdf", "a (3).pdf", "a.pdf"].map(|name| folder.join(name));
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        assert_eq!(
+            names,
+            wanted.map(|path| path.to_string_lossy().to_lowercase())
+        );
     }
 }
