@@ -55,13 +55,21 @@ impl Hidden {
         }
     }
 
-    /// The values shorter than [`MIN_COPIED`] that are hidden inside a longer
-    /// text, in order.
-    pub fn short(&self) -> Vec<String> {
-        let short = |v: &&String| v.chars().nth(MIN_COPIED - 1).is_none();
-        let mut values: Vec<_> = self.anywhere.iter().filter(short).cloned().collect();
+    /// The values that are hidden inside a longer text, in order.
+    pub fn into_inside(self) -> Vec<String> {
+        let mut values: Vec<_> = self.anywhere.into_iter().collect();
         values.sort_unstable();
         values
+    }
+
+    /// Hides [`Self::into_inside`] of another again, as they are: a form of one can
+    /// be too short to be hidden there. What `before` searched counts here too.
+    pub fn again(inside: &[String], before: &Self) -> Self {
+        Self {
+            anywhere: inside.iter().cloned().collect(),
+            whole: HashSet::new(),
+            searched: before.searched.clone(),
+        }
     }
 
     /// The values as the host of an address has them.

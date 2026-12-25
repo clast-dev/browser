@@ -372,6 +372,13 @@ It also declares `response_body`, apart from `network`: a host from before
 that call cannot parse it, so the service answers `unsupported` itself for a
 host that does not declare it.
 
+A host that runs a tab's calls one at a time, in the order they come, declares
+`tab_order`, as Firefox's does. It cannot give back a call it was sent. So the
+service keeps a page load, `stop`, `close_tab` or `set_viewport` until the host
+has answered the tab's earlier calls, except screenshots of the viewport, and
+refuses it when a person takes the tab meanwhile. The tab's later calls wait
+behind it.
+
 The fixture checks typed `Unsupported` errors for trace and recording.
 Request mocking is outside the engine and socket APIs. The fixture checks
 WebKit's full capability list. A typed mock rejection has no callable

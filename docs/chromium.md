@@ -48,6 +48,27 @@ tools and the Web Inspector stay with WebKit. Use **Back to WebKit** to leave a
 Chromium tab running. Close it with ⌘W. Personal Chromium tabs dismiss JavaScript dialogs automatically. A
 confirmation or prompt gets Cancel, so sites that require OK may need WebKit.
 
+### Downloads and file pickers
+
+The line above the page asks before a download is saved. **Save** puts it in
+your Downloads folder, under a new name if the name is taken. **Save As…**
+opens the system's panel. **Don't Save** leaves no file. The download runs
+while the question waits, in a private folder that is emptied afterwards.
+
+- A page that asks for a file opens the system's panel. If the tab is not on
+  show, or an agent's click asked, the line has **Choose File…** instead, and a
+  mark on the tab's row says that it waits for you.
+- The question stays when the page goes on to another one. A file picker ends
+  with its page, and both end with the tab.
+- A download you said yes to goes on when you close the tab, also the last
+  one. It stops when you close the window or quit the app.
+- A tab can have four open questions. More are refused.
+- An agent that has the tab cannot answer for you and is not told how you
+  answered. It can upload files itself, which takes the question away.
+- A new tab that turns out to be a download only closes, and the tab whose
+  page opened it asks.
+- Choosing a folder is not supported yet. The page gets a cancel.
+
 ### When the service reaches a personal tab
 
 The service knows none of these tabs until you right-click one in the

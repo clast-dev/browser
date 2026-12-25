@@ -11,7 +11,7 @@
 //! tabs again), so a tab's revision never goes back and every number a
 //! client holds stays valid across a host loss.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -25,8 +25,8 @@ use clast_browser_engine::{
     InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField,
     NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
     RequestDetails, RequestStep, ResponseBody, Result, Screenshot, SelectedOption, SentBody,
-    TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
-    Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
+    StartCheck, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    TabObserver, TabStats, Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
 };
 use clast_browser_protocol as wire;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -216,9 +216,10 @@ impl OutgoingCall {
 
     /// The writer starts writing the call: from here it counts as sent, and
     /// its caller can no longer take it back. `None` when the caller gave
-    /// up first; the call must not be written. Keep the result until the
-    /// write ends.
+    /// up first or a takeover stopped it; the call must not be written. Keep
+    /// the result until the write ends.
     pub fn begin(&self) -> Option<Writing> {
+        self.shared.refuse_if_stopped(self.id);
         let mut st = self.shared.lock();
         let h = st
             .host
@@ -228,6 +229,9 @@ impl OutgoingCall {
             return None;
         }
         h.writing_since = Some(Instant::now());
+        if let Some(running) = h.running.as_mut().filter(|_| holds_its_tab(&self.call)) {
+            running.insert(self.id, self.tab.clone());
+        }
         if matches!(self.call, wire::HostOp::KeyDown { .. })
             && let Ok(t) = st.tab(&TabId(self.tab.clone()))
         {
@@ -252,36 +256,86 @@ impl OutgoingCall {
     }
 }
 
+/// Whether a host that declares `tab_order` runs the tab's next call only once
+/// `call` is done. A picture of the viewport changes nothing and can take as
+/// long as a frame of another site is busy, while the page around it takes
+/// input. A watched tab always has one under way.
+pub fn holds_its_tab(call: &wire::HostOp) -> bool {
+    !matches!(
+        call,
+        wire::HostOp::Screenshot {
+            area: wire::Area::Viewport
+        }
+    )
+}
+
+/// Whether `op` changes the tab's page in a way that a takeover stops until it
+/// is on its way ([`clast_browser_engine::may_start`]).
+fn starts(op: &wire::HostOp) -> bool {
+    use wire::HostOp as H;
+    matches!(
+        op,
+        // A change to a tab whose view was lost or sleeps loads its page first.
+        H::OpenTab { .. }
+            | H::Wake
+            | H::CloseTab
+            | H::Navigate { .. }
+            | H::Back
+            | H::Forward
+            | H::Reload
+            | H::Stop
+            | H::SetViewport { .. }
+    )
+}
+
 /// Whether a queued call has left for the host. The writer takes the claim
 /// before it writes; a caller that gives up cancels it first, so a call
 /// nobody waits for is never delivered late, and a caller can tell a call
 /// that never left from one that may have run.
-#[derive(Debug, Clone, Default)]
-struct Claim(Arc<AtomicU8>);
+#[derive(Clone, Default)]
+struct Claim {
+    state: Arc<AtomicU8>,
+    /// For a call that [`starts`] a change: whether it still may. A takeover
+    /// refuses it for as long as it is not written.
+    start: Option<StartCheck>,
+}
 
 const QUEUED: u8 = 0;
 const WRITTEN: u8 = 1;
 const CANCELLED: u8 = 2;
 
 impl Claim {
+    fn of(op: &wire::HostOp) -> Self {
+        Self {
+            start: starts(op).then(StartCheck::current),
+            ..Self::default()
+        }
+    }
+
+    /// Fails once a takeover stopped the call. Takes the service's own locks,
+    /// so never called with the state's.
+    fn may_start(&self) -> Result<()> {
+        self.start.as_ref().map_or(Ok(()), StartCheck::run)
+    }
+
     /// The writer may send the call.
     fn begin(&self) -> bool {
-        self.0
+        self.state
             .compare_exchange(QUEUED, WRITTEN, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
     fn cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == CANCELLED
+        self.state.load(Ordering::SeqCst) == CANCELLED
     }
 
     fn written(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == WRITTEN
+        self.state.load(Ordering::SeqCst) == WRITTEN
     }
 
     /// The call will never be sent; false when it already was.
     fn cancel(&self) -> bool {
-        self.0
+        self.state
             .compare_exchange(QUEUED, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
@@ -507,6 +561,12 @@ struct Host {
     heard: Instant,
     /// Since when the writer has been on its current line.
     writing_since: Option<Instant>,
+    /// For a host that declares `tab_order` (it runs the calls of a tab one at
+    /// a time, in the order they come): the calls it was sent and has not
+    /// answered, with their tabs, also those whose caller gave up.
+    running: Option<HashMap<u64, String>>,
+    /// Woken by each answer.
+    answered: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -564,15 +624,23 @@ impl Shared {
         st.tabs.retain(|(t, _)| t != tab);
         let removed = st.tabs.len() != before;
         if removed {
-            // A reopen still queued for it is taken back with it, so a host
+            // An open still queued for it is taken back with it, so a host
             // is never told to open a tab that no longer exists.
-            for p in st.pending.values() {
-                if p.tab == *tab && matches!(p.waiter, Waiter::Reopen) {
-                    p.claim.cancel();
+            let opens = |_: &u64, p: &mut Pending| {
+                let reopens = matches!(p.waiter, Waiter::Reopen);
+                p.tab == *tab && (reopens || p.opens) && (p.claim.cancel() || reopens)
+            };
+            for (_, p) in st.pending.extract_if(opens) {
+                if let Waiter::Caller(tx) = p.waiter {
+                    let gone = EngineError::UnknownTab(tab.0.clone());
+                    let error = wire::ErrorBody {
+                        code: wire::ErrorCode::UnknownTab,
+                        message: gone.to_string(),
+                    };
+                    let outcome = wire::HostOutcome::Error(error);
+                    let _ = tx.send((0, p.ref_epoch, outcome, Some(gone)));
                 }
             }
-            st.pending
-                .retain(|_, p| !(p.tab == *tab && matches!(p.waiter, Waiter::Reopen)));
             self.lifecycle.emit(tab, TabLifecycleEvent::Closed(reason));
             self.emit(tab, TabEventKind::Closed);
         }
@@ -702,7 +770,9 @@ impl HostedContext {
         capabilities.extend([Capability::Events, Capability::Budget, Capability::Takeover]);
         capabilities.dedup();
         let pointer_hold = declared.iter().any(|n| n == "pointer_hold");
+        let tab_order = declared.iter().any(|n| n == "tab_order");
         let gone = Arc::new(Notify::new());
+        let answered = Arc::new(Notify::new());
         st.host = Some(Host {
             generation,
             ref_epoch,
@@ -712,6 +782,8 @@ impl HostedContext {
             capabilities,
             heard: Instant::now(),
             writing_since: None,
+            running: tab_order.then(HashMap::new),
+            answered: answered.clone(),
         });
         let expires = Instant::now() + self.shared.timing.deadline;
         let mut reopen = Vec::new();
@@ -837,7 +909,11 @@ impl HostedContext {
         Ok(HostSession {
             shared: self.shared.clone(),
             generation,
-            queue: Some(queue),
+            queue: Some(Queue {
+                ids: queue,
+                waiting: VecDeque::new(),
+                answered,
+            }),
             gone,
         })
     }
@@ -1002,7 +1078,7 @@ impl Shared {
         };
         st.next_call += 1;
         let id = st.next_call;
-        let claim = Claim::default();
+        let claim = Claim::of(&op);
         let opens = matches!(op, wire::HostOp::OpenTab { .. });
         let closes = matches!(op, wire::HostOp::CloseTab);
         let awaits_pick = matches!(op, wire::HostOp::PickStart);
@@ -1093,6 +1169,12 @@ impl HostedContext {
             if !must_send {
                 claim.cancel();
             }
+            // The writer may not have come to it since the tab was taken.
+            if !claim.written()
+                && let Err(refused) = claim.may_start()
+            {
+                return (false, refused);
+            }
             if mutates && (claim.written() || will_send) {
                 (
                     true,
@@ -1137,11 +1219,7 @@ impl HostedContext {
     }
 
     async fn call(&self, tab: &TabId, op: wire::HostOp) -> Result<Answer> {
-        use wire::HostOp as H;
-        if matches!(
-            op,
-            H::CloseTab | H::Navigate { .. } | H::Back | H::Forward | H::Reload | H::Stop
-        ) {
+        if starts(&op) {
             clast_browser_engine::may_start()?;
         }
         let queued = self.enqueue(&mut self.shared.lock(), tab, op)?;
@@ -1212,9 +1290,6 @@ impl HostedContext {
                     wire::HostOp::Navigate { url } => (url.clone(), true),
                     _ => (url, false),
                 };
-                if opens {
-                    clast_browser_engine::may_start()?;
-                }
                 let open = wire::HostOp::OpenTab { url: Some(url) };
                 // The answer marks the tab as opened.
                 let opened = self.call(tab, open).await?;
@@ -1537,15 +1612,27 @@ fn host_error(
 pub struct HostSession {
     shared: Arc<Shared>,
     generation: u64,
-    queue: Option<mpsc::UnboundedReceiver<u64>>,
+    queue: Option<Queue>,
     gone: Arc<Notify>,
 }
+
+/// The ids of the calls to write.
+struct Queue {
+    ids: mpsc::UnboundedReceiver<u64>,
+    /// Those that came, in order, until each is written.
+    waiting: VecDeque<u64>,
+    /// [`Host::answered`].
+    answered: Arc<Notify>,
+}
+
+/// How often the calls that wait to be written are checked for a takeover.
+const START_CHECK: Duration = Duration::from_millis(100);
 
 /// The calls for a host, apart from its replies and events: a connection
 /// reads one and writes the other at the same time, so neither waits on the
 /// other.
 pub struct HostCalls {
-    queue: mpsc::UnboundedReceiver<u64>,
+    queue: Queue,
     shared: Arc<Shared>,
     generation: u64,
 }
@@ -1558,36 +1645,81 @@ impl HostCalls {
 }
 
 /// The next call still worth writing, including overlay cleanup past its deadline.
-async fn next_live(
-    queue: &mut mpsc::UnboundedReceiver<u64>,
-    shared: &Shared,
-    generation: u64,
-) -> Option<OutgoingCall> {
+async fn next_live(queue: &mut Queue, shared: &Shared, generation: u64) -> Option<OutgoingCall> {
     loop {
         cookies::first_delete_done(shared, generation).await;
-        let id = queue.recv().await?;
-        let call = {
-            let mut st = shared.lock();
-            if let Some(pending) = st
-                .pending
-                .get_mut(&id)
-                .filter(|p| p.generation == generation)
-            {
-                let call = pending.outgoing.take();
-                if matches!(pending.waiter, Waiter::OverlayCleanup) {
-                    st.pending.remove(&id);
-                }
-                call
-            } else {
-                None
-            }
-        };
-        if let Some(call) = call
-            && !call.claim.cancelled()
-            && call.remaining().is_some()
-        {
-            return Some(call);
+        for id in &queue.waiting {
+            shared.refuse_if_stopped(*id);
         }
+        while let Some(call) = shared.take_due(&mut queue.waiting, generation) {
+            if !call.claim.cancelled() && call.remaining().is_some() {
+                return Some(call);
+            }
+        }
+        tokio::select! {
+            id = queue.ids.recv() => queue.waiting.push_back(id?),
+            () = queue.answered.notified() => {}
+            () = tokio::time::sleep(START_CHECK), if !queue.waiting.is_empty() => {}
+        }
+    }
+}
+
+impl Shared {
+    /// Answers call `id`, which is not written yet, if a takeover stopped it.
+    fn refuse_if_stopped(&self, id: u64) {
+        let claim = self.lock().pending.get(&id).map(|p| p.claim.clone());
+        let Some(Err(refused)) = claim.map(|claim| claim.may_start()) else {
+            return;
+        };
+        let stopped = self.lock().pending.remove(&id);
+        if let Some(p) = stopped
+            && p.claim.cancel()
+            && let Waiter::Caller(tx) = p.waiter
+        {
+            let error = wire::ErrorBody {
+                code: wire::ErrorCode::UnderHumanControl,
+                message: refused.to_string(),
+            };
+            let outcome = wire::HostOutcome::Error(error);
+            let _ = tx.send((0, p.ref_epoch, outcome, Some(refused)));
+        }
+    }
+
+    /// Takes the first call in `waiting` that can be written now. The host
+    /// cannot give back a call it was sent, so one that a takeover may still
+    /// stop waits here until the host is done with the tab's earlier calls,
+    /// and the tab's later calls wait behind it.
+    fn take_due(&self, waiting: &mut VecDeque<u64>, generation: u64) -> Option<OutgoingCall> {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let host = st.host.as_ref().filter(|h| h.generation == generation)?;
+        let mut busy: HashSet<&str> = HashSet::new();
+        let mut due = None;
+        waiting.retain(|id| {
+            if due.is_some() {
+                return true;
+            }
+            let pending = st.pending.get(id).filter(|p| p.generation == generation);
+            let Some(call) = pending.and_then(|p| p.outgoing.as_ref()) else {
+                return false;
+            };
+            if let Some(running) = &host.running
+                && (busy.contains(&*call.tab)
+                    || call.claim.start.is_some() && running.values().any(|tab| *tab == call.tab))
+            {
+                busy.insert(&call.tab);
+                return true;
+            }
+            due = Some(*id);
+            false
+        });
+        let due = due?;
+        let pending = st.pending.get_mut(&due)?;
+        let call = pending.outgoing.take();
+        if matches!(pending.waiter, Waiter::OverlayCleanup) {
+            st.pending.remove(&due);
+        }
+        call
     }
 }
 
@@ -1595,7 +1727,11 @@ impl HostSession {
     /// Moves the calls out, for a task that only writes them. After this,
     /// [`HostSession::next_call`] has none.
     pub fn take_calls(&mut self) -> HostCalls {
-        let (_, closed) = mpsc::unbounded_channel();
+        let closed = Queue {
+            ids: mpsc::unbounded_channel().1,
+            waiting: VecDeque::new(),
+            answered: Arc::default(),
+        };
         HostCalls {
             queue: self.queue.take().unwrap_or(closed),
             shared: self.shared.clone(),
@@ -1631,6 +1767,9 @@ impl HostSession {
             return;
         };
         h.heard = Instant::now();
+        if h.running.as_mut().is_some_and(|r| r.remove(&id).is_some()) {
+            h.answered.notify_one();
+        }
         let Some(p) = st
             .pending
             .get(&id)
@@ -2937,6 +3076,8 @@ fn unexpected(result: &wire::HostResult) -> EngineError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     fn timing(deadline_ms: u64, grace_ms: u64) -> Timing {
@@ -3017,6 +3158,205 @@ mod tests {
             host.reply(call.id, 1, done());
             change.await.unwrap();
         }
+    }
+
+    /// Navigates `tab` in a task; the flag says that a person took it.
+    fn navigating(
+        ctx: &Arc<HostedContext>,
+        tab: &TabId,
+    ) -> (tokio::task::JoinHandle<Result<()>>, Arc<AtomicBool>) {
+        let taken = Arc::new(AtomicBool::new(false));
+        let (ctx, tab, flag) = (ctx.clone(), tab.clone(), taken.clone());
+        let check = move || match flag.load(Ordering::SeqCst) {
+            true => Err(EngineError::UnderHumanControl("taken".into())),
+            false => Ok(()),
+        };
+        let navigate = async move { ctx.navigate(&tab, "http://b/").await };
+        let navigate = tokio::spawn(clast_browser_engine::checking_start(check, navigate));
+        (navigate, taken)
+    }
+
+    fn snapshotting(ctx: &Arc<HostedContext>, tab: &TabId) -> tokio::task::JoinHandle<()> {
+        let (ctx, tab) = (ctx.clone(), tab.clone());
+        tokio::spawn(async move {
+            let _ = ctx.snapshot(&tab).await;
+        })
+    }
+
+    /// The next call for the host, as the writer sends it; `None` when none
+    /// may go within a while.
+    async fn written(session: &mut HostSession) -> Option<(u64, wire::HostOp)> {
+        let next = session.next_call();
+        let call = tokio::time::timeout(Duration::from_millis(400), next).await;
+        let call = call.ok()?.expect("the host is attached");
+        drop(call.begin().expect("its caller waits"));
+        Some((call.id, call.call.clone()))
+    }
+
+    /// #789: a host that runs a tab's calls in turn cannot give one back.
+    #[tokio::test]
+    async fn a_load_waits_here_for_the_tabs_turn_and_a_takeover_refuses_it() {
+        let (ctx, first, tab) = with_tab(Timing::default()).await;
+        drop(first);
+        let names = ["open", "navigate", "snapshot", "tab_order"].map(String::from);
+        let mut host = ctx.attach("firefox", &names).unwrap();
+        let (reopen, _) = written(&mut host).await.unwrap();
+        host.reply(reopen, 1, done());
+
+        // Its caller gives up, and the host still runs it.
+        let stuck = snapshotting(&ctx, &tab);
+        let (snapshot, op) = written(&mut host).await.unwrap();
+        assert!(matches!(op, wire::HostOp::Snapshot { .. }), "{op:?}");
+        stuck.abort();
+
+        let (navigate, taken) = navigating(&ctx, &tab);
+        assert!(written(&mut host).await.is_none(), "it left too early");
+        taken.store(true, Ordering::SeqCst);
+        assert!(written(&mut host).await.is_none(), "it left after all");
+        let refused = navigate.await.unwrap();
+        assert!(
+            matches!(refused, Err(EngineError::UnderHumanControl(_))),
+            "{refused:?}"
+        );
+
+        // One nobody refuses goes first once the tab is free, then the rest.
+        let (navigate, _) = navigating(&ctx, &tab);
+        assert!(written(&mut host).await.is_none(), "it left too early");
+        let behind = snapshotting(&ctx, &tab);
+        assert!(written(&mut host).await.is_none(), "it overtook the load");
+        host.reply(snapshot, 1, done());
+        let (load, op) = written(&mut host).await.unwrap();
+        assert!(matches!(op, wire::HostOp::Navigate { .. }), "{op:?}");
+        let (_, op) = written(&mut host).await.unwrap();
+        assert!(matches!(op, wire::HostOp::Snapshot { .. }), "{op:?}");
+        host.reply(load, 2, done());
+        navigate.await.unwrap().unwrap();
+        behind.abort();
+    }
+
+    #[tokio::test]
+    async fn a_takeover_refuses_a_load_the_writer_has_not_come_to() {
+        let (ctx, mut host, tab) = with_tab(Timing::default()).await;
+        let (navigate, taken) = navigating(&ctx, &tab);
+        while ctx.shared.lock().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        // The writer was at another line until here.
+        taken.store(true, Ordering::SeqCst);
+        assert!(written(&mut host).await.is_none());
+        let refused = navigate.await.unwrap();
+        assert!(
+            matches!(refused, Err(EngineError::UnderHumanControl(_))),
+            "{refused:?}"
+        );
+
+        // Other hosts take a load beside the tab's other calls.
+        let reading = snapshotting(&ctx, &tab);
+        written(&mut host).await.unwrap();
+        let (navigate, _) = navigating(&ctx, &tab);
+        let (load, op) = written(&mut host).await.unwrap();
+        assert!(matches!(op, wire::HostOp::Navigate { .. }), "{op:?}");
+        host.reply(load, 2, done());
+        navigate.await.unwrap().unwrap();
+        reading.abort();
+    }
+
+    #[tokio::test]
+    async fn a_takeover_refuses_a_load_the_writer_never_comes_to() {
+        let (ctx, _host, tab) = with_tab(timing(300, 5_000)).await;
+        let (navigate, taken) = navigating(&ctx, &tab);
+        while ctx.shared.lock().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        taken.store(true, Ordering::SeqCst);
+        let refused = navigate.await.unwrap();
+        assert!(
+            matches!(refused, Err(EngineError::UnderHumanControl(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_takeover_refuses_a_load_that_opens_a_lost_view() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        ctx.restore([("http://a/".to_owned(), "A".to_owned())]);
+        let names = ["open", "navigate"].map(String::from);
+        let mut host = ctx.attach("webkit", &names).unwrap();
+        let (reopen, _) = written(&mut host).await.unwrap();
+        let failed = wire::ErrorBody {
+            code: wire::ErrorCode::Engine,
+            message: "offline".into(),
+        };
+        host.reply(reopen, 0, wire::HostOutcome::Error(failed));
+        let tab = TabId("t1".into());
+
+        let (navigate, taken) = navigating(&ctx, &tab);
+        while ctx.shared.lock().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        taken.store(true, Ordering::SeqCst);
+        assert!(written(&mut host).await.is_none(), "it left after all");
+        let refused = navigate.await.unwrap();
+        assert!(
+            matches!(refused, Err(EngineError::UnderHumanControl(_))),
+            "{refused:?}"
+        );
+
+        // The writer has it, and has not begun to write.
+        let (navigate, taken) = navigating(&ctx, &tab);
+        let call = host.next_call().await.unwrap();
+        taken.store(true, Ordering::SeqCst);
+        assert!(call.begin().is_none(), "it left after all");
+        let refused = navigate.await.unwrap();
+        assert!(
+            matches!(refused, Err(EngineError::UnderHumanControl(_))),
+            "{refused:?}"
+        );
+
+        let (navigate, _) = navigating(&ctx, &tab);
+        let (open, op) = written(&mut host).await.unwrap();
+        let url = Some("http://b/".to_owned());
+        assert_eq!(op, wire::HostOp::OpenTab { url });
+        host.reply(open, 1, done());
+        navigate.await.unwrap().unwrap();
+
+        // The same for the load a sleeping view needs first.
+        let state = wire::ViewState::Asleep;
+        host.event(&tab.0, wire::HostEvent::View { state });
+        let (navigate, taken) = navigating(&ctx, &tab);
+        let call = host.next_call().await.unwrap();
+        assert_eq!(call.call, wire::HostOp::Wake);
+        taken.store(true, Ordering::SeqCst);
+        assert!(call.begin().is_none(), "it woke after all");
+        let refused = navigate.await.unwrap();
+        assert!(
+            matches!(refused, Err(EngineError::UnderHumanControl(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_tab_takes_its_waiting_open_with_it() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        ctx.restore([("http://a/".to_owned(), "A".to_owned())]);
+        let names = ["open", "navigate"].map(String::from);
+        let mut host = ctx.attach("webkit", &names).unwrap();
+        let (reopen, _) = written(&mut host).await.unwrap();
+        let failed = wire::ErrorBody {
+            code: wire::ErrorCode::Engine,
+            message: "offline".into(),
+        };
+        host.reply(reopen, 0, wire::HostOutcome::Error(failed));
+        let tab = TabId("t1".into());
+
+        let (navigate, _) = navigating(&ctx, &tab);
+        while ctx.shared.lock().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        ctx.close_tab(&tab).await.unwrap();
+        assert!(written(&mut host).await.is_none(), "it opened a closed tab");
+        let gone = navigate.await.unwrap();
+        assert!(matches!(gone, Err(EngineError::UnknownTab(_))), "{gone:?}");
     }
 
     #[tokio::test]

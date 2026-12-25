@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clast_browser_engine::{AppDecision, AppRequests, AppState, TabId};
+use clast_browser_engine::{AppDecision, AppRequests, AppState, TabId, download_name};
 use clast_browser_protocol::{AppAnswer, AppRequestEnd, AppWant, FileActivity, FileOutcome};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, oneshot, watch};
@@ -278,7 +278,7 @@ impl AppRequests for Sink {
             }
             redact::text(url);
             limit(url, 2048);
-            *filename = file_name(filename);
+            *filename = download_name(filename);
         }
         limit(&mut origin, 1024);
         let request = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -304,7 +304,7 @@ impl AppRequests for Sink {
         };
         state.send(pending.event(request));
         state.pending.insert(request, pending);
-        Some(AppDecision::new(receiver, move || {
+        Some(AppDecision::new(request, receiver, move || {
             let Some(events) = events.upgrade() else {
                 return false;
             };
@@ -329,7 +329,7 @@ impl AppRequests for Sink {
         }
     }
 
-    fn report(&self, tab: &TabId, activity: FileActivity, outcome: FileOutcome) {
+    fn report(&self, tab: &TabId, activity: FileActivity, outcome: FileOutcome, _: Option<u64>) {
         if self.current(&lock(&self.events.apps.state)) {
             Broker::publish(
                 &self.events,
@@ -502,26 +502,6 @@ fn limit(s: &mut String, length: usize) {
         end -= 1;
     }
     s.truncate(end);
-}
-
-fn file_name(raw: &str) -> String {
-    let mut name = String::new();
-    for c in raw.chars().filter(|c| {
-        !c.is_control()
-            && !matches!(c, '/' | '\\' | ':' | '\u{061c}' | '\u{200e}' | '\u{200f}'
-            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
-    }) {
-        if name.len() + c.len_utf8() > 200 {
-            break;
-        }
-        name.push(c);
-    }
-    let name = name.trim().trim_end_matches(['.', ' ']);
-    if name.is_empty() {
-        "download".into()
-    } else {
-        name.into()
-    }
 }
 
 fn download_url(raw: &str) -> String {
@@ -737,7 +717,7 @@ mod tests {
         assert!(events.apps.notice("t1").is_some());
         assert!(events.apps.notice("t1").is_none());
         for _ in 0..2 {
-            sink.report(&tab, FileActivity::Download, FileOutcome::Finished);
+            sink.report(&tab, FileActivity::Download, FileOutcome::Finished, None);
         }
         assert!(events.apps.notice("t1").is_some());
         assert!(events.apps.notice("t1").is_some());

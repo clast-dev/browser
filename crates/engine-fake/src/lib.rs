@@ -1010,7 +1010,8 @@ impl Context for FakeContext {
                         let (apps, tab) = (apps.clone(), tab.clone());
                         tokio::spawn(async move {
                             if matches!(answer.wait().await, Some(AppAnswer::Save { .. })) {
-                                apps.report(&tab, FileActivity::Download, FileOutcome::Finished);
+                                let (saved, request) = (FileOutcome::Finished, answer.request());
+                                apps.report(&tab, FileActivity::Download, saved, Some(request));
                             }
                         });
                     }

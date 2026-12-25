@@ -5,27 +5,34 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+mod files;
 mod host;
 #[cfg(target_os = "macos")]
 pub mod webkit;
 
+use self::files::Desk;
+pub use self::files::{FileAnswers, FileEvent, FileRequest};
 pub use self::host::{Pages, TabHost, service_tab};
 pub use clast_browser_engine::{
-    Bounds, DriveInput, Driven, EngineError, FrameStream, LoadState, Popup, SearchLink, TabEvent,
-    TabEventKind, TabId, TabInfo,
+    AppAnswer, AppWant, Bounds, DOWNLOAD_STARTED, DriveInput, Driven, EngineError, FrameStream,
+    LoadState, Popup, SearchLink, TabEvent, TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine::{Context, Engine, Result as EngineResult};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, HeldChrome, LaunchOptions, PageDiscovery, default_cache_dir,
     hold_chrome,
 };
+use tokio::sync::mpsc;
 
 /// Only presentation and navigation reach the window. Opening, closing
 /// and the lifetime of the profile stay with the view host. The service
 /// reaches a tab only while a [`TabHost`] serves it.
 ///
 /// The second field has the tabs whose dialogs an agent answers.
-pub struct PersonalContext(ChromiumContext, Mutex<HashSet<TabId>>);
+pub struct PersonalContext(ChromiumContext, Mutex<HashSet<TabId>>, Option<Asking>);
+
+/// The desk, and this context's number there.
+struct Asking(Arc<Desk>, u64);
 
 /// What [`PersonalContext::dismiss_dialog`] did with an open dialog, by its
 /// kind.
@@ -37,6 +44,53 @@ pub enum DialogOutcome {
 }
 
 impl PersonalContext {
+    fn new(context: ChromiumContext, desk: Option<&Arc<Desk>>) -> Self {
+        let asking = desk.map(|desk| {
+            let (sink, number) = desk.sink();
+            context.set_app_requests(sink);
+            context.close_download_tabs();
+            Asking(desk.clone(), number)
+        });
+        Self(context, Mutex::default(), asking)
+    }
+
+    /// Whether a download goes on that the person wants.
+    fn saving(&self) -> bool {
+        let asking = self.2.as_ref();
+        asking.is_some_and(|Asking(desk, number)| desk.saving(*number))
+    }
+
+    /// An agent put files in an input of `tab`, whose question may be open.
+    fn uploaded(&self, tab: &TabId) {
+        if let Some(Asking(desk, number)) = &self.2 {
+            desk.uploaded(*number, tab);
+        }
+    }
+
+    /// Who acts in `tab` now, so who a file picker that opens is for. A tab
+    /// somebody acts in is not there for a download only.
+    fn acts(&self, tab: &TabId, agent: bool) {
+        self.0.keep_tab(tab);
+        if let Some(Asking(desk, number)) = &self.2 {
+            desk.acts(*number, tab, agent);
+        }
+    }
+
+    fn person_acts(&self, tab: &TabId, input: &DriveInput) {
+        use DriveInput::{Copy, Move, Scale, Up, Wheel};
+        // What only looks, or ends what began before, may come at any time.
+        let looks = matches!(input, Move { .. } | Wheel(..) | Scale(_) | Copy { .. });
+        if !looks && !matches!(input, Up { .. }) {
+            self.acts(tab, false);
+        }
+    }
+
+    fn closed(&self, tab: &TabId) {
+        if let Some(Asking(desk, number)) = &self.2 {
+            desk.closed(*number, tab);
+        }
+    }
+
     pub fn events(&self) -> EngineResult<tokio::sync::broadcast::Receiver<TabEvent>> {
         self.0.events()
     }
@@ -106,10 +160,12 @@ impl PersonalContext {
     }
 
     pub async fn drive(&self, tab: &TabId, input: &DriveInput) -> EngineResult<Driven> {
+        self.person_acts(tab, input);
         self.0.drive(tab, input).await
     }
 
     pub async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> EngineResult<Driven> {
+        self.person_acts(tab, input);
         self.0.drive_popups(tab, input).await
     }
 }
@@ -118,10 +174,15 @@ impl PersonalContext {
 /// agent endpoint for a tab that nobody shares.
 pub struct Personal {
     profile: PathBuf,
+    /// Asks the window about downloads and file pickers.
+    desk: Option<Arc<Desk>>,
     running: Option<Running>,
 }
 
 struct Running {
+    /// Once set, it is only there to be closed.
+    ending: bool,
+    desk: Option<Arc<Desk>>,
     isolated: Vec<Session>,
     discovery: PageDiscovery,
     engine: Chromium,
@@ -155,29 +216,50 @@ impl Personal {
             .await
             .map_err(|e| e.to_string())?;
         for session in &mut running.isolated {
-            session.tabs = session
-                .context
-                .0
-                .sync_pages(&mut session.discovery)
-                .await
-                .map_err(|e| e.to_string())?;
+            let now = session.context.0.sync_pages(&mut session.discovery).await;
+            let before = std::mem::replace(&mut session.tabs, now.map_err(|e| e.to_string())?);
+            for tab in before.difference(&session.tabs) {
+                session.context.closed(tab);
+            }
             tabs.extend(session.tabs.iter().cloned());
         }
-        running.isolated.retain(|s| !s.tabs.is_empty());
         let opened = tabs.difference(&running.tabs).cloned().collect();
-        let closed = running.tabs.difference(&tabs).cloned().collect();
+        let closed: Vec<TabId> = running.tabs.difference(&tabs).cloned().collect();
+        // Those of an isolated session are told above. No other has their ids.
+        for tab in &closed {
+            running.context.closed(tab);
+        }
         running.tabs = tabs;
-        if running.tabs.is_empty() {
+        self.end_unused().await;
+        Ok((opened, closed))
+    }
+
+    /// Ends what no tab and no wanted download needs any more. To be called
+    /// after each [`FileEvent::Saved`] too.
+    pub async fn end_unused(&mut self) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        (running.isolated).retain(|s| !s.tabs.is_empty() || s.context.saving());
+        if running.tabs.is_empty() && running.isolated.is_empty() && !running.context.saving() {
             self.shutdown().await;
         }
-        Ok((opened, closed))
     }
 
     pub fn new(state_dir: PathBuf) -> Self {
         Self {
             profile: state_dir.join("personal-chromium"),
+            desk: None,
             running: None,
         }
+    }
+
+    /// Has the caller answer the downloads and file pickers of the tabs. To
+    /// be called before the first tab opens.
+    pub fn answer_files(&mut self) -> (FileAnswers, mpsc::UnboundedReceiver<FileEvent>) {
+        let (desk, events) = Desk::new();
+        self.desk = Some(desk.clone());
+        (FileAnswers(desk), events)
     }
 
     pub fn context(&self) -> Option<&Arc<PersonalContext>> {
@@ -217,7 +299,7 @@ impl Personal {
         if self
             .running
             .as_ref()
-            .is_some_and(|running| running.engine.exited() || running.tabs.is_empty())
+            .is_some_and(|running| running.engine.exited() || running.ending)
         {
             self.shutdown().await;
         }
@@ -225,7 +307,7 @@ impl Personal {
             return running.open(isolated).await;
         }
 
-        let mut running = Running::launch(&self.profile).await?;
+        let mut running = Running::launch(&self.profile, self.desk.clone()).await?;
         match running.open(isolated).await {
             Ok(tab) => {
                 self.running = Some(running);
@@ -247,15 +329,16 @@ impl Personal {
             if !running.engine.exited() {
                 closed.map_err(|error| error.to_string())?;
             }
+            running.context_for(tab).closed(tab);
             running.tabs.remove(tab);
-            running.isolated.retain_mut(|s| {
-                s.tabs.remove(tab);
-                !s.tabs.is_empty()
-            });
+            for session in &mut running.isolated {
+                session.tabs.remove(tab);
+            }
         }
-        if running.tabs.is_empty() || running.engine.exited() {
+        if running.engine.exited() {
             self.shutdown().await;
         }
+        self.end_unused().await;
         Ok(())
     }
 
@@ -264,6 +347,7 @@ impl Personal {
             // Keep the process until it is reaped, even if this call is
             // cancelled. The next open will finish closing it first.
             running.tabs.clear();
+            running.ending = true;
             running.engine.close().await;
             self.running = None;
         }
@@ -271,7 +355,7 @@ impl Personal {
 }
 
 impl Running {
-    async fn launch(profile: &Path) -> Result<Self, String> {
+    async fn launch(profile: &Path, desk: Option<Arc<Desk>>) -> Result<Self, String> {
         let held = tokio::task::spawn_blocking(|| hold_chrome(&default_cache_dir()))
             .await
             .map_err(|error| error.to_string())?
@@ -291,7 +375,7 @@ impl Running {
         .await
         .map_err(|error| error.to_string())?;
         let context = match engine.create_context().await {
-            Ok(context) => Arc::new(PersonalContext(context, Mutex::default())),
+            Ok(context) => Arc::new(PersonalContext::new(context, desk.as_ref())),
             Err(error) => {
                 engine.close().await;
                 return Err(error.to_string());
@@ -305,6 +389,8 @@ impl Running {
             }
         };
         Ok(Self {
+            ending: false,
+            desk,
             isolated: Vec::new(),
             discovery,
             engine,
@@ -328,10 +414,12 @@ impl Running {
                 .isolated_context()
                 .await
                 .map_err(|e| e.to_string())?;
-            let discovery = context.discover_pages().await.map_err(|e| e.to_string())?;
-            let tab = context.open_tab(None).await.map_err(|e| e.to_string())?;
+            // Before the tab: its page gets the file handling as it opens.
+            let context = Arc::new(PersonalContext::new(context, self.desk.as_ref()));
+            let discovery = (context.0.discover_pages().await).map_err(|e| e.to_string())?;
+            let tab = (context.0.open_tab(None).await).map_err(|e| e.to_string())?;
             self.isolated.push(Session {
-                context: Arc::new(PersonalContext(context, Mutex::default())),
+                context,
                 discovery,
                 tabs: HashSet::from([tab.clone()]),
             });

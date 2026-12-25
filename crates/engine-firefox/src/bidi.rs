@@ -109,13 +109,12 @@ impl Bidi {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, reply);
+        let _asked = Asked(self, id);
         if self.closed() {
-            self.forget(id);
             return Err(gone());
         }
         let command = json!({ "id": id, "method": method, "params": params });
         if self.out.send(Message::text(command.to_string())).is_err() {
-            self.forget(id);
             return Err(gone());
         }
         match tokio::time::timeout(timeout, answer).await {
@@ -126,20 +125,21 @@ impl Bidi {
             }
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(gone()),
-            Err(_) => {
-                self.forget(id);
-                Err(EngineError::Timeout(format!(
-                    "{method} took over {timeout:?}"
-                )))
-            }
+            Err(_) => Err(EngineError::Timeout(format!(
+                "{method} took over {timeout:?}"
+            ))),
         }
     }
+}
 
-    fn forget(&self, id: u64) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
+/// Forgets a command once nobody waits for its answer, also when the caller
+/// stopped waiting on its own.
+struct Asked<'a>(&'a Bidi, u64);
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(&self.1);
     }
 }
 
