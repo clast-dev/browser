@@ -145,17 +145,21 @@ impl FirefoxContext {
             return Ok(false);
         }
         if rest.window.is_empty() {
-            let params = json!({ "root": context, "maxDepth": 0 });
-            let tree = self.call("browsingContext.getTree", params, CALL).await?;
-            let window = tree["contexts"][0]["clientWindow"].as_str();
-            rest.window = window
-                .ok_or_else(|| engine("a tab without a window"))?
-                .into();
+            rest.window = self.window(context).await?;
         }
         rest.state = State::Unsure;
         self.set_window(&rest.window, "minimized").await?;
         rest.state = State::Resting;
         Ok(true)
+    }
+
+    /// The window of the tab `context`.
+    pub(crate) async fn window(&self, context: &str) -> Result<String> {
+        let params = json!({ "root": context, "maxDepth": 0 });
+        let tree = self.call("browsingContext.getTree", params, CALL).await?;
+        let window = tree["contexts"][0]["clientWindow"].as_str();
+        let window = window.ok_or_else(|| engine("a tab without a window"))?;
+        Ok(window.to_owned())
     }
 
     /// Changes the state of `window` without asking its page, which may hang.

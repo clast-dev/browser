@@ -1207,8 +1207,8 @@ impl FirefoxContext {
         stale(r, issued)
     }
 
-    /// Sends a navigation, once more when Firefox gave it up because the page
-    /// before it crashed. A page that crashes as it loads is not loaded again.
+    /// Sends a navigation, again when Firefox gave it up because the page before
+    /// it crashed. A page that crashes as it loads is not loaded again.
     fn go(
         &self,
         method: &'static str,
@@ -1217,14 +1217,36 @@ impl FirefoxContext {
         let (bidi, tabs) = (self.bidi.clone(), self.tabs.clone());
         async move {
             let context = params["context"].as_str().unwrap_or_default().to_owned();
-            let document = || lock(&tabs).0.get(&context).map(|page| page.revision);
-            let before = document();
+            let page = || {
+                let tabs = lock(&tabs);
+                let page = tabs.0.get(&context)?;
+                Some((page.revision, page.url.clone(), page.opening.is_some()))
+            };
+            let revision = || page().map(|(revision, ..)| revision);
+            let before = revision();
             let sent = bidi.call(method, params.clone(), LOAD).await;
             // Sent again, a step in the history would go one entry further.
-            let again = method != "browsingContext.traverseHistory" && document() == before;
-            match sent {
-                Err(EngineError::PageCrashed) if again => bidi.call(method, params, LOAD).await,
-                sent => sent,
+            let again = method != "browsingContext.traverseHistory" && revision() == before;
+            if !again || !matches!(sent, Err(EngineError::PageCrashed)) {
+                return sent;
+            }
+            // That of a reload is the address the tab kept.
+            let url = params["url"].as_str().map(str::to_owned);
+            let url = url.or_else(|| Some(page()?.1)).unwrap_or_default();
+            let data = |scheme: &str| scheme.eq_ignore_ascii_case("data:");
+            if !url.get(..5).is_some_and(data) {
+                return bidi.call(method, params, LOAD).await;
+            }
+            // Firefox's crash page takes no `data:` address. A blank page does.
+            let load = |url: &str, wait: &Value| {
+                let params = json!({ "context": context, "url": url, "wait": wait });
+                bidi.call("browsingContext.navigate", params, LOAD)
+            };
+            let blank = load("about:blank", &"complete".into()).await?;
+            match page() {
+                Some((_, now, false)) if now == "about:blank" => load(&url, &params["wait"]).await,
+                // A newer load took its place.
+                _ => Ok(blank),
             }
         }
     }
@@ -1378,6 +1400,11 @@ impl Context for FirefoxContext {
             .map_err(|e| engine(format!("open a tab: {e}")))??;
         let context = new.context.clone();
         self.mouse.opened(&self.bidi, &context).await;
+        // Firefox gives a new window the size that one was given last, also by a
+        // page that resized its popup.
+        if let Ok(window) = self.window(&context).await {
+            drive::fill_screen(&self.bidi, &window).await;
+        }
         let tab = {
             let mut opened = lock(&self.opened);
             opened.1 += 1;
