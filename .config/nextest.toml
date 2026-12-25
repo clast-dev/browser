@@ -12,9 +12,11 @@ slow-timeout = "60s"
 
 [test-groups]
 # `SLOTS` in crates/service/tests/firefox.rs allows two Firefox services per
-# process; with one process per test this keeps the same limit.
+# process, because ten Firefox starts at once outran the service's wait. With
+# one process per test and both Firefox binaries running side by side, this
+# keeps every live Firefox test to two at a time.
 firefox = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = "binary_id(clast-browser-service::firefox)"
+filter = "binary_id(clast-browser-service::firefox) | binary_id(clast-browser-engine-firefox::firefox)"
 test-group = "firefox"
