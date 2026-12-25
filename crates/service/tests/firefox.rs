@@ -221,6 +221,7 @@ async fn fixtures() -> String {
                     _ if name == "busy-press.html" => {
                         ("200 OK", include_str!("busy-press.html").to_owned())
                     }
+                    _ if name == "hold.html" => ("200 OK", include_str!("hold.html").to_owned()),
                     Some(body) => ("200 OK", body),
                     None => ("404 Not Found", String::new()),
                 };
