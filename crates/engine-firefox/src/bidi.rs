@@ -194,9 +194,10 @@ impl Bidi {
             let frame_went = m.starts_with("no such frame") && self.crashed(context);
             // Firefox has many answers for a page that crashed, also in the
             // moment before it tells of the crash. A load can fail on its own.
-            let refused = m.starts_with("unsupported operation")
-                || m.starts_with("unknown error") && ends_with_page
-                || m.contains("tabcrashed");
+            let refused = !loads_nowhere(m)
+                && (m.starts_with("unsupported operation")
+                    || m.starts_with("unknown error") && ends_with_page
+                    || m.contains("tabcrashed"));
             let may_tell = refused && !lock(&self.state).firefoxs_own.contains(context);
             if frame_went || (may_tell && self.tells_of_crash(context).await) {
                 return Err(EngineError::PageCrashed);
@@ -317,6 +318,16 @@ fn note_crash(state: &mut State, method: &str, params: &Value) {
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `answer` refuses an address that Firefox loads in no tab, whatever it
+/// shows. One that would inherit the rights of the page before is refused only
+/// after a crash, as Firefox shows a page of its own then.
+fn loads_nowhere(answer: &str) -> bool {
+    let inherits = |url: &str| url.starts_with("data:") || url.starts_with("javascript:");
+    answer
+        .strip_prefix("unsupported operation: Navigation to \"")
+        .is_some_and(|url| !inherits(url))
 }
 
 fn gone() -> EngineError {
