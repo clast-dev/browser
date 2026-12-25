@@ -217,6 +217,9 @@ async fn fixtures() -> String {
                     _ if name == "stuck-frame.html" => {
                         ("200 OK", include_str!("stuck-frame.html").to_owned())
                     }
+                    _ if name == "busy-press.html" => {
+                        ("200 OK", include_str!("busy-press.html").to_owned())
+                    }
                     Some(body) => ("200 OK", body),
                     None => ("404 Not Found", String::new()),
                 };
@@ -798,6 +801,89 @@ async fn a_stuck_frame_holds_up_no_input_to_a_watched_firefox_tab() {
     let page = agent.snapshot(&tab).await.unwrap().content.text;
     assert!(page.contains("round 2 and on"), "{page}");
     println!("input beside the stuck frame: {took:?}");
+}
+
+/// Waits until the tab's page has the title `wanted`.
+async fn until_title(agent: &mut Client, tab: &clast_browser_sdk::Tab, wanted: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let tabs = agent.list_tabs().await.unwrap();
+        let shown = tabs.iter().find(|t| t.tab == *tab).unwrap();
+        if shown.title.text == wanted {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{:?}, not {wanted}", shown.title);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #825: Firefox sends the mouse to the tab in front, so tabs of one session
+/// take turns: the release a hung tab still needs lands in no other tab. A tab
+/// of another session is taken at once, and the input that waited ends.
+#[tokio::test]
+async fn a_hung_firefox_tab_keeps_its_release_and_no_other_sessions_tab() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let owner = async || Client::connect(&service.socket, &token).await.unwrap();
+    let workspace = async || {
+        let options = WorkspaceOptions::new(WorkspaceEngine::Firefox);
+        let grant = owner().await.create_workspace_on(options).await.unwrap();
+        let agent = Client::connect(&service.socket, &grant.token).await;
+        (grant.workspace, agent.unwrap())
+    };
+    let ((session, mut agent), (elsewhere, mut other_agent)) =
+        tokio::join!(workspace(), workspace());
+    let page = format!("{base}/busy-press.html");
+    let hung = agent.open_tab(Some(&format!("{page}?busy"))).await.unwrap();
+    let beside = agent.open_tab(Some(&page)).await.unwrap();
+    let other = other_agent.open_tab(Some(&page)).await.unwrap();
+    let at = [50.0, 50.0];
+    let click = DriveInput::Click {
+        x: at[0],
+        y: at[1],
+        count: 1,
+    };
+    let press = |tab: &clast_browser_sdk::Tab, input: DriveInput| {
+        let (owner, session, tab) = (owner(), session.clone(), tab.clone());
+        async move {
+            let mut person = owner.await;
+            let done = person.browser().drive(&session, &tab, input).await;
+            (person, done)
+        }
+    };
+    let down = DriveInput::Down {
+        x: at[0],
+        y: at[1],
+        count: 1,
+    };
+    let (pressed, waited, (_person, took)) = tokio::join!(
+        press(&hung, down),
+        async {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            press(&beside, click.clone()).await.1
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let mut person = owner().await;
+            let asked = Instant::now();
+            let done = person.browser().drive(&elsewhere, &other, click.clone());
+            done.await.unwrap();
+            (person, asked.elapsed())
+        },
+    );
+    pressed.1.unwrap();
+    // The press hangs its page until 4 seconds after it.
+    assert!(took < Duration::from_secs(2), "it waited: {took:?}");
+    let ended = waited.unwrap_err().code();
+    assert_eq!(ended, Some(clast_browser_sdk::ErrorCode::Interrupted));
+    until_title(&mut other_agent, &other, "mousedown mouseup click").await;
+    until_title(&mut agent, &hung, "mousedown mouseup").await;
+    until_title(&mut agent, &beside, "none").await;
+
+    let (_person, clicked) = press(&beside, click).await;
+    clicked.unwrap();
+    until_title(&mut agent, &beside, "mousedown mouseup click").await;
+    until_title(&mut agent, &hung, "mousedown mouseup").await;
 }
 
 /// A close of the tab waits for no picture of it, and the picture that fails

@@ -3055,8 +3055,10 @@ fling does not lag behind the hand.
 One tab on the machine is driven at a time: a drive of another tab, from
 any connection or session, hands the earlier one back first. An earlier tab
 whose page hangs does not hold up the new one: its agents get it back once the
-person's last input to it is over. An earlier drive that still waits for an
-agent's call to take its tab ends with `interrupted`. While driven,
+person's last input to it is over. Two tabs of one Firefox workspace still take
+turns, because Firefox sends the mouse to the tab in front. An input that still
+waits to take its tab when the person takes another ends with `interrupted`.
+While driven,
 a watch of the tab sends Chromium's frame stream at `view.drive_fps`; after
 the hand-back it returns to `view.watch_fps`. Firefox has no such stream: its
 tab is captured at `view.drive_fps` while it changes, and up to twelve times

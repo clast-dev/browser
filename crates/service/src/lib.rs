@@ -404,8 +404,10 @@ struct Drive {
 #[derive(Default)]
 struct DrivenTab {
     /// Held through each input to the tab and its hand back, so none ends
-    /// its drive before an input lands.
-    input: tokio::sync::Mutex<()>,
+    /// its drive before an input lands. The tabs of a hosted workspace share
+    /// one: Firefox sends the mouse to the tab in front, so the release of an
+    /// earlier tab would land in the next one.
+    input: Arc<tokio::sync::Mutex<()>>,
     /// What the person has left open in the page (#14, #15); the hand back
     /// undoes it, so no agent inherits it.
     open: std::sync::Mutex<Open>,
@@ -2090,7 +2092,7 @@ impl Service {
         // the crop's dimensions. A watch must keep mapping input against
         // the viewport. Use ordinary watch frames while sampling crops.
         let watched_id = canonical_tab(&watching.tab);
-        let watched = self.driven_tab(&watching.entry.id, &watched_id);
+        let watched = self.driven_tab(&watching.entry, &watched_id);
         let needs_snapshot = || {
             let clipping = watching.entry.events.tab_secrets.clipping(&watched_id);
             lock(&watched.open).needs_viewport_snapshot(clipping)
@@ -2628,15 +2630,19 @@ impl Service {
                 Box::pin(self.requests(&grant, conn, agent, reader, ahead, write)).await
             }
         };
+        let mut requests = Box::pin(requests);
         // Revoking a grant, or closing the workspace, closes its
         // connections: dropping the requests drops the socket.
         let served = tokio::select! {
             biased;
             () = flagged(revoked) => Ok(()),
             () = flagged(closed) => Ok(()),
-            served = requests => served,
+            served = &mut requests => served,
         };
         lock(&self.peers).remove(&conn);
+        // After that: a drive that ends here lets a hand back go on, which
+        // looks whether the connection is still there.
+        drop(requests);
         if matches!(grant, Grant::Owner | Grant::Workspace(_, Access::App(_))) {
             self.release_drive(conn).await;
         }
@@ -5930,7 +5936,7 @@ impl Service {
                 let client = client_tab(tab.clone(), epoch);
                 // With the tab's drives: another driver's takeover cannot end
                 // this one's cleanup, nor this release a newer holder.
-                let state = self.driven_tab(&entry.id, &client);
+                let state = self.driven_tab(entry, &client);
                 let _input = state.input.lock().await;
                 match entry.leases.holder(&client) {
                     None => return Ok(Reply::Done),
@@ -6245,11 +6251,20 @@ impl Service {
         };
         // Held until the input is in: the tab is not handed back between the
         // check that this connection drives it and the dispatch.
-        let state = self.driven_tab(&entry.id, &client);
+        let state = self.driven_tab(entry, &client);
+        let before = self.drive.borrow().clone();
         let _input = state.input.lock().await;
         self.check_other_driver(conn, access).await?;
         let held = entry.leases.holder(&client) == Some(conn);
         let driving = held && self.drives(&driven);
+        let now = self.drive.borrow().clone();
+        // A person who went on to another tab while this waited does not
+        // expect this input any more.
+        if let Some(now) = now.filter(|now| now.driven != driven)
+            && !before.is_some_and(|before| Arc::ptr_eq(&before, &now))
+        {
+            return Err(replaced().into());
+        }
         // The rest of a gesture, a scroll or a density belongs to whoever
         // drives the tab now: a driver that lost it (evicted, handed back)
         // must not take it again with a late move.
@@ -6294,6 +6309,14 @@ impl Service {
                     return Err(fail(none));
                 }
             }
+            // This call holds the lock the earlier tab of a hosted workspace
+            // needs for its hand back.
+            let earlier = self.drive.borrow().clone();
+            if let Some(earlier) = earlier
+                .filter(|d| d.driven.tab != driven.tab && Arc::ptr_eq(&d.tab.input, &state.input))
+            {
+                self.end_drive(&earlier.driven, &earlier.tab, false).await?;
+            }
             let taking = Arc::new(());
             {
                 let _replacing = self.replacing.lock().await;
@@ -6315,19 +6338,16 @@ impl Service {
                 })));
             }
             let mut drives = self.drive.subscribe();
-            let replaced = async {
+            let gone_on = async {
                 let other =
                     |now: &Option<Arc<Drive>>| now.as_ref().is_none_or(|now| now.driven != driven);
                 let _ = drives.wait_for(other).await;
             };
-            // The take can wait long for an agent's call. A person who went
-            // on to another tab meanwhile does not expect this input any more.
+            // The take can wait long for an agent's call.
             let taken = tokio::select! {
                 biased;
                 taken = take_tab(entry, ws, epoch, conn, tab.clone(), access) => taken,
-                () = replaced => {
-                    Err(err(ErrorCode::Interrupted, "another tab was taken before this one").into())
-                }
+                () = gone_on => Err(replaced().into()),
             };
             if let Err(e) = taken {
                 self.forget_drive(&driven);
@@ -6447,7 +6467,7 @@ impl Service {
                 loading: ws.loading(tab).await.map_err(fail)?,
             });
         }
-        let state = self.driven_tab(&driven.session, &driven.tab);
+        let state = self.driven_tab(entry, &driven.tab);
         let _input = state.input.lock().await;
         let answered = answer.is_some();
         if let Some(answer) = answer {
@@ -6497,14 +6517,21 @@ impl Service {
         })
     }
 
-    fn driven_tab(&self, session: &str, client: &str) -> Arc<DrivenTab> {
+    fn driven_tab<C>(&self, entry: &WorkspaceEntry<C>, client: &str) -> Arc<DrivenTab> {
         let mut tabs = lock(&self.driven_tabs);
-        let key = (session.to_owned(), client.to_owned());
+        let key = (entry.id.clone(), client.to_owned());
         if let Some(tab) = tabs.get(&key).and_then(std::sync::Weak::upgrade) {
             return tab;
         }
         tabs.retain(|_, tab| tab.strong_count() > 0);
-        let tab = Arc::default();
+        let beside = tabs
+            .iter()
+            .filter(|((session, _), _)| entry.hosted.is_some() && *session == entry.id)
+            .find_map(|(_, tab)| tab.upgrade());
+        let tab = Arc::new(DrivenTab {
+            input: beside.map(|tab| tab.input.clone()).unwrap_or_default(),
+            open: Default::default(),
+        });
         tabs.insert(key, Arc::downgrade(&tab));
         tab
     }
@@ -6715,7 +6742,7 @@ impl Service {
             tokio::spawn(async move {
                 // After the hand back of a drive that another replaced, which
                 // can still be cleaning up.
-                let state = service.driven_tab(&entry.id, &client);
+                let state = service.driven_tab(&entry, &client);
                 let _input = state.input.lock().await;
                 if entry.leases.holder(&client) != Some(conn) {
                     return;
@@ -9742,11 +9769,11 @@ async fn take_tab<C: Context>(
         }
         entry.events.send(taken);
     })?;
-    // Held from here on, so no freeze pass freezes it again.
-    let _ = ws.wake(&raw).await;
     let events = &entry.events;
     let taken_over = clast_browser_protocol::HumanRequestEnd::TakenOver;
     events.human.end(&client, taken_over, |e| events.send(e));
+    // Held from here on, so no freeze pass freezes it again.
+    let _ = ws.wake(&raw).await;
     Ok(())
 }
 
@@ -9814,6 +9841,14 @@ async fn hand_back<C: Context>(
         None => entry.leases.release(&client, || entry.events.send(back)),
     }
     Ok(())
+}
+
+/// Why an input that still waited to take its tab ends.
+fn replaced() -> ErrorBody {
+    err(
+        ErrorCode::Interrupted,
+        "another tab was taken before this one",
+    )
 }
 
 /// Whether a drive input only continues what a driver has going: it never
