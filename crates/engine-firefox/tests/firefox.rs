@@ -952,8 +952,7 @@ async fn popup_of(context: &FirefoxContext, opener: &TabId) -> TabId {
 const CLICK: DriveInput = DriveInput::Click { at: AT, count: 1 };
 const CLICKED: &str = "mousemove mousedown mouseup click";
 
-/// A popup shares its opener's window: the rest of a click the opener has not
-/// taken yet does not land in the popup.
+/// The rest of a click the opener has not taken yet does not land in the popup.
 #[tokio::test]
 async fn a_popup_and_its_opener_get_their_own_mouse_events() {
     let firefox = firefox().await;
@@ -975,6 +974,24 @@ async fn a_popup_and_its_opener_get_their_own_mouse_events() {
     send(&context, &opener, hover).await;
     let hovered = &format!("{CLICKED} mousemove");
     titles(&context, [&opener, &popup], [hovered, CLICKED]).await;
+}
+
+/// A popup that asks for a small window is a tab like any other, and the next
+/// Enter presses the button that opened it.
+#[tokio::test]
+async fn a_popup_has_full_size_and_leaves_the_focus_to_its_opener() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='n++; w ??= open(``, ``, `width=200,height=150`)'>\
+        Open</button><script>let n = 0, w = null;\
+        setInterval(() => document.title = `${n} ${document.hasFocus()} ${w?.innerWidth}`)</script>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    context.click(&opener, &button).await.unwrap();
+    let enter = "Enter".parse().unwrap();
+    context.press(&opener, Some(&button), &enter).await.unwrap();
+    titles(&context, [&opener], ["2 true 1366"]).await;
 }
 
 /// The rest of a click that a dialog cut short waits for the answer, and lands

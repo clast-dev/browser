@@ -89,11 +89,13 @@ pub const CAPABILITIES: &[Capability] = &[
 #[derive(Default)]
 /// The second map holds each frame, by its context.
 /// The third lists popups a page opened that no [`FirefoxContext`] has
-/// taken yet: (user context, top-level context).
+/// taken yet: (user context, top-level context). The fourth lists the windows of
+/// new popups, which are in front: (window, opener).
 struct Tabs(
     HashMap<String, Page>,
     HashMap<String, Frame>,
     Vec<(String, String)>,
+    Vec<(String, Option<String>)>,
 );
 
 impl Tabs {
@@ -390,10 +392,9 @@ fn sweep_profiles(dir: &Path) {
 ///
 /// The remote agent turns the popup blocker off; a user value masks that, so
 /// a page opens a tab only from a click or key press, one per input
-/// (`dom.block_multiple_popups`, on by default). Every popup is a tab, one
-/// that asks for a size too, and opens behind its opener, which keeps the
-/// focus, so the agent's next key press reaches it. The bar that tells of a
-/// refused one, which nobody sees, would take its height from the page.
+/// (`dom.block_multiple_popups`, on by default). Every popup has a window of its
+/// own, as every tab has ([`FirefoxContext::settle_popups`]). The bar that tells
+/// of a refused one, which nobody sees, would take its height from the page.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -406,8 +407,7 @@ user_pref("remote.events.async.mouse.enabled", true);
 user_pref("remote.events.async.wheel.enabled", true);
 user_pref("dom.disable_open_during_load", true);
 user_pref("privacy.popups.showBrowserMessage", false);
-user_pref("browser.link.open_newwindow.restriction", 0);
-user_pref("browser.tabs.loadDivertedInBackground", true);
+user_pref("browser.link.open_newwindow", 2);
 "#;
 
 const EVENTS: &[&str] = &[
@@ -459,6 +459,9 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                 // `_blank` link). One the engine opens has no opener. A
                 // frame's popup is opened by the frame's tab.
                 let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
+                if let Some(window) = p["clientWindow"].as_str() {
+                    tabs.3.push((window.to_owned(), opener.clone()));
+                }
                 tabs.0.insert(
                     context.to_owned(),
                     Page {
@@ -807,6 +810,39 @@ impl FirefoxContext {
             let tab = TabId(format!("t{}", opened.1));
             opened.0.push((tab, context));
         }
+        drop(opened);
+        let _ = self.settling_popups();
+    }
+
+    /// Gives the windows of new popups the size of the others, whatever the page
+    /// asked for, and the front back to their openers: Enter presses a button
+    /// and an element tells of its focus only in the window in front. An input
+    /// waits for that; what is under way goes on when its call is dropped.
+    async fn settle_popups(&self) {
+        if let Some(settling) = self.settling_popups() {
+            let _ = settling.await;
+        }
+    }
+
+    fn settling_popups(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if lock(&self.tabs).3.is_empty() && self.mouse.popups.try_lock().is_ok() {
+            return None;
+        }
+        let (bidi, tabs) = (self.bidi.clone(), self.tabs.clone());
+        let mouse = self.mouse.clone();
+        Some(tokio::spawn(async move {
+            let _settling = mouse.popups.lock().await;
+            let new = std::mem::take(&mut lock(&tabs).3);
+            for (window, opener) in new {
+                let params = json!({ "clientWindow": window, "state": "maximized" });
+                let _ = bidi
+                    .call("browser.setClientWindowState", params, drive::FRONT_WITHIN)
+                    .await;
+                if let Some(opener) = opener {
+                    mouse.bring_to_front(&bidi, &opener).await;
+                }
+            }
+        }))
     }
 
     /// The tabs this context has open now, from the browsing contexts it
@@ -962,6 +998,7 @@ impl FirefoxContext {
         argument: Value,
         activated: bool,
     ) -> Result<()> {
+        self.settle_popups().await;
         let (number, issued) = self.number(context, r)?;
         let mut argument = argument;
         argument
@@ -982,6 +1019,7 @@ impl FirefoxContext {
     }
 
     async fn keys(&self, context: &str, actions: Vec<Value>) -> Result<()> {
+        self.settle_popups().await;
         let params = json!({
             "context": context,
             "actions": [{ "type": "key", "id": "keyboard", "actions": actions }],

@@ -39,13 +39,13 @@ const ARMED_WITHIN: Duration = Duration::from_secs(2);
 /// later press. Firefox has the mouse wait for a busy frame anyway. A host gives
 /// a call 30 seconds, which leaves time to send a release.
 const MOUSE_ARMED_WITHIN: Duration = Duration::from_secs(20);
-/// How long the page that was in front gets to say that it is hidden.
-const FRONT_WITHIN: Duration = Duration::from_secs(1);
+/// How long Firefox gets to bring a window to the front or to change its size.
+pub(crate) const FRONT_WITHIN: Duration = Duration::from_secs(1);
 /// How long the mouse waits for the page to handle an event before it goes on
 /// in another tab. A page that hangs has the event by then, unless it began to
 /// hang in the milliseconds since it told its size ([`FirefoxContext::inside`]):
 /// Firefox asks it once more before it sends a move, which then goes to the tab
-/// that is in front.
+/// a button is down in by then.
 const HANDLED_WITHIN: Duration = Duration::from_millis(250);
 /// How many documents of other origins an input is followed through.
 const MAX_FRAME_DEPTH: usize = 8;
@@ -226,17 +226,24 @@ impl Drop for Disarm<'_> {
     }
 }
 
-/// Firefox's one mouse. It goes to the tab in front of a window. While a button
-/// is down, the window it went down in gets the mouse, also over another one,
-/// until another window comes to the front.
+/// Firefox's one mouse. While a button is down, the window it went down in gets
+/// the mouse, also over another one, until another window comes to the front.
 #[derive(Default)]
 pub(crate) struct Mouse {
     turn: tokio::sync::Mutex<()>,
+    /// Held while the windows of new popups are settled.
+    pub(crate) popups: tokio::sync::Mutex<()>,
     /// The browsing context of the person's newest input, which keeps the focus.
     person_in: Mutex<Option<String>>,
 }
 
 impl Mouse {
+    /// Brings the tab to the front between two events of the mouse.
+    pub(crate) async fn bring_to_front(&self, bidi: &Bidi, context: &str) {
+        let _turn = self.turn.lock().await;
+        let _ = bring_to_front(bidi, context).await;
+    }
+
     /// Brings the tab the person went on to back to the front after an event in
     /// `context`, the one before. The caller has the turn.
     async fn back_to_person(&self, bidi: &Bidi, context: &str) {
@@ -285,10 +292,8 @@ impl Pointer {
     }
 }
 
-/// Brings the tab to the front, where Firefox gives a page the focus. A page
-/// that is there already does not notice. The tab is there at once, but Firefox
-/// answers only when the page that was in front of the same window says that it
-/// is hidden, which a page that hangs never does.
+/// Brings the tab's window to the front, where Firefox gives a page the focus. A
+/// page that is there already does not notice.
 async fn bring_to_front(bidi: &Bidi, context: &str) -> Result<()> {
     let params = json!({ "context": context });
     let activated = bidi.call("browsingContext.activate", params, FRONT_WITHIN);
@@ -343,6 +348,7 @@ impl FirefoxContext {
                 _ => Driven::Done,
             });
         }
+        self.settle_popups().await;
         let sent = self.page(context, |page| page.sent)?;
         let _disarm = popups.then(|| Disarm(self, context));
         let driven = self
