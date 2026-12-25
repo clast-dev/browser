@@ -692,10 +692,12 @@ async fn a_person_points_drags_and_double_clicks() {
 }
 
 /// The page writes what is selected into its title: at the `dblclick`, and in a
-/// timer from every second `click`. A key keeps the page busy for a second.
+/// timer from every second `click`, set before the engine hears of that click.
+/// Its last paragraph selects two parts of the page at a click. A key keeps the
+/// page busy for three seconds.
 const WORDS: &str = "data:text/html,<body style='margin:0;font:20px monospace'>\
     <p style='margin:0'>alpha bravo</p><textarea style='display:block;font:inherit'>delta echo</textarea>\
-    <p style='margin:0' id=no>prevents this</p><script>\
+    <p style='margin:0' id=no>prevents this</p><p style='margin:0' id=two>twice</p><script>\
     const got = [], field = document.querySelector('textarea');\
     const note = (name) => {\
         const text = document.activeElement === field\
@@ -703,12 +705,23 @@ const WORDS: &str = "data:text/html,<body style='margin:0;font:20px monospace'>\
         document.title = got.push(name + ':' + text) && got.join(' ');\
     };\
     let clicks = 0;\
-    addEventListener('click', () => { if (++clicks % 2 === 0) setTimeout(() => note('timer')); });\
+    addEventListener('click', (event) => {\
+        if (event.target.id === 'two') {\
+            getSelection().removeAllRanges();\
+            for (const at of [0, 6]) {\
+                const part = new Range(), text = document.querySelector('p').firstChild;\
+                part.setStart(text, at);\
+                part.setEnd(text, at + 5);\
+                getSelection().addRange(part);\
+            }\
+        }\
+        if (++clicks % 2 === 0) setTimeout(() => note('timer'));\
+    }, true);\
     addEventListener('dblclick', (event) => {\
         note('dblclick');\
-        if (event.target.id === 'no') { event.preventDefault(); setTimeout(() => note('after')); }\
+        if (event.target.id) { event.preventDefault(); setTimeout(() => note('after')); }\
     });\
-    addEventListener('keydown', () => { for (const t = Date.now() + 1000; Date.now() < t;); });</script>";
+    addEventListener('keydown', () => { for (const t = Date.now() + 3000; Date.now() < t;); });</script>";
 
 async fn title(context: &FirefoxContext, tab: &TabId, wanted: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -732,10 +745,11 @@ async fn a_double_click_selects_the_word_before_the_page_looks() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
     // The word in the text, in the field, and where the page prevents it.
-    for (y, word, end) in [
-        (12.0, "alpha", ""),
-        (38.0, "delta", ""),
-        (92.0, "prevents", " after:"),
+    for (y, selected) in [
+        (12.0, "dblclick:alpha timer:alpha"),
+        (38.0, "dblclick:delta timer:delta"),
+        (92.0, "dblclick:prevents timer: after:"),
+        (116.0, "dblclick:twice timer:alphabravo after:alphabravo"),
     ] {
         for whole in [true, false] {
             let tab = context.open_tab(Some(WORDS)).await.unwrap();
@@ -747,15 +761,7 @@ async fn a_double_click_selects_the_word_before_the_page_looks() {
                     press(&context, &tab, at, count).await;
                 }
             }
-            title(
-                &context,
-                &tab,
-                &format!(
-                    "dblclick:{word} timer:{}{end}",
-                    if end.is_empty() { word } else { "" }
-                ),
-            )
-            .await;
+            title(&context, &tab, selected).await;
             context.close_tab(&tab).await.unwrap();
         }
     }
@@ -775,10 +781,10 @@ async fn a_double_click_cut_short_does_not_double_the_next_click() {
     let second = DriveInput::Click { at, count: 2 };
     let hangs = context.drive_popups(&tab, &key);
     let cut = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         let clicked = context.drive_popups(&tab, &second);
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), clicked)
+            tokio::time::timeout(Duration::from_secs(1), clicked)
                 .await
                 .is_err()
         );

@@ -95,6 +95,9 @@ const NOTE_CLICK: &str = "(() => {
             if (found) range = [text, found[0], text, found[1]];
         }
         const before = range && selected();
+        // Firefox can have several parts of a page selected.
+        const parts = field ? [] : Array.from({ length: getSelection().rangeCount },
+            (_, i) => getSelection().getRangeAt(i).cloneRange());
         if (range) select(range);
         const ours = range && selected();
         const event = new MouseEvent('dblclick', {
@@ -105,12 +108,17 @@ const NOTE_CLICK: &str = "(() => {
             if (whole) el.select();
         } else if (range && selected().every((part, i) => part === ours[i])) {
             select(before);
+            if (parts.length > 1) {
+                getSelection().removeAllRanges();
+                for (const part of parts) getSelection().addRange(part);
+            }
         }
     };
     globalThis.clastNoteClick ??= (event) => {
         if (!event.isTrusted) return;
         clastClicked = [event.composedPath()[0], event.clientX, event.clientY];
-        setTimeout(clastDoubleClick);
+        // Ahead of the timers the page sets.
+        scheduler.postTask(clastDoubleClick, { priority: 'user-blocking' });
     };
     addEventListener('click', clastNoteClick, true);
 })()";

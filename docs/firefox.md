@@ -160,7 +160,8 @@ What differs from Chromium:
   `dblclick` event itself (`isTrusted` false) right after the second `click`,
   and both `click` events report a `detail` of 1. The word is selected before
   the `dblclick`, but after the handlers of `mouseup` and `click`. A page that
-  prevents the `dblclick` keeps the selection it had.
+  prevents the `dblclick` keeps the selection it had. A password or number
+  field is selected whole, after the `dblclick`.
 - A page that cannot load shows Firefox's own error page.
 
 ## Bumping
