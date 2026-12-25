@@ -1523,6 +1523,19 @@ async fn key_down_and_key_up_hold_and_release_a_key() {
     );
     // Nor does it repeat what the reply before it said of a tab.
     assert!(content.len() == 1 && unread["_meta"].is_null(), "{unread}");
+    // The connection also stays for files it can read and does not send (#835).
+    let large = browser.state.path().join("large.bin");
+    let file = std::fs::File::create(&large).unwrap();
+    file.set_len(50_000_000).unwrap();
+    for (files, said) in [
+        (33, "bad_request: an upload sets 1 to 32 files, not 33"),
+        (3, "bad_request: the files have 150000000 bytes; at most"),
+    ] {
+        let paths = vec![large.to_str().unwrap(); files];
+        let upload = json!({ "tab": "t1", "ref": "e1", "paths": paths });
+        let refused = mcp.err("upload", upload).await;
+        assert!(refused.starts_with(said), "{refused}");
+    }
     let released = mcp
         .ok("key_up", json!({ "tab": "t1", "key": "Shift" }))
         .await;

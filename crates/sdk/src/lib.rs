@@ -239,8 +239,8 @@ pub fn working_project() -> Option<String> {
 pub enum Error {
     #[error("socket: {0}")]
     Io(#[from] std::io::Error),
-    /// This process cannot upload a local file: it is missing, unreadable,
-    /// not a regular file or too large. Nothing was sent, and the connection
+    /// This process cannot use a local file, such as one to upload that is
+    /// missing, unreadable, not a regular file or too large. The connection
     /// still works.
     #[error("{}: {source}", .path.display())]
     File {
@@ -252,7 +252,8 @@ pub enum Error {
     /// The service refused the connection (bad token, version).
     #[error("rejected: {0:?}")]
     Rejected(ErrorBody),
-    /// The service ran the request and it failed.
+    /// The service ran the request and it failed, or this client refused it
+    /// with the same code before it sent anything.
     #[error("{:?}: {}", .0.code, .0.message)]
     Service(ErrorBody),
     /// The call ran and opened a modal dialog, so it did not wait for it to
@@ -369,13 +370,18 @@ fn refused_file(path: &Path, why: &str) -> Error {
 fn check_upload_size(files: usize, total: u64) -> Result<()> {
     if files == 0 || files > MAX_UPLOAD_FILES {
         let e = format!("an upload sets 1 to {MAX_UPLOAD_FILES} files, not {files}");
-        return Err(Error::Protocol(e));
+        return Err(bad_request(e));
     }
     if total > MAX_UPLOAD_STAGED {
         let e = format!("the files have {total} bytes; at most {MAX_UPLOAD_STAGED} at once");
-        return Err(Error::Protocol(e));
+        return Err(bad_request(e));
     }
     Ok(())
+}
+
+fn bad_request(message: String) -> Error {
+    let code = ErrorCode::BadRequest;
+    Error::Service(ErrorBody { code, message })
 }
 
 /// The type of a file named `name`, by its extension; empty when unknown.
