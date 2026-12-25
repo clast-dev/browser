@@ -1253,6 +1253,7 @@ fn read_loop(
 ) {
     let mut buf = Vec::new();
     let mut next_dialog = 0;
+    let mut workers = HashSet::new();
     loop {
         buf.clear();
         match reader.read_until(0, &mut buf) {
@@ -1305,6 +1306,9 @@ fn read_loop(
                 .get_mut("params")
                 .map(Value::take)
                 .unwrap_or(Value::Null);
+            if session.is_none() && worker_event(&mut workers, &revisions, &method, &params) {
+                continue;
+            }
             // Recorded before any state below changes, so a caller that saw
             // the change finds the event in the tab's log.
             if let Some(session) = &session
@@ -1778,6 +1782,51 @@ fn follow_navigation(coming: &Coming, session: &str, own: bool, method: &str, pa
     }
 }
 
+/// Has the browser tell of every dedicated worker and, for a window, of every
+/// page. A later call replaces the types of an earlier one, and they are also
+/// what `Target.getTargets` lists without a filter of its own.
+pub(crate) fn discover(pages: bool) -> (&'static str, Value) {
+    let types: &[&str] = if pages {
+        &["page", "worker"]
+    } else {
+        &["worker"]
+    };
+    let filter: Vec<_> = types.iter().map(|of| json!({ "type": of })).collect();
+    let params = json!({ "discover": true, "filter": filter });
+    ("Target.setDiscoverTargets", params)
+}
+
+/// Takes what the browser says about a dedicated worker ([`discover`]); true
+/// for such an event. The page's session may never hear of one that ends in its
+/// first moments, but the browser tells of each end.
+fn worker_event(
+    workers: &mut HashSet<String>,
+    revisions: &Revisions,
+    method: &str,
+    params: &Value,
+) -> bool {
+    let info = &params["targetInfo"];
+    match method {
+        "Target.targetCreated" if info["type"] == "worker" => {
+            workers.extend(info["targetId"].as_str().map(str::to_owned));
+            true
+        }
+        "Target.targetInfoChanged" => info["type"] == "worker",
+        "Target.targetDestroyed" => {
+            let gone = params["targetId"].as_str();
+            let Some(script) = gone.filter(|gone| workers.remove(*gone)) else {
+                return false;
+            };
+            // A worker has the id of the request for its script.
+            for page in lock(revisions).values() {
+                lock(&page.log).worker_ended(script);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Takes an event about a frame with a renderer of its own; true when nobody
 /// else wants it. Such a frame gets the scripts that tell password fields as
 /// soon as it is attached, as the page's session gives them to the others.
@@ -1864,8 +1913,8 @@ fn frame_event(
                 });
             }
             page.frames.retain(|_, frame| Some(frame.as_str()) != gone);
-            if let Some(script) = gone.and_then(|gone| page.workers.remove(gone)) {
-                lock(&page.log).worker_ended(&script);
+            if let Some(gone) = gone {
+                page.workers.remove(gone);
             }
             page.replaced
                 .retain(|_, r| Some(r.session.as_str()) != gone);

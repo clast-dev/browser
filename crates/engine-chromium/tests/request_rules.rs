@@ -809,6 +809,41 @@ async fn a_workers_script_from_no_server_is_listed_by_what_its_worker_did() {
     assert_eq!(asked, [3, 3, 0, 0], "once a stage, then from the cache");
 }
 
+/// Chromium often never attaches to a worker whose script fails in the cache.
+#[tokio::test]
+async fn a_failed_worker_script_from_the_cache_never_stays_pending() {
+    let page = Page::open(false).await;
+    let start = |workers: u32| {
+        format!(
+            "const failed = () => new Promise((done) =>
+                 new Worker('/lost.js').onerror = () => done());
+             await Promise.all(Array.from({{ length: {workers} }}, failed));
+             return 'all failed'"
+        )
+    };
+    // The first fills the cache.
+    for workers in [1].into_iter().chain([30; 10]) {
+        assert_eq!(page.run(&start(workers)).await, "all failed");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let requests = page.context.network(&page.tab).await.unwrap().entries;
+        let lost = requests.iter().filter(|r| r.url.ends_with("/lost.js"));
+        let (answered, open): (Vec<_>, Vec<_>) =
+            lost.partition(|r| r.status.is_some() || r.failure.is_some());
+        if open.is_empty() {
+            assert_eq!(answered.len(), 301);
+            let ran = answered.iter().find(|r| r.status == Some(200));
+            assert!(ran.is_none(), "{ran:?}");
+            break;
+        }
+        let late = tokio::time::Instant::now() >= deadline;
+        assert!(!late, "{} of 301 stay pending", open.len());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(page.requests("/lost.js").len(), 1, "then from the cache");
+}
+
 /// The page stops new workers a moment longer than the browser says it does.
 #[tokio::test]
 async fn a_worker_started_while_the_rules_go_runs() {

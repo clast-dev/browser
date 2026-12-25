@@ -544,14 +544,16 @@ impl Chromium {
         // First round trip proves the pipe works before anyone connects. A
         // cold start on a loaded machine can take seconds, so a short call
         // timeout (meant for page calls) does not apply to it.
+        let patient = opts.call_timeout.max(CALL_TIMEOUT);
         browser
             .cdp
-            .call_within(
-                None,
-                "Browser.getVersion",
-                json!({}),
-                opts.call_timeout.max(CALL_TIMEOUT),
-            )
+            .call_within(None, "Browser.getVersion", json!({}), patient)
+            .await
+            .map_err(engine)?;
+        let (method, params) = cdp::discover(false);
+        browser
+            .cdp
+            .call_within(None, method, params, patient)
             .await
             .map_err(engine)?;
         let chromium = Self {
@@ -605,7 +607,11 @@ impl Chromium {
         let reply = self
             .browser
             .cdp
-            .call(None, "Target.getTargets", json!({}))
+            .call(
+                None,
+                "Target.getTargets",
+                json!({"filter":[{"type":"page"}]}),
+            )
             .await
             .map_err(engine)?;
         Ok(reply
@@ -1739,7 +1745,11 @@ impl Shared {
     async fn live_targets(&self) -> Result<HashMap<String, (String, String)>> {
         let reply = self
             .cdp
-            .call(None, "Target.getTargets", json!({}))
+            .call(
+                None,
+                "Target.getTargets",
+                json!({"filter":[{"type":"page"}]}),
+            )
             .await
             .map_err(engine)?;
         // A malformed reply is an error, never evidence that tabs are gone:
@@ -5039,14 +5049,8 @@ impl ChromiumContext {
 
     pub async fn discover_pages(&self) -> Result<PageDiscovery> {
         let events = self.cdp.subscribe();
-        self.cdp
-            .call(
-                None,
-                "Target.setDiscoverTargets",
-                json!({"discover":true,"filter":[{"type":"page"}]}),
-            )
-            .await
-            .map_err(engine)?;
+        let (method, params) = cdp::discover(true);
+        self.cdp.call(None, method, params).await.map_err(engine)?;
         Ok(PageDiscovery {
             events,
             seen: HashSet::new(),
