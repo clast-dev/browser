@@ -4,7 +4,7 @@
 use std::io;
 use std::time::Duration;
 
-use clast_browser_os::local::Stream;
+use clast_browser_os::local::{Stream, write_taken};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
@@ -36,7 +36,10 @@ impl Endpoint {
     ///
     /// When `input` ends, the connection closes without waiting for replies:
     /// the person's machine is gone, and the service gives a tab they drove
-    /// back to its agent. A network can also fail without ending `input`.
+    /// back to its agent. It is an error when the service did not take the
+    /// last of `input` within a second.
+    ///
+    /// A network can also fail without ending `input`.
     /// With `silence_limit`, nothing from there for that long ends the
     /// connection too, with an error. The other end then has to send some
     /// request more often than that.
@@ -57,7 +60,8 @@ impl Endpoint {
             let n = end.map_or(part.len(), |end| end + 1);
             first.extend_from_slice(&part[..n]);
             input.consume(n);
-            if n == 0 || first.len() >= MAX_HELLO {
+            let full = first.len() >= MAX_HELLO && !first.ends_with(b"\n");
+            if n == 0 || full || first.len() > MAX_HELLO {
                 return Err(Error::Protocol("the first message has no end".into()));
             }
         }
@@ -89,7 +93,7 @@ impl Endpoint {
                 // After the service hung up, what it said before, such as why
                 // it refused, is still on its way down. Only the end of
                 // `input` matters until then.
-                taken = taken && write.write_all(&part).await.is_ok();
+                taken = taken && write_taken(&mut write, &part).await.is_ok();
             }
         };
         let up = async {
@@ -99,8 +103,9 @@ impl Endpoint {
                 () = &mut send => {}
             }
             // What the person did last still counts, if the service takes it.
-            let _ = tokio::time::timeout(LAST_WORDS, send).await;
-            Ok(())
+            tokio::time::timeout(LAST_WORDS, send).await.map_err(|_| {
+                Error::Protocol("the service did not take the last input in time".into())
+            })
         };
         tokio::select! {
             ended = up => ended,
@@ -216,7 +221,8 @@ mod tests {
             person.write_all(&vec![b'x'; 8 * PART]).await.unwrap();
         });
         let ended = tokio::time::timeout(SOON, endpoint.bridge(input, output, None)).await;
-        ended.expect("it ends").unwrap();
+        // What they typed is lost, which must not look like success.
+        assert!(ended.expect("it ends").is_err());
         typing.await.unwrap();
         stuck.abort();
     }
@@ -238,13 +244,30 @@ mod tests {
         let ended = endpoint.bridge(said.as_slice(), output, None);
         let ended = tokio::time::timeout(SOON, ended).await;
         ended.expect("it ends").unwrap();
-        assert!(heard.await.unwrap() == said, "lost or changed on the way");
+        let heard = tokio::time::timeout(SOON, heard).await.unwrap().unwrap();
+        assert!(heard == said, "lost or changed on the way");
     }
 
     #[tokio::test]
-    async fn a_first_message_as_long_as_allowed_and_not_over_is_refused() {
+    async fn a_first_message_may_be_as_long_as_allowed_but_must_end_there() {
         let dir = tempfile::tempdir().unwrap();
-        let (endpoint, _listener) = endpoint(&dir);
+        let (endpoint, listener) = endpoint(&dir);
+        let mut longest = vec![b'x'; MAX_HELLO];
+        longest[MAX_HELLO - 1] = b'\n';
+        let heard = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut heard = vec![0; MAX_HELLO];
+            stream.read_exact(&mut heard).await.unwrap();
+            // A connection needs a listener, also the refused one below.
+            (heard, listener)
+        });
+        let (output, _replies) = duplex(PART);
+        let ended = endpoint.bridge(longest.as_slice(), output, None).await;
+        ended.unwrap();
+        let heard = tokio::time::timeout(SOON, heard).await.unwrap();
+        let (heard, _listener) = heard.unwrap();
+        assert!(heard == longest);
+
         let (mut person, input) = duplex(PART);
         let (output, _replies) = duplex(PART);
         person.write_all(&[b'x'; MAX_HELLO]).await.unwrap();
