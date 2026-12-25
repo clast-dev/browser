@@ -38,6 +38,11 @@ pub fn keep(built: &Path) -> std::io::Result<PathBuf> {
     // Windows starts `name.exe`, if there is one, for a `name` without it.
     let name = format!("clast-browserd-for-tests{}", std::env::consts::EXE_SUFFIX);
     let kept = built.with_file_name(name);
+    // Nextest calls this in every test process. Leave a copy that is already
+    // this build alone instead of relinking it while other tests start it.
+    if same_file(built, &kept) {
+        return Ok(kept);
+    }
     let new = built.with_file_name(format!("clast-browserd-for-tests.{}", std::process::id()));
     let _ = std::fs::remove_file(&new);
     std::fs::hard_link(built, &new)?;
@@ -45,6 +50,20 @@ pub fn keep(built: &Path) -> std::io::Result<PathBuf> {
     // Renaming onto a link to the same file does nothing and leaves `new`.
     let _ = std::fs::remove_file(&new);
     Ok(kept)
+}
+
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &Path, _: &Path) -> bool {
+    false
 }
 
 /// Builds the daemon and returns the path Cargo reports.
