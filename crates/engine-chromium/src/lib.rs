@@ -12143,14 +12143,14 @@ mod tests {
         context.drive(&a, &down).await.unwrap();
         let tab = context.tab(&a).await.unwrap();
         let _shot = tab.capture.lock().await;
-        let began = Instant::now();
         for input in [
             DriveInput::Move { at, pressed: true },
             DriveInput::Up { at, count: 1 },
         ] {
-            context.drive(&a, &input).await.unwrap();
+            let sent = context.drive(&a, &input);
+            let sent = tokio::time::timeout(Duration::from_secs(5), sent).await;
+            sent.expect("no wait for the screenshot").unwrap();
         }
-        assert!(began.elapsed() < Duration::from_secs(5));
         assert_eq!(context.tab_info(&a).await.unwrap().title, "up");
     }
 
