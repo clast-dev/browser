@@ -1362,7 +1362,7 @@ async fn an_open_cut_off_by_its_client_leaves_no_firefox_tab() {
         assert!(closed.await.is_ok(), "still loads ({case})");
         let tabs = watcher.list_tabs().await.unwrap();
         let tabs: Vec<_> = tabs.into_iter().map(|t| t.tab).collect();
-        assert_eq!(tabs, [kept.clone()], "{case}");
+        assert_eq!(tabs, std::slice::from_ref(&kept), "{case}");
     }
     watcher.snapshot(&kept).await.unwrap();
 }

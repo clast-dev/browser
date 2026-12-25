@@ -342,7 +342,7 @@ impl Told {
 
 /// The tabs with a call that runs, each with the calls that wait for it: a
 /// tab's calls run in the order they came, one at a time, and no tab waits for
-/// another's.
+/// another's. Only a close goes before the calls that wait: they find no tab.
 #[derive(Default)]
 struct Lanes(HashMap<String, VecDeque<HostCall>>);
 
@@ -350,7 +350,10 @@ impl Lanes {
     /// Returns `call` if it can start now; otherwise it waits.
     fn arrived(&mut self, call: HostCall) -> Option<HostCall> {
         if let Some(waiting) = self.0.get_mut(&call.tab) {
-            waiting.push_back(call);
+            match call.call {
+                HostOp::CloseTab => waiting.push_front(call),
+                _ => waiting.push_back(call),
+            }
             return None;
         }
         self.0.insert(call.tab.clone(), VecDeque::new());
@@ -1159,6 +1162,16 @@ mod tests {
         assert_eq!(id(lanes.next("a")), Some(5));
         assert_eq!(id(lanes.next("a")), None);
         assert_eq!(id(lanes.arrived(call(6, "a"))), Some(6));
+
+        // The service sends one early when the open under way was cut off.
+        let close = HostCall {
+            call: HostOp::CloseTab,
+            ..call(8, "a")
+        };
+        assert_eq!(id(lanes.arrived(call(7, "a"))), None);
+        assert_eq!(id(lanes.arrived(close)), None);
+        assert_eq!(id(lanes.next("a")), Some(8));
+        assert_eq!(id(lanes.next("a")), Some(7));
     }
 
     #[tokio::test]

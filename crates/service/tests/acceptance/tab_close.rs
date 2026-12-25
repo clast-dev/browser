@@ -107,11 +107,13 @@ async fn an_open_cut_off_by_its_client_leaves_no_tab() {
             opened = agent.open_tab(Some(&url)) => panic!("loaded: {opened:?}"),
         }
         let _agent = cancels.then_some(agent);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !watcher.list_tabs().await.unwrap().is_empty() {
-            assert!(Instant::now() < deadline, "cancels: {cancels}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let gone = async {
+            while !watcher.list_tabs().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let gone = tokio::time::timeout(Duration::from_secs(10), gone).await;
+        assert!(gone.is_ok(), "the tab stays (cancels: {cancels})");
     }
 }
 
