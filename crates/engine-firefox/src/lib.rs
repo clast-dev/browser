@@ -134,9 +134,6 @@ struct Page {
     armed: Vec<String>,
     /// The browsing context that shows the text the person composes.
     composing: Option<String>,
-    /// The service has a composition to cancel at the hand back. For it only a
-    /// text or an empty composition ends one.
-    to_cancel: bool,
     /// Where the person's popup is open: its browsing context.
     popup_in: Option<String>,
     /// How many of the person's mouse inputs were sent.
@@ -1438,10 +1435,16 @@ impl Context for FirefoxContext {
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.person_in(tab, input)?;
+        self.drive_input(tab, input, false).await
+    }
+
+    async fn undo(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
         self.drive_input(tab, input, false).await
     }
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.person_in(tab, input)?;
         self.drive_input(tab, input, true).await
     }
 

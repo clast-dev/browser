@@ -535,6 +535,14 @@ impl Pointer {
 }
 
 impl FirefoxContext {
+    /// Notes the tab of the person's newest input. A density is their display's.
+    pub(crate) fn person_in(&self, tab: &TabId, input: &DriveInput) -> Result<()> {
+        if !matches!(input, DriveInput::Scale(_)) {
+            *lock(&self.mouse.person_in) = Some(self.context(tab)?);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn drive_input(
         &self,
         tab: &TabId,
@@ -543,42 +551,6 @@ impl FirefoxContext {
     ) -> Result<Driven> {
         use DriveInput as D;
         let context = &self.context(tab)?;
-        // What the service undoes at a hand back is not the person's: a button
-        // comes up outside the page, and what they composed there goes.
-        let undoes = match input {
-            D::Move { at, .. } | D::Up { at, .. } => at[0] < 0.0 || at[1] < 0.0,
-            D::Compose { text, .. } if text.is_empty() => {
-                self.page(context, |page| page.to_cancel)?
-            }
-            D::Scale(_) => true,
-            _ => false,
-        };
-        if !undoes {
-            *lock(&self.mouse.person_in) = Some(context.clone());
-        }
-        let driven = self.drive_page(tab, context, input, popups).await;
-        let to_cancel = match input {
-            D::Compose { text, .. } => Some(!text.is_empty()),
-            D::Text(_) => Some(false),
-            _ => None,
-        };
-        let applied = matches!(driven, Ok(_) | Err(EngineError::DialogOpened(_)));
-        if let (Some(to_cancel), true) = (to_cancel, applied)
-            && let Some(page) = lock(&self.tabs).0.get_mut(context)
-        {
-            page.to_cancel = to_cancel;
-        }
-        driven
-    }
-
-    async fn drive_page(
-        &self,
-        tab: &TabId,
-        context: &str,
-        input: &DriveInput,
-        popups: bool,
-    ) -> Result<Driven> {
-        use DriveInput as D;
         // As for a Chromium tab, input to a page that is being replaced is
         // dropped; a release still lets go of the button.
         let ends = matches!(input, D::Compose { text, .. } if text.is_empty());

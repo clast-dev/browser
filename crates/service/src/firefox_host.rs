@@ -409,8 +409,8 @@ struct Session {
     tabs: std::sync::Mutex<Tabs>,
     /// Woken when a call that closes a tab comes ([`Tabs::closing`]).
     closes: tokio::sync::Notify,
-    /// When a person last sent input. The popup it opened is announced by
-    /// the next poll, which must not hold up their next one.
+    /// When a person last sent input. The popup it opened is announced once
+    /// Firefox tells of it, which must not hold up their next one.
     driven: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
@@ -679,13 +679,18 @@ impl Session {
                 ctx.answer_dialog(&page, *accept, text.as_deref()).await?;
                 HostResult::Done
             }
-            HostOp::Drive { input, popups } => {
+            HostOp::Drive {
+                input,
+                popups,
+                undo,
+            } => {
                 *lock(&self.driven) = Some(tokio::time::Instant::now());
                 let input =
                     crate::drive_input(input).map_err(|e| EngineError::Engine(e.message))?;
-                let driven = match popups {
-                    true => ctx.drive_popups(&page, &input).await?,
-                    false => ctx.drive(&page, &input).await?,
+                let driven = match (undo, popups) {
+                    (true, _) => ctx.undo(&page, &input).await?,
+                    (_, true) => ctx.drive_popups(&page, &input).await?,
+                    (_, false) => ctx.drive(&page, &input).await?,
                 };
                 match driven {
                     Driven::Done => HostResult::Done,
