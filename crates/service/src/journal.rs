@@ -571,21 +571,7 @@ impl Session {
         hidden: &[String],
         scoped: bool,
     ) -> HiddenIn {
-        let (last, kept) = match lock(&self.snapshots).get(tab) {
-            Some(s) if scoped && s.revision == snap.revision => (s.hidden.clone(), s.hidden_bytes),
-            Some(s) => (s.hidden.clone(), 0),
-            None => (None, 0),
-        };
-        let bytes = |p: &String| p.len() + size_of::<String>();
-        let bytes: usize = hidden.iter().map(bytes).sum();
-        let (hidden, hidden_bytes) = match last {
-            Some(last) if *last == *hidden => (Some(last), kept.max(bytes)),
-            _ if bytes <= HIDDEN_BYTES && kept + bytes <= PAGE_HIDDEN_BYTES => {
-                (Some(hidden.into()), kept + bytes)
-            }
-            _ => (None, kept),
-        };
-        let refs = scope::refs(&snap.text)
+        let found: Vec<_> = scope::refs(&snap.text)
             .map(|found| {
                 let target = JournalTarget {
                     role: Some(found.role.to_owned()),
@@ -593,10 +579,28 @@ impl Session {
                     frame: found.frame.map(str::to_owned),
                     ..JournalTarget::default()
                 };
-                (found.reference.to_owned(), (target, hidden.clone()))
+                (found.reference.to_owned(), target)
             })
             .collect();
+        let bytes = |p: &String| p.len() + size_of::<String>();
+        let bytes: usize = hidden.iter().map(bytes).sum();
         let mut snapshots = lock(&self.snapshots);
+        let (last, kept) = match snapshots.get(tab) {
+            Some(s) if scoped && s.revision == snap.revision => (s.hidden.clone(), s.hidden_bytes),
+            Some(s) => (s.hidden.clone(), 0),
+            None => (None, 0),
+        };
+        let (hidden, hidden_bytes) = match last {
+            Some(last) if *last == *hidden => (Some(last), kept.max(bytes)),
+            _ if bytes <= HIDDEN_BYTES && kept + bytes <= PAGE_HIDDEN_BYTES => {
+                (Some(hidden.into()), kept + bytes)
+            }
+            _ => (None, kept),
+        };
+        let found = found.into_iter();
+        let refs = found
+            .map(|(r, target)| (r, (target, hidden.clone())))
+            .collect();
         if let Some(last) = snapshots.get_mut(tab) {
             if last.revision > snap.revision {
                 return hidden;
