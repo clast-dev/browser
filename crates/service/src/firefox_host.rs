@@ -462,10 +462,13 @@ impl Session {
         }
     }
 
-    /// A page loads and opens dialogs on its own, between calls.
+    /// A page loads and opens dialogs and popups on its own, between calls.
     async fn tell_changes(&self) -> clast_browser_sdk::Result<()> {
         loop {
             self.context.changed().await;
+            let events = self.events.lock().await;
+            self.announce_popups(&events).await?;
+            drop(events);
             self.publish_changes().await?;
         }
     }
