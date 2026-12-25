@@ -1109,6 +1109,14 @@ impl FirefoxContext {
         }
     }
 
+    /// Refuses a screenshot of the document `revision` once another replaced it.
+    fn still_shows(&self, context: &str, revision: u64) -> Result<()> {
+        if self.page(context, |p| p.revision)? != revision {
+            return Err(engine("page changed during screenshot; retry"));
+        }
+        Ok(())
+    }
+
     /// A picture of the document `revision`.
     async fn capture(&self, context: &str, revision: u64, area: &Area) -> Result<Screenshot> {
         let mut params = json!({ "context": context, "origin": "viewport" });
@@ -1142,9 +1150,7 @@ impl FirefoxContext {
         let png = base64::engine::general_purpose::STANDARD
             .decode(shot["data"].as_str().unwrap_or_default())
             .map_err(|e| engine(format!("invalid screenshot data: {e}")))?;
-        if self.page(context, |p| p.revision)? != revision {
-            return Err(engine("page changed during screenshot; retry"));
-        }
+        self.still_shows(context, revision)?;
         Ok(Screenshot {
             png,
             revision,
@@ -1618,6 +1624,7 @@ impl Context for FirefoxContext {
             // Firefox gives a capture up when a frame's process ends under it.
             // Had the page's own ended, this would be `PageCrashed`.
             Err(EngineError::Engine(m)) if m.contains("Unable to capture screenshot") => {
+                self.still_shows(&context, revision)?;
                 self.capture(&context, revision, area).await
             }
             shot => shot,
@@ -1831,14 +1838,14 @@ mod tests {
                     let method = "browsingContext.navigationCommitted";
                     record(&mut lock(&context.tabs), method, &params);
                 }
-                gets(&mut calls, "browsingContext.captureScreenshot").await;
             });
-            match navigates {
-                false => assert_eq!(shot.unwrap().revision, 1),
-                true => {
-                    let refused = shot.unwrap_err().to_string();
-                    assert!(refused.contains("page changed"), "{refused}");
-                }
+            if navigates {
+                let refused = shot.unwrap_err().to_string();
+                assert!(refused.contains("page changed"), "{refused}");
+                assert!(calls.try_recv().is_err(), "the next page is not asked");
+            } else {
+                assert_eq!(shot.unwrap().revision, 1);
+                gets(&mut calls, "browsingContext.captureScreenshot").await;
             }
         }
     }
