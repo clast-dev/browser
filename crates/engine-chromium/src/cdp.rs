@@ -351,6 +351,11 @@ pub struct Cdp {
 }
 
 impl Cdp {
+    /// Longest [`Cdp::call`] waits for a reply.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Reply {
         self.call_inner(session, method, params, None, self.timeout)
             .await
