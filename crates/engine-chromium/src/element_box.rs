@@ -57,12 +57,15 @@ const MEASURE: &str = "function (reveal, ...slotted) {
         if (!insisted.length || !kind) return;
         const style = read(n, 'style', kind);
         const bare = !Element.prototype.hasAttribute.call(n, 'style');
-        for (const [key, value] of insisted) {
+        const set = insisted.map(([key, value]) => {
             const name = key.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
             const was = [style.getPropertyValue(name), style.getPropertyPriority(name)];
-            revealed.styled.push({ n, style, bare, name, was });
-            style.setProperty(name, value, 'important');
-        }
+            return { name, value, was };
+        });
+        const styled = { n, style, bare, set, before: style.cssText };
+        revealed.styled.push(styled);
+        for (const { name, value } of set) style.setProperty(name, value, 'important');
+        styled.during = style.cssText;
     };
     const showInside = (root) => {
         const kind = root instanceof ShadowRoot ? DocumentFragment : Element;
@@ -84,11 +87,13 @@ const MEASURE: &str = "function (reveal, ...slotted) {
     // A point of the view as an offset from the corner inside `n`'s border, in
     // `n`'s own axes. Only the browser knows every way to turn a part; it
     // tells an event, of a type that no listener of the page waits for, and
-    // in a shadow root only while the event is on its way.
+    // in a shadow root only while the event is on its way. It leaves the zoom
+    // in.
     const inside = (n, clientX, clientY) => {
         const type = 'clast-measure';
         let at;
-        const listen = (event) => { at = [event.offsetX, event.offsetY]; };
+        const zoom = read(n, 'currentCSSZoom');
+        const listen = (event) => { at = [event.offsetX / zoom, event.offsetY / zoom]; };
         EventTarget.prototype.addEventListener.call(n, type, listen, { once: true });
         const event = new PointerEvent(type, { clientX, clientY });
         EventTarget.prototype.dispatchEvent.call(n, event);
@@ -130,14 +135,15 @@ const MEASURE: &str = "function (reveal, ...slotted) {
         changed: revealed.moved.length + revealed.shown.length > 0 });
 }";
 
-/// Run on a node in the isolated world: it and what is above it, up to the
-/// parent of `below`, without those whose slot a script can see.
-const ABOVE: &str = "function (below) {
+/// Run on a node in the isolated world: it and what is above it, for a slot
+/// only `within` its shadow root, without those whose slot a script can see.
+const ABOVE: &str = "function (within) {
     HELPERS;
     // Slots are assigned with the layout.
     Element.prototype.getBoundingClientRect.call(this);
+    const end = within ? this.getRootNode().host : null;
     const found = [];
-    for (let n = this; n && n !== below?.parentElement; n = up(n)) {
+    for (let n = this; n && n !== end; n = up(n)) {
         if (!n.assignedSlot) found.push(n);
     }
     return found;
@@ -147,8 +153,11 @@ const ABOVE: &str = "function (below) {
 /// part meanwhile, that stays.
 const PUT_BACK: &str =
     "for (const shown of globalThis.__clastRevealed?.shown ?? []) shown.cancel();
-for (const { n, style, bare, name, was } of globalThis.__clastRevealed?.styled ?? []) {
-    style.setProperty(name, ...was);
+for (const { n, style, bare, set, before, during } of globalThis.__clastRevealed?.styled ?? []) {
+    // As a whole, for `overflow: var(…)`: its two properties read as empty.
+    // One by one only where the page has changed another meanwhile.
+    if (style.cssText === during) style.cssText = before;
+    else for (const { name, was } of set) style.setProperty(name, ...was);
     // Chromium removes only an attribute it has written, which reading it does.
     if (bare && Element.prototype.getAttribute.call(n, 'style') === '') {
         Element.prototype.removeAttribute.call(n, 'style');
@@ -248,12 +257,12 @@ impl Shared {
         let argument = |id: &str| json!({ "objectId": id });
         let mut slots = Vec::new();
         // Above a slot, only up to its host: that one is listed already.
-        let mut from = vec![(object.id.clone(), Vec::new())];
-        while let Some((id, below)) = from.pop() {
+        let mut from = vec![(object.id.clone(), false)];
+        while let Some((id, within)) = from.pop() {
             let above = json!({
                 "objectId": id,
                 "functionDeclaration": script(ABOVE),
-                "arguments": below,
+                "arguments": [{ "value": within }],
                 "objectGroup": group,
             });
             let above = self.call(tab, "Runtime.callFunctionOn", above).await?;
@@ -276,8 +285,8 @@ impl Shared {
                 Some((argument(node), str_field(&slot["object"], "objectId").ok()?))
             };
             for (node, slot) in join_all(nodes.map(slot_of)).await.into_iter().flatten() {
-                slots.extend([node.clone(), argument(&slot)]);
-                from.push((slot, vec![node]));
+                slots.extend([node, argument(&slot)]);
+                from.push((slot, true));
             }
         }
         Ok(slots)

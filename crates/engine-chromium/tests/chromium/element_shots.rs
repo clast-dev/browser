@@ -38,7 +38,8 @@ const PAGE: &str = "data:text/html,<style>\
     <div role=button aria-label=bare tabindex=0 class='insist bare'>\
       <button tabindex=-1 style='left:0;top:0'></button></div>\
     <div style='position:absolute;left:400px;top:500px;width:300px;padding-top:100px'>\
-      <div role=button aria-label=unfiltered tabindex=0 class=unfiltered>\
+      <div role=button aria-label=unfiltered tabindex=0 class=unfiltered \
+        style='--shown:visible;overflow:var(--shown) !important'>\
         <button tabindex=-1 style='left:0;top:0'></button></div></div>\
     <widget-card role=button aria-label=shadow tabindex=0 \
       style='position:absolute;left:400px;top:200px;width:80px;height:60px'></widget-card>\
@@ -59,6 +60,8 @@ const PAGE: &str = "data:text/html,<style>\
     <div class=part style='left:1500px;top:4400px;width:95px;height:75px;border:9px solid;\
       border-left-width:30px;overflow:scroll;direction:rtl'><div>\
       <button aria-label=tight style='left:500px;top:1200px'></button></div></div>\
+    <div class=part style='left:900px;top:2350px;zoom:2'><div>\
+      <button aria-label=zoomed style='left:1000px;top:2400px;zoom:.5'></button></div></div>\
     <slot-card style='position:absolute;left:900px;top:4400px'>\
       <button aria-label=slotted style='left:500px;top:1200px'></button></slot-card>\
     <form role=button aria-label=form tabindex=0 style='position:absolute;left:600px;top:200px;\
@@ -184,6 +187,7 @@ async fn an_elements_screenshot_leaves_the_page_where_it_was_scrolled() {
         "flipped",
         "path",
         "tight",
+        "zoomed",
         "slotted",
     ];
     let (tab, areas) = scrolled(&context, names).await;
@@ -195,13 +199,21 @@ async fn an_elements_screenshot_leaves_the_page_where_it_was_scrolled() {
     }
     let bare = "document.querySelector('.bare').hasAttribute('style')";
     assert_eq!(eval(&context, &tab, bare).await, json!(false));
-    let unfiltered = "document.querySelector('.unfiltered').hasAttribute('style')";
-    assert_eq!(eval(&context, &tab, unfiltered).await, json!(false));
-    let style = "document.querySelector('.insist').getAttribute('style')";
-    let was = "position:absolute;top:800px;width:80px;height:60px;overflow-x:visible";
-    let style = eval(&context, &tab, style).await;
-    let style = style.as_str().unwrap().replace(' ', "");
-    assert_eq!(style.trim_end_matches(';'), was);
+    for (name, was) in [
+        (
+            "insist",
+            "position:absolute;top:800px;width:80px;height:60px;overflow-x:visible",
+        ),
+        (
+            "unfiltered",
+            "--shown:visible;overflow:var(--shown)!important",
+        ),
+    ] {
+        let style = format!("document.querySelector('.{name}').getAttribute('style')");
+        let style = eval(&context, &tab, &style).await;
+        let style = style.as_str().unwrap().replace(' ', "");
+        assert_eq!(style.trim_end_matches(';'), was);
+    }
 }
 
 /// The box around the turned part holds the box around the element, and yet
