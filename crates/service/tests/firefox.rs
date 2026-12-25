@@ -861,6 +861,33 @@ async fn a_crashed_firefox_tab_says_so_until_it_loads_a_page() {
     }
 }
 
+/// #890: Firefox loads some addresses in no tab. A crashed one names that reason
+/// too, and stays as it is.
+#[tokio::test]
+async fn a_crashed_firefox_tab_says_why_an_address_was_refused() {
+    let service = Service::start().await;
+    let (mut ws, base) = (service.firefox_workspace().await, fixtures().await);
+    let url = format!("{base}/counter.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    let healthy = ws.navigate(&tab, "about:config").await.unwrap_err();
+
+    crash_pages(&service);
+    let crashed = ws.snapshot(&tab).await.unwrap_err();
+    assert_eq!(crashed.code(), Some(ErrorCode::PageCrashed), "{crashed}");
+    let refused = ws.navigate(&tab, "about:config").await.unwrap_err();
+    let code = Some(ErrorCode::NavigationFailed);
+    assert_eq!(refused.code(), code, "{refused}");
+    assert_eq!(refused.to_string(), healthy.to_string());
+    assert!(refused.to_string().contains("not allowed"), "{refused}");
+    assert!(ws.tab_info(&tab).await.unwrap().crashed);
+
+    // Firefox refuses this one only as the page crashed.
+    let script = ws.navigate(&tab, "javascript:1").await.unwrap_err();
+    assert_eq!(script.code(), Some(ErrorCode::PageCrashed), "{script}");
+    ws.navigate(&tab, &url).await.unwrap();
+    assert!(!ws.tab_info(&tab).await.unwrap().crashed);
+}
+
 /// #878: a page that crashes at rest says so to its next call, and the page the
 /// tab loads then runs.
 #[tokio::test]
