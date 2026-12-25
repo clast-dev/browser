@@ -65,6 +65,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 mod activation;
 mod admission;
+mod anchors;
 mod app_requests;
 mod baselines;
 mod browser_app;
@@ -743,6 +744,8 @@ struct WorkspaceEntry<C> {
     evidence: std::sync::Mutex<workflow::Evidence>,
     /// Its notes in its current context.
     notes: std::sync::Mutex<notes::Notes>,
+    /// What its element anchors hide.
+    anchors: anchors::Kept,
     overlays: overlays::Overlays<C>,
     /// Its event stream, across browsers.
     events: Arc<Stream>,
@@ -3274,7 +3277,7 @@ impl Service {
             }
             audit.hide(
                 std::mem::take(&mut lock(&dispatched.passwords)),
-                std::mem::take(&mut lock(&dispatched.short)),
+                std::mem::take(&mut lock(&dispatched.reads)),
             );
             audit.hide_checks(&lock(&dispatched.revealed));
             if let Some(event) = audit.finish(&w.events.journal, &result, retained) {
@@ -4760,13 +4763,14 @@ impl Service {
             Ok(())
         };
         let tab = TabId(tab);
-        let snapshot = |snap: &clast_browser_engine::PageSnapshot, short: &[String]| {
+        let snapshot = |snap: &clast_browser_engine::PageSnapshot, hidden: &[String], found| {
             if self.journal.recording() {
-                entry.events.journal.snapshot(&client, snap, short, false);
-                let mut reads = lock(&dispatched.short);
+                let session = &entry.events.journal;
+                let hidden = session.snapshot(&client, snap, hidden, false);
+                let mut reads = lock(&dispatched.reads);
                 // More hide the event whole.
-                if reads.len() <= secrets::MAX_READS {
-                    reads.insert(short.into());
+                if found && reads.len() <= secrets::MAX_READS {
+                    reads.insert(hidden);
                 }
             }
         };
@@ -5144,11 +5148,11 @@ impl Service {
                     None => Vec::new(),
                 };
                 let root = root.as_deref();
-                let (snap, short) = if entry.show_revealed_passwords {
+                let (snap, hidden) = if entry.show_revealed_passwords {
                     let shown = ws.snapshot_with_revealed_passwords(&tab, root).await;
                     shown.map(|snap| (snap, Vec::new()))
                 } else {
-                    ws.snapshot_and_short(&tab, root).await
+                    ws.snapshot_and_hidden(&tab, root).await
                 }
                 .map_err(fail)?;
                 // Revealed values belong only in the explicit test reply.
@@ -5157,7 +5161,7 @@ impl Service {
                     entry
                         .events
                         .journal
-                        .snapshot(&client, &snap, &short, root.is_some());
+                        .snapshot(&client, &snap, &hidden, root.is_some());
                 }
                 let scoped = scope::apply(&snap.text, &scope);
                 let omitted = scoped.omitted;
@@ -5724,10 +5728,15 @@ impl Service {
                 let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
                 let (real, url) = shown.address(&info.url).await;
                 let hidden = url != real;
+                let page = secrets::page_id(&self.page_key, &real);
+                let dom = match shown.known().await {
+                    Some(known) => entry.anchors.hide(&known, &page, dom),
+                    None => dom,
+                };
                 let dom = self.untrusted(&url, dom);
                 let mut anchor = ElementAnchor::from_pick(url, dom);
                 if hidden {
-                    anchor = anchor.on_page(secrets::page_id(&self.page_key, &real));
+                    anchor = anchor.on_page(page);
                 }
                 Ok(Reply::Anchor { anchor })
             }
@@ -5746,7 +5755,13 @@ impl Service {
                         outcome: AnchorLookup::OtherPage { url },
                     });
                 }
-                let matched = ws.lookup_anchor(&tab, dom).await.map_err(fail)?;
+                let page = secrets::page_id(&self.page_key, &before.url);
+                let Some(dom) = entry.anchors.whole(&page, dom) else {
+                    return Ok(Reply::AnchorLookup {
+                        outcome: AnchorLookup::Missing,
+                    });
+                };
+                let matched = ws.lookup_anchor(&tab, &dom).await.map_err(fail)?;
                 let after = ws.tab_info(&tab).await.map_err(fail)?;
                 if after.revision != before.revision || !there(&after.url) {
                     return Err(fail(EngineError::StaleRevision(
@@ -6804,14 +6819,15 @@ impl Service {
         // A hung page must not hold the reply for two more call deadlines.
         let deadline = tokio::time::Instant::now() + CAPTURE_TIME;
         if caps.contains(&Capability::Snapshot)
-            && let read = tokio::time::timeout_at(deadline, ws.snapshot_and_short(tab, None))
-            && let Ok(Ok((snap, short))) = read.await
+            && let read = tokio::time::timeout_at(deadline, ws.snapshot_and_hidden(tab, None))
+            && let Ok(Ok((snap, hidden))) = read.await
             // Not kept without them: its address could show one.
             && let Ok(passwords) = ws.typed_passwords(tab).await
         {
             if self.journal.recording() {
                 let client = client_tab(tab.0.clone(), epoch);
-                entry.events.journal.snapshot(&client, &snap, &short, false);
+                let session = &entry.events.journal;
+                session.snapshot(&client, &snap, &hidden, false);
             }
             let mut url = snap.url;
             secrets::hide_address(&passwords, redactor.as_deref(), &mut url);
@@ -6825,13 +6841,12 @@ impl Service {
             });
             // Redacting a large snapshot takes a while: off the runtime's
             // threads and within the deadline, or the snapshot is not kept.
-            let over = |r: &Arc<secrets::Redactor>| r.over(&passwords, [&short[..]]);
-            let reply = match redactor.as_ref().and_then(over) {
+            let reply = match redactor.clone() {
                 None => Some(reply),
                 Some(r) => {
                     let redacting = tokio::task::spawn_blocking(move || {
                         let mut reply = reply;
-                        r.evidence(&mut reply);
+                        r.over([&hidden[..]]).unwrap_or(r).evidence(&mut reply);
                         reply
                     });
                     tokio::time::timeout_at(deadline, redacting)
@@ -7469,6 +7484,7 @@ impl Service {
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
             notes: std::sync::Mutex::default(),
+            anchors: anchors::Kept::default(),
             overlays: overlays::Overlays::default(),
             events,
             tabs,
@@ -10997,9 +11013,9 @@ pub(crate) struct Dispatch {
     frame: std::sync::Mutex<Option<String>>,
     /// What the password fields of the journaled change's tab held.
     passwords: std::sync::Mutex<Vec<String>>,
-    /// The short passwords the engine hid in the snapshots a journaled workflow
-    /// checked, once for each time it hid others.
-    short: std::sync::Mutex<BTreeSet<Arc<[String]>>>,
+    /// The passwords the engine hid in the snapshots where a journaled workflow
+    /// found what it looked for, once for each time it hid others.
+    reads: std::sync::Mutex<BTreeSet<journal::HiddenIn>>,
     /// The texts a workflow checked for that only a snapshot with revealed
     /// passwords shows.
     revealed: std::sync::Mutex<Vec<String>>,

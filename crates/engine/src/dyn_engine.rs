@@ -248,7 +248,7 @@ macro_rules! context_methods {
         tab: &$a TabId,
         root: Option<&$a str>
     ) -> Result<PageSnapshot>;
-    fn snapshot_and_short(
+    fn snapshot_and_hidden(
         tab: &$a TabId,
         root: Option<&$a str>
     ) -> Result<(PageSnapshot, Vec<String>)>;

@@ -3718,7 +3718,8 @@ pub enum AnchorLookup {
     Found { r#ref: String, revision: u64 },
     /// The saved or current document has several matches.
     Ambiguous,
-    /// The current document has no matching element.
+    /// The current document has no matching element, or the workspace no longer
+    /// knows the text the anchor hides.
     Missing,
     /// The tab is currently on this other URL. Fragments are ignored.
     OtherPage { url: String },

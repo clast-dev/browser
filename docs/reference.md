@@ -2827,10 +2827,15 @@ With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
 `client.anchors().picked`, feature `anchors`) saves an opaque anchor for a ref from the picker at
 the current revision. A ref without an anchor answers `unknown_ref`. The
 anchor includes the page URL and may contain untrusted page text. Keep it
-opaque when storing or passing it on. A password that the page copied reads
-`[secret]` in the URL. The anchor still finds its element until the service
-restarts; after that it answers `other_page`. The page text in an anchor is what finds the element, so it is not
-hidden.
+opaque when storing or passing it on. On Chromium, a password that the page
+copied reads `[secret]` in the URL and in the page text, by the rules for tab
+info. In the page text the start of one does too, from 4 characters on, as the
+text can be cut off. The anchor still finds its element, with these limits:
+
+- With a hidden URL, until the service restarts. Then it answers `other_page`.
+- With hidden page text, in the workspace that saved it, for the last 256 such
+  anchors, until the service restarts. Otherwise it answers `missing`, or
+  `other_page` when the URL does not match either.
 
 `lookup_anchor {tab, anchor}` (SDK `client.anchors().lookup`) returns one of
 four statuses.
@@ -2841,7 +2846,8 @@ four statuses.
 - `ambiguous` when several elements match now, or when several matched at
   pick time and one remains, or when the match has no text or identity
   attributes. DOM position cannot settle a tie.
-- `missing` when the current document has no match.
+- `missing` when the current document has no match, or the workspace no longer
+  knows the anchor's hidden text.
 - `other_page {url}` with the tab's current URL if it differs from the saved
   URL after ignoring fragments.
 
@@ -3465,7 +3471,7 @@ name, look in the snapshot, so they do not find such a value; `url` conditions
 use the tab's real address. Tab info, tab lists, workflow reports and the notice
 that a tab was loaded again, also as an event, hide the same values in URLs and
 titles, and so do dialogs, the summary of a performance trace, the addresses
-in notes and element anchors, and the errors of calls on the tab and of workflow
+in notes, element anchors, and the errors of calls on the tab and of workflow
 steps. An error of a tab that closed meanwhile keeps its code, and its message says
 only that the tab closed. The person's app reads its notes with the real
 address, and so does an app that shows and drives tabs for them. A tab that a

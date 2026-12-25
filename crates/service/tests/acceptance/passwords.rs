@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    AnchorLookup, Client, Condition, ErrorCode, Event, FailedStep, NetworkFilter, Notice,
-    SecretValue, SnapshotScope, Step, Tab, Target, WorkflowStep, WorkspaceEngine, WorkspaceOptions,
+    AnchorLookup, Client, Condition, ElementAnchor, ErrorCode, Event, FailedStep, NetworkFilter,
+    Notice, SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Text, WorkflowStep,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -30,8 +31,11 @@ const PASSWORD: &str = "Hunter22";
 /// another value after its first visit. `/telling` says the value in dialogs
 /// and opens it in other tabs, and `/working?q=` is busy when told to.
 /// `/held?q=` answers its first visit whole, later ones and any with `&now`
-/// never to the end. `/short` has
-/// two short values in fields, and a key that holds both.
+/// never to the end. `/typing` changes its field for 3 seconds before it says
+/// so. `/short` has
+/// two short values in fields, and a key that holds both. `/labelled` adds a
+/// button with the value in its label, its section's label and its text, which
+/// an anchor cuts off inside the value.
 async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -58,6 +62,11 @@ async fn serve() -> u16 {
                          <button onclick=\"c.remove(); d.type = 'text'; this.textContent = 'Gone'\">Drop</button>\
                          <p>Key my-ab-data-key</p>"
                         .to_owned(),
+                    "/typing" => "<title>Login</title><label>Code <input id=d type=password></label><p id=o></p>\
+                         <script>let n = 0; setInterval(() => { d.value = 'typed-' + n++;\
+                         d.dispatchEvent(new Event('input'));\
+                         if (n === 60) o.textContent = 'Ready'; }, 50)</script>"
+                        .to_owned(),
                     "/framed" => "<title>Outer</title><p id=o></p>\
                          <iframe title=Login src=/frame></iframe>\
                          <script>onmessage = (e) => o.textContent = 'Heard ' + e.data;</script>"
@@ -72,6 +81,12 @@ async fn serve() -> u16 {
                     "/untitled" => "<button>Go on</button><a id=a>Self</a>\
                          <script>a.href = location.href; console.log('at ' + location.href);\
                          fetch('/next')</script>"
+                        .to_owned(),
+                    "/labelled" => "<title>Login</title>\
+                         <label>Code <input id=c type=password></label>\
+                         <button onclick=\"const v = c.value; o.insertAdjacentHTML('beforeend',\
+                         `<section aria-label='For ${v}'><button aria-label='Copy ${v}'>\
+                         ${'x'.repeat(58)} ${v}</button></section>`)\">Show</button><div id=o></div>"
                         .to_owned(),
                     "/telling" => format!(
                         "<title>Login</title>\
@@ -526,6 +541,23 @@ async fn an_extract_hides_a_secret_whole_when_some_short_passwords_are_in_a_fiel
 /// The text an agent saw holds what the engine left of a secret.
 #[tokio::test]
 async fn the_journal_hides_a_secret_whole_in_a_check_beside_a_short_password() {
+    checks_what_is_left_of_a_secret(None).await;
+}
+
+/// The engine hides the longer one from then on, which leaves other parts of
+/// the secret.
+#[tokio::test]
+async fn the_journal_hides_a_secret_whole_in_a_check_before_a_longer_password() {
+    let field = Target::Selector("#d".into());
+    let text = Text::Plain("ab-d".into());
+    let fill = Step::Fill {
+        target: field,
+        text,
+    };
+    checks_what_is_left_of_a_secret(Some(fill)).await;
+}
+
+async fn checks_what_is_left_of_a_secret(then: Option<Step>) {
     let (service, port) = (journaling_service().await, serve().await);
     let (mut owner, mut agent, session) = journaling(&service).await;
     let page = format!("http://a.localhost:{port}/short");
@@ -533,23 +565,50 @@ async fn the_journal_hides_a_secret_whole_in_a_check_beside_a_short_password() {
     press(&mut agent, &tab, "Drop").await.unwrap();
     shows(&mut agent, &tab, "Gone").await;
     let that = Condition::Text("Key my-[secret]-data-key".into());
-    let steps = [Step::Assert { that }];
-    let secrets = [("s".into(), SecretValue("my-ab-data-key".into()))].into();
-    let report = agent.automation();
-    let report = report.workflow_with_secrets(&tab, steps, secrets).await;
-    assert_eq!(report.unwrap().failed, None);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let event = loop {
-        assert!(Instant::now() < deadline, "the journal never caught up");
-        let shown = owner.automation().journal_show(&session, None).await;
-        let mut events = shown.unwrap().0.into_iter();
-        if let Some(event) = events.find(|e| e.op == "workflow") {
-            break format!("{event:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let steps = [Step::Assert { that }].into_iter().chain(then);
+    let event = journaled(&mut owner, &mut agent, &session, &tab, steps).await;
     assert!(event.contains("[secret]"), "{event}");
     assert!(!event.contains("-key"), "{event}");
+}
+
+/// Each of its reads hides another password, and only the last has the text.
+#[tokio::test]
+async fn the_journal_keeps_the_text_of_a_wait_while_a_password_changes() {
+    let (service, port) = (journaling_service().await, serve().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let page = format!("http://a.localhost:{port}/typing");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let wait = Step::Wait {
+        until: Condition::Text("Ready".into()),
+        timeout_ms: Some(30_000),
+    };
+    let event = journaled(&mut owner, &mut agent, &session, &tab, [wait]).await;
+    assert!(event.contains("Ready"), "{event}");
+}
+
+/// The journal's event of a workflow with these steps and the secret
+/// `my-ab-data-key`.
+async fn journaled(
+    owner: &mut Client,
+    agent: &mut Client,
+    session: &str,
+    tab: &Tab,
+    steps: impl IntoIterator<Item = Step>,
+) -> String {
+    let secrets = [("s".into(), SecretValue("my-ab-data-key".into()))].into();
+    let report = agent.automation();
+    let report = report.workflow_with_secrets(tab, steps, secrets).await;
+    assert_eq!(report.unwrap().failed, None);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "the journal never caught up");
+        let shown = owner.automation().journal_show(session, None).await;
+        let mut events = shown.unwrap().0.into_iter();
+        if let Some(event) = events.find(|e| e.op == "workflow") {
+            return format!("{event:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A reload that runs into its timeout names no address, a navigation does.
@@ -1214,8 +1273,61 @@ async fn notes_and_anchors_hide_a_password_in_addresses_and_still_find_their_ele
     assert!(!kept.to_lowercase().contains("hunter22"), "{kept}");
 }
 
+/// Fills the field of `/labelled`, and picks the button this adds. Answers its
+/// ref, and its anchor as JSON.
+async fn labelled(
+    agent: &mut Client,
+    events: &mut Subscription,
+    tab: &Tab,
+    password: &str,
+) -> (String, ElementAnchor, String) {
+    let text = agent.snapshot(tab).await.unwrap().content.text;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(tab, &field, password).await.unwrap();
+    press(agent, tab, "Show").await.unwrap();
+    let text = agent.snapshot(tab).await.unwrap().content.text;
+    let added = text.rfind("button \"Copy ").unwrap();
+    agent.pick_start(tab).await.unwrap();
+    let button = ref_of(&text[added..], "button \"Copy ");
+    agent.click(tab, &button).await.unwrap();
+    let Event::Picked { r#ref, .. } = pick_result(events, &tab.0).await else {
+        panic!("the click did not pick");
+    };
+    let anchor = agent.anchors().picked(tab, &r#ref).await.unwrap();
+    let saved = serde_json::to_string(&anchor).unwrap();
+    (r#ref, anchor, saved)
+}
+
+/// Both read the same once their passwords are hidden, and are told apart.
 #[tokio::test]
-async fn a_session_that_shows_revealed_passwords_shows_them_in_dialogs_and_notes() {
+async fn an_anchor_hides_a_password_in_the_text_that_finds_its_element() {
+    let (service, port) = (Service::start().await, serve().await);
+    let (mut agent, mut events) = service.subscribed().await;
+    let agent = &mut agent;
+    let page = format!("http://a.localhost:{port}/labelled");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let first = labelled(agent, &mut events, &tab, PASSWORD).await;
+    let second = labelled(agent, &mut events, &tab, "Other333").await;
+    for (_, _, saved) in [&first, &second] {
+        for part in ["For [secret]", "Copy [secret]", "x [secret]"] {
+            assert!(saved.contains(part), "{part}: {saved}");
+        }
+        assert!(
+            !saved.contains("Hunt") && !saved.contains("Othe"),
+            "{saved}"
+        );
+    }
+    for (r#ref, anchor, _) in [&first, &second] {
+        let found = agent.anchors().lookup(&tab, anchor).await.unwrap();
+        assert!(
+            matches!(&found, AnchorLookup::Found { r#ref: there, .. } if there == r#ref),
+            "{found:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_shows_revealed_passwords_shows_them_in_dialogs_notes_and_anchors() {
     let (service, port) = (Service::start().await, serve().await);
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
@@ -1240,6 +1352,15 @@ async fn a_session_that_shows_revealed_passwords_shows_them_in_dialogs_and_notes
         .await
         .unwrap();
     assert!(note.url.contains("?q=Hunter22"), "{note:?}");
+
+    let page = format!("http://a.localhost:{port}/labelled");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let client = Client::connect(&service.socket, &grant.token).await;
+    let mut events = client.unwrap().subscribe().await.unwrap();
+    let (_, anchor, saved) = labelled(agent, &mut events, &tab, PASSWORD).await;
+    assert!(saved.contains("Copy Hunter22"), "{saved}");
+    let found = agent.anchors().lookup(&tab, &anchor).await.unwrap();
+    assert!(matches!(found, AnchorLookup::Found { .. }), "{found:?}");
 }
 
 /// Of the page's site, which takes over the window of the tab's empty first
