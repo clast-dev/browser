@@ -266,9 +266,10 @@ per command, and errors go to standard error.
   `CLAST_BROWSER_STATE_DIR` and `CLAST_BROWSER_SOCKET`, and starts it as they
   do ([Starting the service](#starting-the-service)).
 - A `hello` with an empty token gets the owner token here, so the other end
-  acts as the owner and the token stays on this machine. Anyone who can run
-  the command as this user can read that token's file anyway. Any other first
-  message passes unchanged.
+  acts as the owner and the token stays on this machine. Any other first
+  message passes unchanged. A login that can run commands as this user can
+  read that token's file anyway. An SSH key limited to this one command still
+  makes its holder the owner of the service, with every session in it.
 - It ends when either side ends. The service then gives a tab the person
   drove back to its agent.
 - A network can fail without closing anything. With `--silence-limit`,

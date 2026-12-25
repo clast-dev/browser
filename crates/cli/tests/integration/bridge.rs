@@ -148,7 +148,7 @@ async fn a_person_elsewhere_lists_watches_drives_and_hands_back_by_leaving() {
 /// A network that fails without a word closes no connection.
 #[tokio::test]
 async fn a_person_who_falls_silent_for_too_long_loses_the_tab() {
-    let mut r = remote_with(&["--silence-limit", "2"]).await;
+    let mut r = remote_with(&["--silence-limit", "3"]).await;
     let mut driver = r.laptop.driver().await.unwrap();
     let (session, tab) = (r.session.clone(), r.tab.clone());
     let click = async |driver: &mut Client| {
@@ -156,7 +156,7 @@ async fn a_person_who_falls_silent_for_too_long_loses_the_tab() {
         browser.drive(&session, &tab, CLICK).await
     };
     // Longer than the limit in all, but never silent for that long.
-    for _ in 0..6 {
+    for _ in 0..8 {
         click(&mut driver).await.unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -184,12 +184,18 @@ async fn the_newer_protocol_with_its_binary_images_passes_too() {
     let r = remote().await;
     let person = Client::connect_negotiated(&r.laptop.socket, "").await;
     let person = person.unwrap();
-    let calls = person.multiplex().expect("protocol 4").clone();
+    let mut person = person;
+    assert!(person.multiplex().is_some(), "protocol 4");
+    let sessions = person.browser().list_sessions().await.unwrap();
+    assert_eq!(sessions[0].id, r.session);
+    let browser = person.browser();
+    browser.drive(&r.session, &r.tab, CLICK).await.unwrap();
+    let browser = person.browser();
+    browser.drive_end(&r.session, &r.tab).await.unwrap();
     let watch = clast_browser_sdk::Watch::open(person, &r.session, &r.tab).await;
     let mut watch = watch.unwrap();
     let frame = timeout(SOON, watch.next()).await.unwrap().unwrap().unwrap();
-    assert!(!frame.image.is_empty());
-    calls.session_capabilities(&r.session).await.unwrap();
+    assert_eq!(frame.image, clast_browser_engine_fake::FAKE_PNG);
 }
 
 /// Its input stays open here, as `ssh` leaves it: the command must end
@@ -233,7 +239,10 @@ async fn the_owner_token_is_never_printed() {
         .unwrap();
     assert!(said.contains("\"owner\""), "{said}");
     drop(input);
-    output.read_to_string(&mut said).await.unwrap();
+    timeout(SOON, output.read_to_string(&mut said))
+        .await
+        .unwrap()
+        .unwrap();
     let out = timeout(SOON, child.wait_with_output()).await.unwrap();
     let out = out.unwrap();
     assert!(out.status.success(), "{out:?}");
