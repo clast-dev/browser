@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use clast_browser_engine::certificate_hosts::CertificateHostChange;
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
-use clast_browser_engine::geometry::Frame;
+use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::hidden::Hidden;
 use clast_browser_engine::request_rules::{RuleChange, Rules};
 use clast_browser_engine::test_setup::SetupChange;
@@ -190,13 +190,13 @@ const RETURN_TIMEOUT: Duration = Duration::from_secs(3600);
 /// rendered: text slotted into a button's shadow root is part of the button
 /// though `contains` says otherwise (#920).
 const HIT_CHECK: &str = "function (x, y) {
+    HELPERS;
     if (!this.isConnected) return 'detached';
     globalThis.__clastPasswordFields.mark(this);
-    const root = this.getRootNode();
+    const root = rootOf(this);
     const hit = (root.elementFromPoint ? root : document).elementFromPoint(x, y);
-    for (let up = hit; up; up = up.assignedSlot
-        ?? (up.parentNode instanceof ShadowRoot ? up.parentNode.host : up.parentNode)) {
-        if (up === this) return 'ok';
+    for (let n = hit; n; n = up(n)) {
+        if (n === this) return 'ok';
     }
     return 'covered';
 }";
@@ -4475,6 +4475,12 @@ impl Shared {
             .map(drop)
     }
 
+    /// What [`HIT_CHECK`] says of `object` and a point in its document.
+    async fn hit_check(&self, tab: &Tab, object: &Object, [x, y]: [f64; 2]) -> Result<String> {
+        let at = json!([{ "value": x }, { "value": y }]);
+        self.on_isolated(tab, object, &script(HIT_CHECK), at).await
+    }
+
     /// Checks the element (see [`HIT_CHECK`]), then presses and releases at
     /// (x, y).
     async fn checked_click(
@@ -4487,14 +4493,7 @@ impl Shared {
     ) -> Result<()> {
         let group = "clast-click";
         let object = self.isolated_element(tab, r, element, group).await?;
-        let checked = self
-            .on_isolated(
-                tab,
-                &object,
-                HIT_CHECK,
-                json!([{ "value": x }, { "value": y }]),
-            )
-            .await;
+        let checked = self.hit_check(tab, &object, [x, y]).await;
         self.release(tab, element, group).await;
         verdict(r, &checked?, "ok")?;
         self.element(tab, r).await?;

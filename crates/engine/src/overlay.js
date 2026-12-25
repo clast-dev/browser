@@ -2,8 +2,17 @@
 // eslint-disable-next-line @typescript-eslint/no-unused-expressions
 (function (layer, items, ...nodes) {
 	const placement = { drawn: [], hidden: [], missing: [] };
+	// Through the prototypes: a form answers `form.parentElement` with its
+	// control of that name, and a walk up would go round in it for ever.
+	const getter = (proto, name) => {
+		const { get } = Object.getOwnPropertyDescriptor(proto, name);
+		return (node) => get.call(node);
+	};
+	const slotOf = getter(Element.prototype, 'assignedSlot');
+	const parentElementOf = getter(Node.prototype, 'parentElement');
+	const rootOf = (node) => Node.prototype.getRootNode.call(node);
 	const parentOf = (element) =>
-		element.assignedSlot ?? element.parentElement ?? element.getRootNode().host;
+		slotOf(element) ?? parentElementOf(element) ?? rootOf(element).host;
 	const topLayer = [':modal', ':popover-open', ':fullscreen'].filter((selector) =>
 		CSS.supports(`selector(${selector})`)
 	);
@@ -85,7 +94,7 @@
 				for (const { node } of marks) {
 					if (!node.isConnected) continue;
 					for (let element = node; element; element = parentOf(element)) {
-						const tree = element.getRootNode();
+						const tree = rootOf(element);
 						if (tree instanceof ShadowRoot) roots.add(tree);
 						// Element scroll does not cross a shadow boundary.
 						if (element !== node) ancestors.add(element);
