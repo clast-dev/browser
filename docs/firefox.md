@@ -96,6 +96,10 @@ person's [watch and takeover](#a-person-at-the-tab) and
   the live view takes too, does not hold up the calls after it: it waits for
   every frame, and a frame of another site can be busy while the page around it
   takes input.
+- Each tab, a popup too, is the only one of its own Firefox window, because
+  Firefox sends the mouse to the tab in front of a window. So a page is always
+  `visible`, also behind other tabs: its timers and animations keep running, and
+  use the processor.
 - A popup a page opens (`window.open`, a `_blank` link) is a tab of the
   context it came from: it is listed after its opener, usable by later calls,
   and freed when closed or with the context. Through a workspace the host
@@ -108,8 +112,9 @@ person's [watch and takeover](#a-person-at-the-tab) and
   An agent's click or key press counts, and so does a person's pointer or key
   input at the tab, from the pointer press on. An agent's click gives the page
   the user activation a person's click does, once the element is found. Every
-  popup is a tab, one that asks for a size too, and opens behind its opener,
-  which keeps the focus. Firefox refuses the others without telling the
+  popup is a tab, one that asks for a size too. It takes the focus for a moment,
+  until the engine gave its window the size of the others and the focus back to
+  the tab that had it. Firefox refuses the others without telling the
   service, so it sends no `popup_refused` event. The profile hides the bar
   Firefox would show for a refused one, which would resize the page.
 - A pin past its update window warns: eight weeks, counted from the release
@@ -130,7 +135,9 @@ trusted, and they reach a frame of another site too. Menus and color pickers
 are closed in the page, in its frames as well, and shown by the window. A press
 waits for a page or frame that is busy, and is refused after 20 seconds: sent
 earlier, it could open Firefox's own menu, which nobody sees and which takes
-every later press. Going back loads the page again: Firefox reports no
+every later press. When a page begins to hang just as a move is sent to it, and
+the person goes on to press a button in another tab, that one move can land
+there. Going back loads the page again: Firefox reports no
 navigation for a page it restores from its back/forward cache, so the engine
 turns that cache off.
 

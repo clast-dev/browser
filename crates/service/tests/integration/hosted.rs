@@ -4915,71 +4915,21 @@ fn click() -> DriveInput {
     }
 }
 
-/// Tabs of one hosted workspace take turns: its host sends the mouse to the
-/// tab in front. Presses that wait for a page that hangs land in their order,
-/// also one back on the first tab.
+/// A press in a hosted tab lands while the page of the tab before it hangs.
 #[tokio::test]
-async fn presses_on_hosted_tabs_land_in_turn() {
+async fn a_hanging_hosted_tab_keeps_no_press_from_the_next_one() {
     let env = start().await;
     let mut driven = Driven::start(&env).await;
     let (a, b) = (driven.a.clone(), driven.b.clone());
-    let mut waiting = vec![driven.drive(&env, &a, click()).await];
-    let mut next = driven.input().await;
-    for tab in [&b, &a] {
-        waiting.push(driven.drive(&env, tab, click()).await);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(driven.inputs.try_recv().is_err(), "the page still hangs");
-
-    let mut landed = vec![next.0];
-    while landed.len() < 3 {
-        driven.answer(next.1).await;
-        next = driven.input().await;
-        landed.push(next.0);
-    }
-    driven.answer(next.1).await;
-    for press in waiting {
-        press.await.unwrap().1.unwrap();
-    }
-    assert_eq!(landed, [a.0.clone(), b.0, a.0]);
-}
-
-/// A press that waits until the tab before it is cleaned up ends when the
-/// person takes a third tab meanwhile.
-#[tokio::test]
-async fn a_press_that_waited_for_a_cleanup_takes_no_tab_from_a_newer_one() {
-    let env = start().await;
-    let (mut driven, mut elsewhere) = (Driven::start(&env).await, Driven::start(&env).await);
-    let (a, b, c) = (driven.a.clone(), driven.b.clone(), elsewhere.a.clone());
-    let down = DriveInput::Down {
-        x: 1.0,
-        y: 1.0,
-        count: 1,
-    };
-    let pressed = driven.drive(&env, &a, down).await;
-    let press = driven.input().await;
-    driven.answer(press.1).await;
-    let (_first, done) = pressed.await.unwrap();
-    done.unwrap();
-
-    let waiting = driven.drive(&env, &b, click()).await;
-    // The first tab's button is let go in two steps, and its page hangs.
-    let mut cleanup = driven.input().await;
-    assert_eq!(cleanup.0, a.0);
-    let newest = elsewhere.drive(&env, &c, click()).await;
-    let landed = elsewhere.input().await;
-    elsewhere.answer(landed.1).await;
-    let (_third, done) = newest.await.unwrap();
-    done.unwrap();
-
-    driven.answer(cleanup.1).await;
-    cleanup = driven.input().await;
-    assert_eq!(cleanup.0, a.0);
-    driven.answer(cleanup.1).await;
-    let (_second, ended) = waiting.await.unwrap();
-    assert_eq!(ended.unwrap_err().code(), Some(ErrorCode::Interrupted));
-    assert!(
-        driven.inputs.try_recv().is_err(),
-        "no press on the second tab"
-    );
+    let hanging = driven.drive(&env, &a, click()).await;
+    let first = driven.input().await;
+    assert_eq!(first.0, a.0);
+    let next = driven.drive(&env, &b, click()).await;
+    let second = driven.input().await;
+    assert_eq!(second.0, b.0);
+    driven.answer(second.1).await;
+    next.await.unwrap().1.unwrap();
+    assert!(!hanging.is_finished(), "the first page still hangs");
+    driven.answer(first.1).await;
+    hanging.await.unwrap().1.unwrap();
 }

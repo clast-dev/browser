@@ -221,6 +221,88 @@ async fn hanging_up_hands_back_the_hanging_tab_and_the_one_after_it() {
     assert_eq!(back, [env.tab.0.clone(), other.0.clone()]);
 }
 
+/// The person gives up on the press that hangs, and their window closes while
+/// the button in its page is still coming up.
+#[tokio::test]
+async fn a_hang_up_during_the_cleanup_of_an_earlier_tab_is_reported() {
+    let (env, other) = start_hanging().await;
+    let mut events = env.events().await;
+    {
+        let client = connect(&env).await;
+        {
+            let mut hanging = pin!(drive(&client, &env, &env.tab, down(1.0, 2.0)));
+            tokio::select! {
+                () = &mut hanging => panic!("the page hangs"),
+                event = lease_event(&mut events) => assert_eq!(event, taken(&env.tab)),
+            }
+            take_at_once(&client, &env, &other).await;
+            assert_eq!(lease_event(&mut events).await, taken(&other));
+        }
+        // The cleanup is on its way, and waits for the page.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let back = |tab: &Tab| Event::HandedBack {
+        tab: tab.0.clone(),
+        disconnected: true,
+    };
+    assert_eq!(lease_event(&mut events).await, back(&other));
+    awake(&env);
+    assert_eq!(lease_event(&mut events).await, back(&env.tab));
+}
+
+/// A click back in the first tab waits for its cleanup, and does not land once
+/// the person went on to a third tab.
+#[tokio::test]
+async fn a_click_that_waits_for_a_cleanup_takes_no_tab_from_a_newer_one() {
+    let (env, other) = start_hanging().await;
+    let newest = second_tab(&env).await;
+    let (first, second, third) = tokio::join!(connect(&env), connect(&env), connect(&env));
+    let mut hanging = pin!(drive(&first, &env, &env.tab, click(1.0, 2.0)));
+    still_waits(&mut hanging).await;
+    take_at_once(&second, &env, &other).await;
+    let mut waiting = pin!(third.request(drive_op(&env, &env.tab, click(5.0, 6.0))));
+    still_waits(&mut waiting).await;
+    take_at_once(&second, &env, &newest).await;
+
+    awake(&env);
+    hanging.await;
+    let ended = waiting.await.unwrap().result.unwrap_err();
+    assert_eq!(ended.code(), Some(ErrorCode::Interrupted));
+    assert!(drives(&env, &second, &newest).await);
+    assert_eq!(env.lines("drive_click t1"), ["drive_click t1 1,2 1"]);
+}
+
+/// The late cleanup of the first tab lets go of no button in the next one.
+#[tokio::test]
+async fn a_button_down_in_the_next_tab_stays_down_through_a_late_hand_back() {
+    let (env, other) = start_hanging().await;
+    let client = connect(&env).await;
+    let mut events = env.events().await;
+    let mut hanging = pin!(drive(&client, &env, &env.tab, down(1.0, 2.0)));
+    tokio::select! {
+        () = &mut hanging => panic!("the page hangs"),
+        event = lease_event(&mut events) => assert_eq!(event, taken(&env.tab)),
+    }
+    drive(&client, &env, &other, down(3.0, 4.0)).await;
+    assert_eq!(lease_event(&mut events).await, taken(&other));
+    awake(&env);
+    hanging.await;
+    assert_eq!(lease_event(&mut events).await, handed_back(&env.tab));
+    assert_eq!(env.lines("drive_up"), ["drive_up t1 -1,-1 0"]);
+
+    let up = DriveInput::Up {
+        x: 5.0,
+        y: 6.0,
+        count: 1,
+    };
+    drive(&client, &env, &other, up).await;
+    let released = [
+        "drive_up t1 -1,-1 0".into(),
+        format!("drive_up {} 5,6 1", other.0),
+    ];
+    assert_eq!(env.lines("drive_up"), released);
+}
+
 /// An app's hang-up hands back all its tabs at once: one whose page still
 /// hangs waits for its own cleanup.
 #[tokio::test]

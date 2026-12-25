@@ -884,6 +884,226 @@ async fn lets_go_quietly(context: &FirefoxContext, shop: &str) {
     until(context, &tab, "\"1\"").await;
 }
 
+/// A page whose title lists the mouse events it got.
+fn mouse_page() -> String {
+    let page = "/tests/mouse-events.html";
+    format!("file://{}{page}", env!("CARGO_MANIFEST_DIR"))
+}
+
+async fn titles<const N: usize>(context: &FirefoxContext, tabs: [&TabId; N], wanted: [&str; N]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut shown = Vec::new();
+        for tab in tabs {
+            shown.push(context.tab_info(tab).await.unwrap().title);
+        }
+        if shown == wanted {
+            return;
+        }
+        let late = std::time::Instant::now() > deadline;
+        assert!(!late, "{shown:?}, not {wanted:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+const AT: [f64; 2] = [50.0, 50.0];
+
+/// #832: Firefox sends the mouse to the tab in front, and to the one a button
+/// is down in.
+#[tokio::test]
+async fn a_hover_and_a_wheel_reach_the_tab_behind_another() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = mouse_page();
+    let behind = context.open_tab(Some(&page)).await.unwrap();
+    let front = context.open_tab(Some(&page)).await.unwrap();
+    let hover = |at| DriveInput::Move { at, pressed: false };
+    send(&context, &behind, DriveInput::Text("a".into())).await;
+    send(&context, &behind, hover(AT)).await;
+    send(&context, &behind, DriveInput::Wheel(AT, [0.0, 40.0])).await;
+    titles(&context, [&behind, &front], ["mousemove wheel", "none"]).await;
+
+    send(&context, &behind, DriveInput::Down { at: AT, count: 1 }).await;
+    send(&context, &front, hover([60.0, 60.0])).await;
+    let up = DriveInput::Up {
+        at: [70.0, 70.0],
+        count: 1,
+    };
+    send(&context, &behind, up).await;
+    let all = "mousemove wheel mousedown mousemove mouseup click";
+    titles(&context, [&behind, &front], [all, "mousemove"]).await;
+}
+
+/// The popup that the page of `opener` opens with a key.
+async fn popup_of(context: &FirefoxContext, opener: &TabId) -> TabId {
+    send(context, opener, DriveInput::Key("b".parse().unwrap())).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let tabs = context.list_tabs().await.unwrap();
+        let mut popups = tabs.into_iter().filter(|(id, _)| id != opener);
+        if let Some((id, _)) = popups.find(|(_, info)| info.title == "none") {
+            return id;
+        }
+        assert!(std::time::Instant::now() < deadline, "no popup");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+const CLICK: DriveInput = DriveInput::Click { at: AT, count: 1 };
+const CLICKED: &str = "mousemove mousedown mouseup click";
+
+/// The rest of a click the opener has not taken yet does not land in the popup.
+#[tokio::test]
+async fn a_popup_and_its_opener_get_their_own_mouse_events() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let busy = format!("{}?busy=1", mouse_page());
+    let opener = context.open_tab(Some(&busy)).await.unwrap();
+    let popup = popup_of(&context, &opener).await;
+    let first = send(&context, &opener, CLICK);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        send(&context, &popup, CLICK).await
+    };
+    tokio::join!(first, second);
+    titles(&context, [&opener, &popup], [CLICKED, CLICKED]).await;
+    let hover = DriveInput::Move {
+        at: [60.0, 60.0],
+        pressed: false,
+    };
+    send(&context, &opener, hover).await;
+    let hovered = &format!("{CLICKED} mousemove");
+    titles(&context, [&opener, &popup], [hovered, CLICKED]).await;
+}
+
+/// A popup that asks for a small window is a tab like any other, and the next
+/// Enter presses the button that opened it.
+#[tokio::test]
+async fn a_popup_has_full_size_and_leaves_the_focus_to_its_opener() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='n++; w ??= open(``, ``, `width=200,height=150`)'>\
+        Open</button><script>let n = 0, w = null;\
+        setInterval(() => document.title = `${n} ${document.hasFocus()} ${w?.innerWidth}`)</script>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    context.click(&opener, &button).await.unwrap();
+    let enter = "Enter".parse().unwrap();
+    context.press(&opener, Some(&button), &enter).await.unwrap();
+    titles(&context, [&opener], ["2 true 1366"]).await;
+}
+
+/// A popup that an agent's click opens leaves the focus where it was: in the
+/// tab a person types in.
+#[tokio::test]
+async fn a_popup_takes_no_focus_from_a_third_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<button onclick='window.open(``)'>Open</button>";
+    let opener = context.open_tab(Some(page)).await.unwrap();
+    let typed_in = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    send(&context, &typed_in, CLICK).await;
+    let button = context.snapshot(&opener).await.unwrap().text;
+    let button = ref_of(&button, "button");
+    context.click(&opener, &button).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while context.list_tabs().await.unwrap().len() < 3 {
+        assert!(std::time::Instant::now() < deadline, "no popup");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // An input waits until the popup's window is settled.
+    send(&context, &typed_in, DriveInput::Text("a".into())).await;
+    titles(&context, [&typed_in], ["true"]).await;
+}
+
+/// The rest of a click that a dialog cut short waits for the answer, and lands
+/// in its own page.
+#[tokio::test]
+async fn a_click_a_dialog_cut_short_ends_in_its_own_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let asks = format!("{}?alert", mouse_page());
+    let opener = context.open_tab(Some(&asks)).await.unwrap();
+    let popup = popup_of(&context, &opener).await;
+    let cut = context.drive(&opener, &CLICK).await.unwrap_err();
+    assert!(matches!(cut, EngineError::DialogOpened(_)), "{cut:?}");
+    send(&context, &popup, CLICK).await;
+    context.answer_dialog(&opener, true, None).await.unwrap();
+    titles(&context, [&opener, &popup], [CLICKED, CLICKED]).await;
+}
+
+/// A page that hangs takes the press of a click late. The button held in
+/// another tab meanwhile stays there, and so do its moves.
+#[tokio::test]
+async fn a_late_press_takes_no_drag_from_another_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let busy = format!("{}?busy=2", mouse_page());
+    let late = context.open_tab(Some(&busy)).await.unwrap();
+    // Files share a process and would hang together.
+    let page = include_str!("mouse-events.html").replace('\n', "%0A");
+    let page = format!("data:text/html,{page}");
+    let held = context.open_tab(Some(&page)).await.unwrap();
+    let drag = async {
+        let after = async |ms| tokio::time::sleep(Duration::from_millis(ms)).await;
+        after(500).await;
+        send(&context, &held, DriveInput::Down { at: AT, count: 1 }).await;
+        // The late page hangs on its press now.
+        after(900).await;
+        let at = [54.0, 54.0];
+        send(&context, &held, DriveInput::Move { at, pressed: true }).await;
+        after(1200).await;
+        send(&context, &held, DriveInput::Up { at, count: 1 }).await;
+    };
+    tokio::join!(send(&context, &late, CLICK), drag);
+    let dragged = "mousemove mousedown mousemove mouseup click";
+    titles(&context, [&late, &held], [CLICKED, dragged]).await;
+}
+
+/// A page whose title tells whether it has the focus. Its `h` key hangs it for a
+/// second, 200 ms later.
+const FOCUS_PAGE: &str = "data:text/html,<script>\
+    setInterval(() => document.title = document.hasFocus());\
+    onkeydown = (event) => event.key === 'h' && setTimeout(() => {\
+        const until = Date.now() + 1000; while (Date.now() < until);\
+    }, 200);\
+    </script>";
+
+/// The tab a person went on to keeps the focus when an input of theirs waited
+/// for the page before, which was busy.
+#[tokio::test]
+async fn a_late_input_leaves_the_focus_in_the_next_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let earlier = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let next = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    send(&context, &earlier, CLICK).await;
+    send(&context, &earlier, DriveInput::Text("h".into())).await;
+    let click = async |tab, after| {
+        tokio::time::sleep(Duration::from_millis(after)).await;
+        send(&context, tab, CLICK).await
+    };
+    tokio::join!(click(&earlier, 400), click(&next, 600));
+    titles(&context, [&earlier, &next], ["false", "true"]).await;
+}
+
+/// The same when the button left down in the tab before comes up late.
+#[tokio::test]
+async fn a_late_release_leaves_the_focus_in_the_next_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let earlier = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let next = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    send(&context, &earlier, DriveInput::Down { at: AT, count: 1 }).await;
+    titles(&context, [&earlier, &next], ["true", "false"]).await;
+    send(&context, &next, CLICK).await;
+    let at = [-1.0, -1.0];
+    send(&context, &earlier, DriveInput::Move { at, pressed: true }).await;
+    send(&context, &earlier, DriveInput::Up { at, count: 0 }).await;
+    titles(&context, [&earlier, &next], ["false", "true"]).await;
+}
+
 /// A touchpad scrolls by fractions of a pixel.
 #[tokio::test]
 async fn small_scrolls_add_up() {

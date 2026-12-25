@@ -343,6 +343,7 @@ mod tests {
             tabs,
             next_ref: Arc::new(AtomicU64::new(1)),
             changes: Arc::new(Notify::new()),
+            mouse: Arc::default(),
             user_context: "u".into(),
             opened: Mutex::new((vec![(tab.clone(), "top".into())], 1)),
         };

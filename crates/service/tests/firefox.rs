@@ -817,77 +817,119 @@ async fn until_title(agent: &mut Client, tab: &clast_browser_sdk::Tab, wanted: &
     }
 }
 
-/// #825: Firefox sends the mouse to the tab in front, so tabs of one session
-/// take turns: the release a hung tab still needs lands in no other tab. A tab
-/// of another session is taken at once, and the input that waited ends.
+/// #825: while a person's press hangs its page, they press in another tab of the
+/// same workspace. The release the first page still needs lands in that page,
+/// and the button stays down in the other.
 #[tokio::test]
-async fn a_hung_firefox_tab_keeps_its_release_and_no_other_sessions_tab() {
+async fn a_hung_firefox_tab_keeps_no_other_tab_and_gets_its_release() {
     let (service, base) = (Service::start().await, fixtures().await);
     let token = service.owner_token();
     let owner = async || Client::connect(&service.socket, &token).await.unwrap();
-    let workspace = async || {
-        let options = WorkspaceOptions::new(WorkspaceEngine::Firefox);
-        let grant = owner().await.create_workspace_on(options).await.unwrap();
-        let agent = Client::connect(&service.socket, &grant.token).await;
-        (grant.workspace, grant.token, agent.unwrap())
+    let options = WorkspaceOptions::new(WorkspaceEngine::Firefox);
+    let grant = owner().await.create_workspace_on(options).await.unwrap();
+    let session = grant.workspace;
+    let agent = async || {
+        Client::connect(&service.socket, &grant.token)
+            .await
+            .unwrap()
     };
-    let ((session, token_of_agent, mut agent), (elsewhere, _, mut other_agent)) =
-        tokio::join!(workspace(), workspace());
+    let mut opener = agent().await;
     let page = format!("{base}/busy-press.html");
-    let hung = agent.open_tab(Some(&format!("{page}?busy"))).await.unwrap();
-    let beside = agent.open_tab(Some(&page)).await.unwrap();
-    let other = other_agent.open_tab(Some(&page)).await.unwrap();
-    let at = [50.0, 50.0];
-    let click = DriveInput::Click {
-        x: at[0],
-        y: at[1],
+    let hung = opener.open_tab(Some(&format!("{page}?busy"))).await;
+    // Another site has a process of its own.
+    let other = page.replace("127.0.0.1", "localhost");
+    let (hung, beside) = (hung.unwrap(), opener.open_tab(Some(&other)).await.unwrap());
+    let down = DriveInput::Down {
+        x: 50.0,
+        y: 50.0,
         count: 1,
     };
-    let down = DriveInput::Down {
-        x: at[0],
-        y: at[1],
+    let up = DriveInput::Up {
+        x: 60.0,
+        y: 60.0,
         count: 1,
     };
     // Each window has its own connection, open before the page hangs.
-    let (mut first, mut second, mut third) = tokio::join!(owner(), owner(), owner());
-    let mut events = agent.subscribe().await.unwrap();
-    let mut agent = Client::connect(&service.socket, &token_of_agent)
-        .await
-        .unwrap();
-    let mut hanging = std::pin::pin!(first.browser().drive(&session, &hung, down));
-    let taken = async {
-        loop {
-            let event = events.next().await.unwrap().unwrap();
-            if matches!(&event, Event::TakenOver { tab } if *tab == hung.0) {
-                return;
-            }
+    let (mut first, mut second) = tokio::join!(owner(), owner());
+    let (mut events, mut agent) = (opener.subscribe().await.unwrap(), agent().await);
+    let mut lease = async || loop {
+        let event = events.next().await.unwrap().unwrap();
+        if matches!(event, Event::TakenOver { .. } | Event::HandedBack { .. }) {
+            return event;
         }
     };
-    tokio::select! {
-        done = &mut hanging => panic!("the press hangs its page: {done:?}"),
-        () = taken => {}
-    }
-    let mut waiting = std::pin::pin!(second.browser().drive(&session, &beside, click.clone()));
-    let waited = tokio::time::timeout(Duration::from_millis(500), &mut waiting).await;
-    assert!(waited.is_err(), "it waits its turn: {waited:?}");
-    let asked = Instant::now();
-    let done = third.browser().drive(&elsewhere, &other, click.clone());
-    done.await.unwrap();
-    let took = asked.elapsed();
-    // The press hangs its page for 4 seconds.
-    assert!(took < Duration::from_secs(2), "it waited: {took:?}");
-    let (pressed, ended) = tokio::join!(hanging, waiting);
-    pressed.unwrap();
-    let ended = ended.unwrap_err().code();
-    assert_eq!(ended, Some(clast_browser_sdk::ErrorCode::Interrupted));
-    until_title(&mut other_agent, &other, "mousedown mouseup click").await;
-    until_title(&mut agent, &hung, "mousedown mouseup").await;
-    until_title(&mut agent, &beside, "none").await;
+    let taken = |tab: &clast_browser_sdk::Tab| Event::TakenOver { tab: tab.0.clone() };
 
-    let clicked = third.browser().drive(&session, &beside, click).await;
-    clicked.unwrap();
+    let mut hanging = std::pin::pin!(first.browser().drive(&session, &hung, down.clone()));
+    let event = tokio::select! {
+        done = &mut hanging => panic!("the press hangs its page: {done:?}"),
+        event = lease() => event,
+    };
+    assert_eq!(event, taken(&hung));
+    let mut pressing = Box::pin(second.browser().drive(&session, &beside, down));
+    let event = tokio::select! {
+        done = &mut pressing => panic!("pressed before it took the tab: {done:?}"),
+        // Within a second, and more on a busy machine: the page hangs for 4.
+        event = tokio::time::timeout(Duration::from_secs(3), lease()) => event,
+    };
+    assert_eq!(
+        event.expect("taken while the first page hangs"),
+        taken(&beside)
+    );
+    tokio::select! {
+        done = &mut hanging => panic!("the first press was over: {done:?}"),
+        pressed = &mut pressing => pressed.unwrap(),
+    }
+    drop(pressing);
+    until_title(&mut agent, &beside, "mousedown").await;
+
+    hanging.await.unwrap();
+    let back = Event::HandedBack {
+        tab: hung.0.clone(),
+        disconnected: false,
+    };
+    assert_eq!(lease().await, back);
+    until_title(&mut agent, &hung, "mousedown mouseup").await;
+    until_title(&mut agent, &beside, "mousedown").await;
+    second.browser().drive(&session, &beside, up).await.unwrap();
     until_title(&mut agent, &beside, "mousedown mouseup click").await;
     until_title(&mut agent, &hung, "mousedown mouseup").await;
+}
+
+/// The same for a tab of another workspace, which has a Firefox of its own.
+#[tokio::test]
+async fn a_hung_firefox_tab_keeps_no_tab_of_another_workspace() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let owner = async || Client::connect(&service.socket, &token).await.unwrap();
+    let page = format!("{base}/busy-press.html");
+    let open = async |url: String| {
+        let options = WorkspaceOptions::new(WorkspaceEngine::Firefox);
+        let grant = owner().await.create_workspace_on(options).await.unwrap();
+        let agent = Client::connect(&service.socket, &grant.token).await;
+        let mut agent = agent.unwrap();
+        let tab = agent.open_tab(Some(&url)).await.unwrap();
+        (grant.workspace, agent, tab)
+    };
+    let ((session, mut agent, hung), (elsewhere, mut other_agent, other)) =
+        tokio::join!(open(format!("{page}?busy")), open(page.clone()));
+    let click = DriveInput::Click {
+        x: 50.0,
+        y: 50.0,
+        count: 1,
+    };
+    let (mut first, mut second) = tokio::join!(owner(), owner());
+    let mut hanging = std::pin::pin!(first.browser().drive(&session, &hung, click.clone()));
+    let started = tokio::time::timeout(Duration::from_secs(1), &mut hanging).await;
+    assert!(started.is_err(), "the press hangs its page: {started:?}");
+    let person = second.browser();
+    tokio::select! {
+        done = &mut hanging => panic!("the click was over first: {done:?}"),
+        done = person.drive(&elsewhere, &other, click) => done.unwrap(),
+    }
+    hanging.await.unwrap();
+    until_title(&mut other_agent, &other, "mousedown mouseup click").await;
+    until_title(&mut agent, &hung, "mousedown mouseup click").await;
 }
 
 /// A close of the tab waits for no picture of it, and the picture that fails
