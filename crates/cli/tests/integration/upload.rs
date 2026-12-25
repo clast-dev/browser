@@ -1,6 +1,6 @@
 //! What an upload says about a file it cannot read (#793).
 
-use clast_browser_sdk::{Error, Tab, UploadSource};
+use clast_browser_sdk::{Error, ErrorCode, Tab, UploadSource};
 use serde_json::json;
 
 use super::workflow::Browser;
@@ -44,6 +44,13 @@ async fn an_upload_names_the_file_it_cannot_read() {
         }
         other => panic!("{other:?}"),
     }
+
+    // A refused call says nothing of the tab the reply before it was about.
+    browser.client.open_tab(None).await.unwrap();
+    assert!(browser.client.last_identity().is_some());
+    let refused = browser.client.upload(&tab, "e1", &[]).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::BadRequest));
+    assert!(browser.client.last_identity().is_none());
 
     let folder = dir.path().to_str().unwrap();
     let out = browser.run(&["upload", "t1", "e1", folder], None).await;

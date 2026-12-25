@@ -836,10 +836,19 @@ fn media_options(options: &[&str]) -> Result<MediaFeatures, Error> {
     Ok(features)
 }
 
+fn stdin_error(e: std::io::Error) -> Error {
+    Error::Protocol(format!("reading standard input: {e}"))
+}
+
+fn file_error(path: impl Into<PathBuf>) -> impl FnOnce(std::io::Error) -> Error {
+    let path = path.into();
+    move |source| Error::File { path, source }
+}
+
 /// An argument's text, or standard input for `-`.
 fn text_or_stdin(argument: &str) -> Result<String, Error> {
     match argument {
-        "-" => std::io::read_to_string(std::io::stdin()).map_err(Error::Io),
+        "-" => std::io::read_to_string(std::io::stdin()).map_err(stdin_error),
         text => Ok(text.to_owned()),
     }
 }
@@ -853,7 +862,7 @@ fn page_script(source: &str) -> Result<String, Error> {
     }
     let mut bytes = Vec::new();
     let mut input = std::io::stdin().take(MAX_BYTES + 1);
-    input.read_to_end(&mut bytes).map_err(Error::Io)?;
+    input.read_to_end(&mut bytes).map_err(stdin_error)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(Error::Protocol(
             "page script source must be at most 32 KiB".into(),
@@ -1228,7 +1237,8 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 };
                 let shot = c.screenshot_of(&tab(t), area).await?;
                 let file = file.expect("set for screenshot");
-                tokio::fs::write(file, shot.png).await.map_err(Error::Io)?;
+                let saved = tokio::fs::write(file, shot.png).await;
+                saved.map_err(file_error(file))?;
                 if let Some(e) = shot.element {
                     let b = e.content;
                     println!("observation: {}", e.observation);
@@ -1295,7 +1305,8 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 if let ["--json", file] = options {
                     let json = serde_json::to_vec_pretty(&brief)
                         .map_err(|e| Error::Protocol(e.to_string()))?;
-                    tokio::fs::write(file, json).await.map_err(Error::Io)?;
+                    let saved = tokio::fs::write(file, json).await;
+                    saved.map_err(file_error(file))?;
                 }
                 println!("{}", describe_site_brief(&brief));
             }
@@ -1593,7 +1604,7 @@ async fn browser_app(endpoint: &Endpoint, args: &[&str]) -> Result<(), Failure> 
     let mut owner = endpoint.for_person().await?;
     match args {
         ["app", "set", "--socket", socket, program, args @ ..] => {
-            let absolute = |path: &str| std::path::absolute(path).map_err(Error::Io);
+            let absolute = |path: &str| std::path::absolute(path).map_err(file_error(path));
             let app = BrowserApp {
                 program: absolute(program)?,
                 args: args.iter().map(|a| (*a).to_owned()).collect(),
