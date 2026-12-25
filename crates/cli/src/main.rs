@@ -78,6 +78,10 @@
 //! clast-browser config list              # each setting, its value and its source
 //! clast-browser config get KEY           # tabs.max_loaded
 //! clast-browser config set KEY VALUE     # writes settings.toml
+//! clast-browser bridge [--silence-limit SECONDS]  # carries one connection to this machine's
+//!     # service over standard input and output, as its owner: what a client on
+//!     # another machine starts through ssh, not for typing.
+//!     # With the limit, hearing nothing from there for that long ends it
 //! clast-browser install-service          # launchd/systemd start the service on first connection
 //! clast-browser uninstall-service        # removes those units, keeps the state dir
 //! clast-browser sessions list            # one line per workspace, see below
@@ -170,6 +174,7 @@ use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clast_browser_sdk::describe_compared;
 use clast_browser_sdk::host::BrowserApp;
@@ -247,6 +252,7 @@ const USAGE: &str = concat!(
     "config list | ",
     "config get KEY | ",
     "config set KEY VALUE | ",
+    "bridge [--silence-limit SECONDS] | ",
     "install-service | ",
     "uninstall-service | ",
     "app show | ",
@@ -325,7 +331,46 @@ fn command() -> ExitCode {
             let mode = mode.map(|v| v.to_string_lossy());
             clast_browser_mcp::serve_unattended(engine.as_deref(), mode.as_deref(), unattended)
         }
+        Some(first) if first == "bridge" => {
+            let options: Vec<_> = raw.collect();
+            let limit = match options.as_slice() {
+                [] => None,
+                [flag, seconds] if flag == "--silence-limit" => {
+                    let seconds = seconds.to_str().and_then(|s| s.parse::<u32>().ok());
+                    let Some(seconds @ 1..) = seconds else {
+                        eprintln!("{USAGE}");
+                        return ExitCode::from(2);
+                    };
+                    Some(Duration::from_secs(seconds.into()))
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
+            bridge(limit)
+        }
         _ => verbs(),
+    }
+}
+
+/// `bridge`: has its own runtime, because a read of standard input that the
+/// other end holds open would keep the verbs' one from ending.
+fn bridge(silence_limit: Option<Duration>) -> ExitCode {
+    let runtime = tokio::runtime::Runtime::new().expect("start the runtime");
+    let done = runtime.block_on(async {
+        let endpoint = Endpoint::from_env()?;
+        endpoint.ensure_service().await?;
+        let (input, output) = (tokio::io::stdin(), tokio::io::stdout());
+        endpoint.bridge(input, output, silence_limit).await
+    });
+    runtime.shutdown_background();
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("clast-browser: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 

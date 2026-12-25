@@ -29,7 +29,7 @@
 //!
 //! | Feature          | Handle                  | What it holds                                                     |
 //! | ---------------- | ----------------------- | ----------------------------------------------------------------- |
-//! | `browser`        | `client.browser()`      | The person's side: drive and take over a tab, settings, sessions, history, spaces, who joins; watching a tab is `Watch::open` |
+//! | `browser`        | `client.browser()`      | The person's side: drive and take over a tab, settings, sessions, history, spaces, who joins; watching a tab is `Watch::open`, a client elsewhere `Endpoint::bridge` |
 //! | `recording`      | `client.recording()`    | Recordings and performance traces                                 |
 //! | `compare`        | `compare_screenshots`   | Compare local screenshot PNGs                                      |
 //! | `inspect`        | `client.inspect()`      | Elements, console, network, page scripts and site brief           |
@@ -51,6 +51,8 @@ use std::time::Duration;
 mod anchors;
 #[cfg(feature = "automation")]
 mod automation;
+#[cfg(feature = "browser")]
+mod bridge;
 #[cfg(feature = "browser")]
 mod browser;
 #[cfg(feature = "compare")]

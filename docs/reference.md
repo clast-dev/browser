@@ -249,6 +249,36 @@ Limits:
   can reload; an agent navigates. A popup and its opener can share a process and
   then crash together.
 
+### From another machine
+
+`clast-browser bridge` carries one connection to this machine's service over
+its standard input and output. A client on another machine starts it through
+`ssh`, so it needs no open port:
+
+```sh
+ssh -T user@server clast-browser bridge --silence-limit 30
+```
+
+It is for programs. What passes is the service's own protocol, one connection
+per command, and errors go to standard error.
+
+- It reaches the service that commands of that login use, with its
+  `CLAST_BROWSER_STATE_DIR` and `CLAST_BROWSER_SOCKET`, and starts it as they
+  do ([Starting the service](#starting-the-service)).
+- A `hello` with an empty token gets the owner token here, so the other end
+  acts as the owner and the token stays on this machine. Anyone who can run
+  the command as this user can read that token's file anyway. Any other first
+  message passes unchanged.
+- It ends when either side ends. The service then gives a tab the person
+  drove back to its agent.
+- A network can fail without closing anything. With `--silence-limit`,
+  hearing nothing from the other end for that many seconds ends the
+  connection too, with exit code 1. The other end has to send a request more
+  often than that. A protocol 3 watch cannot, since any message ends it.
+
+In the SDK it is `Endpoint::bridge` (feature `browser`), for any pair of byte
+streams.
+
 ### Settings
 
 Set these options in `<state-dir>/settings.toml`, which the daemon reads
