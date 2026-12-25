@@ -1347,7 +1347,7 @@ async fn a_popup_has_full_size_and_leaves_the_focus_to_its_opener() {
 async fn a_popup_sized_at_once_keeps_the_full_size() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
-    let page = "data:text/html,<button onclick='popups.push(open(``, ``, `width=350,height=250`))'>\
+    let page = "data:text/html,<button onclick='popups[1]?.resizeTo(800, 600); popups.push(open(``, ``, `width=350,height=250`))'>\
         Open</button><script>const popups = [];\
         const size = w => `${w.innerWidth} ${w.outerHeight}`;\
         setInterval(() => document.title = `${document.hasFocus()} ${popups.map(size)}`)</script>";
@@ -1368,7 +1368,8 @@ async fn a_popup_sized_at_once_keeps_the_full_size() {
         }
     };
     tokio::select! { () = host => {}, () = clicks => {} }
-    titles(&context, [&opener], ["true 1366 768,1366 768,1366 768"]).await;
+    // The third click resized the second popup, which stays as it is.
+    titles(&context, [&opener], ["true 1366 768,800 600,1366 768"]).await;
 }
 
 /// A popup that an agent's click opens leaves the focus where it was: in the
@@ -1443,20 +1444,26 @@ async fn a_tab_opened_beside_a_popup_gets_the_focus() {
     let button = context.snapshot(&opener).await.unwrap().text;
     let button = ref_of(&button, "button");
     for wait in [0, 20, 40, 60, 80, 100] {
-        let popup = async {
-            context.click(&opener, &button).await.unwrap();
-            context.changed().await;
-            context.tab_ids();
+        let host = async {
+            loop {
+                context.changed().await;
+                context.tab_ids();
+            }
         };
-        let new = async {
-            tokio::time::sleep(Duration::from_millis(wait)).await;
-            context.open_tab(Some(FOCUS_PAGE)).await.unwrap()
+        let both = async {
+            let new = async {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                context.open_tab(Some(FOCUS_PAGE)).await.unwrap()
+            };
+            let (clicked, new) = tokio::join!(context.click(&opener, &button), new);
+            clicked.unwrap();
+            // Longer than it takes to settle the popup.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            new
         };
-        let ((), new) = tokio::join!(popup, new);
-        // Until the popup is settled.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let title = context.tab_info(&new).await.unwrap().title;
-        assert_eq!(title, "true", "opened {wait} ms after the click");
+        let new = tokio::select! { () = host => unreachable!(), new = both => new };
+        println!("opened {wait} ms after the click");
+        titles(&context, [&new], ["true"]).await;
     }
 }
 

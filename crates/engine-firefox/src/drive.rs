@@ -417,8 +417,9 @@ impl Drop for Noted<'_> {
 #[derive(Default)]
 pub(crate) struct Mouse {
     turn: tokio::sync::Mutex<()>,
-    /// Held while the windows of new popups are settled.
-    pub(crate) popups: tokio::sync::Mutex<()>,
+    /// Held while the windows of new popups are settled: those that Firefox has
+    /// not given another size, as it still may or as the page asked for none.
+    pub(crate) popups: tokio::sync::Mutex<Vec<String>>,
     /// The browsing context of the person's newest input, which keeps the focus
     /// until an agent acts there: the person has handed it back by then.
     person_in: Mutex<Option<String>>,
@@ -430,7 +431,13 @@ impl Mouse {
     /// Gives the window of the new `popup` the size of the others, between two
     /// events of the mouse, and the front back to the tab that had it, or to
     /// `opener` when that one is gone.
-    pub(crate) async fn settle_popup(&self, bidi: &Bidi, popup: &str, opener: Option<String>) {
+    pub(crate) async fn settle_popup(
+        &self,
+        bidi: &Bidi,
+        popup: &str,
+        opener: Option<String>,
+        unsized_yet: &mut Vec<String>,
+    ) {
         let _turn = self.turn.lock().await;
         // Firefox tells of a popup before it gives its window the size the page
         // asked for, which would undo ours. It shows the window right after
@@ -440,30 +447,37 @@ impl Mouse {
             .call("browsingContext.activate", shown, SHOWN_WITHIN)
             .await;
         // Of popups that open together, the earlier ones get theirs only once the
-        // last has loaded, so each one looks after all windows. A tab at rest has
-        // a minimized one.
-        let windows = bidi
+        // last has loaded, so each one looks after those before it too.
+        // Each is put right once: a page may resize its popup later.
+        let listed = bidi
             .call("browser.getClientWindows", json!({}), FRONT_WITHIN)
-            .await
-            .unwrap_or_default();
-        let [width, height] = crate::WINDOW;
-        for window in windows["clientWindows"].as_array().into_iter().flatten() {
-            if window["state"] != "normal"
-                || (window["width"] == width && window["height"] == height)
-            {
-                continue;
+            .await;
+        if let Ok(listed) = listed {
+            let [width, height] = crate::WINDOW;
+            for window in std::mem::take(unsized_yet) {
+                let mut windows = listed["clientWindows"].as_array().into_iter().flatten();
+                // One that is closed, or at rest and so sized long ago.
+                let Some(now) =
+                    windows.find(|now| now["clientWindow"] == window && now["state"] == "normal")
+                else {
+                    continue;
+                };
+                if now["width"] == width && now["height"] == height {
+                    unsized_yet.push(window);
+                    continue;
+                }
+                let params = json!({
+                    "clientWindow": window,
+                    "state": "normal",
+                    "x": 0,
+                    "y": 0,
+                    "width": width,
+                    "height": height,
+                });
+                let _ = bidi
+                    .call("browser.setClientWindowState", params, FRONT_WITHIN)
+                    .await;
             }
-            let params = json!({
-                "clientWindow": window["clientWindow"],
-                "state": "normal",
-                "x": 0,
-                "y": 0,
-                "width": width,
-                "height": height,
-            });
-            let _ = bidi
-                .call("browser.setClientWindowState", params, FRONT_WITHIN)
-                .await;
         }
         let had_it = lock(&self.front).clone();
         for context in had_it.into_iter().chain(opener) {

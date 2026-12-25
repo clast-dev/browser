@@ -91,12 +91,12 @@ pub const CAPABILITIES: &[Capability] = &[
 /// The second map holds each frame, by its context.
 /// The third lists popups a page opened that no [`FirefoxContext`] has
 /// taken yet: (user context, top-level context). The fourth lists new popups,
-/// whose windows are about to come to the front: (context, opener).
+/// whose windows are about to come to the front: (window, context, opener).
 struct Tabs(
     HashMap<String, Page>,
     HashMap<String, Frame>,
     Vec<(String, String)>,
-    Vec<(String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
 );
 
 impl Tabs {
@@ -486,7 +486,10 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                 // `_blank` link). One the engine opens has no opener. A
                 // frame's popup is opened by the frame's tab.
                 let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
-                tabs.3.push((context.to_owned(), opener.clone()));
+                if let Some(window) = p["clientWindow"].as_str() {
+                    let popup = (window.to_owned(), context.to_owned(), opener.clone());
+                    tabs.3.push(popup);
+                }
                 tabs.0.insert(
                     context.to_owned(),
                     Page {
@@ -937,10 +940,13 @@ impl FirefoxContext {
         let (bidi, tabs) = (self.bidi.clone(), self.tabs.clone());
         let mouse = self.mouse.clone();
         Some(tokio::spawn(async move {
-            let _settling = mouse.popups.lock().await;
+            let mut unsized_yet = mouse.popups.lock().await;
             let new = std::mem::take(&mut lock(&tabs).3);
-            for (popup, opener) in new {
-                mouse.settle_popup(&bidi, &popup, opener).await;
+            for (window, popup, opener) in new {
+                unsized_yet.push(window);
+                mouse
+                    .settle_popup(&bidi, &popup, opener, &mut unsized_yet)
+                    .await;
             }
         }))
     }
