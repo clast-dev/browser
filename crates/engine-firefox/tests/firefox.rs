@@ -1021,6 +1021,25 @@ async fn a_late_press_takes_no_drag_from_another_tab() {
     titles(&context, [&late, &held], [CLICKED, dragged]).await;
 }
 
+/// The tab a person went on to keeps the focus when the button left down in the
+/// one before comes up late.
+#[tokio::test]
+async fn a_late_release_leaves_the_focus_in_the_next_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page =
+        "data:text/html,<script>setInterval(() => document.title = document.hasFocus())</script>";
+    let earlier = context.open_tab(Some(page)).await.unwrap();
+    let next = context.open_tab(Some(page)).await.unwrap();
+    send(&context, &earlier, DriveInput::Down { at: AT, count: 1 }).await;
+    titles(&context, [&earlier, &next], ["true", "false"]).await;
+    send(&context, &next, CLICK).await;
+    let at = [-1.0, -1.0];
+    send(&context, &earlier, DriveInput::Move { at, pressed: true }).await;
+    send(&context, &earlier, DriveInput::Up { at, count: 0 }).await;
+    titles(&context, [&earlier, &next], ["false", "true"]).await;
+}
+
 /// A touchpad scrolls by fractions of a pixel.
 #[tokio::test]
 async fn small_scrolls_add_up() {

@@ -3057,7 +3057,7 @@ One tab on the machine is driven at a time: a drive of another tab, from
 any connection or session, hands the earlier one back first. An earlier tab
 whose page hangs does not hold up the new one: its agents get it back once the
 person's last input to it is over. The new tab waits for that at most 250 ms, so
-the earlier one's `handed_back` can come after its `taken_over`. An input
+`handed_back` for the earlier one can come after `taken_over` for the new one. An input
 that still waits to take its tab when the person takes another ends with
 `interrupted`. While driven,
 a watch of the tab sends Chromium's frame stream at `view.drive_fps`; after

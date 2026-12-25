@@ -100,7 +100,8 @@ person's [watch and takeover](#a-person-at-the-tab) and
   mouse to the tab in front of a window. So a page is always `visible`, also
   behind other tabs: its timers and animations keep running, and use the
   processor. A popup is the exception. It opens behind its opener in the same
-  window, and only the one a person pointed at last is `visible`.
+  window, and is `hidden` until a person's mouse or an input method goes to it,
+  which hides the opener.
 - A popup a page opens (`window.open`, a `_blank` link) is a tab of the
   context it came from: it is listed after its opener, usable by later calls,
   and freed when closed or with the context. Through a workspace the host

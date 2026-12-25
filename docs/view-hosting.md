@@ -379,6 +379,10 @@ has answered the tab's earlier calls, except screenshots of the viewport, and
 refuses it when a person takes the tab meanwhile. The tab's later calls wait
 behind it.
 
+A host that declares `drive` can get a person's input for one tab while it still
+handles an input for another, as when the first one's page hangs. Each input
+must reach its own tab.
+
 The fixture checks typed `Unsupported` errors for trace and recording.
 Request mocking is outside the engine and socket APIs. The fixture checks
 WebKit's full capability list. A typed mock rejection has no callable

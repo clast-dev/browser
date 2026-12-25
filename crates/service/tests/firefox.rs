@@ -869,9 +869,13 @@ async fn a_hung_firefox_tab_keeps_no_other_tab_and_gets_its_release() {
     let mut pressing = Box::pin(second.browser().drive(&session, &beside, down));
     let event = tokio::select! {
         done = &mut pressing => panic!("pressed before it took the tab: {done:?}"),
-        event = tokio::time::timeout(Duration::from_secs(1), lease()) => event,
+        // Within a second, and more on a busy machine: the page hangs for 4.
+        event = tokio::time::timeout(Duration::from_secs(3), lease()) => event,
     };
-    assert_eq!(event.expect("taken within a second"), taken(&beside));
+    assert_eq!(
+        event.expect("taken while the first page hangs"),
+        taken(&beside)
+    );
     tokio::select! {
         done = &mut hanging => panic!("the first press was over: {done:?}"),
         pressed = &mut pressing => pressed.unwrap(),

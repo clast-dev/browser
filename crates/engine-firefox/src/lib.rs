@@ -1127,7 +1127,6 @@ impl Context for FirefoxContext {
             .as_str()
             .ok_or_else(|| engine("browsingContext.create gave no context"))?
             .to_owned();
-        *self.mouse.lock().await = Some(context.clone());
         lock(&self.tabs).0.insert(
             context.clone(),
             Page {
