@@ -765,6 +765,7 @@ mod tests {
                 Key::CursorRefActions,
                 Key::WatchFps,
                 Key::DriveFps,
+                Key::AutoAllowJoin,
                 Key::UpdateAgents,
                 Key::SearchEngine
             ]
