@@ -136,7 +136,8 @@ trusted, and they reach a frame of another site too. Menus and color pickers
 are closed in the page, in its frames as well, and shown by the window. A press
 waits for a page or frame that is busy, and is refused after 20 seconds: sent
 earlier, it could open Firefox's own menu, which nobody sees and which takes
-every later press. Going back loads the page again: Firefox reports no
+every later press. When a page begins to hang just as a move is sent to it, and
+the person goes on to another tab, that one move can land there. Going back loads the page again: Firefox reports no
 navigation for a page it restores from its back/forward cache, so the engine
 turns that cache off.
 

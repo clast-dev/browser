@@ -1021,16 +1021,40 @@ async fn a_late_press_takes_no_drag_from_another_tab() {
     titles(&context, [&late, &held], [CLICKED, dragged]).await;
 }
 
-/// The tab a person went on to keeps the focus when the button left down in the
-/// one before comes up late.
+/// A page whose title tells whether it has the focus. Its `h` key hangs it for a
+/// second, 200 ms later.
+const FOCUS_PAGE: &str = "data:text/html,<script>\
+    setInterval(() => document.title = document.hasFocus());\
+    onkeydown = (event) => event.key === 'h' && setTimeout(() => {\
+        const until = Date.now() + 1000; while (Date.now() < until);\
+    }, 200);\
+    </script>";
+
+/// The tab a person went on to keeps the focus when an input of theirs waited
+/// for the page before, which was busy.
+#[tokio::test]
+async fn a_late_input_leaves_the_focus_in_the_next_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let earlier = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let next = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    send(&context, &earlier, CLICK).await;
+    send(&context, &earlier, DriveInput::Text("h".into())).await;
+    let click = async |tab, after| {
+        tokio::time::sleep(Duration::from_millis(after)).await;
+        send(&context, tab, CLICK).await
+    };
+    tokio::join!(click(&earlier, 400), click(&next, 600));
+    titles(&context, [&earlier, &next], ["false", "true"]).await;
+}
+
+/// The same when the button left down in the tab before comes up late.
 #[tokio::test]
 async fn a_late_release_leaves_the_focus_in_the_next_tab() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
-    let page =
-        "data:text/html,<script>setInterval(() => document.title = document.hasFocus())</script>";
-    let earlier = context.open_tab(Some(page)).await.unwrap();
-    let next = context.open_tab(Some(page)).await.unwrap();
+    let earlier = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let next = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
     send(&context, &earlier, DriveInput::Down { at: AT, count: 1 }).await;
     titles(&context, [&earlier, &next], ["true", "false"]).await;
     send(&context, &next, CLICK).await;

@@ -4,7 +4,7 @@
 //! picker the window shows, and the second click of a double-click, which
 //! Firefox counts only within one action chain.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
@@ -42,11 +42,11 @@ const MOUSE_ARMED_WITHIN: Duration = Duration::from_secs(20);
 /// How long the page that was in front gets to say that it is hidden.
 const FRONT_WITHIN: Duration = Duration::from_secs(1);
 /// How long the mouse waits for the page to handle an event before it goes on
-/// in another tab. The page has the event by then, and may hang.
+/// in another tab. A page that hangs has the event by then, unless it began to
+/// hang in the milliseconds since it told its size ([`FirefoxContext::inside`]):
+/// Firefox asks it once more before it sends a move, which then goes to the tab
+/// that is in front.
 const HANDLED_WITHIN: Duration = Duration::from_millis(250);
-/// How long a click that a page holds up goes on for, so that the button comes
-/// up in the end. The call that sent it ends after [`CALL`].
-const CLICK_WITHIN: Duration = Duration::from_secs(600);
 /// How many documents of other origins an input is followed through.
 const MAX_FRAME_DEPTH: usize = 8;
 /// How far the pointer may move during a press that still counts as a click.
@@ -226,11 +226,26 @@ impl Drop for Disarm<'_> {
     }
 }
 
-/// Firefox's one mouse, and the browsing context the person last used it in. It
-/// goes to the tab in front of a window. While a button is down, the window it
-/// went down in gets the mouse, also over another one, until another window
-/// comes to the front.
-pub(crate) type Mouse = tokio::sync::Mutex<Option<String>>;
+/// Firefox's one mouse. It goes to the tab in front of a window. While a button
+/// is down, the window it went down in gets the mouse, also over another one,
+/// until another window comes to the front.
+#[derive(Default)]
+pub(crate) struct Mouse {
+    turn: tokio::sync::Mutex<()>,
+    /// The browsing context of the person's newest input, which keeps the focus.
+    person_in: Mutex<Option<String>>,
+}
+
+impl Mouse {
+    /// Brings the tab the person went on to back to the front after an event in
+    /// `context`, the one before. The caller has the turn.
+    async fn back_to_person(&self, bidi: &Bidi, context: &str) {
+        let newest = lock(&self.person_in).clone();
+        if let Some(newest) = newest.filter(|newest| newest != context) {
+            let _ = bring_to_front(bidi, &newest).await;
+        }
+    }
+}
 
 /// The mouse in one tab, apart from the call that uses it: a click that a
 /// dialog cuts short still lets go of the button.
@@ -238,9 +253,6 @@ struct Pointer {
     bidi: Arc<Bidi>,
     mouse: Arc<Mouse>,
     context: String,
-    /// The person's own input. The service lets go of a button outside the page,
-    /// also when they went on to another tab.
-    person: bool,
 }
 
 impl Pointer {
@@ -248,11 +260,8 @@ impl Pointer {
     /// Firefox would hold the later ones back until the page handled the first,
     /// and send them to the tab that is in front then.
     async fn run(self, device: &'static str, actions: Vec<Value>) -> Result<()> {
-        for (nth, action) in actions.into_iter().enumerate() {
-            let mut used = self.mouse.lock().await;
-            if self.person && nth == 0 {
-                *used = Some(self.context.clone());
-            }
+        for action in actions {
+            let turn = self.mouse.turn.lock().await;
             bring_to_front(&self.bidi, &self.context).await?;
             let source = json!({
                 "type": device,
@@ -260,14 +269,13 @@ impl Pointer {
                 "actions": [action],
             });
             let params = json!({ "context": self.context, "actions": [source] });
-            let acts = self.bidi.call("input.performActions", params, CLICK_WITHIN);
+            let acts = self
+                .bidi
+                .call("input.performActions", params, Duration::MAX);
             let mut acts = std::pin::pin!(acts);
             let handled = tokio::time::timeout(HANDLED_WITHIN, &mut acts).await;
-            // They keep the focus in the tab they went on to.
-            if let Some(newer) = used.as_ref().filter(|used| **used != self.context) {
-                let _ = bring_to_front(&self.bidi, newer).await;
-            }
-            drop(used);
+            self.mouse.back_to_person(&self.bidi, &self.context).await;
+            drop(turn);
             match handled {
                 Ok(done) => done?,
                 Err(_) => acts.await?,
@@ -299,6 +307,17 @@ impl FirefoxContext {
     ) -> Result<Driven> {
         use DriveInput as D;
         let context = &self.context(tab)?;
+        // What the service undoes at a hand back is not the person's: a button
+        // comes up outside the page, and what they composed there goes.
+        let undoes = match input {
+            D::Move { at, .. } | D::Up { at, .. } => at[0] < 0.0 || at[1] < 0.0,
+            D::Compose { text, .. } => text.is_empty() && self.composing(context).is_some(),
+            D::Scale(_) => true,
+            _ => false,
+        };
+        if !undoes {
+            *lock(&self.mouse.person_in) = Some(context.clone());
+        }
         // As for a Chromium tab, input to a page that is being replaced is
         // dropped; a release still lets go of the button.
         let ends = matches!(input, D::Compose { text, .. } if text.is_empty());
@@ -427,7 +446,7 @@ impl FirefoxContext {
                     "deltaX": dx,
                     "deltaY": dy,
                 });
-                self.point(context, "wheel", vec![scroll], true).await?;
+                self.point(context, "wheel", vec![scroll]).await?;
             }
             DriveInput::Text(text) => self.type_keys(context, text).await?,
             DriveInput::Key(chord) => {
@@ -442,9 +461,9 @@ impl FirefoxContext {
             DriveInput::Compose { text, selection } => {
                 if text.is_empty() {
                     self.composed(context).await;
-                    let mut used = self.mouse.lock().await;
-                    *used = Some((*context).to_owned());
+                    let _turn = self.mouse.turn.lock().await;
                     let shown = bring_to_front(&self.bidi, context).await;
+                    self.mouse.back_to_person(&self.bidi, context).await;
                     self.named(shown)?;
                 } else {
                     let focused = self.focused(context).await;
@@ -598,17 +617,10 @@ impl FirefoxContext {
         let [x, y] = self.inside(context, at).await?;
         let mut actions = vec![json!({ "type": "pointerMove", "x": x, "y": y })];
         actions.extend_from_slice(then);
-        let inside = at[0] >= 0.0 && at[1] >= 0.0;
-        self.point(context, "pointer", actions, inside).await
+        self.point(context, "pointer", actions).await
     }
 
-    async fn point(
-        &self,
-        context: &str,
-        device: &'static str,
-        actions: Vec<Value>,
-        person: bool,
-    ) -> Result<()> {
+    async fn point(&self, context: &str, device: &'static str, actions: Vec<Value>) -> Result<()> {
         if let Some(page) = lock(&self.tabs).0.get_mut(context) {
             page.sent += 1;
         }
@@ -616,7 +628,6 @@ impl FirefoxContext {
             bidi: self.bidi.clone(),
             mouse: self.mouse.clone(),
             context: context.to_owned(),
-            person,
         };
         let run = tokio::spawn(pointer.run(device, actions));
         let done = tokio::time::timeout(CALL, run).await;
