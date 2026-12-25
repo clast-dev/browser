@@ -33,7 +33,7 @@ const MIN_CUT: usize = 4;
 /// it would take letters off ordinary text: see [`Redactor::whole`].
 const MIN_PASSWORD: usize = 4;
 
-/// How many reads of a page [`Redactor::over`] looks at. Each has its own budget.
+/// How many reads of a page [`Redactor::over`] looks at, all on one budget.
 pub(crate) const MAX_READS: usize = 16;
 
 // Short credentials can be ordinary words. Only look for them as whole
@@ -235,30 +235,33 @@ impl Redactor {
         &self,
         reads: impl IntoIterator<Item = &'a [String]>,
     ) -> Option<Arc<Self>> {
-        let hidden_with = |passwords: &[String]| {
-            let mut hidden = Hidden::default();
-            passwords.iter().for_each(|p| hidden.add(p, 1));
-            hidden
-        };
-        let mut reads = reads.into_iter();
-        let engine: Vec<_> = reads.by_ref().take(MAX_READS).map(hidden_with).collect();
-        if reads.next().is_some() {
-            return Some(Self::everything());
-        }
-        // As a host has them in a frame's origin.
-        let in_host: Vec<_> = engine.iter().map(Hidden::in_host).collect();
-        let mut values = self.values.clone();
-        for value in &self.values {
+        let forms = |value: &Value| {
             let forms = std::iter::once(value.text.clone()).chain(host_forms(&value.text));
-            for text in forms.collect::<BTreeSet<_>>() {
-                for hidden in engine.iter().chain(&in_host) {
-                    let Some(left) = hidden.leftovers(&text) else {
-                        return Some(Self::everything());
-                    };
-                    values.extend(left.into_iter().map(|text| Value {
-                        text,
-                        matching: value.matching,
-                    }));
+            (value.matching, forms.collect::<BTreeSet<_>>())
+        };
+        let forms: Vec<_> = self.values.iter().map(forms).collect();
+        let mut values = self.values.clone();
+        let mut hidden = Hidden::default();
+        for (i, passwords) in reads.into_iter().enumerate() {
+            if i == MAX_READS {
+                return Some(Self::everything());
+            }
+            hidden = Hidden::again(passwords, &hidden);
+            for in_host in [false, true] {
+                // As a host has them in a frame's origin.
+                if in_host {
+                    hidden = hidden.in_host();
+                }
+                for (matching, texts) in &forms {
+                    for text in texts {
+                        let Some(left) = hidden.leftovers(text) else {
+                            return Some(Self::everything());
+                        };
+                        values.extend(left.into_iter().map(|text| Value {
+                            text,
+                            matching: *matching,
+                        }));
+                    }
                 }
             }
         }
@@ -1610,6 +1613,10 @@ mod tests {
         let (left, hidden) = shown("key-90210-3-7", &held, &["0", "2", "7"]);
         assert_eq!(left, "key-9[secret][secret]1[secret]-3-[secret]");
         assert_eq!(hidden, whole);
+        // Without its spaces, one is too short to hide inside a text.
+        let (left, hidden) = shown("my-ab-data-key", &[" ab ", "data"], &[]);
+        assert_eq!(left, "my-ab-[secret]-key");
+        assert_eq!(hidden, whole);
 
         // Parts of it were read at different times.
         let held = texts(&["a", "ab"]);
@@ -1646,9 +1653,16 @@ mod tests {
         let mut s = "[secret]aaaa and more".to_owned();
         r.str(&mut s);
         assert_eq!(s, "[secret]");
-        // Whatever the fields showed, and for a page read too many times.
+        // Whatever the fields showed, and for a page read too many times, or
+        // often with many passwords.
         let few = ["ab".to_owned(), "a".to_owned()];
+        let other: Vec<_> = (0..256)
+            .map(|i| format!("{i:03}-{}", "other".repeat(5)))
+            .collect();
+        let own = redactor(&other.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(own.over([&other[..]]).unwrap().spans("any").is_some());
         for r in [
+            own.over(vec![&other[..]; MAX_READS]),
             redactor(&secrets).over([&held[..], &few]),
             redactor(&["my-key"]).over(vec![&few[..]; MAX_READS + 1]),
         ] {
