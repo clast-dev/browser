@@ -803,6 +803,88 @@ async fn serve_framed(page: &str, frame: &'static str) -> String {
     format!("http://127.0.0.1:{port}/")
 }
 
+/// The processes of the web pages `firefox` shows.
+fn page_processes(firefox: &Firefox) -> Vec<u32> {
+    let ps = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,comm="])
+        .output()
+        .unwrap();
+    let all = String::from_utf8_lossy(&ps.stdout).into_owned();
+    let all: Vec<(u32, u32, &str)> = all
+        .lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(' ')?;
+            let (parent, name) = rest.trim_start().split_once(' ')?;
+            Some((pid.parse().ok()?, parent.parse().ok()?, name.trim()))
+        })
+        .collect();
+    let mut below = vec![firefox.pid().expect("a running browser")];
+    let mut at = 0;
+    while let Some(&parent) = below.get(at) {
+        below.extend(all.iter().filter(|p| p.1 == parent).map(|p| p.0));
+        at += 1;
+    }
+    let pages = all.iter().filter(|p| p.2.starts_with("Isolated Web"));
+    pages.map(|p| p.0).filter(|p| below.contains(p)).collect()
+}
+
+/// #884: Firefox gives a screenshot up when the process of a frame ends under
+/// it. The frame is busy, so the screenshot still waits for it then.
+#[tokio::test]
+async fn a_screenshot_outlasts_the_crash_of_a_frame() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "<body style='margin:0;background:rgb(1,2,3)'>\
+         <button style='all:unset;width:100px;height:200px'>alpha</button><script>\
+         let ready = 0;\
+         onmessage = () => document.title = 'ready ' + ++ready;\
+         onclick = () => document.body.insertAdjacentHTML('beforeend', `<iframe style='position:absolute;left:0;top:50px'></iframe>`);\
+         </script>";
+    let frame = "<body>bravo<script>\
+         parent.postMessage('', '*');\
+         setTimeout(() => { for (;;); }, 50);</script>";
+    let url = serve_framed(page, frame).await;
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let button = ref_of(&context.snapshot(&tab).await.unwrap().text, "button");
+    let areas = [Area::Viewport, Area::FullPage, Area::Element(button)];
+    for (area, ready) in areas.into_iter().zip(["ready 1", "ready 2", "ready 3"]) {
+        let before = page_processes(&firefox);
+        let at = [5.0, 5.0];
+        send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+        title(&context, &tab, ready).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut frames = page_processes(&firefox);
+        frames.retain(|pid| !before.contains(pid));
+        let [frame] = frames[..] else {
+            panic!("the frame has no process of its own: {frames:?}");
+        };
+
+        let crash = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let killed = std::process::Command::new("kill")
+                .args(["-KILL", &frame.to_string()])
+                .status()
+                .unwrap();
+            assert!(killed.success());
+            std::time::Instant::now()
+        };
+        let shot = async {
+            let shot = context.screenshot(&tab, &area).await;
+            (shot, std::time::Instant::now())
+        };
+        let ((shot, taken), crashed) = tokio::join!(shot, crash);
+        assert!(taken > crashed, "{area:?} did not wait for the frame");
+        let shot = shot.unwrap_or_else(|e| panic!("{area:?}: {e:?}"));
+        let mut image = png::Decoder::new(std::io::Cursor::new(shot.png))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; image.output_buffer_size().unwrap()];
+        image.next_frame(&mut pixels).unwrap();
+        assert_eq!(pixels[..3], [1, 2, 3], "{area:?} shows no page");
+        assert!(!context.crashed(&tab).await.unwrap());
+    }
+}
+
 /// #866: the second click waited for the frame, which has nothing to do with it.
 #[tokio::test]
 async fn a_busy_frame_does_not_hold_back_a_double_click_beside_it() {

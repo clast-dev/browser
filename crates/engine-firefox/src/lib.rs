@@ -1134,6 +1134,56 @@ impl FirefoxContext {
         }
     }
 
+    /// Refuses a screenshot of the document `revision` once another replaced it.
+    fn still_shows(&self, context: &str, revision: u64) -> Result<()> {
+        if self.page(context, |p| p.revision)? != revision {
+            return Err(engine("page changed during screenshot; retry"));
+        }
+        Ok(())
+    }
+
+    /// A picture of the document `revision`.
+    async fn capture(&self, context: &str, revision: u64, area: &Area) -> Result<Screenshot> {
+        let mut params = json!({ "context": context, "origin": "viewport" });
+        match area {
+            Area::Viewport => {}
+            Area::FullPage => params["origin"] = json!("document"),
+            Area::Recording(_) => return Err(engine("Firefox has no element recording stream")),
+            Area::Element(r) => {
+                let (number, issued) = self.number(context, r)?;
+                let measure = format!("({ELEMENT_BOX})({number})");
+                let found = from_page_json(&self.evaluate(context, measure).await?)
+                    .map_err(|e| engine(format!("invalid element box: {e}")))?;
+                let [x, y, width, height] = match found {
+                    BoxResult::Ok { rect } => rect,
+                    BoxResult::Stale => return Err(self.stale(context, r, issued).await),
+                    BoxResult::Hidden => {
+                        return Err(EngineError::NotInteractable(
+                            r.clone(),
+                            "element has no visible box".into(),
+                        ));
+                    }
+                };
+                params["origin"] = json!("document");
+                params["clip"] =
+                    json!({ "type": "box", "x": x, "y": y, "width": width, "height": height });
+            }
+        }
+        let shot = self
+            .call("browsingContext.captureScreenshot", params, CALL)
+            .await?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(shot["data"].as_str().unwrap_or_default())
+            .map_err(|e| engine(format!("invalid screenshot data: {e}")))?;
+        self.still_shows(context, revision)?;
+        Ok(Screenshot {
+            png,
+            revision,
+            element: None,
+            geometry: None,
+        })
+    }
+
     /// Whether a script ran in the blank page Firefox shows in the moment before
     /// it tells of a crash.
     async fn went_blank(&self, context: &str) -> bool {
@@ -1604,46 +1654,15 @@ impl Context for FirefoxContext {
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
         let context = self.awake(tab).await?;
         let revision = self.page(&context, |p| p.revision)?;
-        let mut params = json!({ "context": *context, "origin": "viewport" });
-        match area {
-            Area::Viewport => {}
-            Area::FullPage => params["origin"] = json!("document"),
-            Area::Recording(_) => return Err(engine("Firefox has no element recording stream")),
-            Area::Element(r) => {
-                let (number, issued) = self.number(&context, r)?;
-                let measure = format!("({ELEMENT_BOX})({number})");
-                let found = from_page_json(&self.evaluate(&context, measure).await?)
-                    .map_err(|e| engine(format!("invalid element box: {e}")))?;
-                let [x, y, width, height] = match found {
-                    BoxResult::Ok { rect } => rect,
-                    BoxResult::Stale => return Err(self.stale(&context, r, issued).await),
-                    BoxResult::Hidden => {
-                        return Err(EngineError::NotInteractable(
-                            r.clone(),
-                            "element has no visible box".into(),
-                        ));
-                    }
-                };
-                params["origin"] = json!("document");
-                params["clip"] =
-                    json!({ "type": "box", "x": x, "y": y, "width": width, "height": height });
+        match self.capture(&context, revision, area).await {
+            // Firefox gives a capture up when a frame's process ends under it.
+            // Had the page's own ended, this would be `PageCrashed`.
+            Err(EngineError::Engine(m)) if m.contains("Unable to capture screenshot") => {
+                self.still_shows(&context, revision)?;
+                self.capture(&context, revision, area).await
             }
+            shot => shot,
         }
-        let shot = self
-            .call("browsingContext.captureScreenshot", params, CALL)
-            .await?;
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(shot["data"].as_str().unwrap_or_default())
-            .map_err(|e| engine(format!("invalid screenshot data: {e}")))?;
-        if self.page(&context, |p| p.revision)? != revision {
-            return Err(engine("page changed during screenshot; retry"));
-        }
-        Ok(Screenshot {
-            png,
-            revision,
-            element: None,
-            geometry: None,
-        })
     }
 
     async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
@@ -1711,8 +1730,9 @@ mod tests {
     }
 
     /// A context whose Firefox creates the tabs 1, 2, … each once `create` lets
-    /// it, never answers a load of `http://hangs` and fails one of
-    /// `http://fails`, and the calls this Firefox gets, each with its tab.
+    /// it, never answers a load of `http://hangs`, fails one of `http://fails`
+    /// and gives the first screenshot up, and the calls this Firefox gets, each
+    /// with its tab.
     async fn fake_firefox(
         create: Arc<Notify>,
     ) -> (FirefoxContext, mpsc::UnboundedReceiver<(String, Value)>) {
@@ -1723,6 +1743,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             let mut created = 0;
+            let mut gave_up = false;
             while let Some(Ok(Message::Text(text))) = socket.next().await {
                 let call: Value = serde_json::from_str(&text).unwrap();
                 let (method, params) = (call["method"].as_str().unwrap(), &call["params"]);
@@ -1747,6 +1768,15 @@ mod tests {
                     Some("http://hangs") => continue,
                     Some("http://fails") => {
                         json!({ "type": "error", "id": call["id"], "error": "unknown error" })
+                    }
+                    _ if method == "browsingContext.captureScreenshot" && !gave_up => {
+                        gave_up = true;
+                        json!({
+                            "type": "error",
+                            "id": call["id"],
+                            "error": "unknown error",
+                            "message": "Unable to capture screenshot: ",
+                        })
                     }
                     _ => {
                         let result = json!({ "context": created.to_string() });
@@ -1826,6 +1856,32 @@ mod tests {
         let kept = context.open_tab(Some("http://loads")).await.unwrap();
         assert_eq!(context.tab_ids(), [kept]);
         assert_eq!(lock(&context.opened).0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_screenshot_firefox_gave_up_is_taken_again_of_the_same_document_only() {
+        for navigates in [false, true] {
+            let create = Arc::new(Notify::new());
+            let (context, mut calls) = fake_firefox(create.clone()).await;
+            create.notify_one();
+            let tab = context.open_tab(None).await.unwrap();
+            let (shot, ()) = tokio::join!(context.screenshot(&tab, &Area::Viewport), async {
+                gets(&mut calls, "browsingContext.captureScreenshot").await;
+                if navigates {
+                    let params = json!({ "context": "1", "url": "http://next" });
+                    let method = "browsingContext.navigationCommitted";
+                    record(&mut lock(&context.tabs), method, &params);
+                }
+            });
+            if navigates {
+                let refused = shot.unwrap_err().to_string();
+                assert!(refused.contains("page changed"), "{refused}");
+                assert!(calls.try_recv().is_err(), "the next page is not asked");
+            } else {
+                assert_eq!(shot.unwrap().revision, 1);
+                gets(&mut calls, "browsingContext.captureScreenshot").await;
+            }
+        }
     }
 
     #[test]
