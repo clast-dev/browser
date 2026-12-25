@@ -74,19 +74,27 @@ pub enum AppState {
 /// A pending answer. Dropping it tells the broker that this request's
 /// document or download went away before the app answered.
 pub struct AppDecision {
+    request: u64,
     answer: tokio::sync::oneshot::Receiver<AppAnswer>,
     gone: Option<Box<dyn FnOnce() -> bool + Send>>,
 }
 
 impl AppDecision {
     pub fn new(
+        request: u64,
         answer: tokio::sync::oneshot::Receiver<AppAnswer>,
         gone: impl FnOnce() -> bool + Send + 'static,
     ) -> Self {
         Self {
+            request,
             answer,
             gone: Some(Box::new(gone)),
         }
+    }
+
+    /// Names the request in [`AppRequests::report`].
+    pub fn request(&self) -> u64 {
+        self.request
     }
 
     pub async fn wait(&mut self) -> Option<AppAnswer> {
@@ -119,7 +127,53 @@ pub trait AppRequests: Send + Sync + 'static {
     ) -> Option<AppDecision>;
     /// A tab left its document or closed. `None` ends the whole context.
     fn cancel(&self, tab: Option<&TabId>);
-    fn report(&self, tab: &TabId, activity: FileActivity, outcome: FileOutcome);
+    /// `request` is the one that led to it, if the app was asked. Its
+    /// [`AppDecision`] is dropped after this.
+    fn report(
+        &self,
+        tab: &TabId,
+        activity: FileActivity,
+        outcome: FileOutcome,
+        request: Option<u64>,
+    );
+}
+
+/// The longest name [`download_name`] gives, in bytes, and the longest end
+/// of it that counts as an extension.
+const MAX_NAME: usize = 200;
+const MAX_EXTENSION: usize = 20;
+
+/// How [`Context::navigate`] fails for an address that is a download.
+pub const DOWNLOAD_STARTED: &str = "the address started a download";
+
+/// The name a page gives a download, fit for a file and for showing it: no
+/// path, and no characters that turn its extension around.
+pub fn download_name(raw: &str) -> String {
+    let kept = |c: &char| {
+        !c.is_control()
+            && !matches!(c, '/' | '\\' | ':' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+    };
+    let name: String = raw.chars().filter(kept).collect();
+    let mut name = name.trim().trim_end_matches(['.', ' ']).to_owned();
+    if name.len() > MAX_NAME {
+        // Its end says what the file is.
+        let extension = name.rfind('.').map(|dot| name.split_off(dot));
+        let extension = extension.filter(|e| e.len() <= MAX_EXTENSION);
+        let extension = extension.unwrap_or_default();
+        let mut end = name.len().min(MAX_NAME - extension.len());
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+        name.push_str(&extension);
+    }
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.is_empty() {
+        "download".into()
+    } else {
+        name.into()
+    }
 }
 
 /// Reports lifecycle changes synchronously with the registry update. The
@@ -1726,6 +1780,23 @@ pub trait Context: Send + Sync + 'static {
         }
     }
 
+    /// [`Context::snapshot`], or [`Context::snapshot_root`] with a `root`, and
+    /// the passwords that the engine hid inside any text of it. A later one can
+    /// hide others. Empty for an engine that does not say.
+    fn snapshot_and_hidden(
+        &self,
+        tab: &TabId,
+        root: Option<&str>,
+    ) -> impl Future<Output = Result<(PageSnapshot, Vec<String>)>> + Send {
+        async move {
+            let snapshot = match root {
+                Some(r) => self.snapshot_root(tab, r).await,
+                None => self.snapshot(tab).await,
+            };
+            Ok((snapshot?, Vec::new()))
+        }
+    }
+
     /// Clicks the element behind `r`. A ref from an older revision fails
     /// with [`EngineError::StaleRef`]; it is never re-resolved by role or name.
     fn click(&self, tab: &TabId, r: &str) -> impl Future<Output = Result<()>> + Send;
@@ -1902,6 +1973,14 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Driven>> + Send {
         let _ = (tab, input);
         async { Err(EngineError::Unsupported(Capability::Drive)) }
+    }
+
+    /// [`Context::drive`] for what the service sends to close what a person
+    /// left open in a tab: an empty composition, a release outside the page or
+    /// the tab's own density. It can come after the person went on to another
+    /// tab, so it does not count as their input.
+    fn undo(&self, tab: &TabId, input: &DriveInput) -> impl Future<Output = Result<Driven>> + Send {
+        self.drive(tab, input)
     }
 
     /// [`Context::drive`] for a client that shows popups itself (#15): a
@@ -2526,6 +2605,16 @@ mod tests {
 
     /// Two operations in flight at once: each gets only its own reload,
     /// whichever finishes first (OCR finding on #633).
+    #[test]
+    fn a_long_download_name_keeps_its_extension() {
+        use super::{MAX_NAME, download_name};
+        let name = download_name(&format!("{}.tar.gz", "ä".repeat(150)));
+        assert!(name.len() <= MAX_NAME && name.ends_with("ä.gz"), "{name}");
+        assert_eq!(download_name("../\u{202e}a.txt. "), "..a.txt");
+        assert_eq!(download_name(&"a".repeat(300)), "a".repeat(MAX_NAME));
+        assert_eq!(download_name(" . "), "download");
+    }
+
     #[tokio::test]
     async fn a_reload_is_reported_to_the_operation_that_did_it() {
         let (go, wait) = tokio::sync::oneshot::channel::<()>();

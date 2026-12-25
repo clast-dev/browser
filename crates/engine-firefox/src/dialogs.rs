@@ -11,7 +11,7 @@ use clast_browser_engine::{Dialog, DialogKind, EngineError, Result, TabId};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::drive::UNSWALLOW;
+use crate::drive::FRAME_WITHIN;
 use crate::{CALL, FirefoxContext, bounded, lock};
 
 /// How long Firefox gets to report that an answered dialog is gone.
@@ -71,8 +71,8 @@ impl FirefoxContext {
             return Err(EngineError::DialogOpen(open.dialog.clone()));
         }
         // A release a dialog cut short left the page's clicks swallowed.
-        if self.set_swallowing(context, false) {
-            self.each_document(context, UNSWALLOW).await;
+        if let Some(target) = self.set_swallowing(context, None) {
+            self.unswallow(context, &target, FRAME_WITHIN).await;
         }
         let opened = async {
             let open = shown.wait_for(Option::is_some).await;
@@ -95,7 +95,7 @@ impl FirefoxContext {
     /// Answers the dialog open in `tab`; returns once it is gone.
     pub(crate) async fn answer(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
         let none = || EngineError::NoDialog(tab.0.clone());
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         let mut shown = self.shown(&context)?;
         let open = shown.borrow_and_update().clone().ok_or_else(none)?;
         let mut params = json!({ "context": open.context, "accept": accept });
@@ -118,7 +118,7 @@ impl FirefoxContext {
         }
         // Without Firefox's word that it closed, the answer still stands.
         if matches!(answered, Ok(()) | Err(EngineError::NoDialog(_)))
-            && let Some(page) = lock(&self.tabs).0.get(&context)
+            && let Some(page) = lock(&self.tabs).0.get(&*context)
         {
             page.dialog
                 .send_if_modified(|now| now.take_if(|now| now.id == open.id).is_some());

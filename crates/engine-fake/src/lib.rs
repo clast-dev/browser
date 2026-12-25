@@ -651,6 +651,11 @@ impl FakeContext {
         }
     }
 
+    fn logged(&self, line: &str) -> bool {
+        let log = self.log.as_ref();
+        log.is_some_and(|log| lock(log).iter().any(|l| l == line))
+    }
+
     fn with_tab<T>(
         &self,
         tab: &TabId,
@@ -688,10 +693,16 @@ impl FakeContext {
     /// contains `select` answers [`fake_select`] with the next id;
     /// `drive_choose t1 <popup> <index>` and `drive_color t1 <popup>
     /// <value>` log a pick, and a choose of index 2 or beyond is not
-    /// interactable.
+    /// interactable. Input to a tab whose URL contains `hangs` waits until a
+    /// test adds the line `awake` to the log.
     async fn drive_fake(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
         if !self.shows {
             return Err(EngineError::Unsupported(Capability::Drive));
+        }
+        while self.with_page(tab, |page| page.history[page.index].0.contains("hangs"))?
+            && !self.logged("awake")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let (refusals, select, closes) = self.with_page(tab, |page| {
             let url = &page.history[page.index].0;
@@ -946,8 +957,13 @@ impl Context for FakeContext {
     }
 
     /// Every tab counts as idle: answers all of them, so tests see which
-    /// workspaces the service asks to freeze.
+    /// workspaces the service asks to freeze. One whose URL contains
+    /// `stuckfreeze` never answers.
     async fn freeze_idle(&self, _idle: std::time::Duration) -> Result<Vec<TabId>> {
+        let stuck = |page: &Page| page.history[page.index].0.contains("stuckfreeze");
+        if (self.tabs.lock().unwrap_or_else(|e| e.into_inner()).1.iter()).any(|(_, p)| stuck(p)) {
+            std::future::pending::<()>().await;
+        }
         let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
         Ok(tabs.1.iter().map(|(id, _)| TabId(id.clone())).collect())
     }
@@ -1010,7 +1026,8 @@ impl Context for FakeContext {
                         let (apps, tab) = (apps.clone(), tab.clone());
                         tokio::spawn(async move {
                             if matches!(answer.wait().await, Some(AppAnswer::Save { .. })) {
-                                apps.report(&tab, FileActivity::Download, FileOutcome::Finished);
+                                let (saved, request) = (FileOutcome::Finished, answer.request());
+                                apps.report(&tab, FileActivity::Download, saved, Some(request));
                             }
                         });
                     }

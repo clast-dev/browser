@@ -152,24 +152,35 @@ struct Starting<'a> {
 
 impl Drop for Starting<'_> {
     fn drop(&mut self) {
-        if self.done {
-            return;
-        }
         if let Some(page) = lock(&self.tab.tabs).0.get_mut(self.context) {
-            page.picking.take_if(|pick| pick.id == self.id);
-            page.pick_ends.retain(|(id, _)| *id != self.id);
+            page.starting_pick = None;
+            if !self.done {
+                page.picking.take_if(|pick| pick.id == self.id);
+                page.pick_ends.retain(|(id, _)| *id != self.id);
+            }
         }
-        self.tab.send_removal(self.context, self.id);
+        if self.done {
+            // It can have ended already.
+            self.tab.changes.notify_one();
+        } else {
+            self.tab.send_removal(self.context, self.id);
+        }
     }
 }
 
 impl FirefoxContext {
-    /// How the tab's picks ended since the last call, oldest first.
+    /// How the tab's picks ended since the last call, oldest first. One whose
+    /// start has not succeeded yet is left out: it may never have been one.
     pub fn pick_ends(&self, tab: &TabId) -> Result<Vec<TabEventKind>> {
         let context = self.context(tab)?;
         let mut tabs = lock(&self.tabs);
-        let page = tabs.0.get_mut(&context);
-        let ends = page.map_or_else(Vec::new, |page| std::mem::take(&mut page.pick_ends));
+        let ends = tabs.0.get_mut(&context).map_or_else(Vec::new, |page| {
+            let starting = page.starting_pick;
+            let ends = std::mem::take(&mut page.pick_ends);
+            let (kept, ends) = ends.into_iter().partition(|(id, _)| Some(*id) == starting);
+            page.pick_ends = kept;
+            ends
+        });
         drop(tabs);
         for (id, end) in &ends {
             // A new document ended the pick, and its overlay may have come in
@@ -182,7 +193,7 @@ impl FirefoxContext {
     }
 
     pub(crate) async fn start_pick(&self, tab: &TabId) -> Result<()> {
-        let context = &self.context(tab)?;
+        let context = &self.awake(tab).await?;
         // No click reaches the overlay behind a dialog.
         self.unless_dialog(context, self.install_pick(tab, context))
             .await
@@ -204,6 +215,7 @@ impl FirefoxContext {
                 id,
                 revision: page.revision,
             });
+            page.starting_pick = Some(id);
         }
         let mut starting = Starting {
             tab: self,
@@ -286,6 +298,7 @@ impl FirefoxContext {
 mod tests {
     use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
+    use clast_browser_engine::Context as _;
     use futures_util::{SinkExt, StreamExt};
     use tokio::sync::{Notify, mpsc};
     use tokio_tungstenite::tungstenite::Message;
@@ -330,8 +343,9 @@ mod tests {
             tabs,
             next_ref: Arc::new(AtomicU64::new(1)),
             changes: Arc::new(Notify::new()),
+            mouse: Arc::default(),
             user_context: "u".into(),
-            opened: Mutex::new((vec![(tab.clone(), "top".into())], 1)),
+            opened: Mutex::new((vec![(tab.clone(), "top".into())], 1)).into(),
         };
         (context, tab, calls, say)
     }
@@ -392,6 +406,11 @@ mod tests {
         let replaced = async {
             let install = installs(&mut calls, &say).await;
             say.send(commit.clone()).unwrap();
+            while running() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Asked for between the commit and Firefox's answer.
+            assert!(context.pick_ends(&tab).unwrap().is_empty());
             let refused = json!({ "type": "boolean", "value": false });
             say.send(answer(&install, refused)).unwrap();
         };
@@ -423,6 +442,28 @@ mod tests {
             "{ends:?}"
         );
         assert_eq!(removed(&mut calls).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_title_read_while_the_page_is_replaced_is_read_again() {
+        let (context, tab, mut calls, say) = session().await;
+        let title = |text: &str| json!({ "type": "string", "value": json!(text).to_string() });
+        let replaced = async {
+            let read = next(&mut calls).await;
+            let commit = json!({ "context": "top", "url": "https://b.test/" });
+            let method = "browsingContext.navigationCommitted";
+            say.send(json!({ "type": "event", "method": method, "params": commit }))
+                .unwrap();
+            say.send(answer(&read, title("A"))).unwrap();
+            let read = next(&mut calls).await;
+            say.send(answer(&read, title("B"))).unwrap();
+        };
+        let (info, ()) = tokio::join!(context.tab_info(&tab), replaced);
+        let info = info.unwrap();
+        assert_eq!(
+            (&*info.title, &*info.url, info.revision),
+            ("B", "https://b.test/", 1)
+        );
     }
 
     #[test]

@@ -372,6 +372,29 @@ It also declares `response_body`, apart from `network`: a host from before
 that call cannot parse it, so the service answers `unsupported` itself for a
 host that does not declare it.
 
+A host that runs a tab's calls one at a time, in the order they come, declares
+`tab_order`, as Firefox's does. It cannot give back a call it was sent. So the
+service keeps a page load, `stop`, `close_tab` or `set_viewport` until the host
+has answered the tab's earlier calls, except screenshots of the viewport, and
+refuses it when a person takes the tab meanwhile. The tab's later calls wait
+behind it. One `close_tab` comes sooner: when the client of an `open_tab` is
+gone before the host answered it, the service closes the tab at once. The host
+should then stop the load, not finish it first, and run the close before the
+tab's calls that wait. A host without `tab_order` gets no such call, because it
+could run the close before the open.
+
+A host that puts the pages of idle tabs to rest by itself, and wakes one before
+a call that needs it, declares `freeze`, as Firefox's does. It also gets `wake`
+for a tab that is not asleep: when a person takes the tab or a workflow starts
+in it, and again and again for every tab of a session that has to stay awake
+without calls. Each `wake` runs the page again and starts its idle time over.
+
+A host that declares `drive` can get a person's input for one tab while it still
+handles an input for another, as when the first one's page hangs. Each input
+must reach its own tab. An input with `undo` closes what the person left open
+in a tab, such as a composition or a held button. It can come after they went on
+to another tab, so it must not leave the focus in this one.
+
 The fixture checks typed `Unsupported` errors for trace and recording.
 Request mocking is outside the engine and socket APIs. The fixture checks
 WebKit's full capability list. A typed mock rejection has no callable

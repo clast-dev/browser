@@ -107,7 +107,9 @@ pub(crate) fn check(
 /// or, for a press step (its second), when the chord is refused with the
 /// keys this connection holds.
 pub(crate) type Held<'a> = dyn Fn(bool, Option<&Chord>) -> Result<(), ErrorBody> + Sync + 'a;
-type ObserveSnapshot<'a> = dyn Fn(&clast_browser_engine::PageSnapshot) + Sync + 'a;
+/// Takes a snapshot, the passwords the engine hid in it, and whether it shows
+/// what the step looked for.
+type ObserveSnapshot<'a> = dyn Fn(&clast_browser_engine::PageSnapshot, &[String], bool) + Sync + 'a;
 /// For a session that shows revealed passwords: takes the text of a condition
 /// that only its own snapshot shows, which the journal must hide.
 type ObserveRevealed<'a> = dyn Fn(&str) + Sync + 'a;
@@ -163,6 +165,7 @@ pub(crate) async fn run<C: Context>(
         items,
         secrets,
         Redactor::new(secrets),
+        true,
         observe_snapshot,
         false,
         None,
@@ -176,7 +179,8 @@ pub(crate) async fn run<C: Context>(
 /// takeover to stop. `held` is checked before each step and while a step
 /// waits, so a takeover stops the workflow there. Steps that name a secret
 /// send its value from `secrets`, which [`check`] has matched to them. What the
-/// steps read hides those and any earlier ones, `known`.
+/// steps read hides those and any earlier ones, `known`. `hides` is whether the
+/// errors of skipped steps hide what the tab's password fields held.
 ///
 /// A saved step finds its element by its candidates, then its post-condition
 /// must hold; one that needs a variable the replay lacks stops the run
@@ -192,6 +196,7 @@ pub(crate) async fn run_planned<C: Context>(
     items: Vec<Planned>,
     secrets: &BTreeMap<String, SecretValue>,
     known: Option<Arc<Redactor>>,
+    hides: bool,
     observe_snapshot: &ObserveSnapshot<'_>,
     observe_selectors: bool,
     observe_revealed: Option<&ObserveRevealed<'_>>,
@@ -338,6 +343,13 @@ pub(crate) async fn run_planned<C: Context>(
                 }
             }
             Err(Failure::Error(e)) if optional && skippable(&e, runner.deadline) => {
+                // Now, as the tab can close before the workflow ends.
+                let e = if hides {
+                    let passwords = ctx.typed_passwords(tab).await;
+                    crate::hidden_error(e, passwords, runner.known.as_deref())
+                } else {
+                    e
+                };
                 ran.skipped.push((i, e));
             }
             Err(failure) => {
@@ -418,15 +430,16 @@ impl<C: Context> Runner<'_, C> {
             Step::Extract { target } => {
                 self.needs(Capability::SnapshotRoot)?;
                 let r = self.element(&target).await?;
-                let snap = self
+                let (snap, hidden) = self
                     .ctx
-                    .snapshot_root(self.tab, &r)
+                    .snapshot_and_hidden(self.tab, Some(&r))
                     .await
                     .map_err(|e| crate::fail(e.before_input()))?;
                 // Now, as the tab can close before the workflow ends.
                 let passwords = self.ctx.typed_passwords(self.tab).await;
                 let passwords = passwords.map_err(crate::fail)?;
-                let known = self.known.as_ref().and_then(|r| r.over(&passwords));
+                let known = self.known.as_ref();
+                let known = known.and_then(|r| r.over([&hidden[..]]));
                 let (frame, own) = crate::scope::own_text(&snap.text);
                 let mut url = frame.map_or(snap.url, str::to_owned);
                 secrets::hide_address(&passwords, known.as_deref(), &mut url);
@@ -716,8 +729,8 @@ impl<C: Context> Runner<'_, C> {
             Candidate::Css(css) => css.clone(),
             Candidate::Role { role, name } => {
                 self.needs(Capability::Snapshot)?;
-                let snap = self.ctx.snapshot(self.tab).await.map_err(crate::fail)?;
-                (self.observe_snapshot)(&snap);
+                let read = self.ctx.snapshot_and_hidden(self.tab, None).await;
+                let (snap, hidden) = read.map_err(crate::fail)?;
                 // The page's own elements only: a saved step names no frame, and
                 // another site's could have a control that looks the same.
                 let mut named = crate::scope::refs(&snap.text)
@@ -725,7 +738,9 @@ impl<C: Context> Runner<'_, C> {
                         r.frame.is_none() && r.role == role && r.name.as_ref() == Some(name)
                     })
                     .map(|r| r.reference.to_owned());
-                return Ok(named.next().map(|first| (first, named.next().is_some())));
+                let found = named.next().map(|first| (first, named.next().is_some()));
+                (self.observe_snapshot)(&snap, &hidden, found.is_some());
+                return Ok(found);
             }
         };
         self.needs(Capability::Locate)?;
@@ -906,19 +921,21 @@ impl<C: Context> Runner<'_, C> {
                         return Ok(false);
                     }
                 }
-                let snap = self.ctx.snapshot(self.tab).await;
-                if let Ok(snap) = &snap {
-                    (self.observe_snapshot)(snap);
-                }
+                let read = self.ctx.snapshot_and_hidden(self.tab, None).await;
+                let read = read.map(|(snap, hidden)| {
+                    let found = found(&snap);
+                    (self.observe_snapshot)(&snap, &hidden, found);
+                    found
+                });
                 if let Some(observe) = self.observe_revealed {
                     // The session's own snapshot had it. This one only tells
                     // the journal whether it may keep the text.
-                    if !snap.is_ok_and(|snap| found(&snap)) {
+                    if !read.unwrap_or_default() {
                         observe(text);
                     }
                     return Ok(true);
                 }
-                Ok(found(&snap.map_err(crate::fail)?))
+                read.map_err(crate::fail)
             }
             Condition::Url(part) => {
                 let info = self.ctx.tab_info(self.tab).await.map_err(crate::fail)?;
@@ -1193,7 +1210,7 @@ mod tests {
             "t1",
             steps,
             &BTreeMap::new(),
-            &|_| {},
+            &|_, _, _| {},
         )
         .await;
         let skipped: Vec<u32> = ran.skipped.iter().map(|(i, _)| *i).collect();
@@ -1232,7 +1249,17 @@ mod tests {
         let held = |_: bool, _: Option<&Chord>| Ok(());
         let caps = engine.capabilities();
         let none = BTreeMap::new();
-        let run = run(&ctx, caps, &tab, &held, &holds, "t1", steps, &none, &|_| {});
+        let run = run(
+            &ctx,
+            caps,
+            &tab,
+            &held,
+            &holds,
+            "t1",
+            steps,
+            &none,
+            &|_, _, _| {},
+        );
         let (ran, ()) = tokio::join!(run, close);
         let Some((1, Failure::Error(e))) = &ran.failed else {
             panic!("the first sleep should fail")
@@ -1273,7 +1300,8 @@ mod tests {
             items,
             &BTreeMap::new(),
             None,
-            &|_| {},
+            true,
+            &|_, _, _| {},
             false,
             None,
         )
@@ -1313,7 +1341,8 @@ mod tests {
             items,
             &BTreeMap::new(),
             None,
-            &|_| {},
+            true,
+            &|_, _, _| {},
             false,
             None,
         )

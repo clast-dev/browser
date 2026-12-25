@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    AnchorLookup, Client, Condition, ErrorCode, Event, NetworkFilter, Notice, SecretValue,
-    SnapshotScope, Step, Tab, Target, WorkspaceEngine, WorkspaceOptions,
+    AnchorLookup, Client, Condition, ElementAnchor, ErrorCode, Event, FailedStep, NetworkFilter,
+    Notice, SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Text, WorkflowStep,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::certificate_hosts::{https, private};
 use super::{
     Service, agent_session, events_until, journaling, journaling_service, opened, pick_result,
     ref_of, save_all,
@@ -28,6 +30,12 @@ const PASSWORD: &str = "Hunter22";
 /// title to the browser, which shows the address. `/changing` comes with
 /// another value after its first visit. `/telling` says the value in dialogs
 /// and opens it in other tabs, and `/working?q=` is busy when told to.
+/// `/held?q=` answers its first visit whole, later ones and any with `&now`
+/// never to the end. `/typing` changes its field for 3 seconds before it says
+/// so. `/short` has
+/// two short values in fields, and a key that holds both. `/labelled` adds a
+/// button with the value in its label, its section's label and its text, which
+/// an anchor cuts off inside the value.
 async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -40,7 +48,25 @@ async fn serve() -> u16 {
                 let read = stream.read(&mut request).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..read]).into_owned();
                 let path = request.split(' ').nth(1).unwrap_or_default();
+                if path.starts_with("/held")
+                    && (path.ends_with("&now") || visits.fetch_add(1, Ordering::Relaxed) > 0)
+                {
+                    // Chromium takes the start of an answer for the page.
+                    let start = b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 99\r\n\r\n<p>";
+                    let _ = stream.write_all(start).await;
+                    std::future::pending::<()>().await;
+                }
                 let body = match path {
+                    "/short" => "<title>Login</title><label>Code <input id=d type=password value=ab></label>\
+                         <label>Old <input id=c type=password value=a></label>\
+                         <button onclick=\"c.remove(); d.type = 'text'; this.textContent = 'Gone'\">Drop</button>\
+                         <p>Key my-ab-data-key</p>"
+                        .to_owned(),
+                    "/typing" => "<title>Login</title><label>Code <input id=d type=password></label><p id=o></p>\
+                         <script>let n = 0; setInterval(() => { d.value = 'typed-' + n++;\
+                         d.dispatchEvent(new Event('input'));\
+                         if (n === 60) o.textContent = 'Ready'; }, 50)</script>"
+                        .to_owned(),
                     "/framed" => "<title>Outer</title><p id=o></p>\
                          <iframe title=Login src=/frame></iframe>\
                          <script>onmessage = (e) => o.textContent = 'Heard ' + e.data;</script>"
@@ -56,6 +82,12 @@ async fn serve() -> u16 {
                          <script>a.href = location.href; console.log('at ' + location.href);\
                          fetch('/next')</script>"
                         .to_owned(),
+                    "/labelled" => "<title>Login</title>\
+                         <label>Code <input id=c type=password></label>\
+                         <button onclick=\"const v = c.value; o.insertAdjacentHTML('beforeend',\
+                         `<section aria-label='For ${v}'><button aria-label='Copy ${v}'>\
+                         ${'x'.repeat(58)} ${v}</button></section>`)\">Show</button><div id=o></div>"
+                        .to_owned(),
                     "/telling" => format!(
                         "<title>Login</title>\
                          <label>Code <input id=c type=password></label>\
@@ -67,7 +99,8 @@ async fn serve() -> u16 {
                          <button onclick=\"window.open('/telling')\">Twin</button>\
                          <button onclick=\"window.open('http://b.localhost:{port}/telling')\">Stranger</button>\
                          <button onclick=\"document.title = 'T ' + c.value; this.textContent = 'Named'\">Name</button>\
-                         <button onclick=\"location = '/working?q=' + c.value\">Go</button>"
+                         <button onclick=\"location = '/working?q=' + c.value\">Go</button>\
+                         <button onclick=\"location = '/held?q=' + c.value\">Hold</button>"
                     ),
                     path if path.starts_with("/working") => "<title>Work</title>\
                          <button onclick=work()>Work</button><p id=o></p>\
@@ -75,6 +108,7 @@ async fn serve() -> u16 {
                          const until = performance.now() + 200; while (performance.now() < until);\
                          o.textContent = 'Worked'; }</script>"
                         .to_owned(),
+                    path if path.starts_with("/held") => "<button>Held</button>".to_owned(),
                     path if path.starts_with("/next") => {
                         "<title>Next</title><button>Go on</button><input value=Hunter22-key>"
                             .to_owned()
@@ -468,6 +502,264 @@ async fn extracts_no(secret: &str) {
     );
 }
 
+/// One short password is still in its field, which the page reveals: the engine
+/// hides that one only.
+#[tokio::test]
+async fn an_extract_hides_a_secret_whole_when_some_short_passwords_are_in_a_field() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://a.localhost:{port}/short");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    press(agent, &tab, "Drop").await.unwrap();
+    let text = shows(agent, &tab, "Gone").await;
+    assert!(text.contains("Key my-[secret]-data-key"), "{text}");
+    let steps = [
+        Step::Extract {
+            target: Target::Selector("body".into()),
+        },
+        Step::Press {
+            target: None,
+            key: "Escape".into(),
+        },
+    ];
+    let secrets = [("s".into(), SecretValue("my-ab-data-key".into()))].into();
+    let report = agent.automation();
+    let report = report.workflow_with_secrets(&tab, steps, secrets).await;
+    let report = report.unwrap();
+    let read = &report.extracted[0].text.text;
+    assert!(read.contains("Key [secret]"), "{report:?}");
+    assert!(!read.contains("-key"), "{report:?}");
+    let handle = &report.evidence[0].handle;
+    let kept = agent.automation().evidence(handle).await.unwrap();
+    let kept = format!("{kept:?}");
+    assert!(
+        kept.contains("Key [secret]") && !kept.contains("-key"),
+        "{kept}"
+    );
+}
+
+/// The text an agent saw holds what the engine left of a secret.
+#[tokio::test]
+async fn the_journal_hides_a_secret_whole_in_a_check_beside_a_short_password() {
+    checks_what_is_left_of_a_secret(None).await;
+}
+
+/// The engine hides the longer one from then on, which leaves other parts of
+/// the secret.
+#[tokio::test]
+async fn the_journal_hides_a_secret_whole_in_a_check_before_a_longer_password() {
+    let field = Target::Selector("#d".into());
+    let text = Text::Plain("ab-d".into());
+    let fill = Step::Fill {
+        target: field,
+        text,
+    };
+    checks_what_is_left_of_a_secret(Some(fill)).await;
+}
+
+async fn checks_what_is_left_of_a_secret(then: Option<Step>) {
+    let (service, port) = (journaling_service().await, serve().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let page = format!("http://a.localhost:{port}/short");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    press(&mut agent, &tab, "Drop").await.unwrap();
+    shows(&mut agent, &tab, "Gone").await;
+    let that = Condition::Text("Key my-[secret]-data-key".into());
+    let steps = [Step::Assert { that }].into_iter().chain(then);
+    let event = journaled(&mut owner, &mut agent, &session, &tab, steps).await;
+    assert!(event.contains("[secret]"), "{event}");
+    assert!(!event.contains("-key"), "{event}");
+}
+
+/// Each of its reads hides another password, and only the last has the text.
+#[tokio::test]
+async fn the_journal_keeps_the_text_of_a_wait_while_a_password_changes() {
+    let (service, port) = (journaling_service().await, serve().await);
+    let (mut owner, mut agent, session) = journaling(&service).await;
+    let page = format!("http://a.localhost:{port}/typing");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let wait = Step::Wait {
+        until: Condition::Text("Ready".into()),
+        timeout_ms: Some(30_000),
+    };
+    let event = journaled(&mut owner, &mut agent, &session, &tab, [wait]).await;
+    assert!(event.contains("Ready"), "{event}");
+}
+
+/// The journal's event of a workflow with these steps and the secret
+/// `my-ab-data-key`.
+async fn journaled(
+    owner: &mut Client,
+    agent: &mut Client,
+    session: &str,
+    tab: &Tab,
+    steps: impl IntoIterator<Item = Step>,
+) -> String {
+    let secrets = [("s".into(), SecretValue("my-ab-data-key".into()))].into();
+    let report = agent.automation();
+    let report = report.workflow_with_secrets(tab, steps, secrets).await;
+    assert_eq!(report.unwrap().failed, None);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "the journal never caught up");
+        let shown = owner.automation().journal_show(session, None).await;
+        let mut events = shown.unwrap().0.into_iter();
+        if let Some(event) = events.find(|e| e.op == "workflow") {
+            return format!("{event:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A reload that runs into its timeout names no address, a navigation does.
+#[tokio::test]
+async fn an_error_hides_a_password_in_the_address_of_a_slow_load() {
+    let (service, port) = (Service::start().await, serve().await);
+    let reloads = async {
+        let agent = &mut service.workspace().await;
+        let tab = telling(agent, port).await;
+        press(agent, &tab, "Hold").await.unwrap();
+        shows(agent, &tab, "Held").await;
+        agent.reload(&tab).await.unwrap_err()
+    };
+    let navigates = async {
+        let agent = &mut service.workspace().await;
+        let tab = telling(agent, port).await;
+        let url = format!("http://a.localhost:{port}/held?q={PASSWORD}&now");
+        agent.navigate(&tab, &url).await.unwrap_err()
+    };
+    let (reload, load) = tokio::join!(reloads, navigates);
+    for error in [&reload, &load] {
+        assert_eq!(error.code(), Some(ErrorCode::Timeout), "{error}");
+        assert!(!error.to_string().contains(PASSWORD), "{error}");
+    }
+    let address = format!("load of http://a.localhost:{port}/held?q=[secret]&now");
+    assert!(load.to_string().contains(&address), "{load}");
+}
+
+/// A reload names its address when the page's certificate is refused. The
+/// value is a short one, which counts where it is all of a parameter.
+#[tokio::test]
+async fn an_error_hides_a_password_in_the_address_of_a_reload_that_fails() {
+    let (service, port, secure) = (Service::start().await, serve().await, https::serve().await);
+    let agent = &mut private(&service).await;
+    let tab = telling_of(agent, port, "482").await;
+    // With no host left Chromium would show its own error page instead.
+    for host in ["localhost", "127.0.0.1"] {
+        let hosts = agent.automation().add_certificate_host(host).await;
+        hosts.unwrap();
+    }
+    let page = format!("https://localhost:{secure}/?q=");
+    agent.navigate(&tab, &format!("{page}482")).await.unwrap();
+    let hosts = agent.automation();
+    let hosts = hosts.remove_certificate_hosts(Some("localhost")).await;
+    hosts.unwrap();
+    let error = agent.reload(&tab).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NavigationFailed), "{error}");
+    let shown = format!("{page}[secret]: net::ERR_CERT");
+    assert!(error.to_string().contains(&shown), "{error}");
+}
+
+/// What a call and a workflow's steps say of an address that fails to load,
+/// with the password in it that the tab's field holds.
+async fn failed_loads(agent: &mut Client, port: u16) -> [String; 3] {
+    let tab = telling(agent, port).await;
+    // Chromium refuses this port at once.
+    let url = format!("http://127.0.0.1:1/?q={PASSWORD}");
+    let error = agent.navigate(&tab, &url).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NavigationFailed), "{error}");
+    let go = |optional| WorkflowStep {
+        step: Step::Navigate { url: url.clone() },
+        optional,
+    };
+    let report = agent.automation().workflow(&tab, [go(true), go(false)]);
+    let report = report.await.unwrap();
+    let step = |failed: &FailedStep| failed.error.message.clone();
+    let failed = report.failed.as_ref().map(step).unwrap();
+    [error.to_string(), step(&report.skipped[0]), failed]
+}
+
+#[tokio::test]
+async fn an_error_hides_a_password_in_an_address_that_fails_to_load() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    for error in failed_loads(agent, port).await {
+        assert!(error.contains("http://127.0.0.1:1/?q=[secret]"), "{error}");
+        assert!(
+            error.contains("ERR_") && !error.contains(PASSWORD),
+            "{error}"
+        );
+    }
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let options = WorkspaceOptions::new(WorkspaceEngine::Chromium).show_revealed_passwords();
+    let grant = owner.create_workspace_on(options).await.unwrap();
+    let agent = &mut Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    for error in failed_loads(agent, port).await {
+        assert!(error.contains("/?q=Hunter22"), "{error}");
+    }
+}
+
+/// What to hide in the error is not known any more, so none of the page's
+/// text is in it.
+#[tokio::test]
+async fn an_error_of_a_tab_that_closed_says_so_and_not_its_address() {
+    let (service, port) = (Service::start().await, serve().await);
+    let grant = (Client::connect(&service.socket, &service.owner_token()).await)
+        .unwrap()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let client = Client::connect(&service.socket, &grant.token).await;
+        clients.push(client.unwrap());
+    }
+    let [agent, other] = &mut clients[..] else {
+        unreachable!("two clients")
+    };
+    let tab = telling(agent, port).await;
+    // Takes the load that the tab closes in, and never answers it.
+    let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/?q={PASSWORD}", held.local_addr().unwrap());
+    // It fails before the tab closes, and says why.
+    let wrong = WorkflowStep {
+        step: Step::Press {
+            target: None,
+            key: "NotAKey".into(),
+        },
+        optional: true,
+    };
+    let refused = WorkflowStep {
+        step: Step::Navigate {
+            url: format!("http://127.0.0.1:1/?q={PASSWORD}-key"),
+        },
+        optional: true,
+    };
+    let steps = [wrong, refused, Step::Navigate { url }.into()];
+    let secrets = [("s".into(), SecretValue(format!("{PASSWORD}-key")))].into();
+    let running = agent.automation();
+    let running = running.workflow_with_secrets(&tab, steps, secrets);
+    let (report, closed) = tokio::join!(running, async {
+        // The steps before that load are over.
+        let _loading = held.accept().await.unwrap();
+        other.close_tab(&tab).await
+    });
+    closed.unwrap();
+    let report = report.unwrap();
+    let skipped = &report.skipped[0].error.message;
+    assert!(skipped.contains("NotAKey"), "{skipped}");
+    // The secret holds the password, and is hidden whole.
+    let skipped = &report.skipped[1].error.message;
+    assert!(skipped.contains("/?q=[secret]: net::ERR_"), "{skipped}");
+    let error = report.failed.unwrap().error;
+    assert!(error.message.contains("closed"), "{error:?}");
+    assert!(!error.message.contains(PASSWORD), "{error:?}");
+}
+
 #[tokio::test]
 async fn a_session_that_shows_revealed_passwords_still_does() {
     let (service, port) = (Service::start().await, serve().await);
@@ -692,11 +984,15 @@ async fn press(agent: &mut Client, tab: &Tab, name: &str) -> Result<(), clast_br
 
 /// `/telling` with the password typed.
 async fn telling(agent: &mut Client, port: u16) -> Tab {
+    telling_of(agent, port, PASSWORD).await
+}
+
+async fn telling_of(agent: &mut Client, port: u16, password: &str) -> Tab {
     let page = format!("http://a.localhost:{port}/telling");
     let tab = agent.open_tab(Some(&page)).await.unwrap();
     let text = agent.snapshot(&tab).await.unwrap().content.text;
     let field = ref_of(&text, "textbox \"Code\"");
-    agent.fill(&tab, &field, PASSWORD).await.unwrap();
+    agent.fill(&tab, &field, password).await.unwrap();
     tab
 }
 
@@ -977,8 +1273,61 @@ async fn notes_and_anchors_hide_a_password_in_addresses_and_still_find_their_ele
     assert!(!kept.to_lowercase().contains("hunter22"), "{kept}");
 }
 
+/// Fills the field of `/labelled`, and picks the button this adds. Answers its
+/// ref, and its anchor as JSON.
+async fn labelled(
+    agent: &mut Client,
+    events: &mut Subscription,
+    tab: &Tab,
+    password: &str,
+) -> (String, ElementAnchor, String) {
+    let text = agent.snapshot(tab).await.unwrap().content.text;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(tab, &field, password).await.unwrap();
+    press(agent, tab, "Show").await.unwrap();
+    let text = agent.snapshot(tab).await.unwrap().content.text;
+    let added = text.rfind("button \"Copy ").unwrap();
+    agent.pick_start(tab).await.unwrap();
+    let button = ref_of(&text[added..], "button \"Copy ");
+    agent.click(tab, &button).await.unwrap();
+    let Event::Picked { r#ref, .. } = pick_result(events, &tab.0).await else {
+        panic!("the click did not pick");
+    };
+    let anchor = agent.anchors().picked(tab, &r#ref).await.unwrap();
+    let saved = serde_json::to_string(&anchor).unwrap();
+    (r#ref, anchor, saved)
+}
+
+/// Both read the same once their passwords are hidden, and are told apart.
 #[tokio::test]
-async fn a_session_that_shows_revealed_passwords_shows_them_in_dialogs_and_notes() {
+async fn an_anchor_hides_a_password_in_the_text_that_finds_its_element() {
+    let (service, port) = (Service::start().await, serve().await);
+    let (mut agent, mut events) = service.subscribed().await;
+    let agent = &mut agent;
+    let page = format!("http://a.localhost:{port}/labelled");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let first = labelled(agent, &mut events, &tab, PASSWORD).await;
+    let second = labelled(agent, &mut events, &tab, "Other333").await;
+    for (_, _, saved) in [&first, &second] {
+        for part in ["For [secret]", "Copy [secret]", "x [secret]"] {
+            assert!(saved.contains(part), "{part}: {saved}");
+        }
+        assert!(
+            !saved.contains("Hunt") && !saved.contains("Othe"),
+            "{saved}"
+        );
+    }
+    for (r#ref, anchor, _) in [&first, &second] {
+        let found = agent.anchors().lookup(&tab, anchor).await.unwrap();
+        assert!(
+            matches!(&found, AnchorLookup::Found { r#ref: there, .. } if there == r#ref),
+            "{found:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_shows_revealed_passwords_shows_them_in_dialogs_notes_and_anchors() {
     let (service, port) = (Service::start().await, serve().await);
     let mut owner = Client::connect(&service.socket, &service.owner_token())
         .await
@@ -1003,6 +1352,15 @@ async fn a_session_that_shows_revealed_passwords_shows_them_in_dialogs_and_notes
         .await
         .unwrap();
     assert!(note.url.contains("?q=Hunter22"), "{note:?}");
+
+    let page = format!("http://a.localhost:{port}/labelled");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let client = Client::connect(&service.socket, &grant.token).await;
+    let mut events = client.unwrap().subscribe().await.unwrap();
+    let (_, anchor, saved) = labelled(agent, &mut events, &tab, PASSWORD).await;
+    assert!(saved.contains("Copy Hunter22"), "{saved}");
+    let found = agent.anchors().lookup(&tab, &anchor).await.unwrap();
+    assert!(matches!(found, AnchorLookup::Found { .. }), "{found:?}");
 }
 
 /// Of the page's site, which takes over the window of the tab's empty first

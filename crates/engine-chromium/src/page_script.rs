@@ -525,9 +525,10 @@ impl Shared {
         });
         let mut live: Vec<_> = live.collect();
         drop(registry);
+        let pages = json!({"filter":[{"type":"page"}]});
         let (Some(origin), Ok(targets)) = (
             site_data::origin(url),
-            self.cdp.call(None, "Target.getTargets", json!({})).await,
+            self.cdp.call(None, "Target.getTargets", pages).await,
         ) else {
             return Vec::new();
         };

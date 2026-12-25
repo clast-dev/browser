@@ -8,15 +8,34 @@ use clast_browser_os::files::{Private, create_private_dir, hard_link_unavailable
 use tempfile::TempDir;
 use tokio::sync::watch;
 
+/// Staging directories start with this, then the owning process's id.
+const PREFIX: &str = "context-";
+
 pub(super) struct Staging(TempDir);
+
+/// Removes the staging directories in `base` whose process is gone.
+fn sweep(base: &Path) {
+    for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let owner = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(PREFIX)?.split_once('-'))
+            .and_then(|(pid, _)| u32::try_from(pid.parse::<i32>().ok()?).ok());
+        if owner.is_some_and(|pid| pid > 0 && !clast_browser_os::process::exists(pid)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
 
 impl Staging {
     pub(super) fn new(profile: &Path) -> io::Result<Self> {
-        // The daemon owns this profile and removes it after an unclean exit.
         let base = profile.join("download-staging");
         create_private_dir(&base)?;
+        // A kept profile still has what a process left that was killed.
+        sweep(&base);
         let mut builder = tempfile::Builder::new();
-        builder.prefix("context-");
+        let prefix = format!("{PREFIX}{}-", std::process::id());
+        builder.prefix(&prefix);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -212,6 +231,26 @@ fn copy_download(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn staging_removes_what_an_ended_process_left_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        ended.wait().unwrap();
+        let running = Staging::new(dir.path()).unwrap();
+        let base = dir.path().join("download-staging");
+        let left = base.join(format!("{PREFIX}{}-abc", ended.id()));
+        fs::create_dir(&left).unwrap();
+        fs::write(left.join("part"), "part").unwrap();
+
+        let another = Staging::new(dir.path()).unwrap();
+        assert!(!left.exists());
+        assert!(running.path().exists() && another.path().exists());
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

@@ -82,6 +82,15 @@ person's [watch and takeover](#a-person-at-the-tab) and
 - Clicks and typed text are DOM events from that sandbox (`isTrusted` false),
   as on hosted WebKit. Key presses, and the Delete that empties a field in
   `fill`, are BiDi input actions, which pages see as trusted.
+- Firefox presses a button or a `<summary>` with Enter or Space, and a checkbox
+  or radio button with Space, only in the tab that has the focus. A page hears
+  of its focus only there, too. An agent's click, text or key gives it to its
+  tab. While a person works in another tab of the workspace, that one keeps the
+  focus, and the engine clicks the control itself (`isTrusted` false). Meanwhile
+  a rich text editor that never had the focus takes no keys, and Enter and Space
+  press nothing in a frame of another site. The focus is free again once an
+  agent clicks, types or presses a key in the person's tab, or that tab is
+  closed. A tab the agent opens takes it for a moment only.
 - Network events cover HTTP(S) pages. Firefox reports none for `file:` URLs.
 - Each context is a BiDi user context: its own cookies and storage.
 - A page's `alert`, `confirm`, `prompt` or leave question stays open until
@@ -89,22 +98,53 @@ person's [watch and takeover](#a-person-at-the-tab) and
   `dialog_open` instead of waiting, and input and navigation are refused until
   the answer. Unlike in Chromium, snapshots and screenshots still work
   meanwhile.
+- A workspace's tabs answer separately: a call on a page that never answers
+  ends with `timeout` and holds up no tab of another site. Pages of one site
+  can share a process, and then hang together. The calls of one tab run in the
+  order they came, one at a time. Only a screenshot of the viewport, which
+  the live view takes too, does not hold up the calls after it: it waits for
+  every frame, and a frame of another site can be busy while the page around it
+  takes input.
+- Each tab, a popup too, is the only one of its own Firefox window, because
+  Firefox sends the mouse to the tab in front of a window. So a page is always
+  `visible`, also behind other tabs, until nobody uses it.
+- A tab no call has used for the `--freeze-after` time (60 seconds) goes to
+  rest: the host minimizes its window. The page then reports `hidden`, and its
+  timers and animation frames run about once a second. It keeps its state and
+  its size. Unlike a frozen Chromium page it still runs: its workers, requests
+  and sound go on. The next call that needs the page restores the window first,
+  which takes about a quarter of a second. Neither step moves the focus.
+  A page at rest that opens a dialog stays hidden until that is answered. When a
+  session begins to keep its tabs awake (`docs/reference.md`), the service asks
+  for that every quarter of the `--freeze-after` time, so one at rest wakes a
+  little later. A time under a second is too short to keep tabs awake reliably.
+  Every window has the size of the headless screen without being maximized,
+  since minimizing a maximized one would give its page another size.
 - A popup a page opens (`window.open`, a `_blank` link) is a tab of the
   context it came from: it is listed after its opener, usable by later calls,
   and freed when closed or with the context. Through a workspace the host
-  looks for new and vanished tabs every 500 ms and after each click or key
-  press, announces a popup with the `opened` host event (id `p<n>`) and so the
-  service emits `tab_opened`. A context counts as a popup only when Firefox reports
-  an `originalOpener` for it, which it does for `noopener` links too.
+  looks for new tabs when Firefox reports one, and for new and vanished tabs
+  every 500 ms and after each click or key press. It announces a popup with the
+  `opened` host event (id `p<n>`) and so the service emits `tab_opened`. A
+  context counts as a popup only when Firefox reports an `originalOpener` for
+  it, which it does for `noopener` links too.
 - A page opens a popup only from user input, and one per input: the profile
   turns Firefox's popup blocker back on, which its remote agent turns off.
   An agent's click or key press counts, and so does a person's pointer or key
   input at the tab, from the pointer press on. An agent's click gives the page
   the user activation a person's click does, once the element is found. Every
-  popup is a tab, one that asks for a size too, and opens behind its opener,
-  which keeps the focus. Firefox refuses the others without telling the
+  popup is a tab, one that asks for a size too. It takes the focus for a moment,
+  until the engine gave its window the size of the others and the focus back to
+  the tab that had it. Firefox refuses the others without telling the
   service, so it sends no `popup_refused` event. The profile hides the bar
   Firefox would show for a refused one, which would resize the page.
+- A page whose process ends, as in a crash, leaves its tab: calls that need the
+  page answer `page_crashed` and the tab says `crashed`, as for Chromium, until
+  it loads a page. In the moment before Firefox reports the crash, a screenshot
+  can show a blank page.
+- When only the process of a frame of another site ends, the page goes on. If
+  Firefox gives a screenshot up over it, the engine waits half a second whether
+  the page itself crashed, and then takes it once more.
 - A pin past its update window warns: eight weeks, counted from the release
   date next to `FIREFOX_VERSION` in `download.rs` (Mozilla ships every four
   weeks, so two releases behind; Chromium's window is the same). Each start
@@ -123,7 +163,12 @@ trusted, and they reach a frame of another site too. Menus and color pickers
 are closed in the page, in its frames as well, and shown by the window. A press
 waits for a page or frame that is busy, and is refused after 20 seconds: sent
 earlier, it could open Firefox's own menu, which nobody sees and which takes
-every later press. Going back loads the page again: Firefox reports no
+every later press. When the service takes the tab back with a button held, it
+lets go of it without a click. That waits only for the page or frame the button
+went down in: until it answers, the tab stays the person's. When a page begins
+to hang just as a move is sent to it, and the person goes on to press a button
+in another tab, that one move can land there. Going back loads the page again:
+Firefox reports no
 navigation for a page it restores from its back/forward cache, so the engine
 turns that cache off.
 
@@ -134,8 +179,11 @@ What differs from Chromium:
 - HTML5 drag and drop does not work: headless Firefox ends the drag as soon as
   it starts. Dragging with mouse events does.
 - Firefox counts a double-click only within one BiDi call. The engine sends the
-  `dblclick` event itself (`isTrusted` false) and selects the word, and both
-  `click` events report a `detail` of 1.
+  `dblclick` event itself (`isTrusted` false) right after the second `click`,
+  and both `click` events report a `detail` of 1. The word is selected before
+  the `dblclick`, but after the handlers of `mouseup` and `click`. As in any
+  browser, a page that prevents the `mousedown` gets no word selected, and one
+  that prevents the `dblclick` does.
 - A page that cannot load shows Firefox's own error page.
 
 ## Bumping

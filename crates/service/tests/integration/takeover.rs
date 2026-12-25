@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::DynEngine;
 use clast_browser_engine_fake::{FAKE_BLOCKING_URL, FakeEngine};
-use clast_browser_sdk::{Client, ErrorCode, Event, Step, Subscription, Tab};
+use clast_browser_sdk::{
+    Client, ErrorCode, Event, MultiplexReply, Op, ReceiptState, Reply, Step, Subscription, Tab,
+};
 use clast_browser_service::Service;
 use serde_json::json;
 
@@ -19,7 +21,9 @@ struct Shared {
     tab: Tab,
     socket: std::path::PathBuf,
     token: String,
-    _dir: tempfile::TempDir,
+    owner: String,
+    session: String,
+    dir: tempfile::TempDir,
 }
 
 /// A workspace with one open tab, reached by a person, an agent and an
@@ -57,7 +61,9 @@ async fn shared() -> Shared {
         tab,
         socket,
         token: grant.token,
-        _dir: dir,
+        owner,
+        session: grant.workspace,
+        dir,
     }
 }
 
@@ -82,6 +88,18 @@ async fn lease_event(events: &mut Subscription) -> Event {
 fn under_control<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) {
     let err = result.expect_err("a mutation ran on a taken-over tab");
     assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
+}
+
+/// Waits until the service runs the change sent with `action`.
+async fn until_running(client: &mut Client, action: &str) {
+    let running = async {
+        while client.automation().receipt(action).await.unwrap().state != ReceiptState::Running {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap_or_else(|_| panic!("{action} never ran"));
 }
 
 #[tokio::test]
@@ -332,6 +350,194 @@ async fn a_change_that_has_not_started_is_refused_after_a_takeover() {
             "{change}"
         );
     }
+}
+
+/// #772: an agent's change that waits while a person takes the tab and hands
+/// it back does not start: it would end what the person left there.
+#[tokio::test]
+async fn a_change_that_waits_through_a_takeover_does_not_start_after_the_hand_back() {
+    let mut shared = shared().await;
+    let mut person = shared.person;
+    for change in ["navigate", "stop", "reload", "close"] {
+        let mut agent = Client::connect(&shared.socket, &shared.token)
+            .await
+            .unwrap();
+        let url = Some("http://fixture.test/slowstart");
+        let tab = agent.open_tab(url).await.unwrap();
+        let before = person.tab_info(&tab).await.unwrap();
+        let changed = tab.clone();
+        agent.set_action(change);
+        let call = tokio::spawn(async move {
+            let refused = match change {
+                "navigate" => agent.navigate(&changed, "http://fixture.test/b").await,
+                "stop" => agent.stop(&changed).await,
+                "reload" => agent.reload(&changed).await,
+                _ => agent.close_tab(&changed).await,
+            };
+            under_control(refused);
+            agent
+        });
+        until_running(&mut shared.agent, change).await;
+        person.browser().take_over(&tab).await.unwrap();
+        person.browser().hand_back(&tab).await.unwrap();
+        assert!(
+            !call.is_finished(),
+            "{change} was over before the hand-back"
+        );
+
+        let mut agent = call.await.unwrap();
+        let after = person.tab_info(&tab).await.unwrap();
+        assert_eq!(
+            (after.url, after.revision),
+            (before.url, before.revision),
+            "{change}"
+        );
+        // A call made after the hand-back runs.
+        agent.navigate(&tab, "http://fixture.test/b").await.unwrap();
+    }
+}
+
+/// #772: also one that waits behind another call of its connection, whether
+/// it came before the takeover or during it.
+#[tokio::test]
+async fn a_change_queued_during_a_takeover_does_not_start_after_the_hand_back() {
+    let mut shared = shared().await;
+    let url = Some("http://fixture.test/slowstart");
+    let tab = shared.agent.open_tab(url).await.unwrap();
+    let agent = Client::connect_negotiated(&shared.socket, &shared.token)
+        .await
+        .unwrap();
+    let agent = agent.multiplex().expect("the service supports v4");
+    let navigate = |action: &str| {
+        let op = Op::Navigate {
+            tab: tab.0.clone(),
+            url: "http://fixture.test/b".into(),
+        };
+        agent.request_with_action(op, Some(action.to_owned()))
+    };
+    let person = async {
+        // Read after the two navigations.
+        agent.request(Op::ListTabs).await.unwrap().result.unwrap();
+        until_running(&mut shared.agent, "first").await;
+        shared.person.browser().take_over(&tab).await.unwrap();
+        let hand_back = async {
+            // Read after the late navigation.
+            agent.request(Op::ListTabs).await.unwrap().result.unwrap();
+            shared.person.browser().hand_back(&tab).await.unwrap();
+            let queued = shared.agent.automation().receipt("queued").await.unwrap();
+            assert_eq!(queued.state, ReceiptState::NotFound, "it started already");
+        };
+        tokio::join!(navigate("late"), hand_back).0
+    };
+    let calls = tokio::join!(navigate("first"), navigate("queued"), person);
+    for refused in [calls.0, calls.1, calls.2] {
+        under_control(refused.unwrap().result);
+    }
+    assert_eq!(Some(&*shared.person.tab_info(&tab).await.unwrap().url), url);
+}
+
+/// #791: a workflow that queues before or during a takeover, an agent's or a
+/// saved one, stops at step 1 after the hand-back.
+#[tokio::test]
+async fn a_workflow_queued_during_a_takeover_stops_at_its_first_step() {
+    let mut shared = shared().await;
+    let slow = "http://fixture.test/slowstart";
+    let next = "http://fixture.test/b";
+    let long = json!([{"step": "navigate", "url": slow}, {"step": "navigate", "url": next}]);
+    let short = json!([{"step": "navigate", "url": next}]);
+    let workflows = shared.dir.path().join("files/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    for (name, steps) in [("long", &long), ("short", &short)] {
+        let source = json!({"session": shared.session, "from": "a", "to": "b"});
+        let file = json!({"version": 1, "name": name, "source": source,
+                          "variables": [], "secrets": [], "steps": steps});
+        std::fs::write(workflows.join(format!("{name}.json")), file.to_string()).unwrap();
+    }
+
+    for saved in [false, true] {
+        let tab = shared.agent.open_tab(Some("http://fixture.test/a")).await;
+        let tab = tab.unwrap();
+        let token = if saved { &shared.owner } else { &shared.token };
+        let client = Client::connect_negotiated(&shared.socket, token).await;
+        let client = client.unwrap();
+        let client = client.multiplex().expect("the service supports v4");
+        let run = async |name: &str| {
+            let op = if saved {
+                Op::RunSaved {
+                    session: shared.session.clone(),
+                    tab: Some(tab.0.clone()),
+                    name: name.into(),
+                    vars: Default::default(),
+                    secrets: Default::default(),
+                }
+            } else {
+                Op::Workflow {
+                    tab: tab.0.clone(),
+                    steps: steps(if name == "long" { &long } else { &short }.clone())
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                    secrets: Default::default(),
+                }
+            };
+            match client.request(op).await.unwrap().result.unwrap() {
+                MultiplexReply::Reply(Reply::Workflow(report)) => report,
+                other => panic!("no report: {other:?}"),
+            }
+        };
+        // Read after the workflows sent before it.
+        let read = async || client.request(Op::Settings).await.unwrap();
+        let person = async {
+            read().await;
+            // The first workflow runs, and its second step waits.
+            let running = async {
+                while shared.person.tab_info(&tab).await.unwrap().url != slow {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), running)
+                .await
+                .expect("the first workflow never ran");
+            shared.person.browser().take_over(&tab).await.unwrap();
+            let hand_back = async {
+                read().await;
+                shared.person.browser().hand_back(&tab).await.unwrap();
+            };
+            tokio::join!(run("short"), hand_back).0
+        };
+        let (first, queued, late) = tokio::join!(run("long"), run("short"), person);
+        for (report, step) in [(first, 2), (queued, 1), (late, 1)] {
+            let failed = report.failed.expect("the workflow stopped");
+            assert_eq!(failed.step, step, "saved: {saved}");
+            assert_eq!(failed.error.code, ErrorCode::UnderHumanControl);
+        }
+        assert_eq!(shared.person.tab_info(&tab).await.unwrap().url, slow);
+
+        // One sent after the hand-back runs.
+        assert!(run("short").await.failed.is_none(), "saved: {saved}");
+        assert_eq!(shared.person.tab_info(&tab).await.unwrap().url, next);
+    }
+}
+
+/// #772: the person's own changes run while they hold the tab and after.
+#[tokio::test]
+async fn a_person_changes_the_tab_during_and_after_their_own_takeover() {
+    let Shared {
+        mut person,
+        mut agent,
+        ..
+    } = shared().await;
+    let url = "http://fixture.test/slowstart";
+    let tab = agent.open_tab(Some(url)).await.unwrap();
+    person.browser().take_over(&tab).await.unwrap();
+    person.navigate(&tab, url).await.unwrap();
+    person.stop(&tab).await.unwrap();
+    person.browser().hand_back(&tab).await.unwrap();
+    person.stop(&tab).await.unwrap();
+    person
+        .navigate(&tab, "http://fixture.test/b")
+        .await
+        .unwrap();
 }
 
 /// #501: a load that is under way does not hold up a takeover.

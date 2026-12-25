@@ -1401,8 +1401,9 @@ impl Session {
             }
             Err(mut e) => {
                 // A transport or protocol failure (including a cancelled call)
-                // retires the connection; the next call connects again.
-                if e.code().is_none() {
+                // retires the connection; the next call connects again. A
+                // local file says nothing about it.
+                if e.code().is_none() && !matches!(e, Error::File { .. }) {
                     self.client = None;
                     // Stop Sharing ends a tab grant by closing its connection
                     // (#600): ask the running service at once, briefly, so
@@ -2486,8 +2487,9 @@ fn sharing_stopped() -> Error {
     })
 }
 
-/// `code: message`, with the service's typed code, or `connection` for a
-/// transport or protocol failure.
+/// `code: message`, with the service's typed code, `file` for a local file
+/// that cannot be uploaded, or `connection` for a transport or protocol
+/// failure.
 fn describe(e: &Error) -> String {
     let code = e
         .code()
@@ -2502,6 +2504,7 @@ fn describe(e: &Error) -> String {
             )
         }
         Error::Service(b) | Error::Rejected(b) => format!("{code}: {}", b.message),
+        Error::File { .. } => format!("file: {e}"),
         other => format!("{code}: {other}"),
     }
 }

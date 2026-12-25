@@ -351,6 +351,11 @@ pub struct Cdp {
 }
 
 impl Cdp {
+    /// Longest [`Cdp::call`] waits for a reply.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Reply {
         self.call_inner(session, method, params, None, self.timeout)
             .await
@@ -1253,6 +1258,7 @@ fn read_loop(
 ) {
     let mut buf = Vec::new();
     let mut next_dialog = 0;
+    let mut workers = HashSet::new();
     loop {
         buf.clear();
         match reader.read_until(0, &mut buf) {
@@ -1305,6 +1311,9 @@ fn read_loop(
                 .get_mut("params")
                 .map(Value::take)
                 .unwrap_or(Value::Null);
+            if session.is_none() && worker_event(&mut workers, &revisions, &method, &params) {
+                continue;
+            }
             // Recorded before any state below changes, so a caller that saw
             // the change finds the event in the tab's log.
             if let Some(session) = &session
@@ -1778,6 +1787,51 @@ fn follow_navigation(coming: &Coming, session: &str, own: bool, method: &str, pa
     }
 }
 
+/// Has the browser tell of every dedicated worker and, for a window, of every
+/// page. A later call replaces the types of an earlier one, and they are also
+/// what `Target.getTargets` lists without a filter of its own.
+pub(crate) fn discover(pages: bool) -> (&'static str, Value) {
+    let types: &[&str] = if pages {
+        &["page", "worker"]
+    } else {
+        &["worker"]
+    };
+    let filter: Vec<_> = types.iter().map(|of| json!({ "type": of })).collect();
+    let params = json!({ "discover": true, "filter": filter });
+    ("Target.setDiscoverTargets", params)
+}
+
+/// Takes what the browser says about a dedicated worker ([`discover`]); true
+/// for such an event. The page's session may never hear of one that ends in its
+/// first moments, but the browser tells of each end.
+fn worker_event(
+    workers: &mut HashSet<String>,
+    revisions: &Revisions,
+    method: &str,
+    params: &Value,
+) -> bool {
+    let info = &params["targetInfo"];
+    match method {
+        "Target.targetCreated" if info["type"] == "worker" => {
+            workers.extend(info["targetId"].as_str().map(str::to_owned));
+            true
+        }
+        "Target.targetInfoChanged" => info["type"] == "worker",
+        "Target.targetDestroyed" => {
+            let gone = params["targetId"].as_str();
+            let Some(script) = gone.filter(|gone| workers.remove(*gone)) else {
+                return false;
+            };
+            // A worker has the id of the request for its script.
+            for page in lock(revisions).values() {
+                lock(&page.log).worker_ended(script);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Takes an event about a frame with a renderer of its own; true when nobody
 /// else wants it. Such a frame gets the scripts that tell password fields as
 /// soon as it is attached, as the page's session gives them to the others.
@@ -1864,8 +1918,8 @@ fn frame_event(
                 });
             }
             page.frames.retain(|_, frame| Some(frame.as_str()) != gone);
-            if let Some(script) = gone.and_then(|gone| page.workers.remove(gone)) {
-                lock(&page.log).worker_ended(&script);
+            if let Some(gone) = gone {
+                page.workers.remove(gone);
             }
             page.replaced
                 .retain(|_, r| Some(r.session.as_str()) != gone);
@@ -2342,6 +2396,41 @@ pub(crate) mod tests {
             let traffic = lock(&log).traffic(None);
             assert!(!format!("{traffic:?}").contains(".invalid"), "{traffic:?}");
         }
+    }
+
+    /// #838: Chromium may never attach to a worker whose script fails in the
+    /// cache. Only the browser then tells of its end, and nobody else is told.
+    #[test]
+    fn a_worker_that_was_never_attached_ends_its_scripts_request() {
+        let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
+        let mut heard = events.subscribe();
+        let log = Arc::new(Mutex::new(Log::default()));
+        let _tab = cdp.track_revision("S1", "F1", 1, log.clone());
+        let made = json!({ "requestId": "W1", "type": "Script", "loaderId": "",
+            "request": { "url": "http://a/lost.js", "headers": {} } });
+        let target = |of: &str, id: &str| json!({ "targetInfo": { "type": of, "targetId": id } });
+        let wire = [
+            json!({ "method": "Target.targetCreated", "params": target("worker", "W1") }),
+            json!({ "method": "Network.requestWillBeSent", "sessionId": "S1", "params": made }),
+            json!({ "method": "Target.targetDestroyed", "params": { "targetId": "W1" } }),
+            json!({ "method": "Target.targetCreated", "params": target("page", "P1") }),
+            json!({ "method": "Target.targetDestroyed", "params": { "targetId": "P1" } }),
+        ];
+        let wire: String = wire.iter().map(|message| format!("{message}\0")).collect();
+        read_loop(
+            std::io::Cursor::new(wire.into_bytes()),
+            cdp.pending.clone(),
+            events,
+            cdp.routes.clone(),
+            cdp.revisions.clone(),
+            Arc::downgrade(&cdp.commands),
+        );
+        let entries = lock(&log).traffic(None).recorded.entries;
+        assert!(entries[0].failure.is_some(), "{entries:?}");
+        let heard: Vec<_> = std::iter::from_fn(|| heard.try_recv().ok()).collect();
+        let targets = heard.iter().filter(|e| e.session.is_none());
+        let targets: Vec<_> = targets.map(|e| e.method.as_str()).collect();
+        assert_eq!(targets, ["Target.targetCreated", "Target.targetDestroyed"]);
     }
 
     #[test]

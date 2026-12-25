@@ -1,0 +1,40 @@
+<!doctype html>
+<title></title>
+<button id="plain">Plain</button>
+<button id="prevents">Prevents</button>
+<button id="opens">Opens</button>
+<button id="moves">Moves</button>
+<button id="later">Later</button>
+<button id="leaves">Leaves</button>
+<button id="asks">Asks</button>
+<button id="hangs">Hangs</button>
+<input id="check" type="checkbox" aria-label="Check">
+<a id="link" href="#there">Link</a>
+<div contenteditable role="textbox" aria-label="Editor"></div>
+<script>
+    // The title lists what the page got: each click by the name of its target,
+    // the focus that reached the Plain button, and what the editor holds.
+    const got = [];
+    const show = () => document.title = got.join(' ');
+    const note = (what) => { got.push(what); show(); };
+    addEventListener('click', ({ target }) => note(target.id || target.localName), true);
+    plain.onfocus = () => note('focus');
+    prevents.onkeydown = (event) => event.preventDefault();
+    moves.onkeypress = ({ key }) => key === 'Enter' && check.focus();
+    moves.onkeyup = () => check.focus();
+    later.onkeypress = ({ key }) => key === 'Enter' && setTimeout(() => check.focus());
+    later.onkeyup = ({ key }) => key === ' ' && setTimeout(() => check.focus());
+    leaves.onkeyup = () => leaves.remove();
+    // Hangs on the way down, and again as Shift comes up.
+    const hang = (ms) => { for (const until = Date.now() + ms; Date.now() < until;); };
+    hangs.onkeydown = ({ key }) => key === 'Enter' && hang(2000);
+    hangs.onkeyup = ({ key }) => {
+        note(`${key}-up`);
+        if (key === 'Shift') hang(500);
+    };
+    asks.onclick = () => alert('Sure?');
+    opens.onclick = () => note(window.open('about:blank') ? 'opened' : 'refused');
+    opens.onkeyup = opens.onclick;
+    const editor = document.querySelector('[contenteditable]');
+    editor.oninput = () => note(`"${editor.textContent}"`);
+</script>

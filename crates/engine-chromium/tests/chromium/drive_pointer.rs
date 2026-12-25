@@ -167,6 +167,118 @@ async fn a_drop_then_a_knob_drag_work_at_density_2() {
     frame_at_2x(&mut stream, css).await;
 }
 
+/// Two parts that scroll and a button in the right one. The page counts each
+/// input by its kind and place.
+const PLACES: &str = "data:text/html,<style>*{margin:0}::-webkit-scrollbar{display:none}\
+    div{position:absolute;top:0;width:350px;height:500px;overflow:auto}p{height:90000px}\
+    button{position:absolute;top:400px;left:500px;width:200px;height:50px}</style>\
+    <div id=left style='left:0'><p></div><div id=right style='left:450px'><p></div>\
+    <button>Pay</button><script>const seen = {};\
+    for (const kind of ['mousemove', 'click', 'contextmenu', 'wheel'])\
+      addEventListener(kind, (event) => {\
+        const at = `${kind} ${event.clientX},${event.clientY}`;\
+        seen[at] = (seen[at] ?? 0) + 1;\
+      }, { passive: true })</script>";
+
+/// [`PLACES`] at density 2 in a stream, which takes screenshots.
+async fn watched_places() -> (
+    Chromium,
+    ChromiumContext,
+    TabId,
+    clast_browser_engine::FrameStream,
+) {
+    let (chromium, context, tab) = open().await;
+    context.navigate(&tab, PLACES).await.unwrap();
+    let css = context.viewport(&tab).await.unwrap();
+    context.drive(&tab, &DriveInput::Scale(2.0)).await.unwrap();
+    let mut stream = context.frames(&tab).await.unwrap();
+    frame_at_2x(&mut stream, css).await;
+    (chromium, context, tab, stream)
+}
+
+/// Waits until `script` returns `want`: the page can handle its last input
+/// after the answer.
+async fn until_told(context: &ChromiumContext, tab: &TabId, script: &str, want: serde_json::Value) {
+    use std::time::{Duration, Instant};
+    let script = format!("JSON.stringify({script})");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ran = context.run_page_script(tab, &script, Duration::from_secs(5));
+        let told: serde_json::Value = match ran.await.unwrap() {
+            (_, PageScriptValue::Returned(told)) => {
+                serde_json::from_str(told.as_str().unwrap()).unwrap()
+            }
+            other => panic!("{other:?}"),
+        };
+        if told == want {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{told}\nnot {want}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #850: Chromium draws the page at twice the size for a screenshot at density
+/// 2, and a click meanwhile landed at half its coordinates.
+#[tokio::test]
+async fn a_click_during_a_watch_at_density_2_lands_where_it_was_sent() {
+    let (_chromium, context, tab, _stream) = watched_places().await;
+    let click = DriveInput::Click {
+        at: [600.0, 130.0],
+        count: 1,
+    };
+    for round in 0..200 {
+        // At another time of the stream's own pace each round.
+        tokio::time::sleep(std::time::Duration::from_millis(round * 7 % 40)).await;
+        context.drive(&tab, &click).await.unwrap();
+    }
+    for round in 0..50 {
+        drag(&context, &tab, [500.0, 300.0], [520.0, 310.0]).await;
+        tokio::time::sleep(std::time::Duration::from_millis(round * 7 % 100)).await;
+        context.drive(&tab, &click).await.unwrap();
+    }
+    let clicks =
+        "Object.fromEntries(Object.entries(seen).filter(([at]) => at.startsWith('click')))";
+    let want = serde_json::json!({ "click 600,130": 250, "click 520,310": 50 });
+    until_told(&context, &tab, clicks, want).await;
+}
+
+/// The same for an agent's click and the person's other input.
+#[tokio::test]
+async fn other_input_during_a_watch_at_density_2_lands_where_it_was_sent() {
+    let (_chromium, context, tab, _stream) = watched_places().await;
+    let text = context.snapshot(&tab).await.unwrap().text;
+    let button = text.lines().find(|line| line.contains("Pay")).unwrap();
+    let button = button.split("[ref=").nth(1).unwrap();
+    let button = button.split(']').next().unwrap();
+    let pressed = false;
+    for round in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(round * 7 % 40)).await;
+        for input in [
+            DriveInput::Wheel([600.0, 130.0], [0.0, 10.0]),
+            DriveInput::RightClick { at: [610.0, 130.0] },
+            DriveInput::Move {
+                at: [620.0, 130.0],
+                pressed,
+            },
+        ] {
+            context.drive(&tab, &input).await.unwrap();
+        }
+        context.click(&tab, button).await.unwrap();
+    }
+    let want = serde_json::json!({
+        "wheel 600,130": 60,
+        "mousemove 610,130": 60, "contextmenu 610,130": 60,
+        "mousemove 620,130": 60,
+        "mousemove 600,425": 60, "click 600,425": 60,
+    });
+    // Chromium's own, before the first one of a pointer.
+    let seen = "(delete seen['mousemove 0,0'], seen)";
+    until_told(&context, &tab, seen, want).await;
+    let scrolled = "[left.scrollTop, right.scrollTop]";
+    until_told(&context, &tab, scrolled, serde_json::json!([0, 600])).await;
+}
+
 /// What a hand back releases the button with: at a point outside the
 /// viewport, count 0. The page sees neither a click on the button that was
 /// pressed nor a drop on the zone a drag was over.

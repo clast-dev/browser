@@ -93,6 +93,7 @@ impl<C: Context> Context for Ctx<C> {
         snapshot(tab: &TabId) -> PageSnapshot;
         snapshot_root(tab: &TabId, r: &str) -> PageSnapshot;
         snapshot_with_revealed_passwords(tab: &TabId, root: Option<&str>) -> PageSnapshot;
+        snapshot_and_hidden(tab: &TabId, root: Option<&str>) -> (PageSnapshot, Vec<String>);
         click(tab: &TabId, r: &str) -> ();
         type_text(tab: &TabId, r: &str, text: &str) -> ();
         press(tab: &TabId, r: Option<&str>, key: &Chord) -> ();
@@ -163,6 +164,7 @@ impl<C: Context> Context for Ctx<C> {
         record_start(tab: &TabId, out: &Path) -> ();
         record_stop(tab: &TabId) -> Recording;
         drive(tab: &TabId, input: &DriveInput) -> Driven;
+        undo(tab: &TabId, input: &DriveInput) -> Driven;
         drive_popups(tab: &TabId, input: &DriveInput) -> Driven;
         frames(tab: &TabId) -> FrameStream;
         changes(tab: &TabId) -> Changes;

@@ -302,6 +302,120 @@ async fn an_old_host_with_markers_does_not_receive_overlay_calls() {
     host.abort();
 }
 
+/// #878: a host that puts idle tabs to rest by itself hears again and again
+/// that a held session's tabs stay awake, also while a browser that hangs holds
+/// up the freezing of others.
+#[tokio::test]
+async fn a_hung_browser_does_not_keep_a_held_sessions_host_waiting() {
+    let env = start().await;
+    let mut owner = env.client(&env.owner).await;
+    let chromium = WorkspaceOptions::new(WorkspaceEngine::Chromium);
+    let grant = owner.create_workspace_on(chromium).await.unwrap();
+    let mut hung = env.client(&grant.token).await;
+    let stuck = "http://fixture.test/stuckfreeze";
+    hung.open_tab(Some(stuck)).await.unwrap();
+
+    let token = env.hosted_workspace().await;
+    let names = ["open", "snapshot", "tab_order", "freeze"];
+    let host = Host::connect(&env.socket, &env.host_token(&token), "firefox", &names).await;
+    let (mut calls, sender) = host.unwrap();
+    let mut next = async || within("a call", calls.next_call()).await.unwrap().unwrap();
+    let mut agent = env.client(&token).await;
+    let opening = tokio::spawn(async move { (agent.open_tab(Some("http://a/")).await, agent) });
+    let open = next().await;
+    let done = || Ok(HostResult::Done);
+    sender.reply(open.id, 1, done()).await.unwrap();
+    let (tab, mut agent) = opening.await.unwrap();
+    let reason = clast_browser_sdk::HumanReason::Login;
+    agent
+        .request_human(&tab.unwrap(), reason, None)
+        .await
+        .unwrap();
+
+    let idle = Duration::from_millis(200);
+    let freezing = tokio::spawn(env.service.clone().freeze_idle_tabs(idle));
+    for _ in 0..5 {
+        let call = next().await;
+        assert_eq!(call.call, HostOp::Wake);
+        sender.reply(call.id, 1, done()).await.unwrap();
+    }
+    freezing.abort();
+}
+
+/// #789: a load that waits for the tab's turn at the host is refused after a
+/// takeover, also one that ended before the turn came.
+#[tokio::test]
+async fn a_load_waiting_for_a_hosts_turn_does_not_outlive_a_takeover() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let names = ["open", "navigate", "snapshot", "tab_order"];
+    let host_token = env.host_token(&token);
+    let host = Host::connect(&env.socket, &host_token, "firefox", &names).await;
+    let (mut calls, sender) = host.unwrap();
+    let mut next = async || within("a call", calls.next_call()).await.unwrap().unwrap();
+    let done = || Ok(HostResult::Done);
+
+    let mut agent = env.client(&token).await;
+    let opening = tokio::spawn(async move { (agent.open_tab(Some("http://a/")).await, agent) });
+    sender.reply(next().await.id, 1, done()).await.unwrap();
+    let (tab, mut agent) = opening.await.unwrap();
+    let tab = tab.unwrap();
+    let snapshotting = |mut reader: Client| {
+        let tab = tab.clone();
+        tokio::spawn(async move { reader.snapshot(&tab).await })
+    };
+    let snapshot = || {
+        Ok(HostResult::Snapshot {
+            url: "http://a/".into(),
+            content: "- document".into(),
+        })
+    };
+
+    // The host is at a snapshot, and the load waits for it.
+    let reading = snapshotting(env.client(&token).await);
+    let ahead = next().await;
+    assert!(matches!(ahead.call, HostOp::Snapshot { .. }), "{ahead:?}");
+    let loading = {
+        let (mut loader, tab) = (env.client(&token).await, tab.clone());
+        tokio::spawn(async move { loader.navigate(&tab, "http://b/").await })
+    };
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!loading.is_finished());
+    let mut person = env.client(&host_token).await;
+    person.browser().take_over(&tab).await.unwrap();
+    person.browser().hand_back(&tab).await.unwrap();
+    let refused = within("the refusal", loading).await.unwrap().unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
+    sender.reply(ahead.id, 1, snapshot()).await.unwrap();
+    reading.await.unwrap().unwrap();
+
+    // The person's own waits for its turn too, and runs.
+    person.browser().take_over(&tab).await.unwrap();
+    let reading = snapshotting(env.client(&token).await);
+    let ahead = next().await;
+    assert!(matches!(ahead.call, HostOp::Snapshot { .. }), "{ahead:?}");
+    let own = tab.clone();
+    let loading = tokio::spawn(async move { (person.navigate(&own, "http://c/").await, person) });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    sender.reply(ahead.id, 1, snapshot()).await.unwrap();
+    reading.await.unwrap().unwrap();
+    let load = next().await;
+    let url = "http://c/".to_owned();
+    assert_eq!(load.call, HostOp::Navigate { url });
+    sender.reply(load.id, 1, done()).await.unwrap();
+    let (loaded, mut person) = loading.await.unwrap();
+    loaded.unwrap();
+
+    // So does the agent's, sent after the hand-back.
+    person.browser().hand_back(&tab).await.unwrap();
+    let loading = tokio::spawn(async move { agent.navigate(&tab, "http://d/").await });
+    let load = next().await;
+    let url = "http://d/".to_owned();
+    assert_eq!(load.call, HostOp::Navigate { url });
+    sender.reply(load.id, 1, done()).await.unwrap();
+    loading.await.unwrap().unwrap();
+}
+
 /// The app side: a fake context behind a host connection.
 struct FakeHost {
     ctx: Arc<FakeContext>,
@@ -4393,6 +4507,70 @@ async fn a_takeover_waits_for_a_selection_in_flight() {
     assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
 }
 
+/// A takeover that waits for an agent's call lets no selection switch the
+/// window meanwhile, and keeps no other tab from the person.
+#[tokio::test]
+async fn a_selection_is_refused_while_a_takeover_waits() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "press", "select_tab"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    let replies = sender.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            if matches!(call.call, HostOp::Press { .. }) {
+                // Answered only when the test says so.
+                held_tx.send(call.id).unwrap();
+                continue;
+            }
+            replies
+                .reply(call.id, 1, Ok(HostResult::Done))
+                .await
+                .unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let a = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let b = agent.open_tab(Some("http://fixture.test/b")).await.unwrap();
+    let mut presser = env.client(&token).await;
+    let pressing = tokio::spawn({
+        let a = a.clone();
+        async move { presser.press(&a, None, "Enter").await }
+    });
+    let id = within("the press to reach the host", held_rx.recv())
+        .await
+        .unwrap();
+    let mut shell = env.client(&env.host_token(&token)).await;
+    let takeover = tokio::spawn({
+        let a = a.clone();
+        async move {
+            let result = shell.browser().take_over(&a).await;
+            (shell, result)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!takeover.is_finished(), "the takeover waits for the press");
+    let err = agent.select_tab(&b).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Busy), "{err}");
+    let mut other = env.client(&env.host_token(&token)).await;
+    within("the other tab", other.browser().take_over(&b))
+        .await
+        .unwrap();
+    other.browser().hand_back(&b).await.unwrap();
+
+    sender.reply(id, 1, Ok(HostResult::Done)).await.unwrap();
+    pressing.await.unwrap().unwrap();
+    let (mut shell, taken) = takeover.await.unwrap();
+    taken.unwrap();
+    let err = agent.select_tab(&b).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
+    shell.browser().hand_back(&a).await.unwrap();
+    agent.select_tab(&b).await.unwrap();
+}
+
 /// A host that does not show tabs answers `unsupported` without a call,
 /// and its sleeping views still wake for input.
 #[tokio::test]
@@ -4698,4 +4876,100 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
     })
     .await
     .expect("an input wakes the watch");
+}
+
+/// A hosted workspace with two tabs, whose host sends each drive input it
+/// gets to the test, which answers it.
+struct Driven {
+    session: String,
+    a: Tab,
+    b: Tab,
+    host: HostSender,
+    inputs: tokio::sync::mpsc::UnboundedReceiver<(String, u64)>,
+}
+
+impl Driven {
+    async fn start(env: &Env) -> Self {
+        let mut owner = env.client(&env.owner).await;
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+            .await
+            .unwrap();
+        let (mut calls, host) =
+            Host::connect(&env.socket, &grant.host_token, "fake", &["open", "drive"])
+                .await
+                .unwrap();
+        let (sent, inputs) = tokio::sync::mpsc::unbounded_channel();
+        let replies = host.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(call)) = calls.next_call().await {
+                if matches!(call.call, HostOp::Drive { .. }) {
+                    let _ = sent.send((call.tab, call.id));
+                    continue;
+                }
+                let done = Ok(HostResult::Done);
+                replies.reply(call.id, 1, done).await.unwrap();
+            }
+        });
+        let mut agent = env.client(&grant.token).await;
+        Self {
+            session: grant.workspace,
+            a: agent.open_tab(Some("http://fixture.test/a")).await.unwrap(),
+            b: agent.open_tab(Some("http://fixture.test/b")).await.unwrap(),
+            host,
+            inputs,
+        }
+    }
+
+    /// The next input the host gets: its tab and call.
+    async fn input(&mut self) -> (String, u64) {
+        within("an input", self.inputs.recv()).await.unwrap()
+    }
+
+    async fn answer(&mut self, call: u64) {
+        let done = Ok(HostResult::Done);
+        self.host.reply(call, 1, done).await.unwrap();
+    }
+
+    /// Sends `input` to `tab` on a connection of its own, which stays open.
+    async fn drive(
+        &self,
+        env: &Env,
+        tab: &Tab,
+        input: DriveInput,
+    ) -> JoinHandle<(Client, clast_browser_sdk::Result<()>)> {
+        let mut person = env.client(&env.owner).await;
+        let (session, tab) = (self.session.clone(), tab.clone());
+        tokio::spawn(async move {
+            let done = person.browser().drive(&session, &tab, input).await;
+            (person, done)
+        })
+    }
+}
+
+fn click() -> DriveInput {
+    DriveInput::Click {
+        x: 1.0,
+        y: 1.0,
+        count: 1,
+    }
+}
+
+/// A press in a hosted tab lands while the page of the tab before it hangs.
+#[tokio::test]
+async fn a_hanging_hosted_tab_keeps_no_press_from_the_next_one() {
+    let env = start().await;
+    let mut driven = Driven::start(&env).await;
+    let (a, b) = (driven.a.clone(), driven.b.clone());
+    let hanging = driven.drive(&env, &a, click()).await;
+    let first = driven.input().await;
+    assert_eq!(first.0, a.0);
+    let next = driven.drive(&env, &b, click()).await;
+    let second = driven.input().await;
+    assert_eq!(second.0, b.0);
+    driven.answer(second.1).await;
+    next.await.unwrap().1.unwrap();
+    assert!(!hanging.is_finished(), "the first page still hangs");
+    driven.answer(first.1).await;
+    hanging.await.unwrap().1.unwrap();
 }

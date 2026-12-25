@@ -13,7 +13,7 @@ use clast_browser_protocol::{
     Untrusted, WorkflowReport,
 };
 
-use clast_browser_engine::hidden::{self, Hidden};
+use clast_browser_engine::hidden::Hidden;
 pub(crate) use clast_browser_engine::hidden::{host_forms, occurrences};
 
 use sha2::{Digest, Sha256};
@@ -32,6 +32,9 @@ const MIN_CUT: usize = 4;
 /// The shortest password field value that is redacted in any text. Shorter,
 /// it would take letters off ordinary text: see [`Redactor::whole`].
 const MIN_PASSWORD: usize = 4;
+
+/// How many reads of a page [`Redactor::over`] looks at, all on one budget.
+pub(crate) const MAX_READS: usize = 16;
 
 // Short credentials can be ordinary words. Only look for them as whole
 // tokens. Eight bytes is also the minimum for learning unnamed cookies.
@@ -190,13 +193,16 @@ impl Redactor {
     /// The values also as a host has them, however they were typed. An address
     /// can hold a host in any part.
     pub(crate) fn for_address(&self) -> Option<Arc<Self>> {
-        let values = self.values.iter().map(|value| Value {
-            text: value.text.clone(),
-            matching: value.matching.in_address(),
-        });
         let lowercase = self.for_host();
         let lowercase = lowercase.iter().flat_map(|r| r.values.iter().cloned());
-        Self::of(values.chain(lowercase))
+        Self::of(self.in_address().chain(lowercase))
+    }
+
+    fn in_address(&self) -> impl Iterator<Item = Value> + '_ {
+        self.values.iter().map(|value| Value {
+            text: value.text.clone(),
+            matching: value.matching.in_address(),
+        })
     }
 
     /// The values also as a browser writes them in the name of a download, where
@@ -220,30 +226,42 @@ impl Redactor {
         self
     }
 
-    /// The values also as an engine leaves them once it hid `passwords` in the
-    /// text: an earlier password can be a part of a workflow's secret, or share
-    /// one with the text around it. Hides everything when that takes too long.
-    pub(crate) fn over(&self, passwords: &[String]) -> Option<Arc<Self>> {
-        // It hides a short one inside a text only while the field is there, and
-        // all of them as a host has them in a frame's origin.
-        let engine = [1, hidden::MIN_COPIED].map(|min| {
-            let mut hidden = Hidden::default();
-            passwords.iter().for_each(|p| hidden.add(p, min));
-            hidden
-        });
-        let in_host = engine.each_ref().map(Hidden::in_host);
-        let mut values = self.values.clone();
-        for value in &self.values {
+    /// The values also as an engine leaves them once it hid passwords in the
+    /// text: one can be a part of a workflow's secret, or share one with the text
+    /// around it. `reads` are the passwords it hid each time that parts of the
+    /// text were read: a later one can hide what an earlier one left. Hides
+    /// everything when that takes too long, or for more than [`MAX_READS`] times.
+    pub(crate) fn over<'a>(
+        &self,
+        reads: impl IntoIterator<Item = &'a [String]>,
+    ) -> Option<Arc<Self>> {
+        let forms = |value: &Value| {
             let forms = std::iter::once(value.text.clone()).chain(host_forms(&value.text));
-            for text in forms.collect::<BTreeSet<_>>() {
-                for hidden in engine.iter().chain(&in_host) {
-                    let Some(left) = hidden.leftovers(&text) else {
-                        return Some(Self::everything());
-                    };
-                    values.extend(left.into_iter().map(|text| Value {
-                        text,
-                        matching: value.matching,
-                    }));
+            (value.matching, forms.collect::<BTreeSet<_>>())
+        };
+        let forms: Vec<_> = self.values.iter().map(forms).collect();
+        let mut values = self.values.clone();
+        let mut hidden = Hidden::default();
+        for (i, passwords) in reads.into_iter().enumerate() {
+            if i == MAX_READS {
+                return Some(Self::everything());
+            }
+            hidden = Hidden::again(passwords, &hidden);
+            for in_host in [false, true] {
+                // As a host has them in a frame's origin.
+                if in_host {
+                    hidden = hidden.in_host();
+                }
+                for (matching, texts) in &forms {
+                    for text in texts {
+                        let Some(left) = hidden.leftovers(text) else {
+                            return Some(Self::everything());
+                        };
+                        values.extend(left.into_iter().map(|text| Value {
+                            text,
+                            matching: *matching,
+                        }));
+                    }
                 }
             }
         }
@@ -589,6 +607,14 @@ pub(crate) fn hide_address(passwords: &[String], known: Option<&Redactor>, url: 
     }
 }
 
+/// The same for an error about the page, which has an address in other text.
+pub(crate) fn hide_error(passwords: &[String], known: Option<&Redactor>, e: &mut ErrorBody) {
+    if let Some(all) = shown_values(passwords, known).and_then(|all| Redactor::of(all.in_address()))
+    {
+        all.and_hosts().error(e);
+    }
+}
+
 /// The same for a page's address and its title.
 pub(crate) fn hide_page(
     passwords: &[String],
@@ -708,9 +734,12 @@ fn is_cut(after: &str, password: bool) -> bool {
         || (password && after.starts_with(|c: char| !c.is_alphanumeric()))
 }
 
-/// Whether a parameter or a string ends before `after`.
+/// Whether a parameter or a string ends before `after`. An error says why after
+/// the address and a `: `.
 fn ends_value(after: &str) -> bool {
-    after.is_empty() || after.starts_with(['"', '\'', '&', '#', ';', ' ', '\n'])
+    after.is_empty()
+        || after.starts_with(['"', '\'', '&', '#', ';', ' ', '\n'])
+        || after.starts_with(": ")
 }
 
 /// What one look into the index costs, in the bytes [`Work`] counts.
@@ -1039,6 +1068,8 @@ pub(crate) fn cost_ratio(mut a: impl FnMut(), mut b: impl FnMut()) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use clast_browser_engine::hidden;
+
     use super::*;
 
     fn redactor(values: &[&str]) -> Arc<Redactor> {
@@ -1453,6 +1484,34 @@ mod tests {
         assert_eq!(title, "[secret], [secret]");
     }
 
+    /// An error is the engine's words around an address or a name of the page.
+    #[test]
+    fn an_error_hides_whole_passwords_only() {
+        let held = ["Hunter22", "482", "login123"].map(str::to_owned);
+        for (text, shown) in [
+            (
+                "http://a.test/?q=482: net::ERR_FAILED",
+                "http://a.test/?q=[secret]: net::ERR_FAILED",
+            ),
+            (
+                "load of http://hunter22.test/Hunter22?q=482",
+                "load of http://[secret].test/[secret]?q=[secret]",
+            ),
+            // The start of one is no password, nor is a short one in a text.
+            (
+                "http://a.test:4820/login: revision 482",
+                "http://a.test:4820/login: revision 482",
+            ),
+        ] {
+            let mut e = ErrorBody {
+                code: ErrorCode::NavigationFailed,
+                message: text.to_owned(),
+            };
+            hide_error(&held, None, &mut e);
+            assert_eq!(e.message, shown);
+        }
+    }
+
     /// The engine hides a password before the service sees the text.
     #[test]
     fn a_secret_that_holds_a_password_is_hidden_whole() {
@@ -1462,7 +1521,7 @@ mod tests {
         hide_address(&held[..1], Some(&*secret), &mut url);
         assert_eq!(url, "http://[secret].[secret]/");
         // As the engine hides `test` in a frame's lowercase host.
-        let typed = redactor(&["Test-key-8734"]).over(&held[1..]).unwrap();
+        let typed = redactor(&["Test-key-8734"]).over([&held[1..]]).unwrap();
         let mut origin = "http://[secret]-key-8734.test".to_owned();
         typed.str(&mut origin);
         assert_eq!(origin, "http://[secret].test");
@@ -1478,13 +1537,14 @@ mod tests {
                 "[secret]-%48unter22-key",
             ),
         ] {
-            let r = redactor(&[secret]).over(&[password.to_owned()]).unwrap();
+            let held = [password.to_owned()];
+            let r = redactor(&[secret]).over([&held[..]]).unwrap();
             for mut s in [secret.to_owned(), shown.to_owned()] {
                 r.str(&mut s);
                 assert_eq!(s, "[secret]");
             }
         }
-        let r = secret.over(&held).unwrap();
+        let r = secret.over([&held[..]]).unwrap();
         for shown in ["[secret]-key-8734", "test-key-8734"] {
             let mut s = format!("Echo: {shown}, [secret] and key");
             r.str(&mut s);
@@ -1496,7 +1556,7 @@ mod tests {
     fn a_secret_that_shares_an_edge_with_a_password_is_hidden_whole() {
         let r = redactor(&["22-key-8734"]);
         let held = ["Hunter22", "8734-old", "Password"].map(str::to_owned);
-        let r = r.over(&held).unwrap();
+        let r = r.over([&held[..]]).unwrap();
         for (shown, hidden) in [
             ("Your key: [secret]-key-8734.", "Your key: [secret]."),
             ("Your key: 22-key-[secret].", "Your key: [secret]."),
@@ -1516,7 +1576,7 @@ mod tests {
         }
         // Two passwords next to each other leave two marks.
         let held = ["Hunter22", "abcd"].map(str::to_owned);
-        let r = redactor(&["22abcd-key-8734"]).over(&held).unwrap();
+        let r = redactor(&["22abcd-key-8734"]).over([&held[..]]).unwrap();
         for (shown, hidden) in [
             ("[secret][secret]-key-8734.", "[secret]."),
             ("[secret][secret]-", "[secret][secret]-"),
@@ -1525,6 +1585,58 @@ mod tests {
             r.str(&mut s);
             assert_eq!(s, hidden);
         }
+    }
+
+    /// The engine hides a short password inside a text only while a field shows
+    /// it, not one the tab held before.
+    #[test]
+    fn a_secret_is_hidden_whole_whichever_short_passwords_are_in_a_field() {
+        let texts = |values: &[&str]| values.iter().map(|&v| v.to_owned()).collect::<Vec<_>>();
+        let shown = |secret: &str, held: &[&str], fields: &[&str]| {
+            let (held, fields) = (texts(held), texts(fields));
+            let mut engine = Hidden::default();
+            held.iter().for_each(|p| engine.add(p, hidden::MIN_COPIED));
+            fields.iter().for_each(|p| engine.add(p, 1));
+            let left = engine.redact(secret).unwrap();
+            let r = redactor(&[secret]);
+            let r = r.over([&engine.into_inside()[..]]).unwrap();
+            let mut s = format!("Key: {left}.");
+            r.str(&mut s);
+            (left, s)
+        };
+        let whole = "Key: [secret].".to_owned();
+        let (left, hidden) = shown("my-ab-data-key", &["a", "ab"], &["ab"]);
+        assert_eq!(left, "my-[secret]-data-key");
+        assert_eq!(hidden, whole);
+        // One field for each digit of a PIN, after another one was typed.
+        let held: Vec<_> = "0123456789".split("").filter(|d| !d.is_empty()).collect();
+        let (left, hidden) = shown("key-90210-3-7", &held, &["0", "2", "7"]);
+        assert_eq!(left, "key-9[secret][secret]1[secret]-3-[secret]");
+        assert_eq!(hidden, whole);
+        // Without its spaces, one is too short to hide inside a text.
+        let (left, hidden) = shown("my-ab-data-key", &[" ab ", "data"], &[]);
+        assert_eq!(left, "my-ab-[secret]-key");
+        assert_eq!(hidden, whole);
+
+        // Parts of it were read at different times.
+        let held = texts(&["a", "ab"]);
+        let r = redactor(&["my-ab-data-key"]);
+        let r = r.over([&held[..1], &held[1..], &[]]).unwrap();
+        for left in [
+            "my-[secret]b-d[secret]t[secret]-key",
+            "my-[secret]-data-key",
+            "my-ab-data-key",
+        ] {
+            let mut s = left.to_owned();
+            r.str(&mut s);
+            assert_eq!(s, "[secret]");
+        }
+
+        // 256 short ones in fields at once take a bounded time.
+        let many: Vec<_> = (0..256).map(|i| format!("{i:02x}")).collect();
+        let secret = "0123456789abcdef".repeat(4);
+        let many: Vec<_> = many.iter().map(String::as_str).collect();
+        assert_eq!(shown(&secret, &many, &many[..128]).1, whole);
     }
 
     /// Several workflows typed secrets in the tab, and it keeps up to 256
@@ -1537,10 +1649,25 @@ mod tests {
         let held: Vec<_> = (0..256)
             .map(|i| format!("{i}-{}", "ab".repeat(50)))
             .collect();
-        let r = redactor(&secrets).over(&held).unwrap();
+        let r = redactor(&secrets).over([&held[..]]).unwrap();
         let mut s = "[secret]aaaa and more".to_owned();
         r.str(&mut s);
         assert_eq!(s, "[secret]");
+        // Whatever the fields showed, and for a page read too many times, or
+        // often with many passwords.
+        let few = ["ab".to_owned(), "a".to_owned()];
+        let other: Vec<_> = (0..256)
+            .map(|i| format!("{i:03}-{}", "other".repeat(5)))
+            .collect();
+        let own = redactor(&other.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(own.over([&other[..]]).unwrap().spans("any").is_some());
+        for r in [
+            own.over(vec![&other[..]; MAX_READS]),
+            redactor(&secrets).over([&held[..], &few]),
+            redactor(&["my-key"]).over(vec![&few[..]; MAX_READS + 1]),
+        ] {
+            assert_eq!(r.unwrap().spans("any"), None);
+        }
         // Also as part of others.
         for r in [
             r.for_address(),

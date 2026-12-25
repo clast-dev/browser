@@ -1,0 +1,775 @@
+//! What the pages of personal Chromium tabs want to save and to read (#533).
+//! The questions stand in the line above the page, which is there anyway: a
+//! bar of their own would make Chromium lay the page out again.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clast_browser_sdk::SecretValue;
+use clast_browser_view::personal::{AppAnswer, AppWant, FileAnswers, FileEvent, FileRequest};
+use gpui::{AnyElement, prelude::*};
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::NSArray;
+
+use super::super::file_panel::{self, Ask, Chosen};
+use super::super::page_slot::chrome_view;
+use super::*;
+
+/// How long the window says that a file was saved.
+const SAVED_FOR: Duration = Duration::from_secs(10);
+/// How much of a name and of a site the line shows, so that both fit above
+/// a narrow page.
+const MAX_NAME: usize = 24;
+const MAX_SITE: usize = 30;
+
+/// Downloads and file pickers, oldest first.
+#[derive(Default)]
+pub(super) struct Files(Vec<Item>);
+
+struct Item {
+    request: FileRequest,
+    answers: FileAnswers,
+    state: State,
+}
+
+enum State {
+    Asking,
+    /// The system's panel is up for it, until this is dropped.
+    Panel {
+        _close: oneshot::Sender<()>,
+    },
+    /// None until its name is found.
+    Saving(Option<PathBuf>),
+    Saved(PathBuf),
+    Failed,
+}
+
+/// The person's answer in the line above the page.
+#[derive(Clone, Copy)]
+enum Choice {
+    Save,
+    Panel,
+    No,
+}
+
+impl Item {
+    fn tab(&self) -> &str {
+        &self.request.tab.0
+    }
+
+    /// The name of the download, `None` for a file picker.
+    fn name(&self) -> Option<&str> {
+        match &self.request.want {
+            AppWant::Download { filename, .. } => Some(filename),
+            _ => None,
+        }
+    }
+
+    fn open(&self) -> bool {
+        matches!(self.state, State::Asking | State::Panel { .. })
+    }
+
+    fn says(&self, waiting: usize) -> String {
+        self.says_within(waiting, MAX_NAME, MAX_SITE)
+    }
+
+    /// As [`Self::says`], with this much of the file's name and of the site.
+    fn says_within(&self, waiting: usize, most: usize, most_site: usize) -> String {
+        let site = site(&self.request.origin, most_site);
+        let name = middle(self.name().unwrap_or_default(), most);
+        match &self.state {
+            State::Asking | State::Panel { .. } => {
+                let more = match waiting {
+                    0 | 1 => String::new(),
+                    all => format!(" (1 of {all})"),
+                };
+                match &self.request.want {
+                    AppWant::Files { multiple: true } => format!("{site} asks for files.{more}"),
+                    AppWant::Files { .. } => format!("{site} asks for a file.{more}"),
+                    _ => format!("Save “{name}” from {site}?{more}"),
+                }
+            }
+            State::Saving(_) => format!("Downloading “{name}”…"),
+            State::Saved(path) => {
+                let saved = path.file_name().unwrap_or_default().to_string_lossy();
+                let saved = middle(&saved, most);
+                match path.parent() == downloads().as_deref() {
+                    true => format!("“{saved}” is in Downloads."),
+                    false => format!("“{saved}” was saved."),
+                }
+            }
+            State::Failed => format!("“{name}” could not be saved."),
+        }
+    }
+}
+
+impl Files {
+    fn item(&mut self, id: u64) -> Option<&mut Item> {
+        self.0.iter_mut().find(|item| item.request.id == id)
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.0.retain(|item| item.request.id != id);
+    }
+
+    /// Where downloads go, or went after another began to look for a name.
+    fn taken(&self) -> Vec<PathBuf> {
+        let taken = self.0.iter().filter_map(|item| match &item.state {
+            State::Saving(path) => path.clone(),
+            State::Saved(path) => Some(path.clone()),
+            _ => None,
+        });
+        taken.collect()
+    }
+
+    /// Whether the download still waits for its name. It may have failed.
+    fn unnamed(&mut self, id: u64) -> bool {
+        let item = self.item(id);
+        item.is_some_and(|item| matches!(item.state, State::Saving(None)))
+    }
+
+    /// Whether `tab` has a question that waits for the person.
+    pub(super) fn asks(&self, tab: &Tab) -> bool {
+        let mut of_tab = self.0.iter().filter(|item| item.tab() == tab.0);
+        of_tab.any(Item::open)
+    }
+}
+
+/// The site of `origin` as a person knows it.
+fn site(origin: &str, most: usize) -> String {
+    match origin.split_once("://") {
+        Some((_, host)) if !host.is_empty() => middle(host, most),
+        _ => "this page".into(),
+    }
+}
+
+/// `text` with its middle left out if it is longer than `most`: the end of a
+/// file's name says what it is, and the end of a host whose it is.
+fn middle(text: &str, most: usize) -> String {
+    let length = text.chars().count();
+    if length <= most {
+        return text.into();
+    }
+    let kept = most / 2;
+    let start: String = text.chars().take(kept).collect();
+    let end: String = text.chars().skip(length - kept).collect();
+    format!("{start}…{end}")
+}
+
+fn downloads() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Downloads"))
+}
+
+/// Whether `path` is one of `taken`. A Mac's disk ignores case as a rule.
+fn reserved(taken: &[PathBuf], path: &Path) -> bool {
+    let name = |path: &Path| path.to_string_lossy().to_lowercase();
+    taken.iter().any(|taken| name(taken) == name(path))
+}
+
+/// Where `name` goes in `folder` without replacing anything, and without
+/// taking a name that a running download has.
+fn free_name(folder: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
+    let whole = Path::new(name);
+    let stem = whole.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = whole
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()));
+    let extension = extension.unwrap_or_default();
+    (1..)
+        .map(|n| match n {
+            1 => folder.join(name),
+            n => folder.join(format!("{stem} ({n}){extension}")),
+        })
+        .find(|path| !reserved(taken, path) && path.symlink_metadata().is_err())
+        .expect("some number is free")
+}
+
+impl Shell {
+    pub(super) fn personal_file(
+        &mut self,
+        event: FileEvent,
+        answers: FileAnswers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            FileEvent::Asked(request) => {
+                let id = request.id;
+                let panel = self.wants_panel(&request);
+                let state = State::Asking;
+                self.personal.files.0.push(Item {
+                    request,
+                    answers,
+                    state,
+                });
+                if panel {
+                    self.ask_with_panel(id, window, cx);
+                }
+            }
+            FileEvent::Ended(id) => self.personal.files.remove(id),
+            FileEvent::Saved(id, saved) => {
+                let Some(item) = self.personal.files.item(id) else {
+                    return;
+                };
+                item.state = match std::mem::replace(&mut item.state, State::Failed) {
+                    State::Saving(Some(path)) if saved => State::Saved(path),
+                    _ => State::Failed,
+                };
+                // The last word of a kind is enough to read and to dismiss.
+                let kind = std::mem::discriminant(&item.state);
+                let tab = item.request.tab.clone();
+                self.personal.files.0.retain(|item| {
+                    let same = std::mem::discriminant(&item.state) == kind;
+                    !same || item.request.id == id || item.request.tab != tab
+                });
+                if saved {
+                    self.drop_saved_later(id, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether the system's panel opens for `request` by itself: only for the
+    /// person's own click in the tab they see. An agent brings its files.
+    fn wants_panel(&self, request: &FileRequest) -> bool {
+        let shown = self
+            .personal_tab()
+            .is_some_and(|tab| tab.0 == request.tab.0);
+        shown && !request.by_agent && matches!(request.want, AppWant::Files { .. })
+    }
+
+    /// The item the line above the page is about, and how many of its tab
+    /// wait. A tab that closed has no line, so any other tells of its files.
+    fn shown_file(&self) -> Option<(&Item, usize)> {
+        let shown = self.personal_tab()?;
+        let items = &self.personal.files.0;
+        let own = |item: &&Item| item.tab() == shown.0;
+        let here = |item: &&Item| self.tells_here(item);
+        let mut open = items.iter().filter(own).filter(|item| item.open());
+        if let Some(first) = open.next() {
+            return Some((first, open.count() + 1));
+        }
+        let done = |item: &&Item| !matches!(item.state, State::Saving(_));
+        let over = |item: &&Item| here(item) && !item.open();
+        let last = items.iter().rev().filter(over).find(done);
+        Some((last.or_else(|| items.iter().rev().find(over))?, 0))
+    }
+
+    /// Whether the line above the page on show is the place for `item`.
+    fn tells_here(&self, item: &Item) -> bool {
+        let of = |tab: &Tab| tab.0 == item.tab();
+        self.personal_tab()
+            .is_some_and(|shown| of(shown) || !self.personal.tabs.iter().any(|page| of(&page.tab)))
+    }
+
+    /// Takes the word of a saved file down once its time in the line is over,
+    /// also if a question stands there now.
+    fn drop_saved_later(&self, id: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |shell, cx| {
+            loop {
+                cx.background_executor().timer(SAVED_FOR).await;
+                let waits = shell.update(cx, |shell, cx| {
+                    let items = &shell.personal.files.0;
+                    let item = items.iter().find(|item| item.request.id == id)?;
+                    if !shell.tells_here(item) {
+                        return Some(());
+                    }
+                    shell.personal.files.remove(id);
+                    cx.notify();
+                    None
+                });
+                if !matches!(waits, Ok(Some(()))) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn answer_file(
+        &mut self,
+        id: u64,
+        choice: Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match choice {
+            Choice::Panel => self.ask_with_panel(id, window, cx),
+            Choice::Save => match downloads() {
+                Some(folder) => self.save_into(id, folder, cx),
+                None => self.error = Some("Home folder unavailable".into()),
+            },
+            Choice::No => {
+                if let Some(item) = self.personal.files.item(id) {
+                    item.answers.answer(id, AppAnswer::Refuse);
+                    self.personal.files.remove(id);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Saves the download in `folder`, under a name that is free there.
+    fn save_into(&mut self, id: u64, folder: PathBuf, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .personal
+            .files
+            .item(id)
+            .and_then(|i| i.name().map(str::to_owned))
+        else {
+            return;
+        };
+        let taken = self.personal.files.taken();
+        if let Some(item) = self.personal.files.item(id) {
+            // The tab may close before the name is found.
+            item.answers.want(id);
+            item.state = State::Saving(None);
+        }
+        // macOS may ask the person about the folder first, which takes as
+        // long as they do.
+        let place = folder.clone();
+        let free = cx.background_executor().spawn(async move {
+            let _ = std::fs::create_dir_all(&place);
+            free_name(&place, &name, &taken)
+        });
+        cx.spawn(async move |shell, cx| {
+            let path = free.await;
+            let _ = shell.update(cx, |shell, cx| {
+                if !shell.personal.files.unnamed(id) {
+                    return;
+                }
+                // Another download may have got the name meanwhile.
+                match reserved(&shell.personal.files.taken(), &path) {
+                    true => shell.save_into(id, folder, cx),
+                    false => shell.save_file(id, path, false, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_file(&mut self, id: u64, path: PathBuf, replace: bool, cx: &mut Context<Self>) {
+        let unplaced = |item: &&mut Item| item.open() || matches!(item.state, State::Saving(None));
+        let Some(item) = self.personal.files.item(id).filter(unplaced) else {
+            return;
+        };
+        let save = AppAnswer::Save {
+            path: SecretValue(path.to_string_lossy().into_owned()),
+            replace,
+        };
+        // If it ended just now, its event is on the way.
+        item.answers.answer(id, save);
+        item.state = State::Saving(Some(path));
+        cx.notify();
+    }
+
+    /// Asks with the system's panel, unless one is up already.
+    fn ask_with_panel(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let sheet = |item: &Item| matches!(item.state, State::Panel { .. });
+        if self.personal.files.0.iter().any(sheet) {
+            return;
+        }
+        let Some(on) = chrome_view(window).and_then(|view| view.window()) else {
+            return;
+        };
+        let Some(item) = self.personal.files.item(id) else {
+            return;
+        };
+        let ask = match &item.request.want {
+            AppWant::Download { filename, .. } => {
+                Ask::Save(filename.clone(), downloads().unwrap_or_default())
+            }
+            AppWant::Files { multiple } => Ask::Open {
+                message: item.says(0),
+                multiple: *multiple,
+            },
+            AppWant::Unknown => return,
+        };
+        let (close, closed) = oneshot::channel();
+        item.state = State::Panel { _close: close };
+        cx.spawn(async move |shell, cx| {
+            let closed = async { drop(closed.await) };
+            let chosen = file_panel::ask(on, ask, closed).await;
+            let _ = shell.update(cx, |shell, cx| shell.panel_closed(id, chosen, cx));
+        })
+        .detach();
+    }
+
+    fn panel_closed(&mut self, id: u64, chosen: Option<Chosen>, cx: &mut Context<Self>) {
+        let Some(item) = self.personal.files.item(id) else {
+            return;
+        };
+        if item.name().is_none() {
+            let answer = chosen.map_or(AppAnswer::Refuse, |chosen| AppAnswer::Files {
+                paths: chosen.paths.into_iter().map(SecretValue).collect(),
+            });
+            item.answers.answer(id, answer);
+            self.personal.files.remove(id);
+        } else if let Some(chosen) = chosen
+            && let Some(path) = chosen.paths.into_iter().next()
+        {
+            self.save_file(id, path.into(), chosen.replace, cx);
+        } else if item.open() {
+            // The question stands until the person says no to it.
+            item.state = State::Asking;
+        }
+        cx.notify();
+    }
+
+    /// What the line above a personal page says of files, for native checks.
+    #[doc(hidden)]
+    pub fn file_line(&self) -> Option<String> {
+        self.shown_file().map(|(item, waiting)| item.says(waiting))
+    }
+
+    /// The part of the line above a personal page that is about files.
+    pub(in crate::macos) fn file_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (item, waiting) = self.shown_file()?;
+        let theme = cx.theme();
+        let (id, says) = (item.request.id, item.says(waiting));
+        let choices: &[(&str, &str, Choice)] = match (&item.state, item.name().is_some()) {
+            (State::Asking, true) => &[
+                ("file-save", "Save", Choice::Save),
+                ("file-save-as", "Save As…", Choice::Panel),
+                ("file-no", "Don’t Save", Choice::No),
+            ],
+            (State::Asking, false) => &[
+                ("file-choose", "Choose File…", Choice::Panel),
+                ("file-no", "Cancel", Choice::No),
+            ],
+            _ => &[],
+        };
+        let saved = match &item.state {
+            State::Saved(path) => Some(path.clone()),
+            _ => None,
+        };
+        let over = matches!(item.state, State::Saved(_) | State::Failed);
+        let color = match item.state {
+            State::Failed => theme.danger,
+            _ => theme.foreground,
+        };
+        // Only for what the line leaves out: a hint covers the buttons.
+        let full = item.says_within(waiting, usize::MAX, usize::MAX);
+        let full = Some(full).filter(|full| *full != says);
+        // Another line is another element, or the old one's hint would stay.
+        let line = gpui::SharedString::from(format!("file-line-{id}-{says}"));
+        let strip = div()
+            .id("file-strip")
+            .flex()
+            .flex_shrink_0()
+            .max_w(gpui::relative(0.8))
+            .items_center()
+            .gap_1()
+            .text_color(color)
+            .child(
+                div()
+                    .id(line)
+                    .min_w_0()
+                    .mr_1()
+                    .truncate()
+                    .when_some(full, |line, full| {
+                        let place = sidebar_hint::Place::Toolbar;
+                        line.tooltip(move |window, cx| {
+                            sidebar_hint::build(&full, None, place, window, cx)
+                        })
+                    })
+                    .child(says),
+            )
+            .children(
+                choices
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (name, label, choice))| {
+                        let choice = *choice;
+                        Button::new(*name)
+                            .map(|button| match n {
+                                0 => button.primary(),
+                                _ => button.ghost(),
+                            })
+                            .xsmall()
+                            .label(*label)
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                shell.answer_file(id, choice, window, cx);
+                            }))
+                    }),
+            )
+            .when_some(saved, |strip, path| {
+                strip.child(
+                    Button::new("file-show")
+                        .ghost()
+                        .xsmall()
+                        .label("Show in Finder")
+                        .on_click(move |_, _, _| show_in_finder(&path)),
+                )
+            })
+            .when(over, |strip| {
+                strip.child(
+                    Button::new("file-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .accessibility_label("Dismiss")
+                        .on_click(cx.listener(move |shell, _, _, cx| {
+                            shell.personal.files.remove(id);
+                            cx.notify();
+                        })),
+                )
+            });
+        Some(strip.into_any_element())
+    }
+}
+
+fn show_in_finder(path: &Path) {
+    if let Some(url) = file_panel::url(path) {
+        let files = NSArray::from_retained_slice(&[url]);
+        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&files);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let free = |name: &str, taken: &[PathBuf]| {
+            let path = free_name(folder, name, taken);
+            path.file_name().unwrap().to_str().unwrap().to_owned()
+        };
+        assert_eq!(free("report.pdf", &[]), "report.pdf");
+        std::fs::write(folder.join("report.pdf"), "").unwrap();
+        assert_eq!(free("report.pdf", &[]), "report (2).pdf");
+        let running = [folder.join("report (2).pdf")];
+        assert_eq!(free("report.pdf", &running), "report (3).pdf");
+        let running = [folder.join("Ärger.PDF")];
+        assert_eq!(free("ärger.pdf", &running), "ärger (2).pdf");
+        // A link to nowhere is not free either.
+        std::os::unix::fs::symlink("nowhere", folder.join("notes")).unwrap();
+        assert_eq!(free("notes", &[]), "notes (2)");
+        std::fs::write(folder.join(".env"), "").unwrap();
+        assert_eq!(free(".env", &[]), ".env (2)");
+    }
+
+    #[test]
+    fn a_site_shows_the_end_that_says_whose_it_is() {
+        assert_eq!(site("https://shop.example", MAX_SITE), "shop.example");
+        assert_eq!(site("http://127.0.0.1:8080", MAX_SITE), "127.0.0.1:8080");
+        assert_eq!(site("null", MAX_SITE), "this page");
+        let long = format!("https://bank.example.{}.evil.example", "a".repeat(80));
+        assert!(site(&long, MAX_SITE).ends_with(".evil.example"));
+        assert!(middle("ä".repeat(60).as_str(), 40).chars().count() == 41);
+    }
+
+    fn asked(id: u64, tab: &str, want: AppWant) -> FileEvent {
+        FileEvent::Asked(FileRequest {
+            id,
+            tab: TabId(tab.into()),
+            origin: "https://shop.example".into(),
+            want,
+            by_agent: false,
+        })
+    }
+
+    fn download(id: u64, tab: &str, name: &str) -> FileEvent {
+        let (url, filename) = ("https://shop.example/file".into(), name.into());
+        asked(id, tab, AppWant::Download { url, filename })
+    }
+
+    #[gpui::test]
+    fn the_line_asks_for_the_shown_tab_and_tells_how_it_went(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let state = tempfile::tempdir().unwrap();
+        let (answers, _events) = Personal::new(state.path().into()).answer_files();
+        let done = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(8);
+            shell.personal.requests = Some(requests);
+            let [tab, other] = ["t1", "t2"].map(|id| Tab(id.into()));
+            for id in [&tab, &other] {
+                shell.personal.tabs.push(Page::new(id.clone()));
+            }
+            shell.select_personal(tab.clone(), window, cx);
+            let banner = shell.strip();
+            let says = |shell: &Shell| shell.file_line().unwrap_or_default();
+            macro_rules! event {
+                ($event:expr) => {
+                    shell.personal_reply(Reply::File($event, answers.clone()), window, cx)
+                };
+            }
+
+            event!(download(1, "t1", "a.pdf"));
+            event!(download(2, "t1", "b.pdf"));
+            event!(download(3, "t2", "c.pdf"));
+            assert_eq!(says(shell), "Save “a.pdf” from shop.example? (1 of 2)");
+            assert_eq!(shell.strip(), banner, "who has the tab stays readable");
+            assert_eq!(shell.notice_bar(), None, "no bar takes the page's height");
+            assert!(shell.personal.asks(&other));
+
+            shell.answer_file(1, Choice::No, window, cx);
+            assert_eq!(says(shell), "Save “b.pdf” from shop.example?");
+            shell.save_file(2, "/tmp/elsewhere/b (2).pdf".into(), false, cx);
+            assert_eq!(says(shell), "Downloading “b.pdf”…");
+            event!(FileEvent::Saved(2, true));
+            assert_eq!(says(shell), "“b (2).pdf” was saved.");
+            // Only the last of several is told.
+            event!(download(5, "t1", "e.pdf"));
+            shell.save_file(5, "/tmp/elsewhere/e.pdf".into(), false, cx);
+            event!(FileEvent::Saved(5, true));
+            assert_eq!(says(shell), "“e.pdf” was saved.");
+            shell.personal.files.remove(5);
+            assert_eq!(shell.file_line(), None);
+            // A question comes before what is done.
+            event!(download(4, "t1", "d.pdf"));
+            assert_eq!(says(shell), "Save “d.pdf” from shop.example?");
+            event!(FileEvent::Saved(4, false));
+            assert_eq!(says(shell), "“d.pdf” could not be saved.");
+
+            shell.select_personal(other.clone(), window, cx);
+            assert_eq!(says(shell), "Save “c.pdf” from shop.example?");
+            assert!(!shell.personal.asks(&tab));
+            event!(FileEvent::Ended(3));
+            assert_eq!(shell.file_line(), None);
+            // What a closed tab leaves is told where the person is.
+            shell.personal_reply(Reply::Closed(tab), window, cx);
+            assert_eq!(says(shell), "“d.pdf” could not be saved.");
+        });
+        done.unwrap();
+    }
+
+    #[gpui::test]
+    fn no_panel_opens_for_a_hidden_tab_or_an_agents_click(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let state = tempfile::tempdir().unwrap();
+        let (answers, _events) = Personal::new(state.path().into()).answer_files();
+        let done = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(8);
+            shell.personal.requests = Some(requests);
+            let [tab, other] = ["t1", "t2"].map(|id| Tab(id.into()));
+            for id in [&tab, &other] {
+                shell.personal.tabs.push(Page::new(id.clone()));
+            }
+            shell.select_personal(tab.clone(), window, cx);
+            for (id, tab, by_agent, panel) in [
+                (1, "t1", false, true),
+                (2, "t1", true, false),
+                (3, "t2", false, false),
+            ] {
+                let want = AppWant::Files { multiple: id == 3 };
+                let FileEvent::Asked(mut request) = asked(id, tab, want) else {
+                    unreachable!()
+                };
+                request.by_agent = by_agent;
+                assert_eq!(shell.wants_panel(&request), panel, "{id}");
+                let event = FileEvent::Asked(request);
+                shell.personal_reply(Reply::File(event, answers.clone()), window, cx);
+            }
+            shell.answer_file(1, Choice::No, window, cx);
+            let line = shell.file_line();
+            assert_eq!(line.as_deref(), Some("shop.example asks for a file."));
+            shell.select_personal(other, window, cx);
+            let line = shell.file_line();
+            assert_eq!(line.as_deref(), Some("shop.example asks for files."));
+        });
+        done.unwrap();
+    }
+
+    #[gpui::test]
+    fn downloads_of_one_name_saved_at_once_get_names_of_their_own(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let state = tempfile::tempdir().unwrap();
+        let (answers, _events) = Personal::new(state.path().into()).answer_files();
+        let folder = state.path().join("Downloads");
+        let saving = window.update(cx, |shell, window, cx| {
+            for (id, name) in [(1, "a.pdf"), (2, "a.pdf"), (3, "A.pdf"), (4, "a.pdf")] {
+                let event = Reply::File(download(id, "t1", name), answers.clone());
+                shell.personal_reply(event, window, cx);
+            }
+            for id in [1, 2, 3, 4] {
+                shell.save_into(id, folder.clone(), cx);
+            }
+            // One is there before the others have their names, one fails.
+            shell.save_file(1, folder.join("a.pdf"), false, cx);
+            shell.personal_file(FileEvent::Saved(1, true), answers.clone(), window, cx);
+            shell.personal_file(FileEvent::Saved(4, false), answers.clone(), window, cx);
+        });
+        saving.unwrap();
+        cx.run_until_parked();
+        let end = window.update(cx, |shell, _, _| {
+            let failed = &shell.personal.files.item(4).unwrap().state;
+            assert!(matches!(failed, State::Failed), "it stays as it ended");
+            shell.personal.files.taken()
+        });
+        let mut taken = end.unwrap();
+        taken.sort();
+        // Which of the two looks first is open.
+        let names = taken
+            .iter()
+            .map(|path| path.to_string_lossy().to_lowercase());
+        let wanted = ["a (2).pdf", "a (3).pdf", "a.pdf"].map(|name| folder.join(name));
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        assert_eq!(
+            names,
+            wanted.map(|path| path.to_string_lossy().to_lowercase())
+        );
+    }
+
+    #[gpui::test]
+    fn a_saved_line_ends_in_its_time_also_behind_a_question(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let state = tempfile::tempdir().unwrap();
+        let (answers, _events) = Personal::new(state.path().into()).answer_files();
+        let shown = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(8);
+            shell.personal.requests = Some(requests);
+            let [tab, other] = ["t1", "t2"].map(|id| Tab(id.into()));
+            for id in [&tab, &other] {
+                shell.personal.tabs.push(Page::new(id.clone()));
+            }
+            shell.select_personal(tab, window, cx);
+            for (id, tab) in [(1, "t1"), (2, "t2")] {
+                shell.personal_file(download(id, tab, "a.pdf"), answers.clone(), window, cx);
+                shell.save_file(id, "/tmp/elsewhere/a.pdf".into(), false, cx);
+                shell.personal_file(FileEvent::Saved(id, true), answers.clone(), window, cx);
+            }
+            shell.personal_file(download(3, "t1", "b.pdf"), answers.clone(), window, cx);
+        });
+        shown.unwrap();
+        cx.executor().advance_clock(SAVED_FOR);
+        cx.run_until_parked();
+        let end = window.update(cx, |shell, window, cx| {
+            shell.answer_file(3, Choice::No, window, cx);
+            assert_eq!(shell.file_line(), None, "the old line is gone");
+            assert!(
+                shell.personal.files.item(2).is_some(),
+                "a hidden tab's waits"
+            );
+        });
+        end.unwrap();
+    }
+}

@@ -14,7 +14,7 @@
 //! of a workspace's earlier browsers stay retired.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -65,6 +65,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 mod activation;
 mod admission;
+mod anchors;
 mod app_requests;
 mod baselines;
 mod browser_app;
@@ -316,13 +317,17 @@ pub struct Service {
     /// What [`ClientMessage::Status`] reports as the build.
     build: std::sync::Mutex<String>,
     /// The one tab a connection drives ([`Op::Drive`]); watches of it stream.
-    drive: tokio::sync::watch::Sender<Option<Driven>>,
-    /// Held through each drive call and hand-back on a disconnect, so two
-    /// never both take a tab, and none ends another before its input lands.
-    driving: tokio::sync::Mutex<()>,
-    /// What the person has left open in the driven tab's page (#14, #15);
-    /// the hand back undoes it, so no agent inherits it.
-    open: std::sync::Mutex<Open>,
+    drive: tokio::sync::watch::Sender<Option<Arc<Drive>>>,
+    /// When the newest input came that took a tab, or would have if its
+    /// connection had not driven it already. It outlives the drive: an input
+    /// that waited since before then is old, also once the tab went back.
+    newest_drive: std::sync::Mutex<Option<Instant>>,
+    /// Held while one drive replaces another, so two never both do. It waits
+    /// for a page at most [`HAND_BACK_WAIT`]: one that hangs would otherwise
+    /// keep every tab from the person.
+    replacing: tokio::sync::Mutex<()>,
+    /// What the calls that drive a tab share, while one of them needs it.
+    driven_tabs: std::sync::Mutex<HashMap<TabKey, std::sync::Weak<DrivenTab>>>,
     /// What an undo could not close, per tab, until it can: drained before
     /// any other input reaches that tab.
     /// A tab's entry stays, and its lock is held, while its recovery runs:
@@ -361,8 +366,9 @@ impl Open {
     }
 }
 
-type StrandedKey = (String, String);
-type Stranded = Arc<std::sync::Mutex<HashMap<StrandedKey, Arc<StrandedInput>>>>;
+/// A session and the canonical client id of one of its tabs.
+type TabKey = (String, String);
+type Stranded = Arc<std::sync::Mutex<HashMap<TabKey, Arc<StrandedInput>>>>;
 /// Why the button is still down, and the URL of a tab the drain reloaded.
 type Drained = (Result<(), EngineError>, Option<String>);
 
@@ -388,6 +394,30 @@ struct Driven {
     tab: String,
     conn: u64,
 }
+
+/// A tab from the input that took it until its hand back, or until another
+/// drive replaces it.
+struct Drive {
+    driven: Driven,
+    tab: Arc<DrivenTab>,
+    /// Alive while the first input still takes the tab, which can wait for an
+    /// agent's call: the connection has no lease yet.
+    taking: std::sync::Weak<()>,
+}
+
+#[derive(Default)]
+struct DrivenTab {
+    /// Held through each input to the tab and its hand back, so none ends
+    /// its drive before an input lands.
+    input: tokio::sync::Mutex<()>,
+    /// What the person has left open in the page (#14, #15); the hand back
+    /// undoes it, so no agent inherits it.
+    open: std::sync::Mutex<Open>,
+}
+
+/// How long the next drive waits for the hand back of the tab before it.
+/// The earlier page may hang; its hand back then goes on by itself.
+const HAND_BACK_WAIT: Duration = Duration::from_millis(250);
 
 /// What a token grants.
 type Granted = Grant<Ctx<DynContext>>;
@@ -718,6 +748,8 @@ struct WorkspaceEntry<C> {
     evidence: std::sync::Mutex<workflow::Evidence>,
     /// Its notes in its current context.
     notes: std::sync::Mutex<notes::Notes>,
+    /// What its element anchors hide.
+    anchors: anchors::Kept,
     overlays: overlays::Overlays<C>,
     /// Its event stream, across browsers.
     events: Arc<Stream>,
@@ -727,10 +759,14 @@ struct WorkspaceEntry<C> {
     /// Tabs where a connection holds keys down.
     holds: holds::Holds,
     /// Held by a `select_tab` from its lease and picker checks until the
-    /// host answers, and taken by a takeover or pick start before the
-    /// lease or picker begins: no selection switches the window after the
-    /// person took control.
+    /// host answers.
     selecting: Arc<tokio::sync::Mutex<()>>,
+    /// Shared by the takeovers and pick starts under way, from before the
+    /// lease or picker begins: one that waits for a page that hangs keeps no
+    /// other tab from the person. A `select_tab` needs it alone and never
+    /// waits for it, so no selection switches the window after the person
+    /// took control.
+    taking_over: Arc<tokio::sync::RwLock<()>>,
     /// Set for a workspace whose tabs live in a host app (#676): it has no
     /// context in the browser, and its tabs outlive any one host.
     hosted: Option<Arc<HostedContext>>,
@@ -812,6 +848,12 @@ impl<C> WorkspaceEntry<C> {
         self.leases.any_held(|t| tabs.is_open(t))
             || self.events.tab_secrets.any_recording()
             || self.events.human.any(|t| tabs.is_open(t))
+    }
+
+    /// Whether the session's pages must run without calls: it is held or runs
+    /// a workflow.
+    fn keeps_awake(&self) -> bool {
+        self.held() || self.workflows.load(Ordering::Relaxed) > 0
     }
 
     /// Takes the tab's gate and checks `conn`'s lease and input under it, so
@@ -1243,8 +1285,9 @@ impl Service {
             stop: tokio::sync::Notify::new(),
             build: std::sync::Mutex::new(BUILD_ID.to_owned()),
             drive: tokio::sync::watch::Sender::new(None),
-            driving: tokio::sync::Mutex::default(),
-            open: Default::default(),
+            newest_drive: Default::default(),
+            replacing: Default::default(),
+            driven_tabs: Default::default(),
             stranded: Default::default(),
         });
         (service, owner)
@@ -1953,7 +1996,7 @@ impl Service {
     /// Whether the watched tab is the one a person drives now.
     fn driven(&self, watching: &Watching<Ctx<DynContext>>) -> bool {
         self.drive.borrow().as_ref().is_some_and(|d| {
-            d.session == watching.entry.id && d.tab == canonical_tab(&watching.tab)
+            d.driven.session == watching.entry.id && d.driven.tab == canonical_tab(&watching.tab)
         })
     }
 
@@ -2058,9 +2101,10 @@ impl Service {
         // the crop's dimensions. A watch must keep mapping input against
         // the viewport. Use ordinary watch frames while sampling crops.
         let watched_id = canonical_tab(&watching.tab);
+        let watched = self.driven_tab(&watching.entry, &watched_id);
         let needs_snapshot = || {
             let clipping = watching.entry.events.tab_secrets.clipping(&watched_id);
-            lock(&self.open).needs_viewport_snapshot(clipping)
+            lock(&watched.open).needs_viewport_snapshot(clipping)
         };
         let capture = async {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -2595,15 +2639,19 @@ impl Service {
                 Box::pin(self.requests(&grant, conn, agent, reader, ahead, write)).await
             }
         };
+        let mut requests = Box::pin(requests);
         // Revoking a grant, or closing the workspace, closes its
         // connections: dropping the requests drops the socket.
         let served = tokio::select! {
             biased;
             () = flagged(revoked) => Ok(()),
             () = flagged(closed) => Ok(()),
-            served = requests => served,
+            served = &mut requests => served,
         };
         lock(&self.peers).remove(&conn);
+        // After that: a drive that ends here lets a hand back go on, which
+        // looks whether the connection is still there.
+        drop(requests);
         if matches!(grant, Grant::Owner | Grant::Workspace(_, Access::App(_))) {
             self.release_drive(conn).await;
         }
@@ -2778,7 +2826,10 @@ impl Service {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_millis() as u64);
                     let mono = monotonic_now_ms();
-                    let Some(left) = call.remaining() else { continue };
+                    let Some(left) = call.remaining() else {
+                        call.skip();
+                        continue;
+                    };
                     // Held until the line is written (or the write is dropped).
                     let Some(_writing) = call.begin() else {
                         continue;
@@ -2822,7 +2873,7 @@ impl Service {
     ) -> std::io::Result<()> {
         let mut clip_session: Option<ClipSession> = None;
         while let Some(msg) = read_message(&mut reader, &mut ahead, MAX_LINE).await? {
-            let (id, op, action) = match msg {
+            let (id, mut op, action) = match msg {
                 Ok(ClientMessage::Request { id, op, action }) => (id, op, action),
                 Ok(
                     ClientMessage::Hello { .. }
@@ -3032,8 +3083,19 @@ impl Service {
                     .await;
             }
             let io = (&mut reader, &mut ahead, &mut write);
+            let arrived = match arrival(grant, conn, &mut op) {
+                None => self.replay_arrival(grant, conn, &op).await,
+                arrived => arrived,
+            };
             let Some((response, unheard)) = self
-                .respond(grant, conn, &agent, (id, op, action), Some(io))
+                .respond(
+                    grant,
+                    conn,
+                    &agent,
+                    (id, op, action),
+                    (Instant::now(), arrived),
+                    Some(io),
+                )
                 .await?
             else {
                 return Ok(());
@@ -3056,6 +3118,7 @@ impl Service {
         conn: u64,
         agent: &Option<JournalAgent>,
         (id, mut op, action): (u64, Op, Option<String>),
+        (came, arrived): (Instant, Option<Result<lease::Mark, ErrorBody>>),
         v3_io: Option<(&mut BufReader<ReadHalf>, &mut Vec<u8>, &mut WriteHalf)>,
     ) -> std::io::Result<Option<(ServerMessage, Option<Unstarted>)>> {
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
@@ -3171,6 +3234,8 @@ impl Service {
         let dispatched = Dispatch {
             action: receipt.as_ref().ok().and(sent_as),
             describe: audit.is_some(),
+            came: Some(came),
+            arrived,
             ..Dispatch::default()
         };
         let (mut result, notice, pending) = match receipt {
@@ -3242,7 +3307,10 @@ impl Service {
             if let Some(origin) = lock(&dispatched.frame).take() {
                 audit.in_frame(origin);
             }
-            audit.hide(std::mem::take(&mut lock(&dispatched.passwords)));
+            audit.hide(
+                std::mem::take(&mut lock(&dispatched.passwords)),
+                std::mem::take(&mut lock(&dispatched.reads)),
+            );
             audit.hide_checks(&lock(&dispatched.revealed));
             if let Some(event) = audit.finish(&w.events.journal, &result, retained) {
                 self.journal.append(event).await;
@@ -4203,6 +4271,7 @@ impl Service {
             && caps.contains(&Capability::Dialogs);
         let closes = matches!(op, Op::CloseTab { .. });
         let mut person_closes = None;
+        let mut mark = None;
         let input = holds::is_input(&op);
         let runs_steps = matches!(op, Op::Workflow { .. } | Op::RunSaved { .. });
         let presses = matches!(op, Op::Click { .. } | Op::Pointer { .. });
@@ -4223,17 +4292,23 @@ impl Service {
                     {
                         return (Err(error(EngineError::UnknownTab(client))), restarted);
                     }
-                    if mutates && let Err(e) = ws.leases.check(conn, &client) {
-                        // A tab that closed by itself, or while it was
-                        // being taken, leaves its lease behind.
-                        // `list_tabs` drops targets that are gone, as
-                        // `tab_info` does not for a page that closed itself.
-                        let open = context.list_tabs().await;
-                        let gone = open.is_ok_and(|tabs| tabs.iter().all(|(t, _)| t.0 != id));
-                        if !gone {
-                            return (Err(e), restarted);
+                    if mutates {
+                        let now = || Ok(ws.leases.mark(&client));
+                        let arrived = dispatched.arrived.clone().unwrap_or_else(now);
+                        let since = |mark| ws.leases.check_since(conn, &client, mark);
+                        if let Err(e) = arrived.clone().and_then(since) {
+                            // A tab that closed by itself, or while it was
+                            // being taken, leaves its lease behind.
+                            // `list_tabs` drops targets that are gone, as
+                            // `tab_info` does not for a page that closed itself.
+                            let open = context.list_tabs().await;
+                            let gone = open.is_ok_and(|tabs| tabs.iter().all(|(t, _)| t.0 != id));
+                            if !gone {
+                                return (Err(e), restarted);
+                            }
+                            ws.leases.remove(&client);
                         }
-                        ws.leases.remove(&client);
+                        mark = arrived.or_else(|_| now()).ok();
                     }
                     if input && let Err(e) = ws.check_input(conn, &client) {
                         return (Err(e), restarted);
@@ -4345,14 +4420,16 @@ impl Service {
             // The person can take the tab after the check above.
             let changes = tab_of(&mut op)
                 .filter(|_| mutates)
-                .map(|tab| client_tab(tab.clone(), epoch));
+                .map(|tab| client_tab(tab.clone(), epoch))
+                .zip(mark);
             let executing = self.executing(ws, &context, epoch, conn, access, op, dispatched);
             let result = match changes {
-                Some(tab) => {
+                Some((tab, mark)) => {
                     let (entry, refused) = (ws.clone(), Arc::new(AtomicBool::new(false)));
                     let refuses = refused.clone();
                     let check = move || {
-                        let checked = entry.leases.check(conn, &tab).map_err(taken);
+                        let checked = entry.leases.check_since(conn, &tab, mark);
+                        let checked = checked.map_err(taken);
                         refuses.store(checked.is_err(), Ordering::Relaxed);
                         checked
                     };
@@ -4576,7 +4653,12 @@ impl Service {
     /// dialog is a reply.
     async fn failed(&self, shown: Option<&Shown<'_>>, failure: Failure) -> ErrorBody {
         let dialog = match failure {
-            Failure::Error(e) | Failure::Moved(e) => return e,
+            Failure::Error(e) | Failure::Moved(e) => {
+                return match shown {
+                    Some(shown) => shown.error(e).await,
+                    None => e,
+                };
+            }
             // A workflow step that opened one failed there, and says why.
             Failure::Refused(dialog) | Failure::Opened(dialog) => dialog,
         };
@@ -4699,11 +4781,19 @@ impl Service {
                 Some(running)
             }
         };
-        let mark = entry.leases.mark(&client);
+        let untaken = {
+            let (entry, client) = (entry.clone(), client.clone());
+            let now = || Ok(entry.leases.mark(&client));
+            let arrived = dispatched.arrived.clone().unwrap_or_else(now);
+            move || {
+                let mark = arrived.clone()?;
+                entry.leases.check_since(conn, &client, mark)
+            }
+        };
         // Input steps also wait for a hold or a picker, as direct
         // calls do; reads and navigation do not.
         let held = |input: bool, press: Option<&Chord>| {
-            entry.leases.check_since(conn, &client, mark)?;
+            untaken()?;
             if input {
                 entry.check_input(conn, &client)?;
             }
@@ -4713,12 +4803,19 @@ impl Service {
             Ok(())
         };
         let tab = TabId(tab);
-        let snapshot = |snap: &clast_browser_engine::PageSnapshot| {
+        let snapshot = |snap: &clast_browser_engine::PageSnapshot, hidden: &[String], found| {
             if self.journal.recording() {
-                entry.events.journal.snapshot(&client, snap, false);
+                let session = &entry.events.journal;
+                let hidden = session.snapshot(&client, snap, hidden, false);
+                let mut reads = lock(&dispatched.reads);
+                // More hide the event whole.
+                if found && reads.len() <= secrets::MAX_READS {
+                    reads.insert(hidden);
+                }
             }
         };
         let revealed = |text: &str| lock(&dispatched.revealed).push(text.to_owned());
+        let hides = Self::hides_passwords(entry, access);
         let running = Box::pin(workflow::run_planned(
             ws.as_ref(),
             &caps,
@@ -4729,22 +4826,19 @@ impl Service {
             items,
             &secrets,
             entry.events.tab_secrets.typed(&client),
+            hides,
             &snapshot,
             observe_selectors,
             entry.show_revealed_passwords.then_some(&revealed),
         ));
         let check = {
-            let (entry, client) = (entry.clone(), client.clone());
-            move || {
-                let checked = entry.leases.check_since(conn, &client, mark);
-                checked.map_err(taken)
-            }
+            let untaken = untaken.clone();
+            move || untaken().map_err(taken)
         };
         let ran = clast_browser_engine::checking_start(check, running).await;
         if !ran.selectors.is_empty() {
             lock(&entry.events.brief).workflow(&client, ran.selectors);
         }
-        let hides = Self::hides_passwords(entry, access);
         let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
         let failed = match ran.failed {
             Some((step, failure)) => Some(FailedStep {
@@ -5090,10 +5184,12 @@ impl Service {
                     Some(_) => ws.typed_passwords(&tab).await.map_err(fail)?,
                     None => Vec::new(),
                 };
-                let snap = match (entry.show_revealed_passwords, root.as_deref()) {
-                    (true, root) => ws.snapshot_with_revealed_passwords(&tab, root).await,
-                    (false, Some(r)) => ws.snapshot_root(&tab, r).await,
-                    (false, None) => ws.snapshot(&tab).await,
+                let root = root.as_deref();
+                let (snap, hidden) = if entry.show_revealed_passwords {
+                    let shown = ws.snapshot_with_revealed_passwords(&tab, root).await;
+                    shown.map(|snap| (snap, Vec::new()))
+                } else {
+                    ws.snapshot_and_hidden(&tab, root).await
                 }
                 .map_err(fail)?;
                 // Revealed values belong only in the explicit test reply.
@@ -5102,7 +5198,7 @@ impl Service {
                     entry
                         .events
                         .journal
-                        .snapshot(&client, &snap, root.is_some());
+                        .snapshot(&client, &snap, &hidden, root.is_some());
                 }
                 let scoped = scope::apply(&snap.text, &scope);
                 let omitted = scoped.omitted;
@@ -5390,6 +5486,10 @@ impl Service {
                 // person's lease or picker on any tab keeps the window as
                 // the person left it. Held until the host answers.
                 let selecting = entry.selecting.clone().lock_owned().await;
+                let Ok(taking_over) = entry.taking_over.clone().try_write_owned() else {
+                    let taken = "a person is taking a tab of this workspace; try again";
+                    return Err(err(ErrorCode::Busy, taken).into());
+                };
                 let open: HashSet<String> = ws
                     .list_tabs()
                     .await
@@ -5404,7 +5504,7 @@ impl Service {
                 let ws = ws.clone();
                 let selected = tokio::spawn(clast_browser_engine::reporting_reload(async move {
                     let selected = ws.select_tab(&TabId(tab)).await;
-                    drop(selecting);
+                    drop((selecting, taking_over));
                     selected
                 }));
                 let (selected, reload) = selected.await.map_err(|e| ErrorBody {
@@ -5602,7 +5702,7 @@ impl Service {
                 // the pick ([`Service::release_pickers`]), whatever the
                 // engine's start then did. A selection in flight finishes
                 // first; none starts until the picker is armed.
-                let _selecting = entry.selecting.lock().await;
+                let _taking_over = entry.taking_over.read().await;
                 // A drag stops after its event in flight, unless a start
                 // that is refused below would be what stopped it: a second
                 // pick, or one a takeover that finished meanwhile refuses.
@@ -5667,10 +5767,15 @@ impl Service {
                 let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
                 let (real, url) = shown.address(&info.url).await;
                 let hidden = url != real;
+                let page = secrets::page_id(&self.page_key, &real);
+                let dom = match shown.known().await {
+                    Some(known) => entry.anchors.hide(&known, &page, dom),
+                    None => dom,
+                };
                 let dom = self.untrusted(&url, dom);
                 let mut anchor = ElementAnchor::from_pick(url, dom);
                 if hidden {
-                    anchor = anchor.on_page(secrets::page_id(&self.page_key, &real));
+                    anchor = anchor.on_page(page);
                 }
                 Ok(Reply::Anchor { anchor })
             }
@@ -5689,7 +5794,13 @@ impl Service {
                         outcome: AnchorLookup::OtherPage { url },
                     });
                 }
-                let matched = ws.lookup_anchor(&tab, dom).await.map_err(fail)?;
+                let page = secrets::page_id(&self.page_key, &before.url);
+                let Some(dom) = entry.anchors.whole(&page, dom) else {
+                    return Ok(Reply::AnchorLookup {
+                        outcome: AnchorLookup::Missing,
+                    });
+                };
+                let matched = ws.lookup_anchor(&tab, &dom).await.map_err(fail)?;
                 let after = ws.tab_info(&tab).await.map_err(fail)?;
                 if after.revision != before.revision || !there(&after.url) {
                     return Err(fail(EngineError::StaleRevision(
@@ -5850,10 +5961,11 @@ impl Service {
                 Ok(Reply::Done)
             }
             Op::HandBack { tab } | Op::DriveEnd { tab, .. } => {
-                // With the drives: another driver's takeover cannot end
-                // this one's cleanup, nor this release a newer holder.
-                let _driving = self.driving.lock().await;
                 let client = client_tab(tab.clone(), epoch);
+                // With the tab's drives: another driver's takeover cannot end
+                // this one's cleanup, nor this release a newer holder.
+                let state = self.driven_tab(entry, &client);
+                let _input = state.input.lock().await;
                 match entry.leases.holder(&client) {
                     None => return Ok(Reply::Done),
                     Some(holder) if holder != conn => {
@@ -5867,11 +5979,8 @@ impl Service {
                     tab: client.clone(),
                     conn,
                 };
-                let ours = self.drive.borrow().as_ref() == Some(&driven);
-                if ours {
-                    self.settle_driven(&entry.id, &client, ws, &TabId(tab.clone()))
-                        .await;
-                }
+                self.settle_driven(&driven, &state, ws, &TabId(tab.clone()))
+                    .await;
                 let owner = Some((conn, held));
                 hand_back(entry, Some((ws, TabId(tab))), client, false, owner).await?;
                 self.forget_drive(&driven);
@@ -5879,7 +5988,11 @@ impl Service {
             }
             Op::Drive {
                 tab, input, popups, ..
-            } => Box::pin(self.drive(entry, ws, epoch, conn, tab, &input, popups, access)).await,
+            } => {
+                let asked = dispatched.came.unwrap_or_else(Instant::now);
+                Box::pin(self.drive(entry, ws, epoch, conn, tab, &input, popups, access, asked))
+                    .await
+            }
             Op::WatchedDialog { tab, answer, .. } => {
                 let driven = Driven {
                     session: entry.id.clone(),
@@ -6146,7 +6259,8 @@ impl Service {
     /// [`Op::Drive`]: takes the tab for `conn` unless it drives it already,
     /// handing the machine's earlier drive back first, then sends `input`
     /// once, after any call running in the tab. With `popups`, the engine
-    /// keeps the popups `input` would open closed and answers them.
+    /// keeps the popups `input` would open closed and answers them. `asked` is
+    /// when the input came.
     #[allow(clippy::too_many_arguments)]
     async fn drive(
         &self,
@@ -6158,6 +6272,7 @@ impl Service {
         input: &DriveInput,
         popups: bool,
         access: &Access,
+        asked: Instant,
     ) -> Result<Reply, Failure> {
         use clast_browser_engine::DriveInput as D;
 
@@ -6168,23 +6283,17 @@ impl Service {
             tab: client.clone(),
             conn,
         };
-        // Held until the input is in: no other drive ends this one between
-        // the check that it holds the tab and the dispatch.
-        let _driving = self.driving.lock().await;
-        let other = self.drive.borrow().clone().filter(|d| d.conn != conn);
-        if let (Access::App(_), Some(other)) = (access, other) {
-            // A closed or handed-back tab leaves its record behind.
-            let live = match self.find_session(&other.session).await {
-                Ok(e) => e.leases.holder(&other.tab) == Some(other.conn),
-                Err(_) => false,
-            };
-            if live {
-                return Err(err(ErrorCode::Busy, "another connection is driving a tab").into());
-            }
-            self.drive.send_replace(None);
-        }
+        // Held until the input is in: the tab is not handed back between the
+        // check that this connection drives it and the dispatch.
+        let state = self.driven_tab(entry, &client);
+        let _input = state.input.lock().await;
+        self.check_other_driver(conn, access).await?;
         let held = entry.leases.holder(&client) == Some(conn);
-        let driving = held && self.drive.borrow().as_ref() == Some(&driven);
+        let driving = held && self.drives(&driven);
+        if driving && !continues(&input) {
+            let mut newest = lock(&self.newest_drive);
+            *newest = (*newest).max(Some(asked));
+        }
         // The rest of a gesture, a scroll or a density belongs to whoever
         // drives the tab now: a driver that lost it (evicted, handed back)
         // must not take it again with a late move.
@@ -6198,7 +6307,7 @@ impl Service {
         }
         // A dialog poll can already have taken over this gesture's cleanup.
         let gesture = matches!(input, D::Up { .. } | D::Move { pressed: true, .. });
-        if gesture && lock(&self.open).pressed.is_none() {
+        if gesture && lock(&state.open).pressed.is_none() {
             return Ok(Reply::Done);
         }
         let drained = self
@@ -6229,18 +6338,55 @@ impl Service {
                     return Err(fail(none));
                 }
             }
-            let earlier = self.drive.borrow().clone();
-            let elsewhere = |e: &Driven| e.session != driven.session || e.tab != driven.tab;
-            if let Some(earlier) = earlier.filter(elsewhere) {
-                self.end_drive(&earlier, false).await?;
+            let taking = Arc::new(());
+            {
+                let _replacing = self.replacing.lock().await;
+                // Another connection may have taken a tab since.
+                self.check_other_driver(conn, access).await?;
+                {
+                    // A person who went on to another tab while this waited
+                    // does not expect this input any more.
+                    let mut newest = lock(&self.newest_drive);
+                    if *newest > Some(asked) {
+                        return Err(replaced().into());
+                    }
+                    *newest = Some(asked);
+                }
+                let earlier = self.drive.borrow().clone();
+                let elsewhere = |e: &Driven| e.session != driven.session || e.tab != driven.tab;
+                if let Some(earlier) = earlier.filter(|d| elsewhere(&d.driven)) {
+                    self.end_earlier_drive(earlier).await;
+                }
+                // A new drive picks from no popup of an earlier one.
+                lock(&state.open).popup = None;
+                // Before the takeover: should this call be dropped midway, the
+                // connection's close still finds the tab to hand back.
+                self.drive.send_replace(Some(Arc::new(Drive {
+                    driven: driven.clone(),
+                    tab: state.clone(),
+                    taking: Arc::downgrade(&taking),
+                })));
             }
-            // A new drive picks from no popup of an earlier one.
-            lock(&self.open).popup = None;
-            // Before the takeover: should this call be dropped midway, the
-            // connection's close still finds the tab to hand back.
-            self.drive.send_replace(Some(driven.clone()));
-            if let Err(e) = take_tab(entry, ws, epoch, conn, tab.clone(), access).await {
-                self.drive.send_replace(None);
+            let mut drives = self.drive.subscribe();
+            let gone_on = async {
+                let other =
+                    |now: &Option<Arc<Drive>>| now.as_ref().is_none_or(|now| now.driven != driven);
+                let _ = drives.wait_for(other).await;
+            };
+            // The take can wait long for an agent's call.
+            let taken = tokio::select! {
+                biased;
+                taken = take_tab(entry, ws, epoch, conn, tab.clone(), access) => taken,
+                () = gone_on => Err(replaced().into()),
+            };
+            // That call can end just as the person goes on. The newer drive then
+            // hands this tab back once this input is over.
+            let taken = taken.and_then(|()| match self.drives(&driven) {
+                true => Ok(()),
+                false => Err(replaced().into()),
+            });
+            if let Err(e) = taken {
+                self.forget_drive(&driven);
                 return Err(e);
             }
         }
@@ -6253,13 +6399,13 @@ impl Service {
             D::Text(_) => Some(false),
             _ => None,
         };
-        if matches!(input, D::RightClick { .. }) && lock(&self.open).pressed.is_some() {
+        if matches!(input, D::RightClick { .. }) && lock(&state.open).pressed.is_some() {
             return Ok(Reply::Done);
         }
         // A pick reaches only the popup this drive's last press opened: not
         // one an earlier driver left, nor one a newer press replaced.
         if let D::Choose { popup, .. } | D::Color { popup, .. } = &input
-            && lock(&self.open).popup != Some(*popup)
+            && lock(&state.open).popup != Some(*popup)
         {
             let what = format!("popup {popup}");
             return Err(fail(EngineError::NotInteractable(
@@ -6271,14 +6417,14 @@ impl Service {
         // midway may still have landed, and undoing it is harmless.
         match &input {
             D::Down { at, .. } | D::Move { at, pressed: true } => {
-                lock(&self.open).pressed = Some(*at);
+                lock(&state.open).pressed = Some(*at);
             }
-            D::Scale(scale) => lock(&self.open).scaled = *scale != 1.0,
+            D::Scale(scale) => lock(&state.open).scaled = *scale != 1.0,
             _ => {}
         }
         // A press closes the popup of the one before.
         if presses {
-            lock(&self.open).popup = None;
+            lock(&state.open).popup = None;
         }
         let hover = matches!(input, D::Move { pressed: false, .. });
         let reply = match popups {
@@ -6286,12 +6432,14 @@ impl Service {
             false => ws.drive(&TabId(tab), &input).await,
         };
         if let Ok(clast_browser_engine::Driven::Popup(popup)) = &reply {
-            lock(&self.open).popup = Some(popup.id());
+            lock(&state.open).popup = Some(popup.id());
         }
         // Opening a dialog during dispatch still applies the input.
         let applied = matches!(reply, Ok(_) | Err(EngineError::DialogOpened(_)));
-        if matches!(input, D::Up { .. }) && applied {
-            lock(&self.open).pressed = None;
+        // Nor does a page that crashed hold the button.
+        let crashed = matches!(reply, Err(EngineError::PageCrashed));
+        if matches!(input, D::Up { .. }) && (applied || crashed) {
+            lock(&state.open).pressed = None;
         }
         // Wake a watch waiting on the snapshot timer or a quiet stream.
         // The driver stays the same, only its source of frames changes.
@@ -6304,7 +6452,7 @@ impl Service {
         // An input whose page opened a dialog was still applied: the
         // composition it showed is the person's to cancel at Hand back.
         if let (Some(composing), true) = (composing, applied) {
-            lock(&self.open).composing = composing;
+            lock(&state.open).composing = composing;
         }
         if !driving
             && entry.hosted.is_some()
@@ -6312,7 +6460,7 @@ impl Service {
             && matches!(reply, Err(EngineError::NavigationFailed(_)))
         {
             drop(gate);
-            self.end_drive(&driven, false).await?;
+            self.end_drive(&driven, &state, false).await?;
         }
         let reply = reply.map_err(fail)?;
         use clast_browser_engine::Driven as R;
@@ -6347,10 +6495,7 @@ impl Service {
                 dialog: wire_dialog(dialog, &self.nonce),
             }))
         };
-        let ours = || {
-            self.drive.borrow().as_ref() == Some(driven)
-                && entry.leases.holder(&driven.tab) == Some(driven.conn)
-        };
+        let ours = || self.drives(driven) && entry.leases.holder(&driven.tab) == Some(driven.conn);
         if answer.is_none() && !ours() {
             return Ok(Reply::WatchedDialog {
                 dialog: current().await?,
@@ -6360,7 +6505,8 @@ impl Service {
                 loading: ws.loading(tab).await.map_err(fail)?,
             });
         }
-        let _driving = self.driving.lock().await;
+        let state = self.driven_tab(entry, &driven.tab);
+        let _input = state.input.lock().await;
         let answered = answer.is_some();
         if let Some(answer) = answer {
             let _gate = entry.input_gate(driven.conn, &driven.tab).await?;
@@ -6381,7 +6527,7 @@ impl Service {
                 // The dialog interrupts the gesture and composition. The
                 // display density still belongs to this driver.
                 let input = {
-                    let mut open = lock(&self.open);
+                    let mut open = lock(&state.open);
                     open.popup = None;
                     Open {
                         composing: std::mem::take(&mut open.composing),
@@ -6409,9 +6555,78 @@ impl Service {
         })
     }
 
+    fn driven_tab<C>(&self, entry: &WorkspaceEntry<C>, client: &str) -> Arc<DrivenTab> {
+        let mut tabs = lock(&self.driven_tabs);
+        let key = (entry.id.clone(), client.to_owned());
+        if let Some(tab) = tabs.get(&key).and_then(std::sync::Weak::upgrade) {
+            return tab;
+        }
+        tabs.retain(|_, tab| tab.strong_count() > 0);
+        let tab = Arc::<DrivenTab>::default();
+        tabs.insert(key, Arc::downgrade(&tab));
+        tab
+    }
+
+    /// Whether `driven` is the drive now.
+    fn drives(&self, driven: &Driven) -> bool {
+        let drive = self.drive.borrow();
+        drive.as_ref().is_some_and(|d| d.driven == *driven)
+    }
+
+    /// Refuses an app's drive while another connection drives a tab.
+    async fn check_other_driver(&self, conn: u64, access: &Access) -> Result<(), ErrorBody> {
+        let other = self.drive.borrow().clone();
+        let (Access::App(_), Some(other)) = (access, other) else {
+            return Ok(());
+        };
+        if other.driven.conn != conn && self.is_live(&other).await {
+            return Err(err(ErrorCode::Busy, "another connection is driving a tab"));
+        }
+        Ok(())
+    }
+
+    /// Whether the drive still takes or holds its tab: a closed or
+    /// handed-back tab leaves its record behind.
+    async fn is_live(&self, drive: &Drive) -> bool {
+        let driven = &drive.driven;
+        let holder = match self.find_session(&driven.session).await {
+            Ok(entry) => entry.leases.holder(&driven.tab),
+            Err(_) => None,
+        };
+        drive.taking.strong_count() > 0 || holder == Some(driven.conn)
+    }
+
+    /// Hands back the tab of a drive that another replaces, once its input
+    /// is over. Waits for that at most [`HAND_BACK_WAIT`].
+    async fn end_earlier_drive(&self, earlier: Arc<Drive>) {
+        let Some(service) = self.me.upgrade() else {
+            return;
+        };
+        let ending = tokio::spawn(async move {
+            let _input = earlier.tab.input.lock().await;
+            // Its connection took the tab again meanwhile, in a newer drive.
+            let now = service.drive.borrow().clone();
+            if now.is_some_and(|d| d.driven == earlier.driven && !Arc::ptr_eq(&d, &earlier)) {
+                return;
+            }
+            let (driven, tab) = (&earlier.driven, &earlier.tab);
+            let disconnected = !lock(&service.peers).contains_key(&driven.conn);
+            if (service.end_drive(driven, tab, disconnected).await).is_err() {
+                // Nobody is left to try again, as after a disconnect.
+                let _ = service.end_drive(driven, tab, true).await;
+            }
+        });
+        let _ = tokio::time::timeout(HAND_BACK_WAIT, ending).await;
+    }
+
     /// Hands back the tab `driven` names, when its connection still holds
-    /// it, and forgets the drive.
-    async fn end_drive(&self, driven: &Driven, disconnected: bool) -> Result<(), ErrorBody> {
+    /// it, and forgets the drive. The caller holds the tab's input.
+    async fn end_drive(
+        &self,
+        driven: &Driven,
+        tab: &DrivenTab,
+        disconnected: bool,
+    ) -> Result<(), ErrorBody> {
         if let Ok(entry) = self.find_session(&driven.session).await
             && entry.leases.holder(&driven.tab) == Some(driven.conn)
         {
@@ -6419,30 +6634,33 @@ impl Service {
             let live = live_tab(&entry, &driven.tab).await;
             let live = live.as_ref().map(|(ws, id)| (ws, id.clone()));
             if let Some((ws, id)) = &live {
-                self.settle_driven(&driven.session, &driven.tab, ws, id)
-                    .await;
+                self.settle_driven(driven, tab, ws, id).await;
             }
+            // The cleanup can wait for the page, and the connection close
+            // meanwhile.
+            let disconnected = disconnected || !lock(&self.peers).contains_key(&driven.conn);
             let owner = Some((driven.conn, held));
             hand_back(&entry, live, driven.tab.clone(), disconnected, owner).await?;
         }
         // Settled above, or gone with its tab or browser. The next drive
         // must not read what is left of the record as its own.
-        *lock(&self.open) = Open::default();
+        *lock(&tab.open) = Open::default();
         self.forget_drive(driven);
         Ok(())
     }
 
-    /// Closes what the person left open in the driven tab `id` (`client`
-    /// to clients). What cannot be closed now (not because the tab is gone)
-    /// is kept for the tab, and closed before any other input reaches it.
+    /// Closes what the person left open in the driven tab `id`. What cannot be
+    /// closed now (not because the tab is gone) is kept for the tab, and closed
+    /// before any other input reaches it.
     async fn settle_driven(
         &self,
-        session: &str,
-        client: &str,
+        driven: &Driven,
+        tab: &DrivenTab,
         ws: &Arc<Ctx<DynContext>>,
         id: &TabId,
     ) {
-        let mut open = std::mem::take(&mut *lock(&self.open));
+        let (session, client) = (&driven.session, &driven.tab);
+        let mut open = std::mem::take(&mut *lock(&tab.open));
         open.popup = None;
         self.strand(session, client, open);
         let _ = self.drain_stranded(session, client, ws, id).await;
@@ -6525,7 +6743,7 @@ impl Service {
     /// back to the watch rate.
     fn forget_drive(&self, driven: &Driven) {
         self.drive.send_if_modified(|d| {
-            let ends = d.as_ref() == Some(driven);
+            let ends = d.as_ref().is_some_and(|d| d.driven == *driven);
             if ends {
                 *d = None;
             }
@@ -6535,11 +6753,11 @@ impl Service {
 
     /// Hands back the tab the closed connection `conn` drove.
     async fn release_drive(&self, conn: u64) {
-        let _driving = self.driving.lock().await;
-        let driven = self.drive.borrow().clone();
-        if let Some(driven) = driven.filter(|d| d.conn == conn) {
+        let drive = self.drive.borrow().clone();
+        if let Some(drive) = drive.filter(|d| d.driven.conn == conn) {
+            let _input = drive.tab.input.lock().await;
             // Never fails for a disconnected holder.
-            let _ = self.end_drive(&driven, true).await;
+            let _ = self.end_drive(&drive.driven, &drive.tab, true).await;
         }
     }
 
@@ -6549,20 +6767,32 @@ impl Service {
         if tabs.is_empty() {
             return;
         }
-        let (context, epoch) = {
-            let binding = entry.binding.lock().await;
-            (binding.context.clone(), binding.epoch)
+        let Some(service) = self.me.upgrade() else {
+            return;
         };
         // All at once: one tab busy with a long call must not keep the
         // others taken.
         let handed = tabs.into_iter().map(|client| {
-            let (entry, context) = (entry.clone(), context.clone());
+            let (entry, service) = (entry.clone(), service.clone());
             tokio::spawn(async move {
+                // After the hand back of a drive that another replaced, which
+                // can still be cleaning up.
+                let state = service.driven_tab(&entry, &client);
+                let _input = state.input.lock().await;
+                if entry.leases.holder(&client) != Some(conn) {
+                    return;
+                }
                 // A tab of an earlier browser has no refs left to forget.
-                let live = context
-                    .as_ref()
-                    .zip(engine_tab(&client, epoch))
-                    .map(|((_, ws), id)| (ws, TabId(id)));
+                let live = live_tab(&entry, &client).await;
+                let live = live.as_ref().map(|(ws, id)| (ws, id.clone()));
+                if let Some((ws, id)) = &live {
+                    let driven = Driven {
+                        session: entry.id.clone(),
+                        tab: client.clone(),
+                        conn,
+                    };
+                    service.settle_driven(&driven, &state, ws, id).await;
+                }
                 // Never fails for a disconnected holder.
                 let _ = hand_back(&entry, live, client, true, None).await;
             })
@@ -6665,13 +6895,15 @@ impl Service {
         // A hung page must not hold the reply for two more call deadlines.
         let deadline = tokio::time::Instant::now() + CAPTURE_TIME;
         if caps.contains(&Capability::Snapshot)
-            && let Ok(Ok(snap)) = tokio::time::timeout_at(deadline, ws.snapshot(tab)).await
+            && let read = tokio::time::timeout_at(deadline, ws.snapshot_and_hidden(tab, None))
+            && let Ok(Ok((snap, hidden))) = read.await
             // Not kept without them: its address could show one.
             && let Ok(passwords) = ws.typed_passwords(tab).await
         {
             if self.journal.recording() {
                 let client = client_tab(tab.0.clone(), epoch);
-                entry.events.journal.snapshot(&client, &snap, false);
+                let session = &entry.events.journal;
+                session.snapshot(&client, &snap, &hidden, false);
             }
             let mut url = snap.url;
             secrets::hide_address(&passwords, redactor.as_deref(), &mut url);
@@ -6685,12 +6917,12 @@ impl Service {
             });
             // Redacting a large snapshot takes a while: off the runtime's
             // threads and within the deadline, or the snapshot is not kept.
-            let reply = match redactor.as_ref().and_then(|r| r.over(&passwords)) {
+            let reply = match redactor.clone() {
                 None => Some(reply),
                 Some(r) => {
                     let redacting = tokio::task::spawn_blocking(move || {
                         let mut reply = reply;
-                        r.evidence(&mut reply);
+                        r.over([&hidden[..]]).unwrap_or(r).evidence(&mut reply);
                         reply
                     });
                     tokio::time::timeout_at(deadline, redacting)
@@ -6793,11 +7025,38 @@ impl Service {
     /// so idle pages stop using CPU long before they unload. Checks every
     /// quarter of `idle`, at least every minute; runs until dropped.
     pub async fn freeze_idle_tabs(self: Arc<Self>, idle: Duration) {
-        let mut tick = tokio::time::interval(check_period(idle));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            self.freeze_idle_once(idle).await;
+        let ticks = || {
+            let mut tick = tokio::time::interval(check_period(idle));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick
+        };
+        let freezing = async {
+            let mut tick = ticks();
+            loop {
+                tick.tick().await;
+                self.freeze_idle_once(idle).await;
+            }
+        };
+        // Apart from the freezing, which a browser that hangs holds up.
+        let keeping = async {
+            let mut tick = ticks();
+            loop {
+                tick.tick().await;
+                self.keep_awake_once().await;
+            }
+        };
+        tokio::join!(freezing, keeping);
+    }
+
+    /// Tells each host that puts idle tabs to rest by itself (Firefox) which
+    /// sessions keep theirs awake.
+    async fn keep_awake_once(&self) {
+        for w in workspaces(&*self.grants.read().await) {
+            if w.keeps_awake()
+                && let Some(hosted) = &w.hosted
+            {
+                hosted.keep_awake();
+            }
         }
     }
 
@@ -6809,9 +7068,8 @@ impl Service {
         let live = self.live_generations().await;
         let workspaces = workspaces(&*self.grants.read().await);
         let mut frozen = 0;
-        let awake = |w: &WorkspaceEntry<_>| w.held() || w.workflows.load(Ordering::Relaxed) > 0;
         for w in workspaces {
-            if awake(&w) {
+            if w.keeps_awake() {
                 continue;
             }
             let context = match &w.binding.lock().await.context {
@@ -6821,7 +7079,7 @@ impl Service {
             let tabs = context.freeze_idle(idle).await.unwrap_or_default();
             // Held, or a workflow started, while the pass ran: what started
             // before this check missed the freeze and wakes nothing itself.
-            if awake(&w) {
+            if w.keeps_awake() {
                 for tab in &tabs {
                     let _ = context.wake(tab).await;
                 }
@@ -6905,7 +7163,9 @@ impl Service {
             .into_iter()
             .map(|(tab, info)| self.tab_entry(ws, epoch, tab, info))
             .collect();
-        if let Some(context) = context {
+        if let Some(h) = &ws.hosted {
+            mark_crashed(&**h, &mut tabs).await;
+        } else if let Some(context) = context {
             mark_crashed(&*context, &mut tabs).await;
         }
         Ok(client_tabs(Reply::Tabs { tabs }, epoch, &ws.id))
@@ -7328,12 +7588,14 @@ impl Service {
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
             notes: std::sync::Mutex::default(),
+            anchors: anchors::Kept::default(),
             overlays: overlays::Overlays::default(),
             events,
             tabs,
             leases: lease::Leases::default(),
             holds: holds::Holds::default(),
             selecting: Arc::default(),
+            taking_over: Arc::default(),
             hosted: None,
             host_process: std::sync::Mutex::new(None),
             host_lost: AtomicBool::new(false),
@@ -7546,12 +7808,20 @@ impl Service {
     }
 
     /// Lets this service start Firefox workspaces: `exe` is the binary
-    /// that runs `firefox-host`, which connects back on `socket`.
-    pub fn set_firefox_host(&self, exe: PathBuf, socket: PathBuf, cache_dir: PathBuf) {
+    /// that runs `firefox-host`, which connects back on `socket` and puts a
+    /// tab to rest that no call has used for `freeze_after`.
+    pub fn set_firefox_host(
+        &self,
+        exe: PathBuf,
+        socket: PathBuf,
+        cache_dir: PathBuf,
+        freeze_after: Option<Duration>,
+    ) {
         *lock(&self.firefox) = Some(firefox_host::Launcher {
             exe,
             socket,
             cache_dir,
+            freeze_after,
         });
     }
 
@@ -7566,6 +7836,29 @@ impl Service {
 
     pub fn set_end_grace(&self, grace: Duration) {
         *lock(&self.end_grace) = grace;
+    }
+
+    /// [`arrival`] of a saved workflow on the owner's connection, whose
+    /// workspace has to be looked up.
+    async fn replay_arrival(
+        &self,
+        grant: &Grant<Ctx<DynContext>>,
+        conn: u64,
+        op: &Op,
+    ) -> Option<Result<lease::Mark, ErrorBody>> {
+        let (
+            Grant::Owner,
+            Op::RunSaved {
+                session,
+                tab: Some(tab),
+                ..
+            },
+        ) = (grant, op)
+        else {
+            return None;
+        };
+        let ws = self.find_session(session).await.ok()?;
+        Some(arrival_in(&ws, conn, tab))
     }
 
     async fn find_session(
@@ -9522,7 +9815,7 @@ async fn take_tab<C: Context>(
     // lease.
     // A selection in flight finishes first; none starts until the lease is
     // in place.
-    let _selecting = entry.selecting.lock().await;
+    let _taking_over = entry.taking_over.read().await;
     // A drag stops after its event in flight instead of holding the gate
     // for the rest of its path. A lease holder's own drag runs on: retaking
     // is a no-op, another's is refused.
@@ -9570,11 +9863,11 @@ async fn take_tab<C: Context>(
         }
         entry.events.send(taken);
     })?;
-    // Held from here on, so no freeze pass freezes it again.
-    let _ = ws.wake(&raw).await;
     let events = &entry.events;
     let taken_over = clast_browser_protocol::HumanRequestEnd::TakenOver;
     events.human.end(&client, taken_over, |e| events.send(e));
+    // Held from here on, so no freeze pass freezes it again.
+    let _ = ws.wake(&raw).await;
     Ok(())
 }
 
@@ -9644,6 +9937,14 @@ async fn hand_back<C: Context>(
     Ok(())
 }
 
+/// Why an input that still waited to take its tab ends.
+fn replaced() -> ErrorBody {
+    err(
+        ErrorCode::Interrupted,
+        "another tab was taken before this one",
+    )
+}
+
 /// Whether a drive input only continues what a driver has going: it never
 /// takes a tab.
 fn continues(input: &clast_browser_engine::DriveInput) -> bool {
@@ -9674,7 +9975,7 @@ async fn settle<C: Context>(
     let time_left = || deadline.is_none_or(|end| tokio::time::Instant::now() < end);
     if open.composing && time_left() {
         match ws
-            .drive(
+            .undo(
                 id,
                 &D::Compose {
                     text: String::new(),
@@ -9702,7 +10003,7 @@ async fn settle<C: Context>(
                 at: RELEASE_AT,
                 pressed: true,
             };
-            match ws.drive(id, &away).await {
+            match ws.undo(id, &away).await {
                 Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed) => {
                     open.pressed = Some(RELEASE_AT);
                 }
@@ -9720,7 +10021,7 @@ async fn settle<C: Context>(
             at: RELEASE_AT,
             count: 0,
         };
-        match ws.drive(id, &up).await {
+        match ws.undo(id, &up).await {
             Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed) => {
                 open.pressed = None;
             }
@@ -9732,7 +10033,7 @@ async fn settle<C: Context>(
         }
     }
     if open.scaled && time_left() {
-        match ws.drive(id, &D::Scale(1.0)).await {
+        match ws.undo(id, &D::Scale(1.0)).await {
             Ok(_) => open.scaled = false,
             Err(e) if gone(&e) => *open = Open::default(),
             Err(e) => return Err(e),
@@ -10114,6 +10415,17 @@ impl<'a> Shown<'a> {
         }
     }
 
+    /// The error `e` of a call on the tab.
+    async fn error(&self, e: ErrorBody) -> ErrorBody {
+        if !self.hides {
+            return e;
+        }
+        // First: a close of the tab takes them with it.
+        let typed = self.entry.events.tab_secrets.typed(&self.client);
+        let passwords = self.ws.typed_passwords(&self.tab).await;
+        hidden_error(e, passwords, typed.as_deref())
+    }
+
     /// An address of the tab, with the one [`Op::TabInfo`] would answer.
     async fn address(&self, url: &str) -> (String, String) {
         let mut shown = url.to_owned();
@@ -10128,6 +10440,36 @@ impl<'a> Shown<'a> {
         }
         (url.to_owned(), shown)
     }
+}
+
+/// The error `e` of a call on a tab, which can name an address or an element of
+/// the page, without the values of `known` and what the tab's password fields
+/// held. When that is not known, why is all the error says next to its code.
+pub(crate) fn hidden_error(
+    mut e: ErrorBody,
+    passwords: clast_browser_engine::Result<Vec<String>>,
+    known: Option<&secrets::Redactor>,
+) -> ErrorBody {
+    // The service's and the browser's own words.
+    if matches!(
+        e.code,
+        ErrorCode::UnknownTab
+            | ErrorCode::TabClosed
+            | ErrorCode::BrowserCrashed
+            | ErrorCode::PageCrashed
+            | ErrorCode::HostUnavailable
+            | ErrorCode::UnderHumanControl
+            | ErrorCode::StaleRef
+            | ErrorCode::UnknownRef
+    ) {
+        return e;
+    }
+    match passwords {
+        Ok(passwords) => secrets::hide_error(&passwords, known, &mut e),
+        Err(EngineError::UnknownTab(_)) => e.message = "the tab closed during the call".into(),
+        Err(gone) => e.message = error(gone).message,
+    }
+    e
 }
 
 /// Hides in a reply what the password fields of its tab, `shown`, held. Each
@@ -10806,11 +11148,20 @@ pub(crate) struct Dispatch {
     /// Set by the caller of a journaled change: read its target's label,
     /// text and test id just before the change runs (#967).
     describe: bool,
+    /// When the call came, before it waited for the ones ahead of it on its
+    /// connection.
+    came: Option<Instant>,
+    /// What [`arrival`] found: a takeover then or later refuses a change that
+    /// has not started, and stops a workflow, also once it ended.
+    arrived: Option<Result<lease::Mark, ErrorBody>>,
     described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
     /// The origin of the frame document the target is in, if it is in one.
     frame: std::sync::Mutex<Option<String>>,
     /// What the password fields of the journaled change's tab held.
     passwords: std::sync::Mutex<Vec<String>>,
+    /// The passwords the engine hid in the snapshots where a journaled workflow
+    /// found what it looked for, once for each time it hid others.
+    reads: std::sync::Mutex<BTreeSet<journal::HiddenIn>>,
     /// The texts a workflow checked for that only a snapshot with revealed
     /// passwords shows.
     revealed: std::sync::Mutex<Vec<String>>,
@@ -10854,6 +11205,22 @@ async fn certificate_hosts(
     let changed = ws.change_certificate_hosts(change).await.map_err(fail)?;
     let hosts = changed.map_err(|why| err(ErrorCode::BadRequest, &why))?;
     Ok(Reply::CertificateHosts(hosts))
+}
+
+/// The takeovers so far of the tab `op` names, for a call of `conn` that
+/// arrives, or its refusal if another connection holds the tab: a call that
+/// then queues must not start once the tab is handed back.
+fn arrival<C>(grant: &Grant<C>, conn: u64, op: &mut Op) -> Option<Result<lease::Mark, ErrorBody>> {
+    match (grant, tab_of(op)) {
+        (Grant::Workspace(w, _), Some(tab)) => Some(arrival_in(w, conn, tab)),
+        _ => None,
+    }
+}
+
+fn arrival_in<C>(ws: &WorkspaceEntry<C>, conn: u64, tab: &str) -> Result<lease::Mark, ErrorBody> {
+    let tab = canonical_tab(tab);
+    let mark = ws.leases.mark(&tab);
+    ws.leases.check(conn, &tab).map(|()| mark)
 }
 
 /// The tab an operation names.

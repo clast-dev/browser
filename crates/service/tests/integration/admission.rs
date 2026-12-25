@@ -380,7 +380,7 @@ async fn a_firefox_place_frees_once_its_host_is_gone() {
     std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
     let cache = dir.path().to_owned();
     env.service
-        .set_firefox_host(host, env.socket.clone(), cache);
+        .set_firefox_host(host, env.socket.clone(), cache, None);
     let firefox = WorkspaceOptions::new(WorkspaceEngine::Firefox).private_test();
     let failed = env.owner.create_workspace_on(firefox).await.unwrap_err();
     assert!(failed.to_string().contains("no Firefox here"), "{failed}");

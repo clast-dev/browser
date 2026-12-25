@@ -186,7 +186,8 @@ Limits:
 - A tab no call has used for 60 seconds is frozen (`--freeze-after 30s`, or
   `off`): its page stops running timers, animation frames and scripts, so
   an idle tab stops using CPU, but it keeps its page state. The next call
-  that needs the page wakes it first, with no notice. A session where a
+  that needs the page wakes it first, with no notice. A Firefox page is
+  hidden instead and still runs a little (`docs/firefox.md`). A session where a
   person controls a tab, a tab is recorded, the agent waits for the person
   or a workflow runs keeps its tabs awake; so does a tab being traced or
   picked from, or one with keys held down or a dialog open.
@@ -241,11 +242,12 @@ Limits:
   context, so its tabs, cookies and storage are gone. Tabs in the new
   browser get ids like `t1@1`, which never repeat an old one. Other
   sessions' browsers are not affected.
-- If only a Chromium tab's page crashes, the tab stays. Calls that need the
-  page, also one running at the crash, fail at once with `page_crashed`, and
-  the tab's info and the tab list say `crashed` until a navigation or a
-  reload gives the tab a page again. A popup and its opener can share a
-  process and then crash together.
+- If only the page of a Chromium or Firefox tab crashes, the tab stays. Calls
+  that need the page, also one running at the crash, fail at once with
+  `page_crashed`, and the tab's info and the tab list say `crashed` until a
+  navigation or a reload gives the tab a page again. In Firefox only a person
+  can reload; an agent navigates. A popup and its opener can share a process and
+  then crash together.
 
 ### Settings
 
@@ -528,7 +530,9 @@ pixels and the tab's `url`), at most `view.watch_fps` (5) a second and only
 when the page or its address changed since the last frame, so a still page
 sends nothing. While the
 person drives the tab ([Takeover](#takeover)), frames are Chromium's frame
-stream instead: JPEGs, at most `view.drive_fps` (60) a second. During element
+stream instead: JPEGs, at most `view.drive_fps` (60) a second. They pause
+while an agent takes a screenshot of an element or of the full page, since
+Chromium would show the part of the page that moves for it. During element
 recording, the watch uses full viewport PNGs at `view.watch_fps` so a crop
 cannot replace the page you control. While you drag, recording pauses and
 the live JPEG stream shows the page responding until you release the button.
@@ -1634,8 +1638,10 @@ uses them up. `upload_discard` frees staged files early; the SDK sends it
 when staging or a commit fails, so a failed call never holds the room.
 A workspace also stages at most 64 uploads at once, empty ones included.
 The SDK checks the count (at most 32 per commit) and the total size before
-it reads or sends anything, and reads only regular files, never past
-50 MB. On Chromium and hosted WebKit the bytes go to an isolated world of
+it reads or sends anything (`bad_request`), and reads only regular files, never past
+50 MB. A file it cannot upload fails with the file's path and the reason
+(`Error::File` in the SDK, `file: …` from MCP), and nothing is sent.
+On Chromium and hosted WebKit the bytes go to an isolated world of
 the page in 1 MiB chunks and the files are built there at the commit, so nothing is
 written to disk and each file keeps the client's name and type; the page
 process briefly holds about twice the files' size. The page gets synthetic
@@ -1820,7 +1826,9 @@ the person holds any tab of the workspace, and with `picker_active` while a
 picker is armed in one: it does not know which tab the shell shows, so it
 leaves the window alone while the person is busy with any. A takeover or
 pick that starts while a selection waits for the shell waits for it, so no
-selection switches tabs after the person took control. If the shell
+selection switches tabs after the person took control. A selection that
+arrives while a takeover or pick still waits for an agent's call answers
+`busy`. If the shell
 does not mount the tab within 5 seconds the call answers
 `view_not_mounted`. A host declares `select_tab`; Chromium and hosts that
 don't answer `unsupported`, and those hosts' sleeping tabs still wake for
@@ -2239,6 +2247,13 @@ not say whether the rest ran. A hosted pointer gesture whose host goes away
 after one of its events reached the page answers `outcome_unknown`, so its
 receipt is `unknown`.
 
+An `open_tab` that loses its client while the page still loads leaves no tab in
+Chromium and Firefox, because nobody got its id. That is a client that hangs up,
+or one that cancels the call on a protocol 4 connection. On protocol 3 a client
+cannot cancel, so the open runs on while the connection stays. In WebKit the tab
+can stay listed, as can a tab that had opened when its client was lost: any
+client of the workspace can use or close it.
+
 Repeat a change without looking at the page only after such a refusal, or
 after `not_found` within 10 minutes of the first try, and then with the
 same action id: if the first request was only slow to arrive, the repeat
@@ -2302,9 +2317,11 @@ answer to one that came without the network, from the cache, a service worker, a
   looks like, such as a 404 from the cache. A worker that ends in its first
   moments can look the same.
 
-When the page ends a worker, or leaves, before the script arrived or in the
-worker's first moments, Chromium may report no answer at all. The script then
-stays `pending`, also if it ran.
+When the page ends a worker, or leaves, before the script arrived, Chromium may
+report no answer. The script then reads `failed` as well, but only once Chromium
+has cleaned up the worker, which can take 20 seconds or more after the page left.
+Until then it is `pending`. One from a `blob:` or a `data:` URL whose worker
+ended in its first moments can stay `pending` for good, also if it ran.
 
 While a tab has request rules, a script that the cache checked with the server
 reads 200, not 304. When a rule or the cache answers with a redirect, the entry
@@ -2706,7 +2723,12 @@ recording, and a tab that is recording is never unloaded while idle.
 ## Comparing screenshots
 
 Use `clast-browser screenshot TAB FILE --full-page` to capture a whole page.
-Omit the flag for the viewport, or use `--ref REF` for one element. Use
+Omit the flag for the viewport, or use `--ref REF` for one element. On
+Chromium, a screenshot of an element does not scroll the page. If a scrolling
+part of the page cuts the element off, that part moves for the capture and then
+back. Content that loads or appears only once it is scrolled into view can be
+missing: scroll the element into view first with `pointer`'s
+`scroll_into_view`. A bar fixed over the element shows in the picture. Use
 `clast-browser compare-screenshots BEFORE AFTER [--diff FILE]` to compare two
 local PNGs without connecting to the service. It prints width and height,
 changed and total pixel counts, the proportion changed, and the smallest
@@ -2822,10 +2844,15 @@ With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
 `client.anchors().picked`, feature `anchors`) saves an opaque anchor for a ref from the picker at
 the current revision. A ref without an anchor answers `unknown_ref`. The
 anchor includes the page URL and may contain untrusted page text. Keep it
-opaque when storing or passing it on. A password that the page copied reads
-`[secret]` in the URL. The anchor still finds its element until the service
-restarts; after that it answers `other_page`. The page text in an anchor is what finds the element, so it is not
-hidden.
+opaque when storing or passing it on. On Chromium, a password that the page
+copied reads `[secret]` in the URL and in the page text, by the rules for tab
+info. In the page text the start of one does too, from 4 characters on, as the
+text can be cut off. The anchor still finds its element, with these limits:
+
+- With a hidden URL, until the service restarts. Then it answers `other_page`.
+- With hidden page text, in the workspace that saved it, for the last 256 such
+  anchors, until the service restarts. Otherwise it answers `missing`, or
+  `other_page` when the URL does not match either.
 
 `lookup_anchor {tab, anchor}` (SDK `client.anchors().lookup`) returns one of
 four statuses.
@@ -2836,7 +2863,8 @@ four statuses.
 - `ambiguous` when several elements match now, or when several matched at
   pick time and one remains, or when the match has no text or identity
   attributes. DOM position cannot settle a tie.
-- `missing` when the current document has no match.
+- `missing` when the current document has no match, or the workspace no longer
+  knows the anchor's hidden text.
 - `other_page {url}` with the tab's current URL if it differs from the saved
   URL after ignoring fragments.
 
@@ -2907,11 +2935,14 @@ connection that took it. While it lasts:
 - Other connections' `navigate`, `back`, `forward`, `reload`, `stop`, `click`,
   `type` and `close_tab` on the tab answer `under_human_control`. A workflow
   checks before each step and while a step waits, and stops at that step with
-  the same error, also when the takeover already ended. A call already
+  the same error, also when the takeover already ended. One that waited behind
+  another call during the takeover stops at step 1. A call already
   running when the tab is taken finishes, and the hand-back waits for it;
   only a drag stops early ([Pointer](#pointer), `interrupted`). A page load,
-  `stop` or `close_tab` that still waits in the engine, as behind another
-  call in the tab, has not started and gets `under_human_control`.
+  `stop` or `close_tab` that still waits, as behind another call in the tab,
+  has not started and gets `under_human_control`, also when the person handed
+  the tab back before it could start. One that the service already sent to the
+  Mac app for a WebKit tab still runs.
   A leased tab whose browser exited answers `unknown_tab` like any other.
 - Reads (snapshot, screenshot, tab info, console, network) still work.
 - The event stream says `taken_over`, then `handed_back` when the holder hands
@@ -3038,7 +3069,12 @@ and queued moves and wheel deltas are folded into one so a drag or a trackpad
 fling does not lag behind the hand.
 
 One tab on the machine is driven at a time: a drive of another tab, from
-any connection or session, hands the earlier one back first. While driven,
+any connection or session, hands the earlier one back first. An earlier tab
+whose page hangs does not hold up the new one: its agents get it back once the
+person's last input to it is over. The new tab waits for that at most 250 ms, so
+`handed_back` for the earlier one can come after `taken_over` for the new one. An input
+that still waits to take its tab when the person takes another ends with
+`interrupted`. While driven,
 a watch of the tab sends Chromium's frame stream at `view.drive_fps`; after
 the hand-back it returns to `view.watch_fps`. Firefox has no such stream: its
 tab is captured at `view.drive_fps` while it changes, and up to twelve times
@@ -3455,13 +3491,15 @@ A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
 use the tab's real address. Tab info, tab lists, workflow reports and the notice
 that a tab was loaded again, also as an event, hide the same values in URLs and
-titles, and so do dialogs, the summary of a performance trace, and the addresses
-in notes and element anchors. The person's app reads its notes with the real
+titles, and so do dialogs, the summary of a performance trace, the addresses
+in notes, element anchors, and the errors of calls on the tab and of workflow
+steps. An error of a tab that closed meanwhile keeps its code, and its message says
+only that the tab closed. The person's app reads its notes with the real
 address, and so does an app that shows and drives tabs for them. A tab that a
 page opened hides what the tab it came from held too. The other events, the
 watch window and the history show the page as it is. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
-in snapshot, console and tab replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
+in snapshot, console and tab replies and in errors for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit
 snapshot replies in these workspaces. A `text` condition that only a revealed
 value meets is `[secret]` in the journal, also when it names a part of the value.

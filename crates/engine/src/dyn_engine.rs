@@ -248,6 +248,10 @@ macro_rules! context_methods {
         tab: &$a TabId,
         root: Option<&$a str>
     ) -> Result<PageSnapshot>;
+    fn snapshot_and_hidden(
+        tab: &$a TabId,
+        root: Option<&$a str>
+    ) -> Result<(PageSnapshot, Vec<String>)>;
     fn click(tab: &$a TabId, r: &$a str) -> Result<()>;
     fn type_text(tab: &$a TabId, r: &$a str, text: &$a str) -> Result<()>;
     fn press(tab: &$a TabId, r: Option<&$a str>, key: &$a Chord) -> Result<()>;
@@ -268,6 +272,7 @@ macro_rules! context_methods {
         frame: PointFrame
     ) -> Result<()>;
     fn drive(tab: &$a TabId, input: &$a DriveInput) -> Result<Driven>;
+    fn undo(tab: &$a TabId, input: &$a DriveInput) -> Result<Driven>;
     fn drive_popups(tab: &$a TabId, input: &$a DriveInput) -> Result<Driven>;
     fn frames(tab: &$a TabId) -> Result<FrameStream>;
     fn changes(tab: &$a TabId) -> Result<Changes>;

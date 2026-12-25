@@ -36,8 +36,9 @@ mod dialogs;
 mod download;
 mod drive;
 mod pick;
+mod rest;
 
-use bidi::{Bidi, engine};
+use bidi::{Bidi, CRASHED, engine};
 use dialogs::{Shown, shown_of};
 pub use download::{FIREFOX_VERSION, ensure_firefox};
 
@@ -89,11 +90,13 @@ pub const CAPABILITIES: &[Capability] = &[
 #[derive(Default)]
 /// The second map holds each frame, by its context.
 /// The third lists popups a page opened that no [`FirefoxContext`] has
-/// taken yet: (user context, top-level context).
+/// taken yet: (user context, top-level context). The fourth lists new popups,
+/// whose windows are about to come to the front: (window, context, opener).
 struct Tabs(
     HashMap<String, Page>,
     HashMap<String, Frame>,
     Vec<(String, String)>,
+    Vec<(String, String, Option<String>)>,
 );
 
 impl Tabs {
@@ -122,8 +125,11 @@ struct Page {
     issued: VecDeque<Range<u64>>,
     console: VecDeque<ConsoleMessage>,
     requests: VecDeque<NetworkRequest>,
+    /// Held for an agent's keys until they are up again.
+    keys: Arc<tokio::sync::Mutex<()>>,
+    used: rest::Use,
     /// Where the person's button went down, while it is.
-    pressed: Option<[f64; 2]>,
+    pressed: Option<drive::Pressed>,
     /// What the person scrolled that made no whole pixel yet.
     scrolled: [f64; 2],
     /// The browsing contexts armed for the input being sent.
@@ -132,18 +138,21 @@ struct Page {
     composing: Option<String>,
     /// Where the person's popup is open: its browsing context.
     popup_in: Option<String>,
-    /// How many of the person's input actions were sent.
+    /// How many of the person's mouse inputs were sent.
     sent: u64,
     dialog: watch::Sender<Option<Shown>>,
     /// The document that is to replace this one.
     opening: Option<Opening>,
     /// The document has not finished loading.
     unfinished: bool,
-    /// The page's clicks are swallowed, as a release outside it needs.
-    swallowing: bool,
+    /// The document whose click is swallowed, as a release outside the page
+    /// needs.
+    swallowing: Option<String>,
     /// The browsing context whose page opened this tab, for a popup.
     opener: Option<String>,
     picking: Option<pick::Picking>,
+    /// The id of the pick whose overlay is being installed.
+    starting_pick: Option<u64>,
     /// How the tab's picks ended, each with its id, until
     /// [`FirefoxContext::pick_ends`].
     pick_ends: Vec<(u64, TabEventKind)>,
@@ -173,6 +182,8 @@ pub struct Status {
     pub dialog: Option<(u64, Dialog)>,
     /// The address of the document that is to replace the page.
     pub opening: Option<String>,
+    /// The page crashed, and the tab has loaded none since.
+    pub crashed: bool,
     /// The page has not finished loading.
     pub unfinished: bool,
 }
@@ -205,6 +216,7 @@ pub struct Firefox {
     tabs: Arc<Mutex<Tabs>>,
     next_ref: Arc<AtomicU64>,
     changes: Arc<Notify>,
+    mouse: Arc<drive::Mouse>,
     exited: Arc<AtomicBool>,
     pid: Option<u32>,
     /// The BiDi server's loopback port.
@@ -222,6 +234,8 @@ impl Firefox {
     pub async fn launch(exe: &Path) -> Result<Self> {
         let profile = new_profile(&std::env::temp_dir())?;
         std::fs::write(profile.path().join("user.js"), PREFS)
+            .map_err(|e| engine(format!("profile: {e}")))?;
+        std::fs::write(profile.path().join("xulstore.json"), window_store())
             .map_err(|e| engine(format!("profile: {e}")))?;
         let mut command = Command::new(exe);
         command
@@ -325,6 +339,7 @@ impl Firefox {
             tabs,
             next_ref: Arc::new(AtomicU64::new(1)),
             changes,
+            mouse: Arc::default(),
             exited,
             pid,
             ports: [port],
@@ -386,10 +401,9 @@ fn sweep_profiles(dir: &Path) {
 ///
 /// The remote agent turns the popup blocker off; a user value masks that, so
 /// a page opens a tab only from a click or key press, one per input
-/// (`dom.block_multiple_popups`, on by default). Every popup is a tab, one
-/// that asks for a size too, and opens behind its opener, which keeps the
-/// focus, so the agent's next key press reaches it. The bar that tells of a
-/// refused one, which nobody sees, would take its height from the page.
+/// (`dom.block_multiple_popups`, on by default). Every popup has a window of its
+/// own, as every tab has ([`FirefoxContext::settle_popups`]). The bar that tells
+/// of a refused one, which nobody sees, would take its height from the page.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -402,9 +416,25 @@ user_pref("remote.events.async.mouse.enabled", true);
 user_pref("remote.events.async.wheel.enabled", true);
 user_pref("dom.disable_open_during_load", true);
 user_pref("privacy.popups.showBrowserMessage", false);
-user_pref("browser.link.open_newwindow.restriction", 0);
-user_pref("browser.tabs.loadDivertedInBackground", true);
+user_pref("browser.link.open_newwindow", 2);
 "#;
+
+/// The size of every window: that of the screen headless Firefox has.
+const WINDOW: [u32; 2] = [1366, 768];
+
+/// Where Firefox keeps the size of its windows. They fill the screen without
+/// being maximized: minimizing a maximized one gives its page another size.
+fn window_store() -> String {
+    let [width, height] = WINDOW.map(|side| side.to_string());
+    json!({ "chrome://browser/content/browser.xhtml": { "main-window": {
+        "screenX": "0",
+        "screenY": "0",
+        "width": width,
+        "height": height,
+        "sizemode": "normal",
+    } } })
+    .to_string()
+}
 
 const EVENTS: &[&str] = &[
     "browsingContext.navigationStarted",
@@ -434,9 +464,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Applies one BiDi event to the tab it names; whether that changed its
-/// document, its dialog or what it loads, or ended its pick. Only top-level browsing
-/// contexts are tabs; a frame's console and network entries and its dialogs go
-/// to its tab, and its navigations change nothing there.
+/// document, its dialog or what it loads, ended its pick, or opened a popup.
+/// Only top-level browsing contexts are tabs; a frame's console and network
+/// entries and its dialogs go to its tab, and its navigations change nothing
+/// there.
 fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
     let context = p["context"]
         .as_str()
@@ -455,6 +486,10 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                 // `_blank` link). One the engine opens has no opener. A
                 // frame's popup is opened by the frame's tab.
                 let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
+                if let Some(window) = p["clientWindow"].as_str() {
+                    let popup = (window.to_owned(), context.to_owned(), opener.clone());
+                    tabs.3.push(popup);
+                }
                 tabs.0.insert(
                     context.to_owned(),
                     Page {
@@ -465,6 +500,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                     },
                 );
                 tabs.2.push((user_context.to_owned(), context.to_owned()));
+                return true;
             }
             return false;
         }
@@ -493,6 +529,22 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
         return false;
     };
     match method {
+        "browsingContext.navigationCommitted"
+            if top_level
+                && p["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with(CRASHED)) =>
+        {
+            // The tab keeps the page's address, which a reload loads again.
+            page.opening = None;
+            page.unfinished = false;
+            page.pressed = None;
+            page.composing = None;
+            page.popup_in = None;
+            page.dialog.send_replace(None);
+            page.leave_pick();
+            return true;
+        }
         // The tab's URL stays whole: a snapshot compares it with the
         // document's, and a long data: URL is still that document.
         "browsingContext.navigationCommitted" if top_level => {
@@ -657,7 +709,11 @@ impl Engine for Firefox {
             .to_owned();
         // The snapshot script watches each document from its start: a
         // password typed into it stays masked, also once the page shows it.
-        let watch = format!("() => {{ ({})('visible', 0); }}", dom_function());
+        let dom = dom_function();
+        let watch = format!(
+            "() => {{ ({dom})('visible', 0); {}(false); }}",
+            drive::SWALLOW
+        );
         let params = json!({
             "functionDeclaration": watch,
             "userContexts": [user_context],
@@ -671,8 +727,9 @@ impl Engine for Firefox {
             tabs: self.tabs.clone(),
             next_ref: self.next_ref.clone(),
             changes: self.changes.clone(),
+            mouse: self.mouse.clone(),
             user_context,
-            opened: Mutex::default(),
+            opened: Arc::default(),
         })
     }
 
@@ -686,11 +743,14 @@ pub struct FirefoxContext {
     tabs: Arc<Mutex<Tabs>>,
     next_ref: Arc<AtomicU64>,
     changes: Arc<Notify>,
+    mouse: Arc<drive::Mouse>,
     user_context: String,
-    /// This context's tabs in the order they opened: service tab id and
-    /// BiDi browsing context, and the counter for the next id.
-    opened: Mutex<(Vec<(TabId, String)>, u64)>,
+    opened: Arc<Mutex<Opened>>,
 }
+
+/// A context's tabs in the order they opened: service tab id and BiDi browsing
+/// context, and the counter for the next id.
+type Opened = (Vec<(TabId, String)>, u64);
 
 impl Drop for FirefoxContext {
     fn drop(&mut self) {
@@ -701,6 +761,61 @@ impl Drop for FirefoxContext {
                 let _ = bidi.call("browser.removeUserContext", params, CALL).await;
             });
         }
+    }
+}
+
+/// A tab Firefox created for an open. Dropped before the open is `done`, it
+/// closes the tab: whoever asked for it never gets its id.
+struct NewTab {
+    bidi: Arc<Bidi>,
+    tabs: Arc<Mutex<Tabs>>,
+    opened: Arc<Mutex<Opened>>,
+    context: String,
+    done: bool,
+}
+
+impl NewTab {
+    async fn create(
+        bidi: Arc<Bidi>,
+        tabs: Arc<Mutex<Tabs>>,
+        opened: Arc<Mutex<Opened>>,
+        params: Value,
+    ) -> Result<Self> {
+        // However late the answer comes; it fails once Firefox is gone.
+        let created = bidi
+            .call("browsingContext.create", params, Duration::MAX)
+            .await?;
+        let context = created["context"]
+            .as_str()
+            .ok_or_else(|| engine("browsingContext.create gave no context"))?
+            .to_owned();
+        lock(&tabs).0.insert(
+            context.clone(),
+            Page {
+                url: "about:blank".into(),
+                revision: 1,
+                ..Page::default()
+            },
+        );
+        Ok(Self {
+            bidi,
+            tabs,
+            opened,
+            context,
+            done: false,
+        })
+    }
+}
+
+impl Drop for NewTab {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        lock(&self.opened).0.retain(|(_, c)| *c != self.context);
+        lock(&self.tabs).0.remove(&self.context);
+        self.bidi
+            .tell("browsingContext.close", json!({ "context": self.context }));
     }
 }
 
@@ -801,6 +916,43 @@ impl FirefoxContext {
             let tab = TabId(format!("t{}", opened.1));
             opened.0.push((tab, context));
         }
+        drop(opened);
+        let _ = self.settling_popups();
+    }
+
+    /// Gives the windows of new popups the size of the others, whatever the page
+    /// asked for, and the front to `context`, where an input goes, or to the tab
+    /// a person went on to: Enter presses a button and an element tells of its
+    /// focus only in the window in front. An input waits for that; what is under
+    /// way goes on when its call is dropped.
+    async fn settle_popups(&self, context: &str) {
+        if let Some(settling) = self.settling_popups() {
+            let _ = settling.await;
+        }
+        // Firefox tells of a popup only some time after it opened its window.
+        self.mouse.front_for(&self.bidi, context).await;
+    }
+
+    fn settling_popups(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if lock(&self.tabs).3.is_empty() && self.mouse.popups.try_lock().is_ok() {
+            return None;
+        }
+        let (bidi, tabs) = (self.bidi.clone(), self.tabs.clone());
+        let mouse = self.mouse.clone();
+        Some(tokio::spawn(async move {
+            let mut unsized_yet = mouse.popups.lock().await;
+            let new = std::mem::take(&mut lock(&tabs).3);
+            let any = !new.is_empty();
+            for (window, popup, opener) in new {
+                mouse
+                    .settle_popup(&bidi, window, &popup, opener, &mut unsized_yet)
+                    .await;
+            }
+            drop(unsized_yet);
+            if any {
+                tokio::spawn(async move { mouse.settle_late_popups(&bidi).await });
+            }
+        }))
     }
 
     /// The tabs this context has open now, from the browsing contexts it
@@ -829,13 +981,15 @@ impl FirefoxContext {
             .map(|(id, _)| id.clone())
     }
 
-    /// Resolves once a [`Status`] changed or a pick ended.
+    /// Resolves once a [`Status`] changed, a pick ended or a popup opened.
     pub async fn changed(&self) {
         self.changes.notified().await;
     }
 
     pub fn status(&self, tab: &TabId) -> Result<Status> {
-        self.page(&self.context(tab)?, |page| Status {
+        let context = self.context(tab)?;
+        let status = self.page(&context, |page| Status {
+            crashed: false,
             url: page.url.clone(),
             revision: page.revision,
             dialog: page
@@ -845,7 +999,10 @@ impl FirefoxContext {
                 .map(|d| (d.id, d.dialog.clone())),
             opening: page.opening.as_ref().map(|opening| opening.url.clone()),
             unfinished: page.unfinished,
-        })
+        })?;
+        // Read last: a new document ends the crash before it changes the rest.
+        let crashed = self.bidi.crashed(&context);
+        Ok(Status { crashed, ..status })
     }
 
     /// The tab id the service knows a browsing context by.
@@ -864,7 +1021,12 @@ impl FirefoxContext {
 
     /// A BiDi command; a tab that closed meanwhile is named by its tab id.
     async fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
-        match self.bidi.call(method, params, timeout).await {
+        self.named(self.bidi.call(method, params, timeout).await)
+    }
+
+    /// `result`; a tab it does not know is named by its tab id.
+    fn named<T>(&self, result: Result<T>) -> Result<T> {
+        match result {
             Err(EngineError::UnknownTab(context)) => {
                 Err(EngineError::UnknownTab(self.tab_of(&context)))
             }
@@ -951,6 +1113,8 @@ impl FirefoxContext {
         argument: Value,
         activated: bool,
     ) -> Result<()> {
+        self.mouse.agent_in(context);
+        self.settle_popups(context).await;
         let (number, issued) = self.number(context, r)?;
         let mut argument = argument;
         argument
@@ -959,7 +1123,7 @@ impl FirefoxContext {
             .insert(0, number.into());
         match self.dom_as(context, operation, argument, activated).await? {
             InputResult::Ok => Ok(()),
-            InputResult::Stale => Err(stale(r, issued)),
+            InputResult::Stale => Err(self.stale(context, r, issued).await),
             InputResult::Hidden => Err(EngineError::NotInteractable(
                 r.to_owned(),
                 "element has no visible box".into(),
@@ -970,15 +1134,99 @@ impl FirefoxContext {
         }
     }
 
-    async fn keys(&self, context: &str, actions: Vec<Value>) -> Result<()> {
-        let params = json!({
-            "context": context,
-            "actions": [{ "type": "key", "id": "keyboard", "actions": actions }],
-        });
-        self.call("input.performActions", params, CALL).await?;
-        self.call("input.releaseActions", json!({ "context": context }), CALL)
-            .await?;
+    /// Refuses a screenshot of the document `revision` once another replaced it.
+    fn still_shows(&self, context: &str, revision: u64) -> Result<()> {
+        if self.page(context, |p| p.revision)? != revision {
+            return Err(engine("page changed during screenshot; retry"));
+        }
         Ok(())
+    }
+
+    /// A picture of the document `revision`.
+    async fn capture(&self, context: &str, revision: u64, area: &Area) -> Result<Screenshot> {
+        let mut params = json!({ "context": context, "origin": "viewport" });
+        match area {
+            Area::Viewport => {}
+            Area::FullPage => params["origin"] = json!("document"),
+            Area::Recording(_) => return Err(engine("Firefox has no element recording stream")),
+            Area::Element(r) => {
+                let (number, issued) = self.number(context, r)?;
+                let measure = format!("({ELEMENT_BOX})({number})");
+                let found = from_page_json(&self.evaluate(context, measure).await?)
+                    .map_err(|e| engine(format!("invalid element box: {e}")))?;
+                let [x, y, width, height] = match found {
+                    BoxResult::Ok { rect } => rect,
+                    BoxResult::Stale => return Err(self.stale(context, r, issued).await),
+                    BoxResult::Hidden => {
+                        return Err(EngineError::NotInteractable(
+                            r.clone(),
+                            "element has no visible box".into(),
+                        ));
+                    }
+                };
+                params["origin"] = json!("document");
+                params["clip"] =
+                    json!({ "type": "box", "x": x, "y": y, "width": width, "height": height });
+            }
+        }
+        let shot = self
+            .call("browsingContext.captureScreenshot", params, CALL)
+            .await?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(shot["data"].as_str().unwrap_or_default())
+            .map_err(|e| engine(format!("invalid screenshot data: {e}")))?;
+        self.still_shows(context, revision)?;
+        Ok(Screenshot {
+            png,
+            revision,
+            element: None,
+            geometry: None,
+        })
+    }
+
+    /// Whether a script ran in the blank page Firefox shows in the moment before
+    /// it tells of a crash.
+    async fn went_blank(&self, context: &str) -> bool {
+        const BLANK: &str = "about:blank";
+        if !matches!(self.page(context, |page| page.url != BLANK), Ok(true)) {
+            return false;
+        }
+        let url = self.evaluate(context, "location.href".into());
+        match tokio::time::timeout(drive::FRAME_WITHIN, url).await {
+            Ok(Ok(url)) => url == BLANK && self.bidi.tells_of_crash(context).await,
+            Ok(Err(EngineError::PageCrashed)) => true,
+            _ => false,
+        }
+    }
+
+    /// Why the page has no `r`.
+    async fn stale(&self, context: &str, r: &str, issued: bool) -> EngineError {
+        if issued && self.went_blank(context).await {
+            return EngineError::PageCrashed;
+        }
+        stale(r, issued)
+    }
+
+    /// Sends a navigation, once more when Firefox gave it up because the page
+    /// before it crashed. A page that crashes as it loads is not loaded again.
+    fn go(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value>> + Send + use<> {
+        let (bidi, tabs) = (self.bidi.clone(), self.tabs.clone());
+        async move {
+            let context = params["context"].as_str().unwrap_or_default().to_owned();
+            let document = || lock(&tabs).0.get(&context).map(|page| page.revision);
+            let before = document();
+            let sent = bidi.call(method, params.clone(), LOAD).await;
+            // Sent again, a step in the history would go one entry further.
+            let again = method != "browsingContext.traverseHistory" && document() == before;
+            match sent {
+                Err(EngineError::PageCrashed) if again => bidi.call(method, params, LOAD).await,
+                sent => sent,
+            }
+        }
     }
 
     /// The first of `count` ref numbers no page has.
@@ -996,7 +1244,7 @@ impl FirefoxContext {
         root: Option<&str>,
         show_revealed_passwords: bool,
     ) -> Result<PageSnapshot> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
         let root = root
             .map(|r| self.number(&context, r).map(|n| (r, n)))
@@ -1011,6 +1259,10 @@ impl FirefoxContext {
         // As on WebKit: the document the script read must be the one the
         // events describe, whatever order the processes reported them in.
         if projection.url != url || self.page(&context, |p| p.revision)? != revision {
+            // Firefox shows a blank page before it tells of a crash.
+            if projection.url == "about:blank" && self.bidi.tells_of_crash(&context).await {
+                return Err(EngineError::PageCrashed);
+            }
             return Err(engine("page changed during snapshot; retry"));
         }
         if projection.stale {
@@ -1022,7 +1274,7 @@ impl FirefoxContext {
         }
         if projection.issued > 0 {
             let mut tabs = lock(&self.tabs);
-            if let Some(page) = tabs.0.get_mut(&context) {
+            if let Some(page) = tabs.0.get_mut(&*context) {
                 page.issue(first..first + projection.issued);
             }
         }
@@ -1099,24 +1351,33 @@ fn chord_actions(chord: &Chord) -> Vec<Value> {
 }
 
 impl Context for FirefoxContext {
+    async fn crashed(&self, tab: &TabId) -> Result<bool> {
+        Ok(self.status(tab)?.crashed)
+    }
+
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
-        let params = json!({ "type": "tab", "userContext": self.user_context });
-        let created = self
-            .bidi
-            .call("browsingContext.create", params, CALL)
-            .await?;
-        let context = created["context"]
-            .as_str()
-            .ok_or_else(|| engine("browsingContext.create gave no context"))?
-            .to_owned();
-        lock(&self.tabs).0.insert(
-            context.clone(),
-            Page {
-                url: "about:blank".into(),
-                revision: 1,
-                ..Page::default()
-            },
-        );
+        // A window of its own: Firefox sends the mouse to the tab in front of
+        // a window. One created behind the others keeps the focus in its
+        // address bar.
+        let params = json!({
+            "type": "window",
+            "userContext": self.user_context,
+            "background": false,
+        });
+        // In a task, which takes the answer also when this call is dropped or
+        // gives up first: only the answer names the tab to close then.
+        let creating = tokio::spawn(NewTab::create(
+            self.bidi.clone(),
+            self.tabs.clone(),
+            self.opened.clone(),
+            params,
+        ));
+        let mut new = tokio::time::timeout(CALL, creating)
+            .await
+            .map_err(|_| EngineError::Timeout(format!("opening a tab took over {CALL:?}")))?
+            .map_err(|e| engine(format!("open a tab: {e}")))??;
+        let context = new.context.clone();
+        self.mouse.opened(&self.bidi, &context).await;
         let tab = {
             let mut opened = lock(&self.opened);
             opened.1 += 1;
@@ -1129,21 +1390,34 @@ impl Context for FirefoxContext {
             // A page that opened a dialog as it loaded is there.
             && !matches!(e, EngineError::DialogOpened(_))
         {
-            let _ = self.close_tab(&tab).await;
             return Err(e);
         }
+        new.done = true;
         Ok(tab)
     }
 
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
         let context = self.context(tab)?;
-        let title = from_page_json(
-            &self
-                .evaluate(&context, "JSON.stringify(document.title)".into())
-                .await?,
-        )
-        .map_err(|e| engine(format!("invalid title: {e}")))?;
-        let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
+        let until = Instant::now() + CALL;
+        let (title, url, revision) = loop {
+            let before = self.page(&context, |p| p.revision)?;
+            let title = self.evaluate(&context, "JSON.stringify(document.title)".into());
+            let title = match title.await {
+                Ok(title) => {
+                    from_page_json(&title).map_err(|e| engine(format!("invalid title: {e}")))?
+                }
+                Err(EngineError::PageCrashed) => String::new(),
+                Err(e) => return Err(e),
+            };
+            let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
+            // Otherwise it can be the title of the document before.
+            if revision == before {
+                break (title, url, revision);
+            }
+            if Instant::now() >= until {
+                return Err(EngineError::Timeout("the page keeps being replaced".into()));
+            }
+        };
         // This engine has no back or forward (no History capability), and a
         // page's own history API cannot see entries of other origins.
         Ok(TabInfo {
@@ -1184,12 +1458,21 @@ impl Context for FirefoxContext {
         Ok(())
     }
 
+    async fn wake(&self, tab: &TabId) -> Result<()> {
+        self.awake(tab).await.map(drop)
+    }
+
+    async fn freeze_idle(&self, idle: Duration) -> Result<Vec<TabId>> {
+        self.adopt_popups();
+        Ok(self.rest_unused(idle).await)
+    }
+
     async fn navigate(&self, tab: &TabId, url: &str) -> Result<()> {
-        let context = self.context(tab)?;
-        let params = json!({ "context": context, "url": url, "wait": "complete" });
+        let context = self.awake(tab).await?;
+        let params = json!({ "context": *context, "url": url, "wait": "complete" });
         clast_browser_engine::may_start()?;
-        let load = self.call("browsingContext.navigate", params, LOAD);
-        match self.unless_dialog(&context, load).await {
+        let load = self.go("browsingContext.navigate", params);
+        match self.named(self.unless_dialog(&context, load).await) {
             Ok(_) => Ok(()),
             Err(EngineError::Engine(message)) => Err(EngineError::NavigationFailed(message)),
             Err(e) => Err(e),
@@ -1213,7 +1496,7 @@ impl Context for FirefoxContext {
     }
 
     async fn click(&self, tab: &TabId, r: &str) -> Result<()> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         self.unless_dialog(&context, async {
             // The click's user activation comes before its script runs, so
             // an element the probe rejects gets none; the click then reports
@@ -1230,24 +1513,36 @@ impl Context for FirefoxContext {
     }
 
     async fn type_text(&self, tab: &TabId, r: &str, text: &str) -> Result<()> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         self.unless_dialog(&context, self.input(&context, r, "type", json!([text])))
             .await
     }
 
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         self.unless_dialog(&context, async {
-            if let Some(r) = r {
-                self.input(&context, r, "focus", json!([])).await?;
+            let keys = self.agent_keys(&context).await?;
+            match r {
+                Some(r) => self.input(&context, r, "focus", json!([])).await?,
+                None => {
+                    self.mouse.agent_in(&context);
+                    self.settle_popups(&context).await;
+                }
             }
-            self.keys(&context, chord_actions(key)).await
+            match key.key.code.as_str() {
+                "Enter" | "Space" => self.press_control(&context, key).await?,
+                _ => {
+                    let chord = chord_actions(key);
+                    self.type_in(&context, &context, "keyboard", chord).await?;
+                }
+            }
+            self.named(keys.let_go().await)
         })
         .await
     }
 
     async fn fill(&self, tab: &TabId, r: &str, text: &str) -> Result<String> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         self.unless_dialog(&context, async {
             // Focus and select all of the field, then replace the selection.
             self.input(&context, r, "fill", json!([])).await?;
@@ -1256,7 +1551,10 @@ impl Context for FirefoxContext {
                     json!({ "type": "keyDown", "value": "\u{E017}" }),
                     json!({ "type": "keyUp", "value": "\u{E017}" }),
                 ];
-                return self.keys(&context, delete.to_vec()).await;
+                let keys = self.agent_keys(&context).await?;
+                self.type_in(&context, &context, "keyboard", delete.to_vec())
+                    .await?;
+                return self.named(keys.let_go().await);
             }
             self.input(&context, r, "type", json!([text])).await
         })
@@ -1264,17 +1562,17 @@ impl Context for FirefoxContext {
         let (number, issued) = self.number(&context, r)?;
         match self.dom(&context, "value", json!(number)).await? {
             ValueResult::Ok { value } => Ok(value),
-            ValueResult::Stale => Err(stale(r, issued)),
+            ValueResult::Stale => Err(self.stale(&context, r, issued).await),
         }
     }
 
     async fn select_option(&self, tab: &TabId, r: &str, option: &str) -> Result<SelectedOption> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         let (number, issued) = self.number(&context, r)?;
         let choose = self.dom(&context, "select_option", json!([number, option]));
         match self.unless_dialog(&context, choose).await? {
             SelectResult::Ok { value, label } => Ok(SelectedOption { value, label }),
-            SelectResult::Stale => Err(stale(r, issued)),
+            SelectResult::Stale => Err(self.stale(&context, r, issued).await),
             SelectResult::Rejected { reason } => {
                 Err(EngineError::NotInteractable(r.to_owned(), reason))
             }
@@ -1303,10 +1601,16 @@ impl Context for FirefoxContext {
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.person_in(tab, input)?;
+        self.drive_input(tab, input, false).await
+    }
+
+    async fn undo(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
         self.drive_input(tab, input, false).await
     }
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.person_in(tab, input)?;
         self.drive_input(tab, input, true).await
     }
 
@@ -1325,7 +1629,7 @@ impl Context for FirefoxContext {
     }
 
     async fn set_viewport(&self, tab: &TabId, viewport: Option<Viewport>) -> Result<()> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         let sizing = self.page(&context, |page| page.sizing.clone())?;
         let mut sizing = sizing.lock().await;
         if sizing.explicit == viewport && !sizing.unsure {
@@ -1333,7 +1637,7 @@ impl Context for FirefoxContext {
         }
         let size = viewport.map(|view| json!({ "width": view.width, "height": view.height }));
         let ratio = viewport.map(|view| view.scale).or(sizing.automatic_scale);
-        let params = json!({ "context": context, "viewport": size, "devicePixelRatio": ratio });
+        let params = json!({ "context": *context, "viewport": size, "devicePixelRatio": ratio });
         clast_browser_engine::may_start()?;
         sizing.unsure = true;
         self.call("browsingContext.setViewport", params, CALL)
@@ -1344,56 +1648,25 @@ impl Context for FirefoxContext {
     }
 
     async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {
-        self.viewport_size(&self.context(tab)?).await
+        self.viewport_size(&self.awake(tab).await?).await
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
-        let context = self.context(tab)?;
+        let context = self.awake(tab).await?;
         let revision = self.page(&context, |p| p.revision)?;
-        let mut params = json!({ "context": context, "origin": "viewport" });
-        match area {
-            Area::Viewport => {}
-            Area::FullPage => params["origin"] = json!("document"),
-            Area::Recording(_) => return Err(engine("Firefox has no element recording stream")),
-            Area::Element(r) => {
-                let (number, issued) = self.number(&context, r)?;
-                let measure = format!("({ELEMENT_BOX})({number})");
-                let found = from_page_json(&self.evaluate(&context, measure).await?)
-                    .map_err(|e| engine(format!("invalid element box: {e}")))?;
-                let [x, y, width, height] = match found {
-                    BoxResult::Ok { rect } => rect,
-                    BoxResult::Stale => return Err(stale(r, issued)),
-                    BoxResult::Hidden => {
-                        return Err(EngineError::NotInteractable(
-                            r.clone(),
-                            "element has no visible box".into(),
-                        ));
-                    }
-                };
-                params["origin"] = json!("document");
-                params["clip"] =
-                    json!({ "type": "box", "x": x, "y": y, "width": width, "height": height });
+        match self.capture(&context, revision, area).await {
+            // Firefox gives a capture up when a frame's process ends under it.
+            // Had the page's own ended, this would be `PageCrashed`.
+            Err(EngineError::Engine(m)) if m.contains("Unable to capture screenshot") => {
+                self.still_shows(&context, revision)?;
+                self.capture(&context, revision, area).await
             }
+            shot => shot,
         }
-        let shot = self
-            .call("browsingContext.captureScreenshot", params, CALL)
-            .await?;
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(shot["data"].as_str().unwrap_or_default())
-            .map_err(|e| engine(format!("invalid screenshot data: {e}")))?;
-        if self.page(&context, |p| p.revision)? != revision {
-            return Err(engine("page changed during screenshot; retry"));
-        }
-        Ok(Screenshot {
-            png,
-            revision,
-            element: None,
-            geometry: None,
-        })
     }
 
     async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
-        let context = self.context(tab)?;
+        let context = self.in_use(tab)?;
         self.page(&context, |p| Recorded {
             entries: p.console.iter().cloned().collect(),
             missed_events: false,
@@ -1401,7 +1674,7 @@ impl Context for FirefoxContext {
     }
 
     async fn network(&self, tab: &TabId) -> Result<Recorded<NetworkRequest>> {
-        let context = self.context(tab)?;
+        let context = self.in_use(tab)?;
         self.page(&context, |p| Recorded {
             entries: p.requests.iter().cloned().collect(),
             missed_events: false,
@@ -1411,6 +1684,9 @@ impl Context for FirefoxContext {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
 
@@ -1419,9 +1695,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_session_may_take_longer_than_an_ordinary_call() {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message;
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
@@ -1454,6 +1727,161 @@ mod tests {
         });
 
         Firefox::launch(&exe).await.unwrap();
+    }
+
+    /// A context whose Firefox creates the tabs 1, 2, … each once `create` lets
+    /// it, never answers a load of `http://hangs`, fails one of `http://fails`
+    /// and gives the first screenshot up, and the calls this Firefox gets, each
+    /// with its tab.
+    async fn fake_firefox(
+        create: Arc<Notify>,
+    ) -> (FirefoxContext, mpsc::UnboundedReceiver<(String, Value)>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = format!("ws://{}", listener.local_addr().unwrap());
+        let (called, calls) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut created = 0;
+            let mut gave_up = false;
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let call: Value = serde_json::from_str(&text).unwrap();
+                let (method, params) = (call["method"].as_str().unwrap(), &call["params"]);
+                let _ = called.send((method.to_owned(), params["context"].clone()));
+                if method == "browsingContext.create" {
+                    created += 1;
+                    let event = json!({
+                        "type": "event",
+                        "method": "browsingContext.contextCreated",
+                        "params": {
+                            "context": created.to_string(),
+                            "parent": null,
+                            "originalOpener": null,
+                            "userContext": params["userContext"],
+                            "url": "about:blank",
+                        },
+                    });
+                    let _ = socket.send(Message::text(event.to_string())).await;
+                    create.notified().await;
+                }
+                let answer = match params["url"].as_str() {
+                    Some("http://hangs") => continue,
+                    Some("http://fails") => {
+                        json!({ "type": "error", "id": call["id"], "error": "unknown error" })
+                    }
+                    _ if method == "browsingContext.captureScreenshot" && !gave_up => {
+                        gave_up = true;
+                        json!({
+                            "type": "error",
+                            "id": call["id"],
+                            "error": "unknown error",
+                            "message": "Unable to capture screenshot: ",
+                        })
+                    }
+                    _ => {
+                        let result = json!({ "context": created.to_string() });
+                        json!({ "type": "success", "id": call["id"], "result": result })
+                    }
+                };
+                let _ = socket.send(Message::text(answer.to_string())).await;
+            }
+        });
+        let tabs: Arc<Mutex<Tabs>> = Arc::default();
+        let events = tabs.clone();
+        let on_event = move |method: &str, params: &Value| {
+            record(&mut lock(&events), method, params);
+        };
+        let context = FirefoxContext {
+            bidi: Arc::new(Bidi::connect(&ws, Box::new(on_event)).await.unwrap()),
+            tabs,
+            next_ref: Arc::default(),
+            changes: Arc::default(),
+            mouse: Arc::default(),
+            user_context: "user".into(),
+            opened: Arc::default(),
+        };
+        (context, calls)
+    }
+
+    /// Waits until Firefox gets `method`; the tab it names.
+    async fn gets(calls: &mut mpsc::UnboundedReceiver<(String, Value)>, method: &str) -> Value {
+        let got = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some((called, context)) = calls.recv().await {
+                if called == method {
+                    return context;
+                }
+            }
+            panic!("the connection closed before {method}");
+        });
+        got.await.unwrap_or_else(|_| panic!("no {method}"))
+    }
+
+    #[tokio::test]
+    async fn an_open_cut_off_before_firefox_answers_leaves_no_tab() {
+        let create = Arc::new(Notify::new());
+        let (context, mut calls) = fake_firefox(create.clone()).await;
+        tokio::select! {
+            opened = context.open_tab(None) => panic!("no answer yet: {opened:?}"),
+            _ = gets(&mut calls, "browsingContext.create") => {}
+        }
+        create.notify_one();
+        assert_eq!(gets(&mut calls, "browsingContext.close").await, "1");
+        assert!(context.tab_ids().is_empty());
+        // Nor was it taken for a popup, which would be listed here.
+        assert!(lock(&context.opened).0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_open_whose_load_is_cut_off_or_fails_leaves_no_tab() {
+        let create = Arc::new(Notify::new());
+        let (context, mut calls) = fake_firefox(create.clone()).await;
+        create.notify_one();
+        tokio::select! {
+            opened = context.open_tab(Some("http://hangs")) => panic!("loaded: {opened:?}"),
+            _ = gets(&mut calls, "browsingContext.navigate") => {}
+        }
+        assert_eq!(gets(&mut calls, "browsingContext.close").await, "1");
+        assert!(context.tab_ids().is_empty());
+
+        create.notify_one();
+        let failed = context.open_tab(Some("http://fails")).await.unwrap_err();
+        assert!(
+            matches!(failed, EngineError::NavigationFailed(_)),
+            "{failed:?}"
+        );
+        assert_eq!(gets(&mut calls, "browsingContext.close").await, "2");
+        assert!(context.tab_ids().is_empty());
+
+        create.notify_one();
+        let kept = context.open_tab(Some("http://loads")).await.unwrap();
+        assert_eq!(context.tab_ids(), [kept]);
+        assert_eq!(lock(&context.opened).0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_screenshot_firefox_gave_up_is_taken_again_of_the_same_document_only() {
+        for navigates in [false, true] {
+            let create = Arc::new(Notify::new());
+            let (context, mut calls) = fake_firefox(create.clone()).await;
+            create.notify_one();
+            let tab = context.open_tab(None).await.unwrap();
+            let (shot, ()) = tokio::join!(context.screenshot(&tab, &Area::Viewport), async {
+                gets(&mut calls, "browsingContext.captureScreenshot").await;
+                if navigates {
+                    let params = json!({ "context": "1", "url": "http://next" });
+                    let method = "browsingContext.navigationCommitted";
+                    record(&mut lock(&context.tabs), method, &params);
+                }
+            });
+            if navigates {
+                let refused = shot.unwrap_err().to_string();
+                assert!(refused.contains("page changed"), "{refused}");
+                assert!(calls.try_recv().is_err(), "the next page is not asked");
+            } else {
+                assert_eq!(shot.unwrap().revision, 1);
+                gets(&mut calls, "browsingContext.captureScreenshot").await;
+            }
+        }
     }
 
     #[test]
@@ -1536,7 +1964,8 @@ mod tests {
                 "originalOpener": opener,
                 "userContext": "u",
             });
-            record(&mut tabs, "browsingContext.contextCreated", &created);
+            let told = record(&mut tabs, "browsingContext.contextCreated", &created);
+            assert!(told, "{popup}: a waiting host looks at once");
             assert_eq!(tabs.0[popup].opener.as_deref(), Some("top"), "{popup}");
         }
         let engine =
