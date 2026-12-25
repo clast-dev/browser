@@ -45,6 +45,10 @@ struct Service {
 
 impl Service {
     async fn start() -> Self {
+        Self::with(&[]).await
+    }
+
+    async fn with(args: &[&str]) -> Self {
         let slot = SLOTS.acquire().await.unwrap();
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
@@ -53,6 +57,7 @@ impl Service {
             .arg(&socket)
             .arg("--state-dir")
             .arg(state.path().join("state"))
+            .args(args)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -676,6 +681,50 @@ async fn two_firefox_tabs_take_keys_at_once() {
     let (left, right) = tokio::join!(typed(["a", "b"]), typed(["x", "y"]));
     assert!(left.contains(&"ab".repeat(15)), "{left}");
     assert!(right.contains(&"xy".repeat(15)), "{right}");
+}
+
+/// #878: a tab no call uses goes to rest after `--freeze-after`, and its next
+/// call wakes it. One whose agent waits for a person stays awake, and with
+/// `off` every tab does.
+#[tokio::test]
+async fn an_idle_firefox_tab_rests_unless_its_session_is_held() {
+    let page = "data:text/html,<p id=p>never hidden</p><script>\
+        document.addEventListener('visibilitychange', () => p.textContent += ` ${document.visibilityState}`)\
+        </script>";
+    let shown = async |ws: &mut Client, tab: &clast_browser_sdk::Tab| {
+        ws.snapshot(tab).await.unwrap().content.text
+    };
+    let idle = Duration::from_secs(6);
+    let rests = async {
+        let service = Service::with(&["--freeze-after", "2s"]).await;
+        let mut ws = service.firefox_workspace().await;
+        let mut held = service.firefox_workspace().await;
+        let tab = ws.open_tab(Some(page)).await.unwrap();
+        let asking = held.open_tab(Some(page)).await.unwrap();
+        let reason = clast_browser_sdk::HumanReason::Login;
+        held.request_human(&asking, reason, None).await.unwrap();
+        tokio::time::sleep(idle).await;
+        let text = shown(&mut ws, &tab).await;
+        assert!(text.contains("never hidden hidden"), "{text}");
+        assert_eq!(ws.take_notice(), None, "woken, not reloaded");
+        let text = shown(&mut ws, &tab).await;
+        assert!(text.contains("hidden visible"), "{text}");
+        let text = shown(&mut held, &asking).await;
+        assert!(!text.contains("hidden hidden"), "{text}");
+        held.resolve_human(&asking).await.unwrap();
+        tokio::time::sleep(idle).await;
+        let text = shown(&mut held, &asking).await;
+        assert!(text.contains("never hidden hidden"), "{text}");
+    };
+    let never = async {
+        let service = Service::with(&["--freeze-after", "off"]).await;
+        let mut ws = service.firefox_workspace().await;
+        let tab = ws.open_tab(Some(page)).await.unwrap();
+        tokio::time::sleep(idle).await;
+        let text = shown(&mut ws, &tab).await;
+        assert!(!text.contains("hidden hidden"), "{text}");
+    };
+    tokio::join!(rests, never);
 }
 
 /// #789: a load that waits for the tab's turn in Firefox does not run once a

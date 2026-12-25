@@ -501,6 +501,7 @@ mod tests {
             exe,
             socket: dir.path().join("none"),
             cache_dir: dir.path().to_owned(),
+            freeze_after: None,
         };
         let gone = Arc::new(AtomicBool::new(false));
         let flag = gone.clone();

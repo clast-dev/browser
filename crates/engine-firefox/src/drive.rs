@@ -542,7 +542,8 @@ impl FirefoxContext {
         popups: bool,
     ) -> Result<Driven> {
         use DriveInput as D;
-        let context = &self.context(tab)?;
+        let in_use = self.awake(tab).await?;
+        let context: &String = &in_use;
         // What the service undoes at a hand back is not the person's: a button
         // comes up outside the page, and what they composed there goes.
         let undoes = match input {

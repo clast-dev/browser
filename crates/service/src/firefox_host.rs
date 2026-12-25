@@ -48,6 +48,8 @@ pub(crate) struct Launcher {
     pub exe: PathBuf,
     pub socket: PathBuf,
     pub cache_dir: PathBuf,
+    /// How long until a tab nobody uses goes to rest; never without.
+    pub freeze_after: Option<Duration>,
 }
 
 /// A running host process. Dropping it ends the process: SIGTERM, then
@@ -76,12 +78,14 @@ impl Launcher {
         token: &str,
         exited: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<(HostProcess, ChildStdout)> {
+        let freeze_after = self.freeze_after.map(|idle| idle.as_millis().to_string());
         let mut child = Command::new(&self.exe)
             .arg("firefox-host")
             .arg("--socket")
             .arg(&self.socket)
             .arg("--cache-dir")
             .arg(&self.cache_dir)
+            .args(freeze_after.iter().flat_map(|ms| ["--freeze-after", ms]))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -189,7 +193,11 @@ async fn terminate(child: &mut Child) {
 
 /// `clast-browser firefox-host`: runs Firefox for the workspace whose host
 /// token arrives on stdin, until the service hangs up or Firefox exits.
-pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String> {
+pub(crate) async fn run(
+    socket: &Path,
+    cache_dir: PathBuf,
+    freeze_after: Option<Duration>,
+) -> Result<(), String> {
     let mut token = String::new();
     std::io::stdin()
         .read_line(&mut token)
@@ -219,6 +227,9 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
     let mut names: Vec<&str> = CAPABILITIES.iter().map(|c| c.name()).collect();
     // [`Lanes`]: the service keeps a change that would wait here.
     names.push("tab_order");
+    if freeze_after.is_some() {
+        names.push("freeze");
+    }
     // The service owns this private pipe. Report only the parent we launched.
     writeln!(
         std::io::stdout().lock(),
@@ -247,6 +258,7 @@ pub(crate) async fn run(socket: &Path, cache_dir: PathBuf) -> Result<(), String>
         ended = session.serve(calls) => ended.map_err(|e| e.to_string()),
         ended = session.look_for_tabs() => ended.map_err(|e| e.to_string()),
         ended = session.tell_changes() => ended.map_err(|e| e.to_string()),
+        () = session.freeze_idle(freeze_after) => unreachable!("runs until dropped"),
         () = exit(&firefox) => Err("firefox exited".to_owned()),
         () = terminated => Ok(()),
     };
@@ -462,6 +474,20 @@ impl Session {
         }
     }
 
+    /// Puts the tabs no call has used for `idle` to rest, until dropped. The
+    /// service sends a `wake` for each tab that has to stay awake without calls.
+    async fn freeze_idle(&self, idle: Option<Duration>) {
+        let Some(idle) = idle else {
+            return std::future::pending().await;
+        };
+        let mut tick = tokio::time::interval(crate::check_period(idle));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let _ = self.context.freeze_idle(idle).await;
+        }
+    }
+
     /// A page loads and opens dialogs on its own, between calls.
     async fn tell_changes(&self) -> clast_browser_sdk::Result<()> {
         loop {
@@ -513,8 +539,10 @@ impl Session {
         // What the call changed reaches the service before its reply; when
         // the budget is spent, the next call publishes it.
         let publish_by = match call.call {
-            // Ends a pick on a busy page too, whose title cannot be read.
-            HostOp::PickCancel => deadline.min(tokio::time::Instant::now() + self.publish_within()),
+            // Done soon on a busy page too, whose title cannot be read.
+            HostOp::PickCancel | HostOp::Wake => {
+                deadline.min(tokio::time::Instant::now() + self.publish_within())
+            }
             _ => deadline,
         };
         let revision = self.publish(&call.tab, publish_by).await?;
@@ -616,7 +644,6 @@ impl Session {
                 self.close_page(&call.tab).await?;
                 return Ok((HostResult::Done, None));
             }
-            HostOp::Wake => return Ok((HostResult::Done, None)),
             _ => {}
         }
         let Some(page) = self.page(&call.tab) else {
@@ -692,6 +719,7 @@ impl Session {
                     },
                 }
             }
+            HostOp::Wake => ctx.wake(&page).await.map(|()| HostResult::Done)?,
             HostOp::PickStart => ctx.pick_start(&page).await.map(|()| HostResult::Done)?,
             HostOp::PickCancel => ctx.pick_cancel(&page).await.map(|()| HostResult::Done)?,
             HostOp::Viewport => {

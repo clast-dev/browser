@@ -7025,7 +7025,8 @@ impl Service {
     /// One pass of [`Service::freeze_idle_tabs`]; returns how many tabs it
     /// froze. A session that is held (a person controls a tab, a tab is
     /// recorded, its agent waits for the person) or runs a workflow keeps
-    /// every tab awake. Never starts a browser.
+    /// every tab awake. A host that freezes by itself (Firefox) is told so.
+    /// Never starts a browser.
     pub async fn freeze_idle_once(&self, idle: Duration) -> usize {
         let live = self.live_generations().await;
         let workspaces = workspaces(&*self.grants.read().await);
@@ -7033,6 +7034,9 @@ impl Service {
         let awake = |w: &WorkspaceEntry<_>| w.held() || w.workflows.load(Ordering::Relaxed) > 0;
         for w in workspaces {
             if awake(&w) {
+                if let Some(hosted) = &w.hosted {
+                    hosted.keep_awake();
+                }
                 continue;
             }
             let context = match &w.binding.lock().await.context {
@@ -7769,12 +7773,20 @@ impl Service {
     }
 
     /// Lets this service start Firefox workspaces: `exe` is the binary
-    /// that runs `firefox-host`, which connects back on `socket`.
-    pub fn set_firefox_host(&self, exe: PathBuf, socket: PathBuf, cache_dir: PathBuf) {
+    /// that runs `firefox-host`, which connects back on `socket` and puts a
+    /// tab to rest that no call has used for `freeze_after`.
+    pub fn set_firefox_host(
+        &self,
+        exe: PathBuf,
+        socket: PathBuf,
+        cache_dir: PathBuf,
+        freeze_after: Option<Duration>,
+    ) {
         *lock(&self.firefox) = Some(firefox_host::Launcher {
             exe,
             socket,
             cache_dir,
+            freeze_after,
         });
     }
 
