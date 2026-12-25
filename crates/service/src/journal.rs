@@ -2,7 +2,8 @@
 
 use clast_browser_os::files::{self, Private as _};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -504,7 +505,9 @@ fn variable(index: usize) -> String {
 struct Snapshot {
     revision: u64,
     url: String,
-    refs: HashMap<String, JournalTarget>,
+    /// Each with the short passwords the engine hid in any text as the target
+    /// was read ([`clast_browser_engine::Context::snapshot_and_short`]).
+    refs: HashMap<String, (JournalTarget, Arc<[String]>)>,
 }
 
 impl Session {
@@ -549,19 +552,19 @@ impl Session {
         &self,
         tab: &str,
         snap: &clast_browser_engine::PageSnapshot,
+        short: &[String],
         scoped: bool,
     ) {
+        let short: Arc<[String]> = short.into();
         let refs = scope::refs(&snap.text)
             .map(|found| {
-                (
-                    found.reference.to_owned(),
-                    JournalTarget {
-                        role: Some(found.role.to_owned()),
-                        name: found.name,
-                        frame: found.frame.map(str::to_owned),
-                        ..JournalTarget::default()
-                    },
-                )
+                let target = JournalTarget {
+                    role: Some(found.role.to_owned()),
+                    name: found.name,
+                    frame: found.frame.map(str::to_owned),
+                    ..JournalTarget::default()
+                };
+                (found.reference.to_owned(), (target, short.clone()))
             })
             .collect();
         let mut snapshots = lock(&self.snapshots);
@@ -601,6 +604,9 @@ pub(crate) struct Pending {
     retained: Option<Arc<secrets::Redactor>>,
     /// What the tab's password fields held.
     passwords: Vec<String>,
+    /// The short passwords the engine hid when the event's targets and the texts
+    /// it checked were read.
+    short: BTreeSet<Arc<[String]>>,
 }
 
 impl Pending {
@@ -620,8 +626,10 @@ impl Pending {
         });
         let snapshots = lock(&session.snapshots);
         let snapshot = tab.and_then(|t| snapshots.get(t));
+        let short = RefCell::new(BTreeSet::new());
         let reference = |r: &str| {
-            let target = snapshot.and_then(|s| s.refs.get(r)).cloned()?;
+            let (target, hidden) = snapshot.and_then(|s| s.refs.get(r)).cloned()?;
+            short.borrow_mut().insert(hidden);
             Some(JournalTarget {
                 r#ref: Some(r.to_owned()),
                 ..target
@@ -785,6 +793,7 @@ impl Pending {
             secrets: secret,
             retained,
             passwords: Vec::new(),
+            short: short.into_inner(),
         })
     }
 
@@ -820,9 +829,11 @@ impl Pending {
     }
 
     /// Hides what the tab's password fields held, `passwords`, also when no
-    /// call typed it.
-    pub(crate) fn hide(&mut self, passwords: Vec<String>) {
+    /// call typed it. `short` are the ones the engine hid in the snapshots a
+    /// workflow checked.
+    pub(crate) fn hide(&mut self, passwords: Vec<String>, mut short: BTreeSet<Arc<[String]>>) {
         self.passwords = passwords;
+        self.short.append(&mut short);
     }
 
     /// Hides the text of each check for one of `revealed`. Not every engine
@@ -879,7 +890,7 @@ impl Pending {
                 .chain(&values.setup_redactor)
                 .map(|r| &**r),
         )
-        .and_then(|all| all.over(&self.passwords));
+        .and_then(|all| all.over(&self.passwords, self.short.iter().map(|s| &**s)));
         scrub(&mut event, &values, redactor.as_deref(), &self.passwords);
         Some(event)
     }
@@ -1839,6 +1850,7 @@ mod tests {
                     url: format!("https://fixture.test/{revision}"),
                     text: format!("- button [ref={reference}]\n"),
                 },
+                &[],
                 true,
             );
         };
@@ -1858,6 +1870,45 @@ mod tests {
         assert_eq!(current.url, "https://fixture.test/3");
         assert_eq!(current.refs.len(), 1);
         assert!(current.refs.contains_key("e4"));
+    }
+
+    /// Parts of a page are read one by one while a field's value changes.
+    #[test]
+    fn a_target_hides_a_secret_whole_whichever_short_password_was_in_a_field() {
+        let state = tempfile::tempdir().unwrap();
+        let (journal, session) = (Journal::new(state.path(), &[]), Session::default());
+        session.remember_secrets([SecretValue("my-ab-data-key".into())].iter());
+        let read = |reference: &str, name, field: &str| {
+            let snap = PageSnapshot {
+                revision: 1,
+                url: "https://shop.test".into(),
+                text: format!("- button \"{name}\" [ref={reference}]\n"),
+            };
+            session.snapshot("t1", &snap, &[field.to_owned()], true);
+        };
+        read("e1", "Copy my-[secret]b-d[secret]t[secret]-key", "a");
+        read("e2", "Copy my-[secret]-data-key", "ab");
+        read("e3", "Copy my-ab-data-key", "");
+        let named = |reference: &str| {
+            let click = Op::Click {
+                tab: "t1".into(),
+                r#ref: reference.into(),
+            };
+            let pending = Pending::new(&journal, &session, "w1", Some("t1"), &click, None, None);
+            let mut pending = pending.unwrap();
+            pending.hide(vec!["a".into(), "ab".into()], BTreeSet::new());
+            let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
+            event.target.and_then(|t| t.name)
+        };
+        for reference in ["e1", "e2", "e3"] {
+            assert_eq!(named(reference).as_deref(), Some(SECRET_MARK));
+        }
+        // However many reads there were, each name stays.
+        for n in 0..100 {
+            read(&format!("e{}", n + 10), "Go", &n.to_string());
+        }
+        assert_eq!(named("e10").as_deref(), Some("Go"));
+        assert_eq!(named("e1").as_deref(), Some(SECRET_MARK));
     }
 
     #[tokio::test]
@@ -1989,7 +2040,7 @@ mod tests {
             };
             let mut pending =
                 Pending::new(&journal, &session, "w1", Some("t1"), &op, None, None).unwrap();
-            pending.hide(vec![password.into()]);
+            pending.hide(vec![password.into()], BTreeSet::new());
             let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
             assert_eq!(event.url.as_deref(), Some(shown), "{typed:?}");
         }
@@ -2015,7 +2066,7 @@ mod tests {
                 label: Some(label.into()),
                 ..Described::default()
             });
-            pending.hide(vec!["12".into()]);
+            pending.hide(vec!["12".into()], BTreeSet::new());
             let event = pending.finish(&session, &Ok(Reply::Done), None).unwrap();
             assert_eq!(event.target.unwrap().label.as_deref(), Some(kept));
         }
@@ -2114,6 +2165,7 @@ mod tests {
                        - button \"Copy [secret]\" [ref=e2]\n"
                     .into(),
             },
+            &[],
             false,
         );
         let mut pending =

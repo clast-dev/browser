@@ -417,10 +417,9 @@ one that does not wait never goes ahead of one already in line. After
 the line by hanging up or, on a protocol 4 connection, by cancelling the
 request. When the service stops, requests in line end at once, with `engine`
 or a closed connection. A client that hangs up before the service has written
-the answer leaves no session behind, unless it sent a `session_key`. On
-Windows an answer that is still in the pipe counts as written. A service from
-before these limits ignores `wait_ms` and starts the session. `list_waiting`
-(owner only) and the CLI show who waits, first to last:
+the answer leaves no session behind, unless it sent a `session_key`. A service
+from before these limits ignores `wait_ms` and starts the session.
+`list_waiting` (owner only) and the CLI show who waits, first to last:
 
 ```sh
 clast-browser sessions waiting      # since (Unix milliseconds) and reason
@@ -2813,9 +2812,10 @@ It covers the top document, not iframes. A capture-phase listener the page
 added on `window` before the pick started still sees the picking click first.
 Chromium uses an isolated world with a CDP binding. The macOS WebKit engine
 loads the same script through `WKUserScript` and registers its message
-handler in the isolated client world. Only the engine can access these
-bindings. WebKit sees the host of a closed shadow root when a click comes
-from inside it. The MCP server and CLI have no event stream, so they do not
+handler in the isolated client world. Firefox runs it in the engine's BiDi
+sandbox and reports through a BiDi channel. Only the engine can access these
+bindings. WebKit and Firefox see the host of a closed shadow root when a
+click comes from inside it. The MCP server and CLI have no event stream, so they do not
 expose the picker.
 
 With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
@@ -2910,8 +2910,11 @@ connection that took it. While it lasts:
   the same error, also when the takeover already ended. A call already
   running when the tab is taken finishes, and the hand-back waits for it;
   only a drag stops early ([Pointer](#pointer), `interrupted`). A page load,
-  `stop` or `close_tab` that still waits in the engine, as behind another
-  call in the tab, has not started and gets `under_human_control`.
+  `stop` or `close_tab` that still waits, as behind another call in the tab,
+  has not started and gets `under_human_control`, also when the person handed
+  the tab back before it could start. One already queued for a tab's host, as
+  Firefox's, still runs
+  ([#789](https://github.com/clast-dev/browser/issues/789)).
   A leased tab whose browser exited answers `unknown_tab` like any other.
 - Reads (snapshot, screenshot, tab info, console, network) still work.
 - The event stream says `taken_over`, then `handed_back` when the holder hands
@@ -3455,13 +3458,15 @@ A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
 use the tab's real address. Tab info, tab lists, workflow reports and the notice
 that a tab was loaded again, also as an event, hide the same values in URLs and
-titles, and so do dialogs, the summary of a performance trace, and the addresses
-in notes and element anchors. The person's app reads its notes with the real
+titles, and so do dialogs, the summary of a performance trace, the addresses
+in notes and element anchors, and the errors of calls on the tab and of workflow
+steps. An error of a tab that closed meanwhile keeps its code, and its message says
+only that the tab closed. The person's app reads its notes with the real
 address, and so does an app that shows and drives tabs for them. A tab that a
 page opened hides what the tab it came from held too. The other events, the
 watch window and the history show the page as it is. For test accounts,
 `clast-browser workspace --show-revealed-passwords` enables revealed values
-in snapshot, console and tab replies for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
+in snapshot, console and tab replies and in errors for the new workspace. Set `CLAST_BROWSER_TOKEN` to that
 workspace's token to use it from the CLI or MCP. The journal skips explicit
 snapshot replies in these workspaces. A `text` condition that only a revealed
 value meets is `[secret]` in the journal, also when it names a part of the value.
@@ -3483,8 +3488,8 @@ On Linux an owner can create a workspace on the pinned Firefox with
 Agents use it like any workspace: open, navigate, snapshot, click, type, fill,
 press, select_option, screenshot, console and network work, and replies name
 the engine `firefox` in their identity. The owner can watch and drive its tabs,
-as the Linux window does. Every other operation (pointer, paste,
-upload, dialogs, history, picking, notes markers, Chromium trace and recording)
+as the Linux window does, and [pick an element](#element-picker). Every other
+operation (pointer, paste, upload, history, notes markers, Chromium trace and recording)
 answers `unsupported`. On other systems the whole engine answers `unsupported`.
 
 It is a hosted workspace whose host the service starts itself: a

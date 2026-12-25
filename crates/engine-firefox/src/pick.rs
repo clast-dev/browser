@@ -1,0 +1,449 @@
+//! The element picker on Firefox: the engine-neutral overlay
+//! ([`picker_expression`]) runs in the engine's sandbox of the top document
+//! and reports through a BiDi channel, so the page's own scripts see neither
+//! its controller nor its report. The DOM projection names the picked
+//! element, in the ref series of snapshots, before the report is sent.
+//!
+//! The overlay's host element is in the page's DOM: page code can remove it,
+//! which ends the pick at the overlay's next event.
+
+use std::time::Duration;
+
+use clast_browser_engine::{
+    Bounds, EngineError, MAX_ANCHOR, Result, TabEventKind, TabId, anchor_expression,
+    from_page_json, picker_expression,
+};
+use futures_util::FutureExt as _;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{CALL, FirefoxContext, Page, SANDBOX, dom_function, engine, lock};
+
+/// The BiDi channel the overlay reports through.
+pub(crate) const CHANNEL: &str = "clast-pick";
+/// How long a cancel waits for the page to remove the overlay.
+const REMOVED_WITHIN: Duration = Duration::from_millis(250);
+
+/// Called with the pick's id, the shared scripts and the channel. The overlay
+/// prevents a press, so its mouse events never come, which a person's input
+/// waits for ([`popup::SEEN`](clast_browser_engine::popup::SEEN)): the pick
+/// notes the press itself, ahead of the overlay.
+const START: &str = "(id, makePicker, project, anchor, report) => {
+    const presses = ['pointerdown', 'pointerup'];
+    const seen = (event) => {
+        if (event.isTrusted && globalThis.clastPopup) clastPopup.seen = true;
+    };
+    for (const type of presses) addEventListener(type, seen, true);
+    const pick = makePicker((json) => {
+        for (const type of presses) removeEventListener(type, seen, true);
+        if (globalThis.clastPick?.id === id) delete globalThis.clastPick;
+        const result = JSON.parse(json);
+        const node = result.kind === 'pick' ? pick.take() : null;
+        const reference = node ? project('pick', [id, node]) : null;
+        const described = reference ? anchor('describe', node) : null;
+        report(JSON.stringify({ id, result, reference, anchor: described }));
+    });
+    globalThis.clastPick = { id, cancel: pick.cancel };
+}";
+
+/// A number only this document's sandbox has.
+const DOCUMENT: &str = "String(globalThis.clastDocument ??= Math.random())";
+
+/// A running pick. Its id is the ref number kept for an element that has
+/// none yet.
+pub(crate) struct Picking {
+    id: u64,
+    revision: u64,
+}
+
+#[derive(Deserialize)]
+struct Report {
+    id: u64,
+    result: Outcome,
+    reference: Option<u64>,
+    anchor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Outcome {
+    Pick {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    Cancel,
+}
+
+impl Page {
+    fn end_pick(&mut self, kind: TabEventKind) {
+        if let Some(pick) = self.picking.take() {
+            self.pick_ends.push((pick.id, kind));
+        }
+    }
+
+    /// Another document replaced the one the pick ran in. An element picked in
+    /// it and not yet told of is gone as well.
+    pub(crate) fn leave_pick(&mut self) {
+        for (_, end) in &mut self.pick_ends {
+            *end = TabEventKind::PickCancelled;
+        }
+        self.end_pick(TabEventKind::PickCancelled);
+    }
+
+    /// Applies an overlay's report; whether it ended the running pick.
+    pub(crate) fn picked(&mut self, report: &Value) -> bool {
+        let Some(report) = report["value"]
+            .as_str()
+            .and_then(|json| from_page_json::<Report>(json).ok())
+        else {
+            return false;
+        };
+        let Some(revision) = self
+            .picking
+            .as_ref()
+            .filter(|pick| pick.id == report.id)
+            .map(|pick| pick.revision)
+        else {
+            return false;
+        };
+        let kind = match (report.result, report.reference) {
+            (
+                Outcome::Pick {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                Some(number),
+            ) => {
+                if number == report.id {
+                    self.issue(number..number + 1);
+                }
+                TabEventKind::Picked {
+                    r#ref: format!("e{number}"),
+                    bounds: Bounds {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    revision,
+                    anchor: report.anchor.filter(|a| a.len() <= MAX_ANCHOR),
+                }
+            }
+            _ => TabEventKind::PickCancelled,
+        };
+        self.end_pick(kind);
+        true
+    }
+}
+
+/// Undoes a start that failed or was cut short: no pick runs, none ended, and
+/// the script that installs the overlay, which may still run, is followed by
+/// one that removes it.
+struct Starting<'a> {
+    tab: &'a FirefoxContext,
+    context: &'a str,
+    id: u64,
+    done: bool,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        if let Some(page) = lock(&self.tab.tabs).0.get_mut(self.context) {
+            page.picking.take_if(|pick| pick.id == self.id);
+            page.pick_ends.retain(|(id, _)| *id != self.id);
+        }
+        self.tab.send_removal(self.context, self.id);
+    }
+}
+
+impl FirefoxContext {
+    /// How the tab's picks ended since the last call, oldest first.
+    pub fn pick_ends(&self, tab: &TabId) -> Result<Vec<TabEventKind>> {
+        let context = self.context(tab)?;
+        let mut tabs = lock(&self.tabs);
+        let page = tabs.0.get_mut(&context);
+        let ends = page.map_or_else(Vec::new, |page| std::mem::take(&mut page.pick_ends));
+        drop(tabs);
+        for (id, end) in &ends {
+            // A new document ended the pick, and its overlay may have come in
+            // that document. One that is gone stays gone.
+            if matches!(end, TabEventKind::PickCancelled) {
+                self.send_removal(&context, *id);
+            }
+        }
+        Ok(ends.into_iter().map(|(_, end)| end).collect())
+    }
+
+    pub(crate) async fn start_pick(&self, tab: &TabId) -> Result<()> {
+        let context = &self.context(tab)?;
+        // No click reaches the overlay behind a dialog.
+        self.unless_dialog(context, self.install_pick(tab, context))
+            .await
+    }
+
+    async fn install_pick(&self, tab: &TabId, context: &str) -> Result<()> {
+        let id = self.reserve_refs(1)?;
+        {
+            let mut tabs = lock(&self.tabs);
+            let page = tabs
+                .0
+                .get_mut(context)
+                .ok_or_else(|| EngineError::UnknownTab(tab.0.clone()))?;
+            if page.picking.is_some() {
+                let why = "a pick is already running on this tab";
+                return Err(EngineError::Busy(why.into()));
+            }
+            page.picking = Some(Picking {
+                id,
+                revision: page.revision,
+            });
+        }
+        let mut starting = Starting {
+            tab: self,
+            context,
+            id,
+            done: false,
+        };
+        // Firefox runs a script again in the next document when the page is
+        // replaced under it, and the overlay must not come in that one.
+        let document = self.evaluate(context, DOCUMENT.to_owned()).await?;
+        let install = format!(
+            "(report) => {{
+                if (globalThis.clastDocument !== {document} || globalThis.clastEnded >= {id}) return false;
+                ({START})({id}, ({}), ({}), ({}), report);
+                return true;
+            }}",
+            picker_expression(),
+            dom_function(),
+            anchor_expression(),
+        );
+        let params = json!({
+            "functionDeclaration": install,
+            "arguments": [{ "type": "channel", "value": { "channel": CHANNEL } }],
+            "target": { "context": context, "sandbox": SANDBOX },
+            "awaitPromise": false,
+            "resultOwnership": "none",
+        });
+        let started = self.call("script.callFunction", params, CALL).await?;
+        if started["result"]["value"] == false {
+            return Err(engine("the page changed as the picker started; retry"));
+        }
+        if started["type"] != "success" {
+            return Err(engine("the picker did not start"));
+        }
+        starting.done = true;
+        Ok(())
+    }
+
+    /// Ends the pick at once. Its overlay is gone when this returns, unless
+    /// the page is busy: it then goes before the page handles anything else.
+    pub(crate) async fn end_pick(&self, tab: &TabId) -> Result<()> {
+        let context = &self.context(tab)?;
+        let ended = {
+            let mut tabs = lock(&self.tabs);
+            tabs.0.get_mut(context).and_then(|page| {
+                let id = page.picking.as_ref()?.id;
+                page.end_pick(TabEventKind::PickCancelled);
+                Some(id)
+            })
+        };
+        let Some(id) = ended else { return Ok(()) };
+        self.changes.notify_one();
+        let removed = self.remove_overlay(context, id);
+        let _ = tokio::time::timeout(REMOVED_WITHIN, removed).await;
+        Ok(())
+    }
+
+    /// Has the overlay removed without waiting for it.
+    fn send_removal(&self, context: &str, id: u64) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // The first poll sends it.
+            let _ = self.remove_overlay(context, id).now_or_never();
+        }
+    }
+
+    /// Removes pick `id`'s overlay, also one that is still to come.
+    async fn remove_overlay(&self, context: &str, id: u64) -> Result<String> {
+        let remove = format!(
+            "(() => {{
+                globalThis.clastEnded = Math.max(globalThis.clastEnded ?? 0, {id});
+                if (globalThis.clastPick?.id === {id}) clastPick.cancel();
+                return '';
+            }})()"
+        );
+        self.evaluate(context, remove).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, atomic::AtomicU64};
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::sync::{Notify, mpsc};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+    use crate::{Tabs, bidi::Bidi, record};
+
+    /// A context with one tab, and Firefox's end of its BiDi session.
+    async fn session() -> (
+        FirefoxContext,
+        TabId,
+        mpsc::UnboundedReceiver<Value>,
+        mpsc::UnboundedSender<Value>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = format!("ws://{}", listener.local_addr().unwrap());
+        let (heard, calls) = mpsc::unbounded_channel();
+        let (say, mut said) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut sink, mut source) = socket.split();
+            tokio::spawn(async move {
+                while let Some(Ok(Message::Text(text))) = source.next().await {
+                    let _ = heard.send(serde_json::from_str(&text).unwrap());
+                }
+            });
+            while let Some(message) = said.recv().await {
+                sink.send(Message::text(message.to_string())).await.unwrap();
+            }
+        });
+        let tabs = Arc::new(Mutex::new(Tabs::default()));
+        lock(&tabs).0.insert("top".into(), Page::default());
+        let events = tabs.clone();
+        let on_event = move |method: &str, params: &Value| {
+            record(&mut lock(&events), method, params);
+        };
+        let bidi = Bidi::connect(&ws, Box::new(on_event)).await.unwrap();
+        let tab = TabId("t1".into());
+        let context = FirefoxContext {
+            bidi: Arc::new(bidi),
+            tabs,
+            next_ref: Arc::new(AtomicU64::new(1)),
+            changes: Arc::new(Notify::new()),
+            user_context: "u".into(),
+            opened: Mutex::new((vec![(tab.clone(), "top".into())], 1)),
+        };
+        (context, tab, calls, say)
+    }
+
+    /// What Firefox is asked next.
+    async fn next(calls: &mut mpsc::UnboundedReceiver<Value>) -> Value {
+        let within = Duration::from_secs(10);
+        let call = tokio::time::timeout(within, calls.recv()).await;
+        call.expect("a call in time").unwrap()
+    }
+
+    /// The install call of a start, whose question for the document is
+    /// answered.
+    async fn installs(
+        calls: &mut mpsc::UnboundedReceiver<Value>,
+        say: &mpsc::UnboundedSender<Value>,
+    ) -> Value {
+        let asked = next(calls).await;
+        say.send(answer(&asked, json!({ "type": "string", "value": "0.5" })))
+            .unwrap();
+        let install = next(calls).await;
+        assert_eq!(install["method"], "script.callFunction");
+        install
+    }
+
+    fn answer(call: &Value, value: Value) -> Value {
+        let result = json!({ "type": "success", "realm": "r", "result": value });
+        json!({ "type": "success", "id": call["id"], "result": result })
+    }
+
+    /// The pick whose overlay the next call removes.
+    async fn removed(calls: &mut mpsc::UnboundedReceiver<Value>) -> u64 {
+        let call = next(calls).await;
+        assert_eq!(call["method"], "script.evaluate");
+        let script = call["params"]["expression"].as_str().unwrap();
+        let (_, id) = script.split_once("clastPick?.id === ").expect(script);
+        id.split(')').next().unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_start_cut_short_or_failed_removes_its_overlay_and_ends_no_pick() {
+        let (context, tab, mut calls, say) = session().await;
+        let running = || lock(&context.tabs).0["top"].picking.is_some();
+
+        // Dropped while Firefox installs the overlay.
+        tokio::select! {
+            started = context.start_pick(&tab) => panic!("{started:?}"),
+            _ = installs(&mut calls, &say) => {}
+        }
+        assert_eq!(removed(&mut calls).await, 1);
+        assert!(!running());
+
+        // The page is replaced meanwhile. The caller hears of that from the
+        // error alone: an event could end the pick it starts next.
+        let commit = json!({ "context": "top", "url": "https://a.test/" });
+        let method = "browsingContext.navigationCommitted";
+        let commit = json!({ "type": "event", "method": method, "params": commit });
+        let replaced = async {
+            let install = installs(&mut calls, &say).await;
+            say.send(commit.clone()).unwrap();
+            let refused = json!({ "type": "boolean", "value": false });
+            say.send(answer(&install, refused)).unwrap();
+        };
+        let (started, ()) = tokio::join!(context.start_pick(&tab), replaced);
+        assert!(
+            matches!(started, Err(EngineError::Engine(_))),
+            "{started:?}"
+        );
+        assert!(!running());
+        assert!(context.pick_ends(&tab).unwrap().is_empty());
+        assert_eq!(removed(&mut calls).await, 2);
+
+        // The commit is heard of only after the start: the overlay may be in
+        // the new document.
+        let installed = async {
+            let install = installs(&mut calls, &say).await;
+            let done = json!({ "type": "boolean", "value": true });
+            say.send(answer(&install, done)).unwrap();
+        };
+        let (started, ()) = tokio::join!(context.start_pick(&tab), installed);
+        started.unwrap();
+        say.send(commit.clone()).unwrap();
+        while running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let ends = context.pick_ends(&tab).unwrap();
+        assert!(
+            matches!(ends[..], [TabEventKind::PickCancelled]),
+            "{ends:?}"
+        );
+        assert_eq!(removed(&mut calls).await, 3);
+    }
+
+    #[test]
+    fn an_element_of_a_replaced_document_is_not_reported_as_picked() {
+        let mut page = Page {
+            picking: Some(Picking { id: 7, revision: 0 }),
+            ..Page::default()
+        };
+        let result = json!({ "kind": "pick", "x": 0, "y": 0, "width": 1, "height": 1 });
+        let report = json!({ "id": 7, "result": result, "reference": 7, "anchor": null });
+        let report = json!({ "type": "string", "value": report.to_string() });
+        assert!(page.picked(&report));
+        assert!(!page.picked(&report), "one result for a pick");
+        assert!(matches!(
+            page.pick_ends[..],
+            [(7, TabEventKind::Picked { .. })]
+        ));
+        page.leave_pick();
+        assert!(matches!(
+            page.pick_ends[..],
+            [(7, TabEventKind::PickCancelled)]
+        ));
+    }
+}

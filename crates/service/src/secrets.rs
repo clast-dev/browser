@@ -33,6 +33,9 @@ const MIN_CUT: usize = 4;
 /// it would take letters off ordinary text: see [`Redactor::whole`].
 const MIN_PASSWORD: usize = 4;
 
+/// How many reads of a page [`Redactor::over`] looks at. Each has its own budget.
+pub(crate) const MAX_READS: usize = 16;
+
 // Short credentials can be ordinary words. Only look for them as whole
 // tokens. Eight bytes is also the minimum for learning unnamed cookies.
 pub(crate) const MIN_CREDENTIAL_BYTES: usize = 8;
@@ -190,13 +193,16 @@ impl Redactor {
     /// The values also as a host has them, however they were typed. An address
     /// can hold a host in any part.
     pub(crate) fn for_address(&self) -> Option<Arc<Self>> {
-        let values = self.values.iter().map(|value| Value {
-            text: value.text.clone(),
-            matching: value.matching.in_address(),
-        });
         let lowercase = self.for_host();
         let lowercase = lowercase.iter().flat_map(|r| r.values.iter().cloned());
-        Self::of(values.chain(lowercase))
+        Self::of(self.in_address().chain(lowercase))
+    }
+
+    fn in_address(&self) -> impl Iterator<Item = Value> + '_ {
+        self.values.iter().map(|value| Value {
+            text: value.text.clone(),
+            matching: value.matching.in_address(),
+        })
     }
 
     /// The values also as a browser writes them in the name of a download, where
@@ -222,16 +228,28 @@ impl Redactor {
 
     /// The values also as an engine leaves them once it hid `passwords` in the
     /// text: an earlier password can be a part of a workflow's secret, or share
-    /// one with the text around it. Hides everything when that takes too long.
-    pub(crate) fn over(&self, passwords: &[String]) -> Option<Arc<Self>> {
-        // It hides a short one inside a text only while the field is there, and
+    /// one with the text around it. `short` are the short ones it hid too, for each
+    /// time that parts of the text were read. Hides everything when that takes too
+    /// long, or for more than [`MAX_READS`] times.
+    pub(crate) fn over<'a>(
+        &self,
+        passwords: &[String],
+        short: impl IntoIterator<Item = &'a [String]>,
+    ) -> Option<Arc<Self>> {
+        // It hides a short one inside a text only while a field shows it, and
         // all of them as a host has them in a frame's origin.
-        let engine = [1, hidden::MIN_COPIED].map(|min| {
+        let hidden_with = |short: &[String]| {
             let mut hidden = Hidden::default();
-            passwords.iter().for_each(|p| hidden.add(p, min));
+            (passwords.iter()).for_each(|p| hidden.add(p, hidden::MIN_COPIED));
+            short.iter().for_each(|p| hidden.add(p, 1));
             hidden
-        });
-        let in_host = engine.each_ref().map(Hidden::in_host);
+        };
+        let mut short = short.into_iter();
+        let engine: Vec<_> = short.by_ref().take(MAX_READS).map(hidden_with).collect();
+        if short.next().is_some() {
+            return Some(Self::everything());
+        }
+        let in_host: Vec<_> = engine.iter().map(Hidden::in_host).collect();
         let mut values = self.values.clone();
         for value in &self.values {
             let forms = std::iter::once(value.text.clone()).chain(host_forms(&value.text));
@@ -589,6 +607,14 @@ pub(crate) fn hide_address(passwords: &[String], known: Option<&Redactor>, url: 
     }
 }
 
+/// The same for an error about the page, which has an address in other text.
+pub(crate) fn hide_error(passwords: &[String], known: Option<&Redactor>, e: &mut ErrorBody) {
+    if let Some(all) = shown_values(passwords, known).and_then(|all| Redactor::of(all.in_address()))
+    {
+        all.and_hosts().error(e);
+    }
+}
+
 /// The same for a page's address and its title.
 pub(crate) fn hide_page(
     passwords: &[String],
@@ -708,9 +734,12 @@ fn is_cut(after: &str, password: bool) -> bool {
         || (password && after.starts_with(|c: char| !c.is_alphanumeric()))
 }
 
-/// Whether a parameter or a string ends before `after`.
+/// Whether a parameter or a string ends before `after`. An error says why after
+/// the address and a `: `.
 fn ends_value(after: &str) -> bool {
-    after.is_empty() || after.starts_with(['"', '\'', '&', '#', ';', ' ', '\n'])
+    after.is_empty()
+        || after.starts_with(['"', '\'', '&', '#', ';', ' ', '\n'])
+        || after.starts_with(": ")
 }
 
 /// What one look into the index costs, in the bytes [`Work`] counts.
@@ -1453,6 +1482,37 @@ mod tests {
         assert_eq!(title, "[secret], [secret]");
     }
 
+    /// An error is the engine's words around an address or a name of the page.
+    #[test]
+    fn an_error_hides_whole_passwords_only() {
+        let held = ["Hunter22", "482", "login123"].map(str::to_owned);
+        for (text, shown) in [
+            (
+                "http://a.test/?q=482: net::ERR_FAILED",
+                "http://a.test/?q=[secret]: net::ERR_FAILED",
+            ),
+            (
+                "load of http://hunter22.test/Hunter22?q=482",
+                "load of http://[secret].test/[secret]?q=[secret]",
+            ),
+            // The start of one is no password, nor is a short one in a text.
+            (
+                "http://a.test:4820/login: revision 482",
+                "http://a.test:4820/login: revision 482",
+            ),
+        ] {
+            let mut e = ErrorBody {
+                code: ErrorCode::NavigationFailed,
+                message: text.to_owned(),
+            };
+            hide_error(&held, None, &mut e);
+            assert_eq!(e.message, shown);
+        }
+    }
+
+    /// A text the engine hid no short password in.
+    const NO_SHORT: [&[String]; 1] = [&[]];
+
     /// The engine hides a password before the service sees the text.
     #[test]
     fn a_secret_that_holds_a_password_is_hidden_whole() {
@@ -1462,7 +1522,9 @@ mod tests {
         hide_address(&held[..1], Some(&*secret), &mut url);
         assert_eq!(url, "http://[secret].[secret]/");
         // As the engine hides `test` in a frame's lowercase host.
-        let typed = redactor(&["Test-key-8734"]).over(&held[1..]).unwrap();
+        let typed = redactor(&["Test-key-8734"])
+            .over(&held[1..], NO_SHORT)
+            .unwrap();
         let mut origin = "http://[secret]-key-8734.test".to_owned();
         typed.str(&mut origin);
         assert_eq!(origin, "http://[secret].test");
@@ -1478,13 +1540,14 @@ mod tests {
                 "[secret]-%48unter22-key",
             ),
         ] {
-            let r = redactor(&[secret]).over(&[password.to_owned()]).unwrap();
+            let held = [password.to_owned()];
+            let r = redactor(&[secret]).over(&held, [&held[..]]).unwrap();
             for mut s in [secret.to_owned(), shown.to_owned()] {
                 r.str(&mut s);
                 assert_eq!(s, "[secret]");
             }
         }
-        let r = secret.over(&held).unwrap();
+        let r = secret.over(&held, NO_SHORT).unwrap();
         for shown in ["[secret]-key-8734", "test-key-8734"] {
             let mut s = format!("Echo: {shown}, [secret] and key");
             r.str(&mut s);
@@ -1496,7 +1559,7 @@ mod tests {
     fn a_secret_that_shares_an_edge_with_a_password_is_hidden_whole() {
         let r = redactor(&["22-key-8734"]);
         let held = ["Hunter22", "8734-old", "Password"].map(str::to_owned);
-        let r = r.over(&held).unwrap();
+        let r = r.over(&held, NO_SHORT).unwrap();
         for (shown, hidden) in [
             ("Your key: [secret]-key-8734.", "Your key: [secret]."),
             ("Your key: 22-key-[secret].", "Your key: [secret]."),
@@ -1516,7 +1579,9 @@ mod tests {
         }
         // Two passwords next to each other leave two marks.
         let held = ["Hunter22", "abcd"].map(str::to_owned);
-        let r = redactor(&["22abcd-key-8734"]).over(&held).unwrap();
+        let r = redactor(&["22abcd-key-8734"])
+            .over(&held, NO_SHORT)
+            .unwrap();
         for (shown, hidden) in [
             ("[secret][secret]-key-8734.", "[secret]."),
             ("[secret][secret]-", "[secret][secret]-"),
@@ -1525,6 +1590,54 @@ mod tests {
             r.str(&mut s);
             assert_eq!(s, hidden);
         }
+    }
+
+    /// The engine hides a short password inside a text only while a field shows
+    /// it, not one the tab held before.
+    #[test]
+    fn a_secret_is_hidden_whole_whichever_short_passwords_are_in_a_field() {
+        let texts = |values: &[&str]| values.iter().map(|&v| v.to_owned()).collect::<Vec<_>>();
+        let shown = |secret: &str, held: &[&str], fields: &[&str]| {
+            let (held, fields) = (texts(held), texts(fields));
+            let mut engine = Hidden::default();
+            held.iter().for_each(|p| engine.add(p, hidden::MIN_COPIED));
+            fields.iter().for_each(|p| engine.add(p, 1));
+            let left = engine.redact(secret).unwrap();
+            let r = redactor(&[secret]);
+            let r = r.over(&held, [&engine.short()[..]]).unwrap();
+            let mut s = format!("Key: {left}.");
+            r.str(&mut s);
+            (left, s)
+        };
+        let whole = "Key: [secret].".to_owned();
+        let (left, hidden) = shown("my-ab-data-key", &["a", "ab"], &["ab"]);
+        assert_eq!(left, "my-[secret]-data-key");
+        assert_eq!(hidden, whole);
+        // One field for each digit of a PIN, after another one was typed.
+        let held: Vec<_> = "0123456789".split("").filter(|d| !d.is_empty()).collect();
+        let (left, hidden) = shown("key-90210-3-7", &held, &["0", "2", "7"]);
+        assert_eq!(left, "key-9[secret][secret]1[secret]-3-[secret]");
+        assert_eq!(hidden, whole);
+
+        // Parts of it were read at different times.
+        let held = texts(&["a", "ab"]);
+        let r = redactor(&["my-ab-data-key"]);
+        let r = r.over(&held, [&held[..1], &held[1..], &[]]).unwrap();
+        for left in [
+            "my-[secret]b-d[secret]t[secret]-key",
+            "my-[secret]-data-key",
+            "my-ab-data-key",
+        ] {
+            let mut s = left.to_owned();
+            r.str(&mut s);
+            assert_eq!(s, "[secret]");
+        }
+
+        // 256 short ones in fields at once take a bounded time.
+        let many: Vec<_> = (0..256).map(|i| format!("{i:02x}")).collect();
+        let secret = "0123456789abcdef".repeat(4);
+        let many: Vec<_> = many.iter().map(String::as_str).collect();
+        assert_eq!(shown(&secret, &many, &many[..128]).1, whole);
     }
 
     /// Several workflows typed secrets in the tab, and it keeps up to 256
@@ -1537,10 +1650,18 @@ mod tests {
         let held: Vec<_> = (0..256)
             .map(|i| format!("{i}-{}", "ab".repeat(50)))
             .collect();
-        let r = redactor(&secrets).over(&held).unwrap();
+        let r = redactor(&secrets).over(&held, NO_SHORT).unwrap();
         let mut s = "[secret]aaaa and more".to_owned();
         r.str(&mut s);
         assert_eq!(s, "[secret]");
+        // Whatever the fields showed, and for a page read too many times.
+        let few = ["ab".to_owned(), "a".to_owned()];
+        for r in [
+            redactor(&secrets).over(&held, [&held[..], &few]),
+            redactor(&["my-key"]).over(&few, vec![&few[..]; MAX_READS + 1]),
+        ] {
+            assert_eq!(r.unwrap().spans("any"), None);
+        }
         // Also as part of others.
         for r in [
             r.for_address(),

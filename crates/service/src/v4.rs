@@ -343,6 +343,8 @@ impl<'a> Connection<'a> {
             _ => {}
         }
 
+        // Before the wait for the calls ahead of it.
+        let arrived = arrival(grant, conn, &mut op);
         let lane = Lane::for_op(grant, &mut op);
         self.turns.retain(|_, turn| turn.receiver_count() > 0);
         let turn = lane.map(|lane| Turn::new(id, self.turns.entry(lane).or_default().clone()));
@@ -389,7 +391,7 @@ impl<'a> Connection<'a> {
                 },
                 unheard,
             )) = service
-                .respond(grant, conn, agent, (id, op, action), None)
+                .respond(grant, conn, agent, (id, op, action), arrived, None)
                 .await?
             else {
                 unreachable!("respond returns a response without v3 socket handling");
@@ -764,7 +766,11 @@ impl Packet {
 
     async fn write(self, socket: &mut WriteHalf) -> io::Result<()> {
         tokio::time::timeout(WRITE_TIMEOUT, async {
-            socket.write_all(&self.line).await?;
+            if self.unheard.is_some() {
+                local::write_taken(socket, &self.line).await?;
+            } else {
+                socket.write_all(&self.line).await?;
+            }
             if let Some((header, bytes)) = self.image {
                 socket.write_all(&header.encode()).await?;
                 socket.write_all(&bytes).await?;
