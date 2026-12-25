@@ -1017,6 +1017,80 @@ async fn a_popup_takes_no_focus_from_a_third_tab() {
     titles(&context, [&typed_in], ["true"]).await;
 }
 
+/// Controls of `keys-behind.html` with the key to press each with. The last one
+/// opens a popup.
+const CONTROLS: [(&str, &str); 9] = [
+    (r#"button "Plain""#, "Enter"),
+    (r#"button "Plain""#, "Space"),
+    (r#"button "Plain""#, "Shift+Enter"),
+    (r#"button "Prevents""#, "Enter"),
+    (r#"button "Prevents""#, "Space"),
+    (r#"checkbox "Check""#, "Enter"),
+    (r#"checkbox "Check""#, "Space"),
+    (r#"link "Link""#, "Enter"),
+    (r#"button "Opens""#, "Enter"),
+];
+const PRESSED: &str = "plain plain plain check link";
+
+fn keys_page() -> String {
+    let page = "/tests/keys-behind.html";
+    format!("file://{}{page}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Presses `controls` as an agent does.
+async fn press_all(context: &FirefoxContext, tab: &TabId, controls: &[(&str, &str)]) {
+    let page = context.snapshot(tab).await.unwrap().text;
+    for (line, key) in controls {
+        let (r, key) = (ref_of(&page, line), key.parse().unwrap());
+        context.press(tab, Some(&r), &key).await.unwrap();
+    }
+}
+
+/// #845: Firefox presses a button with a key and tells of a focus only in the tab
+/// that has the focus. An agent's input gives it to its tab.
+#[tokio::test]
+async fn an_agents_keys_work_in_a_tab_behind_another() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let behind = context.open_tab(Some(&keys_page())).await.unwrap();
+    let front = context.open_tab(Some(&keys_page())).await.unwrap();
+    press_all(&context, &behind, &CONTROLS).await;
+    let pressed = &format!("focus {PRESSED} opens opened");
+    titles(&context, [&behind, &front], [pressed, ""]).await;
+    press_all(&context, &front, &[(r#"textbox "Editor""#, "x")]).await;
+    titles(&context, [&behind, &front], [pressed, r#""x""#]).await;
+}
+
+/// The same while a person types in another tab, whose page does not notice.
+#[tokio::test]
+async fn an_agents_keys_take_no_focus_from_a_person() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<input autofocus><script>\
+        const got = []; for (const type of ['focus', 'blur', 'keydown', 'click'])\
+        addEventListener(type, () => { got.push(type); document.title = got.join(` `) })\
+        </script>";
+    let typed_in = context.open_tab(Some(page)).await.unwrap();
+    let behind = context.open_tab(Some(&keys_page())).await.unwrap();
+    send(&context, &typed_in, CLICK).await;
+    send(&context, &typed_in, DriveInput::Text("a".into())).await;
+    let before = &context.tab_info(&typed_in).await.unwrap().title;
+    assert!(before.ends_with("focus click keydown"), "{before}");
+    let (opens, others) = CONTROLS.split_last().unwrap();
+    press_all(&context, &behind, others).await;
+    titles(&context, [&behind], [PRESSED]).await;
+    send(&context, &typed_in, DriveInput::Text("b".into())).await;
+    titles(&context, [&typed_in], [&format!("{before} keydown")]).await;
+    press_all(&context, &behind, &[*opens]).await;
+    let pressed = &format!("{PRESSED} opens opened");
+    titles(&context, [&behind], [pressed]).await;
+
+    // An agent acts in the person's tab again: they handed it back.
+    press_all(&context, &typed_in, &[("textbox", "c")]).await;
+    press_all(&context, &behind, &CONTROLS[..1]).await;
+    titles(&context, [&behind], [&format!("{pressed} focus plain")]).await;
+}
+
 /// The rest of a click that a dialog cut short waits for the answer, and lands
 /// in its own page.
 #[tokio::test]

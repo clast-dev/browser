@@ -815,15 +815,16 @@ impl FirefoxContext {
     }
 
     /// Gives the windows of new popups the size of the others, whatever the page
-    /// asked for, and the front back to the tab that had it: Enter presses a
-    /// button and an element tells of its focus only in the window in front. An
-    /// input waits for that; what is under way goes on when its call is dropped.
-    async fn settle_popups(&self) {
+    /// asked for, and the front to `context`, where an input goes, or to the tab
+    /// a person went on to: Enter presses a button and an element tells of its
+    /// focus only in the window in front. An input waits for that; what is under
+    /// way goes on when its call is dropped.
+    async fn settle_popups(&self, context: &str) {
         if let Some(settling) = self.settling_popups() {
             let _ = settling.await;
         }
         // Firefox tells of a popup only some time after it opened its window.
-        self.mouse.keep_front(&self.bidi).await;
+        self.mouse.front_for(&self.bidi, context).await;
     }
 
     fn settling_popups(&self) -> Option<tokio::task::JoinHandle<()>> {
@@ -998,7 +999,8 @@ impl FirefoxContext {
         argument: Value,
         activated: bool,
     ) -> Result<()> {
-        self.settle_popups().await;
+        self.mouse.agent_in(context);
+        self.settle_popups(context).await;
         let (number, issued) = self.number(context, r)?;
         let mut argument = argument;
         argument
@@ -1019,12 +1021,7 @@ impl FirefoxContext {
     }
 
     async fn keys(&self, context: &str, actions: Vec<Value>) -> Result<()> {
-        self.settle_popups().await;
-        let params = json!({
-            "context": context,
-            "actions": [{ "type": "key", "id": "keyboard", "actions": actions }],
-        });
-        self.call("input.performActions", params, CALL).await?;
+        self.type_in(context, context, "keyboard", actions).await?;
         self.call("input.releaseActions", json!({ "context": context }), CALL)
             .await?;
         Ok(())
@@ -1306,10 +1303,31 @@ impl Context for FirefoxContext {
     async fn press(&self, tab: &TabId, r: Option<&str>, key: &Chord) -> Result<()> {
         let context = self.context(tab)?;
         self.unless_dialog(&context, async {
-            if let Some(r) = r {
-                self.input(&context, r, "focus", json!([])).await?;
+            match r {
+                Some(r) => self.input(&context, r, "focus", json!([])).await?,
+                None => {
+                    self.mouse.agent_in(&context);
+                    self.settle_popups(&context).await;
+                }
             }
-            self.keys(&context, chord_actions(key)).await
+            let presses = matches!(key.key.code.as_str(), "Enter" | "Space");
+            let unfocused = presses
+                && match self.read(&context, drive::NOTE_KEY).await {
+                    // Between two documents there is no control to press.
+                    Err(EngineError::Engine(_)) => false,
+                    noted => noted?,
+                };
+            self.keys(&context, chord_actions(key)).await?;
+            if unfocused {
+                // With the user activation the key gives a page.
+                let press = format!("String({})", drive::PRESS_UNFOCUSED);
+                match self.evaluate_as(&context, press, true).await {
+                    // The key had the page replaced.
+                    Err(EngineError::Engine(_)) => {}
+                    pressed => drop(pressed?),
+                }
+            }
+            Ok(())
         })
         .await
     }

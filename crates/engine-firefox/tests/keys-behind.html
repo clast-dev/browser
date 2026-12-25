@@ -1,0 +1,21 @@
+<!doctype html>
+<title></title>
+<button id="plain">Plain</button>
+<button id="prevents">Prevents</button>
+<button id="opens">Opens</button>
+<input id="check" type="checkbox" aria-label="Check">
+<a id="link" href="#there">Link</a>
+<div contenteditable role="textbox" aria-label="Editor"></div>
+<script>
+    // The title lists what the page got: each click by the name of its target,
+    // the focus that reached the Plain button, and what the editor holds.
+    const got = [];
+    const show = () => document.title = got.join(' ');
+    const note = (what) => { got.push(what); show(); };
+    addEventListener('click', ({ target }) => note(target.id || target.localName), true);
+    plain.onfocus = () => note('focus');
+    prevents.onkeydown = (event) => event.preventDefault();
+    opens.onclick = () => note(window.open('about:blank') ? 'opened' : 'refused');
+    const editor = document.querySelector('[contenteditable]');
+    editor.oninput = () => note(`"${editor.textContent}"`);
+</script>

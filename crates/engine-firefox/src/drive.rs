@@ -199,6 +199,54 @@ const HOLDS_FOCUS: &str = "(() => {
     }
 })()";
 
+/// Run before Enter or Space in a document without the focus, where Firefox
+/// presses no control: notes the key's events and answers `true`, for
+/// [`PRESS_UNFOCUSED`]. With the focus, Firefox presses it.
+pub(crate) const NOTE_KEY: &str = "(() => {
+    globalThis.clastKey?.stop.abort();
+    globalThis.clastKey = null;
+    if (document.hasFocus()) return false;
+    let view = window;
+    let el = document.activeElement;
+    for (;;) {
+        const inner = el?.shadowRoot?.activeElement ?? el?.contentDocument?.activeElement;
+        if (!inner) break;
+        el = inner;
+        view = el.ownerDocument.defaultView;
+    }
+    const stop = new AbortController();
+    const events = [];
+    const note = (event) => {
+        if (event.isTrusted) events.push([event, event.composedPath()[0]]);
+    };
+    for (const type of ['keydown', 'keypress', 'keyup', 'click']) {
+        view.addEventListener(type, note, { capture: true, signal: stop.signal });
+    }
+    globalThis.clastKey = { stop, events };
+    return true;
+})()";
+
+/// Run after the key: clicks the control Firefox would have pressed in a tab
+/// with the focus. Enter presses at its `keypress`, Space once it comes up where
+/// it went down, and neither when the page prevents that event.
+pub(crate) const PRESS_UNFOCUSED: &str = "(() => {
+    const key = globalThis.clastKey;
+    if (!key) return;
+    key.stop.abort();
+    globalThis.clastKey = null;
+    if (key.events.some(([event]) => event.type === 'click')) return;
+    const at = (type, name) => key.events.find(([event]) =>
+        event.type === type && event.key === name && !event.defaultPrevented)?.[1];
+    const buttons = 'button, details > summary:first-of-type, input:is([type=button],'
+        + '[type=submit], [type=reset], [type=image], [type=color], [type=file])';
+    const enter = at('keypress', 'Enter');
+    const down = at('keydown', ' ');
+    const space = down === at('keyup', ' ') ? down : null;
+    const pressed = enter?.matches(buttons) ? enter
+        : space?.matches(`${buttons}, input:is([type=checkbox], [type=radio])`) ? space : null;
+    if (pressed?.isConnected) pressed.click();
+})()";
+
 /// What [`FirefoxContext::arm`] armed.
 struct Armed {
     /// The browsing contexts, each with its place.
@@ -233,7 +281,8 @@ pub(crate) struct Mouse {
     turn: tokio::sync::Mutex<()>,
     /// Held while the windows of new popups are settled.
     pub(crate) popups: tokio::sync::Mutex<()>,
-    /// The browsing context of the person's newest input, which keeps the focus.
+    /// The browsing context of the person's newest input, which keeps the focus
+    /// until an agent acts there: the person has handed it back by then.
     person_in: Mutex<Option<String>>,
     /// The browsing context in front, as far as the engine put one there.
     pub(crate) front: Mutex<Option<String>>,
@@ -252,18 +301,28 @@ impl Mouse {
         }
     }
 
-    /// Brings the tab that should be in front there again, unless the mouse is
-    /// at it.
-    pub(crate) async fn keep_front(&self, bidi: &Bidi) {
+    /// Brings the tab an input goes to, `context`, to the front, or the one a
+    /// person went on to, unless the mouse is at it.
+    pub(crate) async fn front_for(&self, bidi: &Bidi, context: &str) {
         let Ok(_turn) = self.turn.try_lock() else {
             return;
         };
-        let front = lock(&self.front).clone();
-        if let Some(front) = front
-            && self.bring_to_front(bidi, &front).await.is_err()
-        {
+        let person = lock(&self.person_in).clone();
+        if let Some(person) = person {
+            if self.bring_to_front(bidi, &person).await.is_ok() {
+                return;
+            }
+            // Their tab is gone.
+            lock(&self.person_in).take_if(|tab| *tab == person);
+        }
+        if self.bring_to_front(bidi, context).await.is_err() {
             *lock(&self.front) = None;
         }
+    }
+
+    /// Notes that an agent acts in `context`.
+    pub(crate) fn agent_in(&self, context: &str) {
+        lock(&self.person_in).take_if(|tab| tab == context);
     }
 
     /// Brings the tab's window to the front, where Firefox gives a page the
@@ -371,7 +430,7 @@ impl FirefoxContext {
                 _ => Driven::Done,
             });
         }
-        self.settle_popups().await;
+        self.settle_popups(context).await;
         let sent = self.page(context, |page| page.sent)?;
         let _disarm = popups.then(|| Disarm(self, context));
         let driven = self
@@ -571,7 +630,7 @@ impl FirefoxContext {
     }
 
     /// `expression`'s value, evaluated in the sandbox.
-    async fn read<T: for<'de> Deserialize<'de>>(
+    pub(crate) async fn read<T: for<'de> Deserialize<'de>>(
         &self,
         context: &str,
         expression: &str,
@@ -633,10 +692,33 @@ impl FirefoxContext {
     async fn type_as_person(&self, context: &str, actions: Vec<Value>) -> Result<()> {
         // A key ends at a frame of another site, too, unless it goes there.
         let target = &self.focused(context).await;
-        let source = json!({ "type": "key", "id": "person-key", "actions": actions });
+        self.type_in(context, target, "person-key", actions).await
+    }
+
+    /// Types in `target`, the tab `context` or a frame of it, with the tab in
+    /// front unless a person went on to another one.
+    pub(crate) async fn type_in(
+        &self,
+        context: &str,
+        target: &str,
+        id: &str,
+        actions: Vec<Value>,
+    ) -> Result<()> {
+        let source = json!({ "type": "key", "id": id, "actions": actions });
         let params = json!({ "context": target, "actions": [source] });
-        self.call("input.performActions", params, CALL).await?;
-        Ok(())
+        let mut typed = std::pin::pin!(self.call("input.performActions", params, CALL));
+        let turn = self.mouse.turn.lock().await;
+        let person = lock(&self.mouse.person_in).clone();
+        if person.is_none_or(|person| person == context) {
+            let shown = self.mouse.bring_to_front(&self.bidi, context).await;
+            self.named(shown)?;
+            // A page that hangs keeps the front no longer than with the mouse.
+            if let Ok(done) = tokio::time::timeout(HANDLED_WITHIN, &mut typed).await {
+                return done.map(drop);
+            }
+        }
+        drop(turn);
+        typed.await.map(drop)
     }
 
     /// Moves the mouse to `at` and does `then` there. Firefox refuses points
