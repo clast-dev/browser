@@ -37,6 +37,8 @@ const ARMED_WITHIN: Duration = Duration::from_secs(2);
 /// later press. Firefox has the mouse wait for a busy frame anyway. A host gives
 /// a call 30 seconds, which leaves time to send a release.
 const MOUSE_ARMED_WITHIN: Duration = Duration::from_secs(20);
+/// How long the page that was in front gets to say that it is hidden.
+const FRONT_WITHIN: Duration = Duration::from_secs(1);
 /// How many documents of other origins an input is followed through.
 const MAX_FRAME_DEPTH: usize = 8;
 /// How far the pointer may move during a press that still counts as a click.
@@ -461,15 +463,16 @@ impl FirefoxContext {
             .map_err(|e| engine(format!("invalid page script result: {e}")))
     }
 
-    /// Brings the tab to the front, where Firefox gives a page the focus.
-    async fn front(&self, context: &str) -> Result<()> {
-        self.call(
-            "browsingContext.activate",
-            json!({ "context": context }),
-            CALL,
-        )
-        .await
-        .map(drop)
+    /// Brings the tab to the front, where Firefox gives a page the focus. It
+    /// is there at once, but Firefox answers only when the page that was in
+    /// front says that it is hidden, which a page that hangs never does.
+    pub(crate) async fn front(&self, context: &str) -> Result<()> {
+        let params = json!({ "context": context });
+        let activated = self.call("browsingContext.activate", params, FRONT_WITHIN);
+        match activated.await {
+            Ok(_) | Err(EngineError::Timeout(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn set_pressed(&self, context: &str, at: Option<[f64; 2]>) -> Option<[f64; 2]> {

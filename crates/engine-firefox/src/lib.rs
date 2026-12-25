@@ -144,6 +144,8 @@ struct Page {
     /// The browsing context whose page opened this tab, for a popup.
     opener: Option<String>,
     picking: Option<pick::Picking>,
+    /// The id of the pick whose overlay is being installed.
+    starting_pick: Option<u64>,
     /// How the tab's picks ended, each with its id, until
     /// [`FirefoxContext::pick_ends`].
     pick_ends: Vec<(u64, TabEventKind)>,
@@ -1100,7 +1102,12 @@ fn chord_actions(chord: &Chord) -> Vec<Value> {
 
 impl Context for FirefoxContext {
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
-        let params = json!({ "type": "tab", "userContext": self.user_context });
+        // One created in front waits for the page there now, which can hang.
+        let params = json!({
+            "type": "tab",
+            "userContext": self.user_context,
+            "background": true,
+        });
         let created = self
             .bidi
             .call("browsingContext.create", params, CALL)
@@ -1109,6 +1116,7 @@ impl Context for FirefoxContext {
             .as_str()
             .ok_or_else(|| engine("browsingContext.create gave no context"))?
             .to_owned();
+        self.front(&context).await?;
         lock(&self.tabs).0.insert(
             context.clone(),
             Page {
@@ -1137,13 +1145,24 @@ impl Context for FirefoxContext {
 
     async fn tab_info(&self, tab: &TabId) -> Result<TabInfo> {
         let context = self.context(tab)?;
-        let title = from_page_json(
-            &self
-                .evaluate(&context, "JSON.stringify(document.title)".into())
-                .await?,
-        )
-        .map_err(|e| engine(format!("invalid title: {e}")))?;
-        let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
+        let until = Instant::now() + CALL;
+        let (title, url, revision) = loop {
+            let before = self.page(&context, |p| p.revision)?;
+            let title = from_page_json(
+                &self
+                    .evaluate(&context, "JSON.stringify(document.title)".into())
+                    .await?,
+            )
+            .map_err(|e| engine(format!("invalid title: {e}")))?;
+            let (url, revision) = self.page(&context, |p| (p.url.clone(), p.revision))?;
+            // Otherwise it can be the title of the document before.
+            if revision == before {
+                break (title, url, revision);
+            }
+            if Instant::now() >= until {
+                return Err(EngineError::Timeout("the page keeps being replaced".into()));
+            }
+        };
         // This engine has no back or forward (no History capability), and a
         // page's own history API cannot see entries of other origins.
         Ok(TabInfo {
