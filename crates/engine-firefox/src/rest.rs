@@ -111,6 +111,11 @@ impl FirefoxContext {
     /// Puts the tabs no call has used for `idle` to rest; returns them. All at
     /// once, since Firefox takes a second for each.
     pub(crate) async fn rest_unused(&self, idle: Duration) -> Vec<TabId> {
+        // A popup gets its size, which would restore its window, at once; one
+        // that opens from here on is not unused yet.
+        if !lock(&self.tabs).3.is_empty() || self.mouse.popups.try_lock().is_err() {
+            return Vec::new();
+        }
         let opened = lock(&self.opened).0.clone();
         let rested = opened.into_iter().map(async |(tab, context)| {
             // A tab that closed meanwhile fails; the others go on.

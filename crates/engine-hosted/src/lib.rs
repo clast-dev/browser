@@ -598,6 +598,15 @@ impl State {
             .ok_or_else(|| EngineError::UnknownTab(id.0.clone()))
     }
 
+    /// Forgets a call that is not sent and that nobody waits for, who would
+    /// have forgotten it.
+    fn forget_unheard(&mut self, id: u64) {
+        let unheard = |p: &Pending| matches!(&p.waiter, Waiter::Caller(tx) if tx.is_closed());
+        if self.pending.get(&id).is_some_and(unheard) {
+            self.pending.remove(&id);
+        }
+    }
+
     /// Sends the call just queued as `id` without waiting for the tab's calls
     /// before it, also when a person takes the tab.
     fn send_at_once(&mut self, id: u64) -> &mut Pending {
@@ -1719,6 +1728,7 @@ async fn next_live(queue: &mut Queue, shared: &Shared, generation: u64) -> Optio
             if !call.claim.cancelled() && call.remaining().is_some() {
                 return Some(call);
             }
+            shared.lock().forget_unheard(call.id);
         }
         tokio::select! {
             id = queue.ids.recv() => queue.waiting.push_back(id?),

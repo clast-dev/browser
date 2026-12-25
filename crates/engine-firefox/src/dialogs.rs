@@ -95,7 +95,7 @@ impl FirefoxContext {
     /// Answers the dialog open in `tab`; returns once it is gone.
     pub(crate) async fn answer(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
         let none = || EngineError::NoDialog(tab.0.clone());
-        let context = self.in_use(tab)?;
+        let context = self.awake(tab).await?;
         let mut shown = self.shown(&context)?;
         let open = shown.borrow_and_update().clone().ok_or_else(none)?;
         let mut params = json!({ "context": open.context, "accept": accept });

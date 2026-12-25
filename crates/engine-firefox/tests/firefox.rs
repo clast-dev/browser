@@ -1435,6 +1435,27 @@ async fn an_unused_tab_rests_until_its_next_call() {
     assert_eq!(context.freeze_idle(Duration::ZERO).await.unwrap().len(), 2);
 }
 
+/// A page at rest that opens a dialog runs again once that is answered.
+#[tokio::test]
+async fn an_answered_dialog_wakes_its_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<script>document.onvisibilitychange = () => {\
+        if (document.hidden) alert('Hidden');\
+        document.title = document.visibilityState;\
+        }</script>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    let rested = context.freeze_idle(Duration::ZERO).await.unwrap();
+    assert_eq!(rested, std::slice::from_ref(&tab));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while context.dialog(&tab).await.unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "no dialog");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    title(&context, &tab, "visible").await;
+}
+
 /// A popup that asked for a small window keeps the size it was given, and a
 /// page that hangs goes to rest and wakes like another.
 #[tokio::test]
