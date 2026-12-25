@@ -13,7 +13,7 @@ use clast_browser_engine::{Result, TabId};
 use futures_util::future::join_all;
 use serde_json::json;
 
-use crate::{CALL, FirefoxContext, Page, Tabs, lock};
+use crate::{CALL, FirefoxContext, Page, Tabs, engine, lock};
 
 /// Whether calls use a tab, and whether its page is at rest.
 pub(crate) struct Use {
@@ -23,7 +23,7 @@ pub(crate) struct Use {
     last: Instant,
     /// Held while the page is put to rest or woken, so a call that wakes it
     /// never runs on a page that goes to rest after that.
-    state: Arc<tokio::sync::Mutex<State>>,
+    rest: Arc<tokio::sync::Mutex<Rest>>,
 }
 
 impl Default for Use {
@@ -31,9 +31,17 @@ impl Default for Use {
         Self {
             calls: 0,
             last: Instant::now(),
-            state: Arc::default(),
+            rest: Arc::default(),
         }
     }
+}
+
+#[derive(Default)]
+struct Rest {
+    state: State,
+    /// The tab's window, once it went to rest. Firefox does not name that of a
+    /// page that crashed.
+    window: String,
 }
 
 #[derive(Default, PartialEq)]
@@ -98,12 +106,12 @@ impl FirefoxContext {
     /// The browsing context behind `tab`, its page woken if it was at rest.
     pub(crate) async fn awake(&self, tab: &TabId) -> Result<InUse> {
         let context = self.in_use(tab)?;
-        let state = self.page(&context, |page| page.used.state.clone())?;
-        let mut state = state.lock().await;
-        if *state != State::Awake {
-            *state = State::Unsure;
-            self.set_window(&context, "normal").await?;
-            *state = State::Awake;
+        let rest = self.page(&context, |page| page.used.rest.clone())?;
+        let mut rest = rest.lock().await;
+        if rest.state != State::Awake {
+            rest.state = State::Unsure;
+            self.set_window(&rest.window, "normal").await?;
+            rest.state = State::Awake;
         }
         Ok(context)
     }
@@ -126,29 +134,34 @@ impl FirefoxContext {
     }
 
     async fn rest(&self, context: &str, idle: Duration) -> Result<bool> {
-        let state = self.page(context, |page| page.used.state.clone())?;
+        let rest = self.page(context, |page| page.used.rest.clone())?;
         // A call that wakes the page uses it.
-        let Ok(mut state) = state.try_lock() else {
+        let Ok(mut rest) = rest.try_lock() else {
             return Ok(false);
         };
-        if *state == State::Resting || !self.page(context, |page| page.unused(idle))? {
+        let unused = self.page(context, |page| page.unused(idle))?;
+        // A page that crashed runs nothing to stop.
+        if rest.state == State::Resting || !unused || self.bidi.crashed(context) {
             return Ok(false);
         }
-        *state = State::Unsure;
-        self.set_window(context, "minimized").await?;
-        *state = State::Resting;
+        if rest.window.is_empty() {
+            let params = json!({ "root": context, "maxDepth": 0 });
+            let tree = self.call("browsingContext.getTree", params, CALL).await?;
+            let window = tree["contexts"][0]["clientWindow"].as_str();
+            rest.window = window
+                .ok_or_else(|| engine("a tab without a window"))?
+                .into();
+        }
+        rest.state = State::Unsure;
+        self.set_window(&rest.window, "minimized").await?;
+        rest.state = State::Resting;
         Ok(true)
     }
 
-    /// Changes the state of the tab's window. Neither call asks the page,
-    /// which may hang.
-    async fn set_window(&self, context: &str, state: &str) -> Result<()> {
-        let params = json!({ "root": context, "maxDepth": 0 });
-        let tree = self.call("browsingContext.getTree", params, CALL).await?;
-        let window = &tree["contexts"][0]["clientWindow"];
+    /// Changes the state of `window` without asking its page, which may hang.
+    async fn set_window(&self, window: &str, state: &str) -> Result<()> {
         let params = json!({ "clientWindow": window, "state": state });
-        self.call("browser.setClientWindowState", params, CALL)
-            .await?;
-        Ok(())
+        let set = self.call("browser.setClientWindowState", params, CALL);
+        set.await.map(drop)
     }
 }

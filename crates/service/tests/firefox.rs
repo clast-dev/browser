@@ -861,6 +861,32 @@ async fn a_crashed_firefox_tab_says_so_until_it_loads_a_page() {
     }
 }
 
+/// #878: a page that crashes at rest says so to its next call, and the page the
+/// tab loads then runs.
+#[tokio::test]
+async fn a_page_that_crashed_at_rest_says_so_and_the_next_one_runs() {
+    let service = Service::with(&["--freeze-after", "1s"]).await;
+    let (mut ws, base) = (service.firefox_workspace().await, fixtures().await);
+    let url = format!("{base}/counter.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    crash_pages(&service);
+    let failed = tokio::time::timeout(Duration::from_secs(5), ws.snapshot(&tab));
+    let failed = failed.await.expect("it waits").unwrap_err();
+    assert_eq!(failed.code(), Some(ErrorCode::PageCrashed), "{failed}");
+    assert!(ws.tab_info(&tab).await.unwrap().crashed);
+
+    // Left alone again, now as a crashed page.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let page =
+        "data:text/html,<p id=p></p><script>p.textContent = document.visibilityState</script>";
+    // Firefox loads no `data:` page in place of a crashed one.
+    ws.navigate(&tab, &url).await.unwrap();
+    ws.navigate(&tab, page).await.unwrap();
+    let shown = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(shown.contains("visible"), "{shown}");
+}
+
 /// #877: Firefox answers in many ways in the moment before it tells of a crash.
 /// A call then names the crash, and one that loads a page loads it.
 #[tokio::test]
