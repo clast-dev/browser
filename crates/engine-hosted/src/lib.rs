@@ -214,6 +214,11 @@ impl OutgoingCall {
             })
     }
 
+    /// The call will not be written: its time ran out.
+    pub fn skip(self) {
+        self.shared.lock().forget_unheard(self.id);
+    }
+
     /// The writer starts writing the call: from here it counts as sent, and
     /// its caller can no longer take it back. `None` when the caller gave
     /// up first or a takeover stopped it; the call must not be written. Keep
@@ -1737,7 +1742,7 @@ async fn next_live(queue: &mut Queue, shared: &Shared, generation: u64) -> Optio
             if !call.claim.cancelled() && call.remaining().is_some() {
                 return Some(call);
             }
-            shared.lock().forget_unheard(call.id);
+            call.skip();
         }
         tokio::select! {
             id = queue.ids.recv() => queue.waiting.push_back(id?),
@@ -3743,6 +3748,12 @@ mod tests {
         ctx.wake(&tab).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(written(&mut host).await.is_none(), "sent too late");
+        // Nor one that the writer had taken by then.
+        ctx.keep_awake();
+        let late = host.next_call().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(late.remaining().is_none());
+        late.skip();
         ctx.keep_awake();
         let (_, op) = written(&mut host).await.unwrap();
         assert_eq!(op, wire::HostOp::Wake);

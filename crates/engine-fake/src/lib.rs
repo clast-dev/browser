@@ -957,8 +957,13 @@ impl Context for FakeContext {
     }
 
     /// Every tab counts as idle: answers all of them, so tests see which
-    /// workspaces the service asks to freeze.
+    /// workspaces the service asks to freeze. One whose URL contains
+    /// `stuckfreeze` never answers.
     async fn freeze_idle(&self, _idle: std::time::Duration) -> Result<Vec<TabId>> {
+        let stuck = |page: &Page| page.history[page.index].0.contains("stuckfreeze");
+        if (self.tabs.lock().unwrap_or_else(|e| e.into_inner()).1.iter()).any(|(_, p)| stuck(p)) {
+            std::future::pending::<()>().await;
+        }
         let tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
         Ok(tabs.1.iter().map(|(id, _)| TabId(id.clone())).collect())
     }

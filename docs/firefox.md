@@ -114,6 +114,10 @@ person's [watch and takeover](#a-person-at-the-tab) and
   its size. Unlike a frozen Chromium page it still runs: its workers, requests
   and sound go on. The next call that needs the page restores the window first,
   which takes about a quarter of a second. Neither step moves the focus.
+  A page at rest that opens a dialog stays hidden until that is answered. When a
+  session begins to keep its tabs awake (`docs/reference.md`), those at rest
+  wake within a quarter of the `--freeze-after` time. A time under a second is
+  too short to keep them awake reliably.
   Every window has the size of the headless screen without being maximized,
   since minimizing a maximized one would give its page another size.
 - A popup a page opens (`window.open`, a `_blank` link) is a tab of the
