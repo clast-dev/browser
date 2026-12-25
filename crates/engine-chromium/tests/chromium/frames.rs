@@ -497,6 +497,7 @@ struct Watched {
     element: clast_browser_engine::Area,
     stream: clast_browser_engine::FrameStream,
     viewport: [f64; 2],
+    scale: f64,
     /// Size in bytes of a frame of the page as it opened.
     still: usize,
 }
@@ -515,6 +516,7 @@ impl Watched {
             element,
             stream,
             viewport,
+            scale,
             still: 0,
         };
         watched.measure().await;
@@ -534,8 +536,10 @@ impl Watched {
         self.stream.changed().await.expect("the stream is open");
         let frame = self.stream.borrow_and_update().clone().expect("a frame");
         assert_eq!(frame.css_size, self.viewport);
-        let [width, height] = jpeg_size(&frame.jpeg);
-        assert_eq!(width / height, self.viewport[0] / self.viewport[1]);
+        // Chromium's own frames have a pixel per CSS pixel at any density.
+        let pixels = jpeg_size(&frame.jpeg);
+        let whole = [1.0, self.scale].map(|scale| self.viewport.map(|side| side * scale));
+        assert!(whole.contains(&pixels), "{pixels:?}");
         let size = frame.jpeg.len();
         assert!(size < self.still * 5, "{size} bytes show the element");
         size
@@ -555,6 +559,31 @@ impl Watched {
         let sign = async { while self.next().await < self.still * 3 / 2 {} };
         let sign = tokio::time::timeout(Duration::from_secs(10), sign).await;
         sign.expect("a frame shows the sign");
+    }
+
+    /// Waits for a frame with the sign that `signals` brings up, while one
+    /// screenshot of the element follows the other without a pause.
+    async fn signalled_during_shots(
+        &mut self,
+        context: &ChromiumContext,
+        signals: impl Future<Output = ()>,
+    ) {
+        let (tab, element) = (self.tab.clone(), self.element.clone());
+        let mut signals = Some(signals);
+        let shots = async {
+            for round in 0..200 {
+                let shot = context.screenshot(&tab, &element).await;
+                shot.unwrap_or_else(|error| panic!("{round}: {error}"));
+                if round == 3 {
+                    signals.take().expect("one round").await;
+                }
+            }
+        };
+        tokio::select! {
+            () = self.signalled() => {}
+            () = shots => panic!("the screenshots leave the stream no frame"),
+        }
+        self.last().await;
     }
 }
 
@@ -576,21 +605,10 @@ async fn a_watch_shows_no_part_that_moves_for_an_elements_screenshot() {
         let (shot, _) = tokio::join!(context.screenshot(&tab, &element), watched.last());
         shot.unwrap_or_else(|error| panic!("{round}: {error}"));
     }
-    // Also while one follows the other without a pause.
-    let shots = async {
-        for round in 0..200 {
-            let shot = context.screenshot(&tab, &element).await;
-            shot.unwrap_or_else(|error| panic!("{round}: {error}"));
-            if round == 3 {
-                run(&context, &tab, "signal(); 1").await;
-            }
-        }
+    let signals = async {
+        run(&context, &tab, "signal(); 1").await;
     };
-    tokio::select! {
-        () = watched.signalled() => {}
-        () = shots => panic!("the screenshots leave the stream no frame"),
-    }
-    watched.last().await;
+    watched.signalled_during_shots(&context, signals).await;
 }
 
 #[tokio::test]
@@ -613,14 +631,14 @@ async fn a_drag_goes_on_in_the_stream_during_an_elements_screenshot() {
         // Chromium's frames stand in, which have their own size.
         run(&context, &tab, "document.body.style.background = 'snow'; 1").await;
         watched.measure().await;
-        for _ in 0..5 {
-            let (shot, _) = tokio::join!(context.screenshot(&tab, &element), watched.last());
-            shot.unwrap();
-        }
+        let (shot, _) = tokio::join!(context.screenshot(&tab, &element), watched.last());
+        shot.unwrap();
         let at = [400.0, 450.0];
-        let moved = DriveInput::Move { at, pressed: true };
-        context.drive(&tab, &moved).await.unwrap();
-        watched.signalled().await;
+        let signals = async {
+            let moved = DriveInput::Move { at, pressed: true };
+            context.drive(&tab, &moved).await.unwrap();
+        };
+        watched.signalled_during_shots(&context, signals).await;
         let up = DriveInput::Up { at, count: 1 };
         context.drive(&tab, &up).await.unwrap();
     }
