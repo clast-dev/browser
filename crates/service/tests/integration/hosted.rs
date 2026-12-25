@@ -4467,6 +4467,70 @@ async fn a_takeover_waits_for_a_selection_in_flight() {
     assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
 }
 
+/// A takeover that waits for an agent's call lets no selection switch the
+/// window meanwhile, and keeps no other tab from the person.
+#[tokio::test]
+async fn a_selection_is_refused_while_a_takeover_waits() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let caps = ["open", "snapshot", "press", "select_tab"];
+    let (mut calls, sender) = Host::connect(&env.socket, &env.host_token(&token), "webkit", &caps)
+        .await
+        .unwrap();
+    let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    let replies = sender.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            if matches!(call.call, HostOp::Press { .. }) {
+                // Answered only when the test says so.
+                held_tx.send(call.id).unwrap();
+                continue;
+            }
+            replies
+                .reply(call.id, 1, Ok(HostResult::Done))
+                .await
+                .unwrap();
+        }
+    });
+    let mut agent = env.client(&token).await;
+    let a = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let b = agent.open_tab(Some("http://fixture.test/b")).await.unwrap();
+    let mut presser = env.client(&token).await;
+    let pressing = tokio::spawn({
+        let a = a.clone();
+        async move { presser.press(&a, None, "Enter").await }
+    });
+    let id = within("the press to reach the host", held_rx.recv())
+        .await
+        .unwrap();
+    let mut shell = env.client(&env.host_token(&token)).await;
+    let takeover = tokio::spawn({
+        let a = a.clone();
+        async move {
+            let result = shell.browser().take_over(&a).await;
+            (shell, result)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!takeover.is_finished(), "the takeover waits for the press");
+    let err = agent.select_tab(&b).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Busy), "{err}");
+    let mut other = env.client(&env.host_token(&token)).await;
+    within("the other tab", other.browser().take_over(&b))
+        .await
+        .unwrap();
+    other.browser().hand_back(&b).await.unwrap();
+
+    sender.reply(id, 1, Ok(HostResult::Done)).await.unwrap();
+    pressing.await.unwrap().unwrap();
+    let (mut shell, taken) = takeover.await.unwrap();
+    taken.unwrap();
+    let err = agent.select_tab(&b).await.unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::UnderHumanControl), "{err}");
+    shell.browser().hand_back(&a).await.unwrap();
+    agent.select_tab(&b).await.unwrap();
+}
+
 /// A host that does not show tabs answers `unsupported` without a call,
 /// and its sleeping views still wake for input.
 #[tokio::test]

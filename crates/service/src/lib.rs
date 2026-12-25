@@ -755,11 +755,14 @@ struct WorkspaceEntry<C> {
     /// Tabs where a connection holds keys down.
     holds: holds::Holds,
     /// Held by a `select_tab` from its lease and picker checks until the
-    /// host answers, and taken by a takeover or pick start as the lease or
-    /// picker begins: no selection switches the window after the person took
-    /// control. Taken after a tab's gate, whose wait for a page that hangs
-    /// would otherwise keep the session's other tabs from the person.
+    /// host answers.
     selecting: Arc<tokio::sync::Mutex<()>>,
+    /// Shared by the takeovers and pick starts under way, from before the
+    /// lease or picker begins: one that waits for a page that hangs keeps no
+    /// other tab from the person. A `select_tab` needs it alone and never
+    /// waits for it, so no selection switches the window after the person
+    /// took control.
+    taking_over: Arc<tokio::sync::RwLock<()>>,
     /// Set for a workspace whose tabs live in a host app (#676): it has no
     /// context in the browser, and its tabs outlive any one host.
     hosted: Option<Arc<HostedContext>>,
@@ -5449,6 +5452,10 @@ impl Service {
                 // person's lease or picker on any tab keeps the window as
                 // the person left it. Held until the host answers.
                 let selecting = entry.selecting.clone().lock_owned().await;
+                let Ok(taking_over) = entry.taking_over.clone().try_write_owned() else {
+                    let taken = "a person is taking a tab of this workspace; try again";
+                    return Err(err(ErrorCode::Busy, taken).into());
+                };
                 let open: HashSet<String> = ws
                     .list_tabs()
                     .await
@@ -5463,7 +5470,7 @@ impl Service {
                 let ws = ws.clone();
                 let selected = tokio::spawn(clast_browser_engine::reporting_reload(async move {
                     let selected = ws.select_tab(&TabId(tab)).await;
-                    drop(selecting);
+                    drop((selecting, taking_over));
                     selected
                 }));
                 let (selected, reload) = selected.await.map_err(|e| ErrorBody {
@@ -5659,7 +5666,9 @@ impl Service {
                 // claims between them. A requester that goes away mid-start
                 // leaves the tab armed in its name; its disconnect cancels
                 // the pick ([`Service::release_pickers`]), whatever the
-                // engine's start then did.
+                // engine's start then did. A selection in flight finishes
+                // first; none starts until the picker is armed.
+                let _taking_over = entry.taking_over.read().await;
                 // A drag stops after its event in flight, unless a start
                 // that is refused below would be what stopped it: a second
                 // pick, or one a takeover that finished meanwhile refuses.
@@ -5682,11 +5691,7 @@ impl Service {
                     .map_err(fail)?;
                 let live = Some((ws, TabId(tab.clone())));
                 release_locked(entry, live, &client, holds::Only::Any).await;
-                // A selection in flight finishes first; none starts once the
-                // picker is armed.
-                let selecting = entry.selecting.lock().await;
                 let armed = entry.events.pickers.arm(conn, &client);
-                drop(selecting);
                 // Armed before it starts: a pick that ends at once sends
                 // its end event, which disarms, before this call returns.
                 if let Err(e) = ws.pick_start(&TabId(tab)).await {
@@ -6309,7 +6314,22 @@ impl Service {
                     taking: Arc::downgrade(&taking),
                 })));
             }
-            if let Err(e) = take_tab(entry, ws, epoch, conn, tab.clone(), access).await {
+            let mut drives = self.drive.subscribe();
+            let replaced = async {
+                let other =
+                    |now: &Option<Arc<Drive>>| now.as_ref().is_none_or(|now| now.driven != driven);
+                let _ = drives.wait_for(other).await;
+            };
+            // The take can wait long for an agent's call. A person who went
+            // on to another tab meanwhile does not expect this input any more.
+            let taken = tokio::select! {
+                biased;
+                taken = take_tab(entry, ws, epoch, conn, tab.clone(), access) => taken,
+                () = replaced => {
+                    Err(err(ErrorCode::Interrupted, "another tab was taken before this one").into())
+                }
+            };
+            if let Err(e) = taken {
                 self.forget_drive(&driven);
                 return Err(e);
             }
@@ -6531,7 +6551,8 @@ impl Service {
                 return;
             }
             let (driven, tab) = (&earlier.driven, &earlier.tab);
-            if service.end_drive(driven, tab, false).await.is_err() {
+            let disconnected = !lock(&service.peers).contains_key(&driven.conn);
+            if (service.end_drive(driven, tab, disconnected).await).is_err() {
                 // Nobody is left to try again, as after a disconnect.
                 let _ = service.end_drive(driven, tab, true).await;
             }
@@ -6684,18 +6705,13 @@ impl Service {
         if tabs.is_empty() {
             return;
         }
-        let (context, epoch) = {
-            let binding = entry.binding.lock().await;
-            (binding.context.clone(), binding.epoch)
-        };
         let Some(service) = self.me.upgrade() else {
             return;
         };
         // All at once: one tab busy with a long call must not keep the
         // others taken.
         let handed = tabs.into_iter().map(|client| {
-            let (entry, context) = (entry.clone(), context.clone());
-            let service = service.clone();
+            let (entry, service) = (entry.clone(), service.clone());
             tokio::spawn(async move {
                 // After the hand back of a drive that another replaced, which
                 // can still be cleaning up.
@@ -6705,10 +6721,8 @@ impl Service {
                     return;
                 }
                 // A tab of an earlier browser has no refs left to forget.
-                let live = context
-                    .as_ref()
-                    .zip(engine_tab(&client, epoch))
-                    .map(|((_, ws), id)| (ws, TabId(id)));
+                let live = live_tab(&entry, &client).await;
+                let live = live.as_ref().map(|(ws, id)| (ws, id.clone()));
                 if let Some((ws, id)) = &live {
                     let driven = Driven {
                         session: entry.id.clone(),
@@ -7491,6 +7505,7 @@ impl Service {
             leases: lease::Leases::default(),
             holds: holds::Holds::default(),
             selecting: Arc::default(),
+            taking_over: Arc::default(),
             hosted: None,
             host_process: std::sync::Mutex::new(None),
             host_lost: AtomicBool::new(false),
@@ -9677,6 +9692,9 @@ async fn take_tab<C: Context>(
     // The person's lease starts after the agent's keys are up, and no key
     // press claims before it: the gate is held from the release to the
     // lease.
+    // A selection in flight finishes first; none starts until the lease is
+    // in place.
+    let _taking_over = entry.taking_over.read().await;
     // A drag stops after its event in flight instead of holding the gate
     // for the rest of its path. A lease holder's own drag runs on: retaking
     // is a no-op, another's is refused.
@@ -9715,9 +9733,6 @@ async fn take_tab<C: Context>(
     let taken = Event::TakenOver {
         tab: client.clone(),
     };
-    // A selection in flight finishes first; none starts once the lease is in
-    // place.
-    let selecting = entry.selecting.lock().await;
     entry.leases.take(conn, &client, || {
         if let Access::App(grant) = access {
             entry
@@ -9727,7 +9742,6 @@ async fn take_tab<C: Context>(
         }
         entry.events.send(taken);
     })?;
-    drop(selecting);
     // Held from here on, so no freeze pass freezes it again.
     let _ = ws.wake(&raw).await;
     let events = &entry.events;

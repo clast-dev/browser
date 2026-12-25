@@ -1820,7 +1820,9 @@ the person holds any tab of the workspace, and with `picker_active` while a
 picker is armed in one: it does not know which tab the shell shows, so it
 leaves the window alone while the person is busy with any. A takeover or
 pick that starts while a selection waits for the shell waits for it, so no
-selection switches tabs after the person took control. If the shell
+selection switches tabs after the person took control. A selection that
+arrives while a takeover or pick still waits for an agent's call answers
+`busy`. If the shell
 does not mount the tab within 5 seconds the call answers
 `view_not_mounted`. A host declares `select_tab`; Chromium and hosts that
 don't answer `unsupported`, and those hosts' sleeping tabs still wake for
@@ -3053,7 +3055,8 @@ fling does not lag behind the hand.
 One tab on the machine is driven at a time: a drive of another tab, from
 any connection or session, hands the earlier one back first. An earlier tab
 whose page hangs does not hold up the new one: its agents get it back once the
-person's last input to it is over. While driven,
+person's last input to it is over. An earlier drive that still waits for an
+agent's call to take its tab ends with `interrupted`. While driven,
 a watch of the tab sends Chromium's frame stream at `view.drive_fps`; after
 the hand-back it returns to `view.watch_fps`. Firefox has no such stream: its
 tab is captured at `view.drive_fps` while it changes, and up to twelve times

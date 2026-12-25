@@ -247,8 +247,11 @@ async fn hanging_up_leaves_a_button_down_in_no_tab_an_agent_gets() {
     );
 
     awake(&env);
-    let back = lease_event(&mut events).await;
-    assert!(matches!(&back, Event::HandedBack { tab, .. } if *tab == env.tab.0));
+    let back = Event::HandedBack {
+        tab: env.tab.0.clone(),
+        disconnected: true,
+    };
+    assert_eq!(lease_event(&mut events).await, back);
     assert_eq!(env.lines("drive_up"), ["drive_up t1 -1,-1 0"]);
 }
 
@@ -282,7 +285,8 @@ async fn an_app_is_refused_while_another_waits_for_the_agent_to_take_its_tab() {
     assert_eq!(env.lines("drive_"), ["drive_click t1 1,2 1"]);
 }
 
-/// The take of the first tab still waits for the agent's call in its page.
+/// The take of the first tab still waits for the agent's call in its page:
+/// the person went on, so it ends without a click that lands much later.
 #[tokio::test]
 async fn an_agents_call_that_hangs_keeps_no_other_tab_from_the_person() {
     let env = start().await;
@@ -293,20 +297,18 @@ async fn an_agents_call_that_hangs_keeps_no_other_tab_from_the_person() {
     agent.navigate(&env.tab, stall).await.unwrap();
     let person = connect(&env).await;
     let mut pressing = pin!(presser.key_down(&env.tab, "a"));
-    let mut taking = pin!(drive(&person, &env, &env.tab, click(1.0, 2.0)));
+    let mut taking = pin!(person.request(drive_op(&env, &env.tab, click(1.0, 2.0))));
     still_waits(&mut pressing).await;
     still_waits(&mut taking).await;
     take_at_once(&person, &env, &other).await;
     assert_eq!(lease_event(&mut events).await, taken(&other));
+    let ended = taking.await.unwrap().result.unwrap_err();
+    assert_eq!(ended.code(), Some(ErrorCode::Interrupted));
 
-    agent
-        .navigate(&env.tab, "http://fixture.test/a")
-        .await
-        .unwrap();
-    let (pressed, ()) = tokio::join!(pressing, taking);
-    pressed.unwrap();
-    for event in [taken(&env.tab), handed_back(&env.tab)] {
-        assert_eq!(lease_event(&mut events).await, event);
-    }
+    let next = "http://fixture.test/a";
+    agent.navigate(&env.tab, next).await.unwrap();
+    pressing.await.unwrap();
     assert!(drives(&env, &person, &other).await);
+    let clicked = format!("drive_click {} 3,4 1", other.0);
+    assert_eq!(env.lines("drive_"), [clicked]);
 }
