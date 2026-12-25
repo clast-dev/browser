@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
-use crate::{Object, Shared, Tab, Undo, str_field};
+use crate::{Clipping, Object, Shared, Tab, Undo, str_field};
 
 /// Run on an element in the isolated world, with whether to `reveal` it, and
 /// then what [`Shared::closed_slots`] found: its border box in the document's
@@ -188,6 +188,7 @@ struct Measured {
 pub(crate) struct Capturing {
     /// Dropped first, being declared first.
     pub(crate) put_back: Option<Undo>,
+    pub(crate) clipping: Option<Clipping>,
     _lock: OwnedMutexGuard<()>,
 }
 
@@ -195,6 +196,7 @@ impl From<OwnedMutexGuard<()>> for Capturing {
     fn from(lock: OwnedMutexGuard<()>) -> Self {
         Self {
             put_back: None,
+            clipping: None,
             _lock: lock,
         }
     }

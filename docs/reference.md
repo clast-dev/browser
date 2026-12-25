@@ -528,7 +528,9 @@ pixels and the tab's `url`), at most `view.watch_fps` (5) a second and only
 when the page or its address changed since the last frame, so a still page
 sends nothing. While the
 person drives the tab ([Takeover](#takeover)), frames are Chromium's frame
-stream instead: JPEGs, at most `view.drive_fps` (60) a second. During element
+stream instead: JPEGs, at most `view.drive_fps` (60) a second. They pause
+while an agent takes a screenshot of an element or of the full page, since
+Chromium would show the part of the page that moves for it. During element
 recording, the watch uses full viewport PNGs at `view.watch_fps` so a crop
 cannot replace the page you control. While you drag, recording pauses and
 the live JPEG stream shows the page responding until you release the button.
