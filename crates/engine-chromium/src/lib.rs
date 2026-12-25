@@ -3647,24 +3647,28 @@ impl Shared {
     async fn aim<'a>(&self, tab: &'a Tab) -> Option<MutexGuard<'a, ()>> {
         let free = self.unless_dialog(tab, async { Ok(tab.capture.lock().await) });
         let free = free.await.ok()?;
-        // Chromium answers before the page is drawn as it was.
-        if tab.captured.swap(false, Ordering::Relaxed) {
-            self.next_frame(tab).await;
+        // Chromium answers before the page is drawn as it was, and a dialog
+        // cuts the wait for the answer short.
+        if tab.captured.load(Ordering::Relaxed) {
+            let mut clips = tab.clips.subscribe();
+            let restored = async {
+                let _ = clips.wait_for(|clips| clips.open == 0).await;
+                self.until_frame(tab, "requestAnimationFrame(done)").await
+            };
+            // Else the next input waits again.
+            if let Ok(Ok(_)) = tokio::time::timeout(FRAME_WAIT, restored).await {
+                tab.captured.store(false, Ordering::Relaxed);
+            }
         }
         Some(free)
-    }
-
-    /// Waits for the page's next frame. One that hangs is not waited for.
-    async fn next_frame(&self, tab: &Tab) {
-        let frame = self.until_frame(tab, "requestAnimationFrame(done)");
-        let _ = tokio::time::timeout(FRAME_WAIT, frame).await;
     }
 
     /// Lets the page hear of a wheel before the next screenshot at another
     /// density: Chromium answers one earlier.
     async fn wheel_lands(&self, tab: &Tab) {
         if tab.is_scaled() {
-            self.next_frame(tab).await;
+            let frame = self.until_frame(tab, "requestAnimationFrame(done)");
+            let _ = tokio::time::timeout(FRAME_WAIT, frame).await;
         }
     }
 
@@ -5763,9 +5767,13 @@ impl ChromiumContext {
             DriveInput::Click { .. }
             | DriveInput::RightClick { .. }
             | DriveInput::Wheel(..)
-            | DriveInput::Down { .. }
-            | DriveInput::Move { .. }
-            | DriveInput::Up { .. } => self.aim(&tab).await,
+            | DriveInput::Down { .. } => self.aim(&tab).await,
+            // A hand back sends these to let go of the button. A screenshot
+            // that takes long must not keep the tab from the agent.
+            DriveInput::Move { .. } | DriveInput::Up { .. } => {
+                let aimed = tokio::time::timeout(RELEASE_WAIT, self.aim(&tab));
+                aimed.await.ok().flatten()
+            }
             _ => None,
         };
         let mouse = "Input.dispatchMouseEvent";
@@ -8621,8 +8629,12 @@ const CLIP_TURN: Duration = Duration::from_millis(500);
 /// nothing can tell.
 const PRESSED_CLIP_WAIT: Duration = Duration::from_millis(100);
 
-/// Longest input waits for the page's next frame ([`Shared::next_frame`]).
-const FRAME_WAIT: Duration = Duration::from_millis(250);
+/// Longest input to a point waits for a frame of a page that hangs. Longer
+/// than [`Shared::until_frame`] gives one that paints nothing.
+const FRAME_WAIT: Duration = Duration::from_millis(400);
+
+/// Longest a release or a move waits for a screenshot.
+const RELEASE_WAIT: Duration = Duration::from_millis(500);
 
 /// Longest the stream drops frames of another size after an override
 /// ended ([`stream_frames`]).
@@ -12117,6 +12129,55 @@ mod tests {
             matches!(click, Err(EngineError::StaleBeforeInput(_))),
             "{click:?}"
         );
+    }
+
+    /// A screenshot can take until Chromium's deadline, also once its caller
+    /// has gone. A hand back lets go of the button and goes on.
+    #[tokio::test]
+    async fn a_release_does_not_wait_out_a_long_screenshot() {
+        let (_chromium, context) = capped_context(1).await;
+        let page = "data:text/html,<script>onmouseup = () => document.title = 'up'</script>";
+        let a = context.open_tab(Some(page)).await.unwrap();
+        let at = [300.0, 300.0];
+        let down = DriveInput::Down { at, count: 1 };
+        context.drive(&a, &down).await.unwrap();
+        let tab = context.tab(&a).await.unwrap();
+        let _shot = tab.capture.lock().await;
+        let began = Instant::now();
+        for input in [
+            DriveInput::Move { at, pressed: true },
+            DriveInput::Up { at, count: 1 },
+        ] {
+            context.drive(&a, &input).await.unwrap();
+        }
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!(context.tab_info(&a).await.unwrap().title, "up");
+    }
+
+    /// Input that ends before the page is drawn as it was leaves the wait to
+    /// the next one.
+    #[tokio::test]
+    async fn an_input_cut_off_after_a_screenshot_leaves_the_wait_to_the_next() {
+        let (_chromium, context) = capped_context(1).await;
+        let a = context
+            .open_tab(Some("data:text/html,<p>page"))
+            .await
+            .unwrap();
+        context.screenshot(&a, &Area::Viewport).await.unwrap();
+        let tab = context.tab(&a).await.unwrap();
+        assert!(tab.captured.load(Ordering::Relaxed));
+        // The page is still as it was drawn for a clip.
+        tab.clips.send_modify(|clips| clips.open += 1);
+        let click = DriveInput::Click {
+            at: [300.0, 300.0],
+            count: 1,
+        };
+        let cut = tokio::time::timeout(Duration::from_millis(100), context.drive(&a, &click));
+        assert!(cut.await.is_err());
+        assert!(tab.captured.load(Ordering::Relaxed));
+        tab.clips.send_modify(|clips| clips.open -= 1);
+        context.drive(&a, &click).await.unwrap();
+        assert!(!tab.captured.load(Ordering::Relaxed));
     }
 
     /// A call that waits for its turn while the tab closes fails like any

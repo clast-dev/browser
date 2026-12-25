@@ -196,16 +196,25 @@ async fn watched_places() -> (
     (chromium, context, tab, stream)
 }
 
-/// What `script` returns once the page has handled its input.
-async fn told(context: &ChromiumContext, tab: &TabId, script: &str) -> serde_json::Value {
-    let within = std::time::Duration::from_secs(5);
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+/// Waits until `script` returns `want`: the page can handle its last input
+/// after the answer.
+async fn until_told(context: &ChromiumContext, tab: &TabId, script: &str, want: serde_json::Value) {
+    use std::time::{Duration, Instant};
     let script = format!("JSON.stringify({script})");
-    match context.run_page_script(tab, &script, within).await.unwrap() {
-        (_, PageScriptValue::Returned(told)) => {
-            serde_json::from_str(told.as_str().unwrap()).unwrap()
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ran = context.run_page_script(tab, &script, Duration::from_secs(5));
+        let told: serde_json::Value = match ran.await.unwrap() {
+            (_, PageScriptValue::Returned(told)) => {
+                serde_json::from_str(told.as_str().unwrap()).unwrap()
+            }
+            other => panic!("{other:?}"),
+        };
+        if told == want {
+            return;
         }
-        other => panic!("{other:?}"),
+        assert!(Instant::now() < deadline, "{told}\nnot {want}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -231,7 +240,7 @@ async fn a_click_during_a_watch_at_density_2_lands_where_it_was_sent() {
     let clicks =
         "Object.fromEntries(Object.entries(seen).filter(([at]) => at.startsWith('click')))";
     let want = serde_json::json!({ "click 600,130": 250, "click 520,310": 50 });
-    assert_eq!(told(&context, &tab, clicks).await, want);
+    until_told(&context, &tab, clicks, want).await;
 }
 
 /// The same for an agent's click and the person's other input.
@@ -265,9 +274,9 @@ async fn other_input_during_a_watch_at_density_2_lands_where_it_was_sent() {
     });
     // Chromium's own, before the first one of a pointer.
     let seen = "(delete seen['mousemove 0,0'], seen)";
-    assert_eq!(told(&context, &tab, seen).await, want);
-    let scrolled = told(&context, &tab, "[left.scrollTop, right.scrollTop]").await;
-    assert_eq!(scrolled, serde_json::json!([0, 600]));
+    until_told(&context, &tab, seen, want).await;
+    let scrolled = "[left.scrollTop, right.scrollTop]";
+    until_told(&context, &tab, scrolled, serde_json::json!([0, 600])).await;
 }
 
 /// What a hand back releases the button with: at a point outside the
