@@ -185,10 +185,10 @@ fn the_glass_is_drawn_over_a_transparent_surface() {
 
 /// The program's only renderer until it is dropped.
 ///
-/// Vulkan's loader up to at least 1.4.309 (Debian 13) crashes when a device is
-/// created or destroyed while another thread uses one, of any instance: it
-/// reads its list of devices under another lock than it changes it
-/// (KhronosGroup/Vulkan-Loader#2018, #830 here).
+/// Vulkan's loader without KhronosGroup/Vulkan-Loader#1866, such as Debian
+/// 13's 1.4.309, crashes when a device is created or destroyed while another
+/// thread uses one, of any instance: it reads its list of devices under
+/// another lock than it changes it (#830).
 struct Alone {
     // Dropped first, still under the lock.
     renderer: Renderer,

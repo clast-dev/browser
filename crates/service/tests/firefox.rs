@@ -15,8 +15,8 @@ use clast_browser_sdk::{
     BrowserMode, Client, CloseReason, DriveInput, Error, ErrorCode, Event, Gesture, Origin, Unit,
     Watch, WorkspaceEngine, WorkspaceOptions,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, Semaphore, SemaphorePermit};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, watch};
 
 mod viewport;
 
@@ -502,7 +502,7 @@ async fn a_person_picks_an_element_in_firefox_for_a_note() {
 /// A page that works until the test lets it hang.
 struct HangsWhenTold {
     url: String,
-    told: Arc<Notify>,
+    told: watch::Sender<bool>,
     hangs: Arc<Notify>,
 }
 
@@ -511,21 +511,20 @@ impl HangsWhenTold {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let page = Self {
             url: format!("http://{}/", listener.local_addr().unwrap()),
-            told: Arc::default(),
+            told: watch::Sender::new(false),
             hangs: Arc::default(),
         };
-        let (told, hangs) = (page.told.clone(), page.hangs.clone());
+        let (told, hangs) = (page.told.subscribe(), page.hangs.clone());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let (told, hangs) = (told.clone(), hangs.clone());
+                let (mut told, hangs) = (told.clone(), hangs.clone());
                 tokio::spawn(async move {
-                    let mut request = [0; 4096];
-                    let n = stream.read(&mut request).await.unwrap_or(0);
-                    let request = String::from_utf8_lossy(&request[..n]);
+                    let mut request = String::new();
+                    let _ = BufReader::new(&mut stream).read_line(&mut request).await;
                     let mut body = "";
                     match request.split_whitespace().nth(1) {
                         Some("/") => body = include_str!("hang-when-told.html"),
-                        Some("/told") => told.notified().await,
+                        Some("/told") => drop(told.wait_for(|told| *told).await),
                         Some("/hangs") => hangs.notify_one(),
                         _ => {}
                     }
@@ -542,7 +541,7 @@ impl HangsWhenTold {
 
     /// Returns once the page hangs, however slow the machine is.
     async fn hang(&self) {
-        self.told.notify_one();
+        self.told.send_replace(true);
         tokio::time::timeout(Duration::from_secs(30), self.hangs.notified())
             .await
             .expect("the page says that it hangs");
