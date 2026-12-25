@@ -1635,7 +1635,9 @@ when staging or a commit fails, so a failed call never holds the room.
 A workspace also stages at most 64 uploads at once, empty ones included.
 The SDK checks the count (at most 32 per commit) and the total size before
 it reads or sends anything, and reads only regular files, never past
-50 MB. On Chromium and hosted WebKit the bytes go to an isolated world of
+50 MB. A file it cannot upload fails with the file's path and the reason
+(`Error::File` in the SDK, `file: …` from MCP), and nothing is sent.
+On Chromium and hosted WebKit the bytes go to an isolated world of
 the page in 1 MiB chunks and the files are built there at the commit, so nothing is
 written to disk and each file keeps the client's name and type; the page
 process briefly holds about twice the files' size. The page gets synthetic

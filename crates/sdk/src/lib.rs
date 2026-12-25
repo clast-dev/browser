@@ -44,7 +44,7 @@
 //! split). An app that shows a workspace's tabs itself serves them through
 //! [`host`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[cfg(feature = "anchors")]
@@ -239,6 +239,14 @@ pub fn working_project() -> Option<String> {
 pub enum Error {
     #[error("socket: {0}")]
     Io(#[from] std::io::Error),
+    /// This process cannot upload a local file: it is missing, unreadable,
+    /// not a regular file or too large. Nothing was sent, and the connection
+    /// still works.
+    #[error("{}: {source}", .path.display())]
+    File {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("protocol: {0}")]
     Protocol(String),
     /// The service refused the connection (bad token, version).
@@ -317,24 +325,24 @@ impl UploadSource {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| Error::Protocol(format!("{} has no file name", path.display())))?
+            .ok_or_else(|| refused_file(path, "no file name"))?
             .to_owned();
-        let not_regular = || Error::Protocol(format!("{} is not a regular file", path.display()));
+        let unreadable = |e| file_error(path, e);
         let mut open = tokio::fs::OpenOptions::new();
         open.read(true);
         // A FIFO with no writer would block the open; regular files ignore
         // the flag.
         #[cfg(unix)]
         open.custom_flags(libc::O_NONBLOCK);
-        let file = open.open(path).await?;
-        if !file.metadata().await?.is_file() {
-            return Err(not_regular());
+        let file = open.open(path).await.map_err(unreadable)?;
+        if !file.metadata().await.map_err(unreadable)?.is_file() {
+            return Err(refused_file(path, NOT_REGULAR));
         }
         let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes).await?;
+        let mut file = file.take(limit + 1);
+        file.read_to_end(&mut bytes).await.map_err(unreadable)?;
         if bytes.len() as u64 > limit {
-            let e = format!("{} has more than {limit} bytes", path.display());
-            return Err(Error::Protocol(e));
+            return Err(refused_file(path, &format!("more than {limit} bytes")));
         }
         Ok(Self {
             mime: mime_of(&name).to_owned(),
@@ -342,6 +350,18 @@ impl UploadSource {
             name,
         })
     }
+}
+
+const NOT_REGULAR: &str = "not a regular file";
+
+fn file_error(path: &Path, source: std::io::Error) -> Error {
+    let path = path.to_owned();
+    Error::File { path, source }
+}
+
+/// A file that can be read and still not be uploaded.
+fn refused_file(path: &Path, why: &str) -> Error {
+    file_error(path, std::io::Error::other(why))
 }
 
 /// Refuses an upload the service could not stage, before anything is sent
@@ -1444,16 +1464,19 @@ impl Client {
     /// sizes are checked before any file is read whole.
     pub async fn upload_paths(&mut self, tab: &Tab, r: &str, paths: &[&Path]) -> Result<()> {
         let action = self.action.take();
+        // A refused file ends the call before a request clears what the last
+        // reply said, maybe of another tab.
+        (self.notice, self.identity, self.close_reason) = (None, None, None);
         let mut total = 0;
         for path in paths {
-            let meta = tokio::fs::metadata(path).await?;
+            let meta = tokio::fs::metadata(path).await;
+            let meta = meta.map_err(|e| file_error(path, e))?;
             if !meta.is_file() {
-                let e = format!("{} is not a regular file", path.display());
-                return Err(Error::Protocol(e));
+                return Err(refused_file(path, NOT_REGULAR));
             }
             if meta.len() > MAX_UPLOAD_BYTES {
-                let e = format!("{} has more than {MAX_UPLOAD_BYTES} bytes", path.display());
-                return Err(Error::Protocol(e));
+                let why = format!("more than {MAX_UPLOAD_BYTES} bytes");
+                return Err(refused_file(path, &why));
             }
             total += meta.len();
         }
