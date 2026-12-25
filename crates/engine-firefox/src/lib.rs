@@ -1109,6 +1109,51 @@ impl FirefoxContext {
         }
     }
 
+    async fn capture(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
+        let context = self.context(tab)?;
+        let revision = self.page(&context, |p| p.revision)?;
+        let mut params = json!({ "context": context, "origin": "viewport" });
+        match area {
+            Area::Viewport => {}
+            Area::FullPage => params["origin"] = json!("document"),
+            Area::Recording(_) => return Err(engine("Firefox has no element recording stream")),
+            Area::Element(r) => {
+                let (number, issued) = self.number(&context, r)?;
+                let measure = format!("({ELEMENT_BOX})({number})");
+                let found = from_page_json(&self.evaluate(&context, measure).await?)
+                    .map_err(|e| engine(format!("invalid element box: {e}")))?;
+                let [x, y, width, height] = match found {
+                    BoxResult::Ok { rect } => rect,
+                    BoxResult::Stale => return Err(self.stale(&context, r, issued).await),
+                    BoxResult::Hidden => {
+                        return Err(EngineError::NotInteractable(
+                            r.clone(),
+                            "element has no visible box".into(),
+                        ));
+                    }
+                };
+                params["origin"] = json!("document");
+                params["clip"] =
+                    json!({ "type": "box", "x": x, "y": y, "width": width, "height": height });
+            }
+        }
+        let shot = self
+            .call("browsingContext.captureScreenshot", params, CALL)
+            .await?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(shot["data"].as_str().unwrap_or_default())
+            .map_err(|e| engine(format!("invalid screenshot data: {e}")))?;
+        if self.page(&context, |p| p.revision)? != revision {
+            return Err(engine("page changed during screenshot; retry"));
+        }
+        Ok(Screenshot {
+            png,
+            revision,
+            element: None,
+            geometry: None,
+        })
+    }
+
     /// Whether a script ran in the blank page Firefox shows in the moment before
     /// it tells of a crash.
     async fn went_blank(&self, context: &str) -> bool {
@@ -1568,48 +1613,14 @@ impl Context for FirefoxContext {
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
-        let context = self.context(tab)?;
-        let revision = self.page(&context, |p| p.revision)?;
-        let mut params = json!({ "context": context, "origin": "viewport" });
-        match area {
-            Area::Viewport => {}
-            Area::FullPage => params["origin"] = json!("document"),
-            Area::Recording(_) => return Err(engine("Firefox has no element recording stream")),
-            Area::Element(r) => {
-                let (number, issued) = self.number(&context, r)?;
-                let measure = format!("({ELEMENT_BOX})({number})");
-                let found = from_page_json(&self.evaluate(&context, measure).await?)
-                    .map_err(|e| engine(format!("invalid element box: {e}")))?;
-                let [x, y, width, height] = match found {
-                    BoxResult::Ok { rect } => rect,
-                    BoxResult::Stale => return Err(self.stale(&context, r, issued).await),
-                    BoxResult::Hidden => {
-                        return Err(EngineError::NotInteractable(
-                            r.clone(),
-                            "element has no visible box".into(),
-                        ));
-                    }
-                };
-                params["origin"] = json!("document");
-                params["clip"] =
-                    json!({ "type": "box", "x": x, "y": y, "width": width, "height": height });
+        match self.capture(tab, area).await {
+            // Firefox gives a capture up when a frame's process ends under it.
+            // Had the page's own ended, this would be `PageCrashed`.
+            Err(EngineError::Engine(m)) if m.contains("Unable to capture screenshot") => {
+                self.capture(tab, area).await
             }
+            shot => shot,
         }
-        let shot = self
-            .call("browsingContext.captureScreenshot", params, CALL)
-            .await?;
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(shot["data"].as_str().unwrap_or_default())
-            .map_err(|e| engine(format!("invalid screenshot data: {e}")))?;
-        if self.page(&context, |p| p.revision)? != revision {
-            return Err(engine("page changed during screenshot; retry"));
-        }
-        Ok(Screenshot {
-            png,
-            revision,
-            element: None,
-            geometry: None,
-        })
     }
 
     async fn console(&self, tab: &TabId) -> Result<Recorded<ConsoleMessage>> {
