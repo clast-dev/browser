@@ -86,7 +86,7 @@ pub(super) fn start(
                 () = browser.pages_changed() => if browser.exited() {
                     None
                 } else {
-                    let closed = sync(browser, &mut loads, &updates).await.unwrap_or_default();
+                    let closed = sync(browser, &mut loads, &updates).await;
                     if stream.as_ref().is_some_and(|(shown, _)| closed.contains(shown)) {
                         stream = None;
                     }
@@ -151,7 +151,7 @@ pub(super) fn start(
                 Request::Share(tab, command) => {
                     // A tab its page opened before the code is known then.
                     if matches!(command, ShareCommand::Copy { .. }) {
-                        let Some(closed) = sync(browser, &mut loads, &updates).await else {
+                        if browser.settle_pages().await.is_err() {
                             // One that is not known yet could end up in
                             // reach of the code.
                             let failed = "Chromium did not list its tabs. Try again.";
@@ -159,7 +159,8 @@ pub(super) fn start(
                             let failed = Reply::Share(tab, failed);
                             let _ = updates.send(Update::Personal(failed)).await;
                             continue;
-                        };
+                        }
+                        let closed = sync(browser, &mut loads, &updates).await;
                         if stream
                             .as_ref()
                             .is_some_and(|(shown, _)| closed.contains(shown))
@@ -210,19 +211,13 @@ fn failed(tab: Option<Tab>, why: &str) -> Update {
 }
 
 /// Reads which tabs pages opened and closed, tells the window, and answers
-/// the closed ones, or `None` if Chromium does not say.
+/// the closed ones.
 async fn sync(
     browser: &mut Personal,
     loads: &mut std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
     updates: &mpsc::Sender<Update>,
-) -> Option<Vec<Tab>> {
-    let (opened, closed) = match browser.sync_pages().await {
-        Ok(changed) => changed,
-        Err(error) => {
-            let _ = updates.send(failed(None, &error)).await;
-            return None;
-        }
-    };
+) -> Vec<Tab> {
+    let (opened, closed) = browser.sync_pages().await;
     for id in opened {
         let isolated = browser.is_isolated(&id);
         let popup = Reply::Popup(Tab(id.0), isolated);
@@ -236,7 +231,7 @@ async fn sync(
         let gone = Reply::Tab(TabChange::Closed(tab.clone()));
         let _ = updates.send(Update::Personal(gone)).await;
     }
-    Some(closed)
+    closed
 }
 
 /// Starts `load` in `tab`, or without one ends the load the tab has. Loads

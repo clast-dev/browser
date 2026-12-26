@@ -459,8 +459,7 @@ pub struct LaunchOptions {
     pub profile: Option<PathBuf>,
     /// Each [`Engine::create_context`] context makes a tab of every popup
     /// its pages open (#534), naming its opener ([`TabInfo::opener`]).
-    /// Off, only tabs opened through the context are its tabs, and a
-    /// caller finds popups itself ([`ChromiumContext::sync_pages`]).
+    /// Off, only tabs opened through the context are its tabs.
     pub adopt_popups: bool,
 }
 
@@ -683,7 +682,17 @@ impl Chromium {
         let mut context = self.context_with(json!({"disposeOnDetach": false})).await?;
         let shared = Arc::get_mut(&mut context.0).expect("new context has one owner");
         shared.tab_prefix = format!("{}-", shared.context);
+        if self.adopt_popups {
+            context.adopt_popups().await?;
+        }
         Ok(context)
+    }
+
+    /// Resolves once the browser is gone.
+    pub async fn ended(&self) {
+        use tokio::sync::broadcast::error::RecvError;
+        let mut events = self.browser.cdp.subscribe();
+        while !matches!(events.recv().await, Err(RecvError::Closed)) {}
     }
 
     /// A new context made with `Target.createBrowserContext` `params`.
@@ -723,6 +732,7 @@ impl Chromium {
             lifecycle: TabLifecycle::default(),
             openers: std::sync::Mutex::default(),
             attached: std::sync::Mutex::default(),
+            settling: Default::default(),
             traced: std::sync::Mutex::default(),
             certificates: Arc::default(),
             #[cfg(test)]
@@ -782,6 +792,11 @@ mod shared {
         /// that opens a popup and closes before a scan still names it. Never
         /// locked across an await.
         pub(crate) attached: std::sync::Mutex<Option<Vec<Attached>>>,
+        /// While popups are adopted: who waits until each popup there is now
+        /// is a tab or refused ([`ChromiumContext::settle_popups`]).
+        pub(crate) settling: std::sync::OnceLock<
+            tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+        >,
         /// What each tab there was since a trace started held, by the traced
         /// tab's id. Never locked across an await.
         pub(crate) traced: std::sync::Mutex<HashMap<String, Vec<evidence::Held>>>,
@@ -2029,7 +2044,7 @@ impl Shared {
         // Its events wait until it replaces the unloaded tab: one closed
         // meanwhile sends none after its `Closed` (Codex review on #673).
         let (registered, gate) = tokio::sync::oneshot::channel();
-        let mut fresh = self
+        let (mut fresh, _) = self
             .attach(tab, &target, log, Some(gate), info.revision + 1, None)
             .await?;
         fresh.revision.share_setup(setup);
@@ -2993,7 +3008,7 @@ impl Shared {
     }
 
     /// Attaches to a new target for tab `id` and enables the events tabs
-    /// rely on. Its events wait for `gate`, if given ([`events::watch`]).
+    /// rely on. A popup's setup may be unfinished ([`POPUP_SETUP_WAIT`]). Its events wait for `gate`, if given ([`events::watch`]).
     async fn attach(
         self: &Arc<Self>,
         id: &TabId,
@@ -3002,7 +3017,7 @@ impl Shared {
         gate: Option<tokio::sync::oneshot::Receiver<()>>,
         initial_revision: u64,
         paused: Option<String>,
-    ) -> Result<Tab> {
+    ) -> Result<(Tab, Option<Setup>)> {
         // A page the browser holds before its first script is already
         // attached; it runs once the domains are enabled.
         let session = match &paused {
@@ -3165,16 +3180,22 @@ impl Shared {
         if paused.is_some() {
             tab.revision.first_page_later();
             // A page held before its first script answers nothing until it
-            // runs, and runs once told to: send everything, resume last,
-            // then wait for the replies.
-            let resume = ("Runtime.runIfWaitingForDebugger", json!({}));
-            futures_util::future::try_join_all(
-                setup
-                    .iter()
-                    .chain([&resume])
-                    .map(|(method, params)| self.call(&tab, method, params.clone())),
-            )
-            .await?;
+            // runs, and runs once told to: send everything, resume last. The
+            // page of a link without an opener loads already, and Chromium
+            // then answers only once its server does: no deadline (#801).
+            setup.push(("Runtime.runIfWaitingForDebugger", json!({})));
+            let (cdp, session) = (self.cdp.clone(), tab.session.clone());
+            let mut answers: Answers = Box::pin(async move {
+                let calls = setup.into_iter().map(|(method, params)| {
+                    cdp.call_within(Some(&session), method, params, Duration::MAX)
+                });
+                (futures_util::future::try_join_all(calls).await).map_err(engine)?;
+                Ok(())
+            });
+            match tokio::time::timeout(POPUP_SETUP_WAIT, &mut answers).await {
+                Ok(answered) => answered?,
+                Err(_) => return Ok((tab, Some((answers, ask)))),
+            }
         } else {
             for (method, params) in setup {
                 self.call(&tab, method, params).await?;
@@ -3190,7 +3211,25 @@ impl Shared {
         if ask {
             tab.certificates.settle(&self.cdp).await.map_err(engine)?;
         }
-        Ok(tab)
+        Ok((tab, None))
+    }
+
+    /// Waits for the rest of the setup of a tab that a page opened, however
+    /// long its server takes. The page closes if that fails: nothing would
+    /// hide its passwords.
+    fn finish_setup(self: &Arc<Self>, tab: Arc<Tab>, (answers, ask): Setup) {
+        // Weak: a silent page must not keep its context.
+        let this = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut set_up = answers.await;
+            let Some(this) = this.upgrade() else { return };
+            if ask && set_up.is_ok() {
+                set_up = tab.certificates.settle(&this.cdp).await.map_err(engine);
+            }
+            if set_up.is_err() {
+                this.close_target(&tab.target).await;
+            }
+        });
     }
 
     /// [`Context::upload`]: sends the files to the input's isolated world
@@ -4884,12 +4923,22 @@ const POPUP_HEARD_FOR: Duration = Duration::from_secs(2);
 /// browser never held.
 const POPUP_SESSION_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a popup's setup may take before the popup is a tab all the same
+/// (#801). A tab whose server is quick then shows its page once it is listed.
+const POPUP_SETUP_WAIT: Duration = Duration::from_millis(250);
+
 /// The pause before [`ChromiumContext::adopt_popups`] scans again.
 const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
 
 /// How long adoption remembers a tab that was live, so a popup whose
 /// opener closed right after opening it still names that opener.
 const OPENER_KNOWN_FOR: Duration = Duration::from_secs(10);
+
+type Answers = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+/// The replies still to come to the setup of a tab that a page opened, and
+/// whether it asked for certificate errors ([`Shared::finish_setup`]).
+type Setup = (Answers, bool);
 
 /// A tab attached since adoption last looked: its target, id, session and
 /// passwords.
@@ -5140,33 +5189,11 @@ impl Opens {
     }
 }
 
-/// Opt-in discovery for the window's dedicated browser, and the events
-/// [`ChromiumContext::adopt_popups`] reads.
-pub struct PageDiscovery {
+/// The events [`ChromiumContext::adopt_popups`] reads, and the popups it
+/// decided on.
+struct PageDiscovery {
     events: tokio::sync::broadcast::Receiver<cdp::Event>,
     seen: HashSet<String>,
-}
-
-impl PageDiscovery {
-    pub async fn changed(&mut self) {
-        use tokio::sync::broadcast::error::RecvError;
-        loop {
-            match self.events.recv().await {
-                Ok(e)
-                    if e.session.is_none()
-                        && matches!(
-                            e.method.as_str(),
-                            "Target.targetCreated" | "Target.targetDestroyed"
-                        ) =>
-                {
-                    return;
-                }
-                Ok(_) => {}
-                // Closed: the browser is gone.
-                Err(RecvError::Lagged(_) | RecvError::Closed) => return,
-            }
-        }
-    }
 }
 
 impl ChromiumContext {
@@ -5233,7 +5260,7 @@ impl ChromiumContext {
         self.capture(tab, area, false).await
     }
 
-    pub async fn discover_pages(&self) -> Result<PageDiscovery> {
+    async fn discover_pages(&self) -> Result<PageDiscovery> {
         let events = self.cdp.subscribe();
         let (method, params) = cdp::discover(true);
         self.cdp.call(None, method, params).await.map_err(engine)?;
@@ -5274,18 +5301,24 @@ impl ChromiumContext {
     async fn adopt_popups(&self) -> Result<()> {
         let mut discovery = self.discover_pages().await?;
         *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+        let (settling, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let _ = self.settling.set(settling);
         let context = Arc::downgrade(&self.0);
         let context_id = self.context.clone();
         tokio::spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
             let mut opens = Opens::new(&context_id);
             loop {
-                match discovery.events.recv().await {
-                    Ok(e) if opens.hear(&e) => {}
-                    Ok(_) => continue,
-                    // A missed popup is found by this scan.
-                    Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => return,
+                let mut waiting = None;
+                tokio::select! {
+                    heard = discovery.events.recv() => match heard {
+                        Ok(e) if opens.hear(&e) => {}
+                        Ok(_) => continue,
+                        // A missed popup is found by this scan.
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => return,
+                    },
+                    Some(asks) = asked.recv() => waiting = Some(asks),
                 }
                 let Some(shared) = context.upgrade() else {
                     return;
@@ -5294,8 +5327,14 @@ impl ChromiumContext {
                 let live = ChromiumContext(shared);
                 // A failed scan is made up by the next; a popup that may
                 // have come meanwhile, or failed to close, by another soon.
-                while let Ok(true) = live.adopt_new_popups(&mut discovery, &mut opens).await {
-                    tokio::time::sleep(POPUP_RESCAN_AFTER).await;
+                let scanned = loop {
+                    match live.adopt_new_popups(&mut discovery, &mut opens).await {
+                        Ok(true) => tokio::time::sleep(POPUP_RESCAN_AFTER).await,
+                        done => break done,
+                    }
+                };
+                if let (Some(waiting), Ok(_)) = (waiting, scanned) {
+                    let _ = waiting.send(());
                 }
             }
         });
@@ -5453,79 +5492,19 @@ impl ChromiumContext {
         }
     }
 
-    /// Run serially with open and close. Only for a browser that does not
-    /// adopt popups: one that does holds new pages for its adoption, and
-    /// attaching to a held page here would wait for it. A snapshot also recovers missed
-    /// events. Attach to the real popup so its opener and POST data survive.
-    pub async fn sync_pages(&self, discovery: &mut PageDiscovery) -> Result<HashSet<TabId>> {
-        let reply = self
-            .cdp
-            .call(
-                None,
-                "Target.getTargets",
-                json!({"filter":[{"type":"page"}]}),
-            )
-            .await
-            .map_err(engine)?;
-        let infos = reply["targetInfos"]
-            .as_array()
-            .ok_or_else(|| EngineError::Engine("Target.getTargets without targetInfos".into()))?;
-        let mut pages = HashSet::new();
-        let mut popups = Vec::new();
-        for info in infos {
-            if info["browserContextId"].as_str() != Some(&self.context)
-                || info["type"] != "page"
-                || info["subtype"].is_string()
-            {
-                continue;
-            }
-            let target = str_field(info, "targetId")?;
-            if info["openerId"].is_string() && !discovery.seen.contains(&target) {
-                popups.push((target.clone(), info["openerId"].as_str().map(str::to_owned)));
-            }
-            pages.insert(target);
+    /// Resolves once each popup there is now is a tab or refused. Fails for
+    /// a context that adopts none, or when the browser does not list them.
+    pub async fn settle_popups(&self) -> Result<()> {
+        let (asks, settled) = tokio::sync::oneshot::channel();
+        if let Some(settling) = self.settling.get() {
+            let _ = settling.send(asks);
         }
-        // A successful explicit close may precede target destruction. Never
-        // adopt that same popup again while it is finishing its close.
-        discovery.seen.retain(|target| pages.contains(target));
-        let mut registry = self.tabs.lock().await;
-        let gone: Vec<_> = registry
-            .iter()
-            .filter_map(|(id, slot)| match slot {
-                Slot::Live(t) if !pages.contains(&t.target) => Some((id.clone(), t.target.clone())),
-                _ => None,
-            })
-            .collect();
-        for (id, target) in gone {
-            self.forget_gone(&mut registry, &id, &target);
-        }
-        drop(registry);
-        for (target, opener) in popups {
-            let opener = match opener {
-                Some(opener) => match self.tab_of_target(&opener).await {
-                    Some((id, _)) => match self.log(&id).await {
-                        Ok(log) => Some((id, held(&log))),
-                        Err(_) => Some((id, evidence::Held::default())),
-                    },
-                    None => None,
-                },
-                None => None,
-            };
-            let admission = self.admit(Duration::ZERO).await?;
-            if let Err(error) = self
-                .register_target(target.clone(), admission, opener, None)
-                .await
-            {
-                // A short-lived popup can already be gone. Still register
-                // any other popups from the same snapshot.
-                if self.live_targets().await?.contains_key(&target) {
-                    return Err(error);
-                }
-                continue;
-            }
-            discovery.seen.insert(target);
-        }
-        Ok(self.tabs.lock().await.keys().cloned().map(TabId).collect())
+        (settled.await).map_err(|_| EngineError::Engine("the popups are not known".into()))
+    }
+
+    /// The tabs there are now, without asking the browser.
+    pub async fn tab_ids(&self) -> HashSet<TabId> {
+        self.tabs.lock().await.keys().cloned().map(TabId).collect()
     }
 
     async fn register_target(
@@ -5551,11 +5530,11 @@ impl ChromiumContext {
         if let Some((_, from)) = &opener {
             held(&log).opened_by(from);
         }
-        let tab = match self
+        let (tab, setup) = match self
             .attach(&id, &target_id, log, Some(gate), 1, paused)
             .await
         {
-            Ok(tab) => Arc::new(tab),
+            Ok((tab, setup)) => (Arc::new(tab), setup),
             Err(e) => {
                 // The client never gets an id for it, so nobody else could
                 // close it: a failed open must not leave a tab behind.
@@ -5583,6 +5562,9 @@ impl ChromiumContext {
         drop(registry);
         guard.target = None;
         let _ = announced.send(());
+        if let Some(setup) = setup {
+            self.finish_setup(tab.clone(), setup);
+        }
         Ok((id, tab))
     }
 

@@ -12,5 +12,6 @@ mod named_controls;
 mod open_navigating_page;
 mod open_tab_cleanup;
 mod parity;
+mod slow_popup;
 mod stale_refs;
 mod trace_load;
