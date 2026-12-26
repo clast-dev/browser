@@ -1,0 +1,508 @@
+//! A service on another machine, reached by running `clast-browser bridge`
+//! there through the system's `ssh`.
+
+use std::ffi::{OsStr, OsString};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+use crate::v4::{Pulse, refuses_v4};
+use crate::{
+    Client, Endpoint, Error, MultiplexClient, RemoteFailure, Result, SessionInfo, Tab, TabSummary,
+    Watch,
+};
+
+/// The bridge ends a connection that says nothing for `limit`, and so does
+/// this side.
+const PULSE: Pulse = Pulse {
+    every: Duration::from_secs(10),
+    limit: Duration::from_secs(30),
+};
+
+/// Signing in and starting the service there take a while.
+const CONNECT_WITHIN: Duration = Duration::from_secs(60);
+
+/// How long `ssh` gets to end by itself.
+const END_WITHIN: Duration = Duration::from_secs(5);
+
+/// The end of what `ssh` and the server's command said, to tell what failed.
+/// A `clast-browser` that does not know `bridge` says several kilobytes.
+const MAX_SAID: usize = 64 << 10;
+
+/// The end of that for the person.
+const MAX_TOLD: usize = 1 << 10;
+
+/// Every forwarding off, no terminal, no question to anyone, and nothing
+/// else that writes to its output. Everything else is as the person
+/// configured it, but for sharing one connection between `ssh` commands: this
+/// one would keep theirs open with all it forwards, and theirs would end with
+/// this one.
+const SSH_OPTIONS: &[&str] = &[
+    "-T",
+    "-a",
+    "-x",
+    "-oBatchMode=yes",
+    "-oClearAllForwardings=yes",
+    "-oTunnel=no",
+    "-oControlMaster=no",
+    "-oControlPath=none",
+    "-oRemoteCommand=none",
+    "-oPermitLocalCommand=no",
+    "-oLogLevel=ERROR",
+];
+
+/// The browser service on another machine, as the login of an SSH
+/// destination uses it.
+///
+/// It runs the system's `ssh` with the person's configuration, keys and
+/// host key checks, and asks for nothing: a login that needs a password
+/// typed fails. The server needs `clast-browser` with its `bridge` command.
+///
+/// Unlike an [`Endpoint`] it has nothing that starts, stops or installs a
+/// service, makes a workspace or registers this program as a host: those
+/// belong to the server. The bridge there starts the service as every
+/// `clast-browser` command does.
+///
+/// Clones share one connection for calls and watches, opened by the first of
+/// them and again after it was lost.
+#[derive(Clone)]
+pub struct RemoteEndpoint {
+    server: String,
+    browser: String,
+    ssh: OsString,
+    ssh_args: Vec<OsString>,
+    shared: Arc<Mutex<Option<MultiplexClient>>>,
+}
+
+impl std::fmt::Debug for RemoteEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteEndpoint")
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteEndpoint {
+    /// `server` is what `ssh` takes: a host name or a `Host` of the person's
+    /// SSH configuration, optionally with `user@`. Nothing connects yet.
+    pub fn new(server: &str) -> Result<Self> {
+        let odd = |c: char| c.is_whitespace() || c.is_control();
+        if server.is_empty() || server.starts_with('-') || server.contains(odd) {
+            return Err(Error::Remote {
+                reason: RemoteFailure::Ssh,
+                message: format!("{server:?} is not a host that ssh can connect to"),
+            });
+        }
+        Ok(Self {
+            server: server.to_owned(),
+            browser: "clast-browser".into(),
+            ssh: "ssh".into(),
+            ssh_args: Vec::new(),
+            shared: Arc::default(),
+        })
+    }
+
+    /// Where `clast-browser` is on the server, when it is not on the `PATH`
+    /// of a command run over SSH. A leading `~/` is the login's home.
+    pub fn with_browser(mut self, path: &str) -> Self {
+        self.browser = in_shell(path);
+        self.shared = Arc::default();
+        self
+    }
+
+    /// Runs `program` with `args` before its own arguments instead of the
+    /// `ssh` on the `PATH`. As `ssh` takes the first value of an option,
+    /// `-oControlPath=...` here joins a connection the person shares, which a
+    /// login with a second factor may need. It then stays open, with what it
+    /// forwards, as long as this endpoint uses it.
+    pub fn with_ssh(
+        mut self,
+        program: impl AsRef<OsStr>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
+    ) -> Self {
+        self.ssh = program.as_ref().to_owned();
+        self.ssh_args = args.into_iter().map(Into::into).collect();
+        self.shared = Arc::default();
+        self
+    }
+
+    /// The SSH destination, as given to [`RemoteEndpoint::new`].
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// As [`Endpoint::list_sessions`].
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
+        self.shared().await?.browser().list_sessions().await
+    }
+
+    /// As [`Endpoint::session_tabs`].
+    pub async fn session_tabs(&self, session: &str) -> Result<Vec<TabSummary>> {
+        self.shared().await?.browser().session_tabs(session).await
+    }
+
+    /// As [`Endpoint::watch`], on the shared connection.
+    pub async fn watch(&self, session: &str, tab: &Tab) -> Result<Watch> {
+        Watch::open(self.shared().await?, session, tab).await
+    }
+
+    /// As [`Endpoint::driver`]: a connection of its own, which gives the tab
+    /// it drives back when it closes.
+    pub async fn driver(&self) -> Result<Client> {
+        Ok(Client::multiplexed(self.connect().await?))
+    }
+
+    async fn shared(&self) -> Result<Client> {
+        let mut shared = self.shared.lock().await;
+        let connected = match shared.take().filter(|client| !client.is_lost()) {
+            Some(client) => client,
+            None => self.connect().await?,
+        };
+        *shared = Some(connected.clone());
+        Ok(Client::multiplexed(connected))
+    }
+
+    async fn connect(&self) -> Result<MultiplexClient> {
+        let mut ssh = Ssh(self.start()?);
+        let (Some(input), Some(output), Some(errors)) =
+            (ssh.0.stdin.take(), ssh.0.stdout.take(), ssh.0.stderr.take())
+        else {
+            unreachable!("piped");
+        };
+        let said = Said::default();
+        let listening = tokio::spawn(said.clone().listen(errors));
+        // The bridge puts the owner token in on the server.
+        let greeted = MultiplexClient::greet(output, input, "", Some(PULSE));
+        let error = match timeout(CONNECT_WITHIN, greeted).await {
+            Ok(Ok((client, run))) => {
+                tokio::spawn(async move {
+                    run.await;
+                    ssh.end().await;
+                });
+                return Ok(client);
+            }
+            Ok(Err(error)) => Some(error),
+            Err(_) => None,
+        };
+        // Both ends of the pipes are gone, so it ends, unless it still
+        // tries to connect.
+        let code = match error {
+            Some(_) => ssh.end().await,
+            None => None,
+        };
+        drop(ssh);
+        let _ = timeout(END_WITHIN, listening).await;
+        Err(self.failed(error, code, &said.text()))
+    }
+
+    fn start(&self) -> Result<Child> {
+        let mut command = Command::new(&self.ssh);
+        command
+            .args(&self.ssh_args)
+            .args(SSH_OPTIONS)
+            .args(["--", &self.server, &self.command()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // `BatchMode` is not passed on to the `ssh` of a jump host. It
+            // has no window and no terminal to ask in either.
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        // SAFETY: setsid is async-signal-safe and touches no memory.
+        unsafe {
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        command.spawn().map_err(|e| Error::Remote {
+            reason: RemoteFailure::Ssh,
+            message: format!(
+                "could not start {}: {e}; connecting to {} needs the OpenSSH client",
+                self.ssh.display(),
+                self.server
+            ),
+        })
+    }
+
+    /// What the server's shell runs.
+    fn command(&self) -> String {
+        let limit = PULSE.limit.as_secs();
+        format!(
+            "{} bridge --silence-limit {limit} --newest-picture",
+            self.browser
+        )
+    }
+
+    /// Why there is no connection: `error` of the greeting, `None` when the
+    /// time ran out, with the exit code of `ssh` and what was `said`.
+    fn failed(&self, error: Option<Error>, code: Option<i32>, said: &str) -> Error {
+        let server = &self.server;
+        let start = said.char_indices().rev().take(MAX_TOLD).last();
+        let told = &said[start.map_or(0, |(start, _)| start)..];
+        let because = match told {
+            "" => String::new(),
+            told => format!(": {told}"),
+        };
+        let (reason, message) = match (error, code) {
+            (None, _) => {
+                let limit = CONNECT_WITHIN.as_secs();
+                let why = format!("{server} did not answer within {limit} seconds{because}");
+                (RemoteFailure::Ssh, why)
+            }
+            (Some(Error::Rejected(refused)), _) if refuses_v4(&refused) => (
+                RemoteFailure::Protocol,
+                self.no_common_protocol(&refused.message),
+            ),
+            (Some(error @ Error::Rejected(_)), _) => return error,
+            // `ssh`'s own failures, or something ended it.
+            (Some(_), Some(255) | None) => (
+                RemoteFailure::Ssh,
+                format!("ssh to {server} failed{because}"),
+            ),
+            // What a shell says of a command it does not find or cannot run.
+            // `cmd.exe` and PowerShell have no exit code for it.
+            (Some(_), code)
+                if matches!(code, Some(126 | 127)) || said.contains("is not recognized as") =>
+            {
+                let why = format!(
+                    "{server} has no clast-browser that a command over SSH can run; install it there or name its path{because}"
+                );
+                (RemoteFailure::NoBrowser, why)
+            }
+            (Some(_), Some(2)) if said.contains("usage: clast-browser") => {
+                let why = format!("the clast-browser on {server} is too old for this; update it");
+                (RemoteFailure::NoBridge, why)
+            }
+            (Some(Error::Protocol(_)), Some(0)) => {
+                let why = format!(
+                    "{server} printed something before the browser service answered; what its shell runs at the start must print nothing for a command over SSH"
+                );
+                (RemoteFailure::Service, why)
+            }
+            (Some(error), _) => {
+                let why = match told {
+                    "" => format!(": {error}"),
+                    told => format!(". It said: {told}"),
+                };
+                let why = format!("no browser service answered on {server}{why}");
+                (RemoteFailure::Service, why)
+            }
+        };
+        Error::Remote { reason, message }
+    }
+
+    /// `refusal` ends with the newest version the service speaks, except
+    /// from the oldest ones.
+    fn no_common_protocol(&self, refusal: &str) -> String {
+        let server = &self.server;
+        let newest = refusal.rsplit(' ').next().and_then(|v| v.parse().ok());
+        if newest.is_some_and(|newest: u32| newest > clast_browser_protocol::v4::PROTOCOL_VERSION) {
+            format!("the browser service on {server} is too new for this; update this computer's")
+        } else {
+            format!("the browser service on {server} is too old for this; update it there")
+        }
+    }
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A running `ssh`, which ends with this, and on Unix what it started to get
+/// through a jump host.
+struct Ssh(Child);
+
+impl Ssh {
+    /// Waits for it to end by itself, now that its pipes are gone. A network
+    /// that failed without a word would hold it for minutes.
+    async fn end(&mut self) -> Option<i32> {
+        #[cfg(unix)]
+        {
+            let ending = async {
+                while !self.has_ended() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            timeout(END_WITHIN, ending).await.ok()?;
+            // Before the wait below, which gives its number away.
+            stop_group(self.0.id());
+        }
+        let ended = timeout(END_WITHIN, self.0.wait()).await.ok()?;
+        ended.ok()?.code()
+    }
+
+    /// Whether it ended. It is still to be waited for after this.
+    #[cfg(unix)]
+    fn has_ended(&self) -> bool {
+        let Some(id) = self.0.id() else {
+            return true;
+        };
+        // SAFETY: all zeros is a valid `siginfo_t`, which `waitid` fills in
+        // when the child ended. `WNOWAIT` leaves the child as it is.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+            libc::waitid(libc::P_PID, id, &mut info, options) != 0 || info.si_signo != 0
+        }
+    }
+}
+
+impl Drop for Ssh {
+    fn drop(&mut self) {
+        // `None` once it has been waited for.
+        stop_group(self.0.id());
+    }
+}
+
+/// Stops what `ssh` with this process id started and left.
+fn stop_group(id: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(id) = id.and_then(|id| libc::pid_t::try_from(id).ok()) {
+        // SAFETY: only signals the group that `setsid` made for it.
+        unsafe { libc::kill(-id, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    let _ = id;
+}
+
+/// `path` as a shell's word. Double quotes work in `sh`, fish and `cmd.exe`,
+/// but in none of them with every character. PowerShell takes neither.
+fn in_shell(path: &str) -> String {
+    let (home, rest) = match path.strip_prefix("~/") {
+        Some(rest) => ("~/", rest),
+        None => ("", path),
+    };
+    let plain = |c: char| c.is_alphanumeric() || r"/\:._-+@".contains(c);
+    if rest.chars().all(plain) {
+        return path.to_owned();
+    }
+    if !rest.contains(['$', '`', '"']) && !rest.ends_with('\\') {
+        return format!("{home}\"{rest}\"");
+    }
+    format!("{home}'{}'", rest.replace('\'', r"'\''"))
+}
+
+/// What came on standard error, which someone has to read or `ssh` stops.
+#[derive(Clone, Default)]
+struct Said(Arc<StdMutex<Vec<u8>>>);
+
+impl Said {
+    async fn listen(self, mut errors: impl AsyncRead + Unpin) {
+        let mut part = [0; 1024];
+        while let Ok(n @ 1..) = errors.read(&mut part).await {
+            let mut said = self.0.lock().unwrap();
+            said.extend_from_slice(&part[..n]);
+            let extra = said.len().saturating_sub(MAX_SAID);
+            said.drain(..extra);
+        }
+    }
+
+    /// In one line, for a message.
+    fn text(&self) -> String {
+        let said = self.0.lock().unwrap();
+        let text = String::from_utf8_lossy(&said);
+        let words = text.split(|c: char| c.is_whitespace() || c.is_control());
+        words
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// A service on this machine or another one, for what a person does with
+/// the tabs of its agents.
+#[derive(Clone, Debug)]
+pub enum AnyEndpoint {
+    Local(Endpoint),
+    Remote(RemoteEndpoint),
+}
+
+impl From<Endpoint> for AnyEndpoint {
+    fn from(endpoint: Endpoint) -> Self {
+        Self::Local(endpoint)
+    }
+}
+
+impl From<RemoteEndpoint> for AnyEndpoint {
+    fn from(endpoint: RemoteEndpoint) -> Self {
+        Self::Remote(endpoint)
+    }
+}
+
+impl AnyEndpoint {
+    /// Every workspace of the service.
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
+        match self {
+            Self::Local(endpoint) => endpoint.list_sessions().await,
+            Self::Remote(endpoint) => endpoint.list_sessions().await,
+        }
+    }
+
+    /// One session's open tabs.
+    pub async fn session_tabs(&self, session: &str) -> Result<Vec<TabSummary>> {
+        match self {
+            Self::Local(endpoint) => endpoint.session_tabs(session).await,
+            Self::Remote(endpoint) => endpoint.session_tabs(session).await,
+        }
+    }
+
+    /// Watches `tab` in the headless session `session` live.
+    pub async fn watch(&self, session: &str, tab: &Tab) -> Result<Watch> {
+        match self {
+            Self::Local(endpoint) => endpoint.watch(session, tab).await,
+            Self::Remote(endpoint) => endpoint.watch(session, tab).await,
+        }
+    }
+
+    /// A connection to drive watched tabs with ([`Endpoint::driver`]).
+    pub async fn driver(&self) -> Result<Client> {
+        match self {
+            Self::Local(endpoint) => endpoint.driver().await,
+            Self::Remote(endpoint) => endpoint.driver().await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_destination_is_a_server() {
+        for server in ["server", "me@server", "100.64.0.1", "ssh://me@server:2222"] {
+            assert_eq!(RemoteEndpoint::new(server).unwrap().server(), server);
+        }
+        for option in ["", "-oProxyCommand=x", "a b", "a\nb"] {
+            assert!(RemoteEndpoint::new(option).is_err(), "{option:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_on_the_server_stays_one_word_of_its_shell() {
+        for plain in ["clast-browser", "~/bin/clast-browser", r"C:\Tools\b.exe"] {
+            assert_eq!(in_shell(plain), plain);
+        }
+        assert_eq!(in_shell("~/my apps/b"), "~/\"my apps/b\"");
+        let windows = r"C:\Program Files\b.exe";
+        assert_eq!(in_shell(windows), format!("\"{windows}\""));
+        assert_eq!(in_shell("/a/$(x);'b'"), r"'/a/$(x);'\''b'\'''");
+    }
+
+    #[tokio::test]
+    async fn what_ssh_said_is_its_end_in_one_line() {
+        let said = Said::default();
+        let text = format!("{}\r\n\x1b[31mlast\twords\n", "x".repeat(2 * MAX_SAID));
+        said.clone().listen(text.as_bytes()).await;
+        let text = said.text();
+        assert!(text.ends_with("x [31mlast words"), "{text}");
+        assert!(text.len() <= MAX_SAID);
+    }
+}

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    Client, DialogKind, DriveInput, Endpoint, Error, ErrorCode, Tab, Watch, WatchFrame,
+    AnyEndpoint, Client, DialogKind, DriveInput, Error, ErrorCode, Tab, Watch, WatchFrame,
     WatchedDialogState,
 };
 use tokio::time::timeout;
@@ -15,7 +15,7 @@ use crate::watched_input::{SERVICE_STOPPED, connection_message, ended_message};
 /// The service's stream of the tab's viewport, connected on the first
 /// frame asked for.
 pub struct Watched {
-    endpoint: Endpoint,
+    endpoint: AnyEndpoint,
     session: String,
     tab: Tab,
     watch: Option<Watch>,
@@ -23,9 +23,9 @@ pub struct Watched {
 }
 
 impl Watched {
-    pub fn new(endpoint: Endpoint, session: String, tab: Tab) -> Self {
+    pub fn new(endpoint: impl Into<AnyEndpoint>, session: String, tab: Tab) -> Self {
         Self {
-            endpoint,
+            endpoint: endpoint.into(),
             session,
             tab,
             watch: None,
@@ -113,16 +113,16 @@ fn cancel_composition() -> DriveInput {
 /// Drives the tab for the person through an owner connection of its own,
 /// opened by the first input: closing it hands the tab back.
 pub struct Driver {
-    endpoint: Endpoint,
+    endpoint: AnyEndpoint,
     session: String,
     tab: Tab,
     client: Option<Client>,
 }
 
 impl Driver {
-    pub fn new(endpoint: Endpoint, session: String, tab: Tab) -> Self {
+    pub fn new(endpoint: impl Into<AnyEndpoint>, session: String, tab: Tab) -> Self {
         Self {
-            endpoint,
+            endpoint: endpoint.into(),
             session,
             tab,
             client: None,
@@ -249,7 +249,7 @@ pub fn drive_failed(error: &Error) -> String {
 /// Every call the person waits for has a time limit. A call that fails or
 /// runs out of time drops the connection, which hands the tab back.
 pub struct DialogDriver {
-    endpoint: Endpoint,
+    endpoint: AnyEndpoint,
     session: String,
     tab: Tab,
     client: Option<Client>,
@@ -265,9 +265,9 @@ pub struct DialogDriver {
 const DIALOG_OPEN: &str = "A page dialog is open. Update the browser service to answer it here.";
 
 impl DialogDriver {
-    pub fn new(endpoint: Endpoint, session: String, tab: Tab) -> Self {
+    pub fn new(endpoint: impl Into<AnyEndpoint>, session: String, tab: Tab) -> Self {
         Self {
-            endpoint,
+            endpoint: endpoint.into(),
             session,
             tab,
             client: None,

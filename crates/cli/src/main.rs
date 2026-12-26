@@ -78,10 +78,12 @@
 //! clast-browser config list              # each setting, its value and its source
 //! clast-browser config get KEY           # tabs.max_loaded
 //! clast-browser config set KEY VALUE     # writes settings.toml
-//! clast-browser bridge [--silence-limit SECONDS]  # carries one connection to this machine's
-//!     # service over standard input and output, as its owner: what a client on
-//!     # another machine starts through ssh, not for typing.
-//!     # With the limit, hearing nothing from there for that long ends it
+//! clast-browser bridge [--silence-limit SECONDS] [--newest-picture]
+//!     # carries one connection to this machine's service over standard input
+//!     # and output, as its owner: what a client on another machine starts
+//!     # through ssh, not for typing.
+//!     # With the limit, hearing nothing from there for that long ends it.
+//!     # With --newest-picture, pictures wait until the client got earlier ones
 //! clast-browser install-service          # launchd/systemd start the service on first connection
 //! clast-browser uninstall-service        # removes those units, keeps the state dir
 //! clast-browser sessions list            # one line per workspace, see below
@@ -179,10 +181,10 @@ use std::time::Duration;
 use clast_browser_sdk::describe_compared;
 use clast_browser_sdk::host::BrowserApp;
 use clast_browser_sdk::{
-    Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, JoinRole,
-    MediaFeatures, Origin, Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit,
-    WorkflowReport, WorkspaceEngine, WorkspaceOptions, describe_notice, describe_receipt,
-    parse_workspace_engine, settings, workspace_engine_from_env,
+    Area, BridgeOptions, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason,
+    JoinRole, MediaFeatures, Origin, Provenance, SecretValue, SessionState, SnapshotScope, Tab,
+    Target, Unit, WorkflowReport, WorkspaceEngine, WorkspaceOptions, describe_notice,
+    describe_receipt, parse_workspace_engine, settings, workspace_engine_from_env,
 };
 use clast_browser_sdk::{
     Level, MISSED_EVENTS, MessageFilter, NetworkFilter, REQUEST_RULE_FORM, RequestRule,
@@ -252,7 +254,7 @@ const USAGE: &str = concat!(
     "config list | ",
     "config get KEY | ",
     "config set KEY VALUE | ",
-    "bridge [--silence-limit SECONDS] | ",
+    "bridge [--silence-limit SECONDS] [--newest-picture] | ",
     "install-service | ",
     "uninstall-service | ",
     "app show | ",
@@ -332,23 +334,21 @@ fn command() -> ExitCode {
             clast_browser_mcp::serve_unattended(engine.as_deref(), mode.as_deref(), unattended)
         }
         Some(first) if first == "bridge" => {
-            let options: Vec<_> = raw.collect();
-            let limit = match options.as_slice() {
-                [] => None,
-                [flag, seconds] if flag == "--silence-limit" => {
-                    let seconds = seconds.to_str().and_then(|s| s.parse::<u32>().ok());
-                    let Some(seconds @ 1..) = seconds else {
-                        eprintln!("{USAGE}");
-                        return ExitCode::from(2);
-                    };
-                    Some(Duration::from_secs(seconds.into()))
+            let mut options = BridgeOptions::default();
+            while let Some(flag) = raw.next() {
+                if flag == "--newest-picture" {
+                    options.newest_picture = true;
+                    continue;
                 }
-                _ => {
+                let seconds = raw.next().filter(|_| flag == "--silence-limit");
+                let seconds = seconds.and_then(|s| s.to_str()?.parse::<u32>().ok());
+                let Some(seconds @ 1..) = seconds else {
                     eprintln!("{USAGE}");
                     return ExitCode::from(2);
-                }
-            };
-            bridge(limit)
+                };
+                options.silence_limit = Some(Duration::from_secs(seconds.into()));
+            }
+            bridge(options)
         }
         _ => verbs(),
     }
@@ -356,13 +356,13 @@ fn command() -> ExitCode {
 
 /// `bridge`: has its own runtime, because a read of standard input that the
 /// other end holds open would keep the verbs' one from ending.
-fn bridge(silence_limit: Option<Duration>) -> ExitCode {
+fn bridge(options: BridgeOptions) -> ExitCode {
     let runtime = tokio::runtime::Runtime::new().expect("start the runtime");
     let done = runtime.block_on(async {
         let endpoint = Endpoint::from_env()?;
         endpoint.ensure_service().await?;
         let (input, output) = (tokio::io::stdin(), tokio::io::stdout());
-        endpoint.bridge(input, output, silence_limit).await
+        endpoint.bridge(input, output, options).await
     });
     runtime.shutdown_background();
     match done {

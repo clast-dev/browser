@@ -140,7 +140,7 @@ merging, including changes from dependency updates.
 
 | Journey | Start | Success signal | Test | Service check | Paths |
 | --- | --- | --- | --- | --- | --- |
-| Help an agent on a server | Open a page as an agent on the server. From another machine, run `ssh -T user@server clast-browser bridge --silence-limit 30` for each connection, and send a `hello` with an empty token | The person lists the session, sees the tab live and clicks in it, and the agent gets `under_human_control`. Closing the connection, or a network that goes silent for the limit, gives the agent its tab back. The owner token is never printed. | `crates/cli/tests/integration/bridge.rs` | Do it over real SSH between two machines, and cut the network without closing the connection. | `crates/sdk/src/bridge.rs`, `crates/cli/src/main.rs` |
+| Help an agent on a server | Open a page as an agent on the server. From another machine, list, watch and drive through the SDK's `RemoteEndpoint` | The person lists the session, sees the tab live and clicks in it, and the agent gets `under_human_control`. Closing the connection, or a network that goes silent for the limit, gives the agent its tab back. A click shows in a new picture without a queue of old ones, also on a slow line. A failed connection says what is missing. The owner token is never printed. | `crates/cli/tests/integration/bridge.rs`, `crates/cli/tests/integration/remote.rs` | Do it over real SSH between two machines, and cut the network without closing the connection. | `crates/sdk/src/bridge.rs`, `crates/sdk/src/remote.rs`, `crates/sdk/src/v4.rs`, `crates/kit/src/tab_control/sdk.rs`, `crates/cli/src/main.rs` |
 
 ## Crashed page
 

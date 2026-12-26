@@ -1012,6 +1012,7 @@ version = "0.1.0"
 dependencies = [
  "clast-browser-engine",
  "clast-browser-engine-fake",
+ "clast-browser-kit",
  "clast-browser-mcp",
  "clast-browser-os",
  "clast-browser-sdk",
