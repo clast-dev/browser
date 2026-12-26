@@ -54,6 +54,11 @@ pub(super) const PAGE: &str = r#"<!doctype html>
 </script>"#;
 
 pub(super) fn button_frame(node: &NSObject, name: &NSString) -> Option<NSRect> {
+    find_button(node, name, false)
+}
+
+/// The first button called `name`, or the first one that takes a click.
+fn find_button(node: &NSObject, name: &NSString, enabled: bool) -> Option<NSRect> {
     // SAFETY: AccessKit nodes and AppKit views are read on the main thread.
     // The node class decides which NSAccessibility selectors it implements.
     unsafe {
@@ -63,8 +68,13 @@ pub(super) fn button_frame(node: &NSObject, name: &NSString) -> Option<NSRect> {
         {
             let title: Option<Retained<NSString>> = msg_send![node, accessibilityTitle];
             let role: Option<Retained<NSString>> = msg_send![node, accessibilityRole];
+            let takes_clicks = || -> bool {
+                node.respondsToSelector(sel!(isAccessibilityEnabled))
+                    && msg_send![node, isAccessibilityEnabled]
+            };
             if title.as_deref() == Some(name)
                 && role.as_deref() == Some(&NSString::from_str("AXButton"))
+                && (!enabled || takes_clicks())
             {
                 let frame: NSRect = msg_send![node, accessibilityFrame];
                 return (frame.size.width > 0. && frame.size.height > 0.).then_some(frame);
@@ -76,7 +86,7 @@ pub(super) fn button_frame(node: &NSObject, name: &NSString) -> Option<NSRect> {
         let children: Option<Retained<NSArray<NSObject>>> = msg_send![node, accessibilityChildren];
         children?
             .iter()
-            .find_map(|child| button_frame(&child, name))
+            .find_map(|child| find_button(&child, name, enabled))
     }
 }
 
@@ -92,7 +102,7 @@ pub(super) async fn click_button(
     // Discard and playback resize the toolbar. Read the button's new
     // coordinates only once the preceding layout has reached AccessKit.
     wait_for_next_frame(cx, window).await;
-    let frame = wait_for(cx, title, |_| button_frame(&content, &name)).await;
+    let frame = wait_for(cx, title, |_| find_button(&content, &name, true)).await;
     let screen = NSPoint::new(
         frame.origin.x + frame.size.width / 2.,
         frame.origin.y + frame.size.height / 2.,

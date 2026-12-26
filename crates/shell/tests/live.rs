@@ -847,6 +847,21 @@ async fn a_reply_is_sent_with_what_the_page_showed_at_its_pick() {
     assert_eq!(reply.r#ref, sent.r#ref);
     let seen = agent.notes().note_pick_image(&note, tool.pick).await;
     assert_eq!(seen.unwrap().png, *over);
+
+    // The tab goes back while its markers are placed. That made the note's
+    // own element look missing after about every second lost pick.
+    for _ in 0..3 {
+        agent.reload(&tab).await.unwrap();
+        again();
+        hover(60.0, 225.0);
+        click(60.0, 225.0);
+        let quiet = tokio::time::Instant::now() + Duration::from_secs(1);
+        while let Ok(update) = tokio::time::timeout_at(quiet, shown.recv()).await {
+            let frame = update.expect("the notes still run").frame;
+            let notes = frame.notes();
+            assert!(!notes.missing(&notes.items()[0]));
+        }
+    }
 }
 
 /// #352: the person annotates an agent's Chromium tab they watch.

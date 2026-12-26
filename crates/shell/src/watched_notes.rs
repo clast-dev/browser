@@ -326,6 +326,9 @@ impl Annotator {
             }
             _ => {
                 self.driving = false;
+                // A sync that ran meanwhile lost its refs with the tab, and
+                // took each note's element for missing.
+                self.session.schedule_markers();
                 Ok(())
             }
         }

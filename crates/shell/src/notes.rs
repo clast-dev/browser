@@ -1572,7 +1572,11 @@ impl Session {
                 if ids.is_empty() {
                     return notes.missing.remove(&tab.0).is_some();
                 }
-                let missing = result.missing.into_iter().collect();
+                let missing: HashSet<_> = result.missing.into_iter().collect();
+                // The sync to come says it, if it is still so.
+                if self.markers.dirty && !missing.is_empty() {
+                    return false;
+                }
                 if notes.missing.get(&tab.0) != Some(&missing) {
                     notes.missing.insert(tab.0.clone(), missing);
                     return true;
