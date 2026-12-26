@@ -45,7 +45,7 @@ use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, 
 
 use crate::instance::{Claim, Request, claim};
 use crate::sessions::{SessionKey, canonical};
-use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar};
+use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar, theme};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
     dialog_origin, prompt_for,
@@ -54,12 +54,12 @@ use crate::watched_input::{
     Composer, Composition, Field, PageCursor, page_point, page_point_clamped, visible_char,
 };
 
-const BAR: Pixels = px(42.0);
-const DIALOG_LINE_HEIGHT: Pixels = px(20.);
+const BAR: f32 = 42.;
+const DIALOG_LINE_HEIGHT: f32 = 20.;
 
 /// The rem this window's own views are laid out for. The component library's
 /// root sets the smaller one of the shared screens before each frame.
-const REM: Pixels = px(16.);
+const REM: f32 = 16.;
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
@@ -110,6 +110,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = gpui_platform::application();
     app.with_assets(ShellAssets).run(move |cx| {
         ui::init(cx);
+        let state_dir = endpoint.state_dir.as_deref();
+        theme::set_interface_size(state_dir.map_or(100, crate::interface_size), cx);
         history::bind_keys(cx);
         cx.set_app_identity("clast-browser", "Clast Browser");
         let svg = cx.svg_renderer();
@@ -987,7 +989,7 @@ impl WatchWindow {
         // Printable keys still go to the local input handler.
         match dialog_key(kind, &stroke.key, modifiers.control, plain) {
             Some(DialogKey::ScrollLine(lines)) => {
-                self.scroll_message(DIALOG_LINE_HEIGHT * f32::from(lines), cx)
+                self.scroll_message(theme::ui(DIALOG_LINE_HEIGHT) * f32::from(lines), cx)
             }
             Some(DialogKey::ScrollPage(pages)) => {
                 self.scroll_message(
@@ -1184,7 +1186,7 @@ impl WatchWindow {
         let gone = self.ended.is_some() && strip::is_gone(tabs, &self.tab.0);
         div()
             .id("strip")
-            .h(px(30.))
+            .h(theme::ui(30.))
             .flex_none()
             .px_3()
             .pb_1()
@@ -1230,8 +1232,8 @@ impl WatchWindow {
         let kind = opened.dialog.kind;
         let (title, accept, dismiss) = dialog_labels(kind);
         let enabled = self.can_answer();
-        let panel_width = (content_width(window) - px(32.)).min(px(520.));
-        let inset = px(8.);
+        let panel_width = (content_width(window) - theme::ui(32.)).min(theme::ui(520.));
+        let inset = theme::ui(8.);
         let prompt = self
             .prompt
             .as_ref()
@@ -1303,7 +1305,7 @@ impl WatchWindow {
                         .bg(rgb(0x263346))
                         .text_color(rgb(0xf1f5f9))
                         .text_sm()
-                        .line_height(DIALOG_LINE_HEIGHT)
+                        .line_height(theme::ui(DIALOG_LINE_HEIGHT))
                         .rounded_md()
                         .child(
                             div()
@@ -1341,7 +1343,7 @@ impl WatchWindow {
                             div()
                                 .relative()
                                 .min_h_0()
-                                .max_h(px(280.))
+                                .max_h(theme::ui(280.))
                                 .flex()
                                 .flex_col()
                                 .bg(rgb(0x10151d))
@@ -1383,7 +1385,7 @@ fn line_field(
     window: &Window,
     cx: &mut Context<WatchWindow>,
 ) -> impl IntoElement + use<> {
-    let inset = px(8.);
+    let inset = theme::ui(8.);
     let (before, selected, after) = line.parts();
     let all_selected = !selected.is_empty() && before.is_empty() && after.is_empty();
     let selection = if view.composer.marked().is_empty() {
@@ -1417,7 +1419,7 @@ fn line_field(
         .flex_none()
         .items_center()
         .px(inset)
-        .h(px(30.))
+        .h(theme::ui(30.))
         .border_1()
         .border_color(rgb(0x7196c2))
         .rounded_sm()
@@ -1436,7 +1438,7 @@ fn line_field(
                     .child(
                         div()
                             .w(caret_width)
-                            .h(px(16.))
+                            .h(theme::ui(16.))
                             .flex_none()
                             .bg(rgb(0xf1f5f9)),
                     )
@@ -1572,7 +1574,7 @@ impl EntityInputHandler for WatchWindow {
 
 impl Render for WatchWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_rem_size(REM);
+        window.set_rem_size(theme::ui(REM));
         let driving = self.control.driving;
         let label = if driving { "Hand back" } else { "Take control" };
         let ended = self.ended.is_some();
@@ -1618,7 +1620,7 @@ impl Render for WatchWindow {
         let view = cx.entity();
         let enabled = live && self.pending.is_none();
         let toolbar_row = div()
-            .h(BAR)
+            .h(theme::ui(BAR))
             .flex_none()
             .px_3()
             .gap_3()
@@ -1661,12 +1663,12 @@ impl Render for WatchWindow {
                     .flex_1()
                     .truncate()
                     .text_sm()
-                    .line_height(px(16.))
+                    .line_height(theme::ui(16.))
                     .child(status),
             )
             .child(
                 div()
-                    .max_w(px(130.))
+                    .max_w(theme::ui(130.))
                     .truncate()
                     .text_sm()
                     .child(format!("Tab {}", self.tab.0)),
@@ -1683,12 +1685,12 @@ impl Render for WatchWindow {
             .children(notice.map(|message| {
                 div()
                     .id("notice")
-                    .max_h(px(54.))
+                    .max_h(theme::ui(54.))
                     .overflow_y_scroll()
                     .px_3()
                     .pb_2()
                     .text_sm()
-                    .line_height(px(18.))
+                    .line_height(theme::ui(18.))
                     .whitespace_normal()
                     .child(message.to_owned())
             }))
@@ -2078,8 +2080,8 @@ mod tests {
                 size(viewport.width, viewport.height - toolbar_height),
             )
         };
-        let normal = frame_bounds(BAR);
-        let with_notice = frame_bounds(BAR + px(36.));
+        let normal = frame_bounds(px(BAR));
+        let with_notice = frame_bounds(px(BAR + 36.));
         let center = point(px(210.), px(169.));
         assert_eq!(
             point_on_frame(center, with_notice, css, false),
@@ -2089,7 +2091,7 @@ mod tests {
             point_on_frame(center, normal, css, false),
             Some([400., 200.])
         );
-        let notice = point(px(210.), BAR + px(10.));
+        let notice = point(px(210.), px(BAR + 10.));
         assert!(point_on_frame(notice, with_notice, css, false).is_none());
         assert_eq!(
             point_on_frame(notice, with_notice, css, true),

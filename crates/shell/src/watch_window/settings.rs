@@ -36,6 +36,7 @@ const NAMES_SECTIONS: f32 = 640.;
 const OFFER: Offer = Offer {
     sections: &[
         Section::Tabs,
+        Section::Appearance,
         Section::Sessions,
         Section::Agents,
         Section::Journal,
@@ -59,10 +60,14 @@ const OFFER: Offer = Offer {
             "Choose the engine for new agent workspaces, and manage idle tabs. Sleep and the limit are for Chromium: an idle Firefox tab only slows down."
         }
         Section::Tabs => "Choose the engine for new agent workspaces, and manage idle tabs.",
+        Section::Appearance => {
+            "How large the browser's own controls are. A page you watch gets the room they leave."
+        }
         Section::Agents => "How often a tab you watch or drive is drawn.",
         Section::Service => "When the browser service stops on its own.",
         _ => section.description(),
     },
+    size_hint: None,
     restarts: false,
 };
 
@@ -554,7 +559,7 @@ mod tests {
         press(cx, "up", false);
         assert_eq!(section(cx), Section::Tabs, "the first stays");
         press(cx, "down", false);
-        assert_eq!(section(cx), Section::Sessions);
+        assert_eq!(section(cx), Section::Appearance);
         for _ in 0..OFFER.sections.len() {
             press(cx, "down", false);
         }
@@ -579,6 +584,7 @@ mod tests {
             for section in OFFER.sections {
                 let row = match section {
                     Section::Tabs => "settings-Tabs",
+                    Section::Appearance => "settings-Appearance",
                     Section::Sessions => "settings-Sessions",
                     Section::Agents => "settings-Agents",
                     Section::Journal => "settings-Journal",
@@ -590,5 +596,28 @@ mod tests {
                 assert_eq!(view.read_with(cx, |view, _| view.section()), *section);
             }
         }
+    }
+
+    #[gpui::test]
+    fn the_largest_interface_size_fits_the_narrowest_window(cx: &mut TestAppContext) {
+        let state = tempfile::tempdir().unwrap();
+        let window = home(cx, state.path());
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.simulate_resize(gpui::size(px(420.), px(260.)));
+        open_without_a_service(cx);
+        press(cx, "down", false);
+        let strip = |cx: &mut VisualTestContext| cx.debug_bounds("settings-Tabs").unwrap();
+        let before = strip(cx).size.height;
+        let largest = cx.debug_bounds("interface-size-150").unwrap();
+        cx.simulate_click(largest.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(strip(cx).size.height, before * 1.5);
+        assert_eq!(crate::interface_size(state.path()), 150);
+        for percent in crate::INTERFACE_SIZES {
+            let selector: &str = format!("interface-size-{percent}").leak();
+            let button = cx.debug_bounds(selector).expect(selector);
+            assert!(button.right() <= px(420.), "{selector}: {button:?}");
+        }
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
     }
 }
