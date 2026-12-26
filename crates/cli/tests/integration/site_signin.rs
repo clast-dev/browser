@@ -43,7 +43,10 @@ async fn request_site_signin_prints_what_it_copied_and_why_it_cannot() {
     let (code, out, err) = run(&socket, &grant.token, &ask).await;
     assert_eq!((code, out.as_str()), (1, ""), "{err}");
     assert!(err.contains("HostUnavailable"), "{err}");
-    assert!(err.contains("ask the person to open it"), "{err}");
+    // #927: opening the app helps only where it holds the person's sign-ins.
+    let mac = cfg!(target_os = "macos");
+    assert_eq!(err.contains("ask the person to open it"), mac, "{err}");
+    assert_eq!(err.contains("app on a Mac for now"), !mac, "{err}");
 
     let mut host = ProfileHost::attach(Client::connect(&socket, &owner).await.unwrap())
         .await
