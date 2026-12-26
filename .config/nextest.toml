@@ -11,12 +11,24 @@ default-filter = "not (binary(site_cookies) | binary(context_fixtures))"
 slow-timeout = "60s"
 
 [test-groups]
-# `SLOTS` in crates/service/tests/firefox.rs allows two Firefox services per
-# process, because ten Firefox starts at once outran the service's wait. With
-# one process per test and every Firefox binary running side by side, this
-# keeps every live Firefox test to two at a time.
-firefox = { max-threads = 2 }
+# Each test has its own process. Share two slots across binaries and engines
+# so their in-process limits cannot multiply. Some tests use several browsers.
+live-browser = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = "binary_id(clast-browser-service::firefox) | binary_id(clast-browser-engine-firefox::firefox) | binary_id(clast-browser-cli::firefox_mcp)"
-test-group = "firefox"
+filter = """
+    package(clast-browser-engine-chromium)
+  | binary_id(clast-browser-engine-firefox::firefox)
+  | binary_id(clast-browser-service::firefox)
+  | binary_id(clast-browser-service::chromium)
+  | binary_id(clast-browser-service::chromium_profile)
+  | binary_id(clast-browser-service::acceptance)
+  | binary_id(clast-browser-cli::firefox_mcp)
+  | binary_id(clast-browser-cli::integration)
+  | binary_id(clast-browser-cli::socket_activation)
+  | binary_id(clast-browser-mcp::contract)
+  | (binary_id(clast-browser-shell::launch) & test(=a_running_service_is_attached_not_started_again))
+  | binary_id(clast-browser-shell::live)
+  | ((package(clast-browser-shell) | package(clast-browser-view)) & test(personal::))
+"""
+test-group = "live-browser"
