@@ -261,7 +261,7 @@ impl Actor {
                 }
                 Some(job) = self.work.join_next(), if !self.work.is_empty() => {
                     match job {
-                        Ok(Job::Download(guid)) => { self.downloads.remove(&guid); }
+                        Ok(Job::Download(guid)) => self.finished(&guid),
                         Ok(Job::Picker(key)) => { self.pickers.remove(&key); }
                         Err(_) => break,
                     }
@@ -635,8 +635,8 @@ impl Actor {
             running: true,
         };
         if asked.is_none() && !(asks && tab.is_some()) {
-            // Dropping the job asks Chromium to cancel and removes anything
-            // already on disk. Terminal progress also cleans up a racing write.
+            // Dropping the job asks Chromium to cancel. Terminal progress
+            // removes what is at the final name by then.
             if let Some(tab) = tab {
                 tokio::spawn(async move { tab.settle(&mut from).await });
             }
@@ -667,6 +667,14 @@ impl Actor {
         });
     }
 
+    /// Its job ended, and with it the last use of the file.
+    fn finished(&mut self, guid: &str) {
+        self.downloads.remove(guid);
+        if let Some(staging) = &self.staging {
+            staging.discard(guid);
+        }
+    }
+
     fn progress(&mut self, p: &Value) {
         let Some(guid) = guid(p) else { return };
         let terminal = match p["state"].as_str() {
@@ -683,7 +691,10 @@ impl Actor {
             // no permission to remain. This directory belongs to this context.
             if terminal != Progress::Running {
                 staging.discard(guid);
-            } else if staging.in_progress(guid) {
+            }
+            // Chromium keeps the part of an interrupted download to resume it,
+            // until it is cancelled.
+            if terminal == Progress::Failed || staging.in_progress(guid) {
                 self.cdp.send_and_forget(
                     None,
                     "Browser.cancelDownload",
@@ -843,7 +854,6 @@ impl Drop for Transfer {
                 json!({ "browserContextId": self.context, "guid": self.guid }),
             );
         }
-        self.staging.discard(&self.guid);
     }
 }
 
@@ -1106,9 +1116,10 @@ mod tests {
         send(actor, None, method, json!({ "targetInfo": info }));
     }
 
+    const GUID: &str = "00000000-0000-0000-0000-000000000000";
+
     fn download(actor: &mut Actor, app: &App) -> Vec<(String, String)> {
-        let guid = "00000000-0000-0000-0000-000000000000";
-        let params = json!({ "frameId": "B", "guid": guid, "url": "https://one.test/file" });
+        let params = json!({ "frameId": "B", "guid": GUID, "url": "https://one.test/file" });
         send(actor, None, "Browser.downloadWillBegin", params);
         std::mem::take(&mut lock(&app.0))
     }
@@ -1163,5 +1174,54 @@ mod tests {
             download(&mut actor, &app),
             asked("t2", "https://three.test")
         );
+    }
+
+    /// #935: Chromium renames the part while it is told to cancel. If the part
+    /// is gone by then, an empty file stays at the final name.
+    #[test]
+    fn a_refused_download_leaves_its_part_to_chromium() {
+        let (mut actor, app) = opened(false);
+        let (cdp, mut sent, _events) = crate::cdp::tests::detached_cdp(Duration::from_secs(1));
+        actor.cdp = Arc::new(cdp);
+        let profile = tempfile::tempdir().unwrap();
+        let staging = Arc::new(Staging::new(profile.path()).unwrap());
+        let complete = staging.path().join(GUID);
+        let part = staging.path().join(format!("{GUID}.crdownload"));
+        actor.staging = Some(staging);
+        let mut cancels = || {
+            std::iter::from_fn(|| sent.try_recv().ok())
+                .filter(|sent| String::from_utf8_lossy(sent).contains("Browser.cancelDownload"))
+                .count()
+        };
+        let progress = |actor: &mut Actor, state: &str| {
+            let params = json!({ "guid": GUID, "state": state });
+            send(actor, None, "Browser.downloadProgress", params);
+        };
+
+        // It completes before Chromium hears of the refusal.
+        std::fs::write(&complete, "complete").unwrap();
+        progress(&mut actor, "completed");
+        assert!(!complete.exists());
+
+        // It completes just as the job that refused it ends.
+        let running = watch::channel(Progress::Running).0;
+        actor.downloads.insert(GUID.into(), running);
+        std::fs::write(&complete, "complete").unwrap();
+        progress(&mut actor, "completed");
+        assert!(complete.exists());
+        actor.finished(GUID);
+        assert!(!complete.exists());
+
+        std::fs::write(&part, "part").unwrap();
+        assert_eq!(cancels(), 0);
+        download(&mut actor, &app);
+        assert_eq!(cancels(), 1);
+        // Interrupted by a failed move: Chromium keeps the part until it is
+        // cancelled, and forgets the empty file.
+        std::fs::write(&complete, "").unwrap();
+        progress(&mut actor, "canceled");
+        assert_eq!(cancels(), 1);
+        assert!(part.exists());
+        assert!(!complete.exists());
     }
 }
