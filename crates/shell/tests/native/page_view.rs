@@ -37,6 +37,8 @@ use tokio::sync::{Notify, oneshot};
 
 type ShellWindow = WindowHandle<Root>;
 
+#[path = "buttons.rs"]
+mod buttons;
 #[path = "../support/history_button.rs"]
 mod history_button;
 #[path = "menu_keys.rs"]
