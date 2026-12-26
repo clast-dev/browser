@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 mod files;
 mod host;
@@ -19,10 +20,9 @@ pub use clast_browser_engine::{
 };
 use clast_browser_engine::{Context, Engine, Result as EngineResult};
 use clast_browser_engine_chromium::{
-    Chromium, ChromiumContext, HeldChrome, LaunchOptions, PageDiscovery, default_cache_dir,
-    hold_chrome,
+    Chromium, ChromiumContext, HeldChrome, LaunchOptions, default_cache_dir, hold_chrome,
 };
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 /// Only presentation and navigation reach the window. Opening, closing
 /// and the lifetime of the profile stay with the view host. The service
@@ -80,6 +80,9 @@ impl Drop for Loading {
     }
 }
 
+/// How long Chromium gets to say which tabs pages opened.
+const SETTLE_WITHIN: Duration = Duration::from_secs(2);
+
 /// The desk, and this context's number there.
 struct Asking(Arc<Desk>, u64);
 
@@ -93,7 +96,9 @@ pub enum DialogOutcome {
 }
 
 impl PersonalContext {
-    fn new(context: ChromiumContext, desk: Option<&Arc<Desk>>) -> Self {
+    fn new(context: ChromiumContext, desk: Option<&Arc<Desk>>, changed: &Arc<Notify>) -> Self {
+        let changed = changed.clone();
+        context.observe_tabs(Box::new(move |_, _| changed.notify_one()));
         let asking = desk.map(|desk| {
             let (sink, number) = desk.sink();
             context.set_app_requests(sink);
@@ -109,10 +114,26 @@ impl PersonalContext {
         self.3.0.clone()
     }
 
+    /// Whether `tab` waits for a page that has yet to replace the one it
+    /// shows. Holds where [`PersonalContext::loading`] missed events.
+    pub async fn opening(&self, tab: &TabId) -> bool {
+        self.0.opening(tab).await.unwrap_or(false)
+    }
+
     /// Whether a download goes on that the person wants.
     fn saving(&self) -> bool {
         let asking = self.2.as_ref();
         asking.is_some_and(|Asking(desk, number)| desk.saving(*number))
+    }
+
+    /// Whether it has no tab and no wanted download. A page may have opened a
+    /// tab just before the last one closed.
+    async fn unused(&self) -> bool {
+        if self.saving() {
+            return false;
+        }
+        let _ = tokio::time::timeout(SETTLE_WITHIN, self.0.settle_popups()).await;
+        self.0.tab_ids().await.is_empty() && !self.saving()
     }
 
     /// An agent put files in an input of `tab`, whose question may be open.
@@ -243,7 +264,8 @@ struct Running {
     ending: bool,
     desk: Option<Arc<Desk>>,
     isolated: Vec<Session>,
-    discovery: PageDiscovery,
+    /// Told when a tab of any session opens or closes.
+    changed: Arc<Notify>,
     engine: Chromium,
     context: Arc<PersonalContext>,
     tabs: HashSet<TabId>,
@@ -252,31 +274,51 @@ struct Running {
 
 struct Session {
     context: Arc<PersonalContext>,
-    discovery: PageDiscovery,
     tabs: HashSet<TabId>,
 }
 
 impl Personal {
-    pub async fn pages_changed(&mut self) {
-        match &mut self.running {
-            Some(running) => running.discovery.changed().await,
-            None => std::future::pending().await,
+    /// Resolves when [`Personal::sync_pages`] may have something new, or
+    /// Chromium is gone.
+    pub async fn pages_changed(&self) {
+        let Some(running) = &self.running else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            () = running.changed.notified() => {}
+            () = running.engine.ended() => {}
         }
     }
 
-    pub async fn sync_pages(&mut self) -> Result<(Vec<TabId>, Vec<TabId>), String> {
-        let Some(running) = &mut self.running else {
-            return Ok(Default::default());
+    /// Waits until each page there is now is a tab [`Personal::sync_pages`]
+    /// knows, or refused.
+    pub async fn settle_pages(&self) -> Result<(), String> {
+        let Some(running) = &self.running else {
+            return Ok(());
         };
-        let mut tabs = running
-            .context
-            .0
-            .sync_pages(&mut running.discovery)
-            .await
-            .map_err(|e| e.to_string())?;
+        let isolated = running.isolated.iter().map(|session| &session.context);
+        let settled = async {
+            for context in isolated.chain([&running.context]) {
+                context.0.settle_popups().await?;
+            }
+            Ok::<_, EngineError>(())
+        };
+        match tokio::time::timeout(SETTLE_WITHIN, settled).await {
+            Ok(settled) => settled.map_err(|e| e.to_string()),
+            Err(_) => Err("Chromium did not list its tabs.".into()),
+        }
+    }
+
+    /// The tabs that pages opened and those that closed since the last call.
+    /// Never waits for a server.
+    pub async fn sync_pages(&mut self) -> (Vec<TabId>, Vec<TabId>) {
+        let Some(running) = &mut self.running else {
+            return Default::default();
+        };
+        let mut tabs = running.context.0.tab_ids().await;
         for session in &mut running.isolated {
-            let now = session.context.0.sync_pages(&mut session.discovery).await;
-            let before = std::mem::replace(&mut session.tabs, now.map_err(|e| e.to_string())?);
+            let now = session.context.0.tab_ids().await;
+            let before = std::mem::replace(&mut session.tabs, now);
             for tab in before.difference(&session.tabs) {
                 session.context.closed(tab);
             }
@@ -290,7 +332,7 @@ impl Personal {
         }
         running.tabs = tabs;
         self.end_unused().await;
-        Ok((opened, closed))
+        (opened, closed)
     }
 
     /// Ends what no tab and no wanted download needs any more. To be called
@@ -299,8 +341,16 @@ impl Personal {
         let Some(running) = &mut self.running else {
             return;
         };
-        (running.isolated).retain(|s| !s.tabs.is_empty() || s.context.saving());
-        if running.tabs.is_empty() && running.isolated.is_empty() && !running.context.saving() {
+        let mut at = 0;
+        while let Some(session) = running.isolated.get(at) {
+            if session.tabs.is_empty() && session.context.unused().await {
+                running.isolated.remove(at);
+            } else {
+                at += 1;
+            }
+        }
+        if running.tabs.is_empty() && running.isolated.is_empty() && running.context.unused().await
+        {
             self.shutdown().await;
         }
     }
@@ -428,20 +478,15 @@ impl Running {
             &held.exe,
             &LaunchOptions {
                 profile: Some(profile.to_owned()),
+                adopt_popups: true,
                 ..LaunchOptions::default()
             },
         )
         .await
         .map_err(|error| error.to_string())?;
+        let changed = Arc::new(Notify::new());
         let context = match engine.create_context().await {
-            Ok(context) => Arc::new(PersonalContext::new(context, desk.as_ref())),
-            Err(error) => {
-                engine.close().await;
-                return Err(error.to_string());
-            }
-        };
-        let discovery = match context.0.discover_pages().await {
-            Ok(discovery) => discovery,
+            Ok(context) => Arc::new(PersonalContext::new(context, desk.as_ref(), &changed)),
             Err(error) => {
                 engine.close().await;
                 return Err(error.to_string());
@@ -451,7 +496,7 @@ impl Running {
             ending: false,
             desk,
             isolated: Vec::new(),
-            discovery,
+            changed,
             engine,
             context,
             tabs: HashSet::new(),
@@ -474,12 +519,14 @@ impl Running {
                 .await
                 .map_err(|e| e.to_string())?;
             // Before the tab: its page gets the file handling as it opens.
-            let context = Arc::new(PersonalContext::new(context, self.desk.as_ref()));
-            let discovery = (context.0.discover_pages().await).map_err(|e| e.to_string())?;
+            let context = Arc::new(PersonalContext::new(
+                context,
+                self.desk.as_ref(),
+                &self.changed,
+            ));
             let tab = (context.0.open_tab(None).await).map_err(|e| e.to_string())?;
             self.isolated.push(Session {
                 context,
-                discovery,
                 tabs: HashSet::from([tab.clone()]),
             });
             self.tabs.insert(tab.clone());
@@ -501,7 +548,6 @@ impl Running {
 mod tests {
     use super::*;
     use std::process::Command;
-    use std::time::Duration;
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
@@ -633,6 +679,134 @@ mod tests {
         assert!(!Arc::ptr_eq(&before, context));
         assert_eq!(context.tab_info(&tab).await.unwrap().url, "about:blank",);
         personal.close(&tab).await.unwrap();
+    }
+
+    /// Serves `body` as a page, and never answers `/silent`.
+    async fn page_beside_a_silent_one(body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut request = String::new();
+                    let read = stream.read_line(&mut request).await;
+                    if read.is_err() || request.starts_with("GET /silent") {
+                        return std::future::pending().await;
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        origin
+    }
+
+    async fn click(browser: &Personal, tab: &TabId) {
+        let click = DriveInput::Click {
+            at: [40., 40.],
+            count: 1,
+        };
+        let context = browser.context_for(tab).unwrap();
+        context.drive(tab, &click).await.unwrap();
+    }
+
+    /// The tabs a page opened, once the window hears of one.
+    async fn opened(browser: &mut Personal) -> Vec<TabId> {
+        let opened = async {
+            loop {
+                browser.pages_changed().await;
+                let mut opened = browser.sync_pages().await.0;
+                if !opened.is_empty() {
+                    browser.settle_pages().await.unwrap();
+                    opened.extend(browser.sync_pages().await.0);
+                    return opened;
+                }
+            }
+        };
+        let opened = tokio::time::timeout(Duration::from_secs(5), opened);
+        opened.await.expect("a tab, whatever its server does")
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_silent_server_opens_a_tab_that_holds_up_no_other() {
+        let state = tempfile::tempdir().unwrap();
+        let link = "<a href=/silent target=_blank style='position:fixed;inset:0'>open</a>";
+        let origin = page_beside_a_silent_one(link).await;
+        let mut browser = Personal::new(state.path().into());
+        for isolated in [false, true] {
+            let tab = browser.open_in(isolated).await.unwrap();
+            let context = browser.context_for(&tab).unwrap().clone();
+            context.navigate(&tab, &origin).await.unwrap();
+            click(&browser, &tab).await;
+            let opened = opened(&mut browser).await;
+            let [silent] = &opened[..] else {
+                panic!("expected one tab, got {opened:?}")
+            };
+            assert_eq!(browser.is_isolated(silent), isolated);
+            assert!(context.loading().borrow().contains(silent));
+
+            let others = async {
+                let other = browser.open().await.unwrap();
+                let context = browser.context_for(&other).unwrap().clone();
+                context.navigate(&other, &origin).await.unwrap();
+                browser.close(&other).await.unwrap();
+            };
+            let others = tokio::time::timeout(Duration::from_secs(5), others);
+            others.await.expect("the silent tab holds nothing up");
+
+            context.stop(silent).await.unwrap();
+            // What Chromium held back comes with the stop.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!context.loading().borrow().contains(silent));
+            browser.close(silent).await.unwrap();
+        }
+        browser.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn one_click_opens_one_tab_and_a_load_none() {
+        let state = tempfile::tempdir().unwrap();
+        let mut browser = Personal::new(state.path().into());
+        for page in [
+            "<body style='position:fixed;inset:0' onclick=\"for (let i = 0; i < 4; i++) window.open('/silent?' + i)\"><script>window.open('/silent')</script>",
+            "<body style='position:fixed;inset:0' onclick=\"for (let i = 0; i < 4; i++) window.open('/silent?' + i, '_blank', 'noopener')\">",
+        ] {
+            let origin = page_beside_a_silent_one(page).await;
+            let tab = browser.open().await.unwrap();
+            let context = browser.context_for(&tab).unwrap().clone();
+            context.navigate(&tab, &origin).await.unwrap();
+            browser.settle_pages().await.unwrap();
+            assert_eq!(browser.sync_pages().await.0, [], "without a click");
+            for _ in 0..2 {
+                click(&browser, &tab).await;
+                assert_eq!(opened(&mut browser).await.len(), 1);
+            }
+        }
+        browser.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_tab_opened_just_before_the_last_one_closes_stays() {
+        let state = tempfile::tempdir().unwrap();
+        let link = "<a href=/silent target=_blank style='position:fixed;inset:0'>open</a>";
+        let origin = page_beside_a_silent_one(link).await;
+        let mut browser = Personal::new(state.path().into());
+        for isolated in [false, true] {
+            let tab = browser.open_in(isolated).await.unwrap();
+            let context = browser.context_for(&tab).unwrap().clone();
+            context.navigate(&tab, &origin).await.unwrap();
+            click(&browser, &tab).await;
+            browser.close(&tab).await.unwrap();
+            let opened = opened(&mut browser).await;
+            assert_eq!(opened.len(), 1);
+            assert_eq!(browser.is_isolated(&opened[0]), isolated);
+            browser.close(&opened[0]).await.unwrap();
+            assert!(browser.running.is_none(), "nothing is left");
+        }
     }
 
     async fn storage_fixture() -> String {

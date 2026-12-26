@@ -86,7 +86,7 @@ pub(super) fn start(
                 () = browser.pages_changed() => if browser.exited() {
                     None
                 } else {
-                    let closed = sync(browser, &mut loads, &updates).await.unwrap_or_default();
+                    let closed = sync(browser, &mut loads, &updates).await;
                     if stream.as_ref().is_some_and(|(shown, _)| closed.contains(shown)) {
                         stream = None;
                     }
@@ -151,7 +151,7 @@ pub(super) fn start(
                 Request::Share(tab, command) => {
                     // A tab its page opened before the code is known then.
                     if matches!(command, ShareCommand::Copy { .. }) {
-                        let Some(closed) = sync(browser, &mut loads, &updates).await else {
+                        if browser.settle_pages().await.is_err() {
                             // One that is not known yet could end up in
                             // reach of the code.
                             let failed = "Chromium did not list its tabs. Try again.";
@@ -159,7 +159,8 @@ pub(super) fn start(
                             let failed = Reply::Share(tab, failed);
                             let _ = updates.send(Update::Personal(failed)).await;
                             continue;
-                        };
+                        }
+                        let closed = sync(browser, &mut loads, &updates).await;
                         if stream
                             .as_ref()
                             .is_some_and(|(shown, _)| closed.contains(shown))
@@ -210,19 +211,13 @@ fn failed(tab: Option<Tab>, why: &str) -> Update {
 }
 
 /// Reads which tabs pages opened and closed, tells the window, and answers
-/// the closed ones, or `None` if Chromium does not say.
+/// the closed ones.
 async fn sync(
     browser: &mut Personal,
     loads: &mut std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
     updates: &mpsc::Sender<Update>,
-) -> Option<Vec<Tab>> {
-    let (opened, closed) = match browser.sync_pages().await {
-        Ok(changed) => changed,
-        Err(error) => {
-            let _ = updates.send(failed(None, &error)).await;
-            return None;
-        }
-    };
+) -> Vec<Tab> {
+    let (opened, closed) = browser.sync_pages().await;
     for id in opened {
         let isolated = browser.is_isolated(&id);
         let popup = Reply::Popup(Tab(id.0), isolated);
@@ -236,7 +231,7 @@ async fn sync(
         let gone = Reply::Tab(TabChange::Closed(tab.clone()));
         let _ = updates.send(Update::Personal(gone)).await;
     }
-    Some(closed)
+    closed
 }
 
 /// Starts `load` in `tab`, or without one ends the load the tab has. Loads
@@ -1092,6 +1087,87 @@ mod tests {
             .await
             .expect("popup must appear in the sidebar and close itself");
         }
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tab_of_a_silent_server_shows_that_it_loads() {
+        shows_that_it_loads("").await;
+    }
+
+    /// More messages than the window's events hold.
+    #[tokio::test]
+    async fn a_tab_of_a_silent_server_loads_when_events_are_lost() {
+        shows_that_it_loads(
+            "setTimeout(() => { for (let i = 0; i < 5000; i++) console.log(i) }, 75)",
+        )
+        .await;
+    }
+
+    /// Opens a tab of a silent server from a page whose click runs `script`.
+    async fn shows_that_it_loads(script: &str) {
+        use super::super::watch::DriveCommand;
+        use clast_browser_sdk::DriveInput;
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let page = state.path().join("page.html");
+        let link = format!(
+            "<title>page</title><a href='http://{}/' target=_blank onclick='{script}' style='position:fixed;inset:0'>open</a>",
+            silent.local_addr().unwrap()
+        );
+        std::fs::write(&page, link).unwrap();
+        let url = url::Url::from_file_path(&page).unwrap();
+        let (updates, mut rx) = mpsc::channel(32);
+        let (tx, task) = start(Some(state.path().to_owned()), None, updates);
+        tx.send(Request::Tab(TabCommand::Open(None))).await.unwrap();
+        let Some(Update::Personal(Reply::Tab(TabChange::Opened(tab)))) = rx.recv().await else {
+            panic!("open failed")
+        };
+        let (watch, show) = Watching::personal(tab.clone());
+        tx.send(Request::Show(show)).await.unwrap();
+        let load = Load::Address(url.to_string());
+        tx.send(Request::Tab(TabCommand::Load(tab, load)))
+            .await
+            .unwrap();
+        let shown = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Update::Personal(Reply::Tab(TabChange::Changed(row))) =
+                    rx.recv().await.unwrap()
+                    && row.title == "page"
+                    && !row.loading
+                {
+                    break;
+                }
+            }
+            let click = DriveInput::Click {
+                x: 40.,
+                y: 40.,
+                count: 1,
+            };
+            watch.drive.send(DriveCommand::Input(click)).unwrap();
+            let opened = loop {
+                if let Update::Personal(Reply::Popup(id, false)) = rx.recv().await.unwrap() {
+                    break id;
+                }
+            };
+            let (_popup, show) = Watching::personal(opened.clone());
+            tx.send(Request::Show(show)).await.unwrap();
+            loop {
+                if let Update::Personal(Reply::Tab(TabChange::Changed(row))) =
+                    rx.recv().await.unwrap()
+                    && row.tab == opened
+                {
+                    break row;
+                }
+            }
+        });
+        assert!(
+            shown
+                .await
+                .expect("a row before the server answers")
+                .loading
+        );
         drop(tx);
         task.await.unwrap();
     }

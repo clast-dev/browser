@@ -48,6 +48,10 @@ tools and the Web Inspector stay with WebKit. Use **Back to WebKit** to leave a
 Chromium tab running. Close it with ⌘W. Personal Chromium tabs dismiss JavaScript dialogs automatically. A
 confirmation or prompt gets Cancel, so sites that require OK may need WebKit.
 
+A page opens a tab only from a click or key press, one per input; Chromium
+closes the others. The tab is in the sidebar at once, also while its server
+takes long to answer, and other tabs keep working meanwhile.
+
 ### Downloads and file pickers
 
 The line above the page asks before a download is saved. **Save** puts it in

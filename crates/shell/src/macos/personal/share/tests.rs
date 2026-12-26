@@ -283,7 +283,7 @@ async fn an_agent_answers_dialogs_and_follows_tabs_its_page_opens() {
     // The window's actor does this when Chromium names a new page.
     let opened = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            f.personal.sync_pages().await.unwrap();
+            f.personal.sync_pages().await;
             let listed = agent.list_tabs().await.unwrap();
             if let Some(opened) = listed.into_iter().find(|t| t.tab != tab) {
                 return opened;
@@ -413,7 +413,7 @@ impl Fixture {
     async fn follow_link(&mut self, tab: &Tab) -> Tab {
         let page = TabId(tab.0.clone());
         let context = self.personal.context_for(&page).unwrap().clone();
-        let before = self.personal.sync_pages().await.unwrap();
+        let before = self.personal.sync_pages().await;
         assert!(before.0.is_empty(), "nothing opened yet");
         // The link takes the focus after the field and the two buttons.
         let field = DriveInput::Click {
@@ -427,7 +427,7 @@ impl Fixture {
         }
         let opened = async {
             loop {
-                let (opened, _) = self.personal.sync_pages().await.unwrap();
+                let (opened, _) = self.personal.sync_pages().await;
                 if let Some(page) = opened.into_iter().next() {
                     return Tab(page.0);
                 }
