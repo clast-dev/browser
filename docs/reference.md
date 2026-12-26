@@ -2690,9 +2690,8 @@ It cannot recognise:
 - anything in a binary body, or that the page encrypted, hashed or
   base64-encoded;
 - one that is split over several messages;
-- a password in a closed shadow root, one that came filled in an open shadow
-  root and nobody edited, or one a script sets and sends without any input to
-  the page.
+- a password in a closed shadow root, or one a script sets and sends without
+  any input to the page.
 
 It also hides some harmless values, such as a paging token.
 
@@ -2877,14 +2876,15 @@ With the `anchor_lookup` capability, `picked_anchor {tab, ref}` (SDK
 `client.anchors().picked`, feature `anchors`) saves an opaque anchor for a ref from the picker at
 the current revision. A ref without an anchor answers `unknown_ref`. The
 anchor includes the page URL and may contain untrusted page text. Keep it
-opaque when storing or passing it on. On Chromium, a password that the page
-copied reads `[secret]` in the URL and in the page text, by the rules for tab
-info. In the page text the start of one does too, from 4 characters on, as the
+opaque when storing or passing it on. A password that the page copied reads
+`[secret]` in the page text, on Chromium and WebKit, and on Chromium also in the
+URL, by the rules for tab info. In the page text the start of one does too, from 4 characters on, as the
 text can be cut off. The anchor still finds its element, with these limits:
 
 - With a hidden URL, until the service restarts. Then it answers `other_page`.
 - With hidden page text, in the workspace that saved it, for the last 256 such
-  anchors, until the service restarts. Otherwise it answers `missing`, or
+  anchors, until the service restarts. On WebKit the Mac app keeps them, for all
+  its workspaces together, until it quits. Otherwise it answers `missing`, or
   `other_page` when the URL does not match either.
 
 `lookup_anchor {tab, anchor}` (SDK `client.anchors().lookup`) returns one of
@@ -3529,20 +3529,27 @@ On an identifier-first sign-in, call `fill_login` on the username field, then
 on the password field of the next page: the person is asked once and the
 second fill uses the same login. Only the Mac app's profile windows declare `fill_login`. Its
 Snapshots hide password values, including fields the browser marked as
-passwords before the page revealed them. On Chromium, a copy the page keeps
-after the field is gone reads `[secret]` too, in names, text and the hosts and
-URLs of the page and its frames, for the last 256 values the tab's password
-fields held. A value of 1 to 3 characters is then hidden only where it is all of a
+passwords before the page revealed them. On Chromium and hosted WebKit, a copy
+the page keeps after the field is gone reads `[secret]` too, in names, text and
+the hosts and URLs of the page and its frames, for the last 256 values the tab's
+password fields held. A value of 1 to 3 characters is then hidden only where it is all of a
 text or parameter. The start of a password is not recognised: a page that copies
 `Hunter2` while `Hunter22` is being typed shows it in snapshots and the journal,
 as the label `Password` is also the start of `Password1`. The journal hides the same values, also ones no call typed.
+On WebKit the Mac app hides them itself and does not tell them to the service,
+which only learns that they changed, for [`since`](#only-what-changed), and how the
+page's address may be shown. Events still give the service the page's real address
+and title, which can hold a copy. A text of a WebKit snapshot that is cut off at 256
+characters does not end in the start of one either. With a workflow's secrets, and
+in the journal, a name, value or description there with a hidden password in it is
+hidden whole, and so is what follows the origin of an address with one.
 A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
-use the tab's real address. Tab info, tab lists, workflow reports and the notice
+use the tab's real address. On Chromium, tab info, tab lists, workflow reports and the notice
 that a tab was loaded again, also as an event, hide the same values in URLs and
 titles, and so do dialogs, the summary of a performance trace, the addresses
-in notes, element anchors, and the errors of calls on the tab and of workflow
-steps. An error of a tab that closed meanwhile keeps its code, and its message says
+in notes, and the errors of calls on the tab and of workflow steps. Element
+anchors hide them on WebKit too. An error of a tab that closed meanwhile keeps its code, and its message says
 only that the tab closed. The person's app reads its notes with the real
 address, and so does an app that shows and drives tabs for them. A tab that a
 page opened hides what the tab it came from held too. The other events, the

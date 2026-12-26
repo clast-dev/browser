@@ -701,6 +701,7 @@ async fn mcp_gets_the_tabs_notes_with_its_claim() {
         while let Ok(Some(call)) = calls.next_call().await {
             let reply = match call.call {
                 HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    held: None,
                     content: "- document\n  - button \"Save\" [ref=e1]".into(),
                     url: "http://fixture.test/a".into(),
                 }),

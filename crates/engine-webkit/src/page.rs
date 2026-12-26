@@ -11,13 +11,14 @@ use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
     ALT, AnchorMatch, Area, CONTROL, CaptureGeometry, Described, EngineError, InspectOptions,
-    InspectTarget, Inspected, Located, LoginField, META, PageSnapshot, Result, SHIFT, SearchLink,
-    SelectedOption, describe_expression, inspect_expression, parse_inspected,
+    InspectTarget, Inspected, Located, LoginField, META, Result, SHIFT, SearchLink, SelectedOption,
+    describe_expression, inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
 
 use crate::navigation::NavigationDelegate;
+use crate::passwords::Projected;
 use crate::sign_in;
 use crate::{backstage, dialog, full_page};
 use objc2::runtime::AnyObject;
@@ -79,6 +80,10 @@ struct Projection {
     url: String,
     text: String,
     issued: u64,
+    #[serde(default)]
+    cut: Vec<(usize, usize)>,
+    #[serde(default)]
+    held: Vec<String>,
     /// The root element is gone.
     #[serde(default)]
     stale: bool,
@@ -91,7 +96,7 @@ pub(crate) fn snapshot(
     url: String,
     root: Option<String>,
     show_revealed_passwords: bool,
-    reply: Sender<Result<PageSnapshot>>,
+    reply: Sender<Result<Projected>>,
 ) {
     let revision = delegate.revision();
     let root = match root.map(|r| (ref_number(&r), r)) {
@@ -131,10 +136,12 @@ pub(crate) fn snapshot(
             }
             let view = weak_view.load().ok_or_else(|| engine("web view closed"))?;
             remember(&view, first..first + projection.issued);
-            Ok(PageSnapshot {
+            Ok(Projected {
                 url,
                 text: projection.text,
                 revision,
+                cut: projection.cut,
+                fields: projection.held,
             })
         });
         let _ = reply.send(result);
@@ -1150,7 +1157,11 @@ pub(crate) fn is_visible(
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 enum Description {
-    Ok { described: String },
+    /// With what the page's password fields hold now.
+    Ok {
+        described: String,
+        held: Vec<String>,
+    },
     Stale,
 }
 
@@ -1159,7 +1170,7 @@ pub(crate) fn describe(
     view: &WKWebView,
     delegate: Retained<NavigationDelegate>,
     reference: String,
-    reply: Sender<Result<Described>>,
+    reply: Sender<Result<(Described, Vec<String>)>>,
 ) {
     let Some(number) = ref_number(&reference) else {
         let _ = reply.send(Err(EngineError::UnknownRef(reference)));
@@ -1169,14 +1180,15 @@ pub(crate) fn describe(
     let previously_issued = was_issued(view, number);
     let script = format!(
         "(() => {{ const node = globalThis.__clastPage?.nodes.get({number}); \
-         return JSON.stringify(node?.isConnected ? {{ status: 'ok', described: ({})(node) }} \
+         return JSON.stringify(node?.isConnected ? {{ status: 'ok', described: ({})(node), held: {} }} \
          : {{ status: 'stale' }}); }})()",
-        describe_expression()
+        describe_expression(),
+        dom_call("held", "null"),
     );
     evaluate_script(view, &script, move |result| {
         let result = result.and_then(|json| match parse(&json)? {
             _ if delegate.revision() != revision => Err(EngineError::StaleRef(reference)),
-            Description::Ok { described } => parse(&described),
+            Description::Ok { described, held } => Ok((parse(&described)?, held)),
             Description::Stale if previously_issued => Err(EngineError::StaleRef(reference)),
             Description::Stale => Err(EngineError::UnknownRef(reference)),
         });

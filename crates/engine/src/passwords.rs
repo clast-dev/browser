@@ -3,6 +3,9 @@
 //! world of every document and reports through [`BINDING`], which the page's
 //! own scripts cannot reach.
 
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+
 /// The isolated world [`WATCH`] runs in; the binding exists only there.
 pub const WORLD: &str = "clast-passwords";
 pub const BINDING: &str = "clastPassword";
@@ -14,7 +17,8 @@ const MAX_BYTES: usize = 1 << 20;
 /// Reports `[field, value, settled]`: each edit of a password field, and
 /// every password field's value when the page may be about to send it. A
 /// field that was a password field once counts after the page shows it as
-/// text. Registered first at the window, so no page listener stops it.
+/// text. Registered first at the window, so no page listener stops it. Fields
+/// in open shadow roots, which no selector reaches, take a walk of the page.
 pub const WATCH: &str = "(() => {
     const doc = crypto.getRandomValues(new Uint32Array(2)).join('-');
     const fields = new Map();
@@ -31,7 +35,16 @@ pub const WATCH: &str = "(() => {
         clastPassword(JSON.stringify([field.id, value, settled]));
     };
     const settle = () => {
-        for (const el of document.querySelectorAll('input[type=password i]')) note(el, true);
+        const roots = [document];
+        for (const root of roots) {
+            for (const el of root.querySelectorAll('input[type=password i]')) note(el, true);
+            const walk = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+            while (walk.nextNode()) {
+                const inner = walk.currentNode.shadowRoot;
+                // A form's control can have the name.
+                if (inner && inner instanceof ShadowRoot) roots.push(inner);
+            }
+        }
         for (const el of [...fields.keys()]) {
             note(el, true);
             if (!el.isConnected) fields.delete(el);
@@ -46,6 +59,14 @@ pub const WATCH: &str = "(() => {
     }
     addEventListener('keydown', (e) => { if (e.key === 'Enter') settle(); }, true);
 })()";
+
+/// Stands for `values`, in order, where they must not be told: another one
+/// says that they changed. Keyed, so that no value can be guessed from it, and
+/// the same only within this process.
+pub fn token(values: &[String]) -> String {
+    static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    format!("{:016x}", KEY.hash_one(values))
+}
 
 #[derive(Clone, Default)]
 pub struct Passwords(Vec<Held>);
@@ -65,6 +86,11 @@ impl Passwords {
         else {
             return;
         };
+        // Seen before its field reports it: the entry becomes the field's, and
+        // the page may have used it.
+        let held = self.0.len();
+        self.0.retain(|h| !h.field.is_empty() || h.value != value);
+        let settled = settled || self.0.len() < held;
         let last = self.0.iter_mut().rev().find(|h| h.field == field);
         // The service finds a value's starts by itself.
         match last {
@@ -77,6 +103,21 @@ impl Passwords {
                 value,
                 settled,
             }),
+        }
+        self.trim();
+    }
+
+    /// Takes what fields hold that [`WATCH`] did not report: nobody touched them
+    /// yet.
+    pub fn seen(&mut self, values: Vec<String>) {
+        for value in values {
+            if !self.0.iter().any(|h| h.value == value) {
+                self.0.push(Held {
+                    field: String::new(),
+                    value,
+                    settled: true,
+                });
+            }
         }
         self.trim();
     }
@@ -126,6 +167,18 @@ mod tests {
         assert_eq!(p.values().len(), MAX_VALUES);
         p.record("garbled");
         assert_eq!(p.values().len(), MAX_VALUES);
+        let mut seen = Passwords::default();
+        seen.record(&json!(["f1", "typed", true]).to_string());
+        seen.seen(vec!["typed".into(), "filled".into()]);
+        seen.record(&json!(["f1", "type", false]).to_string());
+        seen.record(&json!(["f2", "filled", true]).to_string());
+        assert_eq!(seen.values(), ["filled", "type", "typed"]);
+        assert_eq!(seen.0.len(), 3);
+        // Typing on in such a field keeps what it came with.
+        seen.seen(vec!["came".into()]);
+        seen.record(&json!(["f3", "came", false]).to_string());
+        seen.record(&json!(["f3", "came1", false]).to_string());
+        assert_eq!(seen.values(), ["came", "came1", "filled", "type", "typed"]);
         // After a reload the newer values stay when there are too many.
         let mut reloaded = Passwords::default();
         reloaded.record(&json!(["g1", "typed-later", true]).to_string());

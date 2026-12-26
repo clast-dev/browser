@@ -785,7 +785,10 @@ pub enum HostOp {
         since: Option<HostTrafficPoint>,
     },
     BriefTraffic,
-    PickStart,
+    PickStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        show_revealed_passwords: Option<bool>,
+    },
     PickCancel,
     SetMarkers {
         markers: Vec<MarkerTarget>,
@@ -1056,6 +1059,17 @@ pub enum HostOutcome {
     Error(ErrorBody),
 }
 
+/// What a host says of the passwords it hid in a snapshot, which never leave
+/// it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostHeld {
+    /// Another one says that the page's password fields held something new.
+    /// Nothing about them can be guessed from it.
+    pub token: String,
+    /// The page's address as clients may see it.
+    pub url: String,
+}
+
 /// Page text is plain here; the service marks it untrusted for clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1069,6 +1083,9 @@ pub enum HostResult {
     Snapshot {
         url: String,
         content: String,
+        /// From a host that keeps the passwords it hid in `content`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<HostHeld>,
     },
     Screenshot {
         png_base64: String,
