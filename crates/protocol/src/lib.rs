@@ -2628,16 +2628,41 @@ pub enum Op {
         request_revision: u64,
         text: String,
     },
-    /// Make a private draft on the same target without sending it.
+    /// Captures an element of the note's tab as it is now, for a reply or
+    /// follow-up that is not sent yet. Takes a ref as [`Op::NoteCreate`]
+    /// does. The [`Reply::NotePick`] stays private to its writer until then,
+    /// and replaces their earlier one for this note.
+    NotePick {
+        note: String,
+        tab: String,
+        r#ref: String,
+        revision: u64,
+    },
+    /// Forgets the writer's pick that no reply took.
+    NotePickDiscard {
+        note: String,
+    },
+    /// A pick's PNG as a [`Reply::Screenshot`].
+    NotePickImage {
+        note: String,
+        pick: u64,
+    },
+    /// Make a private draft on the same target without sending it, or on
+    /// the element of `pick`.
     NoteFollowUp {
         note: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pick: Option<u64>,
     },
-    /// Send a new request in an answered or resolved thread.
+    /// Send a new request in an answered or resolved thread. With `pick`,
+    /// it is about that element, and so is the capture of its answer.
     NoteReply {
         note: String,
         request_revision: u64,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pick: Option<u64>,
     },
     /// Fetch an earlier answer's PNG without including it in note lists.
     NoteRoundImage {
@@ -3616,6 +3641,10 @@ pub struct Note {
     /// `- button "Save"`.
     pub element: Untrusted,
     pub text: String,
+    /// What the current request is about, when its writer picked an element
+    /// again for it. The note's own element stays the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<NotePick>,
     pub status: NoteStatus,
     /// A PNG of the element was kept when it was pinned
     /// ([`NoteImage::Pinned`]).
@@ -3631,9 +3660,24 @@ pub struct NoteRound {
     pub round: u64,
     pub request_revision: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<NotePick>,
     pub status: NoteStatus,
     pub answer: Option<NoteAnswer>,
     pub screenshot: bool,
+}
+
+/// An element picked again for one request of a note ([`Op::NotePick`]), as
+/// it was then. Its PNG is behind [`Op::NotePickImage`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NotePick {
+    pub pick: u64,
+    pub url: String,
+    pub revision: u64,
+    /// Valid only in `revision`.
+    pub r#ref: String,
+    /// As [`Note::element`].
+    pub element: Untrusted,
 }
 
 fn captured_by_default() -> bool {
@@ -5068,6 +5112,8 @@ pub enum Reply {
     Notes {
         notes: Vec<Note>,
     },
+    /// Answers [`Op::NotePick`].
+    NotePick(NotePick),
     NoteMarkers(NoteMarkers),
     /// Answers [`Op::PickedAnchor`].
     Anchor {

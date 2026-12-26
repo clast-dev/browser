@@ -128,6 +128,7 @@ actions!(
         ToggleUsage,
         OpenSettings,
         ToggleHistory,
+        PickAgain,
         Quit
     ]
 );
@@ -2172,6 +2173,7 @@ impl Shell {
         }
         let shown = !covered || (frame.is_some() && self.watched_notes().is_some());
         self.layout_annotation(window, bounds, !shown, cx);
+        self.refocus_reply(window, cx);
         // A woken tab may fall back to Safari inspection. This rebuilds the
         // menus only when the checkmark changes.
         self.sync_menus(cx);
@@ -2592,6 +2594,7 @@ fn install_menus(cx: &App, inspectable: bool) {
             MenuItem::action("Default Interface Size", DefaultInterface),
             MenuItem::separator(),
             MenuItem::action("Resource Usage", ToggleUsage),
+            MenuItem::action("Pick Again for Reply", PickAgain),
             MenuItem::separator(),
             MenuItem::action("Developer Tools", InspectPage),
             MenuItem::action("Allow Safari Inspection", ToggleInspection).checked(inspectable),
@@ -2726,6 +2729,11 @@ impl Render for Shell {
                             .on_action(cx.listener(|shell, _: &ToggleInspection, _, cx| {
                                 shell.toggle_inspection(cx)
                             }))
+                    })
+                    .when(self.replying_to().is_some(), |frame| {
+                        frame.on_action(cx.listener(|shell, _: &PickAgain, window, cx| {
+                            shell.pick_again(window, cx);
+                        }))
                     })
                     .on_action(
                         cx.listener(|shell, _: &ToggleSidebar, _, cx| shell.toggle_sidebar(cx)),
@@ -3276,6 +3284,7 @@ fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("ctrl-cmd--", SmallerInterface, Some("BrowserShell")),
         KeyBinding::new("ctrl-cmd-0", DefaultInterface, Some("BrowserShell")),
         KeyBinding::new("cmd-alt-u", ToggleUsage, Some("BrowserShell")),
+        KeyBinding::new("cmd-alt-p", PickAgain, Some("BrowserShell")),
         // gpui-component binds ⌥⌘I to its own element inspector.
         KeyBinding::new("cmd-alt-i", gpui::NoAction, None),
         KeyBinding::new("cmd-alt-i", InspectPage, Some("BrowserShell")),

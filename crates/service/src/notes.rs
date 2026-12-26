@@ -16,7 +16,7 @@
 
 use clast_browser_protocol::{
     CaptureGeometry, ErrorBody, ErrorCode, Note, NoteAnswer, NoteCapture, NoteCaptureTarget,
-    NoteImage, NoteRound, NoteStatus, Reply,
+    NoteImage, NotePick, NoteRound, NoteStatus, Reply, Untrusted,
 };
 use sha2::{Digest, Sha256};
 
@@ -170,6 +170,43 @@ impl Png {
     }
 }
 
+/// An element captured for a note, before the note keeps it.
+pub(crate) struct Pinned {
+    pub(crate) url: String,
+    pub(crate) revision: u64,
+    pub(crate) r#ref: String,
+    pub(crate) label: Untrusted,
+    /// Its semantic path, or else its DOM anchor.
+    pub(crate) element: Option<Element>,
+    pub(crate) dom: Option<String>,
+    pub(crate) png: Option<Png>,
+}
+
+/// An element picked again for one request ([`NotePick`]).
+struct Pick {
+    shown: NotePick,
+    element: Option<Element>,
+    dom: Option<String>,
+    png: std::sync::Arc<Png>,
+    /// As [`Entry::hidden`], for its own texts.
+    hidden: Vec<(String, String)>,
+    /// The person's: no agent learns of it before it is sent.
+    host: bool,
+}
+
+impl Pick {
+    fn anchor(&self) -> Anchor {
+        Anchor {
+            element: self.element.clone(),
+            dom: self.dom.clone(),
+            url: self.shown.url.clone(),
+            pinned_revision: self.shown.revision,
+            pinned_ref: self.shown.r#ref.clone(),
+            forgotten: false,
+        }
+    }
+}
+
 /// Which tab grants a note was sent to.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sent {
@@ -194,6 +231,13 @@ struct Entry {
     element: Option<Element>,
     dom: Option<String>,
     pinned: Option<std::sync::Arc<Png>>,
+    /// The pin is the source note's: a follow-up without a pick of its own.
+    shares_pin: bool,
+    /// The picks of its requests, reached by [`Note::pick`] and
+    /// [`NoteRound::pick`].
+    picks: Vec<Pick>,
+    /// Those no reply took yet, one for each kind of writer.
+    pending: Vec<Pick>,
     host_draft: bool,
     sent: Sent,
     /// One slot per round, including the current one. Reopening never
@@ -218,7 +262,7 @@ impl Entry {
         Ok(())
     }
 
-    fn next_round(&mut self, text: Option<String>) -> Result<(), ErrorBody> {
+    fn check_rounds(&self) -> Result<(), ErrorBody> {
         if self.captures.len() >= MAX_ROUNDS {
             return Err(ErrorBody {
                 code: ErrorCode::NoteState,
@@ -227,6 +271,11 @@ impl Entry {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn next_round(&mut self, text: Option<String>) -> Result<(), ErrorBody> {
+        self.check_rounds()?;
         let round = self.captures.len() as u64;
         let answer = self
             .note
@@ -238,6 +287,7 @@ impl Entry {
             round,
             request_revision: self.note.request_revision.expect("stored request"),
             text: self.note.text.clone(),
+            pick: self.note.pick.clone(),
             status: self.note.status,
             screenshot: answer.as_ref().is_some_and(|a| a.screenshot),
             answer,
@@ -246,6 +296,7 @@ impl Entry {
         self.note.round = Some(round + 1);
         if let Some(text) = text {
             self.note.text = text;
+            self.note.pick = None;
             self.note.answer = None;
         }
         self.note.status = NoteStatus::Open;
@@ -289,12 +340,41 @@ impl Entry {
         }
     }
 
+    /// The anchor of the element the current request is about.
+    fn request_anchor(&self) -> Anchor {
+        let current = self.note.pick.as_ref().map(|pick| pick.pick);
+        (self.picks.iter())
+            .find(|pick| Some(pick.shown.pick) == current)
+            .map_or_else(|| self.anchor(), Pick::anchor)
+    }
+
+    /// Takes the writer's pending pick, which must be `wanted`; without one,
+    /// drops it.
+    fn take_pick(&mut self, wanted: Option<u64>, host: bool) -> Result<Option<Pick>, ErrorBody> {
+        let mine = self.pending.iter().position(|pick| pick.host == host);
+        if let Some(wanted) = wanted
+            && mine.is_none_or(|at| self.pending[at].shown.pick != wanted)
+        {
+            return Err(ErrorBody {
+                code: ErrorCode::NoteState,
+                message: format!(
+                    "note {} no longer has pick {wanted}; pick again or send only the text",
+                    self.note.note
+                ),
+            });
+        }
+        let mine = mine.map(|at| self.pending.remove(at));
+        Ok(mine.filter(|_| wanted.is_some()))
+    }
+
     fn image_bytes(&self) -> usize {
         // Linked drafts share their source pin for the entire workspace epoch.
+        let picks = self.picks.iter().chain(&self.pending);
         self.pinned
             .iter()
-            .filter(|_| self.note.linked_to.is_none())
-            .map(|pin| pin.as_ref())
+            .filter(|_| !self.shares_pin)
+            .chain(picks.map(|pick| &pick.png))
+            .map(|png| png.as_ref())
             .chain(self.captures.iter().flatten())
             .map(|png| png.bytes.len())
             .sum()
@@ -307,6 +387,8 @@ pub(crate) struct Notes {
     epoch: u32,
     /// Never reset, so an expired note's id never names a newer note.
     next: u64,
+    /// The same for picks.
+    next_pick: u64,
     /// Counts what the person sent: a tab grant reaches only what came after
     /// its claim.
     sends: u64,
@@ -355,9 +437,10 @@ impl Notes {
         host_draft: bool,
     ) -> Result<Note, ErrorBody> {
         self.at(epoch);
+        let shares_pin = note.linked_to.is_some();
         let png = pinned
             .as_deref()
-            .filter(|_| note.linked_to.is_none())
+            .filter(|_| !shares_pin)
             .map_or(0, |p| p.bytes.len());
         if self.items.len() >= MAX_NOTES || self.bytes() + png > MAX_IMAGE_BYTES {
             return Err(limit());
@@ -366,6 +449,7 @@ impl Notes {
         note.note = format!("n{}", self.next);
         note.status = NoteStatus::Draft;
         note.round = Some(1);
+        note.pick = None;
         note.history.clear();
         note.request_revision = Some(1);
         note.legacy_locked = false;
@@ -377,6 +461,9 @@ impl Notes {
             element,
             dom,
             pinned,
+            shares_pin,
+            picks: Vec::new(),
+            pending: Vec::new(),
             host_draft,
             sent: Sent::default(),
             captures: vec![None],
@@ -424,9 +511,7 @@ impl Notes {
         let kept = self.items.iter().find(|e| e.note.note == note.note);
         let hidden = kept.map_or(&[][..], |e| &e.hidden);
         for text in page_texts(note) {
-            if let Some((_, shown)) = hidden.iter().find(|(from, _)| from == text) {
-                text.clone_from(shown);
-            }
+            hide_text(text, hidden);
         }
     }
 
@@ -604,19 +689,106 @@ impl Notes {
         Ok(())
     }
 
+    /// Keeps `pinned` for the next reply or follow-up of its writer to note
+    /// `id`, in place of the one before.
+    pub(crate) fn pick(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        pinned: Pinned,
+        hidden: Vec<(String, String)>,
+        host: bool,
+        hides: bool,
+    ) -> Result<NotePick, ErrorBody> {
+        let png = pinned.png.expect("a pick has its capture");
+        let earlier = self.entry(epoch, id)?.pending.iter();
+        let freed: usize = (earlier.filter(|pick| pick.host == host))
+            .map(|pick| pick.png.bytes.len())
+            .sum();
+        if self.bytes() - freed + png.bytes.len() > MAX_IMAGE_BYTES {
+            return Err(limit());
+        }
+        self.next_pick += 1;
+        let mut shown = NotePick {
+            pick: self.next_pick,
+            url: pinned.url,
+            revision: pinned.revision,
+            r#ref: pinned.r#ref,
+            element: pinned.label,
+        };
+        let pending = &mut self.entry(epoch, id)?.pending;
+        pending.retain(|pick| pick.host != host);
+        pending.push(Pick {
+            shown: shown.clone(),
+            element: pinned.element,
+            dom: pinned.dom,
+            png: png.into(),
+            hidden: hidden.clone(),
+            host,
+        });
+        if hides {
+            pick_texts(&mut shown).for_each(|text| hide_text(text, &hidden));
+        }
+        Ok(shown)
+    }
+
+    pub(crate) fn discard_pick(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        host: bool,
+    ) -> Result<(), ErrorBody> {
+        self.entry(epoch, id)?.take_pick(None, host).map(drop)
+    }
+
+    pub(crate) fn pick_image(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        pick: u64,
+        host: bool,
+    ) -> Result<Png, ErrorBody> {
+        let e = self.entry(epoch, id)?;
+        let own = e.pending.iter().filter(|pick| pick.host == host);
+        (e.picks.iter().chain(own))
+            .find(|kept| kept.shown.pick == pick)
+            .map(|kept| (*kept.png).clone())
+            .ok_or_else(|| ErrorBody {
+                code: ErrorCode::NoteState,
+                message: format!("note {id} has no pick {pick}"),
+            })
+    }
+
     pub(crate) fn follow_up(
         &mut self,
         epoch: u32,
         id: &str,
         text: String,
+        pick: Option<u64>,
         host: bool,
     ) -> Result<Note, ErrorBody> {
         let e = self.entry(epoch, id)?;
         e.check_draft_access(host)?;
         let mut note = e.note.clone();
         note.text = text;
-        note.linked_to = Some(id.to_owned());
         let tab = e.tab.clone();
+        if let Some(pick) = e.take_pick(pick, host)? {
+            // Linked only once it is kept with a pin of its own.
+            note.linked_to = None;
+            note.url = pick.shown.url;
+            note.revision = pick.shown.revision;
+            note.r#ref = pick.shown.r#ref;
+            note.element = pick.shown.element;
+            let place = (pick.element, pick.dom);
+            let new = self
+                .create(epoch, note, tab, place, Some(pick.png), host)?
+                .note;
+            self.shows(&new, pick.hidden);
+            let e = self.entry(epoch, &new)?;
+            e.note.linked_to = Some(id.to_owned());
+            return Ok(e.note.clone());
+        }
+        note.linked_to = Some(id.to_owned());
         let place = (e.element.clone(), e.dom.clone());
         let (pinned, hidden) = (e.pinned.clone(), e.hidden.clone());
         let note = self.create(epoch, note, tab, place, pinned, host)?;
@@ -630,6 +802,8 @@ impl Notes {
         id: &str,
         revision: u64,
         text: String,
+        pick: Option<u64>,
+        host: bool,
     ) -> Result<Note, ErrorBody> {
         let e = self.entry(epoch, id)?;
         e.require_revision(Some(revision))?;
@@ -638,8 +812,17 @@ impl Notes {
             &[NoteStatus::Answered, NoteStatus::Resolved],
             NoteStatus::Open,
         )?;
+        e.check_rounds()?;
+        let pick = e.take_pick(pick, host)?;
         e.next_round(Some(text))?;
+        let mut hidden = Vec::new();
+        if let Some(mut pick) = pick {
+            e.note.pick = Some(pick.shown.clone());
+            hidden = std::mem::take(&mut pick.hidden);
+            e.picks.push(pick);
+        }
         let note = e.note.clone();
+        self.shows(id, hidden);
         self.sent_again(epoch, id)?;
         Ok(note)
     }
@@ -715,7 +898,7 @@ impl Notes {
         check(&e.note, ANSWERABLE, NoteStatus::Answered)?;
         Ok(Target {
             tab: e.tab.clone(),
-            anchor: e.anchor(),
+            anchor: e.request_anchor(),
             version: e.version,
         })
     }
@@ -806,12 +989,28 @@ impl Notes {
     }
 }
 
-/// What a note has of the page: its addresses and its element.
+fn hide_text(text: &mut String, hidden: &[(String, String)]) {
+    if let Some((_, shown)) = hidden.iter().find(|(from, _)| from == text) {
+        text.clone_from(shown);
+    }
+}
+
+/// What a note has of the page: its addresses and its elements.
 fn page_texts(note: &mut Note) -> impl Iterator<Item = &mut String> {
-    let earlier = note.history.iter_mut().filter_map(|r| r.answer.as_mut());
-    let answers = earlier.chain(&mut note.answer).map(|a| &mut a.url);
+    let earlier = (note.history.iter_mut()).map(|r| (&mut r.answer, &mut r.pick));
+    let rounds = earlier.chain([(&mut note.answer, &mut note.pick)]);
     let element = &mut note.element;
-    answers.chain([&mut note.url, &mut element.origin, &mut element.text])
+    rounds
+        .flat_map(|(answer, pick)| {
+            let answer = answer.iter_mut().map(|a| &mut a.url);
+            answer.chain(pick.iter_mut().flat_map(pick_texts))
+        })
+        .chain([&mut note.url, &mut element.origin, &mut element.text])
+}
+
+fn pick_texts(pick: &mut NotePick) -> impl Iterator<Item = &mut String> {
+    let element = &mut pick.element;
+    [&mut pick.url, &mut element.origin, &mut element.text].into_iter()
 }
 
 fn unknown(id: &str) -> ErrorBody {
@@ -1262,6 +1461,7 @@ mod tests {
                 text: "- button \"Save\"".into(),
             },
             text: "too small".into(),
+            pick: None,
             status: NoteStatus::Open,
             screenshot: false,
             answer: None,
@@ -1383,8 +1583,13 @@ mod tests {
         let target = notes.target(0, &id, Some(2)).unwrap();
         let answered = notes.answer(0, &id, &target, answer(2), png([1], 2));
         let asked = answered.unwrap().request_revision.unwrap();
-        notes.reply(0, &id, asked, "again".into()).unwrap();
-        let linked = notes.follow_up(0, &id, "other".into(), true).unwrap().note;
+        notes
+            .reply(0, &id, asked, "again".into(), None, true)
+            .unwrap();
+        let linked = notes
+            .follow_up(0, &id, "other".into(), None, true)
+            .unwrap()
+            .note;
 
         let kept = notes.list(0, true, true, |_, _| true);
         assert_eq!(kept.len(), 2);
@@ -1418,13 +1623,137 @@ mod tests {
         assert_eq!(notes.items[0].hidden.len(), 3);
     }
 
+    /// A draft that was sent and answered at request revision 2.
+    fn answered(notes: &mut Notes) -> String {
+        let id = draft(notes, 0).note;
+        notes.send(0, None, true);
+        notes.acknowledge(0, &id, Some(2)).unwrap();
+        let target = notes.target(0, &id, Some(2)).unwrap();
+        notes
+            .answer(0, &id, &target, answer(2), png([1], 2))
+            .unwrap();
+        id
+    }
+
+    fn pick(notes: &mut Notes, id: &str, r: &str, host: bool) -> u64 {
+        let pinned = Pinned {
+            url: "http://a/?open".into(),
+            revision: 2,
+            r#ref: r.into(),
+            label: Untrusted {
+                origin: "http://a".into(),
+                nonce: "n".into(),
+                text: format!("- menuitem \"{r}\""),
+            },
+            element: None,
+            dom: None,
+            png: Some(png(r, 2)),
+        };
+        let hidden = vec![("http://a/?open".into(), "http://a/?[secret]".into())];
+        let picked = notes.pick(0, id, pinned, hidden, host, false);
+        picked.unwrap().pick
+    }
+
+    #[test]
+    fn a_pick_belongs_to_one_request_and_keeps_the_first_element() {
+        let mut notes = Notes::default();
+        let id = answered(&mut notes);
+        let first = notes.items[0].note.clone();
+        let replaced = pick(&mut notes, &id, "e7", true);
+        let menu = pick(&mut notes, &id, "e8", true);
+        assert_eq!(notes.items[0].note, first, "nothing is sent yet");
+        assert!(notes.pick_image(0, &id, replaced, true).is_err());
+        let stale = notes.reply(0, &id, 2, "look".into(), Some(replaced), true);
+        assert_eq!(stale.unwrap_err().code, ErrorCode::NoteState);
+        assert_eq!(notes.items[0].note, first);
+
+        let reply = notes.reply(0, &id, 2, "look".into(), Some(menu), true);
+        let reply = reply.unwrap();
+        assert_eq!(reply.pick.as_ref().unwrap().r#ref, "e8");
+        assert_eq!((&reply.r#ref, &reply.url), (&first.r#ref, &first.url));
+        assert_eq!(reply.history[0].pick, None);
+        notes.acknowledge(0, &id, Some(3)).unwrap();
+        let target = notes.target(0, &id, Some(3)).unwrap();
+        assert_eq!(target.anchor.pinned_ref, "e8", "its answer shows the menu");
+        let marker = notes.marker(0, &id, "t1", true).unwrap();
+        assert_eq!(marker.pinned_ref, first.r#ref, "the badge stays");
+        notes
+            .answer(0, &id, &target, answer(3), png([3], 3))
+            .unwrap();
+
+        // Asked again, it is about the menu; the next text is not.
+        let (reopened, _) = notes
+            .step(0, &id, &[NoteStatus::Answered], NoteStatus::Open)
+            .unwrap();
+        assert_eq!(reopened.pick, reply.pick);
+        assert_eq!(reopened.history[1].pick, reply.pick);
+        notes.acknowledge(0, &id, Some(4)).unwrap();
+        let target = notes.target(0, &id, Some(4)).unwrap();
+        notes
+            .answer(0, &id, &target, answer(4), png([4], 4))
+            .unwrap();
+        let next = notes.reply(0, &id, 4, "fine".into(), None, true).unwrap();
+        assert_eq!(next.pick, None);
+        assert_eq!(next.history[2].pick, reply.pick);
+        assert_eq!(notes.pick_image(0, &id, menu, false).unwrap(), png("e8", 2));
+
+        let mut read = next.clone();
+        notes.hide(&mut read);
+        let shown = &read.history[1].pick.as_ref().unwrap().url;
+        assert_eq!(shown, "http://a/?[secret]");
+    }
+
+    #[test]
+    fn a_pick_is_private_to_its_writer_until_it_is_sent() {
+        let mut notes = Notes::default();
+        let id = answered(&mut notes);
+        let mine = pick(&mut notes, &id, "e7", true);
+        assert!(notes.pick_image(0, &id, mine, false).is_err());
+        pick(&mut notes, &id, "e8", false);
+        notes.discard_pick(0, &id, false).unwrap();
+        let theirs = notes.reply(0, &id, 2, "x".into(), Some(mine), false);
+        assert!(theirs.is_err());
+        assert_eq!(
+            notes.pick_image(0, &id, mine, true).unwrap(),
+            png("e7", 2),
+            "an agent cannot drop it"
+        );
+        notes
+            .reply(0, &id, 2, "only text".into(), None, true)
+            .unwrap();
+        assert!(notes.pick_image(0, &id, mine, true).is_err());
+        assert_eq!(notes.bytes(), 1, "its picture goes with it");
+    }
+
+    #[test]
+    fn a_follow_up_on_a_pick_has_a_pin_of_its_own() {
+        let mut notes = Notes::default();
+        let id = answered(&mut notes);
+        notes.items[0].pinned = Some(png([7], 1).into());
+        let menu = pick(&mut notes, &id, "e7", true);
+        let before = notes.bytes();
+        let new = notes
+            .follow_up(0, &id, "another issue".into(), Some(menu), true)
+            .unwrap();
+        assert_eq!(new.linked_to.as_ref(), Some(&id));
+        assert_eq!((&*new.r#ref, new.revision, new.pick), ("e7", 2, None));
+        assert!(new.screenshot);
+        let pinned = notes.image(0, &new.note, NoteImage::Pinned).unwrap();
+        assert_eq!(pinned, png("e7", 2));
+        assert_eq!(notes.bytes(), before);
+        assert_eq!(notes.items[0].note.status, NoteStatus::Answered);
+        assert!(notes.items[0].note.pick.is_none());
+    }
+
     #[test]
     fn a_linked_draft_shares_the_pin_even_at_the_image_limit() {
         let mut notes = Notes::default();
         let id = draft(&mut notes, 0).note;
         notes.items[0].pinned = Some(png(vec![7; MAX_IMAGE_BYTES], 1).into());
         notes.items[0].note.screenshot = true;
-        let separate = notes.follow_up(0, &id, "different".into(), true).unwrap();
+        let separate = notes
+            .follow_up(0, &id, "different".into(), None, true)
+            .unwrap();
         assert!(separate.screenshot);
         assert_eq!(notes.bytes(), MAX_IMAGE_BYTES);
         assert_eq!(
@@ -1447,7 +1776,7 @@ mod tests {
         notes
             .answer(0, &id, &target, answer(1), png(vec![0; MAX_IMAGE_BYTES], 1))
             .unwrap();
-        notes.reply(0, &id, 2, "second".into()).unwrap();
+        notes.reply(0, &id, 2, "second".into(), None, true).unwrap();
         notes.acknowledge(0, &id, Some(3)).unwrap();
         let target = notes.target(0, &id, Some(3)).unwrap();
         let saved = notes
@@ -1458,7 +1787,7 @@ mod tests {
         assert!(!saved.screenshot);
         assert_eq!(notes.bytes(), MAX_IMAGE_BYTES);
         assert!(notes.image(0, &id, NoteImage::Answer).is_err());
-        let next = notes.reply(0, &id, 3, "more".into()).unwrap();
+        let next = notes.reply(0, &id, 3, "more".into(), None, true).unwrap();
         assert!(next.history[0].screenshot);
         assert_eq!(
             notes.items[0].capture(1).unwrap().bytes.len(),
@@ -1481,17 +1810,21 @@ mod tests {
             .answer(0, &id, &first, answer(7), png([7], 7))
             .unwrap();
         let late = notes.target(0, &id, Some(2)).unwrap();
-        let reply = notes.reply(0, &id, 2, "next".into()).unwrap();
+        let reply = notes.reply(0, &id, 2, "next".into(), None, true).unwrap();
         assert!(reply.answer.is_none());
         assert_eq!(reply.history[0].status, NoteStatus::Answered);
-        assert!(notes.reply(0, &id, 2, "duplicate".into()).is_err());
+        assert!(
+            notes
+                .reply(0, &id, 2, "duplicate".into(), None, true)
+                .is_err()
+        );
         notes.acknowledge(0, &id, Some(3)).unwrap();
         let second = notes.target(0, &id, Some(3)).unwrap();
         let mut newer = answer(8);
         newer.text = "updated".into();
         notes.answer(0, &id, &second, newer, png([8], 8)).unwrap();
         assert!(notes.answer(0, &id, &late, answer(9), png([9], 9)).is_err());
-        assert!(notes.reply(0, &id, 2, "stale".into()).is_err());
+        assert!(notes.reply(0, &id, 2, "stale".into(), None, true).is_err());
         let (opened, _) = notes
             .step(0, &id, &[NoteStatus::Answered], NoteStatus::Open)
             .unwrap();
@@ -1505,7 +1838,9 @@ mod tests {
         }
         assert_eq!(notes.round_image(0, &id, 1).unwrap(), png([7], 7));
         assert_eq!(notes.round_image(0, &id, 2).unwrap(), png([8], 8));
-        let separate = notes.follow_up(0, &id, "different".into(), true).unwrap();
+        let separate = notes
+            .follow_up(0, &id, "different".into(), None, true)
+            .unwrap();
         assert_eq!(separate.linked_to.as_ref(), Some(&id));
         assert!(separate.history.is_empty());
         assert_eq!(separate.round, Some(1));
@@ -1526,6 +1861,8 @@ mod tests {
                 &id,
                 resolved.request_revision.unwrap(),
                 format!("request {i}"),
+                None,
+                true,
             );
             if i == MAX_ROUNDS {
                 assert_eq!(result.unwrap_err().code, ErrorCode::NoteState);

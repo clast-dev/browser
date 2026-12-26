@@ -44,7 +44,7 @@ pub enum Done {
 impl Done {
     fn of(work: &Work) -> Self {
         match work {
-            Work::Command(Command::Act(NotesAction::Annotate(_))) => Self::Annotate,
+            Work::Command(Command::Act(action)) if action.picks() => Self::Annotate,
             Work::Command(Command::Act(
                 NotesAction::Edit { .. } | NotesAction::Reply { .. } | NotesAction::FollowUp { .. },
             )) => Self::Edit,
@@ -211,7 +211,7 @@ impl Annotator {
     }
 
     async fn act(&mut self, action: NotesAction) -> Result<()> {
-        if matches!(action, NotesAction::Annotate(_)) && !self.driving {
+        if action.picks() && !self.driving {
             // Cancelling a composition nobody started does nothing in the
             // page, and takes the tab.
             let take = DriveInput::Compose {

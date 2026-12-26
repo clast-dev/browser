@@ -1,0 +1,41 @@
+<!doctype html>
+<title>States that pass</title>
+<style>
+	body { margin: 0; font: 14px sans-serif; }
+	body > * { position: absolute; left: 10px; box-sizing: border-box; }
+	#options { top: 10px; width: 120px; height: 30px; }
+	#menu { top: 50px; width: 200px; height: 80px; background: #207b7b; }
+	#row { top: 150px; width: 300px; height: 40px; background: #eee; }
+	#tool { position: absolute; left: 200px; top: 5px; width: 80px; height: 30px; }
+	#tool { border: 0; background: #d99a41; visibility: hidden; }
+	#row:hover #tool { visibility: visible; }
+	#gone { top: 210px; width: 120px; height: 30px; }
+</style>
+<button id="options" aria-expanded="false">Options</button>
+<div id="menu" role="menu" aria-label="Options" hidden>
+	<div role="menuitem" tabindex="-1">Archive</div>
+</div>
+<div id="row">Invoice 7 <button id="tool">Download</button></div>
+<button id="gone">Vanishing</button>
+<script>
+	const [options, menu] = ['options', 'menu'].map((id) => document.getElementById(id));
+	const open = (is) => {
+		menu.hidden = !is;
+		options.setAttribute('aria-expanded', is);
+	};
+	options.addEventListener('click', () => {
+		open(menu.hidden);
+		if (!menu.hidden) menu.firstElementChild.focus();
+	});
+	// It closes as menus do: when the focus leaves it, the window's included.
+	menu.addEventListener('focusout', () => open(false));
+	document.addEventListener('pointerdown', (e) => {
+		if (!menu.contains(e.target) && e.target !== options) open(false);
+	});
+	// Goes as soon as the picker's overlay has.
+	const gone = document.getElementById('gone');
+	new MutationObserver((changes) => {
+		const left = changes.flatMap((change) => [...change.removedNodes]);
+		if (gone.matches(':hover') && left.some((node) => node.popover === 'manual')) gone.remove();
+	}).observe(document.documentElement, { childList: true });
+</script>

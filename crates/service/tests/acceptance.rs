@@ -5462,6 +5462,99 @@ async fn a_picked_plain_div_survives_a_reload_and_a_round_trip() {
     assert_eq!(&viewport.crop[2..], &viewport.viewport);
 }
 
+/// #357: a reply is about an element as it is at the pick, with what a menu
+/// or a hover shows then. The note's own element and its earlier rounds stay.
+#[tokio::test]
+async fn a_reply_shows_the_state_that_was_picked_for_it() {
+    use clast_browser_sdk::NoteImage;
+    const TEAL: [u8; 3] = [0x20, 0x7b, 0x7b];
+    let (service, base) = (Service::start().await, fixtures().await);
+    let (mut ws, mut events) = service.subscribed().await;
+    let page = format!("{base}/note-states.html");
+    let tab = ws.open_tab(Some(&page)).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap();
+    let options = ref_of(&snap.content.text, r#"button "Options""#);
+    let note = ws
+        .notes()
+        .create_note(&tab, &options, snap.revision, "Check the menu", true)
+        .await
+        .unwrap();
+    let id = note.note.clone();
+    let mut request = ws.notes().send_notes().await.unwrap()[0]
+        .request_revision
+        .unwrap();
+    let pinned = ws.notes().note_image(&id, NoteImage::Pinned).await.unwrap();
+    let answer = async |ws: &mut Client, request| {
+        let ack = ws.notes().acknowledge_note_at(&id, request).await;
+        ack.unwrap();
+        let answered = ws.notes().answer_note_at(&id, request, "Done").await;
+        answered.unwrap()
+    };
+    answer(&mut ws, request).await;
+
+    // The pick's click leaves the menu open. It closes right after.
+    ws.click(&tab, &options).await.unwrap();
+    ws.pick_start(&tab).await.unwrap();
+    let open = ws.snapshot(&tab).await.unwrap().content.text;
+    let item = ref_of(&open, r#"menuitem "Archive""#);
+    ws.click(&tab, &item).await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = pick_result(&mut events, &tab.0).await
+    else {
+        panic!("the click did not pick in the menu");
+    };
+    let picked = ws.notes().pick_for_note(&id, &tab, &r#ref, revision).await;
+    let picked = picked.unwrap();
+    assert_eq!(ws.notes().list_notes(true).await.unwrap()[0].pick, None);
+    ws.press(&tab, None, "Tab").await.unwrap();
+    let closed = ws.snapshot(&tab).await.unwrap().content.text;
+    assert!(!closed.contains("Archive"), "{closed}");
+    let shot = ws.notes().note_pick_image(&id, picked.pick).await.unwrap();
+    assert!(decode(&shot.png).2.contains(&TEAL));
+
+    let reply = ws
+        .notes()
+        .reply_note_on(&id, request, "This is cut off", Some(picked.pick))
+        .await
+        .unwrap();
+    assert_eq!(reply.pick.as_ref(), Some(&picked));
+    assert_eq!(
+        (&reply.r#ref, &reply.element.text),
+        (&note.r#ref, &note.element.text)
+    );
+    assert_eq!(reply.history[0].pick, None);
+    let still = ws.notes().note_image(&id, NoteImage::Pinned).await.unwrap();
+    assert_eq!(still.png, pinned.png);
+
+    // The answer is a picture of the picked element too, once it is open.
+    request = reply.request_revision.unwrap();
+    ws.click(&tab, &options).await.unwrap();
+    let answered = answer(&mut ws, request).await.answer.unwrap();
+    assert!(!answered.element_missing);
+    let shot = ws.notes().note_image(&id, NoteImage::Answer).await.unwrap();
+    assert!(decode(&shot.png).2.contains(&TEAL));
+
+    // One that is gone by the time of its picture is refused, and the text
+    // can still go alone.
+    ws.pick_start(&tab).await.unwrap();
+    let snap = ws.snapshot(&tab).await.unwrap().content.text;
+    let gone = ref_of(&snap, r#"button "Vanishing""#);
+    ws.click(&tab, &gone).await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = pick_result(&mut events, &tab.0).await
+    else {
+        panic!("the click did not pick the button");
+    };
+    let refused = ws.notes().pick_for_note(&id, &tab, &r#ref, revision).await;
+    assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::StaleRef));
+    let reply = ws.notes().reply_note(&id, request, "Never mind").await;
+    let reply = reply.unwrap();
+    assert_eq!(reply.pick, None);
+    assert_eq!(reply.history[1].pick.as_ref(), Some(&picked));
+}
+
 /// #529: a note's badge follows its picked element through a reload, is
 /// drawn through the shared overlay, and no screenshot shows it.
 #[tokio::test]
