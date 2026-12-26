@@ -247,16 +247,15 @@ impl SettingsView {
                 div().into_any_element(),
             )],
         };
-        let card = div()
+        let heading = div()
+            .text_size(theme::ui(theme::TEXT_XS))
+            .text_color(theme::FG_3)
+            .child(model::AGENT_APPS_LABEL.to_uppercase());
+        div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::FG_3)
-                    .child(model::AGENT_APPS_LABEL.to_uppercase()),
-            )
+            .child(self.mark_row(Target::AgentApps, heading))
             .child(card().children(rows).children(apps.error().map(|error| {
                 div()
                     .px(theme::ui(14.))
@@ -272,8 +271,8 @@ impl SettingsView {
                     .child(
                         "Connect registers this app's clast-browser mcp with the agent through its own CLI and installs the /clast-browser skill.",
                     ),
-            );
-        self.mark_row(Target::AgentApps, card)
+            )
+            .into_any_element()
     }
 }
 

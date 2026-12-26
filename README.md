@@ -71,7 +71,7 @@ With `clast-browser` on your `PATH` (Homebrew's `bin`, or `~/.local/bin` for
 the script), run the command for your agent.
 
 ```sh
-claude mcp add clast-browser -- clast-browser mcp --engine chromium
+claude mcp add -s user clast-browser -- clast-browser mcp --engine chromium
 codex mcp add clast-browser -- clast-browser mcp --engine chromium
 agy mcp add clast-browser -- clast-browser mcp --engine chromium
 ```
