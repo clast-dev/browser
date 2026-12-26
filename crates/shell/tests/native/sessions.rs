@@ -19,6 +19,8 @@ use objc2_foundation::{NSPoint, NSString};
 use objc2_web_kit::WKWebView;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+#[path = "buttons.rs"]
+mod buttons;
 #[path = "../support/first_tab.rs"]
 mod first_tab;
 #[path = "../support/history_button.rs"]
@@ -811,9 +813,10 @@ async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surfac
     }
     // Buttons whose own tooltip the page would cover.
     let width = content.bounds().size.width as f32;
+    let control = toolbar_button(cx, &content, "Take control", |name| name == "Take control").await;
     for (name, x, y, expected) in [
         ("back", 254., 22., "Back"),
-        ("control", width - 90., 22., "Take control"),
+        ("control", control, 22., "Take control"),
         ("notes", width - 26., 22., "Show notes"),
         ("home", 100., 58., "Home"),
     ] {
@@ -835,6 +838,20 @@ async fn check_hints(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, surfac
         })
         .await;
     }
+}
+
+/// How far from the left the middle of the toolbar's button `wanted` names is.
+/// The buttons it stands between come and go with the tab.
+async fn toolbar_button(
+    cx: &mut AsyncApp,
+    content: &NSView,
+    label: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> f32 {
+    let frame = wait_for(cx, label, |_| buttons::find_button(content, false, &wanted)).await;
+    let middle = NSPoint::new(frame.origin.x + frame.size.width / 2., frame.origin.y);
+    let window = content.window().unwrap();
+    window.convertPointFromScreen(middle).x as f32
 }
 
 /// Hover `at` until a hint that `wanted` accepts shows; returns its card.
@@ -937,9 +954,12 @@ async fn check_tab_menu(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow) {
 
 async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine: &str) {
     let content = native.contentView().unwrap();
-    let x = content.bounds().size.width - 178.;
+    let x = toolbar_button(cx, &content, "the usage gauge", |name| {
+        name.ends_with("Toggle resource details")
+    })
+    .await;
     cx.update_window(env.window.into(), |_, window, cx| {
-        window.simulate_mouse_move(gpui::point(gpui::px(x as f32), gpui::px(22.)), cx);
+        window.simulate_mouse_move(gpui::point(gpui::px(x), gpui::px(22.)), cx);
     })
     .unwrap();
     let summary = wait_for(cx, "CPU gauge summary", |_| {
@@ -964,7 +984,7 @@ async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine
         .timer(Duration::from_millis(200))
         .await;
     capture(native, &format!("usage-{engine}-hover"));
-    click_at(native, x, 22.);
+    click_at(native, f64::from(x), 22.);
     cx.update_window(env.window.into(), |_, window, cx| {
         window.simulate_mouse_move(gpui::point(gpui::px(500.), gpui::px(300.)), cx);
     })
@@ -1001,28 +1021,31 @@ fn file_action(cx: &mut AsyncApp, env: &Env<'_>, title: &str) {
 }
 
 fn menu_action(cx: &mut AsyncApp, env: &Env<'_>, menu_name: &str, title: &str) {
-    env.window
-        .update(cx, |_, window, cx| {
-            let file = cx
-                .get_menus()
-                .unwrap()
-                .into_iter()
-                .find(|menu| menu.name == menu_name)
-                .unwrap();
-            let action = file
-                .items
-                .into_iter()
-                .find_map(|item| match item {
-                    gpui::OwnedMenuItem::Action { name, action, .. } if name == title => {
-                        Some(action)
-                    }
-                    _ => None,
-                })
-                .expect("menu action");
-            assert!(window.is_action_available(action.as_ref(), cx), "{title}");
-            window.dispatch_action(action, cx);
-        })
-        .unwrap();
+    // Through the untyped handle: the typed one holds `Root`, which the draw
+    // reads.
+    cx.update_window(*env.window, |_, window, cx| {
+        let file = cx
+            .get_menus()
+            .unwrap()
+            .into_iter()
+            .find(|menu| menu.name == menu_name)
+            .unwrap();
+        let action = file
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                gpui::OwnedMenuItem::Action { name, action, .. } if name == title => Some(action),
+                _ => None,
+            })
+            .expect("menu action");
+        // GPUI looks for the focused element in the last frame it drew. One
+        // focused since then, as a new tab's page, has no actions there. A
+        // key the person presses draws first too.
+        window.draw(cx).clear(cx);
+        assert!(window.is_action_available(action.as_ref(), cx), "{title}");
+        window.dispatch_action(action, cx);
+    })
+    .unwrap();
 }
 
 async fn other_engine(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, answer: &'static str) {
@@ -1467,9 +1490,6 @@ async fn check_menu_outlives_page(cx: &mut AsyncApp, env: &Env<'_>, native: &NSW
         file_action(cx, env, "Close Tab");
     }
     while let Some(tab) = watched(cx) {
-        // A window drawn since the last change has its actions.
-        cx.update_window(*env.window, |_, window, cx| window.draw(cx).clear(cx))
-            .unwrap();
         file_action(cx, env, "Close Tab");
         wait_for(cx, "the Chromium tab to close", |cx| {
             (watched(cx).as_ref() != Some(&tab)).then_some(())
