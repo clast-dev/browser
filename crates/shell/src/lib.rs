@@ -8,7 +8,7 @@ pub use clast_browser_kit::{
 };
 use clast_browser_kit::{drive, watched_input};
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod agents;
 pub mod alerts;
 #[cfg(any(target_os = "macos", test))]

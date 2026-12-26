@@ -637,9 +637,9 @@ async fn agent_apps_connect_and_fix(
         })
         .unwrap();
     wait_for(cx, "the agents to be read", |cx| {
-        cx.read_entity(shell, |shell, _| {
+        cx.read_entity(shell, |shell, cx| {
             shell
-                .agent_reports()?
+                .agent_reports(cx)?
                 .into_iter()
                 .any(|report| report.agent == Agent::Claude)
                 .then_some(())

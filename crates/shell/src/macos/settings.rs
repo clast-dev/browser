@@ -1,7 +1,7 @@
 //! The settings in the Mac's window: the sidebar lists the shared view's
 //! sections in place of the tabs, and the page area shows the one on show.
 //! The sections only this window has are here: the agent cursor's
-//! `agent-cursor.json`, the coding agents, and what macOS keeps.
+//! `agent-cursor.json`, and what macOS keeps.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -24,7 +24,7 @@ use super::login::{self, LoginItem};
 use super::sidebar_hint::{Place, hinted};
 use super::{Command, Shell, sidebar, theme};
 use crate::INTERFACE_SIZES;
-use crate::agents::{self, Action, Agent, Report, Status};
+use crate::agents::{Action, Agent, Report};
 use crate::login::AtLogin;
 use crate::settings::{self as model, CURSOR_GROUPS, Section};
 use crate::settings_search::{Entry, Target};
@@ -33,12 +33,10 @@ use crate::ui::settings::{
     page_width, problem, set_interface_size, setting_row, show, text_field,
 };
 
-mod agent_updates;
 mod import;
 mod passwords;
 mod preview;
 mod updates;
-pub(super) use agent_updates::{AgentUpdates, agent_updates};
 pub(super) use import::ImportProgress;
 pub(super) use preview::reduced as reduce_motion;
 pub(super) use updates::app_updates;
@@ -66,22 +64,10 @@ pub(super) struct SettingsUi {
     read: [Option<SystemTime>; 2],
     /// Start at login, as the system last reported it.
     login: LoginItem,
-    agents: AgentApps,
     import: Option<import::ImportUi>,
     passwords: Option<passwords::PasswordsUi>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
-}
-
-/// The coding agents' MCP entries, as their CLIs last reported.
-#[derive(Default)]
-struct AgentApps {
-    /// `None` until the first read finishes.
-    reports: Option<Vec<Report>>,
-    /// A CLI call is running; the buttons wait for it.
-    busy: bool,
-    /// The last change's failure.
-    error: Option<String>,
 }
 
 impl SettingsUi {
@@ -212,60 +198,8 @@ impl Shell {
         self.settings = Some(self.settings_ui(state_dir, window, cx));
         // The service's own values show which file values wait for a restart.
         self.send(Command::Settings, cx);
-        self.agent_apps(None, cx);
-        cx.notify();
-    }
-
-    /// Reads every agent's state, after first running `change` (an agent
-    /// and what to do to its entry). The agents' CLIs run on the background
-    /// executor, never on the UI thread.
-    fn agent_apps(&mut self, change: Option<(Agent, Action)>, cx: &mut Context<Self>) {
-        let Some(ui) = &mut self.settings else {
-            return;
-        };
-        // Once an update finishes, the window reads the agents again.
-        if ui.agents.busy || self.agent_updates.read(cx).running() {
-            return;
-        }
-        ui.agents.busy = true;
-        ui.agents.error = None;
-        let env = self.agents_env.clone();
-        cx.spawn(async move |shell, cx| {
-            let (error, reports) = cx
-                .background_executor()
-                .spawn(async move {
-                    let Some(env) = env.or_else(agents::Env::from_process) else {
-                        return (Some("HOME is not set".to_owned()), Vec::new());
-                    };
-                    let error = change.and_then(|(agent, action)| {
-                        agents::act(agent, action, &env)
-                            .err()
-                            .map(|e| format!("{} {}: {e}", action.label(), agent.label()))
-                    });
-                    (error, Agent::ALL.map(|a| agents::report(a, &env)).to_vec())
-                })
-                .await;
-            let _ = shell.update(cx, |shell, cx| {
-                if let (Some((agent, _)), None) = (change, &error) {
-                    shell.agent_updates.update(cx, |u, _| u.forget(agent));
-                }
-                if let Some(ui) = &mut shell.settings {
-                    ui.agents = AgentApps {
-                        reports: Some(reports),
-                        busy: false,
-                        error,
-                    };
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Shows what an update of the agents changed.
-    pub(super) fn agents_updated(&mut self, cx: &mut Context<Self>) {
-        if !self.agent_updates.read(cx).running() {
-            self.agent_apps(None, cx);
+        if let Some(ui) = &self.settings {
+            ui.view.update(cx, |view, cx| view.read_agents(cx));
         }
         cx.notify();
     }
@@ -327,7 +261,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> SettingsUi {
         let focus = self.focus.clone();
-        let view = cx.new(|cx| SettingsView::new(state_dir.clone(), OFFER, focus, window, cx));
+        let agents_env = self.agents_env.clone();
+        let view = cx.new(|cx| {
+            let mut view = SettingsView::new(state_dir.clone(), OFFER, focus, window, cx);
+            view.agents_env = agents_env;
+            view
+        });
         let mut subscriptions = vec![
             cx.observe(&view, |_, _, cx| cx.notify()),
             cx.subscribe_in(&view, window, |shell, _, event, window, cx| {
@@ -400,16 +339,15 @@ impl Shell {
                     };
                     // System Settings can turn the login item off or on.
                     let view = ui.view.read(cx);
-                    let (section, searching) = (view.section(), view.searching(cx));
-                    if section == Section::Service {
+                    let shows_cursor = view.shows(Section::AgentCursor, cx);
+                    if view.section() == Section::Service {
                         let login = login::status();
                         if login != ui.login {
                             ui.login = login;
                             cx.notify();
                         }
                     }
-                    if section == Section::AgentCursor
-                        && !searching
+                    if shows_cursor
                         && ui.preview.update(cx, |preview, _| {
                             preview.refresh_motion() || (window.is_visible() && preview.stalled())
                         })
@@ -445,7 +383,6 @@ impl Shell {
             tint,
             read: [None; 2],
             login: login::status(),
-            agents: AgentApps::default(),
             import: None,
             passwords: None,
             _subscriptions: subscriptions,
@@ -478,7 +415,6 @@ impl Shell {
                 match section {
                     Section::Import => self.prepare_cookie_import(window, cx),
                     Section::Passwords => self.prepare_passwords(),
-                    Section::Agents => self.agent_apps(None, cx),
                     _ => {}
                 }
                 cx.notify();
@@ -559,7 +495,7 @@ impl Shell {
         // The row says why when it shows; the window does otherwise.
         let shows_row = self.settings.as_ref().is_some_and(|ui| {
             ui.view.update(cx, |view, cx| {
-                let shows = view.section() == Section::Appearance && !view.searching(cx);
+                let shows = view.shows(Section::Appearance, cx);
                 if shows || result.is_ok() {
                     view.show_result(SIZE, result.clone());
                 }
@@ -612,16 +548,26 @@ impl Shell {
     /// The agents' states once read, and no change is running. For the
     /// native shell checks.
     #[doc(hidden)]
-    pub fn agent_reports(&self) -> Option<Vec<Report>> {
-        let apps = &self.settings.as_ref()?.agents;
-        apps.reports.clone().filter(|_| !apps.busy)
+    pub fn agent_reports(&self, cx: &gpui::App) -> Option<Vec<Report>> {
+        Some(self.agents.read(cx).reports()?.to_vec())
+    }
+
+    /// The app's first window updates the agents an older build connected.
+    pub(super) fn update_agents_at_start(&mut self, cx: &mut Context<Self>) {
+        let (dir, env) = (self.preferences.as_deref(), self.agents_env.clone());
+        self.agents
+            .clone()
+            .update(cx, |apps, cx| apps.start(dir, env, cx));
     }
 
     /// Runs `action` on `agent` as its button does. For the native shell
     /// checks.
     #[doc(hidden)]
     pub fn change_agent(&mut self, agent: Agent, action: Action, cx: &mut Context<Self>) {
-        self.agent_apps(Some((agent, action)), cx);
+        if let Some(ui) = &self.settings {
+            ui.view
+                .update(cx, |view, cx| view.change_agent(agent, action, cx));
+        }
     }
 
     /// Shows `section`. Also used by the native checks.
@@ -734,7 +680,6 @@ impl Shell {
             Section::Import => above(self.cookie_import_controls(ui, cx)),
             Section::Updates => above(self.updates_controls(cx)),
             Section::Passwords => above(self.passwords_controls(ui, cx)),
-            Section::Agents => above(self.agent_apps_card(ui, cx)),
             Section::Service => Own {
                 row: Some(self.login_row(ui, cx)),
                 ..Own::default()
@@ -844,98 +789,6 @@ impl Shell {
             ),
             cx,
         )
-    }
-
-    /// One row for each coding agent: its state, and the changes it allows.
-    fn agent_apps_card(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
-        let apps = &ui.agents;
-        let updates = self.agent_updates.read(cx);
-        let busy = apps.busy || updates.running();
-        let rows = match &apps.reports {
-            Some(reports) => reports
-                .iter()
-                .map(|report| {
-                    let agent = report.agent;
-                    let outcome = updates.outcome(agent);
-                    let failed = matches!(outcome, Some(Err(_)));
-                    let (hint, problems) = agent_text(report, outcome);
-                    let retry = failed.then(|| {
-                        Button::new(SharedString::from(format!("agent-{agent:?}-Retry")))
-                            .small()
-                            .primary()
-                            .label("Retry")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.update_agents(Some(agent), cx);
-                            }))
-                    });
-                    // Retry does what Connect and Fix would.
-                    let actions = report.actions().into_iter();
-                    let actions = actions.filter(|&a| !failed || a == Action::Remove);
-                    let buttons = actions.map(|action| {
-                        let button =
-                            Button::new(SharedString::from(format!("agent-{agent:?}-{action:?}")))
-                                .small()
-                                .label(action.label())
-                                .disabled(busy)
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    shell.agent_apps(Some((agent, action)), cx);
-                                }));
-                        if action == Action::Remove {
-                            button
-                        } else {
-                            button.primary()
-                        }
-                    });
-                    setting_row(
-                        report.agent.label(),
-                        Some(hint),
-                        None,
-                        problems,
-                        div()
-                            .flex()
-                            .gap_2()
-                            .children(retry)
-                            .children(buttons)
-                            .into_any_element(),
-                    )
-                })
-                .collect(),
-            None => vec![setting_row(
-                "Checking agents…",
-                None,
-                None,
-                None,
-                div().into_any_element(),
-            )],
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::FG_3)
-                    .child("AGENT APPS"),
-            )
-            .child(card().children(rows).children(apps.error.clone().map(|error| {
-                div()
-                    .px(theme::ui(14.))
-                    .py(theme::ui(10.))
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::NEGATIVE)
-                    .child(error)
-            })))
-            .child(
-                div()
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::FG_3)
-                    .child(
-                        "Connect registers this app's clast-browser mcp with the agent through its own CLI and installs the /clast-browser skill.",
-                    ),
-            )
-            .into_any_element()
     }
 
     fn cursor_controls(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
@@ -1356,47 +1209,6 @@ impl Shell {
     }
 }
 
-/// An agent row's status line, with the bundled build, and what is wrong.
-/// `outcome` is what the app's last update of it came to.
-fn agent_text(
-    report: &Report,
-    outcome: Option<&Result<String, String>>,
-) -> (String, Option<String>) {
-    let (status, problems) = match &report.status {
-        Status::NotDetected => (
-            format!("Not detected: {} is not on PATH", report.agent.label()),
-            None,
-        ),
-        Status::NotRegistered => ("Not registered".to_owned(), None),
-        Status::Current => ("Connected".to_owned(), None),
-        Status::NeedsFix(problems) => (
-            "Registered, but wrong".to_owned(),
-            Some(agents::describe(problems)),
-        ),
-        Status::Unknown(why) => (format!("Could not read its entry: {why}"), None),
-    };
-    let detected = report.status != Status::NotDetected;
-    let mut hint = status;
-    match (outcome, &report.build) {
-        (Some(Ok(build)), _) if report.status == Status::Current => {
-            hint.push_str(&format!(" · Updated to {build}"));
-        }
-        (_, Some(build)) if detected => hint.push_str(&format!(" · bundled build {build}")),
-        _ => {}
-    }
-    let problems = match outcome {
-        Some(Err(why)) => Some(format!("Could not update it: {why}")),
-        _ => problems,
-    };
-    if detected && !report.link_ready {
-        hint.push_str(&format!(
-            " · {} is missing; install the app with scripts/mac-app.sh --install",
-            report.link.display()
-        ));
-    }
-    (hint, problems)
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1406,6 +1218,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::agents::{self, Status};
+    use crate::ui::settings::agents::{AgentApps, agent_apps, agent_text};
 
     /// A stand-in `claude` keeping one entry in `STORE`, printing what
     /// `claude mcp get` prints for it.
@@ -1469,9 +1283,9 @@ esac
         });
         let claude = |cx: &mut TestAppContext| {
             window
-                .update(cx, |shell, _, _| {
+                .update(cx, |shell, _, cx| {
                     shell
-                        .agent_reports()?
+                        .agent_reports(cx)?
                         .into_iter()
                         .find(|report| report.agent == Agent::Claude)
                 })
@@ -1547,9 +1361,9 @@ esac
             cx.run_until_parked();
             window
                 .update(cx, |shell, _, cx| {
-                    let reports = shell.agent_reports().expect("the agents were read");
+                    let reports = shell.agent_reports(cx).expect("the agents were read");
                     let report = reports.iter().find(|r| r.agent == Agent::Claude).unwrap();
-                    agent_text(report, shell.agent_updates.read(cx).outcome(Agent::Claude))
+                    agent_text(report, shell.agents.read(cx).outcome(Agent::Claude))
                 })
                 .unwrap()
         };
@@ -1570,15 +1384,21 @@ esac
         let failing = claude.replace("add) ", "add) echo 'disk full' >&2; exit 1; ");
         executable(&path("bin/claude"), &failing);
         cx.update(|cx| {
-            let updates = agent_updates(cx);
-            updates.update(cx, |updates, _| *updates = AgentUpdates::default());
+            let apps = agent_apps(cx);
+            apps.update(cx, |apps, _| *apps = AgentApps::default());
         });
-        update(cx, |shell, cx| shell.update_agents_at_start(cx));
+        update(cx, |shell, cx| {
+            shell.update_agents_at_start(cx);
+            shell.show_agent_apps(cx);
+        });
         let (_, wrong) = row(cx);
         assert_eq!(wrong.as_deref(), Some("Could not update it: disk full"));
 
         executable(&path("bin/claude"), &claude);
-        update(cx, |shell, cx| shell.update_agents(Some(Agent::Claude), cx));
+        update(cx, |shell, cx| {
+            let view = shell.settings.as_ref().unwrap().view.clone();
+            view.update(cx, |view, cx| view.retry_agent(Agent::Claude, cx));
+        });
         assert_eq!(row(cx), (format!("Connected · Updated to {NEW}"), None));
 
         update(cx, |shell, cx| {

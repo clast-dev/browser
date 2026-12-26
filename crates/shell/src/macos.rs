@@ -99,6 +99,7 @@ use crate::history::Change;
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::search_engines::Engines;
+use crate::ui::settings::agents::{AgentApps, agent_apps};
 use crate::ui::{
     self,
     pairing::{PairingAsk, PairingUpdate},
@@ -826,8 +827,7 @@ pub struct Shell {
     logins: LoginStore,
     /// The agents' environment in place of the process's, for tests.
     agents_env: Option<crate::agents::Env>,
-    /// Updating the connected agents with the app.
-    agent_updates: Entity<settings::AgentUpdates>,
+    agents: Entity<AgentApps>,
     guest: GuestSlot,
     watch_view: WatchView,
     /// Where the window is, for the next one.
@@ -860,7 +860,6 @@ pub struct Shell {
     _window_closed: Subscription,
     _backstage_hosts: Subscription,
     _updates_changed: Subscription,
-    _agents_updated: Subscription,
 }
 
 impl Shell {
@@ -984,8 +983,6 @@ impl Shell {
         .detach();
         let updates = settings::app_updates(cx);
         let updates_changed = cx.observe(&updates, |_, _, cx| cx.notify());
-        let agent_updates = settings::agent_updates(cx);
-        let agents_updated = cx.observe(&agent_updates, |shell, _, cx| shell.agents_updated(cx));
         let cursor_settings = preferences
             .as_deref()
             .map(|dir| dir.join(AGENT_CURSOR_FILE));
@@ -1054,13 +1051,8 @@ impl Shell {
             save_offer: None,
             fill_offers: Vec::new(),
             logins: LoginStore::shell(),
-            #[cfg(not(test))]
             agents_env: None,
-            // Settings reads the agents as it opens; a test never runs the
-            // person's CLIs.
-            #[cfg(test)]
-            agents_env: Some(crate::agents::Env::isolated()),
-            agent_updates,
+            agents: agent_apps(cx),
             guest,
             watch_view,
             page_keys,
@@ -1082,7 +1074,6 @@ impl Shell {
             _window_closed: window_closed,
             _backstage_hosts: backstage_hosts,
             _updates_changed: updates_changed,
-            _agents_updated: agents_updated,
         }
     }
 

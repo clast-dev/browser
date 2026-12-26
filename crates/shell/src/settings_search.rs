@@ -11,6 +11,7 @@ use crate::settings::{self, Section};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Key(Key),
+    AgentApps,
     Login,
     InterfaceSize,
     Tint,
@@ -60,6 +61,13 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 address_prefix::LIST_HINT,
                 "address.prefixes",
                 "chrome ch chromium webkit wk settings set aliases shortcuts",
+            ),
+            Section::Agents => (
+                Target::AgentApps,
+                settings::AGENT_APPS_LABEL,
+                settings::AGENT_APPS_HINT,
+                "agent-apps",
+                "coding mcp skill register",
             ),
             Section::Service => (
                 Target::Login,
@@ -176,7 +184,7 @@ mod tests {
     #[test]
     fn every_settings_row_can_be_found_by_its_full_title() {
         let keys = Section::ALL.iter().map(|s| s.keys().len()).sum::<usize>();
-        assert_eq!(INDEX.len(), keys + CursorSettings::knobs().count() + 9);
+        assert_eq!(INDEX.len(), keys + CursorSettings::knobs().count() + 10);
         for entry in INDEX.iter() {
             let results = find(&entry.title);
             assert!(
