@@ -184,7 +184,8 @@ async fn stream_page(
     updates: &mpsc::Sender<Update>,
     waiting: &mut Option<String>,
 ) -> Result<(), String> {
-    // The page may have finished loading before this stream showed it.
+    // The page may have finished loading before this stream showed it. One
+    // that loads is asked for its link after that: it may not answer before.
     let mut loaded = true;
     let mut loads = context.loading();
     // The load state the window last heard.
@@ -193,16 +194,9 @@ async fn stream_page(
         dismiss_dialog(context, tab, slot, updates, waiting)
             .await
             .map_err(ended_message)?;
-        if std::mem::take(&mut loaded)
-            && let Ok(Some(link)) = context.search_link(tab).await
-        {
-            let tab = clast_browser_sdk::Tab(tab.0.clone());
-            if updates.send(Update::SearchLink(tab, link)).await.is_err() {
-                return Ok(());
-            }
-        }
         let info = context.tab_info(tab).await;
-        let loading = loads.borrow_and_update().contains(tab);
+        let followed = loads.borrow_and_update().contains(tab);
+        let loading = followed || context.opening(tab).await;
         match info {
             Ok(info) => {
                 let row = row(clast_browser_sdk::Tab(tab.0.clone()), info, loading);
@@ -220,6 +214,15 @@ async fn stream_page(
             // state that the window has yet to hear.
             Err(_) => {}
         }
+        if !loading
+            && std::mem::take(&mut loaded)
+            && let Ok(Some(link)) = context.search_link(tab).await
+        {
+            let tab = clast_browser_sdk::Tab(tab.0.clone());
+            if updates.send(Update::SearchLink(tab, link)).await.is_err() {
+                return Ok(());
+            }
+        }
         // One wait for all the events below: those of other tabs must not
         // put it off.
         let reread = tokio::time::sleep(REREAD);
@@ -231,12 +234,13 @@ async fn stream_page(
                     if changed.is_err() {
                         return Ok(());
                     }
-                    if loads.borrow_and_update().contains(tab) == loading {
+                    if loads.borrow_and_update().contains(tab) == followed {
                         continue;
                     }
                     break;
                 }
-                () = &mut reread, if told != Some(loading) => break,
+                // Also while the load's end may come without an event.
+                () = &mut reread, if told != Some(loading) || loading != followed => break,
             };
             match event {
                 Ok(event) if event.tab == *tab => match event.kind {

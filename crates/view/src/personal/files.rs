@@ -627,7 +627,7 @@ mod tests {
         context.navigate(&tab, &page).await.unwrap();
         click(&browser, &tab, 40.).await;
         // The window meets the new tab before Chromium knows it for a
-        // download, and Chromium answers for the tab only after that.
+        // download.
         let begin = rest.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -639,13 +639,13 @@ mod tests {
                     FileEvent::Asked(request) => break request,
                     other => panic!("expected a question, got {other:?}"),
                 },
-                () = browser.pages_changed() => drop(browser.sync_pages().await.unwrap()),
+                () = browser.pages_changed() => drop(browser.sync_pages().await),
             }
         };
         assert_eq!((&request.tab, &request.origin), (&tab, &origin));
         let alone = async {
             loop {
-                browser.sync_pages().await.unwrap();
+                browser.sync_pages().await;
                 if browser.running.as_ref().unwrap().tabs == HashSet::from([tab.clone()]) {
                     return;
                 }
@@ -667,7 +667,7 @@ mod tests {
         click(browser, tab, 40.).await;
         let opened = async {
             loop {
-                if let Some(new) = browser.sync_pages().await.unwrap().0.pop() {
+                if let Some(new) = browser.sync_pages().await.0.pop() {
                     return new;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -691,7 +691,7 @@ mod tests {
         click(&browser, &filled, 40.).await;
         assert_eq!(asked(&mut events).await.tab, filled);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(browser.sync_pages().await.unwrap(), (vec![], vec![]));
+        assert_eq!(browser.sync_pages().await, (vec![], vec![]));
         browser.shutdown().await;
     }
 
@@ -713,7 +713,7 @@ mod tests {
         let ended = loop {
             tokio::select! {
                 event = next(&mut events) => break event,
-                () = browser.pages_changed() => drop(browser.sync_pages().await.unwrap()),
+                () = browser.pages_changed() => drop(browser.sync_pages().await),
             }
         };
         assert_eq!(ended, FileEvent::Ended(request.id));
