@@ -55,6 +55,15 @@ impl Staging {
         let _ = fs::remove_file(self.path().join(guid));
     }
 
+    /// The downloads that have a file here.
+    pub(super) fn guids(&self) -> Vec<String> {
+        let files = fs::read_dir(self.path()).into_iter().flatten().flatten();
+        files
+            .filter_map(|file| file.file_name().into_string().ok())
+            .map(|name| name.trim_end_matches(".crdownload").to_owned())
+            .collect()
+    }
+
     pub(super) fn in_progress(&self, guid: &str) -> bool {
         self.path().join(format!("{guid}.crdownload")).is_file()
     }
