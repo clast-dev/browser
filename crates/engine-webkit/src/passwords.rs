@@ -274,9 +274,9 @@ impl Projected {
 
 /// What `describe.js` read of an element, for the journal, without each text
 /// that has one of `passwords`: next to a mark can be the rest of a secret that
-/// only the service knows. The script cuts texts off, at most one unit before
-/// 64: one that ends in the start of a password does not show either.
-pub(super) fn hide_described(described: Described, passwords: &[String]) -> Described {
+/// only the service knows. With `cut`, also one that can end in the start of
+/// a password.
+pub(super) fn hide_described(described: Described, cut: bool, passwords: &[String]) -> Described {
     let mut hidden = Hidden::default();
     for password in passwords {
         hidden.add(password, MIN_COPIED);
@@ -287,7 +287,7 @@ pub(super) fn hide_described(described: Described, passwords: &[String]) -> Desc
     }
     let hide = |text: Option<String>| {
         text.map(|text| {
-            let shown = match text.encode_utf16().count() >= 63 {
+            let shown = match cut {
                 true => hidden.redact_cut(&text),
                 false => hidden.redact(&text),
             };
@@ -432,16 +432,17 @@ mod tests {
 
     #[test]
     fn a_description_hides_a_password_and_one_cut_off_whole() {
-        let long = format!("{} Hunter", "x".repeat(57));
-        let described = Described {
-            label: Some("Copy Hunter22".into()),
-            text: Some(long),
-            test_id: Some("Hunter".into()),
-        };
-        let shown = hide_described(described, &["Hunter22".into()]);
-        assert_eq!(shown.label.as_deref(), Some("[secret]"));
-        assert_eq!(shown.text.as_deref(), Some("[secret]"));
-        assert_eq!(shown.test_id.as_deref(), Some("Hunter"));
+        for (cut, text) in [(true, "[secret]"), (false, "At Hunter")] {
+            let described = Described {
+                label: Some("Copy Hunter22".into()),
+                text: Some("At Hunter".into()),
+                test_id: Some("Hunters".into()),
+            };
+            let shown = hide_described(described, cut, &["Hunter22".into()]);
+            assert_eq!(shown.label.as_deref(), Some("[secret]"));
+            assert_eq!(shown.text.as_deref(), Some(text));
+            assert_eq!(shown.test_id.as_deref(), Some("Hunters"));
+        }
     }
 
     #[test]

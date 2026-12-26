@@ -1165,12 +1165,27 @@ enum Description {
     Stale,
 }
 
+#[derive(Deserialize)]
+struct Cut {
+    #[serde(default)]
+    cut: bool,
+}
+
+/// What [`describe`] read.
+pub(crate) struct Read {
+    pub(crate) described: Described,
+    /// A text of it was cut off.
+    pub(crate) cut: bool,
+    /// What the page's password fields hold now.
+    pub(crate) held: Vec<String>,
+}
+
 /// The label, text and test id of the element behind `reference`.
 pub(crate) fn describe(
     view: &WKWebView,
     delegate: Retained<NavigationDelegate>,
     reference: String,
-    reply: Sender<Result<(Described, Vec<String>)>>,
+    reply: Sender<Result<Read>>,
 ) {
     let Some(number) = ref_number(&reference) else {
         let _ = reply.send(Err(EngineError::UnknownRef(reference)));
@@ -1188,7 +1203,11 @@ pub(crate) fn describe(
     evaluate_script(view, &script, move |result| {
         let result = result.and_then(|json| match parse(&json)? {
             _ if delegate.revision() != revision => Err(EngineError::StaleRef(reference)),
-            Description::Ok { described, held } => Ok((parse(&described)?, held)),
+            Description::Ok { described, held } => Ok(Read {
+                cut: parse::<Cut>(&described)?.cut,
+                described: parse(&described)?,
+                held,
+            }),
             Description::Stale if previously_issued => Err(EngineError::StaleRef(reference)),
             Description::Stale => Err(EngineError::UnknownRef(reference)),
         });

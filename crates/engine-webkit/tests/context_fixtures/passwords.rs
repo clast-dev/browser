@@ -64,6 +64,9 @@ pub(super) async fn a_page_that_copies_a_password_shows_it_nowhere(engine: &WebK
     assert_eq!(described.label.as_deref(), Some("[secret]"));
     assert_eq!(described.test_id.as_deref(), Some("[secret]"));
 
+    let spaced = context.describe(&tab, &named("button \"Spaced\"")).await;
+    assert_eq!(spaced.unwrap().label.as_deref(), Some("[secret]"));
+
     let revealed = context.snapshot_with_revealed_passwords(&tab, None).await;
     let revealed = revealed.unwrap();
     assert!(revealed.text.contains("Use Hunter22"), "{}", revealed.text);

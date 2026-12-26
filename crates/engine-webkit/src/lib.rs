@@ -1527,13 +1527,17 @@ impl Context for WebKitContext {
         let r = r.to_owned();
         // Guarded like any page call: a dialog that opens meanwhile ends it
         // rather than leaving it, and the tab's queue, waiting on the answer.
-        let (described, now) = self
+        let read = self
             .on_page(tab, "describe", move |view, delegate, reply| {
                 page::describe(view, delegate.clone(), r, reply);
             })
             .await?;
-        let passwords = lifecycle::passwords(self.id, tab, now).await?;
-        Ok(passwords::hide_described(described, &passwords))
+        let passwords = lifecycle::passwords(self.id, tab, read.held).await?;
+        Ok(passwords::hide_described(
+            read.described,
+            read.cut,
+            &passwords,
+        ))
     }
 
     async fn inspect(

@@ -889,20 +889,30 @@
 		return '';
 	}
 
-	// What the page's password fields hold now, for the app to hide elsewhere.
+	// What the page's password fields hold now, for the app to hide elsewhere:
+	// no more than it keeps for a tab. All of the page, as a part of it can
+	// show what a field outside it holds.
 	function heldNow() {
 		const held = new Set();
+		let room = 1 << 20;
 		const roots = [document];
 		for (const root of roots) {
+			for (const node of root.querySelectorAll('input')) {
+				markPassword(node);
+				if (!state.passwords?.has(node) || !node.value) continue;
+				const value = node.value.slice(0, 65536);
+				if (held.has(value)) continue;
+				room -= value.length;
+				if (room < 0 || held.size === 256) return [...held];
+				held.add(value);
+			}
 			const walk = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
 			while (walk.nextNode()) {
-				const node = walk.currentNode;
-				if (node.shadowRoot instanceof ShadowRoot) roots.push(node.shadowRoot);
-				markPassword(node);
-				if (state.passwords?.has(node) && node.value) held.add(node.value.slice(0, 65536));
+				const inner = walk.currentNode.shadowRoot;
+				if (inner && inner instanceof ShadowRoot) roots.push(inner);
 			}
 		}
-		return [...held].slice(0, 256);
+		return [...held];
 	}
 
 	// `cuts` are the strings of the line that were cut off, by their place in it.
