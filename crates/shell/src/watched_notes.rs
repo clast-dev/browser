@@ -246,8 +246,9 @@ impl Annotator {
             // that may still fail.
             Err(_) if adds && self.session.notes.picker(&self.tab).is_none() => Ok(()),
             Err(ActionError::Sdk(error)) => Err(error),
-            // Only an address is refused so, and no note action has one.
-            Ok(()) | Err(ActionError::InvalidAddress) => Ok(()),
+            // Only what a tab should do is refused so, which no note action
+            // asks for.
+            Ok(()) | Err(ActionError::InvalidAddress | ActionError::Unsupported(_)) => Ok(()),
         }
     }
 

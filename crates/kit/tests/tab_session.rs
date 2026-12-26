@@ -523,6 +523,16 @@ async fn what_the_browser_cannot_do_is_refused_before_it_is_sent() {
     let open = tabs.control(TabCommand::Open(Some("https://a.test/".into())));
     assert_eq!(open, Err(ControlError::Unsupported(Ability::Go)));
     assert_eq!(tabs.control(TabCommand::Open(None)), Ok(()));
+
+    // Nor by a window that asks the session itself.
+    service
+        .wait("the blank tab", || service.asked("open_tab") == 1)
+        .await;
+    let mut session = service.connect().await;
+    let open = TabCommand::Open(Some("https://a.test/".into()));
+    let refused = session.control(open).await.unwrap_err();
+    assert_eq!(refused.to_string(), "This tab cannot go to an address.");
+    assert_eq!(service.asked("open_tab"), 1);
 }
 
 #[tokio::test]

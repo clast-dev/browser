@@ -545,15 +545,19 @@ async fn drive(
                     );
                     if matches!(
                         action,
-                        Action::Tab(TabCommand::Select(_)) | Action::Tab(TabCommand::Open(None)) | Action::Tab(TabCommand::Open(Some(_))) | Action::Tab(TabCommand::Close(_))
+                        Action::Tab(
+                            TabCommand::Open(_) | TabCommand::Select(_) | TabCommand::Close(_)
+                        )
                     ) {
                         sweep = None;
                     }
                     let error = match session.act(action).await {
                         Ok(()) => None,
-                        Err(error @ (ActionError::InvalidAddress | ActionError::Sdk(Error::Service(_)))) => {
-                            Some(error.to_string())
-                        }
+                        Err(
+                            error @ (ActionError::InvalidAddress
+                            | ActionError::Unsupported(_)
+                            | ActionError::Sdk(Error::Service(_))),
+                        ) => Some(error.to_string()),
                         Err(error) => return Err(error),
                     };
                     let frame = session.frame();
@@ -2268,7 +2272,7 @@ impl Shell {
             });
             let can = press.as_ref().is_none_or(|(kind, command)| {
                 let tabs = self.tabs_of(kind, command.tab(), window, cx);
-                command.needs().iter().all(|need| tabs.supports(*need))
+                command.missing(|need| tabs.supports(need)).is_none()
             });
             if can {
                 buttons.push(self.navigation_button(label, icon, available, press, cx));

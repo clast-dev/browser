@@ -173,6 +173,9 @@ impl Frames for PersonalFrames {
     }
 }
 
+/// The wait before a page is asked again that could not say where it is.
+const REREAD: Duration = Duration::from_millis(100);
+
 async fn stream_page(
     context: &ChromiumContext,
     tab: &TabId,
@@ -184,6 +187,8 @@ async fn stream_page(
     // The page may have finished loading before this stream showed it.
     let mut loaded = true;
     let mut loads = context.loading();
+    // The load state the window last heard.
+    let mut told = None;
     loop {
         dismiss_dialog(context, tab, slot, updates, waiting)
             .await
@@ -205,12 +210,14 @@ async fn stream_page(
                 if updates.send(Update::Personal(changed)).await.is_err() {
                     return Ok(());
                 }
+                told = Some(loading);
             }
             Err(error @ (EngineError::UnknownTab(_) | EngineError::Crashed(_))) => {
                 return Err(ended_message(error));
             }
             // A navigation can change the page while tab_info reads it. Its
-            // remaining events will trigger another read.
+            // remaining events trigger another read, and so does a load
+            // state that the window has yet to hear.
             Err(_) => {}
         }
         loop {
@@ -225,6 +232,7 @@ async fn stream_page(
                     }
                     break;
                 }
+                () = tokio::time::sleep(REREAD), if told != Some(loading) => break,
             };
             match event {
                 Ok(event) if event.tab == *tab => match event.kind {

@@ -99,8 +99,11 @@ impl TabSession {
         }
     }
 
-    /// Carries out what the person asked for.
+    /// Carries out what the person asked for, if the browser can.
     pub async fn control(&mut self, command: TabCommand) -> std::result::Result<(), ActionError> {
+        if let Some(missing) = command.missing(|need| self.abilities.supports(need)) {
+            return Err(ActionError::Unsupported(missing));
+        }
         match command {
             TabCommand::Open(address) => {
                 let address = address.as_deref().map(navigation_url).transpose()?;

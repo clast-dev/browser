@@ -53,6 +53,11 @@ impl TabCommand {
             Self::Stop(_) => &[Ability::Stop],
         }
     }
+
+    /// The first thing it needs that is not supported.
+    pub fn missing(&self, supports: impl Fn(Ability) -> bool) -> Option<Ability> {
+        self.needs().iter().copied().find(|need| !supports(*need))
+    }
 }
 
 /// One thing a tab may be able to do.
@@ -146,8 +151,10 @@ pub enum ControlError {
     NotSent(String),
 }
 
-/// Tabs of one kind, as a window controls them. A call returns at once; what
-/// comes of it arrives as [`TabChange`]s.
+/// Tabs of one kind, as a window controls them. A call returns at once. What
+/// comes of it arrives where the implementation reports it: [`SessionTabs`]
+/// hands out [`TabChange`]s, and a window that runs its own [`TabSession`]
+/// draws from that session's [`Tabs`].
 pub trait TabControl {
     fn surface(&self) -> Surface;
 
@@ -160,10 +167,8 @@ pub trait TabControl {
     fn send(&mut self, command: TabCommand) -> Result<(), String>;
 
     fn control(&mut self, command: TabCommand) -> Result<(), ControlError> {
-        for ability in command.needs() {
-            if !self.supports(*ability) {
-                return Err(ControlError::Unsupported(*ability));
-            }
+        if let Some(missing) = command.missing(|need| self.supports(need)) {
+            return Err(ControlError::Unsupported(missing));
         }
         self.send(command).map_err(ControlError::NotSent)
     }
@@ -239,11 +244,13 @@ async fn run(
                 let Some(command) = command else { return };
                 let tab = command.tab().cloned();
                 let Err(error) = session.control(command).await else { continue };
-                // The service refused this one request. Anything else is
-                // the end of the connection.
+                // Only this one request was refused. Anything else is the
+                // end of the connection.
                 let refused = matches!(
                     error,
-                    ActionError::InvalidAddress | ActionError::Sdk(Error::Service(_))
+                    ActionError::InvalidAddress
+                        | ActionError::Unsupported(_)
+                        | ActionError::Sdk(Error::Service(_))
                 );
                 (tab, refused, error)
             }
