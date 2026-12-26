@@ -10,6 +10,7 @@
 
 pub(crate) mod history;
 pub(crate) mod theme;
+pub(crate) mod usage;
 
 use gpui::{App, KeyBinding, NoAction, SharedString};
 

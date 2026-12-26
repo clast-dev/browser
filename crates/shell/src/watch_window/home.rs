@@ -17,6 +17,7 @@ use tokio::time::timeout;
 
 use super::history::HistoryWindow;
 use super::strip::{canonical, clean, cut, next_poll};
+use super::usage::UsageWindow;
 use super::{Link, REM, WatchWindow, connect_driver, replace_view, scrollbar};
 use crate::sessions::groups;
 use crate::status::reason;
@@ -263,6 +264,12 @@ impl HomeWindow {
                 }
                 return cx.stop_propagation();
             }
+            "u" if event.keystroke.modifiers == Modifiers::control() => {
+                if !event.is_held {
+                    self.show_usage(window, cx);
+                }
+                return cx.stop_propagation();
+            }
             "tab" => !event.keystroke.modifiers.shift,
             "down" => true,
             "up" => false,
@@ -291,6 +298,14 @@ impl HomeWindow {
         let (svg, selected) = (self.svg.clone(), self.selected.clone());
         replace_view(window, cx, |window, cx| {
             HistoryWindow::new(endpoint, tasks, svg, selected, by_keys, window, cx)
+        });
+    }
+
+    fn show_usage(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
+        let (svg, selected) = (self.svg.clone(), self.selected.clone());
+        replace_view(window, cx, |window, cx| {
+            UsageWindow::new(endpoint, tasks, svg, selected, window, cx)
         });
     }
 
@@ -374,6 +389,17 @@ impl HomeWindow {
 
 impl Render for HomeWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .px_3()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(0x465269))
+                .cursor_pointer()
+                .child(label)
+        };
         window.set_rem_size(REM);
         let message = match &self.listing {
             None => Some("Connecting…".to_owned()),
@@ -399,20 +425,15 @@ impl Render for HomeWindow {
                     .items_center()
                     .bg(rgb(0x263346))
                     .child(div().flex_1().child("Agent sessions"))
+                    .gap_2()
                     .child(
-                        div()
-                            .id("history")
-                            .flex_none()
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x465269))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.show_history(false, window, cx);
-                            }))
-                            .child("History"),
-                    ),
+                        button("usage", "Usage").on_click(
+                            cx.listener(|view, _, window, cx| view.show_usage(window, cx)),
+                        ),
+                    )
+                    .child(button("history", "History").on_click(
+                        cx.listener(|view, _, window, cx| view.show_history(false, window, cx)),
+                    )),
             )
             .children(message.map(|message| {
                 div()

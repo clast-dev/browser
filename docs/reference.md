@@ -465,7 +465,7 @@ or loads, wakes or uses a tab. `usage` is unchanged.
 On standard error, `stats` lists the service cost, the measured total and
 any processes exclusive to a workspace. The total counts each PID once
 across the service, Chromium process lists and verified Linux Firefox
-processes. The Mac app includes its own cost in its gauge. WebKit runs in
+processes. The app includes its own cost in its gauge. On a Mac, WebKit runs in
 the app, but its system processes lack a verified link to the app. Neither
 total includes unrelated processes or divides shared work among tabs.
 Missing counters and unreported helpers limit these estimates.

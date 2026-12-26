@@ -32,6 +32,7 @@ mod history;
 mod home;
 mod popup;
 mod strip;
+mod usage;
 
 use address::{AddressBar, Shortcut};
 use background::Background;

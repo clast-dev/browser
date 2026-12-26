@@ -1,6 +1,8 @@
 //! The sidebar's Browser sessions section: the service's session list for
 //! the person, with End, Undo and Revive.
 
+use std::rc::Rc;
+
 use clast_browser_avatar::{GRID, Ink, Shape};
 use clast_browser_sdk::{AgentMark, Endpoint, SessionInfo, Stats, Tab};
 use gpui::{Context, SharedString, div, prelude::*};
@@ -88,7 +90,7 @@ pub(super) struct SessionsUi {
     pub(super) list: Option<Vec<SessionInfo>>,
     pub(super) ended: Ended,
     /// Shared by the sessions section and the toolbar details.
-    pub(super) stats: Option<Stats>,
+    pub(super) stats: Option<Rc<Stats>>,
     /// The space whose delete waits for the person's confirmation.
     pub(super) deleting: Option<String>,
     /// The space's tab to show, with its banner, once this app hosts it.
@@ -412,8 +414,8 @@ impl Shell {
     pub(super) fn fresh_stats(&self) -> Option<&Stats> {
         self.sessions
             .stats
-            .as_ref()
-            .filter(|_| self.usage.stats_at().is_some_and(super::usage::fresh))
+            .as_deref()
+            .filter(|_| self.usage.stats_at.is_some_and(crate::usage::fresh))
     }
 
     /// The hover card of the session `id`, while the section lists it.

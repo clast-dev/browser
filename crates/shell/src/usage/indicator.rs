@@ -2,36 +2,18 @@
 //! depend on open panels, so mixing them into the trend would invent spikes.
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::LazyLock;
 use std::time::Instant;
 
-use super::{POLL_EVERY, Reading};
-
-pub(super) static RAM: LazyLock<Option<u64>> = LazyLock::new(|| {
-    let mut bytes = 0_u64;
-    let mut len = size_of_val(&bytes);
-    // SAFETY: hw.memsize returns a uint64_t. Both output pointers are valid
-    // for the call and the null input requests a read only.
-    let result = unsafe {
-        libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&raw mut bytes).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (result == 0 && len == size_of_val(&bytes) && bytes > 0).then_some(bytes)
-});
+use super::{POLL_EVERY, RAM, Reading};
 
 impl Reading {
-    pub(super) fn memory_share(&self, ram: Option<u64>) -> Option<f64> {
+    pub fn memory_share(&self, ram: Option<u64>) -> Option<f64> {
         Some(100. * self.total().memory? as f64 / ram.filter(|n| *n > 0)? as f64)
     }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     #[default]
     Cpu,
     Memory,
@@ -39,7 +21,7 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    pub(super) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Cpu => "CPU",
             Self::Memory => "Memory",
@@ -49,7 +31,7 @@ impl Mode {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub(super) struct Options {
+pub(crate) struct Options {
     pub mode: Mode,
     pub history: bool,
 }
@@ -86,10 +68,10 @@ const SLOTS: usize = 12;
 type Shares = [Option<f64>; 2];
 
 #[derive(Default)]
-pub(super) struct Trend(VecDeque<(Instant, Shares)>);
+pub(crate) struct Trend(VecDeque<(Instant, Shares)>);
 
 impl Trend {
-    pub(super) fn record(&mut self, reading: &Reading) {
+    pub fn record(&mut self, reading: &Reading) {
         let at = reading.at;
         if let Some((last, _)) = self.0.back()
             && at.duration_since(*last) < POLL_EVERY / 2

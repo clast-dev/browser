@@ -88,7 +88,7 @@ pub(super) fn finish(
         } else if cfg!(target_os = "linux") {
             "Memory is Linux PSS plus SwapPss."
         } else {
-            "Process memory unavailable on this platform."
+            "The service does not read process memory on this platform."
         }
         .into(),
     );
