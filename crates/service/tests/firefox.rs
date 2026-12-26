@@ -349,9 +349,11 @@ async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
         .await
         .unwrap();
     assert!(returned.png.starts_with(b"\x89PNG\r\n\x1a\n"));
-    // A reply can carry a new picture, of a known ref.
+    // A reply can carry a new picture, of a known ref: the click turns the
+    // button purple.
     let page = ws.snapshot(&tab).await.unwrap();
     let button = ref_of(&page.content.text, "Add one");
+    ws.click(&tab, &button).await.unwrap();
     let picked = ws
         .notes()
         .pick_for_note(&note.note, &tab, &button, page.revision)
@@ -370,6 +372,7 @@ async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
         .await
         .unwrap();
     assert!(fresh.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_ne!(fresh.png, original);
     let next = ws.notes().list_notes(false).await.unwrap().remove(0);
     assert_eq!(next, reply);
     assert_eq!(next.history[0].text, "Check the revised button");

@@ -89,8 +89,8 @@ pub async fn run<T: Send>(
             let work = tokio::select! {
                 command = commands.recv() => match command {
                     Some(command) => coalesce(command, &mut commands),
-                    // The window is done with the tab.
-                    None => return Ok(()),
+                    // The window is done with the tab, and with a reply's pick.
+                    None => return notes.session.drop_repick().await,
                 },
                 event = notes.session.recv() => vec![Work::Event(event?)],
             };

@@ -516,6 +516,7 @@ impl NotesFrame {
     }
 
     /// The pick the answer of `round`, else the current answer, is about.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn answered_pick(&self, id: &str, round: Option<u64>) -> Option<u64> {
         let note = self.notes.iter().find(|note| note.note == id)?;
         // A reopened note still shows the answer of the round before.
@@ -851,6 +852,14 @@ impl NotesFrame {
         Vec::new()
     }
 
+    /// The reply's pick ends without an element, and nobody asked this window
+    /// to end it: the element or the page went, or the person pressed Escape
+    /// in the page.
+    pub(super) fn repick_missed(&self, event: &Event) -> bool {
+        matches!(event, Event::PickCancelled { tab }
+            if self.repicks(tab) && self.picker.get(tab) == Some(&PickerState::Picking))
+    }
+
     /// Ends the reply's pick when the picker has.
     fn settle_repick(&mut self) {
         if let Some(repick) = &mut self.repick
@@ -864,7 +873,10 @@ impl NotesFrame {
 impl Session {
     /// Has the service capture what the person picked for their reply, before
     /// the window takes the focus from the page: a menu can close then.
-    pub(super) async fn take_repick(&mut self, event: &Event) -> Result<()> {
+    pub(super) async fn take_repick(&mut self, event: &Event, missed: bool) -> Result<()> {
+        if let Some(repick) = self.notes.repick.as_mut().filter(|_| missed) {
+            repick.error = Some("Nothing was picked.".into());
+        }
         let Event::Picked {
             tab,
             r#ref,
@@ -923,7 +935,7 @@ impl Session {
     }
 
     /// Ends the pick of the reply being written, and forgets its picture.
-    async fn drop_repick(&mut self) -> Result<()> {
+    pub(super) async fn drop_repick(&mut self) -> Result<()> {
         let Some(repick) = self.notes.repick.take() else {
             return Ok(());
         };
@@ -934,8 +946,9 @@ impl Session {
         };
         let requests = self.tabs.requests();
         if repick.picking {
-            self.notes.picker.remove(&repick.tab.0);
             unless_gone(requests.pick_cancel(&repick.tab).await)?;
+            // Until its end is heard, no other pick can start and take it.
+            (self.notes.picker).insert(repick.tab.0.clone(), PickerState::Cancelling);
         }
         if let Some(pick) = repick.picked {
             unless_gone(requests.notes().discard_note_pick(&repick.note).await)?;
@@ -1034,9 +1047,8 @@ impl Session {
             NotesAction::DropPick => return self.drop_repick().await,
             // Escape ends only the pick, and the reply keeps what it has.
             NotesAction::Discard(tab) if self.notes.repicks(&tab.0) => {
-                self.notes.picker.remove(&tab.0);
-                self.notes.settle_repick();
                 self.tabs.requests().pick_cancel(&tab).await?;
+                self.notes.picker.insert(tab.0, PickerState::Cancelling);
                 return Ok(());
             }
             NotesAction::Discard(tab) => {
@@ -1269,7 +1281,7 @@ impl Session {
             .filter(|note| note.screenshot && !notes.pinned.contains_key(&note.note))
             .map(|note| note.note.clone())
             .collect();
-        let picks: Vec<_> = (notes.picks())
+        let picks: HashSet<_> = (notes.picks())
             .map(|(note, pick)| (note.clone(), pick))
             .filter(|key| !notes.picked.contains_key(key))
             .collect();
@@ -1571,6 +1583,7 @@ mod tests {
             round: Some(1),
             history: Vec::new(),
             linked_to: None,
+            pick: None,
             legacy_locked: false,
             status: NoteStatus::Draft,
             screenshot: false,
@@ -1669,6 +1682,7 @@ mod tests {
             round: Some(1),
             history: Vec::new(),
             linked_to: None,
+            pick: None,
             legacy_locked: false,
             status: NoteStatus::Resolved,
             screenshot: true,
@@ -1830,6 +1844,101 @@ mod tests {
     }
 
     #[test]
+    fn a_late_pick_does_not_go_to_the_next_reply() {
+        let tab = Tab("t1".into());
+        let mut frame = NotesFrame {
+            repick: Some(Repick {
+                note: "n1".into(),
+                tab: tab.clone(),
+                picking: true,
+                picked: None,
+                error: None,
+            }),
+            ..Default::default()
+        };
+        frame.picker.insert("t1".into(), PickerState::Picking);
+        let picked = Event::Picked {
+            tab: "t1".into(),
+            r#ref: "e1".into(),
+            bounds: Bounds {
+                x: 0.,
+                y: 0.,
+                width: 1.,
+                height: 1.,
+            },
+            revision: 1,
+        };
+        let ended = Event::PickCancelled { tab: "t1".into() };
+        assert!(frame.picking(&tab));
+        assert!(frame.repick_missed(&ended), "nobody asked for that end");
+        // Asked to end, it holds the tab's picker until its end is heard.
+        for end in [&picked, &ended] {
+            frame.picker.insert("t1".into(), PickerState::Cancelling);
+            assert!(!frame.picking(&tab));
+            assert!(!frame.repick_missed(end));
+            frame.apply_picker_event(end);
+            assert_eq!(frame.picker(&tab), None);
+        }
+        frame.settle_repick();
+        assert!(!frame.repick("n1").unwrap().picking);
+    }
+
+    #[test]
+    fn an_answer_is_compared_with_what_its_own_round_was_about() {
+        let element = clast_browser_sdk::Untrusted {
+            origin: "http://a".into(),
+            nonce: "n".into(),
+            text: String::new(),
+        };
+        let pick = |pick| {
+            Some(NotePick {
+                pick,
+                url: "http://a/".into(),
+                revision: 1,
+                r#ref: "e2".into(),
+                element: element.clone(),
+            })
+        };
+        let round = |round, pick| clast_browser_sdk::NoteRound {
+            round,
+            request_revision: round,
+            text: String::new(),
+            pick,
+            status: NoteStatus::Answered,
+            answer: None,
+            screenshot: true,
+        };
+        let mut note: Note = serde_json::from_value(serde_json::json!({
+            "note": "n1", "tab": "t1", "round": 4, "url": "http://a/", "revision": 1,
+            "ref": "e1", "element": element, "text": "", "status": "open",
+        }))
+        .unwrap();
+        note.history = vec![round(1, None), round(2, pick(7)), round(3, pick(7))];
+        let mut frame = NotesFrame {
+            notes: vec![note],
+            ..Default::default()
+        };
+        let about = |frame: &NotesFrame, round| frame.answered_pick("n1", round);
+        assert_eq!(about(&frame, Some(1)), None);
+        assert_eq!(about(&frame, Some(2)), Some(7));
+        assert_eq!(about(&frame, None), None, "the next text has no pick");
+        frame.notes[0].pick = pick(9);
+        assert_eq!(about(&frame, None), Some(9));
+        // Reopened, the note shows the answer of the round before.
+        frame.notes[0].answer = Some(NoteAnswer {
+            round: Some(3),
+            screenshot: true,
+            text: String::new(),
+            url: "http://a/".into(),
+            revision: 1,
+            element_missing: false,
+        });
+        assert_eq!(about(&frame, None), Some(7));
+        let wanted: HashSet<_> = frame.picks().map(|(_, pick)| pick).collect();
+        assert_eq!(wanted, HashSet::from([7, 9]));
+    }
+
+    #[test]
     fn an_image_fetched_before_an_invalidation_is_not_kept() {
         let answer = NoteAnswer {
             text: "Confirmed".into(),
@@ -1855,6 +1964,7 @@ mod tests {
             round: Some(1),
             history: Vec::new(),
             linked_to: None,
+            pick: None,
             legacy_locked: false,
             status: NoteStatus::Answered,
             screenshot: false,
@@ -1927,6 +2037,7 @@ mod tests {
             round: Some(1),
             history: Vec::new(),
             linked_to: None,
+            pick: None,
             legacy_locked: false,
             status,
             screenshot: false,

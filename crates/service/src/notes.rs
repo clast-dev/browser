@@ -767,8 +767,14 @@ impl Notes {
         pick: Option<u64>,
         host: bool,
     ) -> Result<Note, ErrorBody> {
+        self.at(epoch);
+        // Before it takes the pick, which the person could not get back.
+        let full = self.items.len() >= MAX_NOTES;
         let e = self.entry(epoch, id)?;
         e.check_draft_access(host)?;
+        if full {
+            return Err(limit());
+        }
         let mut note = e.note.clone();
         note.text = text;
         let tab = e.tab.clone();
@@ -813,6 +819,19 @@ impl Notes {
             NoteStatus::Open,
         )?;
         e.check_rounds()?;
+        // Its page is where the answer looks, and where the person is sent.
+        let mut own = e.pending.iter().filter(|kept| kept.host == host);
+        if own.any(|kept| {
+            Some(kept.shown.pick) == pick
+                && !clast_browser_protocol::same_page(&e.note.url, &kept.shown.url)
+        }) {
+            return Err(ErrorBody {
+                code: ErrorCode::WrongPage,
+                message: format!(
+                    "the pick is on another page than note {id}; pick on its page, or make a new note of it"
+                ),
+            });
+        }
         let pick = e.take_pick(pick, host)?;
         e.next_round(Some(text))?;
         let mut hidden = Vec::new();
@@ -1636,8 +1655,12 @@ mod tests {
     }
 
     fn pick(notes: &mut Notes, id: &str, r: &str, host: bool) -> u64 {
+        pick_on(notes, id, r, host, "http://a/#open")
+    }
+
+    fn pick_on(notes: &mut Notes, id: &str, r: &str, host: bool, url: &str) -> u64 {
         let pinned = Pinned {
-            url: "http://a/?open".into(),
+            url: url.into(),
             revision: 2,
             r#ref: r.into(),
             label: Untrusted {
@@ -1649,7 +1672,7 @@ mod tests {
             dom: None,
             png: Some(png(r, 2)),
         };
-        let hidden = vec![("http://a/?open".into(), "http://a/?[secret]".into())];
+        let hidden = vec![(url.into(), "http://a/#[secret]".into())];
         let picked = notes.pick(0, id, pinned, hidden, host, false);
         picked.unwrap().pick
     }
@@ -1700,7 +1723,31 @@ mod tests {
         let mut read = next.clone();
         notes.hide(&mut read);
         let shown = &read.history[1].pick.as_ref().unwrap().url;
-        assert_eq!(shown, "http://a/?[secret]");
+        assert_eq!(shown, "http://a/#[secret]");
+    }
+
+    #[test]
+    fn a_pick_on_another_page_only_starts_a_new_note() {
+        let mut notes = Notes::default();
+        let id = answered(&mut notes);
+        let other = pick_on(&mut notes, &id, "e7", true, "http://a/other");
+        let refused = notes.reply(0, &id, 2, "look".into(), Some(other), true);
+        assert_eq!(refused.unwrap_err().code, ErrorCode::WrongPage);
+        let new = notes.follow_up(0, &id, "look".into(), Some(other), true);
+        assert_eq!(new.unwrap().url, "http://a/other", "the refusal kept it");
+    }
+
+    #[test]
+    fn a_refused_follow_up_keeps_the_pick() {
+        let mut notes = Notes::default();
+        let id = answered(&mut notes);
+        while notes.items.len() < MAX_NOTES {
+            draft(&mut notes, 0);
+        }
+        let mine = pick(&mut notes, &id, "e7", true);
+        let refused = notes.follow_up(0, &id, "look".into(), Some(mine), true);
+        assert_eq!(refused.unwrap_err().code, ErrorCode::NoteLimit);
+        assert!(notes.pick_image(0, &id, mine, true).is_ok());
     }
 
     #[test]

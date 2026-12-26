@@ -83,8 +83,11 @@ enum CaptureTarget {
     Pinned,
     Answer,
     Round(u64),
-    /// Picked again for a request, by its id.
-    Pick(u64),
+    /// Picked again for the request of an earlier round, else the current one.
+    Pick {
+        pick: u64,
+        round: Option<u64>,
+    },
 }
 
 fn editable_revision(note: &Note) -> Option<u64> {
@@ -711,10 +714,10 @@ impl Shell {
             return;
         };
         let text = edit.input.editor.read(cx).value().trim().to_owned();
-        if text.is_empty() {
+        let repick = self.notes_frame().notes().repick(&edit.note);
+        if text.is_empty() || repick.is_some_and(|repick| repick.picking) {
             return;
         }
-        let repick = self.notes_frame().notes().repick(&edit.note);
         let pick = repick.and_then(|repick| Some(repick.picked.as_ref()?.pick));
         let action = match (follow_up, edit.kind) {
             (true, _) => NotesAction::FollowUp {
@@ -752,8 +755,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let stale = EditorKind::Reply.revision(note) != Some(edit.revision);
-        let disabled =
-            !self.can_act() || edit.pending || edit.input.editor.read(cx).value().trim().is_empty();
+        let repick = self.notes_frame().notes().repick(&note.note);
+        // Sent now, the reply would go without what is being picked.
+        let disabled = !self.can_act()
+            || edit.pending
+            || repick.is_some_and(|repick| repick.picking)
+            || edit.input.editor.read(cx).value().trim().is_empty();
+        let elsewhere = repick
+            .and_then(|repick| repick.picked.as_ref())
+            .is_some_and(|picked| !clast_browser_sdk::same_page(&picked.url, &note.url));
         div()
             .flex()
             .flex_col()
@@ -767,6 +777,15 @@ impl Shell {
                     .w_full(),
             )
             .child(self.reply_pick(note, edit.pending, cx))
+            .when(elsewhere, |editor| {
+                editor.child(
+                    div()
+                        .text_xs()
+                        .whitespace_normal()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("This pick is on another page than the note. Save it as a new note, or pick on the note's page."),
+                )
+            })
             .when_some(
                 edit.error
                     .clone()
@@ -786,7 +805,7 @@ impl Shell {
                                 .small()
                                 .primary()
                                 .label("Send")
-                                .disabled(disabled)
+                                .disabled(disabled || elsewhere)
                                 .on_click(cx.listener(|shell, _, _, cx| {
                                     shell.submit_note_edit(false, cx);
                                 })),
@@ -846,7 +865,10 @@ impl Shell {
             .gap_2()
             .when_some(picked, |area, picked| {
                 let image = self.notes_ui().picked.get(&(id.clone(), picked.pick));
-                let target = CaptureTarget::Pick(picked.pick);
+                let target = CaptureTarget::Pick {
+                    pick: picked.pick,
+                    round: None,
+                };
                 area.child(
                     div()
                         .flex()
@@ -1065,7 +1087,7 @@ impl Shell {
             )
             .child(div().whitespace_normal().child(round.text.clone()))
             .when_some(round.pick.as_ref(), |entry, pick| {
-                entry.child(self.picked_thumbnail(&id, pick.pick, 96., cx))
+                entry.child(self.picked_thumbnail(&id, pick.pick, Some(number), 96., cx))
             })
             .when_some(round.answer.as_ref(), |entry, answer| {
                 entry.child(
@@ -1137,6 +1159,7 @@ impl Shell {
         &self,
         id: &str,
         pick: u64,
+        round: Option<u64>,
         height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -1146,7 +1169,7 @@ impl Shell {
             height,
             self.notes_frame().notes().loading_images,
             id,
-            CaptureTarget::Pick(pick),
+            CaptureTarget::Pick { pick, round },
             cx,
         )
         .into_any_element()
@@ -1396,7 +1419,7 @@ impl Shell {
                         cx,
                     ))
                     .when_some(note.pick.as_ref(), |row, pick| {
-                        row.child(self.picked_thumbnail(&id, pick.pick, height, cx))
+                        row.child(self.picked_thumbnail(&id, pick.pick, None, height, cx))
                     })
                     .when_some(
                         note.answer.as_ref().filter(|answer| {
@@ -1521,7 +1544,9 @@ fn thumbnail(
         CaptureTarget::Pinned => format!("note-before-{id}"),
         CaptureTarget::Answer => format!("note-after-{id}"),
         CaptureTarget::Round(round) => format!("note-round-{id}-{round}"),
-        CaptureTarget::Pick(pick) => format!("note-pick-{id}-{pick}"),
+        CaptureTarget::Pick { pick, round } => {
+            format!("note-pick-{id}-{pick}-{}", round.unwrap_or_default())
+        }
     };
     let slot = slot
         .id(SharedString::from(selector.clone()))
@@ -1600,6 +1625,7 @@ impl Shell {
         let notes = self.notes_frame().notes();
         let round = match target {
             CaptureTarget::Round(round) => Some(round),
+            CaptureTarget::Pick { round, .. } => round,
             _ => None,
         };
         let text = match round {
@@ -1615,7 +1641,7 @@ impl Shell {
         // An answer shows what its request was about: a pick, else the pin.
         let before = match target {
             CaptureTarget::Pinned => None,
-            CaptureTarget::Pick(pick) => Some(pick),
+            CaptureTarget::Pick { pick, .. } => Some(pick),
             CaptureTarget::Answer | CaptureTarget::Round(_) => answered,
         };
         let returned = match round {

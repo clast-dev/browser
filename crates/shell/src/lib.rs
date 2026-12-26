@@ -350,8 +350,9 @@ impl Session {
 
     /// Apply a received event.
     pub async fn apply_event(&mut self, event: &Event) -> Result<()> {
+        let missed = self.notes.repick_missed(event);
         let cancel = self.notes.apply_picker_event(event);
-        self.take_repick(event).await?;
+        self.take_repick(event, missed).await?;
         if let Event::Picked { tab, .. } | Event::PickCancelled { tab } = event {
             self.rearm_annotation(&Tab(tab.clone())).await?;
         }
