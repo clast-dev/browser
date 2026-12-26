@@ -10849,8 +10849,6 @@ async fn find_anchor<C: Context>(
     }
 }
 
-/// The answer's capture: the note's element in the tab's current revision,
-/// or the viewport when the element is gone.
 /// The page texts of `pinned`, each with what an agent reads for it.
 async fn pinned_texts(shown: &Shown<'_>, pinned: &notes::Pinned) -> [(String, String); 3] {
     let element = &pinned.label;
@@ -10869,6 +10867,8 @@ async fn pinned_texts(shown: &Shown<'_>, pinned: &notes::Pinned) -> [(String, St
     ]
 }
 
+/// The answer's capture: the note's element in the tab's current revision,
+/// or the viewport when the element is gone.
 async fn note_capture<C: Context>(
     ws: &C,
     target: &notes::Target,

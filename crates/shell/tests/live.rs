@@ -771,7 +771,7 @@ async fn a_reply_is_sent_with_what_the_page_showed_at_its_pick() {
     again();
     click(100.0, 110.0);
     let (menu, image) = taken(&see(&mut shown, &|repick| repick.picked.is_some()).await);
-    assert!(menu.element.text.contains("Archive"), "{menu:?}");
+    assert_eq!(menu.element.text, r#"menu "Options""#, "{menu:?}");
 
     // Sent before its new pick is there, the reply would go without it.
     again();
