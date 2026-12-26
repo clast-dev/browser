@@ -5358,7 +5358,11 @@ impl ChromiumContext {
                     Some(e) = discovery.held.recv() => if !opens.hear(&e) {
                         continue;
                     },
-                    Some(asks) = asked.recv() => waiting = Some(asks),
+                    asks = asked.recv() => match asks {
+                        Some(asks) => waiting = Some(asks),
+                        // The context is gone.
+                        None => return,
+                    },
                 }
                 let Some(shared) = context.upgrade() else {
                     return;

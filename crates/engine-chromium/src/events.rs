@@ -160,6 +160,14 @@ impl Page {
                     TabEventKind::Load(LoadState::Loading),
                 ]
             }
+            // A script writes a document of its own there.
+            "Page.documentOpened"
+                if str_at(p, "/frame/id") == Some(self.main.as_str())
+                    && self.first == First::Failed =>
+            {
+                self.first = First::Past;
+                Vec::new()
+            }
             // Chromium says so of the blank page the tab began with, but
             // never that it is complete (#801).
             "Page.lifecycleEvent"
@@ -309,8 +317,13 @@ mod tests {
         );
         let ready = json!({"frameId": "T", "name": "DOMContentLoaded"});
         assert_eq!(page.on("Page.lifecycleEvent", &ready), vec![]);
-        // A document a script writes there counts.
+        // A document a script writes there counts, also when Chromium said
+        // nothing of the blank page.
         let interactive = vec![TabEventKind::Load(LoadState::Interactive)];
+        assert_eq!(page.on("Page.lifecycleEvent", &ready), interactive);
+        page.first = First::Failed;
+        let opened = json!({"frame": {"id": "T", "url": "about:blank"}});
+        assert_eq!(page.on("Page.documentOpened", &opened), vec![]);
         assert_eq!(page.on("Page.lifecycleEvent", &ready), interactive);
     }
 
