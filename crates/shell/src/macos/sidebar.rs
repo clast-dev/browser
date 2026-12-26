@@ -18,7 +18,8 @@ use super::control::Kind;
 use super::page_slot::chrome_view;
 use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
-use super::{Shell, popup, sessions::agent_chip, theme};
+use super::{Shell, popup, theme};
+use crate::ui::sessions::agent_chip;
 use crate::{Action, TabCommand, TabRow, save_sidebar_collapsed, save_sidebar_width, usage_label};
 use clast_browser_sdk::Tab;
 

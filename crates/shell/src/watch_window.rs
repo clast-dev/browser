@@ -19,8 +19,8 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke,
     MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
     RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, SvgRenderer, Task, UTF16Selection,
-    Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, fill, img, point,
-    prelude::*, px, rgb, size,
+    Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, img, point, prelude::*,
+    px, rgb, size,
 };
 use gpui_component::{Root, window_paddings};
 use tokio::sync::{mpsc, watch};
@@ -43,13 +43,14 @@ use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
 use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, Step, Update};
 
 use crate::instance::{Claim, Request, claim};
-use crate::ui::{self, RAW_KEYS, ShellAssets};
+use crate::sessions::{SessionKey, canonical};
+use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
-    dialog_origin, prompt_for, visible_char,
+    dialog_origin, prompt_for,
 };
 use crate::watched_input::{
-    Composer, Composition, Field, PageCursor, page_point, page_point_clamped,
+    Composer, Composition, Field, PageCursor, page_point, page_point_clamped, visible_char,
 };
 
 const BAR: Pixels = px(42.0);
@@ -66,7 +67,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let watched = match (args.next(), args.next(), args.next()) {
         (None, ..) => None,
-        (Some(session), Some(tab), None) => Some((session, Tab(strip::canonical(&tab)))),
+        (Some(session), Some(tab), None) => Some((session, Tab(canonical(&tab)))),
         _ => return Err("Usage: clast-browser-shell [SESSION TAB]".into()),
     };
     #[cfg(target_os = "linux")]
@@ -117,6 +118,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let link = Link {
                     endpoint,
                     session,
+                    created_ms: None,
                     tasks,
                     svg,
                 };
@@ -245,6 +247,9 @@ fn on_resize_band(padding: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels
 struct Link {
     endpoint: Endpoint,
     session: String,
+    /// When the session was made, once known: the list marks it when the
+    /// person comes back.
+    created_ms: Option<u64>,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
 }
@@ -617,7 +622,28 @@ impl WatchWindow {
         };
         view.listen_for_tabs(tab_updates, window, cx);
         view.attach(connection, window, cx);
+        view.learn_created(cx);
         view
+    }
+
+    /// A notification and the command line know only the session's id. The
+    /// list marks the session by when it was made, too.
+    fn learn_created(&self, cx: &mut Context<Self>) {
+        if self.link.created_ms.is_some() {
+            return;
+        }
+        let (endpoint, session) = (self.link.endpoint.clone(), self.link.session.clone());
+        let created = self.link.tasks.spawn(async move {
+            let listed = timeout(Duration::from_secs(3), endpoint.list_sessions()).await;
+            let mut sessions = listed.ok()?.ok()?.into_iter();
+            sessions.find(|s| s.id == session).map(|s| s.created_ms)
+        });
+        cx.spawn(async move |this, cx| {
+            let created = created.await.ok().flatten();
+            this.update(cx, |view, _| view.link.created_ms = created)
+                .ok();
+        })
+        .detach();
     }
 
     fn attach(&mut self, connection: Connection, window: &mut Window, cx: &mut Context<Self>) {
@@ -811,6 +837,7 @@ impl WatchWindow {
                     let link = Link {
                         endpoint,
                         session,
+                        created_ms: None,
                         tasks,
                         svg,
                     };
@@ -818,7 +845,10 @@ impl WatchWindow {
                         WatchWindow::new(link, tab, window, cx)
                     });
                 } else {
-                    let left = Some(self.link.session.clone());
+                    let left = self.link.created_ms.map(|created_ms| SessionKey {
+                        id: self.link.session.clone(),
+                        created_ms,
+                    });
                     replace_view(window, cx, |window, cx| {
                         HomeWindow::new(endpoint, tasks, svg, left, window, cx)
                     });
@@ -1431,27 +1461,6 @@ fn line_field(
             .left_0()
             .size_full(),
         )
-}
-
-fn scrollbar(scroll: ScrollHandle) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, (), window, _| {
-            let max = scroll.max_offset().y;
-            let height = bounds.size.height;
-            if max > px(0.) && height > px(0.) {
-                let thumb = (height * (height / (height + max))).clamp(px(12.).min(height), height);
-                let y = bounds.top() + (height - thumb) * (-scroll.offset().y / max);
-                let thumb = Bounds::new(point(bounds.left(), y), size(bounds.size.width, thumb));
-                window.paint_quad(fill(thumb, rgb(0x9bb7d5)));
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .right(px(2.))
-    .h_full()
-    .w(px(4.))
 }
 
 impl EntityInputHandler for WatchWindow {

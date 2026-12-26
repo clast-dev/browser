@@ -92,7 +92,9 @@ the previous view and keeps its document alive.
 
 In a Wayland session, `cargo run --locked -p clast-browser-shell` opens a
 window that lists the agents' sessions, those with an open request for you
-first. Choose one to watch its tab, take control and hand it back. The window
+first. Choose one to watch its tab, take control and hand it back. Delete or
+its **×** ends a session, and Ctrl+Z or **Undo** takes that back for 10
+seconds. R or **Revive** brings back a settled one. The window
 does not start the service itself, but its connection starts one set up with
 `clast-browser install-service`. Add `-- SESSION TAB` to start on one tab.
 

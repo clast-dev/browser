@@ -308,8 +308,24 @@ impl Composition {
     }
 }
 
+/// `ch` as one line of the app's own text shows it.
+pub fn visible_char(ch: char) -> char {
+    match ch {
+        // Explicit bidirectional formatting and line separators cannot
+        // rearrange chrome or expand a single line.
+        '\u{2028}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{200e}'
+        | '\u{200f}'
+        | '\u{061c}' => ' ',
+        ch if ch.is_control() => ' ',
+        ch => ch,
+    }
+}
+
 #[cfg(any(test, target_os = "linux", windows))]
 pub mod dialogs {
+    use super::visible_char;
     use clast_browser_sdk::{DialogKind, WatchedDialog};
     use std::{
         collections::{HashMap, HashSet},
@@ -455,20 +471,6 @@ pub mod dialogs {
             }
         }
         (clean, chars.peek().is_some())
-    }
-
-    pub fn visible_char(ch: char) -> char {
-        match ch {
-            // Explicit bidirectional formatting and line separators cannot
-            // rearrange chrome or expand a single line.
-            '\u{2028}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{061c}' => ' ',
-            ch if ch.is_control() => ' ',
-            ch => ch,
-        }
     }
 
     /// The prompt belongs to this dialog ID and this stint of human control.

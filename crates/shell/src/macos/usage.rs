@@ -2,7 +2,6 @@
 //! the page, and what both need from the connection to the service.
 
 use std::rc::Rc;
-use std::time::Instant;
 
 use clast_browser_sdk::Stats;
 use gpui::{Context, Entity, Focusable as _, Subscription, Window, div, prelude::*, relative};
@@ -13,8 +12,6 @@ use crate::usage::{Options, Reading};
 
 pub(super) struct UsageUi {
     pub(super) open: bool,
-    /// When the service's stats that the window holds were read.
-    pub(super) stats_at: Option<Instant>,
     pub(super) view: Entity<UsageView>,
     _subscriptions: [Subscription; 2],
 }
@@ -42,7 +39,6 @@ impl UsageUi {
         let redraw = cx.observe(&view, |_, _, cx| cx.notify());
         Self {
             open: false,
-            stats_at: None,
             view,
             _subscriptions: [events, redraw],
         }
@@ -75,8 +71,12 @@ impl Shell {
 
     pub(super) fn show_stats(&mut self, stats: Option<(Stats, Reading)>, cx: &mut Context<Self>) {
         let stats = stats.map(|(stats, reading)| (Rc::new(stats), reading));
-        self.sessions.stats = stats.as_ref().map(|(stats, _)| stats.clone());
-        self.usage.stats_at = stats.as_ref().map(|(_, reading)| reading.at);
+        let read = stats
+            .as_ref()
+            .map(|(stats, reading)| (stats.clone(), reading.at));
+        self.sessions
+            .view
+            .update(cx, |view, cx| view.show_stats(read, cx));
         self.usage.view.update(cx, |view, cx| view.show(stats, cx));
     }
 
@@ -87,7 +87,6 @@ impl Shell {
             self.focus.focus(window, cx);
         }
         self.usage.open = false;
-        self.usage.stats_at = None;
         view.update(cx, |view, cx| view.disconnect(cx));
     }
 
@@ -123,8 +122,10 @@ impl Shell {
     pub(super) fn usage_details(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let hosted_firefox = self
             .sessions
-            .list
-            .iter()
+            .view
+            .read(cx)
+            .list()
+            .into_iter()
             .flatten()
             .any(|s| s.engine.as_deref() == Some("firefox"));
         let closes = !self.toolbar_has_room();
