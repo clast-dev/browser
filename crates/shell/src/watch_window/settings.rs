@@ -45,10 +45,13 @@ const OFFER: Offer = Offer {
     without: &[
         Target::Key(Key::PersonalEngine),
         Target::Key(Key::AutoAllowJoin),
-        Target::Key(Key::UpdateAgents),
         Target::Key(Key::AgentOpen),
         Target::Key(Key::CursorRefActions),
         Target::Login,
+        #[cfg(windows)]
+        Target::AgentApps,
+        #[cfg(windows)]
+        Target::Key(Key::UpdateAgents),
     ],
     engines: if cfg!(target_os = "linux") {
         &["automatic", "chromium", "firefox"]
@@ -62,6 +65,9 @@ const OFFER: Offer = Offer {
         Section::Tabs => "Choose the engine for new agent workspaces, and manage idle tabs.",
         Section::Appearance => {
             "How large the browser's own controls are. A page you watch gets the room they leave."
+        }
+        Section::Agents if cfg!(target_os = "linux") => {
+            "Which coding agents use this browser, and how often a tab you watch or drive is drawn."
         }
         Section::Agents => "How often a tab you watch or drive is drawn.",
         Section::Service => "When the browser service stops on its own.",
@@ -516,6 +522,72 @@ mod tests {
         assert!(settings(cx).is_none());
         let saved = std::fs::read_to_string(&file).unwrap();
         assert!(saved.contains("7m"), "{saved}");
+    }
+
+    /// Connect registers the program beside the window, through the agent's
+    /// own command.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn an_agent_is_connected_and_removed_with_a_click(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::agents::{Agent, Env, Status};
+
+        let state = tempfile::tempdir().unwrap();
+        let program = |name: &str, text: &str| {
+            let path = state.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        program(
+            "bin/claude",
+            r#"#!/bin/sh
+s="$HOME/entry"
+case "$2" in
+get) [ -f "$s" ] || { echo "No MCP server named"; exit 1; }; cat "$s";;
+add) printf '  Command: %s\n  Args: %s\n' "$7" "$8" > "$s";;
+remove) rm "$s";;
+esac
+"#,
+        );
+        let bundled = program("app/clast-browser", "#!/bin/sh\necho build-7\n");
+        let env = Env {
+            path: state.path().join("bin").into_os_string(),
+            home: state.path().to_owned(),
+            link: state.path().join("link/clast-browser"),
+            bundled: Some(bundled.clone()),
+        };
+        let link = env.link.clone();
+
+        let window = home(cx, state.path());
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let host = open_without_a_service(cx);
+        let view = host.read_with(cx, |host, _| host.view.clone().unwrap());
+        view.update(cx, |view, cx| {
+            view.use_agents_env(Some(env));
+            view.open(Section::Agents, cx);
+        });
+        cx.run_until_parked();
+        let status = |cx: &mut VisualTestContext| {
+            let reports = view.read_with(cx, |view, _| view.agent_reports()).unwrap();
+            let claude = reports.into_iter().find(|r| r.agent == Agent::Claude);
+            claude.unwrap().status
+        };
+        let click = |button: &'static str, cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds(button).expect(button).center();
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+        };
+        assert_eq!(status(cx), Status::NotRegistered);
+        click("agent-Claude-Connect", cx);
+        assert_eq!(status(cx), Status::Current);
+        assert_eq!(std::fs::read_link(&link).unwrap(), bundled);
+        let entry = std::fs::read_to_string(state.path().join("entry")).unwrap();
+        assert!(entry.contains(link.to_str().unwrap()), "{entry}");
+        click("agent-Claude-Remove", cx);
+        assert_eq!(status(cx), Status::NotRegistered);
     }
 
     /// A token here can be an old one, of no use to the service that answers.

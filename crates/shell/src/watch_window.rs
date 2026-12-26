@@ -145,6 +145,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     })
                 })
                 .map(|window| {
+                    if cfg!(target_os = "linux") {
+                        ui::settings::agents::agent_updates(cx).update(cx, |updates, cx| {
+                            updates.start(endpoint.state_dir.as_deref(), None, cx);
+                        });
+                    }
                     if let Some(launches) = launches {
                         let background = Background {
                             endpoint,

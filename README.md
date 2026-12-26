@@ -76,6 +76,9 @@ codex mcp add clast-browser -- clast-browser mcp --engine chromium
 agy mcp add clast-browser -- clast-browser mcp --engine chromium
 ```
 
+If the script also installed the window, **Settings → Agents → Connect** there
+does the same.
+
 Start a fresh agent session and give it this first task.
 
 > In Clast Browser, open https://example.com and tell me what the heading says.

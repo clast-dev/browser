@@ -333,7 +333,7 @@ engine = "automatic"      # new agent workspaces only, also accepts "webkit", "c
 settle_after = "60m"      # --session-settle-after, CLAST_BROWSER_SESSION_SETTLE_AFTER; "off" never
 keep_settled = "24h"      # --session-keep-settled, CLAST_BROWSER_SESSION_KEEP_SETTLED; 1h to 30d
 auto_allow_join = "on"    # --auto-allow-join, CLAST_BROWSER_AUTO_ALLOW_JOIN; "off" asks Allow/Deny
-update_agents = "on"      # at start, the Mac app updates agents an older build connected; "off" leaves them
+update_agents = "on"      # at start, the app updates agents an older build connected; "off" leaves them
 
 [service]
 exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER; "off" never
@@ -375,8 +375,9 @@ value in the file, a flag or a variable, refuses the start with
 On Linux and Windows, **Settings** in the window's session list, or Ctrl+,,
 changes the keys that work there: idle tabs, the agents' engine, sessions, the
 frame rates, the journal and when the service stops. **Appearance** resizes the
-window's own controls. It shows which saved values wait until the service next
-starts. While a service with another state directory answers, it shows no
+window's own controls. On Linux, **Agents** also connects Claude Code, Codex and
+Antigravity, as on a Mac. Settings shows which saved values wait until the
+service next starts. While a service with another state directory answers, it shows no
 settings and asks for `CLAST_BROWSER_STATE_DIR`: that service would not read
 them.
 
@@ -983,7 +984,7 @@ build, the server's instructions and its first tool result name both builds
 and say what to do: restart the server, or connect the agent again when it is
 registered with an older copy.
 
-On macOS, each start of a nightly, alpha or release app updates the agents
+On macOS and Linux, each start of a nightly, alpha or release app updates the agents
 that an older build of its channel connected under Settings > Agents: the
 link, the registration and the skill. The agent's row then says “Updated to …”,
 or why it could not, with Retry. Entries you turned off, gave options of their
@@ -1003,7 +1004,7 @@ instead ([An agent in a shared tab](#an-agent-in-a-shared-tab)). Claude Code
 and Antigravity take the `/clast-browser` form, Codex `$clast-browser`; any
 agent that loaded the skill also follows a pasted code on its own.
 
-On macOS, Settings > Agent apps > Connect installs it next to the MCP entry:
+On macOS and Linux, Settings > Agents > Connect installs it next to the MCP entry:
 `~/.claude/skills/clast-browser/` for Claude Code, `~/.agents/skills/` for
 Codex (read whatever `CODEX_HOME` is) and `~/.gemini/config/skills/` for Antigravity. Remove deletes it, and
 a copy from another build shows Fix. The app owns that file: an update

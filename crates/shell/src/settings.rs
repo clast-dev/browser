@@ -18,6 +18,9 @@ pub(crate) const LOGIN_LABEL: &str = "Start at login";
 pub(crate) const LOGIN_HINT: &str = "Choose what starts when you log in";
 pub(crate) const SIZE_LABEL: &str = "Interface size";
 pub(crate) const SIZE_HINT: &str = "⌃⌘+ larger · ⌃⌘− smaller · ⌃⌘0 reset";
+pub(crate) const AGENT_APPS_LABEL: &str = "Agent apps";
+pub(crate) const AGENT_APPS_HINT: &str =
+    "Connect Claude Code, Codex or Antigravity to this browser";
 pub(crate) const TINT_LABEL: &str = "Tint";
 pub(crate) const TINT_HINT: &str = "Hex colour, e.g. #8ccaff. Clear to reset.";
 

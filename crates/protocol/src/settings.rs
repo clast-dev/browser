@@ -16,7 +16,7 @@
 //! engine = "automatic"        # new workspaces only: chromium, webkit or firefox
 //! settle_after = "60m"        # a session no agent is connected to settles
 //! keep_settled = "24h"        # a settled mcp_auto session ends; 1h to 30d
-//! update_agents = "on"        # or "off": the Mac app updates connected agents
+//! update_agents = "on"        # or "off": the app updates connected agents
 //!
 //! [journal]
 //! record = "all"             # or "off"

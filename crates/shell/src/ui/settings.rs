@@ -25,6 +25,7 @@ use crate::settings::{self as model, Section, ServiceRow};
 use crate::settings_search::{self, Entry, Target};
 use crate::{INTERFACE_SIZES, save_interface_size};
 
+pub(crate) mod agents;
 mod engines;
 
 /// How often an open view looks for hand edits to the files.
@@ -127,6 +128,7 @@ pub(crate) struct SettingsView {
     /// The refusals, by key, that [`Self::save_typed`] went to.
     told: HashSet<(&'static str, String)>,
     engines: engines::EnginesUi,
+    agents: agents::AgentApps,
     /// The files' modification times when last read.
     read: [Option<SystemTime>; 2],
     pub restart: Restart,
@@ -255,6 +257,8 @@ impl SettingsView {
         });
         let mut engines = engines::EnginesUi::new(window, cx);
         subscriptions.append(&mut engines.subscriptions);
+        let agents = agents::AgentApps::new(cx);
+        subscriptions.push(cx.observe(agents.updates(), |view, _, cx| view.agents_updated(cx)));
         let mut view = Self {
             section: offer.sections[0],
             state_dir,
@@ -270,6 +274,7 @@ impl SettingsView {
             typed: HashSet::new(),
             told: HashSet::new(),
             engines,
+            agents,
             read: [None; 2],
             restart: Restart::Idle,
             ready: false,
@@ -292,6 +297,11 @@ impl SettingsView {
     /// Whether the hits of a search show in place of the section.
     pub fn searching(&self, cx: &App) -> bool {
         !self.search.read(cx).value().trim().is_empty()
+    }
+
+    /// Whether the rows of `section` are in the window.
+    pub fn shows(&self, section: Section, cx: &App) -> bool {
+        self.section == section && !self.searching(cx)
     }
 
     pub fn error(&self, id: &str) -> Option<&String> {
@@ -356,6 +366,9 @@ impl SettingsView {
         self.section = section;
         self.mark = None;
         self.scroll_to_top();
+        if section == Section::Agents && self.has_agent_apps() {
+            self.read_agents(cx);
+        }
         cx.emit(SettingsEvent::Opened(section, target));
         cx.notify();
     }
@@ -642,6 +655,10 @@ impl SettingsView {
                             page.child(self.heading())
                         };
                         page.children(own.above)
+                            .when(
+                                self.section == Section::Agents && self.has_agent_apps(),
+                                |page| page.child(self.agent_apps_card(cx)),
+                            )
                             .when(self.section == Section::Appearance, |page| {
                                 page.child(card().child(self.size_row(cx)))
                             })
@@ -1357,8 +1374,12 @@ mod tests {
     #[gpui::test]
     fn a_window_lists_and_finds_only_what_it_offers(cx: &mut TestAppContext) {
         let offer = Offer {
-            sections: &[Section::Tabs, Section::Service],
-            without: &[Target::Key(Key::PersonalEngine), Target::Login],
+            sections: &[Section::Tabs, Section::Agents, Section::Service],
+            without: &[
+                Target::Key(Key::PersonalEngine),
+                Target::Login,
+                Target::AgentApps,
+            ],
             ..OFFER
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1375,6 +1396,7 @@ mod tests {
             assert!(titles("personal").is_empty());
             assert!(titles("start at login").is_empty());
             assert!(titles("frost").is_empty());
+            assert!(titles("claude").is_empty());
             let shown: Vec<_> = view.offer.keys(Section::Tabs).collect();
             assert!(!shown.contains(&Key::PersonalEngine));
             assert_eq!(shown.len(), Section::Tabs.keys().len() - 1);
@@ -1423,6 +1445,23 @@ mod tests {
             view.read_with(cx, |view, _| view.error(SIZE).cloned()),
             None
         );
+    }
+
+    /// Only a window that offers the agent apps reads the agents.
+    #[gpui::test]
+    fn the_agents_are_read_when_their_section_opens(cx: &mut TestAppContext) {
+        for offered in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let without: &[Target] = if offered { &[] } else { &[Target::AgentApps] };
+            let (view, cx) = open(Offer { without, ..OFFER }, dir.path(), cx);
+            let read = |cx: &mut VisualTestContext| {
+                cx.run_until_parked();
+                view.read_with(cx, |view, _| view.agent_reports().is_some())
+            };
+            assert!(!read(cx));
+            view.update(cx, |view, cx| view.open(Section::Agents, cx));
+            assert_eq!(read(cx), offered);
+        }
     }
 
     /// Enter in the search opens the best hit's section and marks its row,
