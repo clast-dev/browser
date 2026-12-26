@@ -262,7 +262,7 @@ async fn check(
 
     let joining = env.ask();
     wait_for(cx, "the join prompt", |cx| {
-        cx.read_entity(&env.shell, |shell, _| shell.join_request().map(drop))
+        cx.read_entity(&env.shell, |shell, cx| shell.join_request(cx).map(drop))
     })
     .await;
     capture(cx, &env.native, "space-prompt").await;

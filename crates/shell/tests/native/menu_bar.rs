@@ -265,7 +265,7 @@ async fn first_agent_tab_keeps_keyboard_focus(
                 .update(cx, |root, _, cx| {
                     let shell = root.view().clone().downcast::<Shell>().unwrap();
                     shell.update(cx, |shell, cx| {
-                        shell.join_request().map(|_| shell.answer_join(true, cx))
+                        shell.join_request(cx).map(|_| shell.answer_join(true, cx))
                     })
                 })
                 .unwrap()

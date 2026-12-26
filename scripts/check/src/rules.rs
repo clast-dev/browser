@@ -23,7 +23,7 @@ const AREAS: &[(&str, &[&str], &str)] = &[
         // `pairing.rs` and `site_signin.rs` forward the username the person
         // picked in the prompt.
         "engine/passwords.rs engine-webkit/passwords.rs service/signin.rs \
-         shell/macos/pairing.rs shell/macos/site_signin.rs",
+         shell/macos/pairing.rs shell/macos/site_signin.rs shell/ui/pairing.rs",
     ),
     (
         "session and space separation: profile stores",
@@ -525,6 +525,7 @@ mod tests {
                 &["login_fill", "profile_store"][..],
             ),
             ("shell/src/macos/pairing.rs", &["login_fill"]),
+            ("shell/src/ui/pairing.rs", &["login_fill"]),
             ("shell/src/macos/show.rs", &["sessions", "spaces"]),
             ("shell/src/ui/sessions.rs", &["sessions", "spaces"]),
             (
