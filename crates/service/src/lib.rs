@@ -6131,9 +6131,9 @@ impl Service {
                     .await?;
                 let shown = Shown::new(entry, ws, epoch, &tab, !entry.show_revealed_passwords);
                 let hidden = pinned_texts(&shown, &pinned).await.to_vec();
-                let person = access.writes_for_person();
+                let writer = (conn, access.writes_for_person());
                 let mut store = lock(&entry.notes);
-                let pick = store.pick(epoch, &note, pinned, hidden, person, hides)?;
+                let pick = store.pick(epoch, &note, pinned, hidden, writer, hides)?;
                 Ok(Reply::NotePick(pick))
             }
             Op::NotePickDiscard { note } => {

@@ -116,7 +116,8 @@ impl Notes<'_> {
     /// Captures the element behind `r`, a ref from the snapshot or picker of
     /// the note's tab at `revision`, as it is now, for a reply not sent yet.
     /// Only its writer sees the pick until [`Notes::reply_note_on`] or
-    /// [`Notes::follow_up_note_on`] takes it; the next one replaces it.
+    /// [`Notes::follow_up_note_on`] takes it. The next one
+    /// replaces it, and it goes with this connection.
     pub async fn pick_for_note(
         self,
         note: &str,

@@ -192,6 +192,8 @@ struct Pick {
     hidden: Vec<(String, String)>,
     /// The person's: no agent learns of it before it is sent.
     host: bool,
+    /// The connection it was made on, with which it goes until it is sent.
+    conn: u64,
 }
 
 impl Pick {
@@ -642,6 +644,7 @@ impl Notes {
     pub(crate) fn disconnected(&mut self, conn: u64) {
         for entry in &mut self.items {
             entry.legacy_readers.remove(&conn);
+            entry.pending.retain(|pick| pick.conn != conn);
         }
     }
 
@@ -697,7 +700,7 @@ impl Notes {
         id: &str,
         pinned: Pinned,
         hidden: Vec<(String, String)>,
-        host: bool,
+        (conn, host): (u64, bool),
         hides: bool,
     ) -> Result<NotePick, ErrorBody> {
         let png = pinned.png.expect("a pick has its capture");
@@ -725,6 +728,7 @@ impl Notes {
             png: png.into(),
             hidden: hidden.clone(),
             host,
+            conn,
         });
         if hides {
             pick_texts(&mut shown).for_each(|text| hide_text(text, &hidden));
@@ -1673,7 +1677,7 @@ mod tests {
             png: Some(png(r, 2)),
         };
         let hidden = vec![(url.into(), "http://a/#[secret]".into())];
-        let picked = notes.pick(0, id, pinned, hidden, host, false);
+        let picked = notes.pick(0, id, pinned, hidden, (5, host), false);
         picked.unwrap().pick
     }
 
@@ -1765,6 +1769,11 @@ mod tests {
             png("e7", 2),
             "an agent cannot drop it"
         );
+        notes.disconnected(4);
+        assert!(notes.pick_image(0, &id, mine, true).is_ok());
+        notes.disconnected(5);
+        assert!(notes.pick_image(0, &id, mine, true).is_err());
+        let mine = pick(&mut notes, &id, "e7", true);
         notes
             .reply(0, &id, 2, "only text".into(), None, true)
             .unwrap();

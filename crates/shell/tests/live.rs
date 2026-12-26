@@ -728,7 +728,8 @@ async fn a_reply_is_sent_with_what_the_page_showed_at_its_pick() {
             pressed: false,
         });
     };
-    let mut see = async |ready: &dyn Fn(&Repick) -> bool| {
+    let see = async |shown: &mut mpsc::Receiver<watched_notes::Update>,
+                     ready: &dyn Fn(&Repick) -> bool| {
         timeout(Duration::from_secs(10), async {
             loop {
                 let update = shown.recv().await.expect("the notes still run");
@@ -756,11 +757,11 @@ async fn a_reply_is_sent_with_what_the_page_showed_at_its_pick() {
 
     // Cancelled, there is nothing, and the tab is the agent's again.
     again();
-    see(&|repick| repick.picking).await;
+    see(&mut shown, &|repick| repick.picking).await;
     let held = agent.click(&tab, &button).await.unwrap_err();
     assert_eq!(held.code(), Some(ErrorCode::UnderHumanControl));
     act(NotesAction::Discard(tab.clone()));
-    let frame = see(&|repick| !repick.picking).await;
+    let frame = see(&mut shown, &|repick| !repick.picking).await;
     assert!(frame.notes().repick(&note).unwrap().picked.is_none());
     assert_eq!(frame.notes().items(), std::slice::from_ref(&answered));
 
@@ -769,15 +770,42 @@ async fn a_reply_is_sent_with_what_the_page_showed_at_its_pick() {
     agent.click(&tab, &button).await.unwrap();
     again();
     click(100.0, 110.0);
-    let (menu, image) = taken(&see(&|repick| repick.picked.is_some()).await);
+    let (menu, image) = taken(&see(&mut shown, &|repick| repick.picked.is_some()).await);
     assert!(menu.element.text.contains("Archive"), "{menu:?}");
 
-    // A control that shows only under the pointer takes its place.
+    // Sent before its new pick is there, the reply would go without it.
     again();
+    act(NotesAction::Reply {
+        note: note.clone(),
+        request_revision: request,
+        text: "Too early".into(),
+        pick: Some(menu.pick),
+    });
+    let refused = timeout(Duration::from_secs(10), async {
+        loop {
+            let update = shown.recv().await.expect("the notes still run");
+            if update.done == Done::Edit {
+                return update;
+            }
+        }
+    });
+    let refused = refused.await.unwrap();
+    assert!(refused.error.is_some());
+    assert_eq!(
+        refused.frame.notes().items(),
+        std::slice::from_ref(&answered)
+    );
+
+    // A control that shows only under the pointer takes the menu's place,
+    // though the pointer leaves it right after the click.
     hover(150.0, 170.0);
     hover(240.0, 170.0);
     click(240.0, 170.0);
-    let next = see(&|repick| repick.picked.as_ref().is_some_and(|p| *p != menu)).await;
+    hover(500.0, 500.0);
+    let next = see(&mut shown, &|repick| {
+        repick.picked.as_ref().is_some_and(|p| *p != menu)
+    })
+    .await;
     let (tool, over) = taken(&next);
     assert!(tool.element.text.contains("Download"), "{tool:?}");
     assert_ne!(image, over);
@@ -786,7 +814,7 @@ async fn a_reply_is_sent_with_what_the_page_showed_at_its_pick() {
     again();
     hover(60.0, 225.0);
     click(60.0, 225.0);
-    let frame = see(&|repick| repick.error.is_some()).await;
+    let frame = see(&mut shown, &|repick| repick.error.is_some()).await;
     assert_eq!(taken(&frame), (tool.clone(), over.clone()));
     assert_eq!(frame.notes().items(), std::slice::from_ref(&answered));
     assert_eq!(

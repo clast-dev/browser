@@ -489,7 +489,7 @@ impl NotesFrame {
             && self.picker(tab) != Some(&PickerState::Cancelling)
     }
 
-    fn repicks(&self, tab: &str) -> bool {
+    pub(super) fn repicks(&self, tab: &str) -> bool {
         (self.repick.as_ref()).is_some_and(|repick| repick.picking && repick.tab.0 == tab)
     }
 
@@ -856,7 +856,7 @@ impl NotesFrame {
     /// to end it: the element or the page went, or the person pressed Escape
     /// in the page.
     pub(super) fn repick_missed(&self, event: &Event) -> bool {
-        matches!(event, Event::PickCancelled { tab }
+        matches!(event, Event::PickCancelled { tab } | Event::NavigationCommitted { tab, .. }
             if self.repicks(tab) && self.picker.get(tab) == Some(&PickerState::Picking))
     }
 
@@ -885,6 +885,12 @@ impl Session {
         } = event
         else {
             self.notes.settle_repick();
+            if let Event::NavigationCommitted { tab, .. } = event
+                && missed
+            {
+                // Heard late, this can be of a page before the one it is on.
+                let _ = self.tabs.requests().pick_cancel(&Tab(tab.clone())).await;
+            }
             return Ok(());
         };
         let ours = self.notes.repicks(tab)
@@ -935,26 +941,48 @@ impl Session {
     }
 
     /// Ends the pick of the reply being written, and forgets its picture.
-    pub(super) async fn drop_repick(&mut self) -> Result<()> {
+    async fn drop_repick(&mut self) -> Result<()> {
         let Some(repick) = self.notes.repick.take() else {
             return Ok(());
         };
-        // Its tab or note can be gone, and what it had there with it.
-        let unless_gone = |done| match done {
-            Err(clast_browser_sdk::Error::Service(_)) => Ok(()),
-            done => done,
-        };
         let requests = self.tabs.requests();
         if repick.picking {
-            unless_gone(requests.pick_cancel(&repick.tab).await)?;
+            if let Err(error) = requests.pick_cancel(&repick.tab).await {
+                // It still runs, as under a dialog: the person can cancel it
+                // again, and what they pick has a place to go.
+                self.notes.repick = Some(repick);
+                return Err(error);
+            }
             // Until its end is heard, no other pick can start and take it.
             (self.notes.picker).insert(repick.tab.0.clone(), PickerState::Cancelling);
         }
         if let Some(pick) = repick.picked {
-            unless_gone(requests.notes().discard_note_pick(&repick.note).await)?;
+            match requests.notes().discard_note_pick(&repick.note).await {
+                // Its note is gone, and the pick with it.
+                Err(clast_browser_sdk::Error::Service(_)) => {}
+                done => done?,
+            }
             self.notes.picked.remove(&(repick.note, pick.pick));
         }
         Ok(())
+    }
+
+    /// Refuses to send a reply to `note` with another pick than its writer
+    /// saw, or before the one they are making.
+    fn check_repick(&self, note: &str, pick: Option<u64>) -> Result<()> {
+        let Some(repick) = self.notes.repick(note) else {
+            return Ok(());
+        };
+        let picked = repick.picked.as_ref().map(|picked| picked.pick);
+        if !repick.picking && picked == pick {
+            return Ok(());
+        }
+        Err(clast_browser_sdk::Error::Service(
+            clast_browser_sdk::ErrorBody {
+                code: ErrorCode::Busy,
+                message: "The pick for this reply changed. Check it, then send again.".into(),
+            },
+        ))
     }
 
     #[cfg(target_os = "macos")]
@@ -1144,6 +1172,7 @@ impl Session {
                 text,
                 pick,
             } => {
+                self.check_repick(&note, pick)?;
                 let result = self
                     .tabs
                     .requests()
@@ -1153,6 +1182,7 @@ impl Session {
                 return self.finish_note_edit(result).await;
             }
             NotesAction::FollowUp { note, text, pick } => {
+                self.check_repick(&note, pick)?;
                 let result = self
                     .tabs
                     .requests()
@@ -1180,10 +1210,7 @@ impl Session {
         match result {
             Ok(saved) => {
                 // The service gave the pick to the request, or forgot it.
-                if let Some(repick) = &mut self.notes.repick {
-                    repick.picked = None;
-                }
-                self.drop_repick().await?;
+                self.notes.repick.take_if(|repick| !repick.picking);
                 let notes = &mut self.notes.notes;
                 if let Some(note) = notes.iter_mut().find(|note| note.note == saved.note) {
                     *note = saved;

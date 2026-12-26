@@ -3145,8 +3145,8 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    workspace still get the `picked` event, as for every pick.)
    `reply_note_on` sends it with the reply if it is on the note's page, else
    it fails with `wrong_page`. `follow_up_note_on` pins a new linked draft on
-   its element, on any page. A reply without it, or `discard_note_pick`, drops
-   it. If the element is gone by then, the call fails, for one with
+   its element, on any page. A reply without it, `discard_note_pick` or the
+   end of the connection that made it drops it. If the element is gone by then, the call fails, for one with
    `stale_ref`, and an earlier pick stays.
    The note keeps its first element, and its badge stays there. An answer to a
    reply with a pick shows the picked element. `reopen_note` repeats the

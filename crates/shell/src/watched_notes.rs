@@ -89,8 +89,8 @@ pub async fn run<T: Send>(
             let work = tokio::select! {
                 command = commands.recv() => match command {
                     Some(command) => coalesce(command, &mut commands),
-                    // The window is done with the tab, and with a reply's pick.
-                    None => return notes.session.drop_repick().await,
+                    // The window is done with the tab.
+                    None => return Ok(()),
                 },
                 event = notes.session.recv() => vec![Work::Event(event?)],
             };
@@ -268,6 +268,13 @@ impl Annotator {
             return Ok(());
         }
         match input {
+            // A reply's picture of what was clicked is still to be taken, and
+            // what a hover shows would go.
+            DriveInput::Move { .. } | DriveInput::Wheel { .. }
+                if self.clicked && self.session.notes.repicks(&self.tab.0) =>
+            {
+                Ok(())
+            }
             DriveInput::Move { x, y, .. } => {
                 let browser = self.session.tabs.requests().browser();
                 browser
