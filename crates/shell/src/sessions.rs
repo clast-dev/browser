@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clast_browser_avatar::{Shape, avatar};
 use clast_browser_sdk::{
-    BrowserMode, Client, Endpoint, Error, ErrorCode, HumanRequestInfo, PidCheck, ProcessStats,
-    Provenance, SESSION_COLORS, SessionInfo, SessionState, Stats, TabStats,
+    BrowserMode, Client, Error, ErrorCode, HumanRequestInfo, PidCheck, ProcessStats, Provenance,
+    SESSION_COLORS, SessionInfo, SessionState, Stats, TabStats,
 };
 
 use crate::status::reason;
@@ -126,17 +126,9 @@ pub(crate) enum Change {
 }
 
 impl Change {
-    /// Asks the service on a connection of its own, or says for the person
-    /// why it did not happen.
-    pub(crate) async fn ask(&self, endpoint: &Endpoint) -> Result<(), String> {
-        match endpoint.driver().await {
-            Ok(mut client) => self.run(&mut client).await,
-            Err(error) => Err(self.refused(&error)),
-        }
-    }
-
-    /// [`Self::ask`] on `client`. A session's id is only its own until the
-    /// service restarts, and so is a connection.
+    /// Asks the service on `client`, an owner connection, or says for the
+    /// person why it did not happen. A session's id is only its own until the
+    /// service restarts, which ends the connection too.
     pub(crate) async fn run(&self, client: &mut Client) -> Result<(), String> {
         let browser = client.browser();
         let done = match self {
@@ -152,7 +144,7 @@ impl Change {
         }
     }
 
-    fn refused(&self, error: &Error) -> String {
+    pub(crate) fn refused(&self, error: &Error) -> String {
         let what = match self {
             Self::End(_) => "end the session",
             Self::DeleteSpace(_) => "delete the space",

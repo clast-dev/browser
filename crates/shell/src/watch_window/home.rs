@@ -425,7 +425,7 @@ mod tests {
             home.asks = asks;
             home.take(Update::Listed(3, Ok(sessions.clone())), cx);
         });
-        let press = |cx: &mut VisualTestContext, keys: &str| {
+        let press = |cx: &mut VisualTestContext, keys: &'static str| {
             cx.simulate_event(KeyDownEvent {
                 keystroke: Keystroke::parse(keys).unwrap(),
                 is_held: false,

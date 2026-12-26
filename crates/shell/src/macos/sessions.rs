@@ -33,7 +33,7 @@ impl SessionCommand {
             Self::Change(change @ Change::Revive(_)) => {
                 let (endpoint, updates) = (endpoint.clone(), updates.clone());
                 tokio::spawn(async move {
-                    let error = change.ask(&endpoint).await.err();
+                    let error = ask(&change, &endpoint).await.err();
                     let _ = updates.send(Update::SessionChange(change, error)).await;
                     let sessions = endpoint.list_sessions().await.ok();
                     let _ = updates.send(Update::Sessions(sessions)).await;
@@ -41,7 +41,7 @@ impl SessionCommand {
                 return true;
             }
             Self::Change(change) => {
-                if let Err(error) = change.ask(endpoint).await {
+                if let Err(error) = ask(&change, endpoint).await {
                     let refused = Update::SessionChange(change, Some(error));
                     let _ = updates.send(refused).await;
                 }
@@ -49,6 +49,14 @@ impl SessionCommand {
         }
         let sessions = endpoint.list_sessions().await.ok();
         updates.send(Update::Sessions(sessions)).await.is_ok()
+    }
+}
+
+/// Asks the service for `change` on a connection of its own.
+async fn ask(change: &Change, endpoint: &Endpoint) -> Result<(), String> {
+    match endpoint.driver().await {
+        Ok(mut client) => change.run(&mut client).await,
+        Err(error) => Err(change.refused(&error)),
     }
 }
 
