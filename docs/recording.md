@@ -52,7 +52,7 @@ without relying on page cooperation. The probe steps the animation between
 reads. It cannot establish synchronization during
 continuous motion, sustained frame rate or native window occlusion behavior.
 
-The [Mac recorder](reference.md#record-an-element-on-mac) samples a page
+The [window's recorder](reference.md#record-an-element) samples a page
 rectangle in WebKit and Chromium independently of viewport repaints. It
 checks the pinned element before and after each read. A frame can still
 include content that covers the element during capture. Use an unrotated
@@ -60,8 +60,8 @@ main-frame element. In WebKit, reset page and pinch zoom first. The pointer
 observer keeps one page-local position and expires within two seconds of
 the last sample. No samples are requested after Stop.
 
-Linux Chromium supports cropped frames through the owner connection.
-Linux and Windows desktop controls remain unverified. Firefox on Linux
+The window on Linux and Windows records watched Chromium tabs through the
+owner connection, with the same bar as on a Mac. Firefox on Linux
 has no recording loop or page pointer feed in Clast. Its backend uses BiDi
 `browsingContext.captureScreenshot` with an element clip and
 `input.performActions` in `crates/engine-firefox/src/lib.rs`. Those calls

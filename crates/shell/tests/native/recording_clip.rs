@@ -117,9 +117,9 @@ async fn finish_review(
     engine: &str,
 ) {
     wait_for(cx, "one second of sampled frames", |cx| {
-        cx.read_entity(shell, |shell, _| {
+        cx.read_entity(shell, |shell, cx| {
             shell
-                .clip_test_state()
+                .clip_test_state(cx)
                 .0
                 .starts_with("Recording · 1 s")
                 .then_some(())
@@ -150,8 +150,8 @@ async fn finish_review(
     );
     click_button(cx, window, view, "Stop").await;
     wait_for(cx, "a stopped clip ready to review", |cx| {
-        cx.read_entity(shell, |shell, _| {
-            let (status, frames, playing) = shell.clip_test_state();
+        cx.read_entity(shell, |shell, cx| {
+            let (status, frames, playing) = shell.clip_test_state(cx);
             (status.starts_with("Stopped ·") && frames > 1 && !playing).then_some(())
         })
     })
@@ -162,7 +162,7 @@ async fn finish_review(
     );
     click_button(cx, window, view, "Play").await;
     wait_for(cx, "the first decoded playback frame", |cx| {
-        cx.read_entity(shell, |shell, _| shell.clip_test_state().2.then_some(()))
+        cx.read_entity(shell, |shell, cx| shell.clip_test_state(cx).2.then_some(()))
     })
     .await;
     wait_for_next_frame(cx, window).await;
@@ -172,8 +172,8 @@ async fn finish_review(
     );
     click_button(cx, window, view, "Discard").await;
     wait_for(cx, "discard to release the clip and playback", |cx| {
-        cx.read_entity(shell, |shell, _| {
-            (shell.clip_test_state() == ("", 0, false)).then_some(())
+        cx.read_entity(shell, |shell, cx| {
+            (shell.clip_test_state(cx) == ("", 0, false)).then_some(())
         })
     })
     .await;
@@ -222,9 +222,9 @@ pub(super) async fn check(
     .await;
     click_button(cx, window, &view, "Record element").await;
     wait_for(cx, "the first WebKit sample", |cx| {
-        cx.read_entity(shell, |shell, _| {
+        cx.read_entity(shell, |shell, cx| {
             shell
-                .clip_test_state()
+                .clip_test_state(cx)
                 .0
                 .starts_with("Recording ·")
                 .then_some(())
@@ -329,8 +329,9 @@ pub(super) async fn check(
     // The picker and the drive stream have separate connections. The first
     // frame can arrive before AppKit has switched to the driven view.
     wait_for(cx, "the first sample and the Chromium drive lease", |cx| {
-        cx.read_entity(shell, |shell, _| {
-            (shell.driving() && shell.clip_test_state().0.starts_with("Recording ·")).then_some(())
+        cx.read_entity(shell, |shell, cx| {
+            (shell.driving() && shell.clip_test_state(cx).0.starts_with("Recording ·"))
+                .then_some(())
         })
     })
     .await;

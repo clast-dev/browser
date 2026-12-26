@@ -18,11 +18,16 @@ use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Img,
     Keystroke, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
-    RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, SvgRenderer, Task, UTF16Selection,
-    Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, img, point, prelude::*,
-    px, rgb, size,
+    RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, Subscription, SvgRenderer, Task,
+    UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, img,
+    point, prelude::*, px, rgb, size,
 };
-use gpui_component::{Root, window_paddings};
+use gpui_component::{
+    Disableable as _, Root, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    window_paddings,
+};
+use gpui_kit_assets::IconName;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
@@ -44,7 +49,9 @@ use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
 use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, Step, Update};
 
 use crate::instance::{Claim, Request, claim};
+use crate::recording::{self, Source};
 use crate::sessions::{SessionKey, canonical};
+use crate::ui::recording::{RecordingFailed, RecordingView};
 use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar, theme};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
@@ -64,6 +71,9 @@ const SHORTENED_ROOM: f32 = 24.;
 /// The rem this window's own views are laid out for. The component library's
 /// root sets the smaller one of the shared screens before each frame.
 const REM: f32 = 16.;
+
+/// Leaving the watched tab drops its window view, and the clip with it.
+const UNSAVED_CLIP: &str = "Save or discard the recording before you leave this tab.";
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
@@ -572,6 +582,14 @@ struct WatchWindow {
     /// The tab to watch once the hand back on its way succeeded.
     after_hand_back: Option<String>,
     strip_scroll: ScrollHandle,
+    recording: Entity<RecordingView>,
+    /// Why there is no recording.
+    recording_error: Option<String>,
+    /// Where the person clicked to pick the element, until they have control.
+    pick_at: Option<[f64; 2]>,
+    /// The session's browser can record an element.
+    records: bool,
+    _recording_events: [Subscription; 2],
     send: mpsc::UnboundedSender<Command>,
     /// The watch and drive tasks of `tab`.
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -599,6 +617,20 @@ impl WatchWindow {
             listed,
         ));
         let connection = link.open(&tab);
+        let recording = cx.new(|_| RecordingView::default());
+        let recording_events = [
+            cx.subscribe(&recording, |view, _, failed: &RecordingFailed, cx| {
+                view.recording_error = Some(failed.0.clone());
+                cx.notify();
+            }),
+            // The button and the page's clicks follow it.
+            cx.observe(&recording, |view, recording, cx| {
+                if view.strip_notice == Some(UNSAVED_CLIP) && !recording.read(cx).is_unsaved() {
+                    view.clear_strip_notice();
+                }
+                cx.notify();
+            }),
+        ];
         let mut view = Self {
             focus,
             tab,
@@ -626,6 +658,11 @@ impl WatchWindow {
             hand_back_offer: None,
             after_hand_back: None,
             strip_scroll: ScrollHandle::new(),
+            recording,
+            recording_error: None,
+            pick_at: None,
+            records: false,
+            _recording_events: recording_events,
             send: connection.send.clone(),
             tasks: Vec::new(),
             listener: None,
@@ -633,26 +670,37 @@ impl WatchWindow {
         };
         view.listen_for_tabs(tab_updates, window, cx);
         view.attach(connection, window, cx);
-        view.learn_created(cx);
+        view.learn_session(cx);
         view
     }
 
-    /// A notification and the command line know only the session's id. The
-    /// list marks the session by when it was made, too.
-    fn learn_created(&self, cx: &mut Context<Self>) {
-        if self.link.created_ms.is_some() {
-            return;
-        }
+    /// Whether its browser can record. And a notification and the command line
+    /// know only the session's id, while the list marks the session by when it
+    /// was made, too.
+    fn learn_session(&self, cx: &mut Context<Self>) {
         let (endpoint, session) = (self.link.endpoint.clone(), self.link.session.clone());
-        let created = self.link.tasks.spawn(async move {
-            let listed = timeout(Duration::from_secs(3), endpoint.list_sessions()).await;
-            let mut sessions = listed.ok()?.ok()?.into_iter();
-            sessions.find(|s| s.id == session).map(|s| s.created_ms)
-        });
+        let tasks = self.link.tasks.clone();
         cx.spawn(async move |this, cx| {
-            let created = created.await.ok().flatten();
-            this.update(cx, |view, _| view.link.created_ms = created)
-                .ok();
+            // Without an answer the window offers no recording: ask again.
+            while this.upgrade().is_some() {
+                let endpoint = endpoint.clone();
+                let listed = tasks.spawn(async move {
+                    timeout(Duration::from_secs(3), endpoint.list_sessions()).await
+                });
+                let Ok(Ok(Ok(sessions))) = listed.await else {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    continue;
+                };
+                if let Some(session) = sessions.into_iter().find(|s| s.id == session) {
+                    this.update(cx, |view, cx| {
+                        view.link.created_ms = Some(session.created_ms);
+                        view.records = session.engine.as_deref() == Some("chromium");
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                return;
+            }
         })
         .detach();
     }
@@ -692,6 +740,9 @@ impl WatchWindow {
                                 view.clear_strip_notice();
                             }
                             view.update_control(control, window);
+                            if settled {
+                                view.finish_pick(cx);
+                            }
                             cx.notify();
                             settled && view.finish_hand_back(window, cx)
                         });
@@ -711,7 +762,7 @@ impl WatchWindow {
                                     }
                                     view.close_popup_of_another_document();
                                 }
-                                Feed::Ended(message) => view.end(message),
+                                Feed::Ended(message) => view.end(message, cx),
                             }
                             cx.notify();
                         }).is_err() {
@@ -756,8 +807,9 @@ impl WatchWindow {
     }
 
     /// The watch is over: the last frame stays, dimmed.
-    fn end(&mut self, message: String) {
+    fn end(&mut self, message: String, cx: &mut Context<Self>) {
         self.send.send(Command::Stop).ok();
+        self.recording.update(cx, RecordingView::stop);
         self.composer.cancel();
         self.press = None;
         self.prompt = None;
@@ -812,6 +864,7 @@ impl WatchWindow {
     /// Stops the tasks of the watched tab and drops its frame.
     fn detach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.send.send(Command::Stop).ok();
+        self.recording.update(cx, RecordingView::stop);
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -823,7 +876,7 @@ impl WatchWindow {
 
     /// Watches `target`, a session's tab, or goes back to the list of
     /// sessions. Like a switch to another tab, it never hands control back
-    /// by itself.
+    /// by itself. Nor does it drop a clip the person has yet to save.
     fn leave_for(
         &mut self,
         target: Option<(String, Tab)>,
@@ -840,8 +893,11 @@ impl WatchWindow {
         self.strip_notice = match (self.ended.is_some(), &self.pending, self.control.driving) {
             (false, Some(_), _) => Some("Wait for the current action, then choose Sessions again."),
             (false, None, true) => Some("Hand back control before you leave this tab."),
+            _ if self.recording.read(cx).is_unsaved() => Some(UNSAVED_CLIP),
             _ => {
                 self.detach(window, cx);
+                self.recording
+                    .update(cx, |recording, cx| recording.discard(window, cx));
                 let endpoint = self.link.endpoint.clone();
                 let (tasks, svg) = (self.link.tasks.clone(), self.link.svg.clone());
                 if let Some((session, tab)) = target {
@@ -902,6 +958,8 @@ impl WatchWindow {
         self.detach(window, cx);
         self.tab = Tab(tab.id.clone());
         self.ended = None;
+        self.recording_error = None;
+        self.pick_at = None;
         self.control = Control::default();
         self.pending = None;
         self.press = None;
@@ -929,6 +987,57 @@ impl WatchWindow {
         self.attach(connection, window, cx);
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Records the element the person picks next in the page.
+    fn record(&mut self, cx: &mut Context<Self>) {
+        if !self.can_record(cx) {
+            return;
+        }
+        let (recorder, feed) = recording::channel();
+        let (endpoint, tab) = (self.link.endpoint.clone(), self.tab.clone());
+        let source = Source::Watched(self.link.session.clone());
+        self.link
+            .tasks
+            .spawn(async move { recorder.run(&endpoint, &tab, source).await });
+        self.recording_error = None;
+        self.recording
+            .update(cx, |recording, cx| recording.begin(true, feed, cx));
+    }
+
+    /// A pick starts while the agent has control, as the service wants it.
+    fn can_record(&self, cx: &App) -> bool {
+        self.frame.is_some()
+            && !self.control.driving
+            && self.control.dialog.is_none()
+            && self.pending.is_none()
+            && self.ended.is_none()
+            && !self.recording.read(cx).is_open()
+    }
+
+    /// Whether a click picks the element to record. It takes the tab, as a
+    /// click into a watched tab does on a Mac.
+    fn picks_by_click(&self, cx: &App) -> bool {
+        !self.control.driving
+            && self.control.dialog.is_none()
+            && self.pending.is_none()
+            && self.ended.is_none()
+            && self.recording.read(cx).is_armed()
+    }
+
+    fn pick(&mut self, at: [f64; 2], window: &mut Window, cx: &mut Context<Self>) {
+        self.change_control(window, cx);
+        self.pick_at = Some(at);
+    }
+
+    /// Sends the click that picks, unless the pick ended while the person
+    /// waited for control: the page would get it then.
+    fn finish_pick(&mut self, cx: &App) {
+        if let Some([x, y]) = self.pick_at.take()
+            && self.recording.read(cx).is_armed()
+        {
+            self.input(DriveInput::Click { x, y, count: 1 });
+        }
     }
 
     fn at(&self, point: Point<Pixels>, clamp: bool) -> Option<[f64; 2]> {
@@ -1117,6 +1226,7 @@ impl WatchWindow {
             // release would land elsewhere.
             self.address_bar.clear_error();
             self.clear_strip_notice();
+            self.recording_error = None;
         }
     }
 
@@ -1633,12 +1743,17 @@ impl Render for WatchWindow {
         };
         let tabs = self.tabs.as_deref().unwrap_or_default();
         let notice = self
-            .ended
-            .as_deref()
-            .map(|message| strip::ended_notice(tabs, &self.tab.0, message))
+            // What the person just tried after the watch ended.
+            .strip_notice
+            .filter(|_| ended)
+            .or(self
+                .ended
+                .as_deref()
+                .map(|message| strip::ended_notice(tabs, &self.tab.0, message)))
             .or(self.control.error.as_deref())
             .or(self.address_bar.error())
             .or(self.strip_notice)
+            .or(self.recording_error.as_deref())
             .or(matches!(self.pending, Some(Pending::TakeControl))
                 .then_some("Waiting for the agent's current action to finish."))
             .or(
@@ -1688,6 +1803,20 @@ impl Render for WatchWindow {
                             }))
                     })
                     .child(label)
+            }))
+            .children((self.records && !ended).then(|| {
+                Button::new("pick-clip")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Video)
+                    .accessibility_label("Pick element to record")
+                    .tooltip(if driving {
+                        "Hand back control before picking"
+                    } else {
+                        "Pick an element to record privately for up to 60 seconds"
+                    })
+                    .disabled(!self.can_record(cx))
+                    .on_click(cx.listener(|view, _, _, cx| view.record(cx)))
             }))
             .child(
                 div()
@@ -1843,6 +1972,14 @@ impl Render for WatchWindow {
                 cx.stop_propagation();
             }))
             .child(toolbar)
+            .children(self.recording.read(cx).is_open().then(|| {
+                // It scrolls where the toolbar leaves it too little room.
+                div()
+                    .id("recording")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(self.recording.clone())
+            }))
             .child(
                 div()
                     .id("page")
@@ -1850,15 +1987,24 @@ impl Render for WatchWindow {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .cursor(cursor_style(self.control.cursor))
+                    .cursor(if self.picks_by_click(cx) {
+                        CursorStyle::Crosshair
+                    } else {
+                        cursor_style(self.control.cursor)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                             let size = window.viewport_size();
-                            if view.can_reach_page()
-                                && !on_resize_band(window_paddings(window), size, event.position)
-                                && let Some([x, y]) = view.at(event.position, false)
-                            {
+                            if on_resize_band(window_paddings(window), size, event.position) {
+                                return;
+                            }
+                            let Some([x, y]) = view.at(event.position, false) else {
+                                return;
+                            };
+                            if view.picks_by_click(cx) {
+                                view.pick([x, y], window, cx);
+                            } else if view.can_reach_page() {
                                 view.stop_editing_address(cx);
                                 let count = event.click_count.clamp(1, 2) as u8;
                                 view.press = Some(LeftPress {
