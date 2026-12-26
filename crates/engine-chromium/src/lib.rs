@@ -1316,6 +1316,8 @@ struct Tab {
     /// The script writing back the sessionStorage of the unloaded tab this
     /// page replaced, until its first navigation is done.
     restoring_storage: std::sync::Mutex<Option<String>>,
+    /// Its setup waits for its first page ([`Shared::finish_setup`]).
+    setting_up: AtomicBool,
 }
 
 /// What a tab showed before [`Shared::leave_held`].
@@ -1665,6 +1667,16 @@ impl Tab {
         let lost = self.is_returning();
         let returning = self.returning.borrow();
         lost.then(|| returning.as_ref().map(|now| now.url.clone()))?
+    }
+
+    /// Where the tab is, with `url` what Chromium says. That is nothing while
+    /// a first page is on its way.
+    fn address(&self, url: String) -> String {
+        if let Some(lost) = self.lost_url() {
+            return lost;
+        }
+        let opening = url.is_empty().then(|| self.revision.opening_url());
+        opening.flatten().unwrap_or(url)
     }
 
     fn is_closing(&self) -> bool {
@@ -2216,7 +2228,7 @@ impl Shared {
         let left_stuck = left_stuck.filter(|page| page.revision == tab.revision.get());
         let last = match self.last_info(target, left_stuck.as_ref()).await {
             Ok((url, title)) => {
-                let url = tab.lost_url().unwrap_or(url);
+                let url = tab.address(url);
                 Some(LastShown {
                     session_storage: self.session_storage(&tab, &url).await,
                     url,
@@ -2301,7 +2313,7 @@ impl Shared {
                 return None;
             }
         };
-        let url = tab.lost_url().unwrap_or(url);
+        let url = tab.address(url);
         let mut refs = std::mem::take(tab.refs.get_mut());
         if std::mem::take(tab.forget.get_mut()) {
             refs.forget();
@@ -2804,7 +2816,9 @@ impl Shared {
             .is_some();
         // A page that crashed runs nothing to stop.
         let crashed = self.cdp.crashed(&tab.session);
-        if *frozen || picking || crashed || !unused_but(tab, idle, 1) {
+        // One without a page yet would answer none of this.
+        let empty = tab.setting_up.load(Ordering::Relaxed);
+        if *frozen || picking || crashed || empty || !unused_but(tab, idle, 1) {
             return Ok(false);
         }
         // Marked first: a freeze whose reply times out may still reach the
@@ -3130,6 +3144,7 @@ impl Shared {
             notes_drawn: Mutex::default(),
             restyled: Arc::default(),
             restoring_storage: std::sync::Mutex::default(),
+            setting_up: AtomicBool::default(),
         };
         if let Some(attached) = self
             .attached
@@ -3194,7 +3209,10 @@ impl Shared {
             });
             match tokio::time::timeout(POPUP_SETUP_WAIT, &mut answers).await {
                 Ok(answered) => answered?,
-                Err(_) => return Ok((tab, Some((answers, ask)))),
+                Err(_) => {
+                    tab.setting_up.store(true, Ordering::Relaxed);
+                    return Ok((tab, Some((answers, ask))));
+                }
             }
         } else {
             for (method, params) in setup {
@@ -3217,18 +3235,22 @@ impl Shared {
     /// Waits for the rest of the setup of a tab that a page opened, however
     /// long its server takes. The page closes if that fails: nothing would
     /// hide its passwords.
-    fn finish_setup(self: &Arc<Self>, tab: Arc<Tab>, (answers, ask): Setup) {
-        // Weak: a silent page must not keep its context.
-        let this = Arc::downgrade(self);
+    fn finish_setup(self: &Arc<Self>, tab: &Arc<Tab>, (answers, ask): Setup) {
+        // Weak: a silent page keeps neither its context nor its place among
+        // the loaded tabs.
+        let (this, tab) = (Arc::downgrade(self), Arc::downgrade(tab));
         tokio::spawn(async move {
             let mut set_up = answers.await;
-            let Some(this) = this.upgrade() else { return };
+            let (Some(this), Some(tab)) = (this.upgrade(), tab.upgrade()) else {
+                return;
+            };
             if ask && set_up.is_ok() {
                 set_up = tab.certificates.settle(&this.cdp).await.map_err(engine);
             }
             if set_up.is_err() {
                 this.close_target(&tab.target).await;
             }
+            tab.setting_up.store(false, Ordering::Relaxed);
         });
     }
 
@@ -5476,12 +5498,11 @@ impl ChromiumContext {
 
     /// Resumes the pages the browser holds before their first script that
     /// no tab is made of, and detaches from them. A failure is a page that
-    /// is gone.
+    /// is gone. None is waited for: it may answer only once its server does.
     async fn let_go(&self, opens: &mut Opens) {
         for session in std::mem::take(&mut opens.unwanted) {
-            let _ = (self.cdp)
-                .call(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}))
-                .await;
+            let resume = "Runtime.runIfWaitingForDebugger";
+            (self.cdp).send_and_forget(Some(&session), resume, json!({}));
             let _ = (self.cdp)
                 .call(
                     None,
@@ -5495,11 +5516,11 @@ impl ChromiumContext {
     /// Resolves once each popup there is now is a tab or refused. Fails for
     /// a context that adopts none, or when the browser does not list them.
     pub async fn settle_popups(&self) -> Result<()> {
+        let unknown = || EngineError::Engine("the popups are not known".into());
         let (asks, settled) = tokio::sync::oneshot::channel();
-        if let Some(settling) = self.settling.get() {
-            let _ = settling.send(asks);
-        }
-        (settled.await).map_err(|_| EngineError::Engine("the popups are not known".into()))
+        let settling = self.settling.get().ok_or_else(unknown)?;
+        let _ = settling.send(asks);
+        settled.await.map_err(|_| unknown())
     }
 
     /// The tabs there are now, without asking the browser.
@@ -5563,7 +5584,7 @@ impl ChromiumContext {
         guard.target = None;
         let _ = announced.send(());
         if let Some(setup) = setup {
-            self.finish_setup(tab.clone(), setup);
+            self.finish_setup(&tab, setup);
         }
         Ok((id, tab))
     }

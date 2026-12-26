@@ -1092,6 +1092,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tab_of_a_silent_server_shows_that_it_loads() {
+        use super::super::watch::DriveCommand;
+        use clast_browser_sdk::DriveInput;
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let page = state.path().join("page.html");
+        let link = format!(
+            "<title>page</title><a href='http://{}/' target=_blank style='position:fixed;inset:0'>open</a>",
+            silent.local_addr().unwrap()
+        );
+        std::fs::write(&page, link).unwrap();
+        let url = url::Url::from_file_path(&page).unwrap();
+        let (updates, mut rx) = mpsc::channel(32);
+        let (tx, task) = start(Some(state.path().to_owned()), None, updates);
+        tx.send(Request::Tab(TabCommand::Open(None))).await.unwrap();
+        let Some(Update::Personal(Reply::Tab(TabChange::Opened(tab)))) = rx.recv().await else {
+            panic!("open failed")
+        };
+        let (watch, show) = Watching::personal(tab.clone());
+        tx.send(Request::Show(show)).await.unwrap();
+        let load = Load::Address(url.to_string());
+        tx.send(Request::Tab(TabCommand::Load(tab, load)))
+            .await
+            .unwrap();
+        let shown = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Update::Personal(Reply::Tab(TabChange::Changed(row))) =
+                    rx.recv().await.unwrap()
+                    && row.title == "page"
+                    && !row.loading
+                {
+                    break;
+                }
+            }
+            let click = DriveInput::Click {
+                x: 40.,
+                y: 40.,
+                count: 1,
+            };
+            watch.drive.send(DriveCommand::Input(click)).unwrap();
+            let opened = loop {
+                if let Update::Personal(Reply::Popup(id, false)) = rx.recv().await.unwrap() {
+                    break id;
+                }
+            };
+            let (_popup, show) = Watching::personal(opened.clone());
+            tx.send(Request::Show(show)).await.unwrap();
+            loop {
+                if let Update::Personal(Reply::Tab(TabChange::Changed(row))) =
+                    rx.recv().await.unwrap()
+                    && row.tab == opened
+                {
+                    break row;
+                }
+            }
+        });
+        assert!(
+            shown
+                .await
+                .expect("a row before the server answers")
+                .loading
+        );
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_loaded_page_reports_the_description_it_links_to() {
         let state = tempfile::tempdir().unwrap();
         let page = state.path().join("page.html");

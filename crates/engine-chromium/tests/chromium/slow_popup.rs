@@ -3,10 +3,12 @@
 use std::time::Duration;
 
 use clast_browser_engine::{Context, DriveInput, Engine, TabEvent, TabEventKind, TabId};
-use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
+use clast_browser_engine_chromium::{
+    Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 /// Chromium gets this long for the reply to a command.
 const DEADLINE: Duration = Duration::from_millis(500);
@@ -38,8 +40,7 @@ async fn serve(answer: watch::Receiver<bool>) -> String {
     origin
 }
 
-#[tokio::test]
-async fn a_popup_is_a_tab_before_its_server_answers_and_works_after() {
+async fn start() -> (Chromium, ChromiumContext, watch::Sender<bool>, String) {
     let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
         .await
         .unwrap()
@@ -53,30 +54,39 @@ async fn a_popup_is_a_tab_before_its_server_answers_and_works_after() {
     let chromium = Chromium::launch(&exe, &opts).await.unwrap();
     let context = chromium.create_context().await.unwrap();
     let (answer, waits) = watch::channel(false);
-    let origin = serve(waits).await;
+    (chromium, context, answer, serve(waits).await)
+}
+
+/// Clicks the link in `opener`, and answers the tab it opens.
+async fn open(
+    context: &ChromiumContext,
+    opener: &TabId,
+    events: &mut broadcast::Receiver<TabEvent>,
+) -> TabId {
+    let click = DriveInput::Click {
+        at: [40., 40.],
+        count: 1,
+    };
+    context.drive(opener, &click).await.unwrap();
+    let opened = async {
+        loop {
+            let TabEvent { tab, kind } = events.recv().await.unwrap();
+            if kind == TabEventKind::Opened {
+                return tab;
+            }
+        }
+    };
+    let opened = tokio::time::timeout(Duration::from_secs(5), opened);
+    opened.await.expect("a tab before the server answers")
+}
+
+#[tokio::test]
+async fn a_popup_is_a_tab_before_its_server_answers_and_works_after() {
+    let (_chromium, context, answer, origin) = start().await;
     let opener = context.open_tab(Some(&origin)).await.unwrap();
     let mut events = context.events().unwrap();
-    let mut open = async || -> TabId {
-        let click = DriveInput::Click {
-            at: [40., 40.],
-            count: 1,
-        };
-        context.drive(&opener, &click).await.unwrap();
-        let opened = async {
-            loop {
-                if let TabEvent {
-                    tab,
-                    kind: TabEventKind::Opened,
-                } = events.recv().await.unwrap()
-                {
-                    return tab;
-                }
-            }
-        };
-        let opened = tokio::time::timeout(Duration::from_secs(5), opened);
-        opened.await.expect("a tab before the server answers")
-    };
-    let (stopped, late) = (open().await, open().await);
+    let stopped = open(&context, &opener, &mut events).await;
+    let late = open(&context, &opener, &mut events).await;
     tokio::time::sleep(DEADLINE * 3).await;
     let listed = context.list_tabs().await.unwrap();
     let listed: Vec<_> = listed.into_iter().map(|(tab, _)| tab).collect();
@@ -87,6 +97,8 @@ async fn a_popup_is_a_tab_before_its_server_answers_and_works_after() {
         assert_eq!(info.opener.as_ref(), Some(&opener));
     }
 
+    let frozen = context.freeze_idle(Duration::ZERO).await.unwrap();
+    assert!(!frozen.contains(&stopped) && !frozen.contains(&late));
     context.stop(&stopped).await.unwrap();
     let ended = async {
         while context.loading(&stopped).await.unwrap() {
@@ -108,5 +120,22 @@ async fn a_popup_is_a_tab_before_its_server_answers_and_works_after() {
     assert!(
         text.contains("[secret]") && !text.contains("hunter2"),
         "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_popup_of_a_silent_server_makes_room_and_keeps_its_address() {
+    let (_chromium, context, _answer, origin) = start().await;
+    let opener = context.open_tab(Some(&origin)).await.unwrap();
+    let mut events = context.events().unwrap();
+    let late = open(&context, &opener, &mut events).await;
+    context.close_tab(&opener).await.unwrap();
+    context.set_max_loaded_tabs(Some(1)).unwrap();
+    context.open_tab(None).await.unwrap();
+    let info = context.tab_info(&late).await.unwrap();
+    assert!(
+        info.url.starts_with(&format!("{origin}/late?")),
+        "{}",
+        info.url
     );
 }

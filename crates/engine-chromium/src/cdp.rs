@@ -186,6 +186,8 @@ type Opening = Arc<watch::Sender<Awaited>>;
 struct Awaited {
     /// The loader of the document the main frame waits for, if it waits.
     loader: Option<String>,
+    /// The address of the last document it began to wait for.
+    url: String,
     /// How many documents it began to wait for. A receiver sees only the
     /// latest value, and one that got no time to run can miss a whole load.
     begun: u64,
@@ -808,6 +810,12 @@ impl Revision {
     /// replaced this one yet.
     pub fn opening(&self) -> bool {
         self.opening.borrow().loader.is_some()
+    }
+
+    /// The address of the document that [`Revision::opening`] tells of.
+    pub fn opening_url(&self) -> Option<String> {
+        let opening = self.opening.borrow();
+        opening.loader.is_some().then(|| opening.url.clone())
     }
 
     /// Whether the main frame loads: another document, or the one it shows
@@ -1462,6 +1470,7 @@ fn read_loop(
                             let loader = params["loaderId"].as_str().unwrap_or_default();
                             tracked.opening.send_modify(|now| {
                                 now.loader = Some(loader.to_owned());
+                                now.url = params["url"].as_str().unwrap_or_default().to_owned();
                                 now.begun += 1;
                             });
                         }

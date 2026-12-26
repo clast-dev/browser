@@ -184,7 +184,8 @@ async fn stream_page(
     updates: &mpsc::Sender<Update>,
     waiting: &mut Option<String>,
 ) -> Result<(), String> {
-    // The page may have finished loading before this stream showed it.
+    // The page may have finished loading before this stream showed it. One
+    // that loads is asked for its link after that: it may not answer before.
     let mut loaded = true;
     let mut loads = context.loading();
     // The load state the window last heard.
@@ -193,14 +194,6 @@ async fn stream_page(
         dismiss_dialog(context, tab, slot, updates, waiting)
             .await
             .map_err(ended_message)?;
-        if std::mem::take(&mut loaded)
-            && let Ok(Some(link)) = context.search_link(tab).await
-        {
-            let tab = clast_browser_sdk::Tab(tab.0.clone());
-            if updates.send(Update::SearchLink(tab, link)).await.is_err() {
-                return Ok(());
-            }
-        }
         let info = context.tab_info(tab).await;
         let loading = loads.borrow_and_update().contains(tab);
         match info {
@@ -219,6 +212,15 @@ async fn stream_page(
             // remaining events trigger another read, and so does a load
             // state that the window has yet to hear.
             Err(_) => {}
+        }
+        if !loading
+            && std::mem::take(&mut loaded)
+            && let Ok(Some(link)) = context.search_link(tab).await
+        {
+            let tab = clast_browser_sdk::Tab(tab.0.clone());
+            if updates.send(Update::SearchLink(tab, link)).await.is_err() {
+                return Ok(());
+            }
         }
         // One wait for all the events below: those of other tabs must not
         // put it off.

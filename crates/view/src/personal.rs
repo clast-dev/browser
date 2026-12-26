@@ -120,6 +120,16 @@ impl PersonalContext {
         asking.is_some_and(|Asking(desk, number)| desk.saving(*number))
     }
 
+    /// Whether it has no tab and no wanted download. A page may have opened a
+    /// tab just before the last one closed.
+    async fn unused(&self) -> bool {
+        if self.saving() {
+            return false;
+        }
+        let _ = tokio::time::timeout(SETTLE_WITHIN, self.0.settle_popups()).await;
+        self.0.tab_ids().await.is_empty() && !self.saving()
+    }
+
     /// An agent put files in an input of `tab`, whose question may be open.
     fn uploaded(&self, tab: &TabId) {
         if let Some(Asking(desk, number)) = &self.2 {
@@ -294,7 +304,7 @@ impl Personal {
     }
 
     /// The tabs that pages opened and those that closed since the last call.
-    /// Never waits for a page.
+    /// Never waits for a server.
     pub async fn sync_pages(&mut self) -> (Vec<TabId>, Vec<TabId>) {
         let Some(running) = &mut self.running else {
             return Default::default();
@@ -325,8 +335,16 @@ impl Personal {
         let Some(running) = &mut self.running else {
             return;
         };
-        (running.isolated).retain(|s| !s.tabs.is_empty() || s.context.saving());
-        if running.tabs.is_empty() && running.isolated.is_empty() && !running.context.saving() {
+        let mut at = 0;
+        while let Some(session) = running.isolated.get(at) {
+            if session.tabs.is_empty() && session.context.unused().await {
+                running.isolated.remove(at);
+            } else {
+                at += 1;
+            }
+        }
+        if running.tabs.is_empty() && running.isolated.is_empty() && running.context.unused().await
+        {
             self.shutdown().await;
         }
     }
@@ -690,15 +708,21 @@ mod tests {
         context.drive(tab, &click).await.unwrap();
     }
 
-    /// The tabs that pages open from now on, until none came for a while.
+    /// The tabs a page opened, once the window hears of one.
     async fn opened(browser: &mut Personal) -> Vec<TabId> {
-        let mut opened = Vec::new();
-        let quiet = Duration::from_secs(1);
-        while let Ok(()) = tokio::time::timeout(quiet, browser.pages_changed()).await {
-            let synced = tokio::time::timeout(quiet, browser.sync_pages()).await;
-            opened.extend(synced.expect("no page holds this up").0);
-        }
-        opened
+        let opened = async {
+            loop {
+                browser.pages_changed().await;
+                let mut opened = browser.sync_pages().await.0;
+                if !opened.is_empty() {
+                    browser.settle_pages().await.unwrap();
+                    opened.extend(browser.sync_pages().await.0);
+                    return opened;
+                }
+            }
+        };
+        let opened = tokio::time::timeout(Duration::from_secs(5), opened);
+        opened.await.expect("a tab, whatever its server does")
     }
 
     #[tokio::test]
@@ -735,18 +759,43 @@ mod tests {
     #[tokio::test]
     async fn one_click_opens_one_tab_and_a_load_none() {
         let state = tempfile::tempdir().unwrap();
-        let page = "<body style='position:fixed;inset:0' onclick=\"for (let i = 0; i < 4; i++) window.open('/silent')\"><script>window.open('/silent')</script>";
-        let origin = page_beside_a_silent_one(page).await;
         let mut browser = Personal::new(state.path().into());
-        let tab = browser.open().await.unwrap();
-        let context = browser.context_for(&tab).unwrap().clone();
-        context.navigate(&tab, &origin).await.unwrap();
-        assert_eq!(opened(&mut browser).await, [], "without a click");
-        for _ in 0..2 {
-            click(&browser, &tab).await;
-            assert_eq!(opened(&mut browser).await.len(), 1);
+        for page in [
+            "<body style='position:fixed;inset:0' onclick=\"for (let i = 0; i < 4; i++) window.open('/silent?' + i)\"><script>window.open('/silent')</script>",
+            "<body style='position:fixed;inset:0' onclick=\"for (let i = 0; i < 4; i++) window.open('/silent?' + i, '_blank', 'noopener')\">",
+        ] {
+            let origin = page_beside_a_silent_one(page).await;
+            let tab = browser.open().await.unwrap();
+            let context = browser.context_for(&tab).unwrap().clone();
+            context.navigate(&tab, &origin).await.unwrap();
+            browser.settle_pages().await.unwrap();
+            assert_eq!(browser.sync_pages().await.0, [], "without a click");
+            for _ in 0..2 {
+                click(&browser, &tab).await;
+                assert_eq!(opened(&mut browser).await.len(), 1);
+            }
         }
         browser.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_tab_opened_just_before_the_last_one_closes_stays() {
+        let state = tempfile::tempdir().unwrap();
+        let link = "<a href=/silent target=_blank style='position:fixed;inset:0'>open</a>";
+        let origin = page_beside_a_silent_one(link).await;
+        let mut browser = Personal::new(state.path().into());
+        for isolated in [false, true] {
+            let tab = browser.open_in(isolated).await.unwrap();
+            let context = browser.context_for(&tab).unwrap().clone();
+            context.navigate(&tab, &origin).await.unwrap();
+            click(&browser, &tab).await;
+            browser.close(&tab).await.unwrap();
+            let opened = opened(&mut browser).await;
+            assert_eq!(opened.len(), 1);
+            assert_eq!(browser.is_isolated(&opened[0]), isolated);
+            browser.close(&opened[0]).await.unwrap();
+            assert!(browser.running.is_none(), "nothing is left");
+        }
     }
 
     async fn storage_fixture() -> String {
