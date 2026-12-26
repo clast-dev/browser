@@ -238,10 +238,15 @@ impl HomeWindow {
                     Ok(sessions) => (Some(sessions), None),
                     Err(message) => (None, Some(message.into())),
                 };
+                if message.is_some() {
+                    // The message says why nothing works now.
+                    self.refused = None;
+                }
                 self.message = message;
-                let again = std::mem::replace(&mut self.connection, connection) != connection;
+                let before = std::mem::replace(&mut self.connection, connection);
                 self.view.update(cx, |view, cx| {
-                    if again {
+                    // The first connection keeps the session the person left.
+                    if before != 0 && before != connection {
                         view.disconnect(cx);
                     }
                     view.acts = sessions.is_some();
@@ -409,7 +414,9 @@ mod tests {
         let mut home = None;
         let window = cx.add_window(|window, cx| {
             let tasks = runtime.handle().clone();
-            let view = cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, None, window, cx));
+            // Back from watching `w1`.
+            let left = Some("w1".into());
+            let view = cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, left, window, cx));
             home = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -434,17 +441,18 @@ mod tests {
             cx.run_until_parked();
         };
         press(cx, "delete");
-        assert!(asked.try_recv().is_err(), "no session is chosen yet");
-        press(cx, "down");
-        press(cx, "delete");
         assert_eq!(asked.try_recv().unwrap(), (3, Change::End("w1".into())));
         press(cx, "ctrl-z");
         let undo = (3, Change::CancelEnd("w1".into()));
         assert_eq!(asked.try_recv().unwrap(), undo);
 
-        let refused = Update::Changed(Change::CancelEnd("w1".into()), Some("busy".into()));
+        let refused = || Update::Changed(Change::CancelEnd("w1".into()), Some("busy".into()));
         home.update(cx, |home, cx| {
-            home.take(refused, cx);
+            home.take(refused(), cx);
+            home.take(Update::Listed(3, Err("gone".into())), cx);
+            assert!(home.refused.is_none(), "one line says what is wrong");
+            home.take(Update::Listed(3, Ok(sessions.clone())), cx);
+            home.take(refused(), cx);
             assert_eq!(home.refused.as_deref(), Some("busy"));
         });
         press(cx, "ctrl-z");
@@ -458,7 +466,9 @@ mod tests {
             home.take(Update::Listed(4, Ok(sessions)), cx);
         });
         press(cx, "ctrl-z");
-        assert!(asked.try_recv().is_err(), "nothing of it ends");
+        press(cx, "delete");
+        assert!(asked.try_recv().is_err(), "nothing of it ends or is chosen");
+        press(cx, "down");
         press(cx, "delete");
         assert_eq!(asked.try_recv().unwrap(), (4, Change::End("w1".into())));
         press(cx, "ctrl-z");

@@ -151,7 +151,12 @@ impl Change {
             Self::CancelEnd(_) => "undo",
             Self::Revive(_) => "revive the session",
         };
-        format!("Could not {what}: {error}")
+        match error {
+            Error::Io(_) => {
+                format!("Could not {what}: the connection to the browser service was lost")
+            }
+            error => format!("Could not {what}: {error}"),
+        }
     }
 }
 

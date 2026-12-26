@@ -109,7 +109,14 @@ impl SessionsView {
             watched: None,
             backstage: |_, _| false,
             max_height: theme::ui(SECTION_HEIGHT),
-            hint: Rc::new(|text, _, window, cx| Tooltip::new(text.to_owned()).build(window, cx)),
+            hint: Rc::new(|text, _, window, cx| {
+                let text = SharedString::from(text.to_owned());
+                // Wrapped, so that it fits the smallest window.
+                let hint = move |_: &mut Window, _: &mut App| {
+                    div().max_w(theme::ui(360.)).child(text.clone())
+                };
+                Tooltip::element(hint).build(window, cx)
+            }),
         }
     }
 
@@ -149,6 +156,7 @@ impl SessionsView {
         self.deleting = None;
         self.reviving.clear();
         self.undoing.clear();
+        self.selected = None;
         cx.notify();
     }
 
@@ -459,7 +467,11 @@ impl SessionsView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .px(theme::ui(10.))
+                // In line with the group headings.
+                .px(theme::ui(match self.layout {
+                    Layout::Page => 12.,
+                    Layout::Section => 10.,
+                }))
                 .text_size(theme::ui(theme::TEXT_XS))
                 .text_color(theme::FG_2)
                 .child(ended)
@@ -550,27 +562,61 @@ impl SessionsView {
         });
         std::iter::once(heading.into_any_element())
             .chain(rows.iter().map(|row| {
+                let page = self.layout == Layout::Page;
+                // On a page the row itself watches a session's only tab.
+                let tabs = row.watchable.len() > usize::from(page);
                 div()
                     .flex()
                     .flex_col()
                     .flex_shrink_0()
+                    .when(page, |card| self.card(card, row))
                     .child(self.row(row, settled, cx))
-                    .when(!row.watchable.is_empty(), |group| {
-                        group.child(self.watch_buttons(row, cx))
-                    })
+                    .when(tabs, |group| group.child(self.watch_buttons(row, cx)))
                     .into_any_element()
             }))
             .collect()
     }
 
+    /// A page's row as a card, which stands out while its agent asks for the
+    /// person or the keys chose it.
+    fn card(&self, card: Div, row: &Row) -> Div {
+        let chosen = self.is_selected(row);
+        card.rounded(theme::RADIUS_SM)
+            .border_1()
+            .border_color(match (chosen, row.needs_you) {
+                (true, _) => theme::FG_2,
+                (false, true) => theme::WARNING,
+                (false, false) => theme::LINE,
+            })
+            .map(|card| match chosen {
+                true => card.bg(theme::SURFACE_3),
+                false => card
+                    .bg(theme::SURFACE)
+                    .hover(|card| card.bg(theme::SURFACE_2)),
+            })
+    }
+
+    /// A row's button, larger where there is room.
+    fn button(&self, id: String) -> Button {
+        let button = Button::new(SharedString::from(id)).ghost();
+        match self.layout {
+            Layout::Page => button.small(),
+            Layout::Section => button.xsmall(),
+        }
+    }
+
     /// One button per tab of the session that can be watched (#9).
     fn watch_buttons(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (left, bottom) = match self.layout {
+            Layout::Page => (42., 6.),
+            Layout::Section => (30., 2.),
+        };
         div()
             .flex()
             .flex_wrap()
             .gap_1()
-            .pl(theme::ui(30.))
-            .pb(theme::ui(2.))
+            .pl(theme::ui(left))
+            .pb(theme::ui(bottom))
             .children(row.watchable.iter().enumerate().map(|(i, tab)| {
                 let selected = self
                     .watched
@@ -579,9 +625,8 @@ impl SessionsView {
                 let id = format!("watch-{}-{tab}", row.id);
                 let hint = sessions::watch_tooltip(self.fresh_stats(), &row.id, tab);
                 let (picked, tab) = (row.clone(), tab.clone());
-                let button = Button::new(SharedString::from(id.clone()))
-                    .ghost()
-                    .xsmall()
+                let button = self
+                    .button(id.clone())
                     .label(format!("Tab {}", i + 1))
                     .selected(selected)
                     .accessibility_label(format!("Watch tab {} of {}", i + 1, row.label))
@@ -593,7 +638,10 @@ impl SessionsView {
 
     fn row(&self, row: &Row, settled: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let page = self.layout == Layout::Page;
-        let chosen = page && self.is_selected(row);
+        let (face, label, detail) = match self.layout {
+            Layout::Page => (28., 15., 13.),
+            Layout::Section => (ROW_AVATAR, theme::TEXT_SM, theme::TEXT_XS),
+        };
         let (hint, card) = (self.hint.clone(), row.card.join("\n"));
         let (avatar, color) = (row.avatar.clone(), row.color);
         let (end_id, revive_id) = (row.id.clone(), row.id.clone());
@@ -631,7 +679,7 @@ impl SessionsView {
                     .child(
                         div()
                             .truncate()
-                            .text_size(theme::ui(theme::TEXT_SM))
+                            .text_size(theme::ui(label))
                             .text_color(theme::FG)
                             .child(row.label.clone()),
                     ),
@@ -639,8 +687,8 @@ impl SessionsView {
             .child(
                 div()
                     .truncate()
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::FG_3)
+                    .text_size(theme::ui(detail))
+                    .text_color(if page { theme::FG_2 } else { theme::FG_3 })
                     .child(match (page, row.watchable.is_empty()) {
                         (false, _) => row.detail(),
                         (true, false) => format!("{} · {}", row.engine, row.detail()),
@@ -652,7 +700,7 @@ impl SessionsView {
             .when(page, |text| {
                 text.children(row.needs.iter().map(|needs| {
                     div()
-                        .text_size(theme::ui(theme::TEXT_XS))
+                        .text_size(theme::ui(detail))
                         .text_color(theme::WARNING)
                         .child(needs.clone())
                 }))
@@ -679,7 +727,7 @@ impl SessionsView {
                     .on_click(cx.listener(move |_, _, _, cx| Self::watch(&picked, &tab, cx)))
             })
             .child(match &row.avatar {
-                Some(shapes) => avatar_view(shapes, ROW_AVATAR, row.color),
+                Some(shapes) => avatar_view(shapes, face, row.color),
                 None => glyph_chip(row.color, &row.glyph).size(theme::ui(18.)),
             })
             .child(text);
@@ -693,20 +741,23 @@ impl SessionsView {
             .flex()
             .items_center()
             .gap_2()
-            .px(theme::ui(4.))
-            .py(theme::ui(if page { 6. } else { 3. }))
-            .rounded(theme::RADIUS_SM)
-            .when(settled, |row| row.opacity(0.7))
-            .map(|row| match chosen {
-                true => row.bg(theme::SURFACE_3),
-                false => row.hover(|row| row.bg(theme::SURFACE)),
+            .map(|line| match page {
+                // Its card has the rest.
+                true => line.px(theme::ui(10.)).py(theme::ui(8.)),
+                false => line
+                    .px(theme::ui(4.))
+                    .py(theme::ui(3.))
+                    .rounded(theme::RADIUS_SM)
+                    .when(settled, |line| line.opacity(0.7))
+                    .hover(|line| line.bg(theme::SURFACE)),
             })
             .tooltip(move |window, cx| {
                 let face = avatar.as_deref().map(|shapes| (shapes, color));
                 hint(&card, face, window, cx)
             })
             .child(about)
-            .when(row.needs_you, |line| {
+            // A page says what it needs under the label.
+            .when(row.needs_you && !page, |line| {
                 line.child(
                     div()
                         .flex_shrink_0()
@@ -720,9 +771,7 @@ impl SessionsView {
             })
             .when(settled, |line| {
                 line.child(
-                    Button::new(SharedString::from(format!("revive-{}", row.id)))
-                        .ghost()
-                        .xsmall()
+                    self.button(format!("revive-{}", row.id))
                         .label("Revive")
                         .disabled(!self.acts)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -736,9 +785,7 @@ impl SessionsView {
                 self.hinted(
                     format!("undo-{}-hint", row.id),
                     "Keep the session (Ctrl+Z)",
-                    Button::new(SharedString::from(format!("undo-{}", row.id)))
-                        .ghost()
-                        .xsmall()
+                    self.button(format!("undo-{}", row.id))
                         .label("Undo")
                         .disabled(!self.acts)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -749,9 +796,7 @@ impl SessionsView {
                 self.hinted(
                     format!("end-{}-hint", row.id),
                     end_tooltip,
-                    Button::new(SharedString::from(format!("end-{}", row.id)))
-                        .ghost()
-                        .xsmall()
+                    self.button(format!("end-{}", row.id))
                         .icon(IconName::Close)
                         .accessibility_label(end_label)
                         .disabled(!self.acts)
@@ -794,7 +839,7 @@ impl Render for SessionsView {
             .id("sessions-list")
             .flex()
             .flex_col()
-            .gap(theme::ui(2.))
+            .gap(theme::ui(if page { 6. } else { 2. }))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .when(empty, |list| {
@@ -1126,8 +1171,25 @@ mod tests {
             view.done(&undo);
         });
         assert_eq!(shown(window), ["w1"]);
-        view.update(window, |view, cx| view.disconnect(cx));
-        assert!(window.read(|cx| view.read(cx).ended.hidden().is_empty()));
+        view.update(window, |view, cx| {
+            view.selected = Some("w1".into());
+            view.disconnect(cx);
+            assert!(view.ended.hidden().is_empty());
+            assert_eq!(view.selected, None, "`w1` is another session now");
+        });
+    }
+
+    #[gpui::test]
+    fn a_page_shows_tab_buttons_from_the_second_tab_on(cx: &mut TestAppContext) {
+        let list = vec![
+            session("w1", "active", &["t1"], &[]),
+            session("w2", "active", &["t1", "t2"], &[]),
+        ];
+        let (_, _, window) = open(Layout::Page, list.clone(), cx);
+        assert!(window.debug_bounds("watch-w1-t1-hint").is_none());
+        assert!(window.debug_bounds("watch-w2-t1-hint").is_some());
+        let (_, _, window) = open(Layout::Section, list, cx);
+        assert!(window.debug_bounds("watch-w1-t1-hint").is_some());
     }
 
     /// The person ended it, opened Usage and came back.
