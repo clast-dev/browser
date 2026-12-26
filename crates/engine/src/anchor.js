@@ -117,10 +117,11 @@
 		ol: 'list',
 		ul: 'list'
 	};
-	const roleOf = (el) => {
+	const roleOf = (el, name) => {
 		const explicit = cut(attribute(el, 'role')).split(' ', 1)[0];
 		if (/^(none|presentation|generic)$/.test(explicit)) return '';
 		if (/^[a-z][a-z0-9-]{0,31}$/.test(explicit)) return explicit;
+		if (name && tagOf(el) === 'section') return 'region';
 		return Object.hasOwn(nativeRoles, tagOf(el)) ? nativeRoles[tagOf(el)] : '';
 	};
 	// The name its author gave it. What its text names has none here.
@@ -205,8 +206,8 @@
 			const identity = identityOf(el);
 			const scope = scopeOf(el);
 			const strict = { identity, scope, count: strictMatches(alike, { identity, scope }).length };
-			const role = roleOf(el);
 			const name = nameOf(el);
+			const role = roleOf(el, name);
 			const label = { ...(role && { role }), ...(name && { name }) };
 			for (const extra of [{ ...label, strict }, { strict }]) {
 				const saved = JSON.stringify({ ...legacy, ...extra });

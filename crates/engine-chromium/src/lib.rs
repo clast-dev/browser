@@ -9616,6 +9616,7 @@ mod tests {
                  <nav id=nav aria-label=Main>Text</nav><h2 id=head>Cart</h2>\
                  <h6 id=named aria-label=Named>Text</h6><aside id=aside aria-label=More>Text</aside>\
                  <fieldset id=group><legend>Size</legend>Text</fieldset><ol id=steps aria-label=Steps></ol>\
+                 <section id=part aria-labelledby=t>Text</section><section id=bare>Text</section>\
                  <ul id=list aria-label=Todo><li id=item aria-label=First>One</li></ul>\
                  <ul id=unlisted role=none><li>One</li></ul><img id=logo alt=Logo>\
                  <form id=form name=role aria-label=Search><input name=getAttribute></form>",
@@ -9642,6 +9643,7 @@ mod tests {
             ("aside", "complementary", "More"),
             ("group", "group", "Size"),
             ("steps", "list", "Steps"),
+            ("part", "region", "Your files"),
             ("list", "list", "Todo"),
             ("item", "listitem", "First"),
         ] {
@@ -9659,7 +9661,7 @@ mod tests {
             futures_util::future::join_all(named).await,
             ["Logo", "Search"]
         );
-        for id in ["plain", "unlisted"] {
+        for id in ["plain", "unlisted", "bare"] {
             let anchor = describe(id).await;
             assert!(
                 anchor["role"].is_null() && anchor["name"].is_null(),
