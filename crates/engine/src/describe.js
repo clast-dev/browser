@@ -45,6 +45,8 @@
 				const node = walk.currentNode;
 				if (node.nodeType === Node.TEXT_NODE) text += head(node.data, 4 * MAX_TEXT);
 			}
+			// A word can go on in the next node.
+			cutOff ||= walk.nextNode() !== null;
 			return cut(text);
 		};
 		const labelledBy = () => {

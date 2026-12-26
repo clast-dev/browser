@@ -810,7 +810,11 @@
 			const summary = foldedSummary(node);
 			const children = summary === undefined ? flatChildren(node) : summary ? [summary] : [];
 			for (const child of children) {
-				if (budget-- <= 0 || value.length >= 256) return;
+				if (budget-- <= 0 || value.length >= 256) {
+					// A word can go on in this node.
+					cut = true;
+					return;
+				}
 				if (child.nodeType === Node.TEXT_NODE) {
 					value += child.substringData(0, 256 - value.length);
 				} else if (child.nodeType === Node.ELEMENT_NODE && !hidden(child)) {
