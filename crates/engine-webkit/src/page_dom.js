@@ -325,6 +325,7 @@
 	// macOS 13 WebKit before Safari 17.4 lacks checkVisibility; there a box
 	// of no size already covers display: none, and only the element's own
 	// opacity is read.
+	if (operation === 'held') return heldNow();
 	if (operation === 'visible') {
 		const node = state.nodes.get(argument);
 		if (!node) return JSON.stringify({ status: 'stale' });

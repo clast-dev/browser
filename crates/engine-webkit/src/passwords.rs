@@ -338,18 +338,26 @@ fn in_quotes(line: &str, show: impl Fn(usize, &str) -> Option<String>) -> String
     out
 }
 
-/// `value` with white space as the page's scripts write it.
+/// `value` with white space as the page's scripts write it: what `\s` matches
+/// in JavaScript.
 pub(super) fn collapsed(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+    let space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    let words = value.split(space).filter(|word| !word.is_empty());
+    words.collect::<Vec<_>>().join(" ")
 }
 
-/// What [`hide_starts`] looks for of each of `passwords`.
+/// What [`hide_starts`] looks for of each of `passwords`: a field's value keeps
+/// its white space.
 fn starts(passwords: &[String]) -> Vec<String> {
     let start = |password: &String| {
         let end = password.char_indices().nth(MAX_START);
-        collapsed(end.map_or(password, |(end, _)| &password[..end]))
+        let start = end.map_or(&**password, |(end, _)| &password[..end]);
+        [start.to_owned(), collapsed(start)]
     };
-    passwords.iter().map(start).collect()
+    let mut starts: Vec<_> = passwords.iter().flat_map(start).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts
 }
 
 /// `text`, which was cut off or is put together from texts that were, without
@@ -425,11 +433,16 @@ mod tests {
 
     #[test]
     fn a_password_is_hidden_with_its_white_space_collapsed() {
-        let password = "Aqua \u{a0}River";
-        let page = "- text \"At Aqua River\"\n- textbox: \"Aqua \u{a0}River\"\n";
-        let shown = projected(page, &[], &[]).without(vec![password.into()]);
-        let hidden = "- text \"At [secret]\"\n- textbox: \"[secret]\"\n";
-        assert_eq!(shown.text, hidden);
+        for space in [" \u{a0}", "\u{feff}"] {
+            let password = format!("Aqua{space}River");
+            let page = format!(
+                "- text \"At Aqua River\"\n- textbox: \"{password}\"\n- textbox: \"x Aqua{space}Ri\"\n"
+            );
+            let shown = projected(&page, &[(2, 0)], &[]).without(vec![password]);
+            let hidden =
+                "- text \"At [secret]\"\n- textbox: \"[secret]\"\n- textbox: \"x [secret]\"\n";
+            assert_eq!(shown.text, hidden);
+        }
     }
 
     /// A page chooses how many fields it fills in, and with how much.

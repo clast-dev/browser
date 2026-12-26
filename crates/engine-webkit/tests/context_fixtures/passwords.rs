@@ -24,6 +24,12 @@ pub(super) async fn a_page_that_copies_a_password_shows_it_nowhere(engine: &WebK
     let untouched = context.describe(&tab, &named("Untouched")).await.unwrap();
     assert_eq!(untouched.test_id.as_deref(), Some("[secret]"));
 
+    // A script fills a field, and no snapshot has shown it since.
+    let later = named("Later");
+    context.click(&tab, &later).await.unwrap();
+    let described = context.describe(&tab, &later).await.unwrap();
+    assert_eq!(described.test_id.as_deref(), Some("[secret]"));
+
     let code = named("textbox \"Code\"");
     context.fill(&tab, &code, PASSWORD).await.unwrap();
 

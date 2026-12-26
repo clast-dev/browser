@@ -1527,12 +1527,12 @@ impl Context for WebKitContext {
         let r = r.to_owned();
         // Guarded like any page call: a dialog that opens meanwhile ends it
         // rather than leaving it, and the tab's queue, waiting on the answer.
-        let described = self
+        let (described, now) = self
             .on_page(tab, "describe", move |view, delegate, reply| {
                 page::describe(view, delegate.clone(), r, reply);
             })
             .await?;
-        let passwords = lifecycle::passwords(self.id, tab, Vec::new()).await?;
+        let passwords = lifecycle::passwords(self.id, tab, now).await?;
         Ok(passwords::hide_described(described, &passwords))
     }
 

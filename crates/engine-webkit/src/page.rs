@@ -1157,7 +1157,11 @@ pub(crate) fn is_visible(
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 enum Description {
-    Ok { described: String },
+    /// With what the page's password fields hold now.
+    Ok {
+        described: String,
+        held: Vec<String>,
+    },
     Stale,
 }
 
@@ -1166,7 +1170,7 @@ pub(crate) fn describe(
     view: &WKWebView,
     delegate: Retained<NavigationDelegate>,
     reference: String,
-    reply: Sender<Result<Described>>,
+    reply: Sender<Result<(Described, Vec<String>)>>,
 ) {
     let Some(number) = ref_number(&reference) else {
         let _ = reply.send(Err(EngineError::UnknownRef(reference)));
@@ -1176,14 +1180,15 @@ pub(crate) fn describe(
     let previously_issued = was_issued(view, number);
     let script = format!(
         "(() => {{ const node = globalThis.__clastPage?.nodes.get({number}); \
-         return JSON.stringify(node?.isConnected ? {{ status: 'ok', described: ({})(node) }} \
+         return JSON.stringify(node?.isConnected ? {{ status: 'ok', described: ({})(node), held: {} }} \
          : {{ status: 'stale' }}); }})()",
-        describe_expression()
+        describe_expression(),
+        dom_call("held", "null"),
     );
     evaluate_script(view, &script, move |result| {
         let result = result.and_then(|json| match parse(&json)? {
             _ if delegate.revision() != revision => Err(EngineError::StaleRef(reference)),
-            Description::Ok { described } => parse(&described),
+            Description::Ok { described, held } => Ok((parse(&described)?, held)),
             Description::Stale if previously_issued => Err(EngineError::StaleRef(reference)),
             Description::Stale => Err(EngineError::UnknownRef(reference)),
         });

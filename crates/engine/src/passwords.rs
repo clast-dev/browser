@@ -86,6 +86,8 @@ impl Passwords {
         else {
             return;
         };
+        // The field says so itself now.
+        self.0.retain(|h| !h.field.is_empty() || h.value != value);
         let last = self.0.iter_mut().rev().find(|h| h.field == field);
         // The service finds a value's starts by itself.
         match last {
@@ -166,6 +168,7 @@ mod tests {
         seen.record(&json!(["f1", "typed", true]).to_string());
         seen.seen(vec!["typed".into(), "filled".into()]);
         seen.record(&json!(["f1", "type", false]).to_string());
+        seen.record(&json!(["f2", "filled", true]).to_string());
         assert_eq!(seen.values(), ["filled", "type", "typed"]);
         assert_eq!(seen.0.len(), 3);
         // After a reload the newer values stay when there are too many.
