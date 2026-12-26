@@ -638,7 +638,7 @@ mod tests {
             event!(FileEvent::Ended(3));
             assert_eq!(shell.file_line(), None);
             // What a closed tab leaves is told where the person is.
-            shell.personal_reply(Reply::Closed(tab), window, cx);
+            shell.personal_reply(Reply::Tab(TabChange::Closed(tab)), window, cx);
             assert_eq!(says(shell), "“d.pdf” could not be saved.");
         });
         done.unwrap();

@@ -1,0 +1,356 @@
+//! The window's tabs through the kit's one interface (#536): its own WebKit
+//! tabs, the person's Chromium and WebKit tabs that no service knows, and
+//! the agent's tab it shows. [`Shell::tabs_of`] is where a tab's kind picks
+//! the way to it; the buttons, menus and keys only say what they want.
+
+use clast_browser_kit::tabs::{Ability, Load, Surface, TabCommand, TabControl, TabRow};
+use clast_browser_sdk::{DriveInput, Tab};
+use clast_browser_view::ViewNavigation;
+use gpui::{Context, Window};
+
+use super::watch::DriveCommand;
+use super::{Shell, personal};
+use crate::Action;
+
+/// Whose a tab is. Tab ids are only unique within one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// The window's workspace.
+    Window,
+    /// The person's alone, outside the service.
+    Personal,
+    /// An agent's, in the session of this id.
+    Agent(String),
+}
+
+/// The tab on screen.
+pub(super) type OnScreen = (Kind, Tab);
+
+pub(super) fn view_navigation(load: Load) -> ViewNavigation {
+    match load {
+        Load::Address(url) => ViewNavigation::Address(url),
+        Load::Back => ViewNavigation::Back,
+        Load::Forward => ViewNavigation::Forward,
+        Load::Reload => ViewNavigation::Reload,
+    }
+}
+
+struct WindowTabs<'a, 'b> {
+    shell: &'a mut Shell,
+    cx: &'a mut Context<'b, Shell>,
+}
+
+impl TabControl for WindowTabs<'_, '_> {
+    fn surface(&self) -> Surface {
+        Surface::Native
+    }
+
+    fn supports(&self, ability: Ability) -> bool {
+        self.shell.frame.abilities().supports(ability)
+    }
+
+    fn send(&mut self, command: TabCommand) -> Result<(), String> {
+        if self.shell.send(Action::Tab(command), self.cx) {
+            return Ok(());
+        }
+        Err(self.shell.error.take().unwrap_or_default())
+    }
+}
+
+/// The tabs of the personal Chromium. Its worker holds the engine.
+struct ChromiumTabs<'a, 'b> {
+    shell: &'a mut Shell,
+    window: &'a mut Window,
+    cx: &'a mut Context<'b, Shell>,
+}
+
+impl TabControl for ChromiumTabs<'_, '_> {
+    fn surface(&self) -> Surface {
+        Surface::Streamed
+    }
+
+    fn supports(&self, _ability: Ability) -> bool {
+        true
+    }
+
+    fn send(&mut self, command: TabCommand) -> Result<(), String> {
+        if let TabCommand::Select(tab) = command {
+            self.shell.select_personal(tab, self.window, self.cx);
+            return Ok(());
+        }
+        self.shell.personal.send(personal::Request::Tab(command))
+    }
+}
+
+/// One personal WebKit page, which this process holds.
+struct PrivateWebKit<'a, 'b> {
+    shell: &'a mut Shell,
+    window: &'a mut Window,
+    cx: &'a mut Context<'b, Shell>,
+}
+
+impl TabControl for PrivateWebKit<'_, '_> {
+    fn surface(&self) -> Surface {
+        Surface::Native
+    }
+
+    /// Only "Open in Other Engine" opens one, after its question.
+    fn supports(&self, ability: Ability) -> bool {
+        ability != Ability::Open
+    }
+
+    fn send(&mut self, command: TabCommand) -> Result<(), String> {
+        match command {
+            TabCommand::Open(_) => {}
+            TabCommand::Select(tab) => self.shell.select_personal(tab, self.window, self.cx),
+            TabCommand::Close(tab) => self.shell.personal_closed(&tab, self.window, self.cx),
+            TabCommand::Load(tab, load) => {
+                self.shell.load_private_webkit(&tab, Some(load), self.cx)
+            }
+            TabCommand::Stop(tab) => self.shell.load_private_webkit(&tab, None, self.cx),
+        }
+        Ok(())
+    }
+}
+
+/// The agent's tab on screen. Using it takes it from the agent.
+struct AgentTab<'a> {
+    shell: &'a mut Shell,
+}
+
+impl TabControl for AgentTab<'_> {
+    fn surface(&self) -> Surface {
+        match self.shell.showing {
+            Some(_) => Surface::Native,
+            None => Surface::Streamed,
+        }
+    }
+
+    /// The sessions section picks the tab, and its agent opens and closes it.
+    fn supports(&self, ability: Ability) -> bool {
+        match ability {
+            Ability::Open | Ability::Select | Ability::Close => false,
+            // A page mounted from the backstage has no stop to call.
+            Ability::Stop => self.surface() == Surface::Streamed,
+            Ability::Go | Ability::Back | Ability::Forward | Ability::Reload => true,
+        }
+    }
+
+    fn send(&mut self, command: TabCommand) -> Result<(), String> {
+        const GONE: &str = "The tab is no longer on screen.";
+        if let Some(showing) = &self.shell.showing {
+            let view = self.shell.guest.page().ok_or(GONE)?;
+            if let TabCommand::Load(_, load) = command {
+                showing.navigate(view, load);
+            }
+            return Ok(());
+        }
+        let input = match command {
+            TabCommand::Load(_, Load::Address(url)) => DriveInput::Navigate { url },
+            TabCommand::Load(_, Load::Back) => DriveInput::Back,
+            TabCommand::Load(_, Load::Forward) => DriveInput::Forward,
+            TabCommand::Load(_, Load::Reload) => DriveInput::Reload,
+            TabCommand::Stop(_) => DriveInput::Stop,
+            TabCommand::Open(_) | TabCommand::Select(_) | TabCommand::Close(_) => return Ok(()),
+        };
+        let watching = self.shell.watching.as_ref().ok_or(GONE)?;
+        let sent = watching.drive.send(DriveCommand::Input(input));
+        sent.map_err(|_| GONE.into())
+    }
+}
+
+impl Shell {
+    /// The way to the tabs of `kind`, and to `tab` where they differ.
+    pub(super) fn tabs_of<'a>(
+        &'a mut self,
+        kind: &Kind,
+        tab: Option<&Tab>,
+        window: &'a mut Window,
+        cx: &'a mut Context<'_, Self>,
+    ) -> Box<dyn TabControl + 'a> {
+        let shell = self;
+        match kind {
+            Kind::Window => Box::new(WindowTabs { shell, cx }),
+            Kind::Agent(_) => Box::new(AgentTab { shell }),
+            Kind::Personal => match tab.and_then(|tab| shell.personal.page(tab)) {
+                Some(page) if page.webkit.is_some() => {
+                    Box::new(PrivateWebKit { shell, window, cx })
+                }
+                _ => Box::new(ChromiumTabs { shell, window, cx }),
+            },
+        }
+    }
+
+    /// Has the tabs of `kind` do `command`. If they cannot, the window says
+    /// why and this is false.
+    pub(super) fn control(
+        &mut self,
+        kind: &Kind,
+        command: TabCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if *kind == Kind::Window && !self.can_act() {
+            return false;
+        }
+        self.error = None;
+        let tab = command.tab().cloned();
+        let result = self
+            .tabs_of(kind, tab.as_ref(), window, cx)
+            .control(command);
+        cx.notify();
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    pub(super) fn on_screen(&self) -> Option<OnScreen> {
+        if let Some(tab) = self.personal_tab() {
+            return Some((Kind::Personal, tab.clone()));
+        }
+        if let Some((session, tab)) = self.watched() {
+            return Some((Kind::Agent(session.to_owned()), tab.clone()));
+        }
+        self.own_page().map(|page| (Kind::Window, page.tab.clone()))
+    }
+
+    /// What the toolbar knows of the window's own or the personal page on
+    /// screen.
+    pub(super) fn page_row(&self) -> Option<&TabRow> {
+        match self.personal_tab() {
+            Some(tab) => self.personal.page(tab)?.row.as_ref(),
+            None => self.own_page(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clast_browser_kit::tabs::{Abilities, TabChange};
+    use clast_browser_sdk::{Capability, WorkspaceCapabilities};
+    use tokio::sync::mpsc;
+
+    use super::super::Command;
+    use super::*;
+
+    fn row(tab: &Tab, loading: bool) -> TabRow {
+        let mut row = TabRow::new(tab.clone());
+        row.can_go_back = true;
+        row.loading = loading;
+        row
+    }
+
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn the_same_buttons_control_every_tab_that_can_do_it(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let (own, personal) = (Tab("t1".into()), Tab("personal".into()));
+        let (requests, mut asked) = mpsc::channel(8);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        shell.update(cx, |shell, cx| {
+            shell.connected = true;
+            let worker = runtime.spawn(async {});
+            shell.personal.connect((requests, worker), cx);
+            shell.frame.opened(own.clone());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for button in ["toolbar-Back", "toolbar-Forward", "toolbar-Reload"] {
+            assert!(cx.debug_bounds(button).is_some(), "{button}");
+        }
+        let press = |cx: &mut gpui::VisualTestContext, button: &'static str| {
+            cx.run_until_parked();
+            let at = cx.debug_bounds(button).expect(button).center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+        };
+        press(cx, "toolbar-Reload");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Tab(TabCommand::Load(tab, Load::Reload)))) if tab == own
+        ));
+
+        // A workspace whose browser has no history has no buttons for it.
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                let can = vec![Capability::Open, Capability::Navigate];
+                shell.frame.abilities = Abilities::from(&WorkspaceCapabilities::new(can));
+                let back = TabCommand::Load(own.clone(), Load::Back);
+                assert!(!shell.control(&Kind::Window, back, window, cx));
+                assert_eq!(shell.error.as_deref(), Some("This tab cannot go back."));
+            });
+        });
+        assert!(commands.try_recv().is_err());
+        cx.run_until_parked();
+        for button in ["toolbar-Back", "toolbar-Forward", "toolbar-Reload"] {
+            assert!(cx.debug_bounds(button).is_none(), "{button}");
+        }
+
+        // The person's Chromium tab has them, and they reach Chromium.
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.personal_changed(TabChange::Opened(personal.clone()), window, cx);
+                let loading = TabChange::Changed(row(&personal, true));
+                shell.personal_changed(loading, window, cx);
+            });
+        });
+        assert!(matches!(asked.try_recv(), Ok(personal::Request::Show(_))));
+        press(cx, "toolbar-Back");
+        assert!(matches!(
+            asked.try_recv(),
+            Ok(personal::Request::Tab(TabCommand::Load(tab, Load::Back))) if tab == personal
+        ));
+        assert!(cx.debug_bounds("toolbar-Reload").is_none());
+        press(cx, "toolbar-Stop");
+        assert!(matches!(
+            asked.try_recv(),
+            Ok(personal::Request::Tab(TabCommand::Stop(tab))) if tab == personal
+        ));
+        assert!(commands.try_recv().is_err(), "the service hears nothing");
+    }
+
+    #[gpui::test]
+    fn an_agents_tab_loads_but_is_not_the_windows_to_close(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let tab = Tab("t1".into());
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                // The window's own tab has the same id.
+                shell.frame.opened(tab.clone());
+                shell.watch_tab("w1".into(), tab.clone(), "Watching".into(), cx);
+                let Ok(Command::Watch(mut start)) = commands.try_recv() else {
+                    panic!("expected a watch start")
+                };
+                let (kind, shown) = shell.on_screen().unwrap();
+                assert_eq!((&kind, &shown), (&Kind::Agent("w1".into()), &tab));
+
+                let reload = TabCommand::Load(tab.clone(), Load::Reload);
+                assert!(shell.control(&kind, reload, window, cx));
+                assert!(matches!(
+                    start.drive.try_recv(),
+                    Ok(DriveCommand::Input(DriveInput::Reload))
+                ));
+                let close = TabCommand::Close(tab.clone());
+                assert!(!shell.control(&kind, close, window, cx));
+                assert_eq!(shell.error.as_deref(), Some("This tab cannot be closed."));
+                assert!(start.drive.try_recv().is_err());
+                assert!(commands.try_recv().is_err(), "the own tab stays open");
+                assert!(shell.watched().is_some());
+            })
+            .unwrap();
+    }
+}

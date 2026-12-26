@@ -19,12 +19,12 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use super::{Shell, card, setting_row};
-use crate::Action;
 use crate::install;
 use crate::macos::sidebar_hint::{Place, hinted};
 use crate::macos::theme;
 use crate::settings::Section;
 use crate::update::{self, Build, Install, Release, Target, UpdateButton, Updates};
+use crate::{Action, TabCommand};
 
 /// How often the button redraws a download's progress.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
@@ -170,7 +170,10 @@ impl Shell {
 
     /// Shows the release's page in a new tab, leaving the settings.
     fn open_release(&mut self, release: &Release, cx: &mut Context<Self>) {
-        if self.send(Action::OpenUrl(release.page.clone()), cx) {
+        if self.send(
+            Action::Tab(TabCommand::Open(Some(release.page.clone()))),
+            cx,
+        ) {
             self.settings = None;
         }
     }

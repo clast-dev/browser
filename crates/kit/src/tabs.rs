@@ -6,11 +6,15 @@
 //! with a tab. A window that only reads can keep a [`Tabs`] itself, from
 //! [`Tabs::replace`] and [`Tabs::apply`].
 //!
+//! [`TabControl`] is how a window controls tabs of any kind, those of a
+//! service or its own.
+//!
 //! Two things connect from outside. An app that hosts pages in views of its
 //! own hands the session a [`PageHost`]. A feature that keeps something per
 //! tab, as notes do, reads the same events and the listings the session
 //! returns.
 
+mod control;
 mod session;
 
 use std::collections::HashMap;
@@ -20,6 +24,9 @@ use std::time::Instant;
 
 use clast_browser_sdk::{Event, LoadState, Notice, Tab, TabAgent, TabSummary};
 
+pub use control::{
+    Abilities, Ability, ControlError, SessionTabs, Surface, TabChange, TabCommand, TabControl,
+};
 pub use session::{TabEvent, TabSession};
 
 /// Where a person sends a tab.

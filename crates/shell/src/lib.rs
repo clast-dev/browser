@@ -51,8 +51,8 @@ mod window_frame;
 
 use std::path::Path;
 
-pub use clast_browser_kit::tabs::TabRow;
-use clast_browser_kit::tabs::{Load, TabEvent, TabSession, Tabs};
+use clast_browser_kit::tabs::{Abilities, TabEvent, TabSession, Tabs};
+pub use clast_browser_kit::tabs::{Load, TabCommand, TabRow};
 use clast_browser_sdk::{
     Client, DevServerProject, Endpoint, Event, LoadState, Note, Result, Role, Tab, Usage,
 };
@@ -67,17 +67,8 @@ use tokio::task::JoinSet;
 /// if a workspace event changes the selection while the action is queued.
 #[derive(Debug)]
 pub enum Action {
-    Open,
-    /// Opens a tab on this address and shows it.
-    OpenUrl(String),
-    Select(Tab),
+    Tab(TabCommand),
     Wake(Tab),
-    Close(Tab),
-    Submit(Tab, String),
-    Back(Tab),
-    Forward(Tab),
-    Reload(Tab),
-    Stop(Tab),
     TakeControl(Tab),
     HandBack(Tab),
     Notes(NotesAction),
@@ -95,12 +86,18 @@ pub enum DevServers {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     tabs: Tabs,
+    abilities: Abilities,
     notes: NotesFrame,
     usage: Option<Usage>,
     dev_servers: DevServers,
 }
 
 impl Frame {
+    /// What the workspace's browser can do with the tabs.
+    pub fn abilities(&self) -> Abilities {
+        self.abilities
+    }
+
     pub fn notes(&self) -> &NotesFrame {
         &self.notes
     }
@@ -145,7 +142,8 @@ impl Frame {
             .iter()
             .flat_map(|project| &project.servers)
             .find(|entry| entry.url == url)?;
-        Some(Action::Submit(tab.tab.clone(), entry.url.clone()))
+        let load = Load::Address(entry.url.clone());
+        Some(Action::Tab(TabCommand::Load(tab.tab.clone(), load)))
     }
 
     pub fn browser_exit_message(&self) -> Option<&'static str> {
@@ -222,6 +220,7 @@ impl Session {
     pub fn frame(&self) -> Frame {
         Frame {
             tabs: self.tabs().clone(),
+            abilities: self.tabs.abilities(),
             notes: self.notes.clone(),
             usage: self.usage.clone(),
             dev_servers: self.dev_servers.clone(),
@@ -231,29 +230,20 @@ impl Session {
     pub async fn act(&mut self, action: Action) -> std::result::Result<(), ActionError> {
         let active_may_change = matches!(
             action,
-            Action::Open | Action::OpenUrl(_) | Action::Select(_) | Action::Close(_)
+            Action::Tab(TabCommand::Open(_) | TabCommand::Select(_) | TabCommand::Close(_))
         );
         match action {
-            Action::Open => {
-                self.tabs.open(None).await?;
-                self.refresh_dev_servers();
-            }
-            Action::OpenUrl(address) => self.tabs.open(Some(navigation_url(&address)?)).await?,
-            Action::Select(tab) => {
-                self.tabs.select(tab).await?;
-                self.discover_dev_servers();
+            Action::Tab(command) => {
+                let blank = command == TabCommand::Open(None);
+                let selects = matches!(command, TabCommand::Select(_));
+                self.tabs.control(command).await?;
+                if blank {
+                    self.refresh_dev_servers();
+                } else if selects {
+                    self.discover_dev_servers();
+                }
             }
             Action::Wake(tab) => self.tabs.wake(tab).await?,
-            Action::Close(tab) => self.tabs.close(&tab).await?,
-            Action::Submit(tab, address) => {
-                self.tabs
-                    .load(tab, Load::Address(navigation_url(&address)?))
-                    .await?;
-            }
-            Action::Back(tab) => self.tabs.load(tab, Load::Back).await?,
-            Action::Forward(tab) => self.tabs.load(tab, Load::Forward).await?,
-            Action::Reload(tab) => self.tabs.load(tab, Load::Reload).await?,
-            Action::Stop(tab) => self.tabs.stop(&tab).await?,
             Action::TakeControl(tab) => self.tabs.take_control(&tab).await?,
             Action::HandBack(tab) => self.tabs.hand_back(&tab).await?,
             Action::Notes(action) => self.act_on_notes(action).await?,

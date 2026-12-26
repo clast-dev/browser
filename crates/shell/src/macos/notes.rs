@@ -21,7 +21,7 @@ use super::share::ShareCommand;
 use super::sidebar_hint::{Place, hinted};
 use super::{Shell, focus_chrome, sidebar, theme};
 use crate::notes::RoundCapture;
-use crate::{Action, Frame, NotesAction, PickerState};
+use crate::{Action, Frame, NotesAction, PickerState, TabCommand};
 
 #[derive(Default)]
 pub(super) struct NotesUi {
@@ -1297,7 +1297,7 @@ impl Shell {
                                 .active()
                                 .is_none_or(|active| active.tab != tab)
                         {
-                            shell.send(Action::Select(tab.clone()), cx);
+                            shell.send(Action::Tab(TabCommand::Select(tab.clone())), cx);
                         }
                         shell.act_on_notes(NotesAction::Open(open.clone()), cx);
                     }))

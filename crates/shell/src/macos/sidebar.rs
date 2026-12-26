@@ -14,11 +14,12 @@ use objc2::Message as _;
 use objc2_foundation::NSPoint;
 use tokio::sync::oneshot;
 
+use super::control::Kind;
 use super::page_slot::chrome_view;
 use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, popup, sessions::agent_chip, theme};
-use crate::{Action, TabRow, save_sidebar_collapsed, save_sidebar_width, usage_label};
+use crate::{Action, TabCommand, TabRow, save_sidebar_collapsed, save_sidebar_width, usage_label};
 use clast_browser_sdk::Tab;
 
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
@@ -245,7 +246,7 @@ impl Shell {
                         let held = access.is_some_and(|access| access.held);
                         let asks = !active && self.personal.asks(&tab);
                         let title = page
-                            .info
+                            .row
                             .as_ref()
                             .map(|i| i.title.as_str())
                             .filter(|s| !s.is_empty())
@@ -284,7 +285,8 @@ impl Shell {
                                         format!("Chromium · {title}")
                                     })
                                     .on_click(cx.listener(move |shell, _, window, cx| {
-                                        shell.select_personal(tab.clone(), window, cx)
+                                        let select = TabCommand::Select(tab.clone());
+                                        shell.control(&Kind::Personal, select, window, cx);
                                     })),
                             )
                             .children(chip)
@@ -310,7 +312,8 @@ impl Shell {
                                         "Close Chromium tab"
                                     })
                                     .on_click(cx.listener(move |shell, _, window, cx| {
-                                        shell.close_personal(close.clone(), window, cx)
+                                        let close = TabCommand::Close(close.clone());
+                                        shell.control(&Kind::Personal, close, window, cx);
                                     })),
                                 )
                             })
@@ -441,8 +444,9 @@ impl Shell {
             .when(!active, |row| row.hover(|row| row.bg(theme::SURFACE)))
             // A sleeping tab shows its last screenshot until selected (#671).
             .when(asleep, |row| row.opacity(0.55))
-            .on_click(cx.listener(move |shell, _, _, cx| {
-                shell.send(Action::Select(select.clone()), cx);
+            .on_click(cx.listener(move |shell, _, window, cx| {
+                let select = TabCommand::Select(select.clone());
+                shell.control(&Kind::Window, select, window, cx);
             }));
         let place = Place::Sidebar(self.sidebar_width());
         let title = move |window: &mut gpui::Window, cx: &mut gpui::App| {
@@ -526,7 +530,8 @@ impl Shell {
                                 .on_click(cx.listener(
                                     move |shell, click: &gpui::ClickEvent, window, cx| {
                                         shell.restore_page_after_click(click, window, cx);
-                                        shell.send(Action::Close(close.clone()), cx);
+                                        let close = TabCommand::Close(close.clone());
+                                        shell.control(&Kind::Window, close, window, cx);
                                     },
                                 )),
                         ),

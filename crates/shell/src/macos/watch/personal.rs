@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_kit::tab_control::{self, Drive, DriveError, Frames, Sent};
+use clast_browser_kit::tabs::TabChange;
 use clast_browser_sdk::{Bounds, DriveInput, Popup, PopupOption};
 use clast_browser_view::personal::{
     DialogOutcome, DriveInput as EngineInput, Driven, EngineError, FrameStream, LoadState,
@@ -9,7 +10,7 @@ use clast_browser_view::personal::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::macos::personal::Reply;
+use crate::macos::personal::{Reply, row};
 
 use super::{Frame, FrameSlot, Stream, StreamWindow, Update, WatchStart, WatchUpdate};
 
@@ -182,6 +183,7 @@ async fn stream_page(
 ) -> Result<(), String> {
     // The page may have finished loading before this stream showed it.
     let mut loaded = true;
+    let mut loading = false;
     loop {
         dismiss_dialog(context, tab, slot, updates, waiting)
             .await
@@ -196,11 +198,9 @@ async fn stream_page(
         }
         match context.tab_info(tab).await {
             Ok(info) => {
-                if updates
-                    .send(Update::PersonalPage(slot.clone(), info))
-                    .await
-                    .is_err()
-                {
+                let row = row(clast_browser_sdk::Tab(tab.0.clone()), info, loading);
+                let changed = Reply::Tab(TabChange::Changed(row));
+                if updates.send(Update::Personal(changed)).await.is_err() {
                     return Ok(());
                 }
             }
@@ -215,22 +215,37 @@ async fn stream_page(
             match events.recv().await {
                 Ok(event) if event.tab == *tab => match event.kind {
                     TabEventKind::Closed => return Ok(()),
-                    TabEventKind::Load(LoadState::Complete) => {
-                        loaded = true;
+                    TabEventKind::NavigationStarted { .. } => {
+                        loading = true;
+                        break;
+                    }
+                    TabEventKind::NavigationFailed { .. } => {
+                        loading = false;
+                        break;
+                    }
+                    TabEventKind::Load(state) => {
+                        loaded = state == LoadState::Complete;
+                        loading = !loaded;
                         break;
                     }
                     TabEventKind::NavigationCommitted { .. }
-                    | TabEventKind::NavigationFailed { .. }
                     | TabEventKind::UrlChanged { .. }
                     | TabEventKind::TitleChanged { .. }
-                    | TabEventKind::Load(_)
-                    | TabEventKind::Missed
                     | TabEventKind::DialogOpened(_)
                     | TabEventKind::DialogClosed => break,
+                    // The end of the load may be among them, and a tab that
+                    // seems to load for good could not be reloaded.
+                    TabEventKind::Missed => {
+                        loading = false;
+                        break;
+                    }
                     _ => {}
                 },
                 Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => break,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    loading = false;
+                    break;
+                }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             }
         }
@@ -500,7 +515,9 @@ mod tests {
                 match received.recv().await.unwrap() {
                     Update::Watch(_, WatchUpdate::Dialog(_, _)) => notice = true,
                     Update::Watch(_, WatchUpdate::Frame) => frame = watch.slot.take().is_some(),
-                    Update::PersonalPage(_, info) => cancelled |= info.title == "cancelled",
+                    Update::Personal(Reply::Tab(TabChange::Changed(row))) => {
+                        cancelled |= row.title == "cancelled"
+                    }
                     Update::Watch(_, WatchUpdate::Ended(reason)) => panic!("{reason}"),
                     _ => {}
                 }
@@ -546,8 +563,8 @@ mod tests {
                         assert!(slot.take().unwrap().image.starts_with(&[0xff, 0xd8]));
                         shown = true;
                     }
-                    Update::PersonalPage(_, info) => {
-                        assert_eq!(info.url, page.as_str());
+                    Update::Personal(Reply::Tab(TabChange::Changed(row))) => {
+                        assert_eq!(row.url, page.as_str());
                         reported = true;
                     }
                     Update::Watch(_, WatchUpdate::Ended(message)) => panic!("{message}"),
@@ -567,8 +584,10 @@ mod tests {
         let followed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 match received.recv().await.unwrap() {
-                    Update::PersonalPage(_, info) if info.url.ends_with("#next") => {
-                        assert!(info.can_go_back);
+                    Update::Personal(Reply::Tab(TabChange::Changed(row)))
+                        if row.url.ends_with("#next") =>
+                    {
+                        assert!(row.can_go_back);
                         return;
                     }
                     Update::Watch(

@@ -159,6 +159,10 @@ impl PersonalContext {
         self.0.reload(tab).await
     }
 
+    pub async fn stop(&self, tab: &TabId) -> EngineResult<()> {
+        self.0.stop(tab).await
+    }
+
     pub async fn drive(&self, tab: &TabId, input: &DriveInput) -> EngineResult<Driven> {
         self.person_acts(tab, input);
         self.0.drive(tab, input).await

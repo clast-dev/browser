@@ -26,7 +26,7 @@ use crate::search_engines::{Engine, Engines};
 use crate::settings;
 use crate::settings_search::Target;
 use crate::suggest::{self, Remote, Suggestion};
-use crate::{Action, Frame};
+use crate::{Action, Frame, TabCommand};
 
 #[derive(Default)]
 pub(super) struct AddressSuggestions {
@@ -441,7 +441,7 @@ impl Shell {
         self.dismiss_address_suggestions(cx);
         match suggestion {
             Suggestion::Tab { tab, .. } => {
-                if self.send(Action::Select(tab.clone()), cx) {
+                if self.send(Action::Tab(TabCommand::Select(tab.clone())), cx) {
                     self.focus_page(window, cx);
                 }
             }
@@ -832,6 +832,8 @@ mod tests {
 
     use super::super::{Update, personal};
     use super::*;
+    use crate::Load;
+    use clast_browser_kit::tabs::TabChange;
 
     #[gpui::test]
     fn choosing_a_setting_opens_its_section_and_marks_the_row(cx: &mut TestAppContext) {
@@ -1017,10 +1019,13 @@ mod tests {
         };
         submit(cx, "wk: example.com");
         assert!(
-            matches!(next_browser(&mut commands), Some(Action::OpenUrl(url)) if url == "https://example.com/")
+            matches!(next_browser(&mut commands), Some(Action::Tab(TabCommand::Open(Some(url)))) if url == "https://example.com/")
         );
         submit(cx, "wk:");
-        assert!(matches!(next_browser(&mut commands), Some(Action::Open)));
+        assert!(matches!(
+            next_browser(&mut commands),
+            Some(Action::Tab(TabCommand::Open(None)))
+        ));
         submit(cx, "ch: example.com");
         window
             .update(cx, |shell, _, cx| {
@@ -1028,7 +1033,7 @@ mod tests {
             })
             .unwrap();
         assert!(
-            matches!(requests.try_recv(), Ok(personal::Request::OpenUrl(url)) if url == "https://example.com/")
+            matches!(requests.try_recv(), Ok(personal::Request::Tab(TabCommand::Open(Some(url)))) if url == "https://example.com/")
         );
         submit(cx, "ch: example.com");
         assert!(
@@ -1039,7 +1044,11 @@ mod tests {
         window
             .update(cx, |shell, window, cx| {
                 assert!(shell.personal.opening);
-                shell.personal_reply(personal::Reply::Opened(Tab("personal".into())), window, cx);
+                shell.personal_reply(
+                    personal::Reply::Tab(TabChange::Opened(Tab("personal".into()))),
+                    window,
+                    cx,
+                );
             })
             .unwrap();
         assert!(matches!(
@@ -1047,10 +1056,13 @@ mod tests {
             Ok(personal::Request::Show(_))
         ));
         submit(cx, "ch:");
-        assert!(matches!(requests.try_recv(), Ok(personal::Request::Open)));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(personal::Request::Tab(TabCommand::Open(None)))
+        ));
         submit(cx, "wk: two words");
         assert!(
-            matches!(next_browser(&mut commands), Some(Action::OpenUrl(url)) if url == "https://www.google.com/search?q=two%20words")
+            matches!(next_browser(&mut commands), Some(Action::Tab(TabCommand::Open(Some(url)))) if url == "https://www.google.com/search?q=two%20words")
         );
     }
 
@@ -1074,7 +1086,7 @@ mod tests {
             .unwrap();
         let submitted = |commands: &mut mpsc::Receiver<Command>| {
             std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
-                Command::Browser(Action::Submit(_, url)) => Some(url),
+                Command::Browser(Action::Tab(TabCommand::Load(_, Load::Address(url)))) => Some(url),
                 _ => None,
             })
         };
@@ -1117,7 +1129,11 @@ mod tests {
 
         window
             .update(cx, |shell, window, cx| {
-                shell.personal_reply(personal::Reply::Opened(Tab("personal".into())), window, cx);
+                shell.personal_reply(
+                    personal::Reply::Tab(TabChange::Opened(Tab("personal".into()))),
+                    window,
+                    cx,
+                );
             })
             .unwrap();
         assert!(matches!(
@@ -1128,7 +1144,7 @@ mod tests {
         cx.simulate_keystrokes(window.into(), "enter");
         cx.run_until_parked();
         assert!(
-            matches!(requests.try_recv(), Ok(personal::Request::Navigate(Action::Submit(_, url))) if Some(&url) == found.as_ref())
+            matches!(requests.try_recv(), Ok(personal::Request::Tab(TabCommand::Load(_, Load::Address(url)))) if Some(&url) == found.as_ref())
         );
     }
 

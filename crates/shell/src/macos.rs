@@ -1,6 +1,7 @@
 mod activity;
 mod address_suggestions;
 mod annotation;
+mod control;
 mod engine_host;
 mod file_panel;
 mod fill_offer;
@@ -82,6 +83,7 @@ pub use self::site_signin::export as export_site_cookies;
 use self::{
     activity::ActivityUi,
     address_suggestions::AddressSuggestions,
+    control::Kind,
     history::{HistoryReply, HistoryUi},
     idle::{MemoryPressure, NativePages, OpenNotes},
     notes::NotesUi,
@@ -100,11 +102,12 @@ use crate::search_engines::Engines;
 use crate::ui;
 use crate::watched_input::disconnect_message;
 use crate::{
-    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, NotesAction, PickerState, Session,
-    SessionEvent, TabRow, Tabs, interface_size, sidebar_collapsed, sidebar_width,
+    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, Load, NotesAction, PickerState,
+    Session, SessionEvent, TabCommand, TabRow, Tabs, interface_size, sidebar_collapsed,
+    sidebar_width,
 };
 use clast_browser_kit::sleep::{IdleTabs, Sweep};
-use clast_browser_kit::tabs::Load;
+use clast_browser_kit::tabs::TabChange;
 
 actions!(
     shell,
@@ -198,7 +201,6 @@ enum Update {
     /// That tab's notes.
     WatchNotes(Arc<FrameSlot>, crate::watched_notes::Update),
     Personal(personal::Reply),
-    PersonalPage(Arc<FrameSlot>, clast_browser_view::personal::TabInfo),
     /// The description a personal Chromium tab's page links to.
     SearchLink(Tab, clast_browser_view::personal::SearchLink),
     /// The connection's Copy for Agent worker (#565).
@@ -284,7 +286,7 @@ impl Reopen {
     async fn run(&self, session: &mut Session) -> Result<(), ActionError> {
         let mut opened = Vec::with_capacity(self.urls.len());
         for url in &self.urls {
-            session.act(Action::Open).await?;
+            session.act(Action::Tab(TabCommand::Open(None))).await?;
             let tab = session.tabs().active().expect("an opened tab").tab.clone();
             if url != "about:blank" {
                 let load = Load::Address(url.clone());
@@ -296,7 +298,9 @@ impl Reopen {
             opened.push(tab);
         }
         if let Some(tab) = self.active.and_then(|i| opened.get(i)) {
-            session.act(Action::Select(tab.clone())).await?;
+            session
+                .act(Action::Tab(TabCommand::Select(tab.clone())))
+                .await?;
         }
         Ok(())
     }
@@ -530,7 +534,7 @@ async fn drive(
                             continue;
                         }
                     };
-                    let selected_from_chrome = matches!(action, Action::Select(_));
+                    let selected_from_chrome = matches!(action, Action::Tab(TabCommand::Select(_)));
                     let editing_note = matches!(
                         action,
                         Action::Notes(
@@ -541,7 +545,7 @@ async fn drive(
                     );
                     if matches!(
                         action,
-                        Action::Select(_) | Action::Open | Action::OpenUrl(_) | Action::Close(_)
+                        Action::Tab(TabCommand::Select(_)) | Action::Tab(TabCommand::Open(None)) | Action::Tab(TabCommand::Open(Some(_))) | Action::Tab(TabCommand::Close(_))
                     ) {
                         sweep = None;
                     }
@@ -1409,7 +1413,7 @@ impl Shell {
         // An action on the window's page (choosing a tab, the address bar,
         // Back, Reload, the picker…) shows that page again first.
         if let Command::Browser(action) = &action
-            && !matches!(action, Action::Wake(_) | Action::Close(_))
+            && !matches!(action, Action::Wake(_) | Action::Tab(TabCommand::Close(_)))
         {
             self.stop_watching(cx);
         }
@@ -1507,7 +1511,7 @@ impl Shell {
             }
             let url = search_url(&engine.url, text);
             if let Some(tab) = self.personal_tab().cloned() {
-                return self.navigate_personal(tab, url, window, cx);
+                return self.go_personal(tab, url, window, cx);
             }
             self.submit_address_url(url, text, window, cx);
             return true;
@@ -1559,7 +1563,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.home.as_ref().is_some_and(|home| home.opening)
-            || !self.send(Action::OpenUrl(url), cx)
+            || !self.send(Action::Tab(TabCommand::Open(Some(url))), cx)
         {
             return false;
         }
@@ -1591,7 +1595,7 @@ impl Shell {
             }
             return;
         } else if let Some(tab) = self.frame.active() {
-            Action::Submit(tab.tab.clone(), url)
+            Action::Tab(TabCommand::Load(tab.tab.clone(), Load::Address(url)))
         } else {
             return;
         };
@@ -1763,7 +1767,6 @@ impl Shell {
         }
         let frame = match update {
             Update::Personal(reply) => return self.personal_reply(reply, window, cx),
-            Update::PersonalPage(slot, info) => return self.personal_page(&slot, info, window, cx),
             Update::SearchLink(tab, link) => return self.personal_search_link(&tab, &link, cx),
             Update::Ready(frame, host, token, workspace) => {
                 self.connected = true;
@@ -2228,16 +2231,60 @@ impl Shell {
         self.sync_address(active.as_ref(), true, window, cx);
     }
 
+    /// Back, Forward, and Reload or Stop, for the tab the toolbar is about.
+    /// What its engine cannot do has no button.
+    fn navigation_buttons(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Stateful<Div>> {
+        let target = match self.personal_tab() {
+            Some(tab) => Some((Kind::Personal, tab.clone())),
+            None => (self.frame.active()).map(|page| (Kind::Window, page.tab.clone())),
+        };
+        let [back, forward] = self.page_history();
+        let shown = self.personal_tab().is_some() || self.own_page().is_some();
+        let loading = self.page_row().is_some_and(|row| row.loading);
+        // Without a load, the button stops the one that runs.
+        let last = if loading {
+            ("Stop", IconName::Square, shown, None)
+        } else {
+            ("Reload", IconName::RefreshCw, shown, Some(Load::Reload))
+        };
+        let mut buttons = Vec::new();
+        for (label, icon, available, load) in [
+            ("Back", IconName::ArrowLeft, back, Some(Load::Back)),
+            (
+                "Forward",
+                IconName::ArrowRight,
+                forward,
+                Some(Load::Forward),
+            ),
+            last,
+        ] {
+            let press = target.clone().map(|(kind, tab)| match load {
+                Some(load) => (kind, TabCommand::Load(tab, load)),
+                None => (kind, TabCommand::Stop(tab)),
+            });
+            let can = press.as_ref().is_none_or(|(kind, command)| {
+                self.tabs_of(kind, command.tab(), window, cx)
+                    .supports(command.ability())
+            });
+            if can {
+                buttons.push(self.navigation_button(label, icon, available, press, cx));
+            }
+        }
+        buttons
+    }
+
     fn navigation_button(
         &self,
         label: &'static str,
         icon: IconName,
         available: bool,
-        action: fn(Tab) -> Action,
+        press: Option<(Kind, TabCommand)>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let personal = self.personal_tab().cloned();
-        let tab = self.frame.active().map(|tab| tab.tab.clone());
         let button = Button::new(label)
             .ghost()
             .icon(icon)
@@ -2247,15 +2294,11 @@ impl Shell {
             .on_click(
                 cx.listener(move |shell, click: &gpui::ClickEvent, window, cx| {
                     shell.restore_page_after_click(click, window, cx);
-                    if let Some(tab) = &personal {
-                        if shell.personal_tab() == Some(tab) {
-                            shell.send_personal(
-                                personal::Request::Navigate(action(tab.clone())),
-                                cx,
-                            );
-                        }
-                    } else if let Some(tab) = &tab {
-                        shell.send(action(tab.clone()), cx);
+                    let Some((kind, command)) = &press else {
+                        return;
+                    };
+                    if *kind == Kind::Window || shell.personal_tab() == command.tab() {
+                        shell.control(kind, command.clone(), window, cx);
                     }
                 }),
             );
@@ -2265,6 +2308,7 @@ impl Shell {
             Place::Toolbar,
             button,
         )
+        .debug_selector(|| format!("toolbar-{label}"))
     }
 
     /// The address with a lock for HTTPS pages and the tab's load state. A
@@ -2274,8 +2318,8 @@ impl Shell {
         let active = self.own_page();
         let url = self
             .personal_tab()
-            .and_then(|tab| self.personal.tabs.iter().find(|p| &p.tab == tab))
-            .and_then(|p| p.info.as_ref().map(|info| info.url.as_str()))
+            .and_then(|tab| self.personal.page(tab))
+            .and_then(|page| page.row.as_ref().map(|row| row.url.as_str()))
             .or_else(|| self.watched_url())
             .or_else(|| active.map(|tab| tab.url.as_str()))
             .unwrap_or_default();
@@ -2629,16 +2673,10 @@ impl Render for Shell {
             let center = theme::ui(sidebar::TOOLBAR_HEIGHT / 2.);
             window.set_traffic_light_position(point(px(14.), center - px(7.)));
         }
-        // Back, Reload, the inspector and a load error are the own page's.
+        let navigation = self.navigation_buttons(window, cx);
+        // The inspector and a load error are the own page's.
         let active = self.own_page();
         let chromium = self.personal_tab();
-        let [back, forward] = self.page_history();
-        let (label, icon, action): (_, _, fn(Tab) -> Action) =
-            if active.is_some_and(|tab| tab.loading) {
-                ("Stop", IconName::Square, Action::Stop)
-            } else {
-                ("Reload", IconName::RefreshCw, Action::Reload)
-            };
         let error = self
             .error
             .clone()
@@ -2709,9 +2747,11 @@ impl Render for Shell {
                         if shell.home_visible() {
                             shell.leave_home(window, cx);
                         } else if let Some(tab) = shell.personal_tab() {
-                            shell.close_personal(tab.clone(), window, cx);
-                        } else if let Some(tab) = shell.frame.active() {
-                            shell.send(Action::Close(tab.tab.clone()), cx);
+                            let close = TabCommand::Close(tab.clone());
+                            shell.control(&Kind::Personal, close, window, cx);
+                        } else if let Some(page) = shell.frame.active() {
+                            let close = TabCommand::Close(page.tab.clone());
+                            shell.control(&Kind::Window, close, window, cx);
                         }
                     }))
                     .when(chromium.is_none(), |frame| {
@@ -2800,27 +2840,7 @@ impl Render for Shell {
                                 .border_b_1()
                                 .border_color(theme::LINE)
                                 .child(self.sidebar_button(cx))
-                                .child(self.navigation_button(
-                                    "Back",
-                                    IconName::ArrowLeft,
-                                    back,
-                                    Action::Back,
-                                    cx,
-                                ))
-                                .child(self.navigation_button(
-                                    "Forward",
-                                    IconName::ArrowRight,
-                                    forward,
-                                    Action::Forward,
-                                    cx,
-                                ))
-                                .child(self.navigation_button(
-                                    label,
-                                    icon,
-                                    active.is_some() || chromium.is_some(),
-                                    action,
-                                    cx,
-                                ))
+                                .children(navigation)
                                 .child(
                                     div()
                                         .id("address")
@@ -3747,7 +3767,7 @@ mod tests {
                 shell.leave_watch(cx);
                 assert!(matches!(
                     commands.try_recv(),
-                    Ok(Command::Browser(Action::Open))
+                    Ok(Command::Browser(Action::Tab(TabCommand::Open(None))))
                 ));
                 shell.frame.opened(Tab("webkit".into()));
                 shell.watching = Some(Watching::personal(Tab("chromium".into())).0);
@@ -3849,7 +3869,7 @@ mod tests {
                     Some("Someone else controls this tab.")
                 );
 
-                shell.send(Action::Select(t2.clone()), cx);
+                shell.send(Action::Tab(TabCommand::Select(t2.clone())), cx);
                 assert_eq!(shell.watched(), None);
             })
             .unwrap();
@@ -3857,48 +3877,51 @@ mod tests {
         assert_eq!(start.drive.try_recv(), Ok(watch::DriveCommand::HandBack));
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::Browser(Action::Select(_)))
+            Ok(Command::Browser(Action::Tab(TabCommand::Select(_))))
         ));
 
         // Reload acts on the window's page, so that page shows again first.
         window
             .update(cx, |shell, _, cx| {
                 shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
-                shell.send(Action::Reload(t2.clone()), cx);
+                shell.send(Action::Tab(TabCommand::Load(t2.clone(), Load::Reload)), cx);
                 assert_eq!(shell.watched(), None);
             })
             .unwrap();
         assert!(stopped(&mut started(&mut commands)));
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::Browser(Action::Reload(_)))
+            Ok(Command::Browser(Action::Tab(TabCommand::Load(
+                _,
+                Load::Reload
+            ))))
         ));
 
         // #408: a history button moves the tab it was pressed over, or
         // none if another is on screen when it comes up.
         let back = history_buttons::Direction::Back;
         let pressed = window
-            .update(cx, |shell, _, cx| {
+            .update(cx, |shell, window, cx| {
                 shell.frame.opened(t2.clone());
                 shell.frame.tabs.select(&t2);
                 shell.frame.tabs.tab_mut(&t2.0).unwrap().can_go_back = true;
                 let pressed = shell.on_screen().expect("the window's page shows");
                 shell.watch_tab("w1".into(), t1.clone(), banner.clone(), cx);
-                shell.move_in_history(back, &pressed, cx);
+                shell.move_in_history(back, &pressed, window, cx);
                 pressed
             })
             .unwrap();
         let mut start = started(&mut commands);
         assert!(start.drive.try_recv().is_err(), "another tab was moved");
         window
-            .update(cx, |shell, _, cx| {
+            .update(cx, |shell, window, cx| {
                 shell.stop_watching(cx);
-                shell.move_in_history(back, &pressed, cx);
+                shell.move_in_history(back, &pressed, window, cx);
             })
             .unwrap();
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::Browser(Action::Back(tab))) if tab == t2
+            Ok(Command::Browser(Action::Tab(TabCommand::Load(tab, Load::Back)))) if tab == t2
         ));
 
         window
@@ -4309,7 +4332,7 @@ mod tests {
                 );
                 // A tab action now could reach the restarted service, whose
                 // tab ids name other tabs.
-                assert!(!shell.send(Action::Open, cx));
+                assert!(!shell.send(Action::Tab(TabCommand::Open(None)), cx));
                 assert!(commands.try_recv().is_err());
 
                 let refusal = "sessions keep the service running: w2".to_owned();
@@ -4319,10 +4342,13 @@ mod tests {
                     settings::Restart::Refused(refusal)
                 );
                 assert!(shell.connected, "a refusal keeps the connection");
-                assert!(shell.send(Action::Open, cx), "and the window acts again");
+                assert!(
+                    shell.send(Action::Tab(TabCommand::Open(None)), cx),
+                    "and the window acts again"
+                );
                 assert!(matches!(
                     commands.try_recv(),
-                    Ok(Command::Browser(Action::Open))
+                    Ok(Command::Browser(Action::Tab(TabCommand::Open(None))))
                 ));
 
                 let inspected = Tab("t2".into());
@@ -4365,14 +4391,14 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 shell.connected = true;
-                assert!(shell.send(Action::Open, cx));
-                assert!(!shell.send(Action::Open, cx));
+                assert!(shell.send(Action::Tab(TabCommand::Open(None)), cx));
+                assert!(!shell.send(Action::Tab(TabCommand::Open(None)), cx));
                 assert!(shell.error.as_deref().unwrap().contains("Try again"));
                 assert!(matches!(
                     commands.try_recv(),
-                    Ok(Command::Browser(Action::Open))
+                    Ok(Command::Browser(Action::Tab(TabCommand::Open(None))))
                 ));
-                assert!(shell.send(Action::Open, cx));
+                assert!(shell.send(Action::Tab(TabCommand::Open(None)), cx));
                 assert!(shell.error.is_none());
             })
             .unwrap();
@@ -5217,8 +5243,10 @@ mod tests {
         while let Ok(command) = commands.try_recv() {
             if let Command::Browser(action) = command {
                 match action {
-                    Action::OpenUrl(url) => opened.push(url),
-                    Action::Open | Action::Submit(..) => panic!("unexpected navigation"),
+                    Action::Tab(TabCommand::Open(Some(url))) => opened.push(url),
+                    Action::Tab(TabCommand::Open(None)) | Action::Tab(TabCommand::Load(..)) => {
+                        panic!("unexpected navigation")
+                    }
                     _ => {}
                 }
             }
@@ -5301,7 +5329,7 @@ mod tests {
                 .unwrap();
             if launch == 1 {
                 assert!(
-                    matches!(received.try_recv(), Ok(personal::Request::OpenUrl(url)) if url == "http://localhost:3000/")
+                    matches!(received.try_recv(), Ok(personal::Request::Tab(TabCommand::Open(Some(url)))) if url == "http://localhost:3000/")
                 );
             }
             assert!(received.try_recv().is_err());
@@ -5360,7 +5388,7 @@ mod tests {
         let mut discoveries = 0;
         while let Ok(command) = commands.try_recv() {
             match command {
-                Command::Browser(Action::OpenUrl(url)) => urls.push(url),
+                Command::Browser(Action::Tab(TabCommand::Open(Some(url)))) => urls.push(url),
                 Command::Discover => discoveries += 1,
                 _ => {}
             }
@@ -5417,7 +5445,9 @@ mod tests {
 
         let mut opened = Vec::new();
         while let Ok(command) = commands.try_recv() {
-            if let Command::Browser(Action::Submit(tab, url)) = command {
+            if let Command::Browser(Action::Tab(TabCommand::Load(tab, Load::Address(url)))) =
+                command
+            {
                 assert_eq!(tab.0, "t1");
                 opened.push(url);
             }
