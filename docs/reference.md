@@ -302,7 +302,8 @@ for session in server.list_sessions().await? {
   not join a connection you share between `ssh` commands. For a login that
   needs a second factor, `with_ssh` can name one (`-oControlPath=...`), which
   then stays open as long as this one. A `Host` meant for tunnels, with
-  `StdinNull` or `SessionType none`, does not work.
+  `StdinNull` or `SessionType none`, does not work. The way through a jump
+  host is all as you configured it for that host, sharing included.
 - `clast-browser` has to be on the `PATH` of a command run over SSH, which is
   often shorter than that of a terminal. `with_browser` names another path. On
   a Windows server that runs PowerShell for SSH, it must have no spaces.

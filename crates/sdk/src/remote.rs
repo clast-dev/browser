@@ -291,9 +291,9 @@ impl RemoteEndpoint {
             (Some(error), _) => {
                 let why = match told {
                     "" => format!(": {error}"),
-                    told => format!(". The clast-browser there said: {told}"),
+                    told => format!(". It said: {told}"),
                 };
-                let why = format!("the browser service on {server} did not answer{why}");
+                let why = format!("no browser service answered on {server}{why}");
                 (RemoteFailure::Service, why)
             }
         };
@@ -324,11 +324,34 @@ impl Ssh {
     /// Waits for it to end by itself, now that its pipes are gone. A network
     /// that failed without a word would hold it for minutes.
     async fn end(&mut self) -> Option<i32> {
-        let id = self.0.id();
+        #[cfg(unix)]
+        {
+            let ending = async {
+                while !self.has_ended() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            timeout(END_WITHIN, ending).await.ok()?;
+            // Before the wait below, which gives its number away.
+            stop_group(self.0.id());
+        }
         let ended = timeout(END_WITHIN, self.0.wait()).await.ok()?;
-        // At once, before another process can get the number.
-        stop_group(id);
         ended.ok()?.code()
+    }
+
+    /// Whether it ended. It is still to be waited for after this.
+    #[cfg(unix)]
+    fn has_ended(&self) -> bool {
+        let Some(id) = self.0.id() else {
+            return true;
+        };
+        // SAFETY: all zeros is a valid `siginfo_t`, which `waitid` fills in
+        // when the child ended. `WNOWAIT` leaves the child as it is.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+            libc::waitid(libc::P_PID, id, &mut info, options) != 0 || info.si_signo != 0
+        }
     }
 }
 
