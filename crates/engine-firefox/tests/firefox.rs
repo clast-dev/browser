@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Area, Context, Dialog, DialogKind, DriveInput, Driven, Engine, EngineError, Level, Popup,
-    TabEventKind, TabId,
+    AnchorMatch, Area, Context, Dialog, DialogKind, DriveInput, Driven, Engine, EngineError, Level,
+    Popup, TabEventKind, TabId,
 };
 use clast_browser_engine_chromium::default_cache_dir;
 use clast_browser_engine_firefox::FirefoxContext;
@@ -2542,6 +2542,57 @@ async fn a_person_picks_an_element_and_the_page_gets_no_click() {
     assert!(!page.text.contains("Count: 0"), "{}", page.text);
     let gone = context.click(&tab, &heading).await.unwrap_err();
     assert!(matches!(gone, EngineError::StaleRef(_)), "{gone}");
+}
+
+#[tokio::test]
+async fn an_anchor_finds_its_element_in_a_later_document() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let tab = context.open_tab(None).await.unwrap();
+    let load = async |body: &str| {
+        let page = format!("data:text/html,<body style='margin:0'>{body}");
+        context.navigate(&tab, &page).await.unwrap();
+    };
+    let plain = "<p style='margin:0'>Orders</p>";
+    load(plain).await;
+    context.pick_start(&tab).await.unwrap();
+    press(&context, &tab, [20.0, 8.0], 1).await;
+    let TabEventKind::Picked {
+        r#ref: picked,
+        anchor: Some(anchor),
+        ..
+    } = pick_end(&context, &tab).await
+    else {
+        panic!("the click did not pick");
+    };
+    let find = async || context.find_anchor(&tab, &anchor).await.unwrap();
+    let lookup = async |anchor: &str| context.lookup_anchor(&tab, anchor).await;
+    // The ref the pick gave it, while it is the same element.
+    assert_eq!(find().await.as_ref(), Some(&picked));
+
+    load(&format!("<div>New</div>{plain}")).await;
+    let found = find().await.unwrap();
+    assert_ne!(found, picked);
+    let same = AnchorMatch::Found {
+        r#ref: found.clone(),
+    };
+    assert_eq!(lookup(&anchor).await.unwrap(), same);
+    let shown = context.snapshot_root(&tab, &found).await.unwrap().text;
+    assert!(
+        shown.contains("Orders") && !shown.contains("New"),
+        "{shown}"
+    );
+
+    load(&plain.repeat(2)).await;
+    assert_eq!(find().await, None);
+    assert_eq!(lookup(&anchor).await.unwrap(), AnchorMatch::Ambiguous);
+    let stale = context.snapshot_root(&tab, &found).await.unwrap_err();
+    assert!(matches!(stale, EngineError::StaleRef(_)), "{stale}");
+    load("<p>Other</p>").await;
+    assert_eq!(find().await, None);
+    assert_eq!(lookup(&anchor).await.unwrap(), AnchorMatch::Missing);
+    let invalid = lookup("{").await.unwrap_err();
+    assert!(matches!(invalid, EngineError::InvalidAnchor), "{invalid}");
 }
 
 #[tokio::test]

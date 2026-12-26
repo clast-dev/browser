@@ -732,6 +732,13 @@ impl Session {
             HostOp::Wake => ctx.wake(&page).await.map(|()| HostResult::Done)?,
             HostOp::PickStart => ctx.pick_start(&page).await.map(|()| HostResult::Done)?,
             HostOp::PickCancel => ctx.pick_cancel(&page).await.map(|()| HostResult::Done)?,
+            HostOp::FindAnchor { anchor } => HostResult::Found {
+                r#ref: ctx.find_anchor(&page, anchor).await?,
+                more: false,
+            },
+            HostOp::LookupAnchor { anchor } => HostResult::AnchorMatch {
+                outcome: ctx.lookup_anchor(&page, anchor).await?,
+            },
             HostOp::Viewport => {
                 let [width, height] = ctx.viewport(&page).await?;
                 HostResult::Viewport { width, height }
@@ -1168,8 +1175,6 @@ fn missing(op: &HostOp) -> Capability {
         }
         HostOp::SetMarkers { .. } => Capability::Markers,
         HostOp::SetOverlay { .. } | HostOp::ClearOverlay { .. } => Capability::Overlay,
-        HostOp::FindAnchor { .. } => Capability::Anchor,
-        HostOp::LookupAnchor { .. } => Capability::AnchorLookup,
         HostOp::Locate { .. } | HostOp::IsVisible { .. } => Capability::Locate,
         HostOp::Describe { .. } => Capability::Describe,
         HostOp::Inspect { .. } => Capability::Inspect,

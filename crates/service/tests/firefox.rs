@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    BrowserMode, Client, CloseReason, DriveInput, Error, ErrorCode, Event, Gesture, Origin, Unit,
-    Watch, WorkspaceEngine, WorkspaceOptions,
+    AnchorLookup, BrowserMode, Client, CloseReason, DriveInput, Error, ErrorCode, Event, Gesture,
+    Origin, SnapshotScope, Target, Unit, Watch, WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit, watch};
@@ -503,6 +503,85 @@ async fn a_person_picks_an_element_in_firefox_for_a_note() {
     }
     let more = tokio::time::timeout(Duration::from_millis(300), pick_result(&mut events));
     assert!(more.await.is_err(), "one result for a pick");
+}
+
+/// A heading has no ref in a snapshot, so only its anchor names it in the
+/// document a load brings.
+#[tokio::test]
+async fn a_note_and_an_anchor_find_a_picked_element_after_a_load_in_firefox() {
+    use clast_browser_sdk::NoteImage;
+    let (service, base) = (Service::start().await, fixtures().await);
+    let token = service.owner_token();
+    let owner = || Client::connect(&service.socket, &token);
+    let grant = owner()
+        .await
+        .unwrap()
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
+    let client = || Client::connect(&service.socket, &grant.token);
+    let mut events = client().await.unwrap().subscribe().await.unwrap();
+    let mut ws = client().await.unwrap();
+    let url = format!("{base}/picked-heading.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    ws.pick_start(&tab).await.unwrap();
+    let mut person = owner().await.unwrap();
+    let click = DriveInput::Click {
+        x: 40.0,
+        y: 25.0,
+        count: 1,
+    };
+    let picking = person.browser().drive(&grant.workspace, &tab, click).await;
+    picking.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = pick_result(&mut events).await
+    else {
+        panic!("the click did not pick");
+    };
+    let anchor = ws.anchors().picked(&tab, &r#ref).await.unwrap();
+    let note = ws
+        .notes()
+        .create_note(&tab, &r#ref, revision, "Check the heading", true)
+        .await
+        .unwrap();
+    let request = ws.notes().send_notes().await.unwrap()[0].request_revision;
+    let request = request.unwrap();
+    let taken = ws.notes().acknowledge_note_at(&note.note, request).await;
+    taken.unwrap();
+    let driven = person.browser().drive_end(&grant.workspace, &tab).await;
+    driven.unwrap();
+
+    ws.navigate(&tab, &url).await.unwrap();
+    let AnchorLookup::Found {
+        r#ref: found,
+        revision: now,
+    } = ws.anchors().lookup(&tab, &anchor).await.unwrap()
+    else {
+        panic!("the anchor did not find the heading");
+    };
+    assert_ne!(now, revision);
+    let scope = SnapshotScope {
+        root: Some(Target::Ref(found)),
+        ..SnapshotScope::default()
+    };
+    let shown = ws.snapshot_scoped(&tab, scope).await.unwrap().content.text;
+    assert!(shown.contains("Count: 0"), "{shown}");
+    let answered = ws.notes().answer_note_at(&note.note, request, "Here").await;
+    let answer = answered.unwrap().answer.unwrap();
+    assert!(!answer.element_missing, "{answer:?}");
+    let pinned = ws.notes().note_image(&note.note, NoteImage::Pinned).await;
+    let returned = ws.notes().note_image(&note.note, NoteImage::Answer).await;
+    assert_eq!(returned.unwrap().png, pinned.unwrap().png);
+
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    let remove = ref_of(&page, "Remove heading");
+    ws.click(&tab, &remove).await.unwrap();
+    let gone = ws.anchors().lookup(&tab, &anchor).await.unwrap();
+    assert_eq!(gone, AnchorLookup::Missing);
+    let answered = ws.notes().answer_note_at(&note.note, request, "Gone").await;
+    let answer = answered.unwrap().answer.unwrap();
+    assert!(answer.element_missing, "{answer:?}");
 }
 
 /// A page that works until the test lets it hang.

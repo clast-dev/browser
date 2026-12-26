@@ -73,8 +73,8 @@ Open, list and close tabs; navigate; snapshot (also of one element);
 click, type, fill, press and choose a `<select>` option by ref; viewport,
 full-page and element screenshots; console and network logs; page dialogs; a
 person's [watch and takeover](#a-person-at-the-tab) and
-[element pick](reference.md#element-picker). Every other operation answers
-`unsupported`.
+[element pick](reference.md#element-picker), whose element a note or an anchor
+finds again after a load. Every other operation answers `unsupported`.
 
 - Snapshots and ref actions run hosted WebKit's DOM projection
   (`crates/engine-webkit/src/page_dom.js`) in a BiDi sandbox, so it passes the

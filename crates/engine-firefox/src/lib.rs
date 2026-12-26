@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    ALT, Area, CONTROL, Capability, Chord, ConsoleMessage, Context, Dialog, DriveInput, Driven,
-    Engine, EngineError, Level, META, NetworkRequest, PageSnapshot, Recorded, Result, SHIFT,
-    Screenshot, SelectedOption, TabEventKind, TabId, TabInfo, Viewport, from_page_json,
+    ALT, AnchorMatch, Area, CONTROL, Capability, Chord, ConsoleMessage, Context, Dialog,
+    DriveInput, Driven, Engine, EngineError, Level, META, NetworkRequest, PageSnapshot, Recorded,
+    Result, SHIFT, Screenshot, SelectedOption, TabEventKind, TabId, TabInfo, Viewport,
+    from_page_json,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,6 +85,8 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Drive,
     Capability::Dialogs,
     Capability::Pick,
+    Capability::Anchor,
+    Capability::AnchorLookup,
 ];
 
 /// What BiDi events change: per browsing context, the tab's page and logs.
@@ -1653,6 +1656,17 @@ impl Context for FirefoxContext {
 
     async fn picking(&self, tab: &TabId) -> Result<bool> {
         self.page(&self.context(tab)?, |page| page.picking.is_some())
+    }
+
+    async fn find_anchor(&self, tab: &TabId, anchor: &str) -> Result<Option<String>> {
+        Ok(match self.look_up(tab, "find", anchor).await? {
+            AnchorMatch::Found { r#ref } => Some(r#ref),
+            _ => None,
+        })
+    }
+
+    async fn lookup_anchor(&self, tab: &TabId, anchor: &str) -> Result<AnchorMatch> {
+        self.look_up(tab, "lookup", anchor).await
     }
 
     async fn set_viewport(&self, tab: &TabId, viewport: Option<Viewport>) -> Result<()> {
