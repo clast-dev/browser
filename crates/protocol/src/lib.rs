@@ -2812,9 +2812,9 @@ pub enum Op {
     /// Host only: lets agents ask to join this workspace under `title` (the
     /// shell window's), or stops that when absent. It lasts as long as this
     /// connection; while it is closed, pending requests end `host_gone`.
-    /// `profile` marks a window on the person's profile: every join there
-    /// asks the person, whatever `sessions.auto_allow_join` says, and grants
-    /// the person did not approve under that rule end.
+    /// `profile` marks a window on the person's profile: a join there with
+    /// no other scope lasts [`JoinScope::ThisTime`], and grants from before
+    /// the window was on the profile end.
     SetJoinable {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,

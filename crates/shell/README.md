@@ -8,13 +8,14 @@ service, it creates a hosted workspace by default. Set
 attaches the host before it starts its SDK session, using the host token on
 both connections. Only one host can attach to a workspace at a time.
 
-When an agent joins, a short notice above the page names it. With
-`sessions.auto_allow_join` off, a prompt shows its name instead: click
-**Allow** to let it use the workspace or **Deny** to decline.
+When an agent joins, a short notice above the page names it. This includes a
+window on your profile (macOS 14 or later), where the agent can use the sites
+you are signed in to. With `sessions.auto_allow_join` off, a prompt shows its
+name instead: click **Allow** to let it use the workspace or **Deny** to
+decline.
 
-A window on your profile (macOS 14 or later: it shares your cookies) always
-asks, whatever that setting says. The prompt names the agent and the project
-it reported. **Allow this time** lasts until no connection has used the
+In a window on your profile the prompt also names the project the agent
+reported. **Allow this time** lasts until no connection has used the
 approval for 2 minutes, or 24 hours at most. **Always for this project**,
 offered when the agent reported a project, also lets that project's later
 agents join this window with only the notice.
@@ -55,10 +56,12 @@ be detected only by the Space check.
 
 With `view.agent_open` at `notify` or `none`, a window the service asks for is
 opened off screen and the app stays in the menu bar. Agents work in its tabs
-all the same. Their join requests are asked in a notification with **Allow**
-and **Deny** and in the menu-bar item, with the window's own default scope
-(“this time” on your profile). So is a request that arrives while the window
-is closed to the Dock or hidden, whatever the setting. Allow on a locked Mac
+all the same. With `sessions.auto_allow_join` off, their join requests are
+asked in a notification with **Allow** and **Deny** and in the menu-bar item,
+with the window's own default scope (“this time” on your profile). So is a
+request that waits for you while the window is closed to the Dock or hidden,
+whatever `view.agent_open` says. An agent that joins without asking while the
+window is hidden is not announced; **Manage Approved Agents** lists it. Allow on a locked Mac
 asks for your password. Without notifications, the number beside the menu-bar
 icon is the only sign of a waiting agent. Site sign-in and saved-login
 requests are still asked only in the window.

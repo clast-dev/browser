@@ -4654,6 +4654,7 @@ async fn login_window(env: &Env, caps: &[&str]) -> LoginWindow {
             sender.reply(call.id, 1, Ok(result)).await.unwrap();
         }
     });
+    env.service.set_auto_allow_join(false);
     let mut requests = env.client(&host_token).await.subscribe().await.unwrap();
     let mut host = env.client(&host_token).await;
     host.browser()

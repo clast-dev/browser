@@ -2068,6 +2068,8 @@ async fn fill_login_fills_through_the_profile_host_and_shows_no_password() {
     let logins = FakeLogins::default();
     logins.save("https://example.test", "example.test", "ada", PASSWORD);
     let (service, owner) = Service::new(LoginEngine(logins.clone()), state.path().join("files"));
+    // The person answers the join prompt here.
+    service.set_auto_allow_join(false);
     tokio::spawn(service.serve(listener));
     let grant = Client::connect(&socket, &owner)
         .await

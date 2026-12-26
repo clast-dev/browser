@@ -260,6 +260,7 @@ async fn list_asks_a_running_service_for_its_effective_values() {
          view.cursor_ref_actions\ton\tdefault\n\
          view.watch_fps\t5\tdefault\n\
          view.drive_fps\t60\tdefault\n\
+         sessions.auto_allow_join\ton\tdefault\n\
          sessions.update_agents\ton\tdefault\n\
          search.engine\tgoogle\tdefault\n\
          search.suggest\ton\tdefault\n\

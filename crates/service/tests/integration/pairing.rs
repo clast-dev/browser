@@ -9,6 +9,7 @@ use clast_browser_engine::Engine;
 use clast_browser_engine_fake::{
     DrivingEngine, FakeEngine, KeyLog, LoggingEngine, OverlayGate, SlowOverlayEngine,
 };
+use clast_browser_protocol::settings;
 use clast_browser_sdk::host::{Host, HostCalls, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
     Client, DriveInput, ErrorCode, Event, JoinEnd, JoinRole, JoinScope, NoteImage, OverlayItem,
@@ -694,7 +695,7 @@ async fn a_join_name_is_bounded_plain_text() {
     }
 }
 
-// #105: a window on the person's profile always asks, and its approvals last
+// #105: approvals in a window on the person's profile last
 // "this time" or "always for this project".
 
 impl Env {
@@ -765,8 +766,8 @@ async fn refused(env: &Env, token: &str) -> bool {
 }
 
 #[tokio::test]
-async fn a_profile_window_asks_even_with_auto_allow_on() {
-    let env = start_default().await;
+async fn an_approval_in_a_profile_window_lasts_this_time() {
+    let env = start().await;
     let mut profile = env.profile().await;
     let joined = approved(&env, &mut profile).await;
     let grants = profile.host.browser().grants(None).await.unwrap();
@@ -775,8 +776,47 @@ async fn a_profile_window_asks_even_with_auto_allow_on() {
     // Approved with no scope, a profile window's join lasts this time.
     assert_eq!(grants[0].scope, Some(JoinScope::ThisTime));
     env.client(&joined.token).await.list_tabs().await.unwrap();
+}
 
-    // Other workspaces keep `sessions.auto_allow_join`.
+/// #402: the setting covers the person's own window too, and the grant ends
+/// on its own there.
+#[tokio::test]
+async fn auto_allow_covers_a_profile_window_for_this_time() {
+    let env = start_default().await;
+    let idle = Duration::from_millis(400);
+    env.service
+        .set_this_time_limits(idle, Duration::from_secs(60));
+    let mut profile = env.profile().await;
+    let joined = env
+        .pair()
+        .await
+        .request_join(&profile.grant.workspace, "agent")
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut profile.requests).await,
+        Event::Joined { .. }
+    ));
+    let grants = profile.host.browser().grants(None).await.unwrap();
+    assert_eq!(grants[0].scope, Some(JoinScope::ThisTime));
+    env.client(&joined.token).await.list_tabs().await.unwrap();
+    tokio::time::sleep(idle * 3).await;
+    assert!(refused(&env, &joined.token).await);
+    let grants = profile.host.browser().grants(None).await.unwrap();
+    assert!(grants.is_empty());
+
+    // A feature still asks there.
+    let (socket, workspace) = (env.socket.clone(), profile.grant.workspace.clone());
+    let asking = tokio::spawn(async move {
+        let mut pairing = Client::pair(&socket).await?;
+        pairing.request_feature_join(&workspace, "reporter").await
+    });
+    let request = requested(&mut profile.requests, "reporter").await;
+    let mut host = profile.host;
+    host.browser().answer_join(request, false).await.unwrap();
+    assert_eq!(code(asking.await.unwrap()), ErrorCode::JoinDenied);
+
+    // Another workspace's grant lasts until it is revoked.
     let mut other = env.shown("Other").await;
     let joined = env
         .pair()
@@ -791,6 +831,36 @@ async fn a_profile_window_asks_even_with_auto_allow_on() {
     let grants = other.host.browser().grants(None).await.unwrap();
     assert_eq!(grants[0].grant, joined.grant);
     assert_eq!(grants[0].scope, None);
+}
+
+#[tokio::test]
+async fn turning_auto_allow_off_applies_to_the_next_join() {
+    let env = start_default().await;
+    let mut profile = env.profile().await;
+    let files = env._dir.path().join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    settings::set(&files, "sessions.auto_allow_join", "off").unwrap();
+    let shown = async || {
+        let mut owner = env.client(&env.owner).await;
+        let all = owner.browser().settings().await.unwrap();
+        let key = "sessions.auto_allow_join";
+        all.into_iter().find(|s| s.key == key).unwrap().value
+    };
+    assert_eq!(shown().await, "off");
+    // A file that cannot be read asks too, and says so.
+    settings::set(&files, "sessions.auto_allow_join", "on").unwrap();
+    assert_eq!(shown().await, "on");
+    std::fs::write(settings::path(&files), "not toml [").unwrap();
+    assert_eq!(shown().await, "off");
+    let asking = ask(&env, &profile.grant.workspace, "agent");
+    let request = requested(&mut profile.requests, "agent").await;
+    profile
+        .host
+        .browser()
+        .answer_join(request, false)
+        .await
+        .unwrap();
+    assert_eq!(code(asking.await.unwrap()), ErrorCode::JoinDenied);
 }
 
 #[tokio::test]
@@ -825,6 +895,7 @@ async fn grants_from_before_a_window_turns_profile_end() {
         .await
         .unwrap();
     // Grants approved under the profile rule survive a re-advert.
+    env.service.set_auto_allow_join(false);
     let mut profile = Shown { host, ..shown };
     let kept = approved(&env, &mut profile).await;
     profile
@@ -838,7 +909,7 @@ async fn grants_from_before_a_window_turns_profile_end() {
 
 #[tokio::test]
 async fn this_time_ends_once_no_connection_held_it_for_the_idle_limit() {
-    let env = start_default().await;
+    let env = start().await;
     let idle = Duration::from_millis(400);
     env.service
         .set_this_time_limits(idle, Duration::from_secs(60));
@@ -869,7 +940,7 @@ async fn this_time_ends_once_no_connection_held_it_for_the_idle_limit() {
 
 #[tokio::test]
 async fn this_time_ends_at_its_cap_even_while_held() {
-    let env = start_default().await;
+    let env = start().await;
     let max = Duration::from_millis(500);
     env.service
         .set_this_time_limits(Duration::from_secs(60), max);
@@ -894,7 +965,7 @@ async fn this_time_ends_at_its_cap_even_while_held() {
 
 #[tokio::test]
 async fn always_for_this_project_admits_the_same_project_without_asking() {
-    let env = start_default().await;
+    let env = start().await;
     let mut profile = env.profile().await;
     let workspace = profile.grant.workspace.clone();
 
@@ -1379,7 +1450,7 @@ async fn automatic_and_remembered_agent_approvals_do_not_admit_an_app() {
     use clast_browser_protocol::{ClientMessage, Op, Outcome, PROTOCOL_VERSION, ServerMessage};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let env = start_default().await;
+    let env = start().await;
     let mut profile = env.profile().await;
     let session = &profile.grant.workspace;
     let project = "/work/app";
@@ -1392,6 +1463,7 @@ async fn automatic_and_remembered_agent_approvals_do_not_admit_an_app() {
         .await
         .unwrap();
     asking.await.unwrap().unwrap();
+    env.service.set_auto_allow_join(true);
 
     let headless = env.workspace().await;
     for session in [session, &headless.workspace] {

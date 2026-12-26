@@ -6,16 +6,18 @@
 //! never approves its own request. A request lives only while its asking
 //! connection waits, at most [`JOIN_TIMEOUT`] by default.
 //!
-//! A window on the person's profile (#105) always asks, and its approvals
-//! carry a [`JoinScope`]: "this time" ends once no connection has held the
-//! grant for a while or after a day; "always for this project" lets a later
-//! request reporting the same project join with no prompt.
+//! A grant in a window on the person's profile (#105) has a [`JoinScope`],
+//! also one `sessions.auto_allow_join` let in: "this time" ends once no
+//! connection has held the grant for a while or after a day; "always for
+//! this project" lets a later request reporting the same project join with
+//! no prompt.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clast_browser_protocol::settings::{Key, Parsed, Setting};
+use clast_browser_protocol::settings::{self, Key, Parsed, Setting, Source};
 use clast_browser_protocol::{
     AgentMark, ErrorBody, ErrorCode, Event, GrantEntry, JoinEnd, JoinRole, JoinScope, JournalAgent,
     TabAgent,
@@ -109,7 +111,7 @@ struct Issued {
     mark: AgentMark,
     /// `None`: until revoked.
     scope: Option<JoinScope>,
-    /// Issued under the profile rule: in a profile window, by the person.
+    /// Issued under the profile rule: in a window already on the profile.
     profile: bool,
     digest: [u8; 32],
     tab: Option<String>,
@@ -351,8 +353,9 @@ impl Pairing {
 
     /// Grants an agent's join with no prompt when nobody needs to be asked:
     /// a project the person approved "always" here, or `auto_allow`
-    /// (`sessions.auto_allow_join`) outside a profile window. Checks the
-    /// same conditions as [`Pairing::ask`] and tells the host who joined.
+    /// (`sessions.auto_allow_join`), which lasts "this time" in a profile
+    /// window. Checks the same conditions as [`Pairing::ask`] and tells the
+    /// host who joined.
     /// `None` when the person must be asked. Admitted under a project, it
     /// replaces that project's grants no connection holds, so one project
     /// joining again and again keeps one entry, and returns their digests
@@ -377,7 +380,7 @@ impl Pairing {
             .any(|g| g.always(&who) && g.profile == profile);
         let scope = match always {
             true => Some(JoinScope::Project),
-            false if auto_allow && !profile => None,
+            false if auto_allow => profile.then_some(JoinScope::ThisTime),
             false => return Ok(None),
         };
         let grant = approval.grant.clone();
@@ -418,7 +421,7 @@ impl Pairing {
             }
             Admission::Always if !st.grants.values().any(|g| g.always(&who)) => return Ok(None),
             Admission::Always => Some(JoinScope::Project),
-            Admission::Auto => None,
+            Admission::Auto => Some(JoinScope::ThisTime),
         };
         issue_unprompted(&mut st, who, scope, approval).map(Some)
     }
@@ -909,12 +912,20 @@ fn check_request(who: &Requester) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-/// The effective `sessions.auto_allow_join`, on unless set otherwise.
-pub(crate) fn auto_allow_join(settings: &[Setting]) -> bool {
+/// `sessions.auto_allow_join` as a flag or variable fixed it at start;
+/// `None` when the file decides.
+pub(crate) fn fixed_auto_allow_join(settings: &[Setting]) -> Option<bool> {
     let key = Key::AutoAllowJoin;
-    let text = settings.iter().find(|s| s.key == key.name());
-    let text = text.map_or(key.default_text(), |s| s.value.as_str());
-    key.parse(text) != Ok(Parsed::Switch(false))
+    let set = settings.iter().find(|s| s.key == key.name())?;
+    matches!(set.source, Source::Flag | Source::Env)
+        .then(|| key.parse(&set.value) == Ok(Parsed::Switch(true)))
+}
+
+/// `sessions.auto_allow_join` in `state_dir`'s file now, on by default. A
+/// file that cannot be read asks the person.
+pub(crate) fn auto_allow_join(state_dir: &Path) -> bool {
+    settings::File::read(state_dir)
+        .is_ok_and(|file| file.get(Key::AutoAllowJoin).is_none_or(|v| v == "on"))
 }
 
 /// `what` (a join name, a window title) is shown to the person as written.
@@ -1114,14 +1125,31 @@ mod tests {
 
     #[test]
     fn auto_allow_join_is_on_unless_set_off() {
-        let set = |value: &str| Setting {
-            key: Key::AutoAllowJoin.name().into(),
+        let dir = tempfile::tempdir().unwrap();
+        let key = Key::AutoAllowJoin.name();
+        assert!(auto_allow_join(dir.path()));
+        settings::set(dir.path(), key, "off").unwrap();
+        assert!(!auto_allow_join(dir.path()));
+        settings::set(dir.path(), key, "on").unwrap();
+        assert!(auto_allow_join(dir.path()));
+        std::fs::write(settings::path(dir.path()), "not toml [").unwrap();
+        assert!(!auto_allow_join(dir.path()));
+
+        let set = |value: &str, source| Setting {
+            key: key.into(),
             value: value.into(),
-            source: Source::File,
+            source,
         };
-        assert!(auto_allow_join(&[]));
-        assert!(auto_allow_join(&[set("on")]));
-        assert!(!auto_allow_join(&[set("off")]));
+        assert_eq!(fixed_auto_allow_join(&[]), None);
+        assert_eq!(fixed_auto_allow_join(&[set("off", Source::File)]), None);
+        assert_eq!(
+            fixed_auto_allow_join(&[set("off", Source::Env)]),
+            Some(false)
+        );
+        assert_eq!(
+            fixed_auto_allow_join(&[set("on", Source::Flag)]),
+            Some(true)
+        );
     }
 
     #[test]

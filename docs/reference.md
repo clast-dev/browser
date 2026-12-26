@@ -338,7 +338,8 @@ the history removes the engines found in that time that you did not enable.
 
 Matching settings also appear in the address suggestions. Select one to
 jump to its row. A switch that applies at once also has an On/Off button
-there; one that needs a restart opens its row instead. The search
+there; one that needs a restart, or that a flag or variable can override,
+opens its row instead. The search
 field in Settings finds the same rows.
 
 Use `chrome:` (`ch:`) or `webkit:` (`wk:`) to open a new tab in that
@@ -508,8 +509,9 @@ protocol names the project in `space`.
   browser. A URL that holds a value a secret workflow typed is kept as its
   origin only, or as `about:blank` when the origin holds it too.
 - The join grants to it do not survive a service restart: the next agent needs
-  the person's approval again. `sessions.auto_allow_join` opens a space only
-  until the person let an agent into it from a window on their profile.
+  the person's approval again, unless `sessions.auto_allow_join` is on. A join
+  that setting let in lasts `this_time`: it ends 2 minutes after no connection
+  holds it, or after 24 hours.
 - A settled space does not keep the service running, so an update can replace
   the service under it.
 - `revive_session` also hands it to the app when the app that hosted it quit.
@@ -955,8 +957,8 @@ app or the window is on another Space, the app only notifies you.
 | `notify`                  | stays as it is, or off screen | yes                               |
 | `none`                    | stays as it is, or off screen | no                                |
 
-With `notify` and `none` you approve a joining agent in a notification with
-**Allow** and **Deny**, or in the menu-bar item, which shows how many agents
+With `sessions.auto_allow_join` off, `notify` and `none` let you approve a
+joining agent in a notification with **Allow** and **Deny**, or in the menu-bar item, which shows how many agents
 wait. That question is asked with `none` too. Deny, or no answer within 60
 seconds, leaves the agent headless. Choose **Open Browser** in the menu-bar
 item to see the agent's tabs.
@@ -3245,8 +3247,8 @@ after its first line. `--tab` watches one tab.
 
 It finds the agent's workspace the way the MCP server does:
 `CLAST_BROWSER_TOKEN`, else the harness session's workspace, else a
-join of the visible shell, which the person allows in the window, as for the
-MCP server. It only reads the workspace's events, so the agent's `claim`
+join of the visible shell, as for the MCP server
+(see [Joining by approval](#joining-by-approval)). It only reads the workspace's events, so the agent's `claim`
 stays as it is. Without a token, a harness session or a shell it exits 1.
 
 | Harness                      | Recipe                                                                                                                                               |
@@ -3556,12 +3558,14 @@ An agent with no token asks to join the window a person is looking at.
 When several windows are accepting requests, MCP picks the one that was
 focused most recently.
 
-By default (`sessions.auto_allow_join = "on"`) the join is granted at once
-and the window shows a short notice naming the agent. The prompt protects
+By default (`sessions.auto_allow_join = "on"`) the join is granted at once,
+also into a window on the person's profile, where the agent can use the sites
+the person is signed in to, and into a project's own space. The window shows a
+short notice naming the agent. The prompt protects
 nothing: the socket and `owner-token` are readable only by your macOS user,
 so any process running as you could skip it. With
-`clast-browser config set sessions.auto_allow_join off` (applies at the
-next daemon start) the person sees the request above the page and clicks
+`clast-browser config set sessions.auto_allow_join off` (applies to the
+next join) the person sees the request above the page and clicks
 **Allow** or **Deny**, and an unanswered request ends `join_timeout`.
 Either way the grant is listed and revoked like any other. If a shell is connected and no window accepts
 requests, MCP returns `not_joinable`. The CLI joins the same way and keeps
@@ -3792,9 +3796,11 @@ the browser, asks to join or claims a tab.
 
 A window on the person's profile advertises with
 `set_joinable{title, profile: true}` (SDK: `Browser::set_profile_joinable`).
-Every join there asks, whatever `sessions.auto_allow_join` says, an approval
-with no scope lasts `this_time`, and grants not approved under that rule end
-when the window advertises. A workspace token the person copies by hand keeps
+A join there that is approved with no scope or let in by
+`sessions.auto_allow_join` lasts `this_time`, and grants from before the
+window was on the profile end when it advertises. Copying a site's sign-in to
+another workspace and filling a saved login still ask each time their own
+approval does not cover. A workspace token the person copies by hand keeps
 full access: handing it out is the approval.
 
 - No host, or a call that never reached it: `host_unavailable` (retry later).

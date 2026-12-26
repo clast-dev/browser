@@ -31,6 +31,13 @@ pub async fn start() -> (Daemon, Endpoint) {
     start_with_settings(Some("[newtab]\nscan_ports = \"off\"\n")).await
 }
 
+/// [`start`] with a prompt for each agent that joins.
+#[allow(dead_code, reason = "each test binary uses one of the starts")]
+pub async fn start_asking() -> (Daemon, Endpoint) {
+    let settings = "[newtab]\nscan_ports = \"off\"\n[sessions]\nauto_allow_join = \"off\"\n";
+    start_with_settings(Some(settings)).await
+}
+
 pub async fn start_with_settings(settings: Option<&str>) -> (Daemon, Endpoint) {
     start_from(build_daemon(), settings).await
 }
@@ -57,6 +64,8 @@ pub async fn start_in(daemon: std::path::PathBuf, state: tempfile::TempDir) -> (
         Command::new(daemon)
             // Discovery in a test window must never offer the developer's sites.
             .env("PORTLESS_ROUTES", state.path().join("routes.json"))
+            // It would override the test's own settings file.
+            .env_remove("CLAST_BROWSER_AUTO_ALLOW_JOIN")
             .arg("--socket")
             .arg(&socket)
             .arg("--state-dir")
