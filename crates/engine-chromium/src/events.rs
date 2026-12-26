@@ -57,6 +57,7 @@ pub async fn watch(
     (tab, open, leaving): (TabId, Arc<Mutex<bool>>, Arc<AtomicBool>),
     out: broadcast::Sender<TabEvent>,
     gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    ended: impl Fn() -> bool,
 ) -> bool {
     if let Some(gate) = gate
         && gate.await.is_err()
@@ -75,7 +76,9 @@ pub async fn watch(
             Ok(ev) if ev.session.as_deref() == Some(&session) => page.on(&ev.method, &ev.params),
             Ok(_) => Vec::new(),
             // The browser's stream is shared by every tab; a busy one can
-            // push this tab's events out. Say so rather than drop quietly.
+            // push this tab's events out, its end too. Say so rather than drop
+            // quietly.
+            Err(RecvError::Lagged(_)) if ended() => return true,
             Err(RecvError::Lagged(_)) => vec![TabEventKind::Missed],
             Err(RecvError::Closed) => return false,
         };

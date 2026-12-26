@@ -3077,6 +3077,7 @@ impl Shared {
             (id.clone(), open.clone(), leaving.clone()),
             self.events.clone(),
             gate,
+            revision.ended(),
         );
         // A page the browser closed leaves the registry when it goes, not
         // at the next list (#682). Weak: the tab must not keep its context.

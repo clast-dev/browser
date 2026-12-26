@@ -685,9 +685,14 @@ impl Revision {
     /// Whether the session ended: its page is gone, or another inspector took
     /// it over.
     pub fn detached(&self) -> bool {
-        lock(&self.revisions)
-            .get(&self.session)
-            .is_some_and(|page| page.detached)
+        self.ended()()
+    }
+
+    /// [`Revision::detached`], for one that outlives this. The reader notes it
+    /// whatever the broadcast loses.
+    pub fn ended(&self) -> impl Fn() -> bool + Send + 'static {
+        let (revisions, session) = (self.revisions.clone(), self.session.clone());
+        move || (lock(&revisions).get(&session)).is_some_and(|page| page.detached)
     }
 
     /// Has the page take what waits in an unloaded tab, in place of its own.

@@ -29,6 +29,12 @@ async fn serve(answer: watch::Receiver<bool>) -> String {
                 let body = if request[..read].starts_with(b"GET /late?") {
                     let _ = answer.wait_for(|answers| *answers).await;
                     "<title>late</title><input type=password value=hunter2>"
+                } else if request[..read].starts_with(b"GET /closes ") {
+                    "<script>setTimeout(() => window.close(), 300)</script>"
+                } else if request[..read].starts_with(b"GET /opens ") {
+                    "<body style='position:fixed;inset:0' onclick=\"window.open('/closes');
+                        setTimeout(() => {
+                            for (let i = 0; i < 5000; i++) console.log(i) }, 1000)\">"
                 } else if request[..read].starts_with(b"GET /noisy ") {
                     // More messages than the events on their way may be.
                     "<a href=/ onclick='this.href=`/late?`; setTimeout(() => {
@@ -233,4 +239,26 @@ async fn a_noisy_page_keeps_no_new_tab_waiting() {
         let tab = context.open_tab(Some(&origin)).await.unwrap();
         context.snapshot(&tab).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_tab_that_closes_itself_beside_a_noisy_page_goes() {
+    let (_chromium, context, _answer, origin) = start(DEADLINE * 5).await;
+    let opens = format!("{origin}/opens");
+    let opener = context.open_tab(Some(&opens)).await.unwrap();
+    let mut events = context.events().unwrap();
+    let closes = open(&context, &opener, &mut events).await;
+    let there = format!("{origin}/closes");
+    while context.tab_info(&closes).await.unwrap().url != there {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Nobody here hears the close before the messages push it out.
+    std::thread::sleep(Duration::from_secs(2));
+    let gone = async {
+        while context.tab_ids().await.contains(&closes) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let gone = tokio::time::timeout(Duration::from_secs(5), gone);
+    gone.await.expect("the closed tab is no tab any more");
 }
