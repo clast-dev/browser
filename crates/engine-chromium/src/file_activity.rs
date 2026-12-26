@@ -357,6 +357,9 @@ impl Actor {
         if guids.is_empty() {
             return;
         }
+        // While there are any, another look follows, also after the last one.
+        let pause = LOOKS[LOOKS.len() - 1];
+        self.next_look.get_or_insert_with(|| Instant::now() + pause);
         // Chromium reports a download before it writes the file, so the reply
         // comes after the events of all that are to be reported.
         let cdp = self.cdp.clone();
@@ -374,15 +377,13 @@ impl Actor {
                 continue;
             }
             if staging.in_progress(guid) {
-                // Chromium removes the file, unless the download completes
-                // first.
                 self.cancel(guid);
+                // Chromium tries this only once. The next look finds what it
+                // puts at the final name meanwhile.
+                staging.discard_part(guid);
             } else {
                 staging.discard(guid);
             }
-            // So another look has to follow, also after the last one.
-            let pause = LOOKS[LOOKS.len() - 1];
-            self.next_look.get_or_insert_with(|| Instant::now() + pause);
         }
     }
 
@@ -1342,17 +1343,15 @@ mod tests {
         }
         actor.looks = LOOKS.len();
         actor.look();
-        assert_eq!(actor.next_look, None);
+        // Also after the last pause, as the reply or a removal can fail.
+        assert!(actor.next_look.is_some());
         assert_eq!(actor.work.len(), 1);
         let running = watch::channel(Progress::Running).0;
         actor.downloads.insert(asked.clone(), running);
         while sent.try_recv().is_ok() {}
         actor.stop_unreported(&[complete.clone(), part.clone(), asked.clone()]);
-        assert!(actor.next_look.is_some());
 
-        assert!(!staging.path().join(complete).exists());
-        assert!(staging.path().join(asked).exists());
-        assert!(staging.in_progress(&part));
+        assert_eq!(staging.guids(), [asked]);
         let cancels: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok())
             .map(|sent| String::from_utf8_lossy(&sent).into_owned())
             .collect();

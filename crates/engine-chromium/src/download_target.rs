@@ -55,6 +55,11 @@ impl Staging {
         let _ = fs::remove_file(self.path().join(guid));
     }
 
+    /// Chromium can still put a file at the final name after this.
+    pub(super) fn discard_part(&self, guid: &str) {
+        let _ = fs::remove_file(self.path().join(format!("{guid}.crdownload")));
+    }
+
     /// The downloads that have a file here.
     pub(super) fn guids(&self) -> Vec<String> {
         let files = fs::read_dir(self.path()).into_iter().flatten().flatten();
