@@ -1575,6 +1575,8 @@ impl Session {
                 let missing: HashSet<_> = result.missing.into_iter().collect();
                 // The sync to come says it, if it is still so.
                 if self.markers.dirty && !missing.is_empty() {
+                    // Others may be drawn, for a later sync to clear.
+                    notes.missing.entry(tab.0).or_default();
                     return false;
                 }
                 if notes.missing.get(&tab.0) != Some(&missing) {
