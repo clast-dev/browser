@@ -220,6 +220,10 @@ async fn stream_page(
             // state that the window has yet to hear.
             Err(_) => {}
         }
+        // One wait for all the events below: those of other tabs must not
+        // put it off.
+        let reread = tokio::time::sleep(REREAD);
+        tokio::pin!(reread);
         loop {
             let event = tokio::select! {
                 event = events.recv() => event,
@@ -232,7 +236,7 @@ async fn stream_page(
                     }
                     break;
                 }
-                () = tokio::time::sleep(REREAD), if told != Some(loading) => break,
+                () = &mut reread, if told != Some(loading) => break,
             };
             match event {
                 Ok(event) if event.tab == *tab => match event.kind {
