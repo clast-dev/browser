@@ -55,7 +55,7 @@ async fn answer(
             entries = timeout(ANSWER_WITHIN, change(&endpoint, op, text.as_deref())) => entries,
         };
         let entries = match entries {
-            Ok(entries) => entries.map_err(|error| failure(&error, endpoint.state_dir.as_deref())),
+            Ok(entries) => entries.map_err(|error| failure(&error, &endpoint)),
             Err(_) => Err(NO_ANSWER.into()),
         };
         answers.send(entries).ok();
