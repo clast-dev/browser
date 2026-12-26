@@ -2,10 +2,10 @@
 //! that wait for the person first. Choosing one watches it.
 
 use std::io::ErrorKind;
-use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use clast_browser_os::local;
 use clast_browser_sdk::{Client, Endpoint, Error, SessionInfo, Stats, Tab};
 use gpui::{
     Context, Entity, FocusHandle, KeyDownEvent, Modifiers, SharedString, Subscription, SvgRenderer,
@@ -29,6 +29,7 @@ use crate::usage::sample_stats;
 use crate::watched_input::connection_message;
 
 const NOT_RUNNING: &str = "The browser service is not running. It starts when an agent needs it.";
+const OTHER_STATE_DIR: &str = "The files of this browser service are not where this window looks. Quit Clast Browser and start it again with CLAST_BROWSER_STATE_DIR set to the service's state directory.";
 pub(super) const NO_ANSWER: &str = "The browser service does not answer.";
 const LOST: &str = "The connection to the browser service was lost.";
 const RECONNECTED: &str = "The connection to the browser service was lost. Try again.";
@@ -37,15 +38,21 @@ const RECONNECTED: &str = "The connection to the browser service was lost. Try a
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// Why there is no list, for the person.
-pub(super) fn failure(error: &Error, state_dir: Option<&Path>) -> String {
-    // A service that never ran has written no owner token either.
-    let never_ran = state_dir.is_some_and(|dir| !dir.join("owner-token").exists());
+pub(super) fn failure(error: &Error, endpoint: &Endpoint) -> String {
+    let no_token = || {
+        let dir = endpoint.state_dir.as_ref();
+        dir.is_some_and(|dir| !dir.join("owner-token").exists())
+    };
     let stopped = matches!(error, Error::Io(error) if matches!(
         error.kind(),
         ErrorKind::ConnectionRefused | ErrorKind::NotFound
     ));
     match error {
-        _ if never_ran || stopped => NOT_RUNNING.into(),
+        // A service writes its token before it listens: look again after it
+        // answered, as it may just have started.
+        _ if no_token() && local::answers(&endpoint.socket) && no_token() => OTHER_STATE_DIR.into(),
+        // A service that never ran has written no owner token either.
+        _ if stopped || no_token() => NOT_RUNNING.into(),
         // The next poll says more.
         _ if lost(error) => LOST.into(),
         _ => connection_message(error).map_or_else(|| error.to_string(), str::to_owned),
@@ -120,7 +127,7 @@ async fn serve_sessions(
             Ok(Ok(sessions)) => Ok(sessions),
             Ok(Err(error)) => {
                 client = None;
-                Err(failure(&error, endpoint.state_dir.as_deref()))
+                Err(failure(&error, &endpoint))
             }
             Err(_) => {
                 client = None;
@@ -385,26 +392,50 @@ impl Render for HomeWindow {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use gpui::{Keystroke, TestAppContext, VisualTestContext};
     use gpui_component::Root;
 
     use super::super::shown;
     use super::*;
 
+    fn endpoint(state: &Path) -> Endpoint {
+        Endpoint {
+            socket: state.join("none"),
+            state_dir: Some(state.to_owned()),
+            token: None,
+            host_token: None,
+        }
+    }
+
     #[test]
     fn a_service_that_does_not_run_is_told_apart_from_one_that_fails() {
         let dir = tempfile::tempdir().unwrap();
+        let endpoint = endpoint(dir.path());
         let missing = Error::Protocol("no owner token".into());
-        assert_eq!(failure(&missing, Some(dir.path())), NOT_RUNNING);
+        assert_eq!(failure(&missing, &endpoint), NOT_RUNNING);
         std::fs::write(dir.path().join("owner-token"), "t").unwrap();
-        assert_eq!(failure(&missing, Some(dir.path())), missing.to_string());
+        assert_eq!(failure(&missing, &endpoint), missing.to_string());
         let refused = Error::Io(ErrorKind::ConnectionRefused.into());
-        assert_eq!(failure(&refused, Some(dir.path())), NOT_RUNNING);
+        assert_eq!(failure(&refused, &endpoint), NOT_RUNNING);
         let broken = Error::Io(ErrorKind::BrokenPipe.into());
-        assert_eq!(failure(&broken, Some(dir.path())), LOST);
+        assert_eq!(failure(&broken, &endpoint), LOST);
         let taken = std::io::Error::new(ErrorKind::PermissionDenied, "another account listens");
-        let told = failure(&Error::Io(taken), Some(dir.path()));
+        let told = failure(&Error::Io(taken), &endpoint);
         assert!(told.contains("another account listens"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn a_service_with_another_state_directory_is_told_apart_from_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = endpoint(dir.path());
+        let missing = endpoint.list_sessions().await.unwrap_err();
+        assert_eq!(failure(&missing, &endpoint), NOT_RUNNING);
+        let service = local::listen(&endpoint.socket).unwrap();
+        assert_eq!(failure(&missing, &endpoint), OTHER_STATE_DIR);
+        drop(service);
+        assert_eq!(failure(&missing, &endpoint), NOT_RUNNING);
     }
 
     #[gpui::test]
@@ -415,12 +446,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let endpoint = Endpoint {
-            socket: state.path().join("none"),
-            state_dir: Some(state.path().to_owned()),
-            token: None,
-            host_token: None,
-        };
+        let endpoint = endpoint(state.path());
         let svg = cx.update(|cx| cx.svg_renderer());
         let mut home = None;
         let window = cx.add_window(|window, cx| {
