@@ -546,7 +546,7 @@ impl Endpoint {
     }
 }
 
-async fn owner_token(state_dir: &Path) -> Result<String> {
+pub(crate) async fn owner_token(state_dir: &Path) -> Result<String> {
     let path = state_dir.join("owner-token");
     tokio::fs::read_to_string(&path)
         .await
@@ -560,7 +560,7 @@ async fn owner_token(state_dir: &Path) -> Result<String> {
         })
 }
 
-fn no_state_dir() -> Error {
+pub(crate) fn no_state_dir() -> Error {
     Error::Protocol(
         "set CLAST_BROWSER_STATE_DIR, or CLAST_BROWSER_SOCKET and CLAST_BROWSER_TOKEN".into(),
     )

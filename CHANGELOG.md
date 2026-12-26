@@ -26,6 +26,9 @@ this repository existed; its full history is in `git log`.
   first connection. Idle tabs freeze after 60 s and stop using CPU, idle tabs
   unload, a tab that got input is spared, and engines sleep when no tab is
   loaded.
+- `clast-browser bridge` carries one connection to the service over standard
+  input and output, so that a client on another machine can reach it through
+  `ssh` without an open port or a copied token.
 - Settings live in `settings.toml` (`clast-browser config`).
 - `--max-sessions` and `--max-memory` limit how many agent sessions run and
   the memory in use before no more start. A request past a limit fails at once

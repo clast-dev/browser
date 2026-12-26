@@ -170,6 +170,37 @@ async fn a_cli_call_starts_its_own_binary_as_the_service() {
     exits_unused(state).await;
 }
 
+/// The first thing a person elsewhere does may be the first use of the day.
+#[tokio::test]
+async fn a_bridge_starts_the_service_and_speaks_as_its_owner() {
+    let daemon = build::build_daemon();
+    let dir = state_dir();
+    let state = dir.path();
+    let mut child = cli(state, &daemon, &["bridge"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input
+        .write_all(b"{\"type\":\"hello\",\"protocol\":3,\"token\":\"\"}\n")
+        .await
+        .unwrap();
+    let mut said = String::new();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    tokio::time::timeout(Duration::from_secs(30), output.read_line(&mut said))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(said.contains("\"owner\""), "{said}{}", log(state));
+    assert_eq!(starts(state, ""), 1, "{}", log(state));
+    drop(input);
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
+    assert!(status.unwrap().unwrap().success());
+    exits_unused(state).await;
+}
+
 #[tokio::test]
 async fn simultaneous_starts_give_one_service() {
     let daemon = build::build_daemon();

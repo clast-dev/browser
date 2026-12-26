@@ -136,6 +136,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Wait for a session | Start the service with `--max-sessions 1` and make a workspace with `clast-browser workspace --unattended`. Ask for two more with `CLAST_BROWSER_SESSION_WAIT=5m` | Both wait and `sessions waiting` lists them in order with the reason. Ending the first session starts the first request, and ending that one the second. A request without the variable fails at once with `over_budget`. Ctrl-C and a cancelled MCP call leave the line. | `crates/service/tests/integration/admission.rs`, `crates/cli/tests/integration/session_limits.rs` | While requests wait, open a page and take a snapshot in the running session. Then start the service with a `--max-memory` between the totals `stats` reports without and with a loaded page: a second session is refused while the page is loaded and starts once that session has ended. | `crates/service/src/admission.rs`, `crates/service/src/daemon.rs`, `crates/sdk/src/endpoint.rs`, `crates/cli/src/main.rs` |
 
+## From another machine
+
+| Journey | Start | Success signal | Test | Service check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Help an agent on a server | Open a page as an agent on the server. From another machine, run `ssh -T user@server clast-browser bridge --silence-limit 30` for each connection, and send a `hello` with an empty token | The person lists the session, sees the tab live and clicks in it, and the agent gets `under_human_control`. Closing the connection, or a network that goes silent for the limit, gives the agent its tab back. The owner token is never printed. | `crates/cli/tests/integration/bridge.rs` | Do it over real SSH between two machines, and cut the network without closing the connection. | `crates/sdk/src/bridge.rs`, `crates/cli/src/main.rs` |
+
 ## Crashed page
 
 | Journey | Start | Success signal | Test | Service check | Paths |
