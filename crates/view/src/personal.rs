@@ -748,10 +748,15 @@ mod tests {
                 let context = browser.context_for(&other).unwrap().clone();
                 context.navigate(&other, &origin).await.unwrap();
                 browser.close(&other).await.unwrap();
-                browser.close(silent).await.unwrap();
             };
             let others = tokio::time::timeout(Duration::from_secs(5), others);
             others.await.expect("the silent tab holds nothing up");
+
+            context.stop(silent).await.unwrap();
+            // What Chromium held back comes with the stop.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!context.loading().borrow().contains(silent));
+            browser.close(silent).await.unwrap();
         }
         browser.shutdown().await;
     }

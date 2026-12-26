@@ -147,6 +147,15 @@ impl Page {
                     TabEventKind::Load(LoadState::Loading),
                 ]
             }
+            // Once a first page fails, Chromium tells of the blank page it
+            // had begun with, whose end it never tells (#801).
+            "Page.lifecycleEvent"
+                if in_main
+                    && str_at(p, "/name") == Some("DOMContentLoaded")
+                    && self.loading.is_none() =>
+            {
+                Vec::new()
+            }
             "Page.lifecycleEvent" if in_main && str_at(p, "/name") == Some("load") => {
                 self.loading = None;
                 vec![TabEventKind::Load(LoadState::Complete)]
@@ -257,6 +266,28 @@ mod tests {
         assert_eq!(page.on("Page.lifecycleEvent", &sub), vec![]);
         let child = json!({"frame": {"id": "F", "parentId": "T", "url": "http://b/"}});
         assert_eq!(page.on("Page.frameNavigated", &child), vec![]);
+    }
+
+    /// #801: a tab whose first page was stopped does not load.
+    #[test]
+    fn the_blank_page_under_a_stopped_first_one_loads_nothing() {
+        let mut page = Page {
+            main: "T".into(),
+            pending: None,
+            loading: None,
+        };
+        let started =
+            json!({"frameId": "T", "url": "http://a/", "navigationType": "differentDocument"});
+        assert_eq!(page.on("Page.frameStartedNavigating", &started).len(), 1);
+        let stopped = json!({"frameId": "T"});
+        assert_eq!(
+            page.on("Page.frameStoppedLoading", &stopped),
+            vec![TabEventKind::NavigationFailed {
+                url: "http://a/".into()
+            }]
+        );
+        let blank = json!({"frameId": "T", "name": "DOMContentLoaded"});
+        assert_eq!(page.on("Page.lifecycleEvent", &blank), vec![]);
     }
 
     /// A back-forward-cache restore is complete at its commit, and the stop
