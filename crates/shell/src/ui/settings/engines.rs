@@ -22,14 +22,14 @@ struct Form {
 }
 
 impl EnginesUi {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
         let mut subscriptions = Vec::new();
         let mut input = |placeholder: &'static str| {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             subscriptions.push(
-                cx.subscribe_in(&input, window, |shell, _, event, window, cx| {
+                cx.subscribe_in(&input, window, |view, _, event, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
-                        shell.save_engine(window, cx);
+                        view.save_engine(window, cx);
                     }
                 }),
             );
@@ -128,33 +128,27 @@ fn heading(title: &'static str, hint: &'static str) -> gpui::Div {
         )
 }
 
-impl Shell {
+impl SettingsView {
     fn edit_engines(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         write: impl FnOnce(&Path) -> Result<(), String>,
     ) -> bool {
-        self.edit_settings(ENGINES, window, cx, write);
-        self.settings
-            .as_ref()
-            .is_some_and(|ui| !ui.errors.contains_key(ENGINES))
+        self.edit(ENGINES, window, cx, write)
     }
 
     /// Opens the form for a new engine, or for the one given.
-    pub(in crate::macos) fn open_engine_form(
+    fn open_engine_form(
         &mut self,
         engine: Option<Fields>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ui) = &mut self.settings else {
-            return;
-        };
-        ui.errors.remove(ENGINES);
+        self.errors.remove(ENGINES);
         let own = engine.as_ref().map(|engine| engine.url.clone());
         let fields = engine.unwrap_or_default();
-        let engines = &mut ui.engines;
+        let engines = &mut self.engines;
         engines.form = Some(Form { own });
         for (input, text) in [
             (&engines.name, &fields.name),
@@ -169,24 +163,19 @@ impl Shell {
     }
 
     fn save_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ui) = &self.settings else {
+        let Some(form) = &self.engines.form else {
             return;
         };
-        let Some(form) = &ui.engines.form else {
-            return;
-        };
-        let (own, fields) = (form.own.clone(), ui.engines.fields(cx));
-        if self.edit_engines(window, cx, |dir| model::save(dir, own.as_deref(), &fields))
-            && let Some(ui) = &mut self.settings
-        {
-            ui.engines.form = None;
+        let (own, fields) = (form.own.clone(), self.engines.fields(cx));
+        if self.edit_engines(window, cx, |dir| model::save(dir, own.as_deref(), &fields)) {
+            self.engines.form = None;
             self.focus.focus(window, cx);
         }
     }
 
     /// The name of the default, or its template when it is in no list.
-    pub(super) fn default_engine_label(ui: &SettingsUi, value: &str) -> String {
-        let listed = ui.engines.list.iter().flatten();
+    pub(super) fn default_engine_label(&self, value: &str) -> String {
+        let listed = self.engines.list.iter().flatten();
         listed
             .filter(|engine| engine.active())
             .find(|engine| engine.fields.url == value)
@@ -196,14 +185,12 @@ impl Shell {
             )
     }
 
-    pub(super) fn engines_card(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
-        let engines = match &ui.engines.list {
+    pub(super) fn engines_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let engines = match &self.engines.list {
             Ok(engines) => engines,
             Err(error) => return problem(error.clone()),
         };
-        let default = ui
-            .row(Key::SearchEngine)
-            .map_or("", |row| row.value.as_str());
+        let default = self.value(Key::SearchEngine).unwrap_or_default();
         let default_button = |value: &str, name: &str, cx: &mut Context<Self>| {
             let chosen = value == default;
             let value = value.to_owned();
@@ -214,8 +201,8 @@ impl Shell {
             )
             .selected(chosen)
             .disabled(chosen)
-            .on_click(cx.listener(move |shell, _, window, cx| {
-                shell.edit_engines(window, cx, |dir| model::set_default(dir, &value));
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.edit_engines(window, cx, |dir| model::set_default(dir, &value));
             }))
         };
         let presets: Vec<_> = service::SEARCH_ENGINES
@@ -236,8 +223,8 @@ impl Shell {
                     .child(
                         small_button(&fields.url, "Edit", &fields.name).on_click(cx.listener({
                             let fields = fields.clone();
-                            move |shell, _, window, cx| {
-                                shell.open_engine_form(Some(fields.clone()), window, cx);
+                            move |view, _, window, cx| {
+                                view.open_engine_form(Some(fields.clone()), window, cx);
                             }
                         })),
                     )
@@ -262,8 +249,8 @@ impl Shell {
                             let fields = fields.clone();
                             // Saving the form, which asks for a keyword,
                             // enables it.
-                            move |shell, _, window, cx| {
-                                shell.open_engine_form(Some(fields.clone()), window, cx);
+                            move |view, _, window, cx| {
+                                view.open_engine_form(Some(fields.clone()), window, cx);
                             }
                         })),
                     )
@@ -271,7 +258,7 @@ impl Shell {
                 engine_row(fields.name, Vec::new(), &fields.url, buttons)
             })
             .collect();
-        let error = ui.errors.get(ENGINES).map(|error| {
+        let error = self.errors.get(ENGINES).map(|error| {
             div()
                 .px(theme::ui(14.))
                 .py(theme::ui(8.))
@@ -293,17 +280,17 @@ impl Shell {
                 Button::new("add-engine")
                     .small()
                     .label("Add engine")
-                    .on_click(cx.listener(|shell, _, window, cx| {
-                        shell.open_engine_form(None, window, cx);
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_engine_form(None, window, cx);
                     })),
             );
         card()
-            .child(ui.mark_row(Target::Engines, header))
+            .child(self.mark_row(Target::Engines, header))
             .children(
-                ui.engines
+                self.engines
                     .form
                     .as_ref()
-                    .map(|form| Self::engine_form(&ui.engines, form, cx)),
+                    .map(|form| Self::engine_form(&self.engines, form, cx)),
             )
             .children(error)
             .children(presets)
@@ -329,15 +316,14 @@ impl Shell {
     fn remove_engine_button(fields: &Fields, cx: &mut Context<Self>) -> Button {
         let url = fields.url.clone();
         small_button(&url.clone(), "Remove", &fields.name).on_click(cx.listener(
-            move |shell, _, window, cx| {
-                let now = crate::macos::sessions::unix_ms();
-                let removed = shell.edit_engines(window, cx, |dir| model::remove(dir, &url, now));
+            move |view, _, window, cx| {
+                let now = crate::sessions::unix_ms();
+                let removed = view.edit_engines(window, cx, |dir| model::remove(dir, &url, now));
                 if removed
-                    && let Some(ui) = &mut shell.settings
-                    && let Some(form) = &ui.engines.form
+                    && let Some(form) = &view.engines.form
                     && form.own.as_ref() == Some(&url)
                 {
-                    ui.engines.form = None;
+                    view.engines.form = None;
                 }
             },
         ))
@@ -380,8 +366,8 @@ impl Shell {
                             .primary()
                             .small()
                             .label(if form.own.is_some() { "Save" } else { "Add" })
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.save_engine(window, cx);
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.save_engine(window, cx);
                             })),
                     )
                     .child(
@@ -389,12 +375,10 @@ impl Shell {
                             .ghost()
                             .small()
                             .label("Cancel")
-                            .on_click(cx.listener(|shell, _, _, cx| {
-                                if let Some(ui) = &mut shell.settings {
-                                    ui.engines.form = None;
-                                    ui.errors.remove(ENGINES);
-                                    cx.notify();
-                                }
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.engines.form = None;
+                                view.errors.remove(ENGINES);
+                                cx.notify();
                             })),
                     ),
             )
@@ -404,20 +388,14 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
-    use tokio::sync::mpsc;
 
+    use super::super::tests::{OFFER, open};
     use super::*;
 
     #[gpui::test]
     fn the_form_adds_edits_and_refuses_engines(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
         let dir = tempfile::tempdir().unwrap();
-        let (actions, _commands) = mpsc::channel(16);
-        let preferences = dir.path().to_owned();
-        let window = cx.add_window(|window, cx| {
-            let (_, updates) = mpsc::channel(1);
-            Shell::new(window, cx, actions, updates, Some(preferences))
-        });
+        let (view, cx) = open(OFFER, dir.path(), cx);
         let url = "https://wiki.example/?q=%s";
         let wiki = |keyword: &str| Fields {
             name: "Wiki".into(),
@@ -425,36 +403,29 @@ mod tests {
             keyword: keyword.into(),
             suggest: String::new(),
         };
-        window
-            .update(cx, |shell, window, cx| {
-                shell.show_settings(window, cx);
-                let mut fill = |shell: &mut Shell, own: Option<Fields>, fields: Fields| {
-                    shell.open_engine_form(own, window, cx);
-                    let ui = &shell.settings.as_ref().unwrap().engines;
-                    show(&ui.name, &fields.name, window, cx);
-                    show(&ui.keyword, &fields.keyword, window, cx);
-                    show(&ui.url, &fields.url, window, cx);
-                    shell.save_engine(window, cx);
-                    let ui = shell.settings.as_ref().unwrap();
-                    (ui.engines.form.is_some(), ui.errors.get(ENGINES).cloned())
-                };
-                let mut bad = wiki("w");
-                bad.url = "https://wiki.example/".into();
-                let (open, error) = fill(shell, None, bad);
-                assert!(open && error.unwrap().contains("%s"));
-                assert_eq!(fill(shell, None, wiki("w")), (false, None));
-                assert_eq!(fill(shell, Some(wiki("w")), wiki("wiki")), (false, None));
-                let ui = shell.settings.as_ref().unwrap();
-                let list = ui.engines.list.as_ref().unwrap();
-                assert_eq!(list.len(), 1);
-                assert_eq!(list[0].fields, wiki("wiki"));
+        view.update_in(cx, |view, window, cx| {
+            let mut fill = |view: &mut SettingsView, own: Option<Fields>, fields: Fields| {
+                view.open_engine_form(own, window, cx);
+                show(&view.engines.name, &fields.name, window, cx);
+                show(&view.engines.keyword, &fields.keyword, window, cx);
+                show(&view.engines.url, &fields.url, window, cx);
+                view.save_engine(window, cx);
+                (view.engines.form.is_some(), view.error(ENGINES).cloned())
+            };
+            let mut bad = wiki("w");
+            bad.url = "https://wiki.example/".into();
+            let (open, error) = fill(view, None, bad);
+            assert!(open && error.unwrap().contains("%s"));
+            assert_eq!(fill(view, None, wiki("w")), (false, None));
+            assert_eq!(fill(view, Some(wiki("w")), wiki("wiki")), (false, None));
+            let list = view.engines.list.as_ref().unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].fields, wiki("wiki"));
 
-                assert_eq!(Shell::default_engine_label(ui, "google"), "Google");
-                assert_eq!(Shell::default_engine_label(ui, url), "Wiki");
-                assert!(shell.edit_engines(window, cx, |dir| model::set_default(dir, url)));
-                let ui = shell.settings.as_ref().unwrap();
-                assert_eq!(ui.row(Key::SearchEngine).unwrap().value, url);
-            })
-            .unwrap();
+            assert_eq!(view.default_engine_label("google"), "Google");
+            assert_eq!(view.default_engine_label(url), "Wiki");
+            assert!(view.edit_engines(window, cx, |dir| model::set_default(dir, url)));
+            assert_eq!(view.value(Key::SearchEngine), Some(url));
+        });
     }
 }

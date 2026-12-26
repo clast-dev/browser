@@ -289,6 +289,16 @@ pub fn key_hint(key: Key) -> &'static str {
     }
 }
 
+/// How the engine rows name a value of theirs.
+pub(crate) fn engine_label(value: &str) -> &'static str {
+    match value {
+        "webkit" => "WebKit",
+        "chromium" => "Chromium",
+        "firefox" => "Firefox",
+        _ => "Automatic",
+    }
+}
+
 /// The values a switch writes, on then off; `None` for a text field.
 pub fn switch_values(key: Key) -> Option<(&'static str, &'static str)> {
     match key {

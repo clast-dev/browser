@@ -731,7 +731,7 @@ async fn check(
     key(window, "\u{f701}", 125, Mods::empty());
     enter(window);
     wait_for(cx, "the watched-tab frame rate to be marked", |cx| {
-        (cx.read_entity(&env.shell, |shell, _| shell.marked_setting())
+        (cx.read_entity(&env.shell, |shell, cx| shell.marked_setting(cx))
             == Some((Section::Agents, Target::Key(Key::WatchFps))))
         .then_some(())
     })
@@ -742,7 +742,7 @@ async fn check(
     capture(cx, window, "settings-search-field").await;
     enter(window);
     wait_for(cx, "the Settings search to jump to Tint", |cx| {
-        (cx.read_entity(&env.shell, |shell, _| shell.marked_setting())
+        (cx.read_entity(&env.shell, |shell, cx| shell.marked_setting(cx))
             == Some((Section::AgentCursor, Target::Tint)))
         .then_some(())
     })
@@ -754,7 +754,7 @@ async fn check(
         cx,
         "the prefix list to be marked in Settings → Search",
         |cx| {
-            (cx.read_entity(&env.shell, |shell, _| shell.marked_setting())
+            (cx.read_entity(&env.shell, |shell, cx| shell.marked_setting(cx))
                 == Some((Section::Search, Target::Prefixes)))
             .then_some(())
         },
@@ -817,7 +817,7 @@ async fn check(
         cx,
         "unselected Return to open the best settings match",
         |cx| {
-            (cx.read_entity(&env.shell, |shell, _| shell.marked_setting())
+            (cx.read_entity(&env.shell, |shell, cx| shell.marked_setting(cx))
                 == Some((Section::Agents, Target::Key(Key::CursorRefActions))))
             .then_some(())
         },
@@ -839,7 +839,7 @@ async fn check(
     env.type_settings(cx, "search engines");
     enter(window);
     wait_for(cx, "the engine list to be marked", |cx| {
-        (cx.read_entity(&env.shell, |shell, _| shell.marked_setting())
+        (cx.read_entity(&env.shell, |shell, cx| shell.marked_setting(cx))
             == Some((Section::Search, Target::Engines)))
         .then_some(())
     })

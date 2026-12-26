@@ -186,7 +186,7 @@ impl Shell {
             .when(self.settings_open(), |sidebar| {
                 sidebar
                     .child(section_header("SETTINGS", collapsed))
-                    .child(self.settings_nav(cx))
+                    .children(self.settings_nav(cx))
             })
             .when(!self.settings_open(), |sidebar| self.tab_list(sidebar, cx))
             .when(!collapsed && !self.settings_open(), |sidebar| {

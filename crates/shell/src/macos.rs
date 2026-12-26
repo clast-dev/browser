@@ -102,6 +102,7 @@ use crate::search_engines::Engines;
 use crate::ui::{
     self,
     pairing::{PairingAsk, PairingUpdate},
+    settings::Restart,
 };
 use crate::usage::Reading;
 use crate::watched_input::disconnect_message;
@@ -781,7 +782,6 @@ pub struct Shell {
     password_import: settings::ImportProgress,
     history: Option<HistoryUi>,
     site_import_fixture: Option<site_import::Source>,
-    settings_scroll: ScrollHandle,
     page: PageSlot,
     notes: NotesUi,
     viewer: Option<viewer::Viewer>,
@@ -1009,7 +1009,6 @@ impl Shell {
             password_import: settings::ImportProgress::default(),
             history: None,
             site_import_fixture: None,
-            settings_scroll: ScrollHandle::new(),
             page,
             notes: NotesUi::default(),
             viewer: None,
@@ -1364,9 +1363,7 @@ impl Shell {
         self.drop_share_notice(None);
         if error.is_some() {
             self.restarting = false;
-            if let Some(ui) = &mut self.settings {
-                ui.restart = settings::Restart::Idle;
-            }
+            self.show_restart(Restart::Idle, cx);
         }
         self.connected = false;
         self.sessions.waking = None;
@@ -1909,7 +1906,7 @@ impl Shell {
                 return;
             }
             Update::RestartRefused(message) => {
-                self.restart_refused(message);
+                self.restart_refused(message, cx);
                 cx.notify();
                 return;
             }
@@ -4299,10 +4296,8 @@ mod tests {
                 shell.restart_browser(cx);
                 assert!(matches!(commands.try_recv(), Ok(Command::Restart)));
                 assert!(commands.try_recv().is_err(), "one restart at a time");
-                assert_eq!(
-                    shell.settings.as_ref().unwrap().restart,
-                    settings::Restart::Running
-                );
+                let view = shell.settings.as_ref().unwrap().view.clone();
+                assert_eq!(view.read(cx).restart, Restart::Running);
                 // A tab action now could reach the restarted service, whose
                 // tab ids name other tabs.
                 assert!(!shell.send(Action::Tab(TabCommand::Open(None)), cx));
@@ -4310,10 +4305,7 @@ mod tests {
 
                 let refusal = "sessions keep the service running: w2".to_owned();
                 shell.update(Update::RestartRefused(refusal.clone()), window, cx);
-                assert_eq!(
-                    shell.settings.as_ref().unwrap().restart,
-                    settings::Restart::Refused(refusal)
-                );
+                assert_eq!(view.read(cx).restart, Restart::Refused(refusal));
                 assert!(shell.connected, "a refusal keeps the connection");
                 assert!(
                     shell.send(Action::Tab(TabCommand::Open(None)), cx),
@@ -4336,18 +4328,12 @@ mod tests {
                     !shell.page.is_inspectable(&inspected),
                     "t2 names another page after the restart"
                 );
-                assert_eq!(
-                    shell.settings.as_ref().unwrap().restart,
-                    settings::Restart::Running
-                );
+                assert_eq!(view.read(cx).restart, Restart::Running);
 
                 // A service that does not come back ends the restart with
                 // its error, so the button works again.
                 shell.update(Update::Disconnected("no service".into()), window, cx);
-                assert_eq!(
-                    shell.settings.as_ref().unwrap().restart,
-                    settings::Restart::Idle
-                );
+                assert_eq!(view.read(cx).restart, Restart::Idle);
                 assert_eq!(shell.error.as_deref(), Some("no service"));
             })
             .unwrap();
@@ -4447,7 +4433,7 @@ mod tests {
             window.set_rem_size(cx.theme().font_size);
             shell.update(cx, |shell, cx| {
                 assert!(shell.show_settings(window, cx));
-                shell.open_settings_section(crate::settings::Section::Appearance, window, cx);
+                shell.select_settings_section(crate::settings::Section::Appearance, cx);
             });
         });
         cx.run_until_parked();

@@ -846,7 +846,7 @@ mod tests {
                 assert!(shell.suggestion_key("down", window, cx));
                 shell.submit_address(window, cx);
                 assert_eq!(
-                    shell.marked_setting(),
+                    shell.marked_setting(cx),
                     Some((
                         settings::Section::Agents,
                         Target::Key(clast_browser_sdk::settings::Key::WatchFps),
@@ -988,9 +988,9 @@ mod tests {
         keys(cx, "tab enter");
         assert_eq!(chip(cx), None);
         window
-            .update(cx, |shell, _, _| {
+            .update(cx, |shell, _, cx| {
                 assert!(shell.settings_are_open());
-                assert_eq!(shell.marked_setting(), None);
+                assert_eq!(shell.marked_setting(cx), None);
             })
             .unwrap();
     }

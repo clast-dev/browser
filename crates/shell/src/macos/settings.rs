@@ -1,40 +1,39 @@
-//! The settings view: the sidebar lists its sections in place of the tabs,
-//! the page area shows one section's controls over `settings.toml` and
-//! `agent-cursor.json` (`crate::settings`).
+//! The settings in the Mac's window: the sidebar lists the shared view's
+//! sections in place of the tabs, and the page area shows the one on show.
+//! The sections only this window has are here: the agent cursor's
+//! `agent-cursor.json`, the coding agents, and what macOS keeps.
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use clast_browser_cursor::presets::Library;
 use clast_browser_cursor::{Knob, Settings as CursorSettings};
-use clast_browser_sdk::settings::{self as service, Key, Setting};
+use clast_browser_sdk::settings::Setting;
 use gpui::{
-    AnyElement, Context, Entity, ScrollAnchor, SharedString, Subscription, Task, Window, div,
-    prelude::*, px,
+    AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _,
+    Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState},
-    switch::Switch,
-    tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
 
 use super::login::{self, LoginItem};
 use super::sidebar_hint::{Place, hinted};
 use super::{Command, Shell, sidebar, theme};
-use crate::address_prefix::{self, Prefix};
 use crate::agents::{self, Action, Agent, Report, Status};
 use crate::login::AtLogin;
-use crate::settings::{self as model, CURSOR_GROUPS, Section, ServiceRow};
-use crate::settings_search::{self, Entry, Target};
+use crate::settings::{self as model, CURSOR_GROUPS, Section};
+use crate::settings_search::{Entry, Target};
+use crate::ui::settings::{
+    CONTROL_WIDTH, Offer, Own, POLL, Restart, SettingsEvent, SettingsView, card, modified,
+    page_width, problem, setting_row, show, text_field,
+};
 use crate::{INTERFACE_SIZES, save_interface_size};
 
 mod agent_updates;
-mod engines;
 mod import;
 mod passwords;
 mod preview;
@@ -44,21 +43,13 @@ pub(super) use import::ImportProgress;
 pub(super) use preview::reduced as reduce_motion;
 pub(super) use updates::app_updates;
 
-/// How often an open view looks for hand edits to the files.
-const POLL: Duration = Duration::from_secs(1);
-const ROW_HEIGHT: f32 = 30.;
-const CONTROL_WIDTH: f32 = 180.;
 /// The least window height at which the cursor preview stays in view.
 const PINNED_PREVIEW: f32 = 600.;
 
+/// The shared view and the sections only this window has.
 pub(super) struct SettingsUi {
     state_dir: PathBuf,
-    pub(super) section: Section,
-    search: Entity<InputState>,
-    mark: Option<(Target, ScrollAnchor)>,
-    /// The running service's settings, once it answered.
-    running: Option<Vec<Setting>>,
-    rows: Result<Vec<ServiceRow>, String>,
+    pub(super) view: Entity<SettingsView>,
     cursor: Result<CursorSettings, String>,
     presets: Library,
     /// Set when the presets file was unreadable and was kept aside.
@@ -69,21 +60,10 @@ pub(super) struct SettingsUi {
     preset_name: Entity<InputState>,
     preview: Entity<preview::Preview>,
     advanced: bool,
-    inputs: HashMap<&'static str, Entity<InputState>>,
-    engines: engines::EnginesUi,
     sliders: Vec<(&'static Knob, Entity<SliderState>)>,
     tint: Entity<InputState>,
-    /// The last refused value's message, by key (`tabs.max_loaded`,
-    /// `glass.frost`).
-    errors: HashMap<String, String>,
-    /// Text fields the person typed in since their value was last saved.
-    /// Only these keep their text over the file's, and only these save on
-    /// blur, so a field that was merely focused never writes back a value
-    /// the file has since moved past.
-    typed: HashSet<String>,
-    /// The files' modification times when last read.
-    read: [Option<SystemTime>; 4],
-    pub(super) restart: Restart,
+    /// The cursor files' modification times when last read.
+    read: [Option<SystemTime>; 2],
     /// Start at login, as the system last reported it.
     login: LoginItem,
     agents: AgentApps,
@@ -104,77 +84,32 @@ struct AgentApps {
     error: Option<String>,
 }
 
-/// Where Restart browser stands.
-#[derive(Debug, Default, PartialEq)]
-pub(super) enum Restart {
-    #[default]
-    Idle,
-    /// Asked; the window connects again once the service is back.
-    Running,
-    /// The service refused, naming the sessions that keep it running.
-    Refused(String),
-}
-
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
 impl SettingsUi {
-    fn mark_row(&self, target: Target, row: impl IntoElement) -> AnyElement {
-        if let Some((_, anchor)) = self.mark.as_ref().filter(|(marked, _)| *marked == target) {
-            div()
-                .id("marked-setting")
-                .bg(theme::SURFACE_3)
-                .rounded(theme::RADIUS_SM)
-                .anchor_scroll(Some(anchor.clone()))
-                .child(row)
-                .into_any_element()
-        } else {
-            row.into_any_element()
-        }
+    fn mark_row(&self, target: Target, row: AnyElement, cx: &gpui::App) -> AnyElement {
+        self.view.read(cx).mark_row(target, row)
     }
 
-    fn stamps(&self) -> [Option<SystemTime>; 4] {
+    fn error(&self, id: &str, cx: &gpui::App) -> Option<String> {
+        self.view.read(cx).error(id).cloned()
+    }
+
+    fn stamps(&self) -> [Option<SystemTime>; 2] {
         [
-            modified(&service::path(&self.state_dir)),
             modified(&model::cursor_path(&self.state_dir)),
             modified(&model::presets_path(&self.state_dir)),
-            modified(&crate::search_engines::path(&self.state_dir)),
         ]
     }
 
-    fn row(&self, key: Key) -> Option<&ServiceRow> {
-        self.rows.as_ref().ok()?.iter().find(|row| row.key == key)
-    }
-
-    /// Reads both files again and shows their values in every control
-    /// without unsaved typing.
+    /// Reads the cursor's files again and shows their values in every
+    /// control without unsaved typing.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
         self.read = self.stamps();
-        self.rows = model::service_rows(&self.state_dir, self.running.as_deref());
         self.cursor = model::cursor_settings(&self.state_dir);
-        self.engines.list = crate::search_engines::load(&self.state_dir);
         let (presets, notice) = model::cursor_presets(&self.state_dir);
         self.presets = presets;
         self.preset_notice = notice.or(self.preset_notice.take());
-        let values: Vec<_> = Key::ALL
-            .iter()
-            .filter_map(|&key| {
-                let value = &self.row(key)?.value;
-                // The ports' field adds to the list shown under it.
-                let text = if key == Key::PortRange { "" } else { value };
-                Some((key.name(), text.to_owned()))
-            })
-            .collect();
-        for (name, value) in values {
-            if let Some(input) = self.inputs.get(name)
-                && !self.typed.contains(name)
-            {
-                show(input, &value, window, cx);
-            }
-        }
         let cursor = self.cursor.clone().unwrap_or_default();
-        if !self.typed.contains(TINT) {
+        if !self.view.read(cx).is_typed(TINT) {
             show(&self.tint, &cursor.colour.tint.to_string(), window, cx);
         }
         let mut changed = None;
@@ -205,52 +140,17 @@ const LOGIN: &str = "start-at-login";
 /// The Interface size buttons' id.
 const SIZE: &str = "interface-size";
 
-/// Sets a field's text; `set_value` emits no `Change`, so this does not
-/// count as typing.
-fn show(input: &Entity<InputState>, value: &str, window: &mut Window, cx: &mut Context<Shell>) {
-    input.update(cx, |input, cx| {
-        if input.value() != value {
-            input.set_value(value.to_owned(), window, cx);
-        }
-    });
-}
-
-/// Whether `event` on the field `id` saves it: Enter always, blur only
-/// after typing. Typing marks the field.
-fn saves(ui: &mut SettingsUi, id: &str, event: &InputEvent) -> bool {
-    match event {
-        InputEvent::Change => {
-            ui.typed.insert(id.to_owned());
-            false
-        }
-        InputEvent::PressEnter { .. } => true,
-        InputEvent::Blur => ui.typed.contains(id),
-        InputEvent::Focus => false,
-    }
-}
-
-/// Never narrower than at 100%, which the cursor's sample pages need.
-fn page_width() -> gpui::Pixels {
-    theme::ui(640.).max(px(640.))
-}
-
-fn section_icon(section: Section) -> IconName {
-    match section {
-        Section::Tabs => IconName::PanelsTopLeft,
-        Section::Appearance => IconName::ALargeSmall,
-        Section::Sessions => IconName::Users,
-        Section::Agents => IconName::Bot,
-        Section::Journal => IconName::ScrollText,
-        Section::NewTab => IconName::Network,
-        Section::Search => IconName::Search,
-        Section::Service => IconName::Server,
-        Section::AgentCursor => IconName::MousePointer2,
-        Section::Profile => IconName::User,
-        Section::Passwords => IconName::KeyRound,
-        Section::Import => IconName::Download,
-        Section::Updates => IconName::CircleArrowDown,
-    }
-}
+/// The settings the Mac app has: all of them.
+const OFFER: Offer = Offer {
+    sections: &Section::ALL,
+    without: &[],
+    engines: &["automatic", "webkit", "chromium"],
+    describe: |section| match section {
+        Section::Profile => model::profile_description(super::profile::available()),
+        _ => section.description(),
+    },
+    restarts: true,
+};
 
 fn knob_id(knob: &Knob) -> String {
     format!("{}.{}", knob.group, knob.name)
@@ -279,40 +179,21 @@ impl Shell {
         if !self.show_settings(window, cx) {
             return;
         }
-        self.open_settings_section(entry.section, window, cx);
-        let ui = self.settings.as_mut().unwrap();
-        if let Target::Knob(_, name) = entry.target
-            && !matches!(name, "size_px" | "glide_speed")
-        {
-            ui.advanced = true;
+        if let Some(ui) = &self.settings {
+            ui.view.update(cx, |view, cx| view.jump(entry, window, cx));
         }
-        let anchor = ScrollAnchor::for_handle(self.settings_scroll.clone());
-        if entry.target != Target::Section {
-            let anchor = anchor.clone();
-            // Give the new section a layout before the anchor reads its position.
-            window.on_next_frame(move |window, cx| {
-                anchor.scroll_to(window, cx);
-                window.on_next_frame(|window, _| window.refresh());
-            });
-        }
-        ui.mark = Some((entry.target, anchor));
-        self.focus.focus(window, cx);
-        cx.notify();
     }
 
     pub(super) fn clear_settings_mark(&mut self, cx: &mut Context<Self>) {
-        if let Some(ui) = &mut self.settings
-            && ui.mark.take().is_some()
-        {
-            cx.notify();
+        if let Some(ui) = &self.settings {
+            ui.view.update(cx, |view, cx| view.clear_mark(cx));
         }
     }
 
     /// The marked setting, for the native shell checks.
     #[doc(hidden)]
-    pub fn marked_setting(&self) -> Option<(Section, crate::settings_search::Target)> {
-        let ui = self.settings.as_ref()?;
-        Some((ui.section, ui.mark.as_ref()?.0))
+    pub fn marked_setting(&self, cx: &gpui::App) -> Option<(Section, Target)> {
+        self.settings.as_ref()?.view.read(cx).marked()
     }
 
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -329,7 +210,6 @@ impl Shell {
             return;
         };
         self.reset_address_edit(cx);
-        self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.settings = Some(self.settings_ui(state_dir, window, cx));
         // The service's own values show which file values wait for a restart.
         self.send(Command::Settings, cx);
@@ -394,35 +274,37 @@ impl Shell {
     /// Restart browser: stops the service, sparing only this window's own
     /// workspace, and connects again with the same tabs.
     pub(super) fn restart_browser(&mut self, cx: &mut Context<Self>) {
-        let Some(ui) = &mut self.settings else {
+        let Some(ui) = &self.settings else {
             return;
         };
-        if ui.restart == Restart::Running {
+        if ui.view.read(cx).restart == Restart::Running {
             return;
         }
         if self.send(Command::Restart, cx) {
             // Nothing else is sent until the window is ready again.
             self.restarting = true;
-            if let Some(ui) = &mut self.settings {
-                ui.restart = Restart::Running;
-            }
+            self.show_restart(Restart::Running, cx);
         }
         cx.notify();
     }
 
-    pub(super) fn restart_refused(&mut self, message: String) {
-        self.restarting = false;
-        if let Some(ui) = &mut self.settings {
-            ui.restart = Restart::Refused(message);
+    pub(super) fn show_restart(&mut self, restart: Restart, cx: &mut Context<Self>) {
+        if let Some(ui) = &self.settings {
+            ui.view.update(cx, |view, _| view.restart = restart);
         }
+    }
+
+    pub(super) fn restart_refused(&mut self, message: String, cx: &mut Context<Self>) {
+        self.restarting = false;
+        self.show_restart(Restart::Refused(message), cx);
     }
 
     /// After a connection is ready: an open view reads the new service's
     /// values, so settings that waited for the restart stop saying so.
     pub(super) fn reconnected(&mut self, cx: &mut Context<Self>) {
         self.restarting = false;
-        if let Some(ui) = &mut self.settings {
-            ui.restart = Restart::Idle;
+        if self.settings_open() {
+            self.show_restart(Restart::Idle, cx);
             self.send(Command::Settings, cx);
         }
     }
@@ -433,10 +315,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ui) = &mut self.settings {
-            ui.running = running;
-            ui.reload(window, cx);
-            cx.notify();
+        if let Some(ui) = &self.settings {
+            ui.view
+                .update(cx, |view, cx| view.show_running(running, window, cx));
         }
     }
 
@@ -446,69 +327,21 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SettingsUi {
-        let mut subscriptions = Vec::new();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
-        subscriptions.push(
-            cx.subscribe_in(
-                &search,
-                window,
-                |shell, input, event, window, cx| match event {
-                    InputEvent::Change => {
-                        shell
-                            .settings_scroll
-                            .set_offset(gpui::point(px(0.), px(0.)));
-                        cx.notify();
-                    }
-                    InputEvent::Focus => shell.clear_settings_mark(cx),
-                    InputEvent::PressEnter { .. } => {
-                        if let Some(hit) = settings_search::find(&input.read(cx).value()).first() {
-                            shell.jump_to_setting(hit.entry, window, cx);
-                        }
-                    }
-                    _ => {}
-                },
-            ),
-        );
-        let mut inputs = HashMap::new();
-        for key in Key::ALL.into_iter().filter(|&key| {
-            model::switch_values(key).is_none()
-                && !matches!(
-                    key,
-                    Key::PersonalEngine | Key::AgentEngine | Key::SearchEngine
-                )
-        }) {
-            let placeholder = if key == Key::PortRange {
-                "Add a port or range"
-            } else {
-                key.default_text()
-            };
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-            subscriptions.push(cx.subscribe_in(
-                &input,
-                window,
-                move |shell, input, event, window, cx| {
-                    let Some(ui) = &mut shell.settings else {
-                        return;
-                    };
-                    if saves(ui, key.name(), event) {
-                        let text = input.read(cx).value();
-                        if key == Key::PortRange {
-                            shell.add_ports(&text, window, cx);
-                        } else {
-                            shell.set_service(key, &text, window, cx);
-                        }
-                    }
-                },
-            ));
-            inputs.insert(key.name(), input);
-        }
+        let focus = self.focus.clone();
+        let view = cx.new(|cx| SettingsView::new(state_dir.clone(), OFFER, focus, window, cx));
+        let mut subscriptions = vec![
+            cx.observe(&view, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&view, window, |shell, _, event, window, cx| {
+                shell.settings_event(*event, window, cx);
+            }),
+        ];
         let tint = cx.new(|cx| InputState::new(window, cx).placeholder("#8ccaff"));
         subscriptions.push(
             cx.subscribe_in(&tint, window, |shell, input, event, window, cx| {
-                let Some(ui) = &mut shell.settings else {
+                let Some(ui) = &shell.settings else {
                     return;
                 };
-                if saves(ui, TINT, event) {
+                if ui.view.update(cx, |view, _| view.saves(TINT, event)) {
                     let text = input.read(cx).value();
                     shell.edit_settings(TINT, window, cx, |dir| model::set_tint(dir, &text));
                 } else if matches!(event, InputEvent::Change) {
@@ -567,15 +400,17 @@ impl Shell {
                         return false;
                     };
                     // System Settings can turn the login item off or on.
-                    if ui.section == Section::Service {
+                    let view = ui.view.read(cx);
+                    let (section, searching) = (view.section(), view.searching(cx));
+                    if section == Section::Service {
                         let login = login::status();
                         if login != ui.login {
                             ui.login = login;
                             cx.notify();
                         }
                     }
-                    if ui.section == Section::AgentCursor
-                        && ui.search.read(cx).value().trim().is_empty()
+                    if section == Section::AgentCursor
+                        && !searching
                         && ui.preview.update(cx, |preview, _| {
                             preview.refresh_motion() || (window.is_visible() && preview.stalled())
                         })
@@ -595,32 +430,21 @@ impl Shell {
                 }
             }
         });
-        let mut engines = engines::EnginesUi::new(window, cx);
-        subscriptions.append(&mut engines.subscriptions);
         let preview = cx.new(|cx| preview::Preview::new(window, cx));
         subscriptions.push(cx.observe(&preview, |_, _, cx| cx.notify()));
         let mut ui = SettingsUi {
+            view,
             preview,
             advanced: false,
             state_dir,
-            section: Section::default(),
-            search,
-            mark: None,
-            running: None,
-            rows: Ok(Vec::new()),
             cursor: Ok(CursorSettings::default()),
             presets: Library::default(),
             preset_notice: None,
             undo: None,
             preset_name,
-            inputs,
-            engines,
             sliders,
             tint,
-            errors: HashMap::new(),
-            typed: HashSet::new(),
-            read: [None; 4],
-            restart: Restart::Idle,
+            read: [None; 2],
             login: login::status(),
             agents: AgentApps::default(),
             import: None,
@@ -632,65 +456,63 @@ impl Shell {
         ui
     }
 
-    fn set_service(&mut self, key: Key, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let unchanged = self
-            .settings
-            .as_ref()
-            .and_then(|ui| ui.row(key))
-            .is_some_and(|row| row.value == text.trim());
-        if unchanged {
-            if let Some(ui) = &mut self.settings {
-                ui.errors.remove(key.name());
-                ui.typed.remove(key.name());
+    fn settings_event(
+        &mut self,
+        event: SettingsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SettingsEvent::Opened(section, target) => {
+                let Some(ui) = &mut self.settings else {
+                    return;
+                };
+                if let Some(Target::Knob(_, name)) = target
+                    && !matches!(name, "size_px" | "glide_speed")
+                {
+                    ui.advanced = true;
+                }
+                if section != Section::Passwords {
+                    // Shown passwords stay only while their section is open.
+                    ui.passwords = None;
+                }
+                match section {
+                    Section::Import => self.prepare_cookie_import(window, cx),
+                    Section::Passwords => self.prepare_passwords(),
+                    Section::Agents => self.agent_apps(None, cx),
+                    _ => {}
+                }
                 cx.notify();
             }
-            return;
-        }
-        self.edit_settings(key.name(), window, cx, |dir| {
-            model::set_service(dir, key, text)
-        });
-    }
-
-    /// Adds what the ports' field holds to the list. An emptied field only
-    /// takes its refusal back.
-    fn add_ports(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit_settings(Key::PortRange.name(), window, cx, |dir| {
-            if text.trim().is_empty() {
-                return Ok(());
+            SettingsEvent::Saved => {
+                self.send(Command::Settings, cx);
             }
-            model::add_ports(dir, text)
-        });
+            SettingsEvent::Restart => self.restart_browser(cx),
+        }
     }
 
-    /// Runs one write and shows its result: the file's new values, or the
-    /// refusal next to the control.
+    /// Runs one write and shows its result: the files' new values, or the
+    /// refusal next to the control. Returns whether it was written.
     fn edit_settings(
         &mut self,
         id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
         write: impl FnOnce(&Path) -> Result<(), String>,
-    ) {
+    ) -> bool {
         let Some(ui) = &mut self.settings else {
-            return;
+            return false;
         };
-        match write(&ui.state_dir) {
-            Ok(()) => {
-                ui.errors.remove(id);
-                ui.typed.remove(id);
-                if id == PRESETS {
-                    ui.preset_notice = None;
-                }
-                ui.reload(window, cx);
-                // The running service's values change only for settings
-                // it reads live; ask again so their notes stay true.
-                self.send(Command::Settings, cx);
+        let view = ui.view.clone();
+        let saved = view.update(cx, |view, cx| view.edit(id, window, cx, write));
+        if saved {
+            if id == PRESETS {
+                ui.preset_notice = None;
             }
-            Err(error) => {
-                ui.errors.insert(id.to_owned(), error);
-            }
+            ui.reload(window, cx);
         }
         cx.notify();
+        saved
     }
 
     /// Shows the Agent cursor section and moves the open view's slider for
@@ -757,10 +579,8 @@ impl Shell {
         let Some(ui) = &mut self.settings else {
             return;
         };
-        match login::set(choice) {
-            Ok(()) => ui.errors.remove(LOGIN),
-            Err(error) => ui.errors.insert(LOGIN.to_owned(), error),
-        };
+        let set = login::set(choice);
+        ui.view.update(cx, |view, _| view.show_result(LOGIN, set));
         ui.login = login::status();
         cx.notify();
     }
@@ -789,85 +609,16 @@ impl Shell {
     /// Shows `section`. Also used by the native checks.
     #[doc(hidden)]
     pub fn select_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
-        if let Some(ui) = &mut self.settings {
-            ui.section = section;
-            ui.mark = None;
-            if section != Section::Passwords {
-                // Shown passwords stay only while their section is open.
-                ui.passwords = None;
-            }
-            if section == Section::Passwords {
-                self.prepare_passwords();
-            }
-            self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
-            if section == Section::Agents {
-                self.agent_apps(None, cx);
-            }
-            cx.notify();
-        }
-    }
-
-    pub(super) fn open_settings_section(
-        &mut self,
-        section: Section,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if section == Section::Import {
-            self.prepare_cookie_import(window, cx);
-        }
         if let Some(ui) = &self.settings {
-            show(&ui.search, "", window, cx);
+            ui.view.update(cx, |view, cx| view.open(section, cx));
         }
-        self.select_settings_section(section, cx);
     }
 
     /// The sidebar's section list while the view is open.
-    pub(super) fn settings_nav(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn settings_nav(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let collapsed = self.sidebar_collapsed;
-        let current = self.settings.as_ref().map(|ui| ui.section);
-        div()
-            .id("settings-sections")
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap(theme::ui(2.))
-            .px(theme::ui(6.))
-            .overflow_y_scroll()
-            .children(Section::ALL.into_iter().map(|section| {
-                let active = current == Some(section);
-                let label = section.label();
-                div()
-                    .id(SharedString::from(format!("settings-{label}")))
-                    .h(theme::ui(ROW_HEIGHT))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded(theme::RADIUS_SM)
-                    .text_size(theme::ui(theme::TEXT_SM))
-                    .text_color(if active { theme::FG } else { theme::FG_2 })
-                    .when(active, |row| row.bg(theme::SURFACE_2))
-                    .when(!active, |row| row.hover(|row| row.bg(theme::SURFACE)))
-                    .map(|row| {
-                        if collapsed {
-                            row.justify_center()
-                                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                        } else {
-                            row.pl(theme::ui(8.))
-                        }
-                    })
-                    .child(
-                        Icon::new(section_icon(section))
-                            .size(theme::ui(14.))
-                            .text_color(if active { theme::FG } else { theme::FG_3 }),
-                    )
-                    .when(!collapsed, |row| row.child(label))
-                    .on_click(cx.listener(move |shell, _, window, cx| {
-                        shell.open_settings_section(section, window, cx);
-                    }))
-            }))
+        let view = &self.settings.as_ref()?.view;
+        Some(view.update(cx, |view, cx| view.nav(collapsed, cx).into_any_element()))
     }
 
     fn footer_button(&self, id: &'static str, label: &'static str) -> Button {
@@ -916,7 +667,9 @@ impl Shell {
 
     /// The header strip in place of the address bar.
     pub(super) fn settings_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let section = self.settings.as_ref().map_or("", |ui| ui.section.label());
+        let view = self.settings.as_ref().map(|ui| ui.view.read(cx));
+        let section = view.map_or("", |view| view.section().label());
+        let search = view.map(|view| view.search_field());
         self.window_drag_area("settings-toolbar", cx)
             .h(theme::ui(sidebar::TOOLBAR_HEIGHT))
             .flex()
@@ -932,17 +685,8 @@ impl Shell {
             .child(div().text_color(theme::FG_3).child("Settings"))
             .child(div().text_color(theme::FG_3).child("/"))
             .child(section)
-            .when_some(self.settings.as_ref(), |header, ui| {
-                header.child(div().flex_1()).child(
-                    div().w(theme::ui(224.)).min_w_0().child(
-                        Input::new(&ui.search)
-                            .small()
-                            .bg(theme::BG)
-                            .border_color(theme::LINE)
-                            .rounded(theme::RADIUS_SM),
-                    ),
-                )
-            })
+            .child(div().flex_1())
+            .children(search)
     }
 
     /// The selected section's controls, over the hidden page.
@@ -950,17 +694,51 @@ impl Shell {
         let Some(ui) = &self.settings else {
             return div().into_any_element();
         };
-        let section = ui.section;
-        let query = ui.search.read(cx).value();
+        let own = if ui.view.read(cx).searching(cx) {
+            Own::default()
+        } else {
+            self.own_settings(ui, height, cx)
+        };
+        let ready = self.can_act();
+        ui.view.update(cx, |view, cx| {
+            view.ready = ready;
+            view.page(own, cx)
+        })
+    }
+
+    /// What only this window has in the section on show.
+    fn own_settings(&self, ui: &SettingsUi, height: gpui::Pixels, cx: &mut Context<Self>) -> Own {
+        let above = |above: AnyElement| Own {
+            above: Some(above),
+            ..Own::default()
+        };
+        match ui.view.read(cx).section() {
+            Section::Appearance => above(card().child(Self::size_row(ui, cx)).into_any_element()),
+            Section::Import => above(self.cookie_import_controls(ui, cx)),
+            Section::Updates => above(self.updates_controls(cx)),
+            Section::Passwords => above(self.passwords_controls(ui, cx)),
+            Section::Agents => above(self.agent_apps_card(ui, cx)),
+            Section::Service => Own {
+                row: Some(self.login_row(ui, cx)),
+                ..Own::default()
+            },
+            Section::AgentCursor => self.cursor_section(ui, height, cx),
+            _ => Own::default(),
+        }
+    }
+
+    fn cursor_section(&self, ui: &SettingsUi, height: gpui::Pixels, cx: &mut Context<Self>) -> Own {
+        let controls = self.cursor_controls(ui, cx);
+        let Ok(cursor) = ui.cursor else {
+            return Own {
+                above: Some(controls),
+                ..Own::default()
+            };
+        };
         // The cursor preview stays in view above its settings when that
         // leaves them enough room.
-        let preview = (section == Section::AgentCursor
-            && query.trim().is_empty()
-            && height >= theme::ui(PINNED_PREVIEW))
-        .then(|| ui.cursor.as_ref().ok())
-        .flatten();
-        let pinned = preview.map(|cursor| {
-            div()
+        if height >= theme::ui(PINNED_PREVIEW) {
+            let pinned = div()
                 .flex_shrink_0()
                 .max_w(page_width())
                 .flex()
@@ -970,371 +748,50 @@ impl Shell {
                 .pt(theme::ui(16.))
                 .pb(theme::ui(4.))
                 .child(Self::cursor_heading(ui, cx))
-                .child(preview::panel(ui, *cursor, cx))
-        });
-        let is_pinned = pinned.is_some();
-        let page = div()
-            .id("settings-page")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .rounded(theme::RADIUS_MD)
-            .bg(theme::SURFACE)
-            .overflow_y_scroll()
-            .track_scroll(&self.settings_scroll)
-            .capture_any_mouse_down(cx.listener(|shell, _, _, cx| shell.clear_settings_mark(cx)))
-            .child(
-                div()
-                    .max_w(page_width())
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .px(theme::ui(28.))
-                    .py(theme::ui(24.))
-                    .map(|page| {
-                        if !query.trim().is_empty() {
-                            return page.child(self.settings_search_results(&query, cx));
-                        }
-                        if is_pinned {
-                            return page.pt_3().child(self.cursor_controls(ui, cx));
-                        }
-                        page.child(
-                            ui.mark_row(
-                                Target::Section,
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_lg()
-                                            .text_color(theme::FG)
-                                            .child(section.label()),
-                                    )
-                                    .child(div().text_color(theme::FG_2).child(
-                                        if section == Section::Profile {
-                                            model::profile_description(super::profile::available())
-                                        } else {
-                                            section.description()
-                                        },
-                                    )),
-                            ),
-                        )
-                        .map(|page| {
-                            if section == Section::Profile {
-                                page
-                            } else if section == Section::Appearance {
-                                page.child(card().child(Self::size_row(ui, cx)))
-                            } else if section == Section::Import {
-                                page.child(self.cookie_import_controls(ui, cx))
-                            } else if section == Section::Updates {
-                                page.child(self.updates_controls(cx))
-                            } else if section == Section::Passwords {
-                                page.child(self.passwords_controls(ui, cx))
-                            } else if section == Section::AgentCursor {
-                                page.children(ui.cursor.as_ref().ok().map(|cursor| {
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(theme::ui(10.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(preview::play_button(ui, cx))
-                                                .child(preview::hint(ui, cx)),
-                                        )
-                                        .child(preview::panel(ui, *cursor, cx))
-                                }))
-                                .child(self.cursor_controls(ui, cx))
-                            } else if section == Section::Agents {
-                                page.child(self.agent_apps_card(ui, cx))
-                                    .child(self.service_controls(ui, section, cx))
-                            } else if section == Section::Search {
-                                page.child(self.service_controls(ui, section, cx))
-                                    .child(self.engines_card(ui, cx))
-                                    .child(Self::address_prefixes(ui))
-                            } else {
-                                page.child(self.service_controls(ui, section, cx))
-                            }
-                        })
-                    }),
-            );
-        let Some(pinned) = pinned else {
-            return page.into_any_element();
-        };
-        div()
-            .absolute()
-            .inset_0()
+                .child(preview::panel(ui, cursor, cx));
+            return Own {
+                above: Some(controls),
+                pinned: Some(pinned.into_any_element()),
+                ..Own::default()
+            };
+        }
+        let preview = div()
             .flex()
             .flex_col()
-            .rounded(theme::RADIUS_MD)
-            .bg(theme::SURFACE)
-            .child(pinned)
-            .child(div().relative().flex_1().min_h_0().child(page))
-            .into_any_element()
+            .gap(theme::ui(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(preview::play_button(ui, cx))
+                    .child(preview::hint(ui, cx)),
+            )
+            .child(preview::panel(ui, cursor, cx));
+        let section = div().flex().flex_col().gap_4();
+        Own {
+            above: Some(section.child(preview).child(controls).into_any_element()),
+            ..Own::default()
+        }
     }
 
     /// The section's title with the preview's button, in one row.
     fn cursor_heading(ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
-        ui.mark_row(
-            Target::Section,
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(theme::ui(28.))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_lg()
-                        .text_color(theme::FG)
-                        .child(Section::AgentCursor.label()),
-                )
-                .child(preview::hint(ui, cx))
-                .child(preview::play_button(ui, cx)),
-        )
-    }
-
-    fn address_prefixes(ui: &SettingsUi) -> AnyElement {
-        card()
-            .child(
-                ui.mark_row(
-                    Target::Prefixes,
-                    div()
-                        .px(theme::ui(14.))
-                        .py(theme::ui(10.))
-                        .text_color(theme::FG)
-                        .child(address_prefix::LIST_TITLE),
-                ),
-            )
-            .children(Prefix::ALL.into_iter().map(|prefix| {
-                setting_row(
-                    prefix.spellings().join(" / "),
-                    Some(prefix.description()),
-                    None,
-                    None,
-                    div().into_any_element(),
-                )
-            }))
-            .into_any_element()
-    }
-
-    fn settings_search_results(&self, text: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let hits = settings_search::find(text);
-        div()
+        let heading = div()
             .flex()
-            .flex_col()
-            .gap_1()
-            .when(hits.is_empty(), |field| {
-                field.child(div().text_color(theme::FG_2).child("No matching settings"))
-            })
-            .children(hits.into_iter().enumerate().map(|(index, hit)| {
-                let entry = hit.entry;
-                Button::new(("settings-result", index))
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .accessibility_label(format!("{}, {}", entry.title, entry.section.label()))
-                    // The button centres its content, so one child fills it.
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .gap_2()
-                            .child(div().text_color(theme::FG).child(entry.title.clone()))
-                            .child(div().text_color(theme::FG_3).child(entry.section.label())),
-                    )
-                    .on_click(cx.listener(move |shell, _, window, cx| {
-                        shell.jump_to_setting(entry, window, cx);
-                    }))
-            }))
-    }
-
-    fn engine_choices(row: &ServiceRow, cx: &mut Context<Self>) -> AnyElement {
-        let key = row.key;
-        let mut choices = div().flex().flex_wrap().gap_1();
-        for (value, label) in [
-            ("automatic", "Automatic"),
-            ("webkit", "WebKit"),
-            ("chromium", "Chromium"),
-        ] {
-            choices = choices.child(
-                Button::new(SharedString::from(format!("{}-{value}", key.name())))
-                    .small()
-                    .label(label)
-                    .selected(row.value == value)
-                    .on_click(cx.listener(move |shell, _, window, cx| {
-                        shell.set_service(key, value, window, cx);
-                    })),
-            );
-        }
-        // A file copied from Linux can still have Firefox selected.
-        if row.value == "firefox" {
-            choices = choices.child(
-                Button::new("linux-firefox")
-                    .small()
-                    .label("Firefox")
-                    .selected(true)
-                    .disabled(true),
-            );
-        }
-        choices.into_any_element()
-    }
-
-    fn service_controls(
-        &self,
-        ui: &SettingsUi,
-        section: Section,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let rows = match &ui.rows {
-            Ok(rows) => rows,
-            Err(error) => return problem(error.clone()),
-        };
-        card()
-            .children((section == Section::Service).then(|| self.login_row(ui, cx)))
-            .children(
-                rows.iter()
-                    .filter(|row| section.keys().contains(&row.key))
-                    .map(|row| {
-                        let key = row.key;
-                        let control = if matches!(key, Key::PersonalEngine | Key::AgentEngine) {
-                            Self::engine_choices(row, cx)
-                        } else if key == Key::SearchEngine {
-                            div()
-                                .max_w(theme::ui(2. * CONTROL_WIDTH))
-                                .truncate()
-                                .text_color(theme::FG_2)
-                                .child(Self::default_engine_label(ui, &row.value))
-                                .into_any_element()
-                        } else if let Some((on, off)) = model::switch_values(key) {
-                            let shell = cx.entity().downgrade();
-                            Switch::new(SharedString::from(key.name()))
-                                .with_size(theme::switch_size())
-                                .checked(row.value == on)
-                                .accessibility_label(model::key_label(key))
-                                .on_click(move |checked, window, cx| {
-                                    let value = if *checked { on } else { off };
-                                    let _ = shell.update(cx, |shell, cx| {
-                                        shell.set_service(key, value, window, cx);
-                                    });
-                                })
-                                .into_any_element()
-                        } else {
-                            let input = &ui.inputs[key.name()];
-                            div()
-                                .w(theme::ui(CONTROL_WIDTH))
-                                .child(
-                                    Input::new(input)
-                                        .small()
-                                        .bg(theme::BG)
-                                        .border_color(theme::LINE)
-                                        .rounded(theme::RADIUS_SM),
-                                )
-                                .into_any_element()
-                        };
-                        let setting = setting_row(
-                            model::key_label(key),
-                            Some(if matches!(key, Key::PersonalEngine | Key::AgentEngine) {
-                                model::key_hint(key).to_owned()
-                            } else if model::applies_live(key) {
-                                format!("{} · applies at once", model::key_hint(key))
-                            } else {
-                                format!("{} · needs a restart", model::key_hint(key))
-                            }),
-                            row.pending.clone(),
-                            ui.errors.get(key.name()).cloned(),
-                            control,
-                        );
-                        let setting = if key == Key::PortRange {
-                            let list = Self::port_list(&row.value, cx);
-                            div().child(setting).child(list).into_any_element()
-                        } else {
-                            setting
-                        };
-                        ui.mark_row(Target::Key(key), setting)
-                    }),
-            )
-            .children(self.restart_row(ui, rows, cx))
+            .items_center()
+            .gap_2()
+            .h(theme::ui(28.))
             .child(
                 div()
-                    .px(theme::ui(14.))
-                    .py(theme::ui(10.))
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::FG_3)
-                    .child(format!(
-                        "Saved in {}, the file clast-browser config edits. The browser service reads it when it starts.",
-                        service::path(&ui.state_dir).display()
-                    )),
+                    .flex_1()
+                    .text_lg()
+                    .text_color(theme::FG)
+                    .child(Section::AgentCursor.label()),
             )
-            .into_any_element()
-    }
-
-    /// The listed ports, each with a button that takes it off, and the way
-    /// back to the default.
-    fn port_list(value: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let items = model::port_items(value);
-        let only = items.len() == 1;
-        let rows: Vec<_> = items
-            .into_iter()
-            .enumerate()
-            .map(|(at, item)| {
-                let item = item.to_owned();
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_color(theme::FG_2)
-                    .child(item.clone())
-                    .child(
-                        Button::new(("remove-ports", at))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .disabled(only)
-                            .tooltip(if only {
-                                "The list keeps one entry".to_owned()
-                            } else {
-                                format!("Remove {item}")
-                            })
-                            .accessibility_label(format!("Remove {item}"))
-                            .on_click(cx.listener(move |shell, _, window, cx| {
-                                shell.edit_settings(Key::PortRange.name(), window, cx, |dir| {
-                                    model::remove_ports(dir, &item)
-                                });
-                            })),
-                    )
-            })
-            .collect();
-        let default = Key::PortRange.default_text();
-        let reset = (value != default).then(|| {
-            div().flex().child(
-                Button::new("reset-ports")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::RotateCcw)
-                    .label(format!("Reset to {default}"))
-                    .on_click(cx.listener(|shell, _, window, cx| {
-                        shell.edit_settings(Key::PortRange.name(), window, cx, |dir| {
-                            model::set_service(dir, Key::PortRange, Key::PortRange.default_text())
-                        });
-                    })),
-            )
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px(theme::ui(14.))
-            .py(theme::ui(8.))
-            .border_b_1()
-            .border_color(theme::LINE)
-            .children(rows)
-            .children(reset)
+            .child(preview::hint(ui, cx))
+            .child(preview::play_button(ui, cx));
+        ui.mark_row(Target::Section, heading.into_any_element(), cx)
     }
 
     fn size_row(ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
@@ -1367,6 +824,7 @@ impl Shell {
                     .children(sizes)
                     .into_any_element(),
             ),
+            cx,
         )
     }
 
@@ -1398,9 +856,10 @@ impl Shell {
                 model::LOGIN_LABEL,
                 Some(hint.to_owned()),
                 pending,
-                ui.errors.get(LOGIN).cloned(),
+                ui.error(LOGIN, cx),
                 control.into_any_element(),
             ),
+            cx,
         )
     }
 
@@ -1496,57 +955,6 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Restart browser, offered while a saved value waits for a restart.
-    fn restart_row(
-        &self,
-        ui: &SettingsUi,
-        rows: &[ServiceRow],
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let waiting = rows.iter().filter(|row| row.pending.is_some()).count();
-        if waiting == 0 && ui.restart == Restart::Idle {
-            return None;
-        }
-        let running = ui.restart == Restart::Running;
-        let hint = match waiting {
-            0 => None,
-            1 => Some("1 saved setting waits for a restart. Your tabs open again after it.".into()),
-            n => Some(format!(
-                "{n} saved settings wait for a restart. Your tabs open again after it."
-            )),
-        };
-        let error = match &ui.restart {
-            Restart::Refused(message) => {
-                let mut chars = message.chars();
-                let first = chars.next().map(|c| c.to_uppercase().collect::<String>());
-                Some(format!(
-                    "{}{}. End those sessions or revoke those agents, then restart.",
-                    first.unwrap_or_default(),
-                    chars.as_str()
-                ))
-            }
-            _ => None,
-        };
-        let button = Button::new("restart-browser")
-            .small()
-            .icon(IconName::RotateCcw)
-            .label(if running {
-                "Restarting…"
-            } else {
-                "Restart browser"
-            })
-            .loading(running)
-            .disabled(running || !self.can_act())
-            .on_click(cx.listener(|shell, _, _, cx| shell.restart_browser(cx)));
-        Some(setting_row(
-            "Restart browser",
-            hint,
-            None,
-            error,
-            button.into_any_element(),
-        ))
-    }
-
     fn cursor_controls(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
         let cursor = match &ui.cursor {
             Ok(cursor) => cursor,
@@ -1564,19 +972,13 @@ impl Shell {
                 model::TINT_LABEL,
                 Some(model::TINT_HINT.into()),
                 None,
-                ui.errors.get("colour.tint").cloned(),
+                ui.error(TINT, cx),
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .w(theme::ui(CONTROL_WIDTH))
-                    .child(
-                        Input::new(&ui.tint)
-                            .small()
-                            .bg(theme::BG)
-                            .border_color(theme::LINE)
-                            .rounded(theme::RADIUS_SM),
-                    )
+                    .child(text_field(&ui.tint))
                     .child(
                         Button::new("reset-tint")
                             .ghost()
@@ -1592,6 +994,7 @@ impl Shell {
                     )
                     .into_any_element(),
             ),
+            cx,
         );
         div()
             .flex()
@@ -1665,12 +1068,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
         write: impl FnOnce(&Path) -> Result<Option<String>, String>,
-    ) {
+    ) -> bool {
         let mut notice = None;
-        self.edit_settings(PRESETS, window, cx, |dir| write(dir).map(|n| notice = n));
-        if let Some(ui) = &mut self.settings
-            && !ui.errors.contains_key(PRESETS)
-        {
+        let saved = self.edit_settings(PRESETS, window, cx, |dir| write(dir).map(|n| notice = n));
+        if saved && let Some(ui) = &mut self.settings {
             // Only the change that replaces the values keeps an undo point.
             ui.undo = None;
             if notice.is_some() {
@@ -1678,6 +1079,7 @@ impl Shell {
             }
             cx.notify();
         }
+        saved
     }
 
     /// Like [`Self::edit_presets`] for a change that replaces the cursor's
@@ -1692,10 +1094,8 @@ impl Shell {
             .settings
             .as_ref()
             .and_then(|ui| model::undo_point(&ui.state_dir, &ui.presets));
-        self.edit_presets(window, cx, write);
-        if let Some(ui) = &mut self.settings
-            && !ui.errors.contains_key(PRESETS)
-            && point.is_some()
+        if self.edit_presets(window, cx, write)
+            && let Some(ui) = &mut self.settings
         {
             ui.undo = point;
         }
@@ -1706,9 +1106,8 @@ impl Shell {
             return;
         };
         let name = ui.preset_name.read(cx).value().to_string();
-        self.edit_presets(window, cx, |dir| model::save_preset(dir, &name));
-        if let Some(ui) = &self.settings
-            && !ui.errors.contains_key(PRESETS)
+        if self.edit_presets(window, cx, |dir| model::save_preset(dir, &name))
+            && let Some(ui) = &self.settings
         {
             show(&ui.preset_name, "", window, cx);
         }
@@ -1821,13 +1220,10 @@ impl Shell {
             .px(theme::ui(14.))
             .py(theme::ui(10.))
             .child(
-                div().flex_1().min_w(theme::ui(160.)).child(
-                    Input::new(&ui.preset_name)
-                        .small()
-                        .bg(theme::BG)
-                        .border_color(theme::LINE)
-                        .rounded(theme::RADIUS_SM),
-                ),
+                div()
+                    .flex_1()
+                    .min_w(theme::ui(160.))
+                    .child(text_field(&ui.preset_name)),
             )
             .child(
                 Button::new("preset-save")
@@ -1848,9 +1244,9 @@ impl Shell {
                         let Some(from) = ui.presets.active().map(|e| e.name) else {
                             return;
                         };
-                        shell.edit_presets(window, cx, |dir| model::rename_preset(dir, &from, &to));
-                        if let Some(ui) = &shell.settings
-                            && !ui.errors.contains_key(PRESETS)
+                        let rename = |dir: &Path| model::rename_preset(dir, &from, &to);
+                        if shell.edit_presets(window, cx, rename)
+                            && let Some(ui) = &shell.settings
                         {
                             show(&ui.preset_name, "", window, cx);
                         }
@@ -1880,11 +1276,6 @@ impl Shell {
                     .accessibility_label("Undo the last preset or restore")
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.edit_presets(window, cx, |dir| model::undo_cursor(dir, &undo));
-                        if let Some(ui) = &mut shell.settings
-                            && !ui.errors.contains_key(PRESETS)
-                        {
-                            ui.undo = None;
-                        }
                     }))
             }));
         let note = |text: String, color: theme::Oklch| {
@@ -1908,9 +1299,8 @@ impl Shell {
             .children(rows)
             .child(controls)
             .children(
-                ui.errors
-                    .get(PRESETS)
-                    .map(|error| note(error.clone(), theme::NEGATIVE)),
+                ui.error(PRESETS, cx)
+                    .map(|error| note(error, theme::NEGATIVE)),
             )
             .children(ui.preset_notice.clone().map(|text| note(text, theme::FG_3)))
             .into_any_element()
@@ -1975,9 +1365,10 @@ impl Shell {
                 model::knob_label(knob),
                 (!doc.is_empty()).then(|| doc.to_owned()),
                 None,
-                ui.errors.get(&knob_id(knob)).cloned(),
+                ui.error(&knob_id(knob), cx),
                 control.into_any_element(),
             ),
+            cx,
         )
     }
 }
@@ -2023,70 +1414,11 @@ fn agent_text(
     (hint, problems)
 }
 
-fn card() -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .rounded(theme::RADIUS_MD)
-        .border_1()
-        .border_color(theme::LINE)
-        .bg(theme::BG)
-}
-
-fn problem(message: String) -> AnyElement {
-    card()
-        .px(theme::ui(14.))
-        .py(theme::ui(12.))
-        .text_color(theme::NEGATIVE)
-        .child(message)
-        .into_any_element()
-}
-
-/// A label and its notes on the left, the control on the right.
-fn setting_row(
-    label: impl Into<SharedString>,
-    hint: Option<String>,
-    pending: Option<String>,
-    error: Option<String>,
-    control: AnyElement,
-) -> AnyElement {
-    let note = |text: String, color: theme::Oklch| {
-        div()
-            .text_size(theme::ui(theme::TEXT_XS))
-            .text_color(color)
-            .child(text)
-    };
-    div()
-        .flex()
-        // A control that leaves the label too little room goes under it.
-        .flex_wrap()
-        .items_center()
-        .gap_x_4()
-        .gap_y_2()
-        .px(theme::ui(14.))
-        .py(theme::ui(10.))
-        .border_b_1()
-        .border_color(theme::LINE)
-        .child(
-            div()
-                .flex_1()
-                .min_w(theme::ui(130.))
-                .flex()
-                .flex_col()
-                .gap(theme::ui(2.))
-                .child(div().text_color(theme::FG).child(label.into()))
-                .children(hint.map(|hint| note(hint, theme::FG_3)))
-                .children(pending.map(|pending| note(pending, theme::INFO)))
-                .children(error.map(|error| note(error, theme::NEGATIVE))),
-        )
-        .child(div().flex_shrink_0().max_w_full().child(control))
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
+    use clast_browser_sdk::settings as service;
     use gpui::TestAppContext;
     use tokio::sync::mpsc;
 
@@ -2186,51 +1518,6 @@ esac
         let stored = std::fs::read_to_string(&store).unwrap();
         assert!(stored.contains(link.to_str().unwrap()), "{stored}");
         assert!(!stored.contains("CLAST_BROWSER_TOKEN"), "{stored}");
-    }
-
-    /// #412: the ports' field adds to the list and empties; a refused entry
-    /// stays in it with the reason, until it is emptied.
-    #[gpui::test]
-    fn the_ports_field_adds_to_the_list(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let dir = tempfile::tempdir().unwrap();
-        let preferences = Some(dir.path().to_owned());
-        let window = cx.add_window(move |window, cx| {
-            let (actions, _) = mpsc::channel(8);
-            let (_, updates) = mpsc::channel(1);
-            Shell::new(window, cx, actions, updates, preferences)
-        });
-        let name = Key::PortRange.name();
-        // Types `text` and presses Enter: the list, the field, the refusal.
-        let enter = |cx: &mut TestAppContext, text: &str| {
-            window
-                .update(cx, |shell, window, cx| {
-                    let ui = shell.settings.as_mut().unwrap();
-                    ui.typed.insert(name.to_owned());
-                    show(&ui.inputs[name], text, window, cx);
-                    shell.add_ports(text, window, cx);
-                    let ui = shell.settings.as_ref().unwrap();
-                    (
-                        ui.row(Key::PortRange).unwrap().value.clone(),
-                        ui.inputs[name].read(cx).value().to_string(),
-                        ui.errors.get(name).cloned(),
-                    )
-                })
-                .unwrap()
-        };
-        window
-            .update(cx, |shell, window, cx| {
-                assert!(shell.show_settings(window, cx));
-                let ui = shell.settings.as_ref().unwrap();
-                assert_eq!(ui.inputs[name].read(cx).value(), "");
-            })
-            .unwrap();
-        let listed = "3000-9999, 80".to_owned();
-        assert_eq!(enter(cx, "80"), (listed.clone(), String::new(), None));
-        let (value, field, refused) = enter(cx, "99999");
-        assert_eq!((&value, field.as_str()), (&listed, "99999"));
-        assert!(refused.unwrap().contains("from 1 to 65535"));
-        assert_eq!(enter(cx, " "), (listed, String::new(), None));
     }
 
     /// #403: a start updates an agent an older build connected, unless the

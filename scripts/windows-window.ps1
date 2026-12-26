@@ -315,6 +315,25 @@ try {
   [Desk]::Press(0x1B)
   Await 'Escape goes back to the sessions' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
 
+  # Tab reaches the search, and "most" with Enter the loaded-tab limit.
+  [Desk]::Press(0x11, 0xBC)
+  Await 'Ctrl+, opens the settings' { $app.Refresh(); $app.MainWindowTitle -match 'Settings$' } | Out-Null
+  Start-Sleep 1
+  Capture 'settings'
+  foreach ($key in 0x09, 0x4D, 0x4F, 0x53, 0x54, 0x0D) { [Desk]::Press($key) }
+  Start-Sleep 1
+  Capture 'settings-found'
+  # The limit's field comes after the search, Close and three times. What it
+  # had goes first.
+  foreach ($stop in 1..6) { [Desk]::Press(0x09) }
+  [Desk]::Press(0x11, 0x41)
+  [Desk]::Press(0x37)
+  [Desk]::Press(0x0D)
+  Await 'Enter saves the loaded-tab limit' { (Get-Content "$state/settings.toml" -ErrorAction SilentlyContinue) -match '^max_loaded = 7$' } | Out-Null
+  Capture 'settings-saved'
+  [Desk]::Press(0x1B)
+  Await 'Escape leaves the settings' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
+
   # The session the person came from is still the chosen one.
   Start-Sleep 2
   [Desk]::Press(0x2E)

@@ -372,6 +372,11 @@ the default. The file's sections are `sessions`, `tabs`, `journal`, `view`,
 value in the file, a flag or a variable, refuses the start with
 `config_invalid: KEY: ...`.
 
+On Linux and Windows, **Settings** in the window's session list, or Ctrl+,,
+changes the keys that work there: idle tabs, the agents' engine, sessions, the
+frame rates, the journal and when the service stops. It shows which saved
+values wait until the service next starts.
+
 On Mac, choose both defaults in **Settings → Tabs**. Automatic opens personal
 tabs in WebKit. File → New WebKit Tab and File → New Chromium Tab override
 the choice for one tab. Chromium uses a separate personal profile. Changing
