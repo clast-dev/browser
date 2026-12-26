@@ -369,26 +369,32 @@ fn command() -> ExitCode {
 fn asks_help(args: &[OsString]) -> bool {
     let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-    (0..args.len()).any(|i| matches!(args[i], "--help" | "-h") && !takes_text(&args[..i]))
+    let command = match args.as_slice() {
+        ["--action", id, rest @ ..] if !is_help(id) => rest,
+        all => all,
+    };
+    (0..command.len()).any(|i| is_help(command[i]) && !is_text(command, i))
 }
 
-/// Whether the argument after these is free text, or belongs to the program
-/// that `app set` names.
-fn takes_text(before: &[&str]) -> bool {
-    let before = match before {
-        ["--action", _, rest @ ..] => rest,
-        _ => before,
-    };
+fn is_help(arg: &str) -> bool {
+    matches!(arg, "--help" | "-h")
+}
+
+/// Whether argument `i` is free text, or belongs to the program that
+/// `app set` names.
+fn is_text(command: &[&str], i: usize) -> bool {
+    let (before, after) = (&command[..i], &command[i + 1..]);
     matches!(
         before,
         ["type" | "fill" | "select-option", _, _]
-            | ["paste", _]
             | ["paste", _, _]
             | ["answer-dialog", _, "accept" | "dismiss"]
             | ["scripts", _, .., "--search"]
             | ["network", _, .., "--url"]
             | ["app", "set", "--socket", _, _, ..]
     ) || matches!(before, ["request-human", _, reason] if human_reason(reason).is_some())
+        // With more after it, it stands where the ref does.
+        || matches!((before, after), (["paste", _], []))
 }
 
 /// `bridge`: has its own runtime, because a read of standard input that the

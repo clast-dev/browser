@@ -199,12 +199,15 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
 async fn help_connects_to_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
-    let listener = clast_browser_os::local::Listener::bind(&state.join("browser.sock")).unwrap();
+    let listener = clast_browser_os::local::Listener::bind(state.join("browser.sock")).unwrap();
+    // From the start: a Windows pipe forgets a client that left before.
+    let connected = tokio::spawn(async move { listener.accept().await.map(drop) });
     for args in [
         &["snapshot", "--help"][..],
         &["open", "--help"],
         &["open", "-h"],
         &["click", "t1", "--help"],
+        &["paste", "t1", "--help", "text"],
         &["--action", "a1", "navigate", "t1", "--help"],
         &["sessions", "end", "--help"],
         &["notes", "watch", "--help"],
@@ -214,8 +217,8 @@ async fn help_connects_to_nothing() {
         assert_eq!(code, 0, "{args:?}: {err}");
         assert!(out.starts_with("usage: clast-browser"), "{args:?}: {out}");
     }
-    let connected = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
-    assert!(connected.is_err(), "a command connected");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!connected.is_finished(), "a command connected");
 }
 
 /// A shell window: a connected host whose workspace takes agents, the
