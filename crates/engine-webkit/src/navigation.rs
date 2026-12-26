@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use block2::RcBlock;
-use clast_browser_engine::{EngineError, Result};
+use clast_browser_engine::{DOWNLOAD_STARTED, EngineError, Result, TabId};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
@@ -11,7 +11,10 @@ use objc2_foundation::{
     NSError, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSString, NSURL,
     NSURLRequest,
 };
-use objc2_web_kit::{WKBackForwardListItem, WKNavigation, WKNavigationDelegate, WKWebView};
+use objc2_web_kit::{
+    WKBackForwardListItem, WKDownload, WKNavigation, WKNavigationAction, WKNavigationDelegate,
+    WKNavigationResponse, WKNavigationResponsePolicy, WKWebView,
+};
 use tokio::sync::oneshot;
 
 use crate::metadata::{LoadPhase, Metadata, TabMetadata};
@@ -75,6 +78,12 @@ pub(super) struct DelegateState {
     metadata: Metadata,
     /// Committed main-frame documents so far: the tab's revision.
     revision: Rc<Cell<u64>>,
+    context: u64,
+    tab: TabId,
+    /// Somebody clicked or typed in the page.
+    used: Cell<bool>,
+    /// The main-frame load WebKit is about to interrupt is a download.
+    downloads: Cell<bool>,
 }
 
 define_class!(
@@ -129,6 +138,7 @@ define_class!(
             revision.set(revision.get() + 1);
             crate::pointer::document_gone(view);
             self.picker().clear_markers();
+            self.end_picker();
             self.ivars().metadata.refresh(view, revision.get(), true);
             self.picker().invalidate(view);
         }
@@ -140,8 +150,46 @@ define_class!(
             navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
-            self.end_load(navigation, true);
-            self.complete(navigation, Err(navigation_error(error)));
+            let downloads = self.ivars().downloads.take();
+            self.end_load(navigation, !downloads);
+            let error = match downloads {
+                true => EngineError::NavigationFailed(DOWNLOAD_STARTED.into()),
+                false => navigation_error(error),
+            };
+            self.complete(navigation, Err(error));
+        }
+
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_response(
+            &self,
+            _: &WKWebView,
+            response: &WKNavigationResponse,
+            decide: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            let state = self.ivars();
+            let answered = crate::lifecycle::has_apps(state.context, self.mtm());
+            let policy = crate::files::policy(response, answered);
+            // SAFETY: WebKit hands over a live response on the main thread.
+            if unsafe { response.isForMainFrame() } {
+                let downloads = policy == WKNavigationResponsePolicy::Download;
+                state.downloads.set(downloads);
+            }
+            decide.call((policy,));
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn action_downloads(&self, _: &WKWebView, _: &WKNavigationAction, download: &WKDownload) {
+            self.follow(download);
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn response_downloads(
+            &self,
+            _: &WKWebView,
+            _: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            self.follow(download);
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
@@ -154,6 +202,7 @@ define_class!(
         fn did_terminate(&self, view: &WKWebView) {
             // Its dialog went with the page; a reload must not be refused.
             crate::dialog::content_terminated(view);
+            self.end_picker();
             crate::pointer::document_gone(view);
             self.abandon_load();
             self.picker().clear_markers();
@@ -198,6 +247,8 @@ impl NavigationDelegate {
 
     pub(super) fn new(
         mtm: MainThreadMarker,
+        context: u64,
+        tab: TabId,
         picker: Retained<Picker>,
         metadata: Metadata,
     ) -> Retained<Self> {
@@ -207,9 +258,33 @@ impl NavigationDelegate {
             picker,
             metadata,
             revision: Rc::default(),
+            context,
+            tab,
+            used: Cell::default(),
+            downloads: Cell::default(),
         });
         // SAFETY: the superclass initializer is called once on an allocated NSObject.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Follows a download the page began. A tab another page opened that has
+    /// shown and done nothing is there for it alone.
+    fn follow(&self, download: &WKDownload) {
+        let state = self.ivars();
+        let only = state.revision.get() == 0 && !state.used.get();
+        crate::files::began(self.mtm(), state.context, &state.tab, only, download);
+    }
+
+    pub(super) fn end_picker(&self) {
+        crate::files::end_picker(self.ivars().context, &self.ivars().tab);
+    }
+
+    pub(super) fn committed_url(&self) -> String {
+        self.ivars().metadata.current().info.url
+    }
+
+    pub(super) fn opener(&self) -> Option<TabId> {
+        self.ivars().metadata.current().info.opener
     }
 
     pub(super) fn observe(&self, view: &WKWebView) {
@@ -457,6 +532,21 @@ impl NavigationDelegate {
         }) {
             let _ = pending.take().unwrap().reply.send(result);
         }
+    }
+}
+
+/// Somebody clicked or typed in `view`: the `person`, or an agent.
+pub(crate) fn note_use(view: &WKWebView, person: bool) {
+    // SAFETY: called on AppKit with a live view; the tab keeps its delegate.
+    let delegate = unsafe { view.navigationDelegate() };
+    let delegate = delegate.as_deref().map(AsRef::<AnyObject>::as_ref);
+    let Some(delegate) = delegate.and_then(|d| d.downcast_ref::<NavigationDelegate>()) else {
+        return;
+    };
+    let state = delegate.ivars();
+    state.used.set(true);
+    if person {
+        crate::lifecycle::person_acts(state.context, delegate.mtm(), &state.tab);
     }
 }
 

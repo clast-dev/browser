@@ -127,6 +127,8 @@ pub trait AppRequests: Send + Sync + 'static {
     ) -> Option<AppDecision>;
     /// A tab left its document or closed. `None` ends the whole context.
     fn cancel(&self, tab: Option<&TabId>);
+    /// The person clicked or typed in the tab, whose view the engine hosts.
+    fn person_acts(&self, _tab: &TabId) {}
     /// `request` is the one that led to it, if the app was asked. Its
     /// [`AppDecision`] is dropped after this.
     fn report(

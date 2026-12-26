@@ -67,6 +67,7 @@ to ask for your help on its tab. See [Watching a tab](reference.md#watching-a-ta
 | --- | --- |
 | Switch browser engines | Use **File → New WebKit Tab** or **File → New Chromium Tab** for a personal tab. Set defaults for personal tabs and new agent workspaces in **Settings → Tabs**. |
 | Open a local dev server | The WebKit New Tab shows discovered loopback ports and Portless routes when available. You can also paste a local URL into the address bar. |
+| Save a download or choose a file | A bar above the page asks where a WebKit tab's download goes. A page that asks for a file opens the system's panel. [Chromium tabs](chromium.md#downloads-and-file-pickers) ask in the line above the page. |
 | Search a site directly | Add a search engine and a keyword in **Settings → Search**, then type the keyword and query into the address bar. |
 | Inspect your WebKit page | Choose **View → Developer Tools** or press **⌥⌘I** for Web Inspector. |
 | Show where an agent is clicking | Open **Settings → Agent cursor** to preview and tune the cursor. |

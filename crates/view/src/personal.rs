@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-mod files;
+pub(crate) mod files;
 mod host;
 #[cfg(target_os = "macos")]
 pub mod webkit;

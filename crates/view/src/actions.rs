@@ -114,6 +114,17 @@ fn uses_unshown(op: &HostOp) -> bool {
     )
 }
 
+/// Whether an agent acts in the page with `op`, so what the page asks for
+/// next is for the agent.
+#[cfg(target_os = "macos")]
+pub(crate) fn acts(op: &HostOp) -> bool {
+    match op {
+        HostOp::Mouse { .. } | HostOp::FillLogin { .. } => true,
+        HostOp::Screenshot { .. } | HostOp::SelectTab => false,
+        op => describe(op).is_some(),
+    }
+}
+
 /// The log's name for an agent operation, or `None` for one it skips.
 fn describe(op: &HostOp) -> Option<String> {
     let text = match op {

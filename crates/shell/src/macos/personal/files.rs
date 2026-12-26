@@ -1,6 +1,7 @@
-//! What the pages of personal Chromium tabs want to save and to read (#533).
-//! The questions stand in the line above the page, which is there anyway: a
-//! bar of their own would make Chromium lay the page out again.
+//! What the pages of the person's tabs want to save and to read (#533). For
+//! a personal Chromium tab the questions stand in the line above the page,
+//! which is there anyway: a bar of their own would make Chromium lay the page
+//! out again. The window's own WebKit tabs have no such line and get a bar.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,11 +23,16 @@ const SAVED_FOR: Duration = Duration::from_secs(10);
 const MAX_NAME: usize = 24;
 const MAX_SITE: usize = 30;
 
+/// A tab, and whether it is one of the window's own.
+type Place<'a> = (bool, &'a Tab);
+
 /// Downloads and file pickers, oldest first.
 #[derive(Default)]
 pub(super) struct Files(Vec<Item>);
 
 struct Item {
+    /// Of the window's own tabs, whose ids a personal tab can have too.
+    own: bool,
     request: FileRequest,
     answers: FileAnswers,
     state: State,
@@ -53,8 +59,8 @@ enum Choice {
 }
 
 impl Item {
-    fn tab(&self) -> &str {
-        &self.request.tab.0
+    fn of(&self, (own, tab): Place) -> bool {
+        self.own == own && self.request.tab.0 == tab.0
     }
 
     /// The name of the download, `None` for a file picker.
@@ -128,10 +134,9 @@ impl Files {
         item.is_some_and(|item| matches!(item.state, State::Saving(None)))
     }
 
-    /// Whether `tab` has a question that waits for the person.
-    pub(super) fn asks(&self, tab: &Tab) -> bool {
-        let mut of_tab = self.0.iter().filter(|item| item.tab() == tab.0);
-        of_tab.any(Item::open)
+    /// Whether a tab has a question that waits for the person.
+    pub(super) fn asks(&self, place: Place) -> bool {
+        self.0.iter().any(|item| item.of(place) && item.open())
     }
 }
 
@@ -185,8 +190,20 @@ fn free_name(folder: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
 }
 
 impl Shell {
-    pub(super) fn personal_file(
+    /// The pages of the window's own tabs are gone, and their downloads. The
+    /// next workspace gives the ids to other tabs.
+    pub(in crate::macos) fn own_pages_gone(&mut self) {
+        let files = &mut self.personal.files.0;
+        files.retain(|item| !item.own || matches!(item.state, State::Saving(_)));
+        for item in files.iter_mut().filter(|item| item.own) {
+            item.state = State::Failed;
+            item.request.tab.0.clear();
+        }
+    }
+
+    pub(in crate::macos) fn page_file(
         &mut self,
+        own: bool,
         event: FileEvent,
         answers: FileAnswers,
         window: &mut Window,
@@ -195,9 +212,10 @@ impl Shell {
         match event {
             FileEvent::Asked(request) => {
                 let id = request.id;
-                let panel = self.wants_panel(&request);
+                let panel = self.wants_panel(own, &request);
                 let state = State::Asking;
                 self.personal.files.0.push(Item {
+                    own,
                     request,
                     answers,
                     state,
@@ -220,7 +238,7 @@ impl Shell {
                 let tab = item.request.tab.clone();
                 self.personal.files.0.retain(|item| {
                     let same = std::mem::discriminant(&item.state) == kind;
-                    !same || item.request.id == id || item.request.tab != tab
+                    !same || item.request.id == id || item.own != own || item.request.tab != tab
                 });
                 if saved {
                     self.drop_saved_later(id, cx);
@@ -232,19 +250,25 @@ impl Shell {
 
     /// Whether the system's panel opens for `request` by itself: only for the
     /// person's own click in the tab they see. An agent brings its files.
-    fn wants_panel(&self, request: &FileRequest) -> bool {
+    fn wants_panel(&self, own: bool, request: &FileRequest) -> bool {
         let shown = self
-            .personal_tab()
-            .is_some_and(|tab| tab.0 == request.tab.0);
+            .file_place()
+            .is_some_and(|(place, tab)| place == own && tab.0 == request.tab.0);
         shown && !request.by_agent && matches!(request.want, AppWant::Files { .. })
+    }
+
+    /// The tab on show, if it is the person's.
+    fn file_place(&self) -> Option<Place<'_>> {
+        let own = || self.own_page().map(|page| (true, &page.tab));
+        self.personal_tab().map(|tab| (false, tab)).or_else(own)
     }
 
     /// The item the line above the page is about, and how many of its tab
     /// wait. A tab that closed has no line, so any other tells of its files.
     fn shown_file(&self) -> Option<(&Item, usize)> {
-        let shown = self.personal_tab()?;
+        let shown = self.file_place()?;
         let items = &self.personal.files.0;
-        let own = |item: &&Item| item.tab() == shown.0;
+        let own = |item: &&Item| item.of(shown);
         let here = |item: &&Item| self.tells_here(item);
         let mut open = items.iter().filter(own).filter(|item| item.open());
         if let Some(first) = open.next() {
@@ -258,9 +282,10 @@ impl Shell {
 
     /// Whether the line above the page on show is the place for `item`.
     fn tells_here(&self, item: &Item) -> bool {
-        let of = |tab: &Tab| tab.0 == item.tab();
-        self.personal_tab()
-            .is_some_and(|shown| of(shown) || !self.personal.tabs.iter().any(|page| of(&page.tab)))
+        let personal = self.personal.tabs.iter().map(|page| (false, &page.tab));
+        let own = self.frame.tabs().iter().map(|row| (true, &row.tab));
+        self.file_place()
+            .is_some_and(|shown| item.of(shown) || !personal.chain(own).any(|tab| item.of(tab)))
     }
 
     /// Takes the word of a saved file down once its time in the line is over,
@@ -417,13 +442,28 @@ impl Shell {
         cx.notify();
     }
 
-    /// What the line above a personal page says of files, for native checks.
+    /// What the line above the page says of files, for native checks.
     #[doc(hidden)]
     pub fn file_line(&self) -> Option<String> {
         self.shown_file().map(|(item, waiting)| item.says(waiting))
     }
 
-    /// The part of the line above a personal page that is about files.
+    /// The bar above one of the window's own pages, about its files.
+    pub(in crate::macos) fn file_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.own_page()?;
+        let strip = self.file_strip(cx)?;
+        let bar = div()
+            .id("file-bar")
+            .flex()
+            .px_4()
+            .py_1()
+            .text_sm()
+            .bg(cx.theme().muted)
+            .child(strip);
+        Some(bar.into_any_element())
+    }
+
+    /// The part of the line above the page that is about files.
     pub(in crate::macos) fn file_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (item, waiting) = self.shown_file()?;
         let theme = cx.theme();
@@ -611,7 +651,7 @@ mod tests {
             assert_eq!(says(shell), "Save “a.pdf” from shop.example? (1 of 2)");
             assert_eq!(shell.strip(), banner, "who has the tab stays readable");
             assert_eq!(shell.notice_bar(), None, "no bar takes the page's height");
-            assert!(shell.personal.asks(&other));
+            assert!(shell.personal.asks((false, &other)));
 
             shell.answer_file(1, Choice::No, window, cx);
             assert_eq!(says(shell), "Save “b.pdf” from shop.example?");
@@ -634,7 +674,7 @@ mod tests {
 
             shell.select_personal(other.clone(), window, cx);
             assert_eq!(says(shell), "Save “c.pdf” from shop.example?");
-            assert!(!shell.personal.asks(&tab));
+            assert!(!shell.personal.asks((false, &tab)));
             event!(FileEvent::Ended(3));
             assert_eq!(shell.file_line(), None);
             // What a closed tab leaves is told where the person is.
@@ -673,7 +713,7 @@ mod tests {
                     unreachable!()
                 };
                 request.by_agent = by_agent;
-                assert_eq!(shell.wants_panel(&request), panel, "{id}");
+                assert_eq!(shell.wants_panel(false, &request), panel, "{id}");
                 let event = FileEvent::Asked(request);
                 shell.personal_reply(Reply::File(event, answers.clone()), window, cx);
             }
@@ -683,6 +723,66 @@ mod tests {
             shell.select_personal(other, window, cx);
             let line = shell.file_line();
             assert_eq!(line.as_deref(), Some("shop.example asks for files."));
+        });
+        done.unwrap();
+    }
+
+    #[gpui::test]
+    fn the_windows_own_tab_asks_in_a_bar_and_is_no_other_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let state = tempfile::tempdir().unwrap();
+        let (answers, _events) = Personal::new(state.path().into()).answer_files();
+        let done = window.update(cx, |shell, window, cx| {
+            let says = |shell: &Shell| shell.file_line().unwrap_or_default();
+            let mut frame = crate::Frame::default();
+            for id in ["t2", "t1"] {
+                frame.opened(Tab(id.into()));
+            }
+            shell.update(Update::Changed(frame), window, cx);
+            let own = shell.own_page().unwrap().tab.clone();
+            // A personal tab has the same id as the window's own.
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(8);
+            shell.personal.requests = Some(requests);
+            shell.personal.tabs.push(Page::new(own.clone()));
+            macro_rules! event {
+                ($event:expr) => {
+                    shell.update(Update::File($event, answers.clone()), window, cx)
+                };
+            }
+
+            let FileEvent::Asked(request) = asked(9, &own.0, AppWant::Files { multiple: false })
+            else {
+                unreachable!()
+            };
+            assert!(shell.wants_panel(true, &request));
+            assert!(!shell.wants_panel(false, &request));
+            event!(download(1, &own.0, "a.pdf"));
+            event!(download(2, &own.0, "b.pdf"));
+            assert_eq!(says(shell), "Save “a.pdf” from shop.example? (1 of 2)");
+            assert!(shell.file_bar(cx).is_some());
+            assert!(shell.personal.asks((true, &own)));
+            assert!(!shell.personal.asks((false, &own)));
+            shell.select_personal(own.clone(), window, cx);
+            assert_eq!(
+                shell.file_line(),
+                None,
+                "another tab of that id asks nothing"
+            );
+            shell.stop_watching(cx);
+            shell.answer_file(1, Choice::No, window, cx);
+            shell.save_file(2, "/tmp/elsewhere/b.pdf".into(), false, cx);
+            event!(download(3, &own.0, "c.pdf"));
+
+            // The next workspace has other tabs under these ids.
+            shell.own_pages_gone();
+            assert!(!shell.personal.asks((true, &own)));
+            assert_eq!(says(shell), "“b.pdf” could not be saved.");
         });
         done.unwrap();
     }
@@ -708,8 +808,20 @@ mod tests {
             }
             // One is there before the others have their names, one fails.
             shell.save_file(1, folder.join("a.pdf"), false, cx);
-            shell.personal_file(FileEvent::Saved(1, true), answers.clone(), window, cx);
-            shell.personal_file(FileEvent::Saved(4, false), answers.clone(), window, cx);
+            shell.page_file(
+                false,
+                FileEvent::Saved(1, true),
+                answers.clone(),
+                window,
+                cx,
+            );
+            shell.page_file(
+                false,
+                FileEvent::Saved(4, false),
+                answers.clone(),
+                window,
+                cx,
+            );
         });
         saving.unwrap();
         cx.run_until_parked();
@@ -753,11 +865,29 @@ mod tests {
             }
             shell.select_personal(tab, window, cx);
             for (id, tab) in [(1, "t1"), (2, "t2")] {
-                shell.personal_file(download(id, tab, "a.pdf"), answers.clone(), window, cx);
+                shell.page_file(
+                    false,
+                    download(id, tab, "a.pdf"),
+                    answers.clone(),
+                    window,
+                    cx,
+                );
                 shell.save_file(id, "/tmp/elsewhere/a.pdf".into(), false, cx);
-                shell.personal_file(FileEvent::Saved(id, true), answers.clone(), window, cx);
+                shell.page_file(
+                    false,
+                    FileEvent::Saved(id, true),
+                    answers.clone(),
+                    window,
+                    cx,
+                );
             }
-            shell.personal_file(download(3, "t1", "b.pdf"), answers.clone(), window, cx);
+            shell.page_file(
+                false,
+                download(3, "t1", "b.pdf"),
+                answers.clone(),
+                window,
+                cx,
+            );
         });
         shown.unwrap();
         cx.executor().advance_clock(SAVED_FOR);

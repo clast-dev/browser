@@ -205,9 +205,11 @@ thread_local! {
 
 /// A press arrived in `view`; the person's takes the next context menu back.
 pub(crate) fn note_press(view: &WKWebView, event: &NSEvent) {
-    if event.eventNumber() != EVENT_NUMBER {
+    let person = event.eventNumber() != EVENT_NUMBER;
+    if person {
         CONTROL_PRESSED.with_borrow_mut(|c| c.remove(&address(view)));
     }
+    crate::navigation::note_use(view, person);
 }
 
 /// Whether the context menu `view` is about to open came from the agent.
