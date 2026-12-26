@@ -439,6 +439,7 @@ impl SettingsView {
         match event {
             InputEvent::Change => {
                 self.typed.insert(id.to_owned());
+                self.told.retain(|(key, _)| *key != id);
                 false
             }
             InputEvent::PressEnter { .. } => true,
@@ -512,7 +513,10 @@ impl SettingsView {
                 && self.told.insert((key.name(), error))
             {
                 self.go_to(section, Target::Key(key), window, cx);
-                self.inputs[key.name()].update(cx, |input, cx| input.focus(window, cx));
+                // A file that cannot be read shows no fields.
+                if self.rows.is_ok() {
+                    self.inputs[key.name()].update(cx, |input, cx| input.focus(window, cx));
+                }
                 return false;
             }
         }
@@ -1193,6 +1197,20 @@ mod tests {
         assert_eq!(save(cx), (false, Some("4".to_owned())));
         type_in("5", cx);
         assert_eq!(save(cx), (true, Some("5".to_owned())), "corrected");
+        type_in("many", cx);
+        assert_eq!(save(cx), (false, Some("5".to_owned())), "a new edit");
+
+        // A broken file shows no field that could take the keys.
+        type_in("lots", cx);
+        std::fs::write(service::path(dir.path()), "[tabs").unwrap();
+        cx.executor().advance_clock(POLL * 2);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.rows.is_err());
+            assert!(!view.save_typed(window, cx));
+            assert!(view.focus.is_focused(window));
+            assert!(view.save_typed(window, cx));
+        });
     }
 
     /// Two values are refused, one as the person went on to the other
