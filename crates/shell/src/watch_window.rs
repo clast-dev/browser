@@ -16,8 +16,8 @@ use clast_browser_sdk::{
 };
 use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke,
-    MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Img,
+    Keystroke, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
     RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, SvgRenderer, Task, UTF16Selection,
     Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, img, point, prelude::*,
     px, rgb, size,
@@ -45,7 +45,7 @@ use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, 
 
 use crate::instance::{Claim, Request, claim};
 use crate::sessions::{SessionKey, canonical};
-use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar};
+use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar, theme};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
     dialog_origin, prompt_for,
@@ -54,12 +54,16 @@ use crate::watched_input::{
     Composer, Composition, Field, PageCursor, page_point, page_point_clamped, visible_char,
 };
 
-const BAR: Pixels = px(42.0);
-const DIALOG_LINE_HEIGHT: Pixels = px(20.);
+const BAR: f32 = 42.;
+const DIALOG_LINE_HEIGHT: f32 = 20.;
+/// The height a prompt needs with one line of its message in view, and what
+/// the note under a shortened message adds.
+const DIALOG_ROOM: f32 = 150.;
+const SHORTENED_ROOM: f32 = 24.;
 
 /// The rem this window's own views are laid out for. The component library's
 /// root sets the smaller one of the shared screens before each frame.
-const REM: Pixels = px(16.);
+const REM: f32 = 16.;
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
@@ -110,6 +114,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = gpui_platform::application();
     app.with_assets(ShellAssets).run(move |cx| {
         ui::init(cx);
+        let state_dir = endpoint.state_dir.as_deref();
+        theme::set_interface_size(state_dir.map_or(100, crate::interface_size), cx);
         history::bind_keys(cx);
         cx.set_app_identity("clast-browser", "Clast Browser");
         let svg = cx.svg_renderer();
@@ -545,7 +551,10 @@ struct WatchWindow {
     composing_in: Composition,
     prompt: Option<Prompt>,
     dialog_input: DialogInput,
+    /// Scrolls a dialog's message, or the whole dialog in a low page area.
     message_scroll: ScrollHandle,
+    /// The open dialog scrolls as a whole, as last drawn.
+    dialog_scrolls: Cell<bool>,
     popup: Option<popup::OpenPanel>,
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
@@ -606,6 +615,7 @@ impl WatchWindow {
             prompt: None,
             dialog_input: DialogInput::default(),
             message_scroll: ScrollHandle::new(),
+            dialog_scrolls: Cell::default(),
             popup: None,
             last_popup: None,
             address_bar: AddressBar::default(),
@@ -987,7 +997,7 @@ impl WatchWindow {
         // Printable keys still go to the local input handler.
         match dialog_key(kind, &stroke.key, modifiers.control, plain) {
             Some(DialogKey::ScrollLine(lines)) => {
-                self.scroll_message(DIALOG_LINE_HEIGHT * f32::from(lines), cx)
+                self.scroll_message(theme::ui(DIALOG_LINE_HEIGHT) * f32::from(lines), cx)
             }
             Some(DialogKey::ScrollPage(pages)) => {
                 self.scroll_message(
@@ -1012,6 +1022,7 @@ impl WatchWindow {
                     } else {
                         prompt.line.edit(&stroke.key);
                     }
+                    self.show_prompt_line();
                     cx.notify();
                 }
             }
@@ -1019,6 +1030,13 @@ impl WatchWindow {
             _ => {}
         }
         cx.stop_propagation();
+    }
+
+    /// The field of a prompt is at the end of the dialog.
+    fn show_prompt_line(&self) {
+        if self.prompt.is_some() && self.dialog_scrolls.get() {
+            self.message_scroll.scroll_to_bottom();
+        }
     }
 
     fn scroll_message(&self, distance: Pixels, cx: &mut Context<Self>) {
@@ -1144,6 +1162,7 @@ impl WatchWindow {
             if let Some(DriveInput::Text { text }) = edit(&mut self.composer) {
                 line.insert(&text);
             }
+            self.show_prompt_line();
             cx.notify();
         } else if self.can_reach_page()
             && self.popup.is_none()
@@ -1184,7 +1203,7 @@ impl WatchWindow {
         let gone = self.ended.is_some() && strip::is_gone(tabs, &self.tab.0);
         div()
             .id("strip")
-            .h(px(30.))
+            .h(theme::ui(30.))
             .flex_none()
             .px_3()
             .pb_1()
@@ -1230,8 +1249,8 @@ impl WatchWindow {
         let kind = opened.dialog.kind;
         let (title, accept, dismiss) = dialog_labels(kind);
         let enabled = self.can_answer();
-        let panel_width = (content_width(window) - px(32.)).min(px(520.));
-        let inset = px(8.);
+        let panel_width = (content_width(window) - theme::ui(32.)).min(theme::ui(520.));
+        let inset = theme::ui(8.);
         let prompt = self
             .prompt
             .as_ref()
@@ -1282,6 +1301,84 @@ impl WatchWindow {
             dialog_message(&opened.dialog.message.text)
         };
         let scroll = self.message_scroll.clone();
+        let room = DIALOG_ROOM + if truncated { SHORTENED_ROOM } else { 0. };
+        // Without a message there is nothing else to scroll.
+        let whole = message.is_empty() || self.page_bounds.get().size.height < theme::ui(room);
+        self.dialog_scrolls.set(whole);
+        let body = div()
+            .id(("dialog-body", id))
+            .min_h_0()
+            .p(inset)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(whole, |body| {
+                body.overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .restrict_scroll_to_axis()
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_base()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .text_color(rgb(0xb9c9dd))
+                    .child(div().flex_none().child(if leave {
+                        "Requested by"
+                    } else {
+                        "Message from"
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .child(origin),
+                    ),
+            )
+            .children(leave.then(|| {
+                div()
+                    .flex_none()
+                    .child("Changes you made may not be saved.")
+            }))
+            .children((!message.is_empty()).then(|| {
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(0x10151d))
+                    .when(whole, |message| message.flex_none())
+                    .when(!whole, |message| message.min_h_0().max_h(theme::ui(280.)))
+                    .child(
+                        div()
+                            .id(("message", id))
+                            .min_h_0()
+                            .px(inset)
+                            .when(!whole, |message| {
+                                message
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .restrict_scroll_to_axis()
+                            })
+                            .whitespace_normal()
+                            .child(message),
+                    )
+                    .when(!whole, |message| message.child(scrollbar(scroll.clone())))
+            }))
+            .children(truncated.then(|| div().flex_none().child("The page message was shortened.")))
+            .children(
+                (!self.control.driving).then(|| div().flex_none().child("Take control to answer.")),
+            )
+            .children(prompt)
+            .children(buttons);
         Some(
             div()
                 .id(("dialog", id))
@@ -1294,81 +1391,18 @@ impl WatchWindow {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
+                        .relative()
                         .w(panel_width)
                         .max_h_full()
-                        .p(inset)
                         .flex()
                         .flex_col()
-                        .gap_1()
                         .bg(rgb(0x263346))
                         .text_color(rgb(0xf1f5f9))
                         .text_sm()
-                        .line_height(DIALOG_LINE_HEIGHT)
+                        .line_height(theme::ui(DIALOG_LINE_HEIGHT))
                         .rounded_md()
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_base()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_shrink_0()
-                                .gap_1()
-                                .text_color(rgb(0xb9c9dd))
-                                .child(div().flex_none().child(if leave {
-                                    "Requested by"
-                                } else {
-                                    "Message from"
-                                }))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis_start()
-                                        .child(origin),
-                                ),
-                        )
-                        .children(leave.then(|| {
-                            div()
-                                .flex_none()
-                                .child("Changes you made may not be saved.")
-                        }))
-                        .children((!message.is_empty()).then(|| {
-                            div()
-                                .relative()
-                                .min_h_0()
-                                .max_h(px(280.))
-                                .flex()
-                                .flex_col()
-                                .bg(rgb(0x10151d))
-                                .child(
-                                    div()
-                                        .id(("message", id))
-                                        .min_h_0()
-                                        .px(inset)
-                                        .overflow_y_scroll()
-                                        .track_scroll(&scroll)
-                                        .restrict_scroll_to_axis()
-                                        .whitespace_normal()
-                                        .child(message),
-                                )
-                                .child(scrollbar(scroll))
-                        }))
-                        .children(
-                            truncated.then(|| {
-                                div().flex_none().child("The page message was shortened.")
-                            }),
-                        )
-                        .children(
-                            (!self.control.driving)
-                                .then(|| div().flex_none().child("Take control to answer.")),
-                        )
-                        .children(prompt)
-                        .children(buttons),
+                        .child(body)
+                        .when(whole, |panel| panel.child(scrollbar(scroll))),
                 ),
         )
     }
@@ -1383,7 +1417,7 @@ fn line_field(
     window: &Window,
     cx: &mut Context<WatchWindow>,
 ) -> impl IntoElement + use<> {
-    let inset = px(8.);
+    let inset = theme::ui(8.);
     let (before, selected, after) = line.parts();
     let all_selected = !selected.is_empty() && before.is_empty() && after.is_empty();
     let selection = if view.composer.marked().is_empty() {
@@ -1417,7 +1451,7 @@ fn line_field(
         .flex_none()
         .items_center()
         .px(inset)
-        .h(px(30.))
+        .h(theme::ui(30.))
         .border_1()
         .border_color(rgb(0x7196c2))
         .rounded_sm()
@@ -1436,7 +1470,7 @@ fn line_field(
                     .child(
                         div()
                             .w(caret_width)
-                            .h(px(16.))
+                            .h(theme::ui(16.))
                             .flex_none()
                             .bg(rgb(0xf1f5f9)),
                     )
@@ -1572,7 +1606,7 @@ impl EntityInputHandler for WatchWindow {
 
 impl Render for WatchWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_rem_size(REM);
+        window.set_rem_size(theme::ui(REM));
         let driving = self.control.driving;
         let label = if driving { "Hand back" } else { "Take control" };
         let ended = self.ended.is_some();
@@ -1618,7 +1652,7 @@ impl Render for WatchWindow {
         let view = cx.entity();
         let enabled = live && self.pending.is_none();
         let toolbar_row = div()
-            .h(BAR)
+            .h(theme::ui(BAR))
             .flex_none()
             .px_3()
             .gap_3()
@@ -1661,12 +1695,12 @@ impl Render for WatchWindow {
                     .flex_1()
                     .truncate()
                     .text_sm()
-                    .line_height(px(16.))
+                    .line_height(theme::ui(16.))
                     .child(status),
             )
             .child(
                 div()
-                    .max_w(px(130.))
+                    .max_w(theme::ui(130.))
                     .truncate()
                     .text_sm()
                     .child(format!("Tab {}", self.tab.0)),
@@ -1683,12 +1717,12 @@ impl Render for WatchWindow {
             .children(notice.map(|message| {
                 div()
                     .id("notice")
-                    .max_h(px(54.))
+                    .max_h(theme::ui(54.))
                     .overflow_y_scroll()
                     .px_3()
                     .pb_2()
                     .text_sm()
-                    .line_height(px(18.))
+                    .line_height(theme::ui(18.))
                     .whitespace_normal()
                     .child(message.to_owned())
             }))
@@ -1875,10 +1909,7 @@ impl Render for WatchWindow {
                         }
                     }))
                     .children(self.frame.as_ref().map(|frame| {
-                        img(frame.image.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain)
-                            .when(ended, |image| image.opacity(0.4))
+                        page_picture(frame.image.clone()).when(ended, |image| image.opacity(0.4))
                     }))
                     // An element hears moves only while hovered; a drag goes on
                     // outside the page.
@@ -1887,7 +1918,14 @@ impl Render for WatchWindow {
                             |_, _, _| {},
                             move |bounds, (), window, cx| {
                                 let state = view.read(cx);
-                                state.page_bounds.set(bounds);
+                                let before = state.page_bounds.replace(bounds);
+                                // A dialog is laid out for the page area.
+                                if before.size != bounds.size && state.control.dialog.is_some() {
+                                    let view = view.clone();
+                                    window.on_next_frame(move |_, cx| {
+                                        view.update(cx, |_, cx| cx.notify());
+                                    });
+                                }
                                 if state.can_reach_page()
                                     && state.popup.is_none()
                                     && state.address_bar.edit().is_none()
@@ -1951,6 +1989,17 @@ impl Render for WatchWindow {
                     .children(self.dialog_panel(window, cx)),
             )
     }
+}
+
+/// The page, drawn where [`point_on_frame`] looks for it. In the flow the
+/// image's own aspect ratio would win over the height of the page area.
+fn page_picture(image: Arc<RenderImage>) -> Img {
+    img(image)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .object_fit(ObjectFit::Contain)
 }
 
 fn point_on_frame(
@@ -2078,8 +2127,8 @@ mod tests {
                 size(viewport.width, viewport.height - toolbar_height),
             )
         };
-        let normal = frame_bounds(BAR);
-        let with_notice = frame_bounds(BAR + px(36.));
+        let normal = frame_bounds(px(BAR));
+        let with_notice = frame_bounds(px(BAR + 36.));
         let center = point(px(210.), px(169.));
         assert_eq!(
             point_on_frame(center, with_notice, css, false),
@@ -2089,12 +2138,56 @@ mod tests {
             point_on_frame(center, normal, css, false),
             Some([400., 200.])
         );
-        let notice = point(px(210.), BAR + px(10.));
+        let notice = point(px(210.), px(BAR + 10.));
         assert!(point_on_frame(notice, with_notice, css, false).is_none());
         assert_eq!(
             point_on_frame(notice, with_notice, css, true),
             Some([400., 0.])
         );
+    }
+
+    /// The page area under a toolbar, as the window lays it out.
+    struct PageArea {
+        toolbar: Pixels,
+        image: Arc<RenderImage>,
+    }
+
+    impl Render for PageArea {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let picture = page_picture(self.image.clone());
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().h(self.toolbar).flex_none())
+                .child(
+                    div()
+                        .debug_selector(|| "page".into())
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(picture.debug_selector(|| "picture".into())),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn the_page_is_drawn_where_the_pointer_looks_for_it(cx: &mut gpui::TestAppContext) {
+        let page = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"/>"#;
+        let image = Image::from_bytes(ImageFormat::Svg, page.to_vec());
+        let image = image.to_image_data(cx.update(|cx| cx.svg_renderer()));
+        let image = image.unwrap();
+        // Wider and narrower than the page's own shape.
+        for toolbar in [px(162.), px(20.)] {
+            let image = image.clone();
+            let (_, cx) = cx.add_window_view(|_, _| PageArea { toolbar, image });
+            cx.simulate_resize(size(px(960.), px(650.)));
+            cx.run_until_parked();
+            let page = cx.debug_bounds("page").unwrap();
+            assert_eq!(page.size.height, px(650.) - toolbar);
+            assert_eq!(cx.debug_bounds("picture"), Some(page));
+        }
     }
 
     #[test]
