@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use super::home::{HomeWindow, NO_ANSWER, failure};
 use super::replace_view;
-use crate::sessions::POLL_EVERY;
+use crate::sessions::{POLL_EVERY, SessionKey};
 use crate::ui::theme;
 use crate::ui::usage::{UsageEvent, UsageView};
 use crate::usage::{Options, Process, Reading, sample, sample_stats};
@@ -67,7 +67,7 @@ pub(super) struct UsageWindow {
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
     /// The session marked in the list the person came from.
-    selected: Option<String>,
+    selected: Option<SessionKey>,
     /// Why the last read failed.
     error: Option<SharedString>,
     /// Why the gauge's options are not kept.
@@ -81,7 +81,7 @@ impl UsageWindow {
         endpoint: Endpoint,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
-        selected: Option<String>,
+        selected: Option<SessionKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {

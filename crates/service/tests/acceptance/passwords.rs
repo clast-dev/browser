@@ -93,6 +93,18 @@ async fn serve() -> u16 {
                          <button onclick=\"m.ariaLabel = 'Options ' + c.value; this.textContent = 'Shown'\">Show</button>\
                          <a href=# style=display:block><div id=m role=menu aria-label=Options>Archive</div></a>"
                         .to_owned(),
+                    // The field is in a shadow root of another one, and the button in
+                    // neither.
+                    "/shadow" => "<title>Login</title><x-outer></x-outer>\
+                         <button onclick=\"const f = document.querySelector('x-outer').shadowRoot\
+                         .querySelector('x-inner').shadowRoot.querySelector('input'); const v = f.value;\
+                         f.remove(); o.textContent = 'Typed ' + v; fetch('/next?' + v)\">Show</button>\
+                         <p id=o></p><script>\
+                         const define = (name, html) => customElements.define(name, class extends HTMLElement {\
+                         connectedCallback() { this.attachShadow({ mode: 'open' }).innerHTML = html; } });\
+                         define('x-inner', '<label>Code <input type=password value=Hunter22></label>');\
+                         define('x-outer', '<x-inner></x-inner>');</script>"
+                        .to_owned(),
                     "/telling" => format!(
                         "<title>Login</title>\
                          <label>Code <input id=c type=password></label>\
@@ -212,6 +224,33 @@ async fn a_snapshot_hides_a_password_whose_field_is_gone() {
     let hidden = format!("http://[secret].localhost:{port}");
     assert_eq!(next.url, format!("{hidden}/next"));
     assert_eq!(next.content.origin, hidden);
+}
+
+/// #651: nobody edits the field, and no selector of the document finds it.
+#[tokio::test]
+async fn a_password_that_came_filled_in_a_nested_shadow_root_is_hidden() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://a.localhost:{port}/shadow");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let show = ref_of(&text, "button \"Show\"");
+    agent.click(&tab, &show).await.unwrap();
+    let text = shows(agent, &tab, "Typed ").await;
+    assert!(text.contains("text \"Typed [secret]\""), "{text}");
+    let sent = async {
+        loop {
+            let requests = agent.inspect().network(&tab, NetworkFilter::default());
+            let requests = requests.await.unwrap().requests;
+            if let Some(sent) = requests.into_iter().find(|r| r.url.contains("/next")) {
+                break sent.url;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let sent = tokio::time::timeout(Duration::from_secs(10), sent).await;
+    let hidden = format!("http://a.localhost:{port}/next?[secret]");
+    assert_eq!(sent.unwrap(), hidden);
 }
 
 #[tokio::test]

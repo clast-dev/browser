@@ -55,7 +55,7 @@ async fn wait_for<T>(
 
 impl Env<'_> {
     fn counts(&self, cx: &mut AsyncApp) -> (usize, usize) {
-        cx.read_entity(&self.shell, |shell, _| shell.session_counts())
+        cx.read_entity(&self.shell, |shell, cx| shell.session_counts(cx))
     }
 
     async fn counts_become(&self, cx: &mut AsyncApp, label: &str, want: (usize, usize)) {
@@ -2107,10 +2107,10 @@ async fn check(cx: &mut AsyncApp, env: Env<'_>, state_dir: PathBuf) {
             cx,
             "the browser's totals and the watched tab's heap",
             |cx| {
-                cx.read_entity(&env.shell, |shell, _| {
-                    let totals = shell.stats_totals()?;
+                cx.read_entity(&env.shell, |shell, cx| {
+                    let totals = shell.stats_totals(cx)?;
                     let heap = format!("{}: ≈", tab.0);
-                    let card = shell.session_card(&first)?;
+                    let card = shell.session_card(&first, cx)?;
                     (totals.contains("Memory")
                         && card
                             .iter()

@@ -214,8 +214,8 @@ async fn check(
         runtime,
     };
     wait_for(cx, "the kept space, settled", |cx| {
-        cx.read_entity(&env.shell, |shell, _| {
-            (shell.session_counts().1 == 1).then_some(())
+        cx.read_entity(&env.shell, |shell, cx| {
+            (shell.session_counts(cx).1 == 1).then_some(())
         })
     })
     .await;
@@ -315,8 +315,8 @@ async fn check(
     println!("ok the_toolbar_follows_the_shown_tab_and_gives_the_own_one_back");
 
     env.act(cx, |shell, cx| shell.end_session(SPACE.into(), cx));
-    let asked = cx.read_entity(&env.shell, |shell, _| {
-        shell.deleting_space().map(str::to_owned)
+    let asked = cx.read_entity(&env.shell, |shell, cx| {
+        shell.deleting_space(cx).map(str::to_owned)
     });
     assert_eq!(asked.as_deref(), Some(SPACE));
     capture(cx, &env.native, "space-delete").await;

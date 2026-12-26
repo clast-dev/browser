@@ -1,117 +1,40 @@
-//! The window's start screen: the agents' sessions, those that wait for the
-//! person first. Choosing one watches it.
+//! The window's start screen: the shared view of the agents' sessions, those
+//! that wait for the person first. Choosing one watches it.
 
-use std::{
-    io::ErrorKind,
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{BrowserMode, Endpoint, Error, SessionInfo, Tab};
+use clast_browser_sdk::{Client, Endpoint, Error, SessionInfo, Stats, Tab};
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, Modifiers, ScrollHandle, SharedString, SvgRenderer, Task,
-    Window, div, prelude::*, px, rgb,
+    Context, Entity, FocusHandle, KeyDownEvent, Modifiers, SharedString, Subscription, SvgRenderer,
+    Task, Window, div, prelude::*,
 };
-use tokio::sync::watch;
+use gpui_component::{
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::history::HistoryWindow;
-use super::strip::{canonical, clean, cut, next_poll};
+use super::strip::next_poll;
 use super::usage::UsageWindow;
-use super::{Link, REM, WatchWindow, connect_driver, replace_view, scrollbar};
-use crate::sessions::groups;
-use crate::status::reason;
-use crate::ui::RAW_KEYS;
+use super::{Link, WatchWindow, connect_driver, replace_view};
+use crate::sessions::{Change, POLL_EVERY, SessionKey, lost};
+use crate::ui::sessions::{Layout, SessionsEvent, SessionsView};
+use crate::ui::{RAW_KEYS, theme};
+use crate::usage::sample_stats;
 use crate::watched_input::connection_message;
-
-/// Longer texts an agent wrote end in an ellipsis.
-const MAX_TEXT: usize = 200;
 
 const NOT_RUNNING: &str = "The browser service is not running. It starts when an agent needs it.";
 pub(super) const NO_ANSWER: &str = "The browser service does not answer.";
-const NO_SESSIONS: &str = "No sessions yet. An agent's session shows here once it starts.";
+const LOST: &str = "The connection to the browser service was lost.";
+const RECONNECTED: &str = "The connection to the browser service was lost. Try again.";
 
-/// One session as the list shows it.
-#[derive(Clone, Debug, PartialEq)]
-struct Entry {
-    id: String,
-    color: u32,
-    glyph: String,
-    label: String,
-    detail: String,
-    /// What the session's agent asks the person for.
-    needs: Vec<String>,
-    /// The tab to watch: the first one that needs the person, else the one
-    /// opened last. A session without one cannot be watched.
-    tab: Option<String>,
-}
-
-/// The sessions, those that need the person first.
-fn entries(sessions: &[SessionInfo], now_ms: u64) -> Vec<Entry> {
-    let groups = groups(sessions, now_ms, &[]);
-    let mut entries: Vec<_> = groups
-        .active
-        .into_iter()
-        .chain(groups.settled)
-        .map(|row| {
-            let session = sessions.iter().find(|session| session.id == row.id);
-            let requests = session.map_or(&[][..], |session| &session.human_requests);
-            let asked = requests.iter().map(|request| canonical(&request.tab));
-            // The Mac's sidebar leaves out settled sessions. Watching one
-            // loads its tab again.
-            let watchable = session
-                .filter(|session| session.mode == Some(BrowserMode::Headless))
-                .map_or(&row.watchable, |session| &session.open_tabs);
-            let watchable: Vec<_> = watchable.iter().map(|tab| canonical(tab)).collect();
-            Entry {
-                tab: asked
-                    .into_iter()
-                    .find(|tab| watchable.contains(tab))
-                    .or_else(|| watchable.last().cloned()),
-                needs: requests
-                    .iter()
-                    .map(|request| {
-                        let detail = clean(request.detail.as_deref().unwrap_or_default());
-                        let needs = format!("Needs you: {}", reason(request.reason));
-                        match detail.as_str() {
-                            "" => needs,
-                            detail => format!("{needs} — {}", cut(detail, MAX_TEXT)),
-                        }
-                    })
-                    .collect(),
-                detail: match watchable.is_empty() {
-                    true => format!("{} · {} · nothing to watch", row.engine, row.detail()),
-                    false => format!("{} · {}", row.engine, row.detail()),
-                },
-                label: cut(&clean(&row.label), MAX_TEXT),
-                id: row.id,
-                color: row.color,
-                glyph: row.glyph,
-            }
-        })
-        .collect();
-    entries.sort_by_key(|entry| entry.needs.is_empty());
-    entries
-}
-
-/// The place of the session the keys go to from `selected`: the next or the
-/// previous one with a tab to watch, around the ends.
-fn neighbor(entries: &[Entry], selected: Option<&str>, forward: bool) -> Option<usize> {
-    let places: Vec<_> = (0..entries.len())
-        .filter(|&place| entries[place].tab.is_some())
-        .collect();
-    let last = places.len().checked_sub(1)?;
-    let at = places
-        .iter()
-        .position(|&place| Some(entries[place].id.as_str()) == selected);
-    let next = match (at, forward) {
-        (Some(at), true) if at < last => at + 1,
-        (_, true) => 0,
-        (Some(at), false) if at > 0 => at - 1,
-        (_, false) => last,
-    };
-    Some(places[next])
-}
+/// How long the service may take for its stats or one change.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// Why there is no list, for the person.
 pub(super) fn failure(error: &Error, state_dir: Option<&Path>) -> String {
@@ -121,27 +44,69 @@ pub(super) fn failure(error: &Error, state_dir: Option<&Path>) -> String {
         error.kind(),
         ErrorKind::ConnectionRefused | ErrorKind::NotFound
     ));
-    if never_ran || stopped {
-        NOT_RUNNING.into()
-    } else {
-        connection_message(error).map_or_else(|| error.to_string(), str::to_owned)
+    match error {
+        _ if never_ran || stopped => NOT_RUNNING.into(),
+        // The next poll says more.
+        _ if lost(error) => LOST.into(),
+        _ => connection_message(error).map_or_else(|| error.to_string(), str::to_owned),
     }
 }
 
-type Listing = Result<Vec<Entry>, String>;
+/// The sessions, or for the person why there is no list.
+type Listing = Result<Vec<SessionInfo>, String>;
 
-/// Reads the sessions while the start screen is open. It starts no service;
-/// one from `install-service` starts on the connection. `None` until the
-/// first answer.
-async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing>>) {
-    let mut client = None;
+/// Numbers the connections to the service. A session's id means the same
+/// session only on the connection that listed it: a restarted service gives
+/// the ids to others.
+type Connection = u64;
+
+enum Update {
+    /// The sessions, from this connection.
+    Listed(Connection, Listing),
+    /// What the sessions cost, and when that was read; `None` when the
+    /// service did not say.
+    Stats(Option<(Stats, Instant)>),
+    /// The service's answer to a change, with why it refused.
+    Changed(Change, Option<String>),
+}
+
+/// Reads the sessions while the start screen is open, and asks the service
+/// for the person's changes in their order. It starts no service; one from
+/// `install-service` starts on the connection. A change asked for before the
+/// screen went still reaches the service.
+async fn serve_sessions(
+    endpoint: Endpoint,
+    mut asked: mpsc::UnboundedReceiver<(Connection, Change)>,
+    updates: mpsc::UnboundedSender<Update>,
+) {
+    let mut client: Option<Client> = None;
+    let mut connection = 0;
     let mut wait = Duration::ZERO;
     let mut slow = false;
+    let mut last = None;
     loop {
         tokio::select! {
-            () = updates.closed() => return,
+            biased;
+            ask = asked.recv() => {
+                let Some((from, change)) = ask else { return };
+                let error = match client.as_mut().filter(|_| from == connection) {
+                    None => Some(RECONNECTED.into()),
+                    Some(open) => match timeout(ANSWER_WITHIN, change.run(open)).await {
+                        Ok(done) => done.err(),
+                        Err(_) => {
+                            // Its answer may still come, on this connection.
+                            client = None;
+                            Some(NO_ANSWER.into())
+                        }
+                    },
+                };
+                updates.send(Update::Changed(change, error)).ok();
+                wait = Duration::ZERO;
+                continue;
+            }
             () = tokio::time::sleep(wait) => {}
         }
+        connection += Connection::from(client.is_none());
         let listed = timeout(Duration::from_secs(3), async {
             connect_driver(&mut client, &endpoint)
                 .await?
@@ -152,12 +117,7 @@ async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing
         .await;
         wait = next_poll(wait, matches!(listed, Ok(Ok(_))));
         let listing = match listed {
-            Ok(Ok(sessions)) => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |now| now.as_millis() as u64);
-                Ok(entries(&sessions, now))
-            }
+            Ok(Ok(sessions)) => Ok(sessions),
             Ok(Err(error)) => {
                 client = None;
                 Err(failure(&error, endpoint.state_dir.as_deref()))
@@ -172,13 +132,32 @@ async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing
             }
         };
         slow = false;
-        updates.send_if_modified(|current| {
-            let changed = current.as_ref() != Some(&listing);
-            if changed {
-                *current = Some(listing);
-            }
-            changed
-        });
+        let listed = Some((connection, listing));
+        // While there is no list, the number says nothing.
+        let same = match (&last, &listed) {
+            (Some((_, Err(before))), Some((_, Err(now)))) => before == now,
+            (last, listed) => last == listed,
+        };
+        if !same && let Some((connection, listing)) = listed.clone() {
+            updates.send(Update::Listed(connection, listing)).ok();
+            last = listed;
+        }
+    }
+}
+
+/// Reads what the sessions cost while the start screen is open.
+async fn poll_stats(endpoint: Endpoint, updates: mpsc::UnboundedSender<Update>) {
+    let mut ticks = tokio::time::interval(POLL_EVERY);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let read = tokio::select! {
+            () = updates.closed() => return,
+            read = timeout(ANSWER_WITHIN, sample_stats(&endpoint, None)) => read,
+        };
+        let stats = read.ok().and_then(Result::ok);
+        let stats = stats.map(|(stats, reading)| (stats, reading.at));
+        updates.send(Update::Stats(stats)).ok();
     }
 }
 
@@ -187,10 +166,15 @@ pub(super) struct HomeWindow {
     endpoint: Endpoint,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
-    listing: Option<Listing>,
-    /// The session the keys chose, at first the one just left.
-    selected: Option<String>,
-    scroll: ScrollHandle,
+    view: Entity<SessionsView>,
+    asks: mpsc::UnboundedSender<(Connection, Change)>,
+    /// The connection the shown sessions come from.
+    connection: Connection,
+    /// What to say in place of the sessions.
+    message: Option<SharedString>,
+    /// Why the last change did not happen.
+    refused: Option<SharedString>,
+    _events: Subscription,
     _listener: Task<()>,
 }
 
@@ -201,30 +185,35 @@ impl HomeWindow {
         endpoint: Endpoint,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
-        left: Option<String>,
+        left: Option<SessionKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         window.set_window_title("Clast Browser");
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let (listed, mut updates) = watch::channel(None);
-        tasks.spawn(poll_sessions(endpoint.clone(), listed));
-        let listener = cx.spawn_in(window, async move |this, window| {
-            while updates.changed().await.is_ok() {
-                let listing = updates.borrow_and_update().clone();
-                let shown = this.update_in(window, |view, _, cx| {
-                    let before = view.selected_place();
-                    view.listing = listing;
-                    // The chosen session stays in view when the order changes.
-                    if let Some(place) = view.selected_place()
-                        && before != Some(place)
-                    {
-                        view.scroll.scroll_to_item(place);
-                    }
-                    cx.notify();
-                });
-                if shown.is_err() {
+        let view = cx.new(|_| {
+            let mut view = SessionsView::new(Layout::Page);
+            view.selected = left;
+            view
+        });
+        let events = cx.subscribe_in(&view, window, |home, _, event, window, cx| match event {
+            // Only a section has the header that toggles it.
+            SessionsEvent::Toggle => {}
+            SessionsEvent::Watch { session, tab, .. } => home.watch(session, tab, window, cx),
+            SessionsEvent::Ask(change) => {
+                home.refused = None;
+                home.asks.send((home.connection, change.clone())).ok();
+                cx.notify();
+            }
+        });
+        let (updates, mut updated) = mpsc::unbounded_channel();
+        let (asks, asked) = mpsc::unbounded_channel();
+        tasks.spawn(poll_stats(endpoint.clone(), updates.clone()));
+        tasks.spawn(serve_sessions(endpoint.clone(), asked, updates));
+        let listener = cx.spawn(async move |this, cx| {
+            while let Some(update) = updated.recv().await {
+                if this.update(cx, |home, cx| home.take(update, cx)).is_err() {
                     break;
                 }
             }
@@ -234,68 +223,82 @@ impl HomeWindow {
             endpoint,
             tasks,
             svg,
-            listing: None,
-            selected: left,
-            scroll: ScrollHandle::new(),
+            view,
+            asks,
+            connection: 0,
+            message: Some("Connecting…".into()),
+            refused: None,
+            _events: events,
             _listener: listener,
         }
     }
 
-    fn entries(&self) -> &[Entry] {
-        match &self.listing {
-            Some(Ok(entries)) => entries,
-            _ => &[],
+    fn take(&mut self, update: Update, cx: &mut Context<Self>) {
+        match update {
+            Update::Listed(connection, listing) => {
+                let (sessions, message) = match listing {
+                    Ok(sessions) => (Some(sessions), None),
+                    Err(message) => (None, Some(message.into())),
+                };
+                if message.is_some() {
+                    // The message says why nothing works now.
+                    self.refused = None;
+                }
+                self.message = message;
+                let before = std::mem::replace(&mut self.connection, connection);
+                self.view.update(cx, |view, cx| {
+                    // Stats read while the first one opened stay.
+                    if before != 0 && before != connection {
+                        view.disconnect(cx);
+                    }
+                    view.acts = sessions.is_some();
+                    view.set_list(sessions, cx);
+                });
+                cx.notify();
+            }
+            Update::Stats(stats) => self.view.update(cx, |view, cx| {
+                view.show_stats(stats.map(|(stats, at)| (Rc::new(stats), at)), cx);
+            }),
+            Update::Changed(change, None) => self.view.update(cx, |view, cx| {
+                view.done(&change);
+                cx.notify();
+            }),
+            Update::Changed(change, Some(error)) => {
+                self.view.update(cx, |view, cx| view.failed(&change, cx));
+                self.refused = Some(error.into());
+                cx.notify();
+            }
         }
     }
 
-    fn selected_place(&self) -> Option<usize> {
-        let selected = self.selected.as_ref()?;
-        self.entries()
-            .iter()
-            .position(|entry| entry.id == *selected)
-    }
-
-    /// Tab and the arrows choose a session, Enter and Space watch it.
+    /// Tab and the arrows choose a session, Enter and Space watch it, Delete
+    /// ends it, R revives it and Ctrl+Z takes the last end back.
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let forward = match event.keystroke.key.as_str() {
-            "h" if event.keystroke.modifiers == Modifiers::control() => {
-                if !event.is_held {
-                    self.show_history(true, window, cx);
-                }
-                return cx.stop_propagation();
-            }
-            "u" if event.keystroke.modifiers == Modifiers::control() => {
-                if !event.is_held {
-                    self.show_usage(window, cx);
-                }
-                return cx.stop_propagation();
-            }
-            "tab" => !event.keystroke.modifiers.shift,
-            "down" => true,
-            "up" => false,
+        let modifiers = event.keystroke.modifiers;
+        let control = modifiers == Modifiers::control();
+        let view = self.view.clone();
+        match event.keystroke.key.as_str() {
+            "tab" => view.update(cx, |view, cx| view.step(!modifiers.shift, cx)),
+            "down" => view.update(cx, |view, cx| view.step(true, cx)),
+            "up" => view.update(cx, |view, cx| view.step(false, cx)),
+            "h" | "u" | "z" if control && event.is_held => {}
+            "h" if control => self.show_history(true, window, cx),
+            "u" if control => self.show_usage(window, cx),
+            "z" if control => view.update(cx, |view, cx| view.undo_last(cx)),
             "enter" | "space" if !event.is_held => {
-                if let Some(place) = self.selected_place()
-                    && let Entry {
-                        id, tab: Some(tab), ..
-                    } = &self.entries()[place]
-                {
-                    self.watch(id, tab, window, cx);
-                }
-                return cx.stop_propagation();
+                view.update(cx, |view, cx| view.watch_selected(cx));
             }
+            "delete" | "r" if event.is_held || modifiers.modified() => return,
+            "delete" => view.update(cx, |view, cx| view.end_selected(cx)),
+            "r" => view.update(cx, |view, cx| view.revive_selected(cx)),
             _ => return,
-        };
-        if let Some(place) = neighbor(self.entries(), self.selected.as_deref(), forward) {
-            self.selected = Some(self.entries()[place].id.clone());
-            self.scroll.scroll_to_item(place);
-            cx.notify();
         }
         cx.stop_propagation();
     }
 
     fn show_history(&self, by_keys: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let (svg, selected) = (self.svg.clone(), self.selected.clone());
+        let (svg, selected) = (self.svg.clone(), self.view.read(cx).selected.clone());
         replace_view(window, cx, |window, cx| {
             HistoryWindow::new(endpoint, tasks, svg, selected, by_keys, window, cx)
         });
@@ -303,249 +306,90 @@ impl HomeWindow {
 
     fn show_usage(&self, window: &mut Window, cx: &mut Context<Self>) {
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let (svg, selected) = (self.svg.clone(), self.selected.clone());
+        let (svg, selected) = (self.svg.clone(), self.view.read(cx).selected.clone());
         replace_view(window, cx, |window, cx| {
             UsageWindow::new(endpoint, tasks, svg, selected, window, cx)
         });
     }
 
-    fn watch(&self, session: &str, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn watch(&self, session: &SessionKey, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         let link = Link {
             endpoint: self.endpoint.clone(),
-            session: session.to_owned(),
+            session: session.id.clone(),
+            created_ms: Some(session.created_ms),
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         };
-        let tab = Tab(tab.to_owned());
+        let tab = tab.clone();
         replace_view(window, cx, |window, cx| {
             WatchWindow::new(link, tab, window, cx)
         });
     }
-
-    fn row(&self, entry: &Entry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (session, tab) = (entry.id.clone(), entry.tab.clone());
-        let selected = self.selected.as_ref() == Some(&entry.id);
-        let target = tab.as_deref().unwrap_or_default();
-        div()
-            // By session and tab, not place: a press whose row moves or gets
-            // another tab before the release opens nothing else.
-            .id(SharedString::from(format!("session:{}:{target}", entry.id)))
-            .flex_none()
-            .p_3()
-            .gap_3()
-            .flex()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(match (selected, entry.needs.is_empty()) {
-                (true, _) => 0xf1f5f9,
-                (false, true) => 0x2f3d52,
-                (false, false) => 0xe69f00,
-            }))
-            .bg(rgb(if selected { 0x375d8c } else { 0x1a2433 }))
-            .when_some(tab, |row, tab| {
-                row.cursor_pointer()
-                    .when(!selected, |row| row.hover(|row| row.bg(rgb(0x263346))))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.watch(&session, &tab, window, cx);
-                    }))
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(28.))
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(rgb(0x10151d))
-                    .bg(rgb(entry.color))
-                    .child(entry.glyph.clone()),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().truncate().child(entry.label.clone()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(if selected { 0xf1f5f9 } else { 0xa9b8cc }))
-                            .child(entry.detail.clone()),
-                    )
-                    .children(entry.needs.iter().map(|needs| {
-                        div()
-                            .text_sm()
-                            .whitespace_normal()
-                            .text_color(rgb(0xffc857))
-                            .child(needs.clone())
-                    })),
-            )
-    }
 }
 
 impl Render for HomeWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let button = |id: &'static str, label: &'static str| {
+            Button::new(id).ghost().small().label(label).flex_shrink_0()
+        };
+        let line = |text: &SharedString| {
             div()
-                .id(id)
                 .flex_none()
-                .px_3()
-                .py_1()
-                .rounded_sm()
-                .bg(rgb(0x465269))
-                .cursor_pointer()
-                .child(label)
+                .px(theme::ui(12.))
+                .py(theme::ui(8.))
+                .child(text.clone())
         };
-        window.set_rem_size(REM);
-        let message = match &self.listing {
-            None => Some("Connecting…".to_owned()),
-            Some(Err(message)) => Some(message.clone()),
-            Some(Ok(entries)) if entries.is_empty() => Some(NO_SESSIONS.to_owned()),
-            Some(Ok(_)) => None,
-        };
+        let refused = self.refused.as_ref();
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x10151d))
-            .text_color(rgb(0xf1f5f9))
+            .bg(theme::BG)
+            .text_color(theme::FG)
+            .text_size(theme::ui(theme::TEXT_SM))
             .key_context(RAW_KEYS)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .child(
                 div()
                     .flex_none()
-                    .px_4()
-                    .py_3()
+                    .min_h(theme::ui(44.))
+                    .px(theme::ui(12.))
                     .flex()
                     .items_center()
-                    .bg(rgb(0x263346))
-                    .child(div().flex_1().child("Agent sessions"))
-                    .gap_2()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(theme::LINE)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(theme::FG_3)
+                            .child("Agent sessions"),
+                    )
                     .child(
                         button("usage", "Usage").on_click(
-                            cx.listener(|view, _, window, cx| view.show_usage(window, cx)),
+                            cx.listener(|home, _, window, cx| home.show_usage(window, cx)),
                         ),
                     )
                     .child(button("history", "History").on_click(
-                        cx.listener(|view, _, window, cx| view.show_history(false, window, cx)),
+                        cx.listener(|home, _, window, cx| home.show_history(false, window, cx)),
                     )),
             )
-            .children(message.map(|message| {
-                div()
-                    .p_4()
-                    .text_color(rgb(0xa9b8cc))
-                    .whitespace_normal()
-                    .child(message)
-            }))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .id("sessions")
-                            .size_full()
-                            .p_4()
-                            .gap_2()
-                            .flex()
-                            .flex_col()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .children(self.entries().iter().map(|entry| self.row(entry, cx))),
-                    )
-                    .child(scrollbar(self.scroll.clone())),
-            )
+            .children(refused.map(|error| line(error).text_color(theme::NEGATIVE)))
+            .map(|home| match &self.message {
+                Some(message) => home.child(line(message).text_color(theme::FG_3)),
+                None => home.child(div().flex_1().min_h_0().child(self.view.clone())),
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Keystroke, TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+
+    use super::super::shown;
     use super::*;
-
-    fn session(id: &str, state: &str, tabs: &[&str], requests: &[(&str, &str)]) -> SessionInfo {
-        let requests: Vec<_> = requests
-            .iter()
-            .map(|(tab, detail)| {
-                serde_json::json!({"tab": tab, "request": "h1", "reason": "login",
-                                   "detail": detail, "since_ms": 0})
-            })
-            .collect();
-        serde_json::from_value(serde_json::json!({
-            "id": id,
-            "created_ms": 0,
-            "agents": 1,
-            "tabs": tabs.len(),
-            "provenance": "explicit",
-            "state": state,
-            "engine": "chromium",
-            "mode": "headless",
-            "open_tabs": tabs,
-            "human_requests": requests,
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn a_session_that_needs_the_person_comes_first_with_its_tab_and_reason() {
-        let sessions = [
-            session("w1", "active", &["t1", "t2"], &[]),
-            session(
-                "w2",
-                "active",
-                &["t1", "t2"],
-                &[("t1", "the\nbank\u{202e}")],
-            ),
-        ];
-        let entries = entries(&sessions, 0);
-        assert_eq!(entries[0].id, "w2");
-        assert_eq!(entries[0].tab.as_deref(), Some("t1"));
-        assert_eq!(entries[0].needs, ["Needs you: sign in — the bank"]);
-        assert_eq!(entries[1].tab.as_deref(), Some("t2"), "opened last");
-        assert_eq!(entries[1].detail, "Chromium · 2 tabs");
-    }
-
-    #[test]
-    fn a_settled_session_can_be_watched_and_one_without_tabs_cannot() {
-        let sessions = [
-            session("w1", "settled", &["t1"], &[]),
-            session("w2", "active", &[], &[]),
-        ];
-        let entries = entries(&sessions, 0);
-        let tabs: Vec<_> = entries
-            .iter()
-            .map(|entry| (entry.id.as_str(), entry.tab.as_deref()))
-            .collect();
-        assert_eq!(tabs, [("w2", None), ("w1", Some("t1"))]);
-        assert_eq!(entries[0].detail, "Chromium · 0 tabs · nothing to watch");
-    }
-
-    #[test]
-    fn keys_go_around_the_sessions_that_can_be_watched() {
-        let sessions = [
-            session("w1", "active", &["t1"], &[]),
-            session("w2", "active", &[], &[]),
-            session("w3", "active", &["t1"], &[]),
-        ];
-        let entries = entries(&sessions, 0);
-        let go = |selected, forward| neighbor(&entries, selected, forward);
-        assert_eq!((go(None, true), go(None, false)), (Some(0), Some(2)));
-        assert_eq!(
-            (go(Some("w1"), true), go(Some("w3"), true)),
-            (Some(2), Some(0))
-        );
-        assert_eq!(
-            (go(Some("w3"), false), go(Some("w1"), false)),
-            (Some(0), Some(2))
-        );
-        assert_eq!(go(Some("gone"), true), Some(0));
-        assert_eq!(neighbor(&entries[1..2], None, true), None);
-    }
 
     #[test]
     fn a_service_that_does_not_run_is_told_apart_from_one_that_fails() {
@@ -556,5 +400,102 @@ mod tests {
         assert_eq!(failure(&missing, Some(dir.path())), missing.to_string());
         let refused = Error::Io(ErrorKind::ConnectionRefused.into());
         assert_eq!(failure(&refused, Some(dir.path())), NOT_RUNNING);
+        let broken = Error::Io(ErrorKind::BrokenPipe.into());
+        assert_eq!(failure(&broken, Some(dir.path())), LOST);
+        let taken = std::io::Error::new(ErrorKind::PermissionDenied, "another account listens");
+        let told = failure(&Error::Io(taken), Some(dir.path()));
+        assert!(told.contains("another account listens"), "{told}");
+    }
+
+    #[gpui::test]
+    fn the_keys_end_a_session_take_it_back_and_watch_it(cx: &mut TestAppContext) {
+        cx.update(crate::ui::init);
+        let state = tempfile::tempdir().unwrap();
+        // Nothing drives the runtime, so the service never answers.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let endpoint = Endpoint {
+            socket: state.path().join("none"),
+            state_dir: Some(state.path().to_owned()),
+            token: None,
+            host_token: None,
+        };
+        let svg = cx.update(|cx| cx.svg_renderer());
+        let mut home = None;
+        let window = cx.add_window(|window, cx| {
+            let tasks = runtime.handle().clone();
+            // Back from watching `w1`.
+            let left = Some(SessionKey {
+                id: "w1".into(),
+                created_ms: 0,
+            });
+            let view = cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, left, window, cx));
+            home = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let home = home.unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let sessions: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([{
+            "id": "w1", "created_ms": 0, "agents": 1, "tabs": 1, "provenance": "explicit",
+            "state": "active", "engine": "chromium", "mode": "headless", "open_tabs": ["t1"],
+        }]))
+        .unwrap();
+        let (asks, mut asked) = mpsc::unbounded_channel();
+        home.update(cx, |home, cx| {
+            home.asks = asks;
+            home.take(Update::Listed(3, Ok(sessions.clone())), cx);
+        });
+        let press = |cx: &mut VisualTestContext, keys: &'static str| {
+            cx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke::parse(keys).unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.run_until_parked();
+        };
+        press(cx, "delete");
+        assert_eq!(asked.try_recv().unwrap(), (3, Change::End("w1".into())));
+        press(cx, "ctrl-z");
+        let undo = (3, Change::CancelEnd("w1".into()));
+        assert_eq!(asked.try_recv().unwrap(), undo);
+
+        let refused = || Update::Changed(Change::CancelEnd("w1".into()), Some("busy".into()));
+        home.update(cx, |home, cx| {
+            home.take(refused(), cx);
+            home.take(Update::Listed(3, Err("gone".into())), cx);
+            assert!(home.refused.is_none(), "one line says what is wrong");
+            home.take(Update::Listed(3, Ok(sessions.clone())), cx);
+            home.take(refused(), cx);
+            assert_eq!(home.refused.as_deref(), Some("busy"));
+        });
+        press(cx, "ctrl-z");
+        assert_eq!(asked.try_recv().unwrap(), undo);
+        home.update(cx, |home, _| assert!(home.refused.is_none()));
+
+        // The service restarted: what was hidden is another session now.
+        press(cx, "delete");
+        assert_eq!(asked.try_recv().unwrap(), (3, Change::End("w1".into())));
+        let mut others = sessions;
+        others[0].created_ms = 1;
+        home.update(cx, |home, cx| {
+            home.take(Update::Listed(4, Ok(others)), cx);
+        });
+        press(cx, "ctrl-z");
+        press(cx, "delete");
+        assert!(asked.try_recv().is_err(), "nothing of it ends or is chosen");
+        press(cx, "down");
+        press(cx, "delete");
+        assert_eq!(asked.try_recv().unwrap(), (4, Change::End("w1".into())));
+        press(cx, "ctrl-z");
+        asked.try_recv().unwrap();
+
+        press(cx, "enter");
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            assert!(shown::<WatchWindow>(root.into(), cx).is_some());
+        });
+        // Dropping it here would end tasks of the window still open.
+        std::mem::forget(runtime);
     }
 }

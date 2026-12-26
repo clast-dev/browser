@@ -5,7 +5,7 @@
 use clast_browser_sdk::PopupOption;
 
 use crate::drive::{MenuRow, color_components, color_value, menu_rows};
-use crate::watched_input::dialogs::visible_char;
+use crate::watched_input::visible_char;
 
 /// The space kept between a panel and the edge of the page area.
 const MARGIN: f64 = 4.;

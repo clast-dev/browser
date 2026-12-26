@@ -21,9 +21,9 @@ use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
     AnchorMatch, Area, BodyContent, Bounds, BriefRequest, BriefTraffic, Capability, Chord,
     CloseReason, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog,
-    DialogKind, DriveInput, Driven, EVENT_BUFFER, ElementShot, Engine, EngineError, HeldKey,
-    InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField,
-    NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
+    DialogKind, DriveInput, Driven, EVENT_BUFFER, ElementShot, Engine, EngineError, HeldByApp,
+    HeldKey, InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding,
+    LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
     RequestDetails, RequestStep, ResponseBody, Result, Screenshot, SelectedOption, SentBody,
     StartCheck, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
     TabObserver, TabStats, Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
@@ -1160,7 +1160,7 @@ impl Shared {
         let claim = Claim::of(&op);
         let opens = matches!(op, wire::HostOp::OpenTab { .. });
         let closes = matches!(op, wire::HostOp::CloseTab);
-        let awaits_pick = matches!(op, wire::HostOp::PickStart);
+        let awaits_pick = matches!(op, wire::HostOp::PickStart { .. });
         let releases_pointer = matches!(
             op,
             wire::HostOp::ReleasePointer
@@ -1338,7 +1338,11 @@ impl HostedContext {
             )
             .await?;
         match answer.result {
-            wire::HostResult::Snapshot { url, content } => Ok(PageSnapshot {
+            wire::HostResult::Snapshot { url, content, held } => Ok(PageSnapshot {
+                held: held.map(|held| HeldByApp {
+                    token: held.token,
+                    url: held.url,
+                }),
                 url,
                 text: scope_snapshot(&content, &ref_suffix(answer.epoch, answer.revision)),
                 revision: answer.revision,
@@ -1604,7 +1608,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::RequestDetails { .. } => Capability::RequestDetails,
         O::ResponseBody { .. } => Capability::ResponseBody,
         O::TrafficPoint | O::TrafficSince { .. } | O::BriefTraffic => Capability::Traffic,
-        O::PickStart | O::PickCancel => Capability::Pick,
+        O::PickStart { .. } | O::PickCancel => Capability::Pick,
         O::SetMarkers { .. } => Capability::Markers,
         O::SetOverlay { .. } | O::ClearOverlay { .. } => Capability::Overlay,
         O::FindAnchor { .. } => Capability::Anchor,
@@ -2919,9 +2923,17 @@ impl Context for HostedContext {
     }
 
     async fn pick_start(&self, tab: &TabId) -> Result<()> {
-        self.page_call(tab, wire::HostOp::PickStart)
-            .await
-            .map(|_| ())
+        let op = wire::HostOp::PickStart {
+            show_revealed_passwords: None,
+        };
+        self.page_call(tab, op).await.map(|_| ())
+    }
+
+    async fn pick_start_with_revealed_passwords(&self, tab: &TabId) -> Result<()> {
+        let op = wire::HostOp::PickStart {
+            show_revealed_passwords: Some(true),
+        };
+        self.page_call(tab, op).await.map(|_| ())
     }
 
     async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
@@ -3822,6 +3834,7 @@ mod tests {
                 "woken twice"
             );
             let content = wire::HostResult::Snapshot {
+                held: None,
                 url: url.clone(),
                 content: String::new(),
             };
@@ -4069,6 +4082,7 @@ mod tests {
         });
         let call = session.next_call().await.unwrap();
         let content = wire::HostResult::Snapshot {
+            held: None,
             url: "http://a/".into(),
             content: "- button \"B\" [ref=e1]\n".into(),
         };

@@ -315,6 +315,14 @@ try {
   [Desk]::Press(0x1B)
   Await 'Escape goes back to the sessions' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
 
+  # The session the person came from is still the chosen one.
+  Start-Sleep 2
+  [Desk]::Press(0x2E)
+  Await 'Delete ends the chosen session' { (Browser sessions list) -match '\bending\b' } | Out-Null
+  Capture 'session-ended'
+  [Desk]::Press(0x11, 0x5A)
+  Await 'Ctrl+Z takes the end back' { -not ((Browser sessions list) -match '\bending\b') } | Out-Null
+
   # With its icon in the taskbar the app outlives the window.
   $script:arrow = Await 'the taskbar has the icon' { Icon }
   CloseWindow

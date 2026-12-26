@@ -287,6 +287,7 @@ async fn claim_prints_a_token_for_the_shared_tab_only() {
         while let Ok(Some(call)) = calls.next_call().await {
             assert!(matches!(call.call, HostOp::Snapshot { .. }), "{call:?}");
             let page = HostResult::Snapshot {
+                held: None,
                 content: "- document\n  - button \"Save\" [ref=e1]".into(),
                 url: "http://fixture.test/a".into(),
             };

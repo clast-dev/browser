@@ -7,6 +7,8 @@
 //   `for` label or the label around it).
 // - `text`: the start of its own text.
 // - `test_id`: its `data-testid`, `data-test` or `data-cy`, in that order.
+// - `cut`: whether a text it read was cut off, also in white space that then
+//   collapsed: one of them can end inside a word.
 //
 // Page text is untrusted and page scripts can shadow DOM properties, so
 // every read goes through the prototypes' own getters and methods, all work
@@ -19,7 +21,9 @@
 		const attribute = (el, name) => Element.prototype.getAttribute.call(el, name);
 		// The first `n` UTF-16 units, never ending in half a surrogate pair:
 		// JSON with a lone surrogate does not decode on the Rust side.
+		let cutOff = false;
 		const head = (value, n) => {
+			cutOff ||= value.length > n;
 			const out = value.slice(0, n);
 			return /[\uD800-\uDBFF]$/.test(out) ? out.slice(0, -1) : out;
 		};
@@ -41,6 +45,8 @@
 				const node = walk.currentNode;
 				if (node.nodeType === Node.TEXT_NODE) text += head(node.data, 4 * MAX_TEXT);
 			}
+			// A word can go on in the next node.
+			cutOff ||= walk.nextNode() !== null;
 			return cut(text);
 		};
 		const labelledBy = () => {
@@ -85,7 +91,8 @@
 			return null;
 		};
 		if (!(element instanceof Element)) return JSON.stringify(none);
-		return JSON.stringify({ label: label(), text: textOf(element), test_id: testId() });
+		const described = { label: label(), text: textOf(element), test_id: testId() };
+		return JSON.stringify({ ...described, cut: cutOff });
 	} catch {
 		return JSON.stringify(none);
 	}
