@@ -681,6 +681,7 @@ impl Session {
                 };
                 captured = Some(snapshot.revision);
                 HostResult::Snapshot {
+                    held: None,
                     url: snapshot.url,
                     content: snapshot.text,
                 }
@@ -730,7 +731,7 @@ impl Session {
                 }
             }
             HostOp::Wake => ctx.wake(&page).await.map(|()| HostResult::Done)?,
-            HostOp::PickStart => ctx.pick_start(&page).await.map(|()| HostResult::Done)?,
+            HostOp::PickStart { .. } => ctx.pick_start(&page).await.map(|()| HostResult::Done)?,
             HostOp::PickCancel => ctx.pick_cancel(&page).await.map(|()| HostResult::Done)?,
             // The ref is stale, not one of the next page, if that comes
             // before the answer is sent.

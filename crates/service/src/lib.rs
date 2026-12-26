@@ -5215,7 +5215,8 @@ impl Service {
                 }
                 let scoped = scope::apply(&snap.text, &scope);
                 let omitted = scoped.omitted;
-                let mut url = snap.url;
+                let revision = snap.revision;
+                let mut url = snap.shown_url().to_owned();
                 let mut passwords = Vec::new();
                 if !entry.show_revealed_passwords {
                     passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
@@ -5232,11 +5233,11 @@ impl Service {
                             client: access.client().map(str::to_owned),
                             tab: client_tab(tab.0, epoch),
                             scope,
-                            revision: snap.revision,
+                            revision,
                         };
                         let events = entry.events.clone();
                         let comparing = tokio::task::spawn_blocking(move || {
-                            let hidden = baselines::hidden([&before, &passwords], &snap.text);
+                            let hidden = baselines::hidden([&before, &passwords], &snap);
                             events.baselines.answer(&since, of, scoped, hidden)
                         });
                         comparing.await.map_err(|e| {
@@ -5247,7 +5248,7 @@ impl Service {
                 Ok(Reply::Snapshot(Snapshot {
                     content: self.untrusted(&url, answer.text),
                     url,
-                    revision: snap.revision,
+                    revision,
                     omitted,
                     baseline: answer.baseline,
                     compared: answer.compared,
@@ -5741,7 +5742,12 @@ impl Service {
                 let armed = entry.events.pickers.arm(conn, &client);
                 // Armed before it starts: a pick that ends at once sends
                 // its end event, which disarms, before this call returns.
-                if let Err(e) = ws.pick_start(&TabId(tab)).await {
+                let tab = TabId(tab);
+                let started = match entry.show_revealed_passwords {
+                    true => ws.pick_start_with_revealed_passwords(&tab).await,
+                    false => ws.pick_start(&tab).await,
+                };
+                if let Err(e) = started {
                     if let Some(id) = armed {
                         entry.events.pickers.disarm_if(&client, id);
                     }
@@ -6936,10 +6942,15 @@ impl Service {
                 let session = &entry.events.journal;
                 session.snapshot(&client, &snap, &hidden, false);
             }
-            let mut url = snap.url;
+            let mut url = snap.shown_url().to_owned();
             secrets::hide_address(&passwords, redactor.as_deref(), &mut url);
+            let mut text = snap.text;
+            if redactor.is_some() && snap.held.is_some() {
+                text = scope::hide_marked(&text);
+                url = scope::hide_marked_address(&url);
+            }
             let reply = Reply::Snapshot(Snapshot {
-                content: self.untrusted(&url, snap.text),
+                content: self.untrusted(&url, text),
                 url,
                 revision: snap.revision,
                 omitted: 0,

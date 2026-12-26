@@ -124,6 +124,7 @@ impl<C: Context> Context for Ctx<C> {
         freeze_idle(idle: Duration) -> Vec<TabId>;
         wake(tab: &TabId) -> ();
         pick_start(tab: &TabId) -> ();
+        pick_start_with_revealed_passwords(tab: &TabId) -> ();
         pick_cancel(tab: &TabId) -> ();
         picking(tab: &TabId) -> bool;
         has_picked_ref(tab: &TabId, reference: &str, revision: u64) -> bool;

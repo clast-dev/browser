@@ -26,6 +26,8 @@ mod inspect;
 mod network;
 #[path = "../../../../tests/support/parity.rs"]
 mod parity;
+#[path = "passwords.rs"]
+mod passwords;
 #[path = "pick.rs"]
 mod pick;
 #[path = "pointer.rs"]
@@ -78,6 +80,7 @@ pub(super) fn run() {
             upload::exercise_upload(&engine).await;
             dialogs::dialogs_block_the_page_until_answered(&engine).await;
             console::the_console_is_recorded_as_on_chromium(&engine).await;
+            passwords::a_page_that_copies_a_password_shows_it_nowhere(&engine).await;
             network::requests_are_recorded_as_on_chromium(&engine).await;
             network::an_unparented_view_caps_large_outgoing_request_bodies(&engine).await;
             bodies::response_bodies_are_read_without_asking_again(&engine).await;

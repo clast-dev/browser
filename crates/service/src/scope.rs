@@ -3,7 +3,7 @@
 //! is the engines' common format: one `- role "name" [attrs]: "value"` line
 //! per element, indented two spaces per level, names and values JSON-quoted.
 
-use clast_browser_protocol::SnapshotScope;
+use clast_browser_protocol::{SECRET_MARK, SnapshotScope};
 
 pub(crate) struct Scoped {
     pub(crate) text: String,
@@ -220,6 +220,43 @@ pub(crate) fn own_text(text: &str) -> (Option<&str>, String) {
     (origin, own)
 }
 
+/// A snapshot in which an app hid passwords it does not tell, with each name or
+/// value that has a mark hidden whole: next to the mark can be the rest of a
+/// secret that the service has to hide, which it would not know there.
+pub(crate) fn hide_marked(snapshot: &str) -> String {
+    let mut shown = String::with_capacity(snapshot.len());
+    let mut rest = snapshot;
+    while let Some(start) = rest.find('"') {
+        let end = rest.len() - after_quote(&rest[start + 1..]).len();
+        shown.push_str(&rest[..start]);
+        match &rest[start..end] {
+            quoted if quoted.contains(SECRET_MARK) => {
+                shown.push('"');
+                shown.push_str(SECRET_MARK);
+                shown.push('"');
+            }
+            quoted => shown.push_str(quoted),
+        }
+        rest = &rest[end..];
+    }
+    shown.push_str(rest);
+    shown
+}
+
+/// The same for the address of the page: its origin is left when no mark is in
+/// it.
+pub(crate) fn hide_marked_address(url: &str) -> String {
+    if !url.contains(SECRET_MARK) {
+        return url.to_owned();
+    }
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let end = url[host..].find(['/', '?', '#']);
+    match end.map(|end| &url[..host + end]) {
+        Some(origin) if !origin.contains(SECRET_MARK) => format!("{origin}/{SECRET_MARK}"),
+        _ => SECRET_MARK.to_owned(),
+    }
+}
+
 /// The role and name of every line that has a name, with or without a ref.
 pub(crate) fn named(text: &str) -> impl Iterator<Item = (&str, String)> {
     text.lines().filter_map(|raw| {
@@ -369,6 +406,29 @@ mod tests {
             own_text(part),
             (Some("https://[secret].test"), part.to_owned())
         );
+    }
+
+    #[test]
+    fn a_text_next_to_a_mark_is_hidden_with_it() {
+        let page = "- document \"Shop\"\n  - button \"Key [secret]-9 \\\" x\" [ref=e1]: \"[secret]\"\n  \
+                    - text \"Free\"\n";
+        assert_eq!(
+            hide_marked(page),
+            "- document \"Shop\"\n  - button \"[secret]\" [ref=e1]: \"[secret]\"\n  - text \"Free\"\n"
+        );
+    }
+
+    #[test]
+    fn an_address_with_a_mark_keeps_only_its_origin() {
+        for (url, shown) in [
+            ("https://a.test/x?y#z", "https://a.test/x?y#z"),
+            ("https://a.test/[secret]-9/x", "https://a.test/[secret]"),
+            ("https://a.test?q=[secret]", "https://a.test/[secret]"),
+            ("https://[secret]-9.test/x", "[secret]"),
+            ("https://[secret]-9.test", "[secret]"),
+        ] {
+            assert_eq!(hide_marked_address(url), shown);
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use clast_browser_engine_webkit::{
     copy_cookies, delete_cookies,
 };
 use clast_browser_sdk::host::{
-    HostCall, HostCalls, HostElementShot, HostEvent, HostOp, HostResult, HostSender,
+    HostCall, HostCalls, HostElementShot, HostEvent, HostHeld, HostOp, HostResult, HostSender,
     HostTrafficPoint, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
@@ -1153,6 +1153,10 @@ impl HostedViews {
                 };
                 captured = Some(snapshot.revision);
                 HostResult::Snapshot {
+                    held: snapshot.held.map(|held| HostHeld {
+                        token: held.token,
+                        url: held.url,
+                    }),
                     url: snapshot.url,
                     content: snapshot.text,
                 }
@@ -1266,7 +1270,15 @@ impl HostedViews {
                     }),
                 }
             }
-            HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,
+            HostOp::PickStart {
+                show_revealed_passwords,
+            } => {
+                match show_revealed_passwords.unwrap_or_default() {
+                    true => ctx.pick_start_with_revealed_passwords(page).await?,
+                    false => ctx.pick_start(page).await?,
+                }
+                HostResult::Done
+            }
             HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
             HostOp::FindAnchor { anchor } => HostResult::Found {
                 r#ref: ctx.find_anchor(page, anchor).await?,
