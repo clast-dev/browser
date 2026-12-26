@@ -9,10 +9,14 @@
 //! talks to the service, and decides what opens, closes and goes where.
 
 pub(crate) mod history;
+pub(crate) mod sessions;
 pub(crate) mod theme;
 pub(crate) mod usage;
 
-use gpui::{App, KeyBinding, NoAction, SharedString};
+use gpui::{
+    App, Bounds, IntoElement, KeyBinding, NoAction, ScrollHandle, SharedString, Styled as _,
+    canvas, fill, point, px, rgb, size,
+};
 
 // The default asset source embeds only the component library's own icons.
 gpui_kit_assets::icon_assets!(
@@ -65,6 +69,29 @@ impl gpui::AssetSource for ShellAssets {
 /// and, in a debug build, an inspector's keys for the whole window, and a
 /// binding goes before a view's `on_key_down`.
 pub(crate) const RAW_KEYS: &str = "RawKeys";
+
+/// Shows how far `scroll` is, at the right edge of the `relative` element
+/// around what scrolls. It takes no clicks.
+pub(crate) fn scrollbar(scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let max = scroll.max_offset().y;
+            let height = bounds.size.height;
+            if max > px(0.) && height > px(0.) {
+                let thumb = (height * (height / (height + max))).clamp(px(12.).min(height), height);
+                let y = bounds.top() + (height - thumb) * (-scroll.offset().y / max);
+                let thumb = Bounds::new(point(bounds.left(), y), size(bounds.size.width, thumb));
+                window.paint_quad(fill(thumb, rgb(0x9bb7d5)));
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .right(px(2.))
+    .h_full()
+    .w(px(4.))
+}
 
 /// Sets the component library up in the shell's colors. Call it once, before
 /// the first window.

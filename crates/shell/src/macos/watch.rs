@@ -852,7 +852,7 @@ impl Shell {
         }
         // A space no app hosts now, after the app or the service restarted:
         // shown once the service handed it to this app.
-        if self.is_space(&session) {
+        if self.is_space(&session, cx) {
             self.watching = None;
             if self.revive(&session, cx) {
                 self.sessions.waking = Some((session, tab, banner));
@@ -942,7 +942,7 @@ impl Shell {
     /// The banner for watching `tab` of `session`, when the sessions
     /// section offers that tab.
     pub fn watch_offer(&self, session: &str, tab: &Tab, cx: &gpui::App) -> Option<String> {
-        let groups = self.offered_groups(cx);
+        let groups = self.session_groups(cx);
         groups
             .active
             .iter()
