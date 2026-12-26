@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use clast_browser_avatar::{GRID, Ink, Shape};
-use clast_browser_sdk::{AgentMark, SessionInfo, Stats, Tab};
+use clast_browser_sdk::{AgentMark, SessionInfo, SessionState, Stats, Tab};
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, Div, EventEmitter, Pixels, ScrollHandle,
     SharedString, Stateful, Window, div, prelude::*,
@@ -257,10 +257,12 @@ impl SessionsView {
         Some(Change::CancelEnd(id))
     }
 
-    /// Takes back the end of a session whose row shows; `None` while the
-    /// service is at it already.
+    /// Takes back the end of a session whose row shows; `None` once it is
+    /// taken back, and while the service is at it.
     fn keep(&mut self, id: &str) -> Option<Change> {
-        if self.undoing.iter().any(|(undone, _)| undone == id) {
+        let ending = |s: &SessionInfo| s.id == id && s.state == SessionState::Ending;
+        if !self.listed().iter().any(ending) || self.undoing.iter().any(|(undone, _)| undone == id)
+        {
             return None;
         }
         // Its row offers Undo again by itself when the service refuses.
@@ -287,7 +289,15 @@ impl SessionsView {
     pub fn done(&mut self, change: &Change) {
         match change {
             Change::Revive(id) => self.reviving.retain(|reviving| reviving != id),
-            Change::CancelEnd(id) => drop(self.undone(id)),
+            Change::CancelEnd(id) => {
+                self.undone(id);
+                // The list that says so comes later. Until then a second Undo
+                // would ask for what is done.
+                let list = self.list.iter_mut().flatten();
+                for session in list.filter(|s| s.id == *id && s.state == SessionState::Ending) {
+                    session.state = SessionState::Active;
+                }
+            }
             Change::End(_) | Change::DeleteSpace(_) => {}
         }
     }
@@ -675,7 +685,11 @@ impl SessionsView {
                 let button = match self.layout {
                     Layout::Page => Button::new(SharedString::from(id.clone()))
                         .small()
-                        .outline(),
+                        .outline()
+                        // The usual outline is lost on a chosen card.
+                        .when(self.is_selected(row), |button| {
+                            button.border_color(theme::FG_3)
+                        }),
                     Layout::Section => self.button(id.clone()),
                 };
                 let button = button
@@ -1344,9 +1358,12 @@ mod tests {
             view.undo_last(cx);
             view.failed(&Change::CancelEnd("w1".into()), cx);
             view.undo_last(cx);
-            view.done(&Change::CancelEnd("w1".into()));
             view.selected = Some(key("w1"));
             view.end_selected(cx);
+            // Done, and the list that says so is still to come.
+            view.done(&Change::CancelEnd("w1".into()));
+            view.undo_last(cx);
+            assert_eq!(view.keep("w1"), None);
         });
         assert_eq!(events.take(), undo, "Ctrl+Z too, and it cannot end twice");
         // The list does not say which of two ended last.

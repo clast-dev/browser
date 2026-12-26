@@ -247,8 +247,8 @@ fn on_resize_band(padding: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels
 struct Link {
     endpoint: Endpoint,
     session: String,
-    /// When the session was made, if the list opened it: the list marks it
-    /// when the person comes back.
+    /// When the session was made, once known: the list marks it when the
+    /// person comes back.
     created_ms: Option<u64>,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
@@ -622,7 +622,28 @@ impl WatchWindow {
         };
         view.listen_for_tabs(tab_updates, window, cx);
         view.attach(connection, window, cx);
+        view.learn_created(cx);
         view
+    }
+
+    /// A notification and the command line know only the session's id. The
+    /// list marks the session by when it was made, too.
+    fn learn_created(&self, cx: &mut Context<Self>) {
+        if self.link.created_ms.is_some() {
+            return;
+        }
+        let (endpoint, session) = (self.link.endpoint.clone(), self.link.session.clone());
+        let created = self.link.tasks.spawn(async move {
+            let listed = timeout(Duration::from_secs(3), endpoint.list_sessions()).await;
+            let mut sessions = listed.ok()?.ok()?.into_iter();
+            sessions.find(|s| s.id == session).map(|s| s.created_ms)
+        });
+        cx.spawn(async move |this, cx| {
+            let created = created.await.ok().flatten();
+            this.update(cx, |view, _| view.link.created_ms = created)
+                .ok();
+        })
+        .detach();
     }
 
     fn attach(&mut self, connection: Connection, window: &mut Window, cx: &mut Context<Self>) {

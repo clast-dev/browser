@@ -22,7 +22,7 @@ use super::history::HistoryWindow;
 use super::strip::next_poll;
 use super::usage::UsageWindow;
 use super::{Link, WatchWindow, connect_driver, replace_view};
-use crate::sessions::{Change, POLL_EVERY, SessionKey};
+use crate::sessions::{Change, POLL_EVERY, SessionKey, lost};
 use crate::ui::sessions::{Layout, SessionsEvent, SessionsView};
 use crate::ui::{RAW_KEYS, theme};
 use crate::usage::sample_stats;
@@ -46,8 +46,8 @@ pub(super) fn failure(error: &Error, state_dir: Option<&Path>) -> String {
     ));
     match error {
         _ if never_ran || stopped => NOT_RUNNING.into(),
-        // It stopped under the open connection; the next poll says more.
-        Error::Io(_) => LOST.into(),
+        // The next poll says more.
+        _ if lost(error) => LOST.into(),
         _ => connection_message(error).map_or_else(|| error.to_string(), str::to_owned),
     }
 }
@@ -259,7 +259,10 @@ impl HomeWindow {
             Update::Stats(stats) => self.view.update(cx, |view, cx| {
                 view.show_stats(stats.map(|(stats, at)| (Rc::new(stats), at)), cx);
             }),
-            Update::Changed(change, None) => self.view.update(cx, |view, _| view.done(&change)),
+            Update::Changed(change, None) => self.view.update(cx, |view, cx| {
+                view.done(&change);
+                cx.notify();
+            }),
             Update::Changed(change, Some(error)) => {
                 self.view.update(cx, |view, cx| view.failed(&change, cx));
                 self.refused = Some(error.into());
@@ -399,6 +402,9 @@ mod tests {
         assert_eq!(failure(&refused, Some(dir.path())), NOT_RUNNING);
         let broken = Error::Io(ErrorKind::BrokenPipe.into());
         assert_eq!(failure(&broken, Some(dir.path())), LOST);
+        let taken = std::io::Error::new(ErrorKind::PermissionDenied, "another account listens");
+        let told = failure(&Error::Io(taken), Some(dir.path()));
+        assert!(told.contains("another account listens"), "{told}");
     }
 
     #[gpui::test]

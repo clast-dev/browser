@@ -166,13 +166,24 @@ impl Change {
             Self::CancelEnd(_) => "undo",
             Self::Revive(_) => "revive the session",
         };
-        match error {
-            Error::Io(_) => {
-                format!("Could not {what}: the connection to the browser service was lost")
-            }
-            error => format!("Could not {what}: {error}"),
+        if lost(error) {
+            return format!("Could not {what}: the connection to the browser service was lost");
         }
+        format!("Could not {what}: {error}")
     }
+}
+
+/// Whether the service went away under an open connection. Other errors, as
+/// that another account has the pipe, tell the person more in their own words.
+pub(crate) fn lost(error: &Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let kinds = [
+        BrokenPipe,
+        ConnectionAborted,
+        ConnectionReset,
+        UnexpectedEof,
+    ];
+    matches!(error, Error::Io(error) if kinds.contains(&error.kind()))
 }
 
 /// Sorts `sessions` into the two groups, leaving out `hidden` ids.
