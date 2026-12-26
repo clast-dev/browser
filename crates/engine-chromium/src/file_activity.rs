@@ -292,12 +292,13 @@ impl Actor {
                         Err(_) => break,
                     }
                 }
+                // Ahead of the events, as a busy page would put it off.
+                () = tokio::time::sleep_until(self.next_look.unwrap_or_else(Instant::now)),
+                    if self.next_look.is_some() => self.look(),
                 event = events.recv() => match event {
                     Some(event) => self.event(event, state == AppState::Attached, allowed),
                     None => break,
                 },
-                () = tokio::time::sleep_until(self.next_look.unwrap_or_else(Instant::now)),
-                    if self.next_look.is_some() => self.look(),
             }
         }
         drop(events);
@@ -373,12 +374,15 @@ impl Actor {
                 continue;
             }
             if staging.in_progress(guid) {
-                // Chromium removes the file. A later look finds one that
-                // completed first.
+                // Chromium removes the file, unless the download completes
+                // first.
                 self.cancel(guid);
             } else {
                 staging.discard(guid);
             }
+            // So another look has to follow, also after the last one.
+            let pause = LOOKS[LOOKS.len() - 1];
+            self.next_look.get_or_insert_with(|| Instant::now() + pause);
         }
     }
 
@@ -394,7 +398,10 @@ impl Actor {
         let p = &event.params;
         if matches!(
             event.method.as_str(),
-            "Page.frameNavigated" | "Page.frameDetached" | "Target.targetDestroyed"
+            "Page.frameNavigated"
+                | "Page.frameDetached"
+                | "Target.detachedFromTarget"
+                | "Target.targetDestroyed"
         ) {
             self.document_gone();
         }
@@ -1328,14 +1335,20 @@ mod tests {
             std::fs::write(staging.path().join(name), "bytes").unwrap();
         }
 
-        send(&mut actor, Some("SB"), "Page.frameDetached", json!({}));
-        assert!(actor.next_look.is_some());
+        for method in ["Page.frameDetached", "Target.detachedFromTarget"] {
+            actor.next_look = None;
+            send(&mut actor, None, method, json!({}));
+            assert!(actor.next_look.is_some(), "{method}");
+        }
+        actor.looks = LOOKS.len();
         actor.look();
+        assert_eq!(actor.next_look, None);
         assert_eq!(actor.work.len(), 1);
         let running = watch::channel(Progress::Running).0;
         actor.downloads.insert(asked.clone(), running);
         while sent.try_recv().is_ok() {}
         actor.stop_unreported(&[complete.clone(), part.clone(), asked.clone()]);
+        assert!(actor.next_look.is_some());
 
         assert!(!staging.path().join(complete).exists());
         assert!(staging.path().join(asked).exists());

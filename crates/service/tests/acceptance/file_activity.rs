@@ -816,7 +816,7 @@ async fn chromium_stops_a_download_that_begins_after_its_page_went() {
             .unwrap();
         match leave {
             "close" => agent.close_tab(&tab).await.unwrap(),
-            "navigate" => drop(agent.navigate(&tab, &format!("{base}/next")).await.unwrap()),
+            "navigate" => agent.navigate(&tab, &format!("{base}/next")).await.unwrap(),
             _ => click(&mut agent, &tab, "Remove the frame").await,
         }
         begin.send(()).unwrap();
