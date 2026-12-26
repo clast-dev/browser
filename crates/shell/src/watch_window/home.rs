@@ -266,7 +266,7 @@ impl HomeWindow {
             }
             "u" if event.keystroke.modifiers == Modifiers::control() => {
                 if !event.is_held {
-                    self.show_usage(true, window, cx);
+                    self.show_usage(window, cx);
                 }
                 return cx.stop_propagation();
             }
@@ -301,11 +301,11 @@ impl HomeWindow {
         });
     }
 
-    fn show_usage(&self, by_keys: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_usage(&self, window: &mut Window, cx: &mut Context<Self>) {
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
         let (svg, selected) = (self.svg.clone(), self.selected.clone());
         replace_view(window, cx, |window, cx| {
-            UsageWindow::new(endpoint, tasks, svg, selected, by_keys, window, cx)
+            UsageWindow::new(endpoint, tasks, svg, selected, window, cx)
         });
     }
 
@@ -426,9 +426,11 @@ impl Render for HomeWindow {
                     .bg(rgb(0x263346))
                     .child(div().flex_1().child("Agent sessions"))
                     .gap_2()
-                    .child(button("usage", "Usage").on_click(
-                        cx.listener(|view, _, window, cx| view.show_usage(false, window, cx)),
-                    ))
+                    .child(
+                        button("usage", "Usage").on_click(
+                            cx.listener(|view, _, window, cx| view.show_usage(window, cx)),
+                        ),
+                    )
                     .child(button("history", "History").on_click(
                         cx.listener(|view, _, window, cx| view.show_history(false, window, cx)),
                     )),

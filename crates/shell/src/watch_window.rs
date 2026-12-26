@@ -109,7 +109,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.with_assets(ShellAssets).run(move |cx| {
         ui::init(cx);
         history::bind_keys(cx);
-        usage::bind_keys(cx);
         cx.set_app_identity("clast-browser", "Clast Browser");
         let svg = cx.svg_renderer();
         let options = window_options(cx);

@@ -16,9 +16,11 @@ pub(crate) use indicator::{Mode, Options, Trend};
 pub(crate) use process::RAM;
 use process::Sample;
 
-/// What the app's figures leave out.
+/// What the app's own figures hold or leave out.
 pub(crate) const APP_SCOPE: Option<&str> = if cfg!(target_os = "macos") {
     Some("App includes in-process WebKit work. WebKit system processes are excluded.")
+} else if cfg!(windows) {
+    Some("RAM of the app and the service is their working set, which the app reads itself.")
 } else {
     None
 };
@@ -182,13 +184,20 @@ pub(crate) struct Process {
 }
 
 impl Process {
+    /// Also starts its CPU measurement, so the next [`sample`] has a share.
     pub fn identify(pid: u32) -> Option<Self> {
         if pid <= 1 || pid == std::process::id() {
             return None;
         }
+        let sample = Sample::read(pid)?;
+        COUNTERS.lock().unwrap().entry(pid).or_insert(Counter {
+            sample,
+            at: Instant::now(),
+            cost: sample.cost_since(None),
+        });
         Some(Self {
             pid,
-            start: Sample::read(pid)?.start,
+            start: sample.start,
         })
     }
 }
@@ -255,7 +264,11 @@ pub(crate) async fn sample_stats(
         .map(|after| after.cost_since(before))
         .unwrap_or_default();
     let mut reading = Reading::from_stats(&stats, pid, app, at);
-    reading.service = reading.service.or(local);
+    // Another service may have answered than the one measured before.
+    let answered = stats.service.as_ref().map(|process| process.pid);
+    if answered.is_some() && answered == service.map(|process| process.pid) {
+        reading.service = reading.service.or(local);
+    }
     Ok((stats, reading))
 }
 
@@ -550,6 +563,31 @@ mod tests {
         );
         let service = reported.or(local);
         assert_eq!((service.cpu, service.memory), (Some(3.), Some(5)));
+    }
+
+    #[test]
+    fn the_first_sample_after_finding_a_process_has_its_cpu_share() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "usage::tests::sleeps"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = Process::identify(child.id()).expect("the child runs");
+        std::thread::sleep(Duration::from_millis(1100));
+        let service = sample(Some(process)).service;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(service.cpu.is_some() && service.memory.is_some());
+        assert!(
+            sample(Some(process)).service.cpu.is_some(),
+            "reused for 1 s"
+        );
+    }
+
+    #[test]
+    #[ignore = "the process that the test above measures"]
+    fn sleeps() {
+        std::thread::sleep(Duration::from_secs(10));
     }
 
     #[test]

@@ -144,7 +144,7 @@ mod system {
 mod system {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
@@ -159,8 +159,8 @@ mod system {
             dwHighDateTime: 0,
         };
         let (mut start, mut end, mut kernel, mut user) = (none, none, none, none);
-        let mut memory = PROCESS_MEMORY_COUNTERS_EX {
-            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        let mut memory = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
             ..Default::default()
         };
         // SAFETY: no pointers.
@@ -168,12 +168,11 @@ mod system {
         if process.is_null() {
             return None;
         }
-        // SAFETY: the handle opened above, closed once, valid out-pointers,
-        // and the size of the larger struct the call may fill.
+        // SAFETY: the handle opened above, closed once, and valid
+        // out-pointers, the last with its size.
         let (timed, sized) = unsafe {
             let timed = GetProcessTimes(process, &mut start, &mut end, &mut kernel, &mut user);
-            let counters = (&raw mut memory).cast::<PROCESS_MEMORY_COUNTERS>();
-            let sized = K32GetProcessMemoryInfo(process, counters, memory.cb);
+            let sized = K32GetProcessMemoryInfo(process, &mut memory, memory.cb);
             CloseHandle(process);
             (timed != 0, sized != 0)
         };
@@ -184,7 +183,7 @@ mod system {
             start: steps(start),
             cpu: (steps(kernel) + steps(user)) * 100,
             wall: super::nanoseconds(),
-            memory: sized.then_some(memory.PrivateUsage as u64),
+            memory: sized.then_some(memory.WorkingSetSize as u64),
         })
     }
 

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use clast_browser_sdk::{Endpoint, Stats};
 use gpui::{
-    App, Context, Entity, Focusable as _, KeyBinding, SharedString, Subscription, SvgRenderer,
-    Task, Window, actions, div, prelude::*,
+    Context, Entity, Focusable as _, KeyDownEvent, Modifiers, SharedString, Subscription,
+    SvgRenderer, Task, Window, div, prelude::*,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -18,14 +18,6 @@ use crate::sessions::POLL_EVERY;
 use crate::ui::theme;
 use crate::ui::usage::{UsageEvent, UsageView};
 use crate::usage::{Options, Process, Reading, sample, sample_stats};
-
-actions!(usage_window, [CloseUsage]);
-
-const CONTEXT: &str = "UsageWindow";
-
-pub(super) fn bind_keys(cx: &mut App) {
-    cx.bind_keys(["ctrl-u", "escape"].map(|keys| KeyBinding::new(keys, CloseUsage, Some(CONTEXT))));
-}
 
 enum Update {
     /// The app and the service, measured here.
@@ -76,23 +68,20 @@ pub(super) struct UsageWindow {
     svg: SvgRenderer,
     /// The session marked in the list the person came from.
     selected: Option<String>,
-    /// The keys that opened the screen are still down, and their repeats do
-    /// not close it.
-    held: bool,
-    /// Why the last read or save failed.
+    /// Why the last read failed.
     error: Option<SharedString>,
+    /// Why the gauge's options are not kept.
+    unsaved: Option<SharedString>,
     _events: Subscription,
     _listener: Task<()>,
 }
 
 impl UsageWindow {
-    /// `held` says that keys opened it, not the pointer.
     pub fn new(
         endpoint: Endpoint,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
         selected: Option<String>,
-        held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -110,11 +99,10 @@ impl UsageWindow {
         let events = cx.subscribe_in(&view, window, |host, _, event, window, cx| match event {
             UsageEvent::Toggle => host.close(window, cx),
             UsageEvent::Save(options) => {
-                if let Some(dir) = &host.endpoint.state_dir
-                    && let Err(error) = options.save(dir)
-                {
-                    host.error =
-                        Some(format!("Could not save the usage indicator: {error}").into());
+                if let Some(dir) = &host.endpoint.state_dir {
+                    let failed = options.save(dir).err();
+                    host.unsaved = failed
+                        .map(|error| format!("Could not save the usage indicator: {error}").into());
                     cx.notify();
                 }
             }
@@ -135,8 +123,8 @@ impl UsageWindow {
             tasks,
             svg,
             selected,
-            held,
             error: None,
+            unsaved: None,
             _events: events,
             _listener: listener,
         }
@@ -178,13 +166,19 @@ impl Render for UsageWindow {
             .bg(theme::BG)
             .text_color(theme::FG)
             .text_size(theme::ui(theme::TEXT_SM))
-            .key_context(CONTEXT)
-            .on_action(cx.listener(|host, _: &CloseUsage, window, cx| {
-                if !host.held {
+            .on_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
+                let stroke = &event.keystroke;
+                let closes = match stroke.key.as_str() {
+                    "escape" => !stroke.modifiers.modified(),
+                    "u" => stroke.modifiers == Modifiers::control(),
+                    _ => false,
+                };
+                // The keys that opened the screen may still be down.
+                if closes && !event.is_held {
                     host.close(window, cx);
+                    cx.stop_propagation();
                 }
             }))
-            .on_key_up(cx.listener(|host, _, _, _| host.held = false))
             .child(
                 div()
                     .flex_none()
@@ -198,14 +192,19 @@ impl Render for UsageWindow {
                     .child(div().text_color(theme::FG_3).child("Usage"))
                     .child(gauge),
             )
-            .children(self.error.clone().map(|error| {
-                div()
-                    .flex_none()
-                    .px(theme::ui(12.))
-                    .py(theme::ui(8.))
-                    .text_color(theme::NEGATIVE)
-                    .child(error)
-            }))
+            .children(
+                [&self.error, &self.unsaved]
+                    .into_iter()
+                    .flatten()
+                    .map(|error| {
+                        div()
+                            .flex_none()
+                            .px(theme::ui(12.))
+                            .py(theme::ui(8.))
+                            .text_color(theme::NEGATIVE)
+                            .child(error.clone())
+                    }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -214,5 +213,95 @@ impl Render for UsageWindow {
                     .flex_col()
                     .child(self.view.clone()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Keystroke, TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+
+    use super::super::shown;
+    use super::*;
+
+    /// The screen of a window whose service never answers: nothing drives
+    /// the runtime.
+    fn open(
+        cx: &mut TestAppContext,
+        state: &std::path::Path,
+    ) -> (Entity<UsageWindow>, gpui::AnyWindowHandle) {
+        cx.update(crate::ui::init);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let endpoint = Endpoint {
+            socket: state.join("none"),
+            state_dir: Some(state.to_owned()),
+            token: None,
+            host_token: None,
+        };
+        let svg = cx.update(|cx| cx.svg_renderer());
+        let mut opened = None;
+        let window = cx.add_window(|window, cx| {
+            let tasks = runtime.handle().clone();
+            let view = cx.new(|cx| UsageWindow::new(endpoint, tasks, svg, None, window, cx));
+            opened = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        // Its handle outlives this function.
+        std::mem::forget(runtime);
+        (opened.unwrap(), window.into())
+    }
+
+    fn press(cx: &mut VisualTestContext, keys: &'static str, is_held: bool) {
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse(keys).unwrap(),
+            is_held,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+    }
+
+    fn is_open(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            shown::<UsageWindow>(root.into(), cx).is_some()
+        })
+    }
+
+    #[gpui::test]
+    fn the_keys_that_open_the_screen_close_it_only_when_pressed_again(cx: &mut TestAppContext) {
+        for keys in ["ctrl-u", "escape"] {
+            let state = tempfile::tempdir().unwrap();
+            let (_, window) = open(cx, state.path());
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            press(cx, "ctrl-u", true);
+            press(cx, "u", false);
+            assert!(is_open(cx), "a repeat, and U alone");
+            press(cx, keys, false);
+            assert!(!is_open(cx), "{keys}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_failed_save_stays_until_one_works(cx: &mut TestAppContext) {
+        let state = tempfile::tempdir().unwrap();
+        // A folder in the place of the file.
+        let file = state.path().join("usage-indicator");
+        std::fs::create_dir(&file).unwrap();
+        let (view, window) = open(cx, state.path());
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        press(cx, "3", false);
+        let stats: Stats = serde_json::from_value(serde_json::json!({"sessions": []})).unwrap();
+        view.update(cx, |host, cx| {
+            host.take(Update::Stats(Err("no answer".into())), cx);
+            assert!(host.error.is_some());
+            host.take(Update::Stats(Ok((stats, sample(None)))), cx);
+            assert!(host.error.is_none() && host.unsaved.is_some());
+        });
+        std::fs::remove_dir(&file).unwrap();
+        press(cx, "2", false);
+        view.update(cx, |host, _| assert!(host.unsaved.is_none()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Memory false\n");
     }
 }
