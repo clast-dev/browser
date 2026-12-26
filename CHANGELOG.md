@@ -28,7 +28,8 @@ this repository existed; its full history is in `git log`.
   loaded.
 - `clast-browser bridge` carries one connection to the service over standard
   input and output, so that a client on another machine can reach it through
-  `ssh` without an open port or a copied token.
+  `ssh` without an open port or a copied token. `RemoteEndpoint` in the SDK is
+  that client: it lists, watches and drives the tabs of a server's agents.
 - Settings live in `settings.toml` (`clast-browser config`).
 - `--max-sessions` and `--max-memory` limit how many agent sessions run and
   the memory in use before no more start. A request past a limit fails at once

@@ -183,7 +183,7 @@ const WORKER_STACK: usize = if cfg!(debug_assertions) {
     2 << 20
 };
 
-const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH[@SCALE]] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off] [--max-sessions N] [--max-memory BYTES]
+pub const USAGE: &str = "usage: clast-browser serve --socket PATH --state-dir DIR [--chrome PATH] [--cache-dir DIR] [--window-size WxH[@SCALE]] [--freeze-after TIME] [--unload-idle-after TIME] [--max-loaded-tabs N] [--engine-sleep-after TIME] [--session-settle-after TIME] [--session-keep-settled TIME] [--scan-ports on|off] [--port-range START-END] [--service-exit-idle-after TIME] [--journal-record all|off] [--journal-retention TIME] [--journal-max-size BYTES] [--journal-full-urls on|off] [--auto-allow-join on|off] [--max-sessions N] [--max-memory BYTES]
        clast-browser serve --install [--cache-dir DIR]
        clast-browser serve --update MANIFEST-URL [--cache-dir DIR]";
 
