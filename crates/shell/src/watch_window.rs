@@ -548,6 +548,8 @@ struct WatchWindow {
     prompt: Option<Prompt>,
     dialog_input: DialogInput,
     message_scroll: ScrollHandle,
+    /// The whole dialog scrolls where the page area is too low for it.
+    dialog_scroll: ScrollHandle,
     popup: Option<popup::OpenPanel>,
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
@@ -608,6 +610,7 @@ impl WatchWindow {
             prompt: None,
             dialog_input: DialogInput::default(),
             message_scroll: ScrollHandle::new(),
+            dialog_scroll: ScrollHandle::new(),
             popup: None,
             last_popup: None,
             address_bar: AddressBar::default(),
@@ -902,6 +905,7 @@ impl WatchWindow {
         self.prompt = None;
         self.dialog_input = DialogInput::default();
         self.message_scroll = ScrollHandle::new();
+        self.dialog_scroll = ScrollHandle::new();
         self.popup = None;
         self.last_popup = None;
         self.address_bar.reset();
@@ -1040,6 +1044,7 @@ impl WatchWindow {
             .track(id(&control).filter(|_| control.driving));
         if new_dialog {
             self.message_scroll = ScrollHandle::new();
+            self.dialog_scroll = ScrollHandle::new();
         }
         if !control.driving {
             self.clear_strip_notice();
@@ -1284,6 +1289,75 @@ impl WatchWindow {
             dialog_message(&opened.dialog.message.text)
         };
         let scroll = self.message_scroll.clone();
+        let body = div()
+            .id(("dialog-body", id))
+            .min_h_0()
+            .p(inset)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .overflow_y_scroll()
+            .track_scroll(&self.dialog_scroll)
+            .restrict_scroll_to_axis()
+            .child(
+                div()
+                    .flex_none()
+                    .text_base()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .text_color(rgb(0xb9c9dd))
+                    .child(div().flex_none().child(if leave {
+                        "Requested by"
+                    } else {
+                        "Message from"
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .child(origin),
+                    ),
+            )
+            .children(leave.then(|| {
+                div()
+                    .flex_none()
+                    .child("Changes you made may not be saved.")
+            }))
+            .children((!message.is_empty()).then(|| {
+                div()
+                    .relative()
+                    .min_h(theme::ui(DIALOG_LINE_HEIGHT))
+                    .max_h(theme::ui(280.))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(0x10151d))
+                    .child(
+                        div()
+                            .id(("message", id))
+                            .min_h_0()
+                            .px(inset)
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .restrict_scroll_to_axis()
+                            .whitespace_normal()
+                            .child(message),
+                    )
+                    .child(scrollbar(scroll))
+            }))
+            .children(truncated.then(|| div().flex_none().child("The page message was shortened.")))
+            .children(
+                (!self.control.driving).then(|| div().flex_none().child("Take control to answer.")),
+            )
+            .children(prompt)
+            .children(buttons);
         Some(
             div()
                 .id(("dialog", id))
@@ -1296,81 +1370,18 @@ impl WatchWindow {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
+                        .relative()
                         .w(panel_width)
                         .max_h_full()
-                        .p(inset)
                         .flex()
                         .flex_col()
-                        .gap_1()
                         .bg(rgb(0x263346))
                         .text_color(rgb(0xf1f5f9))
                         .text_sm()
                         .line_height(theme::ui(DIALOG_LINE_HEIGHT))
                         .rounded_md()
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_base()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_shrink_0()
-                                .gap_1()
-                                .text_color(rgb(0xb9c9dd))
-                                .child(div().flex_none().child(if leave {
-                                    "Requested by"
-                                } else {
-                                    "Message from"
-                                }))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis_start()
-                                        .child(origin),
-                                ),
-                        )
-                        .children(leave.then(|| {
-                            div()
-                                .flex_none()
-                                .child("Changes you made may not be saved.")
-                        }))
-                        .children((!message.is_empty()).then(|| {
-                            div()
-                                .relative()
-                                .min_h_0()
-                                .max_h(theme::ui(280.))
-                                .flex()
-                                .flex_col()
-                                .bg(rgb(0x10151d))
-                                .child(
-                                    div()
-                                        .id(("message", id))
-                                        .min_h_0()
-                                        .px(inset)
-                                        .overflow_y_scroll()
-                                        .track_scroll(&scroll)
-                                        .restrict_scroll_to_axis()
-                                        .whitespace_normal()
-                                        .child(message),
-                                )
-                                .child(scrollbar(scroll))
-                        }))
-                        .children(
-                            truncated.then(|| {
-                                div().flex_none().child("The page message was shortened.")
-                            }),
-                        )
-                        .children(
-                            (!self.control.driving)
-                                .then(|| div().flex_none().child("Take control to answer.")),
-                        )
-                        .children(prompt)
-                        .children(buttons),
+                        .child(body)
+                        .child(scrollbar(self.dialog_scroll.clone())),
                 ),
         )
     }

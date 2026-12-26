@@ -556,11 +556,16 @@ impl Shell {
             return;
         };
         let result = set_interface_size(dir, percent, cx);
-        if let Some(ui) = &self.settings {
-            let result = result.clone();
-            ui.view.update(cx, |view, _| view.show_result(SIZE, result));
-        }
-        if let Err(error) = result {
+        // The row says why when it shows; the window does otherwise.
+        let shows_row = self.settings.as_ref().is_some_and(|ui| {
+            ui.view.update(cx, |view, cx| {
+                view.show_result(SIZE, result.clone());
+                view.section() == Section::Appearance && !view.searching(cx)
+            })
+        });
+        if let Err(error) = result
+            && !shows_row
+        {
             self.error = Some(error);
         }
         cx.notify();
