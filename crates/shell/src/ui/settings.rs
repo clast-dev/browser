@@ -489,7 +489,9 @@ impl SettingsView {
         let typed = |key: &Key| self.typed.contains(key.name());
         let mut refused = None;
         for key in Key::ALL.into_iter().filter(typed).collect::<Vec<_>>() {
-            let seen = self.error(key.name()).cloned();
+            // One of another section came as the person left that section.
+            let seen =
+                (self.error(key.name()).cloned()).filter(|_| self.section.keys().contains(&key));
             let text = self.inputs[key.name()].read(cx).value();
             self.save_field(key, &text, window, cx);
             let error = self.error(key.name());
@@ -1179,8 +1181,15 @@ mod tests {
         assert_eq!(events.take(), [SettingsEvent::Saved], "once");
 
         // A refusal is shown once, also from another section.
+        cx.update(|window, _| window.activate_window());
+        input.update_in(cx, |input, window, cx| input.focus(window, cx));
         type_in("many", cx);
-        view.update(cx, |view, cx| view.open(Section::Service, cx));
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(view.error(Key::MaxLoaded.name()).is_some(), "refused");
+            view.open(Section::Service, cx);
+        });
         assert_eq!(save(cx), (false, Some("4".to_owned())));
         assert_eq!(view.read_with(cx, |view, _| view.section()), Section::Tabs);
         assert_eq!(save(cx), (true, Some("4".to_owned())), "seen, so dropped");
