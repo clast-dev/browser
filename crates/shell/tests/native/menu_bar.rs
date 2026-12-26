@@ -258,7 +258,7 @@ async fn first_agent_tab_keeps_keyboard_focus(
     let window = window.downcast::<Root>().unwrap();
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     let join = || join_window(runtime, endpoint);
-    // A profile window always asks (#105); the person allows each join.
+    // The service asks for each join; the person allows it.
     let allow = async |cx: &mut AsyncApp| {
         wait_for(cx, "the join prompt", |cx| {
             window
@@ -447,7 +447,7 @@ pub(crate) fn run() {
     let activation_watch = (!crate::native_focus::focus_tests_enabled())
         .then(crate::native_focus::ActivationWatch::start);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (daemon, endpoint) = runtime.block_on(crate::daemon::start());
+    let (daemon, endpoint) = runtime.block_on(crate::daemon::start_asking());
     let launches_dir = tempfile::tempdir().unwrap();
     // Stands for the service socket the shell's launches are keyed on.
     let dir: PathBuf = launches_dir.path().join("browser.sock");

@@ -301,8 +301,8 @@ impl Reopen {
     }
 }
 
-/// Lets agents ask to join this window; a window on the person's profile
-/// asks the person for every join.
+/// Lets agents ask to join this window, marked when it is on the person's
+/// profile.
 async fn advertise(requests: &mut Client, profile: bool) -> clast_browser_sdk::Result<()> {
     if profile {
         requests.browser().set_profile_joinable(WINDOW_TITLE).await
@@ -335,7 +335,6 @@ async fn drive(
         let mut view_events = host.take_view_events().expect("new host receiver");
         let mut session = Session::connect(&endpoint).await?;
         let fresh = session.tabs().active().is_none() && session.tabs().browser_exit().is_none();
-        // A window on the person's profile asks before any agent joins (#105).
         let profile = host
             .store_id()
             .is_some_and(|store| profile::is_profile_store(&store));
@@ -4584,6 +4583,7 @@ mod tests {
         clast_browser_sdk::Client,
     ) {
         let (runtime, service, endpoint) = start_test_service_with(dir, engine);
+        service.set_auto_allow_join(false);
         let owner = runtime.block_on(async {
             let profile = endpoint.attach_profile().await.unwrap();
             // A refusal never reads the store.

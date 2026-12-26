@@ -142,8 +142,9 @@ console and **Evidence done** in the tab.
   private, also when nobody claims the code.
   [An agent in a shared tab](reference.md#an-agent-in-a-shared-tab)
 - **Its own space** gives a project separate WebKit tabs and site storage on
-  macOS 14 or later. Pick it in the join prompt when you want a project to
-  keep its own tabs and logins across sessions.
+  macOS 14 or later. Use it when you want a project to keep its own tabs and
+  logins across sessions: start its agent with `CLAST_BROWSER_MODE=own-space`,
+  or turn auto-allow off and pick it in the join prompt.
   [Project spaces](reference.md#a-projects-own-space)
 - **Site sign-in** lets a supported headless workspace request cookies for
   one site from the Mac app. A joined agent can also ask to fill a saved

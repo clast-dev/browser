@@ -389,9 +389,8 @@ impl Browser<'_> {
     }
 
     /// Host only: [`Self::set_joinable`] for a window on the person's
-    /// profile. Every join asks the person, whatever
-    /// `sessions.auto_allow_join` says, and grants the person did not
-    /// approve that way end now.
+    /// profile. A join with no other scope lasts [`JoinScope::ThisTime`],
+    /// and grants from before the window was on the profile end now.
     pub async fn set_profile_joinable(self, title: &str) -> Result<()> {
         let title = Some(title.to_owned());
         self.0

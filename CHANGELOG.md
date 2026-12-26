@@ -131,8 +131,10 @@ this repository existed; its full history is in `git log`.
   of each event.
 - Join approvals can last "this time" (until no connection has held the grant
   for 2 minutes, or 24 hours) or "always for this project", and MCP and the
-  CLI report their working directory as the project. A window on the
-  person's profile always asks, whatever `sessions.auto_allow_join` says.
+  CLI report their working directory as the project. With
+  `sessions.auto_allow_join` on, the default, agents also join a window on the
+  person's profile and a project's own space without a prompt, for "this
+  time". Changing the setting applies to the next join.
 - An agent in a headless Chromium workspace, its project's own space or
   another WebKit workspace can ask for the person's sign-in to one site
   (`request_site_signin`). The profile host asks the

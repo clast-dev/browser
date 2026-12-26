@@ -36,6 +36,8 @@ async fn start() -> Env {
     let logins = FakeLogins::default();
     logins.save(ORIGIN, "example.test", "ada", ADA);
     let (service, owner) = Service::new(LoginEngine(logins.clone()), dir.path().join("files"));
+    // The person answers the join prompt here.
+    service.set_auto_allow_join(false);
     tokio::spawn(service.clone().serve(listener));
     Env {
         socket,
@@ -635,6 +637,7 @@ async fn only_a_grant_in_a_profile_window_fills_and_only_the_profile_host_answer
     assert_eq!(code(refused), Some(ErrorCode::Forbidden));
 
     // A window that is not the profile's.
+    env.service.set_auto_allow_join(true);
     let other = env
         .client(&env.owner)
         .await

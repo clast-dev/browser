@@ -46,8 +46,9 @@ pub(crate) struct Space {
     pub(crate) identity: SessionIdentity,
     /// Its open tabs' URLs and titles, in order.
     pub(crate) tabs: Vec<(String, String)>,
-    /// The person let an agent in from a window on their profile: from then
-    /// on `sessions.auto_allow_join` no longer opens it.
+    /// Unused since `sessions.auto_allow_join` covers every space (#402);
+    /// kept because an older service cannot read the file without it.
+    #[serde(default)]
     pub(crate) asks: bool,
     /// The cookies in the store that came from the person's site sign-ins,
     /// never their values: the next service has them deleted.
@@ -200,13 +201,6 @@ impl Spaces {
         })
     }
 
-    /// Whether the space in `store` needs the person's approval each time
-    /// ([`Space::asks`]).
-    fn asks(&self, store: &str) -> bool {
-        let state = lock(&self.state);
-        state.kept.spaces.iter().any(|s| s.store == store && s.asks)
-    }
-
     /// Deletes the space in `store`, whose site data an app still has to
     /// remove. A delete that could not be written holds in this service and
     /// is written with the next change.
@@ -318,7 +312,7 @@ pub(crate) enum Admission {
     /// An "always for this project" approval, checked again as the grant is
     /// issued: the person may have revoked it meanwhile.
     Always,
-    /// `sessions.auto_allow_join`, outside the person's profile.
+    /// `sessions.auto_allow_join`.
     Auto,
 }
 
@@ -399,25 +393,16 @@ impl Service {
             .into_iter()
             .find(|w| w.space.as_ref() == Some(&project));
         // Checked before the space is made or wakes up for nobody.
-        let covered = match (how, &known) {
-            (Admission::Approved(_), _) | (Admission::Auto, None) => true,
-            (Admission::Auto, Some(space)) => !self
-                .spaces
-                .asks(space.webkit_store.as_deref().unwrap_or_default()),
-            (Admission::Always, known) => known.as_ref().is_some_and(|s| s.pairing.always(&who)),
+        let covered = match how {
+            Admission::Approved(_) | Admission::Auto => true,
+            Admission::Always => known.is_some_and(|s| s.pairing.always(&who)),
         };
         if !covered {
             return Ok(None);
         }
         let space = self.open_space(&mut grants, &project)?;
-        let store = space.webkit_store.as_deref().unwrap_or_default();
         let name = who.name.clone();
         let prompted = matches!(how, Admission::Approved(_));
-        // Before the grant: the next service must know that this space asks.
-        if prompted && window.pairing.is_profile() {
-            let kept = self.spaces.update(store, |space| space.asks = true);
-            kept.map_err(|e| not_kept(&e))?;
-        }
         let Some(replaced) = space.pairing.issue(who, how, approval)? else {
             return Ok(None);
         };

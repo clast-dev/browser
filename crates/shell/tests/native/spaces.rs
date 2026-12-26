@@ -349,6 +349,8 @@ pub(crate) fn run() {
     let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
     let store = format!("{nanos:032x}");
     keep_a_space(state.path(), &store);
+    let asks = "[sessions]\nauto_allow_join = \"off\"\n";
+    std::fs::write(state.path().join("settings.toml"), asks).unwrap();
     let store = store_dir(&store);
     let (daemon, endpoint) = runtime.block_on(crate::daemon::start_in(
         crate::daemon::build_daemon(),
