@@ -114,6 +114,12 @@ impl PersonalContext {
         self.3.0.clone()
     }
 
+    /// Whether `tab` waits for a page that has yet to replace the one it
+    /// shows. Holds where [`PersonalContext::loading`] missed events.
+    pub async fn opening(&self, tab: &TabId) -> bool {
+        self.0.opening(tab).await.unwrap_or(false)
+    }
+
     /// Whether a download goes on that the person wants.
     fn saving(&self) -> bool {
         let asking = self.2.as_ref();

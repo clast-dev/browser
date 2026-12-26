@@ -195,7 +195,8 @@ async fn stream_page(
             .await
             .map_err(ended_message)?;
         let info = context.tab_info(tab).await;
-        let loading = loads.borrow_and_update().contains(tab);
+        let followed = loads.borrow_and_update().contains(tab);
+        let loading = followed || context.opening(tab).await;
         match info {
             Ok(info) => {
                 let row = row(clast_browser_sdk::Tab(tab.0.clone()), info, loading);
@@ -233,12 +234,13 @@ async fn stream_page(
                     if changed.is_err() {
                         return Ok(());
                     }
-                    if loads.borrow_and_update().contains(tab) == loading {
+                    if loads.borrow_and_update().contains(tab) == followed {
                         continue;
                     }
                     break;
                 }
-                () = &mut reread, if told != Some(loading) => break,
+                // Also while the load's end may come without an event.
+                () = &mut reread, if told != Some(loading) || loading != followed => break,
             };
             match event {
                 Ok(event) if event.tab == *tab => match event.kind {

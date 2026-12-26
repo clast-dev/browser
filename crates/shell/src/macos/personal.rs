@@ -1093,13 +1093,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_tab_of_a_silent_server_shows_that_it_loads() {
+        shows_that_it_loads("").await;
+    }
+
+    /// More messages than the window's events hold.
+    #[tokio::test]
+    async fn a_tab_of_a_silent_server_loads_when_events_are_lost() {
+        shows_that_it_loads(
+            "setTimeout(() => { for (let i = 0; i < 5000; i++) console.log(i) }, 75)",
+        )
+        .await;
+    }
+
+    /// Opens a tab of a silent server from a page whose click runs `script`.
+    async fn shows_that_it_loads(script: &str) {
         use super::super::watch::DriveCommand;
         use clast_browser_sdk::DriveInput;
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let state = tempfile::tempdir().unwrap();
         let page = state.path().join("page.html");
         let link = format!(
-            "<title>page</title><a href='http://{}/' target=_blank style='position:fixed;inset:0'>open</a>",
+            "<title>page</title><a href='http://{}/' target=_blank onclick='{script}' style='position:fixed;inset:0'>open</a>",
             silent.local_addr().unwrap()
         );
         std::fs::write(&page, link).unwrap();

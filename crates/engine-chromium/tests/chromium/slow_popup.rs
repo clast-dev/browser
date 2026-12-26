@@ -1,6 +1,6 @@
 //! #801: a page opens a tab whose server is slow to answer.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Context, DriveInput, Engine, TabEvent, TabEventKind, TabId};
 use clast_browser_engine_chromium::{
@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 
 /// Chromium gets this long for the reply to a command.
-const DEADLINE: Duration = Duration::from_millis(500);
+const DEADLINE: Duration = Duration::from_secs(1);
 
 /// Serves a page that is one link to `/late`, and that once `answer` is true.
 /// Chromium asks for one address once at a time, so each click has its own.
@@ -87,7 +87,7 @@ async fn a_popup_is_a_tab_before_its_server_answers_and_works_after() {
     let mut events = context.events().unwrap();
     let stopped = open(&context, &opener, &mut events).await;
     let late = open(&context, &opener, &mut events).await;
-    tokio::time::sleep(DEADLINE * 3).await;
+    tokio::time::sleep(DEADLINE * 2).await;
     let listed = context.list_tabs().await.unwrap();
     let listed: Vec<_> = listed.into_iter().map(|(tab, _)| tab).collect();
     assert_eq!(listed, [opener.clone(), stopped.clone(), late.clone()]);
@@ -131,11 +131,55 @@ async fn a_popup_of_a_silent_server_makes_room_and_keeps_its_address() {
     let late = open(&context, &opener, &mut events).await;
     context.close_tab(&opener).await.unwrap();
     context.set_max_loaded_tabs(Some(1)).unwrap();
+    let began = Instant::now();
     context.open_tab(None).await.unwrap();
+    assert!(
+        began.elapsed() < Duration::from_millis(1500),
+        "the page is asked nothing"
+    );
     let info = context.tab_info(&late).await.unwrap();
     assert!(
         info.url.starts_with(&format!("{origin}/late?")),
         "{}",
         info.url
     );
+}
+
+#[tokio::test]
+async fn a_stopped_first_page_leaves_a_blank_tab_that_unloads_and_returns() {
+    let (_chromium, context, _answer, origin) = start().await;
+    let opener = context.open_tab(Some(&origin)).await.unwrap();
+    let mut events = context.events().unwrap();
+    let late = open(&context, &opener, &mut events).await;
+    context.stop(&late).await.unwrap();
+    let stopped = async {
+        while context.loading(&late).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let stopped = tokio::time::timeout(Duration::from_secs(5), stopped);
+    stopped.await.expect("the stopped tab loads no more");
+    // What Chromium held back comes with the stop.
+    tokio::time::sleep(DEADLINE).await;
+    let unloaded = context.unload_idle(Duration::ZERO).await.unwrap();
+    assert!(unloaded.contains(&late));
+    context.snapshot(&late).await.unwrap();
+}
+
+#[tokio::test]
+async fn many_silent_popups_wait_together() {
+    let (_chromium, context, _answer, origin) = start().await;
+    let opener = context.open_tab(Some(&origin)).await.unwrap();
+    let click = DriveInput::Click {
+        at: [40., 40.],
+        count: 1,
+    };
+    for _ in 0..12 {
+        context.drive(&opener, &click).await.unwrap();
+    }
+    let began = Instant::now();
+    context.settle_popups().await.unwrap();
+    assert_eq!(context.tab_ids().await.len(), 13);
+    // One wait each would be three seconds.
+    assert!(began.elapsed() < Duration::from_secs(2));
 }

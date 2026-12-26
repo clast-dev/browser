@@ -1317,7 +1317,7 @@ struct Tab {
     /// page replaced, until its first navigation is done.
     restoring_storage: std::sync::Mutex<Option<String>>,
     /// Its setup waits for its first page ([`Shared::finish_setup`]).
-    setting_up: AtomicBool,
+    setting_up: Arc<AtomicBool>,
 }
 
 /// What a tab showed before [`Shared::leave_held`].
@@ -1669,14 +1669,16 @@ impl Tab {
         lost.then(|| returning.as_ref().map(|now| now.url.clone()))?
     }
 
-    /// Where the tab is, with `url` what Chromium says. That is nothing while
-    /// a first page is on its way.
-    fn address(&self, url: String) -> String {
+    /// Where to load the tab again, with `named` the address that Chromium
+    /// names. That is none, or the blank page, until a first page is there.
+    fn address(&self, named: &str) -> String {
         if let Some(lost) = self.lost_url() {
             return lost;
         }
-        let opening = url.is_empty().then(|| self.revision.opening_url());
-        opening.flatten().unwrap_or(url)
+        if !matches!(named, "" | "about:blank") {
+            return named.to_owned();
+        }
+        (self.revision.opening_url()).unwrap_or_else(|| "about:blank".into())
     }
 
     fn is_closing(&self) -> bool {
@@ -2227,10 +2229,16 @@ impl Shared {
         let left_stuck = left_stuck.unwrap_or_else(|e| e.into_inner()).clone();
         let left_stuck = left_stuck.filter(|page| page.revision == tab.revision.get());
         let last = match self.last_info(target, left_stuck.as_ref()).await {
-            Ok((url, title)) => {
-                let url = tab.address(url);
+            Ok((named, title)) => {
+                let url = tab.address(&named);
+                // A page still on its way stored nothing, and does not answer.
+                let session_storage = if url == named || tab.is_returning() {
+                    self.session_storage(&tab, &url).await
+                } else {
+                    None
+                };
                 Some(LastShown {
-                    session_storage: self.session_storage(&tab, &url).await,
+                    session_storage,
                     url,
                     title,
                     revision: tab.revision.get(),
@@ -2313,7 +2321,7 @@ impl Shared {
                 return None;
             }
         };
-        let url = tab.address(url);
+        let url = tab.address(&url);
         let mut refs = std::mem::take(tab.refs.get_mut());
         if std::mem::take(tab.forget.get_mut()) {
             refs.forget();
@@ -3030,12 +3038,12 @@ impl Shared {
         log: Arc<std::sync::Mutex<evidence::Log>>,
         gate: Option<tokio::sync::oneshot::Receiver<()>>,
         initial_revision: u64,
-        paused: Option<String>,
+        paused: Option<Held>,
     ) -> Result<(Tab, Option<Setup>)> {
         // A page the browser holds before its first script is already
         // attached; it runs once the domains are enabled.
         let session = match &paused {
-            Some(session) => session.clone(),
+            Some((session, _)) => session.clone(),
             None => {
                 let attached = self
                     .cdp
@@ -3144,7 +3152,7 @@ impl Shared {
             notes_drawn: Mutex::default(),
             restyled: Arc::default(),
             restoring_storage: std::sync::Mutex::default(),
-            setting_up: AtomicBool::default(),
+            setting_up: Arc::default(),
         };
         if let Some(attached) = self
             .attached
@@ -3192,7 +3200,7 @@ impl Shared {
         if ask {
             setup.extend(certificates::ask());
         }
-        if paused.is_some() {
+        if let Some((_, until)) = paused {
             tab.revision.first_page_later();
             // A page held before its first script answers nothing until it
             // runs, and runs once told to: send everything, resume last. The
@@ -3207,7 +3215,8 @@ impl Shared {
                 (futures_util::future::try_join_all(calls).await).map_err(engine)?;
                 Ok(())
             });
-            match tokio::time::timeout(POPUP_SETUP_WAIT, &mut answers).await {
+            let wait = until.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(wait, &mut answers).await {
                 Ok(answered) => answered?,
                 Err(_) => {
                     tab.setting_up.store(true, Ordering::Relaxed);
@@ -3236,21 +3245,27 @@ impl Shared {
     /// long its server takes. The page closes if that fails: nothing would
     /// hide its passwords.
     fn finish_setup(self: &Arc<Self>, tab: &Arc<Tab>, (answers, ask): Setup) {
-        // Weak: a silent page keeps neither its context nor its place among
-        // the loaded tabs.
-        let (this, tab) = (Arc::downgrade(self), Arc::downgrade(tab));
+        // Weak, and without the tab: a silent page keeps neither its context
+        // nor its place among the loaded tabs.
+        let (this, target) = (Arc::downgrade(self), tab.target.clone());
+        let setting_up = tab.setting_up.clone();
         tokio::spawn(async move {
             let mut set_up = answers.await;
-            let (Some(this), Some(tab)) = (this.upgrade(), tab.upgrade()) else {
-                return;
+            let Some(this) = this.upgrade() else { return };
+            let live = |slot: &Slot| match slot {
+                Slot::Live(tab) if tab.target == target => Some(tab.clone()),
+                _ => None,
             };
             if ask && set_up.is_ok() {
-                set_up = tab.certificates.settle(&this.cdp).await.map_err(engine);
+                let tab = this.tabs.lock().await.values().find_map(live);
+                if let Some(tab) = tab {
+                    set_up = tab.certificates.settle(&this.cdp).await.map_err(engine);
+                }
             }
             if set_up.is_err() {
-                this.close_target(&tab.target).await;
+                this.close_target(&target).await;
             }
-            tab.setting_up.store(false, Ordering::Relaxed);
+            setting_up.store(false, Ordering::Relaxed);
         });
     }
 
@@ -4945,8 +4960,9 @@ const POPUP_HEARD_FOR: Duration = Duration::from_secs(2);
 /// browser never held.
 const POPUP_SESSION_WAIT: Duration = Duration::from_secs(1);
 
-/// How long a popup's setup may take before the popup is a tab all the same
-/// (#801). A tab whose server is quick then shows its page once it is listed.
+/// How long the setup of the popups of one scan may take before they are tabs
+/// all the same (#801). A tab whose server is quick then shows its page once
+/// it is listed.
 const POPUP_SETUP_WAIT: Duration = Duration::from_millis(250);
 
 /// The pause before [`ChromiumContext::adopt_popups`] scans again.
@@ -4955,6 +4971,10 @@ const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
 /// How long adoption remembers a tab that was live, so a popup whose
 /// opener closed right after opening it still names that opener.
 const OPENER_KNOWN_FOR: Duration = Duration::from_secs(10);
+
+/// The session a popup is held for before its first script, and until when to
+/// wait for its setup.
+type Held = (String, Instant);
 
 type Answers = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
@@ -5421,6 +5441,8 @@ impl ChromiumContext {
         // In the order they were made: a popup's opener that is a popup
         // itself is a tab before its own popup is decided.
         popups.sort_by_key(|target| opens.order(target));
+        // One wait for all: many silent ones must not add up.
+        let until = Instant::now() + POPUP_SETUP_WAIT;
         for target in popups {
             if self.tab_of_target(&target).await.is_some() {
                 opens.refused.remove(&target);
@@ -5445,7 +5467,7 @@ impl ChromiumContext {
                                 target.clone(),
                                 admission,
                                 Some((opener.clone(), opens.held(&opener))),
-                                paused.clone(),
+                                paused.clone().map(|session| (session, until)),
                             )
                             .await
                         {
@@ -5533,7 +5555,7 @@ impl ChromiumContext {
         target_id: String,
         admission: Admission<'_>,
         opener: Option<(TabId, evidence::Held)>,
-        paused: Option<String>,
+        paused: Option<Held>,
     ) -> Result<(TabId, Arc<Tab>)> {
         // A cancelled open must not leave a page behind either.
         let mut guard = TargetGuard {
