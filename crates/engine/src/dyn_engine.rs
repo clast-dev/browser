@@ -304,6 +304,7 @@ macro_rules! context_methods {
     fn save_sign_in(origins: &$a [String]) -> Result<SignInState>;
     fn restore_sign_in(state: &$a SignInState) -> Result<std::result::Result<(), String>>;
     fn pick_start(tab: &$a TabId) -> Result<()>;
+    fn pick_start_with_revealed_passwords(tab: &$a TabId) -> Result<()>;
     fn pick_cancel(tab: &$a TabId) -> Result<()>;
     fn picking(tab: &$a TabId) -> Result<bool>;
     fn has_picked_ref(tab: &$a TabId, reference: &$a str, revision: u64) -> Result<bool>;

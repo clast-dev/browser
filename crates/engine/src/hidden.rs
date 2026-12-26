@@ -94,6 +94,53 @@ impl Hidden {
         (!matches.is_empty()).then(|| marked(text, matches))
     }
 
+    /// [`Self::redact`] for a text that was cut off, or is put together from
+    /// texts that were: also without the start of a value, of [`MIN_COPIED`]
+    /// characters or more, where one of them can end.
+    pub fn redact_cut(&self, text: &str) -> Option<String> {
+        if self.whole.contains(text.trim()) {
+            return Some(MARK.into());
+        }
+        let found = self.matches(text).and_then(|mut matches| {
+            self.add_starts(text, &mut matches)?;
+            Some(matches)
+        });
+        let Some(matches) = found else {
+            return Some(MARK.into());
+        };
+        (!matches.is_empty()).then(|| marked(text, matches))
+    }
+
+    /// `None` past [`MAX_SEARCHED`].
+    fn add_starts(&self, text: &str, matches: &mut Matches) -> Option<()> {
+        for value in &self.anywhere {
+            let Some((last, char)) = value.char_indices().nth(MIN_COPIED - 1) else {
+                continue;
+            };
+            if !self.search(text.len()) {
+                return None;
+            }
+            for start in occurrences(text, &value[..last + char.len_utf8()]) {
+                let pairs = text[start..].bytes().zip(value.bytes());
+                let same = pairs.take_while(|(t, v)| t == v).count();
+                if !self.search(same) {
+                    return None;
+                }
+                let mut stop = start + same;
+                while !text.is_char_boundary(stop) {
+                    stop -= 1;
+                }
+                // `\u{FFFD}`: cut inside a character.
+                let ends = |c: char| c.is_whitespace() || c == '\u{FFFD}';
+                if text[stop..].chars().next().is_none_or(ends) {
+                    let end = matches.entry(start).or_insert(0);
+                    *end = (*end).max(stop);
+                }
+            }
+        }
+        Some(())
+    }
+
     /// What [`Self::redact`] can leave of `secret` inside a longer text, where
     /// a value can also end in the secret's start or start in its end. `None`
     /// past [`MAX_SEARCHED`]: then there may be more.
@@ -298,6 +345,38 @@ mod tests {
         }
         assert_eq!(hidden.searched.get(), MAX_SEARCHED);
         assert_eq!(hidden.leftovers("b"), None);
+    }
+
+    #[test]
+    fn a_text_cut_off_inside_a_value_does_not_show_its_start() {
+        let mut hidden = Hidden::default();
+        for value in ["Hunt", "Hunter22", "naïveté-9", "ab"] {
+            hidden.add(value, MIN_COPIED);
+        }
+        for (text, shown) in [
+            // The shorter value leaves no part of the longer one.
+            ("Your Hunter", Some("Your [secret]")),
+            ("Your Hunter at naïvet", Some("Your [secret] at [secret]")),
+            ("Your naïv\u{FFFD}", Some("Your [secret]\u{FFFD}")),
+            ("Your Hunters", Some("Your [secret]ers")),
+            ("Your naï or Hun", None),
+        ] {
+            assert_eq!(hidden.redact_cut(text).as_deref(), shown, "{text}");
+        }
+        // As long as the text is not cut off, the start of one is a word.
+        assert_eq!(hidden.redact("Your naïvet"), None);
+    }
+
+    #[test]
+    fn the_starts_of_repetitive_values_are_looked_for_a_bounded_time() {
+        let mut hidden = Hidden::default();
+        for n in 0..256 {
+            hidden.add(&format!("{}{n}", "a".repeat(4 << 10)), MIN_COPIED);
+        }
+        let text = format!("{}b", "a".repeat(2 << 10));
+        let shown: Vec<_> = (0..240).map(|_| hidden.redact_cut(&text)).collect();
+        assert_eq!(hidden.searched.get(), MAX_SEARCHED);
+        assert_eq!(shown[239].as_deref(), Some(MARK));
     }
 
     /// Every short text around every short secret, for passwords that overlap

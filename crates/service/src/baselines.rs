@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use clast_browser_engine::PageSnapshot;
 use clast_browser_protocol::{Compared, SECRET_MARK, SNAPSHOT_START, SnapshotScope, WholeReason};
 
 use crate::{lock, random_hex, scope};
@@ -43,11 +44,16 @@ struct Baseline {
 /// Stands for what a snapshot hides: what the tab's password fields held,
 /// before and after the snapshot, as a fill can end in between, and the masked
 /// lines of all of it. Another one may mask a value that the baseline shows,
-/// also outside the scope, and not every engine says what its fields held.
-pub(crate) fn hidden(passwords: [&[String]; 2], snapshot: &str) -> u64 {
+/// also outside the scope. An app that keeps what its fields held has a token
+/// for it in the snapshot.
+pub(crate) fn hidden(passwords: [&[String]; 2], snapshot: &PageSnapshot) -> u64 {
     let mut state = std::hash::DefaultHasher::new();
     passwords.hash(&mut state);
-    let masked = snapshot.lines().filter(|line| line.contains(SECRET_MARK));
+    snapshot.held.as_ref().map(|h| &h.token).hash(&mut state);
+    let masked = snapshot
+        .text
+        .lines()
+        .filter(|line| line.contains(SECRET_MARK));
     masked.for_each(|line| line.hash(&mut state));
     state.finish()
 }
@@ -260,6 +266,8 @@ fn outermost(lines: &[&str], range: &std::ops::Range<usize>, same: usize) -> usi
 
 #[cfg(test)]
 mod tests {
+    use clast_browser_engine::HeldByApp;
+
     use super::*;
 
     fn shown(tab: &str, revision: u64) -> Shown {
@@ -357,12 +365,26 @@ mod tests {
         let kept = Baselines::default();
         let shows = page(1..=20) + "  - text \"hunter22\"\n  - textbox \"Code\": \"hunter22\"\n";
         let held = ["hunter22".to_owned()];
+        let snap = |text: &str, token: Option<&str>| PageSnapshot {
+            url: String::new(),
+            text: text.to_owned(),
+            revision: 1,
+            held: token.map(|token| HeldByApp {
+                token: token.to_owned(),
+                url: String::new(),
+            }),
+        };
+        let hidden = |passwords, text: &str| hidden(passwords, &snap(text, None));
+        let app = |text: &str, token| super::hidden([&[], &[]], &snap(text, Some(token)));
+        // The Mac app only says that its password fields held something new.
+        assert_eq!(app(&shows, "a"), app(&page(1..=20), "a"));
+        assert_ne!(app(&shows, "a"), app(&shows, "b"));
         let none = hidden([&[], &[]], &shows);
         let answer = kept.answer(SNAPSHOT_START, shown("t1", 1), scoped(&shows), none);
         let id = answer.baseline.unwrap();
         // Chromium says what a password field held, whether or not the text
-        // is still there. WebKit and Firefox only mask it, here in a line
-        // the scope leaves out.
+        // is still there. Firefox only masks it, here in a line the scope
+        // leaves out.
         let gone = page(1..=20);
         let masked = shows.replace("hunter22", SECRET_MARK);
         for now in [

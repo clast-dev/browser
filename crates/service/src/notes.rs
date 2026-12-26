@@ -1291,6 +1291,7 @@ mod tests {
             forgotten: false,
         };
         let swapped = clast_browser_engine::PageSnapshot {
+            held: None,
             text: "- button \"Save\" [ref=e2]\n- button \"Archive\" [ref=e1]\n".into(),
             url: anchor.url.clone(),
             revision: 2,
@@ -1316,6 +1317,7 @@ mod tests {
             forgotten: false,
         };
         let swapped = clast_browser_engine::PageSnapshot {
+            held: None,
             text: PAGE
                 .replace("e2", "temp")
                 .replace("e4", "e2")
@@ -1396,6 +1398,7 @@ mod tests {
     #[test]
     fn a_dom_anchor_is_used_only_after_the_pinned_revision_on_its_origin() {
         let at = |url: &str, revision| clast_browser_engine::PageSnapshot {
+            held: None,
             url: url.into(),
             text: String::new(),
             revision,
@@ -1441,6 +1444,7 @@ mod tests {
     #[test]
     fn a_note_from_another_page_is_elsewhere_not_marked() {
         let snapshot = |url: &str| clast_browser_engine::PageSnapshot {
+            held: None,
             url: url.into(),
             text: PAGE.into(),
             revision: 3,
