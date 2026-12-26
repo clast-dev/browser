@@ -571,9 +571,13 @@ impl Session {
         hidden: &[String],
         scoped: bool,
     ) -> HiddenIn {
-        // Of what the engine hid only its app knows: a name with a mark can have
-        // the rest of a secret.
+        // Of what the engine hid only its app knows: a name or an address with a
+        // mark can have the rest of a secret.
         let marked = |name: &String| snap.held.is_some() && name.contains(SECRET_MARK);
+        let url = match &snap.held {
+            Some(held) => scope::hide_marked_address(&held.url),
+            None => snap.url.clone(),
+        };
         let found: Vec<_> = scope::refs(&snap.text)
             .map(|found| {
                 let target = JournalTarget {
@@ -613,7 +617,7 @@ impl Session {
             }
             if scoped && last.revision == snap.revision {
                 last.refs.extend(refs);
-                snap.shown_url().clone_into(&mut last.url);
+                last.url = url;
                 last.hidden.clone_from(&hidden);
                 last.hidden_bytes = hidden_bytes;
                 return hidden;
@@ -623,7 +627,7 @@ impl Session {
             tab.to_owned(),
             Snapshot {
                 revision: snap.revision,
-                url: snap.shown_url().to_owned(),
+                url,
                 refs,
                 hidden: hidden.clone(),
                 hidden_bytes,

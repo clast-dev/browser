@@ -243,6 +243,20 @@ pub(crate) fn hide_marked(snapshot: &str) -> String {
     shown
 }
 
+/// The same for the address of the page: its origin is left when no mark is in
+/// it.
+pub(crate) fn hide_marked_address(url: &str) -> String {
+    if !url.contains(SECRET_MARK) {
+        return url.to_owned();
+    }
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let end = url[host..].find(['/', '?', '#']);
+    match end.map(|end| &url[..host + end]) {
+        Some(origin) if !origin.contains(SECRET_MARK) => format!("{origin}/{SECRET_MARK}"),
+        _ => SECRET_MARK.to_owned(),
+    }
+}
+
 /// The role and name of every line that has a name, with or without a ref.
 pub(crate) fn named(text: &str) -> impl Iterator<Item = (&str, String)> {
     text.lines().filter_map(|raw| {
@@ -402,6 +416,19 @@ mod tests {
             hide_marked(page),
             "- document \"Shop\"\n  - button \"[secret]\" [ref=e1]: \"[secret]\"\n  - text \"Free\"\n"
         );
+    }
+
+    #[test]
+    fn an_address_with_a_mark_keeps_only_its_origin() {
+        for (url, shown) in [
+            ("https://a.test/x?y#z", "https://a.test/x?y#z"),
+            ("https://a.test/[secret]-9/x", "https://a.test/[secret]"),
+            ("https://a.test?q=[secret]", "https://a.test/[secret]"),
+            ("https://[secret]-9.test/x", "[secret]"),
+            ("https://[secret]-9.test", "[secret]"),
+        ] {
+            assert_eq!(hide_marked_address(url), shown);
+        }
     }
 
     #[test]

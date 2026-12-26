@@ -820,12 +820,14 @@ impl Context for WebKitContext {
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
         let snapshot = self.projected(tab, None, false).await?;
-        Ok(snapshot.without(lifecycle::passwords(self.id, tab).await?))
+        let held = lifecycle::passwords(self.id, tab, snapshot.fields.clone()).await?;
+        Ok(snapshot.without(held))
     }
 
     async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
         let snapshot = self.projected(tab, Some(r), false).await?;
-        Ok(snapshot.without(lifecycle::passwords(self.id, tab).await?))
+        let held = lifecycle::passwords(self.id, tab, snapshot.fields.clone()).await?;
+        Ok(snapshot.without(held))
     }
 
     async fn snapshot_with_revealed_passwords(
@@ -1530,7 +1532,7 @@ impl Context for WebKitContext {
                 page::describe(view, delegate.clone(), r, reply);
             })
             .await?;
-        let passwords = lifecycle::passwords(self.id, tab).await?;
+        let passwords = lifecycle::passwords(self.id, tab, Vec::new()).await?;
         Ok(passwords::hide_described(described, &passwords))
     }
 

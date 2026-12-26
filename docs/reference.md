@@ -3536,12 +3536,13 @@ password fields held. A value of 1 to 3 characters is then hidden only where it 
 text or parameter. The start of a password is not recognised: a page that copies
 `Hunter2` while `Hunter22` is being typed shows it in snapshots and the journal,
 as the label `Password` is also the start of `Password1`. The journal hides the same values, also ones no call typed.
-On WebKit the Mac app hides them itself, so they never reach the service: it only
-learns that they changed, for [`since`](#only-what-changed), and
-how the page's address may be shown. A text of a WebKit snapshot that is cut off
-at 256 characters does not end in the start of one either. With a workflow's
-secrets, and in the journal, a name or value there with a hidden password in it is
-hidden whole.
+On WebKit the Mac app hides them itself and does not tell them to the service,
+which only learns that they changed, for [`since`](#only-what-changed), and how the
+page's address may be shown. Events still give the service the page's real address
+and title, which can hold a copy. A text of a WebKit snapshot that is cut off at 256
+characters does not end in the start of one either. With a workflow's secrets, and
+in the journal, a name, value or description there with a hidden password in it is
+hidden whole, and so is what follows the origin of an address with one.
 A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
 use the tab's real address. On Chromium, tab info, tab lists, workflow reports and the notice

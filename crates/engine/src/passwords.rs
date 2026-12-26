@@ -102,6 +102,21 @@ impl Passwords {
         self.trim();
     }
 
+    /// Takes what fields hold that [`WATCH`] did not report: nobody touched them
+    /// yet.
+    pub fn seen(&mut self, values: Vec<String>) {
+        for value in values {
+            if !self.0.iter().any(|h| h.value == value) {
+                self.0.push(Held {
+                    field: String::new(),
+                    value,
+                    settled: true,
+                });
+            }
+        }
+        self.trim();
+    }
+
     /// Puts back what the tab's fields held before it was loaded again.
     pub fn restore(&mut self, earlier: Self) {
         self.0.splice(0..0, earlier.0);
@@ -147,6 +162,12 @@ mod tests {
         assert_eq!(p.values().len(), MAX_VALUES);
         p.record("garbled");
         assert_eq!(p.values().len(), MAX_VALUES);
+        let mut seen = Passwords::default();
+        seen.record(&json!(["f1", "typed", true]).to_string());
+        seen.seen(vec!["typed".into(), "filled".into()]);
+        seen.record(&json!(["f1", "type", false]).to_string());
+        assert_eq!(seen.values(), ["filled", "type", "typed"]);
+        assert_eq!(seen.0.len(), 3);
         // After a reload the newer values stay when there are too many.
         let mut reloaded = Passwords::default();
         reloaded.record(&json!(["g1", "typed-later", true]).to_string());

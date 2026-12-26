@@ -6944,10 +6944,11 @@ impl Service {
             }
             let mut url = snap.shown_url().to_owned();
             secrets::hide_address(&passwords, redactor.as_deref(), &mut url);
-            let text = match redactor.is_some() && snap.held.is_some() {
-                true => scope::hide_marked(&snap.text),
-                false => snap.text,
-            };
+            let mut text = snap.text;
+            if redactor.is_some() && snap.held.is_some() {
+                text = scope::hide_marked(&text);
+                url = scope::hide_marked_address(&url);
+            }
             let reply = Reply::Snapshot(Snapshot {
                 content: self.untrusted(&url, text),
                 url,

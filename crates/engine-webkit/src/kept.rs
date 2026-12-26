@@ -9,7 +9,7 @@ use clast_browser_engine::MAX_ANCHOR;
 use objc2_foundation::NSUUID;
 use serde_json::{Value, json};
 
-use crate::passwords::hide;
+use crate::passwords::{collapsed, hide};
 
 /// Anchors with hidden text kept in the app. A person picks each.
 const MAX_KEPT: usize = 256;
@@ -36,6 +36,12 @@ pub(super) fn anchor(passwords: &[String], url: &str, dom: String) -> String {
     if passwords.is_empty() {
         return dom;
     }
+    // The page's script collapses white space in the texts.
+    let mut all = passwords.to_vec();
+    all.extend(passwords.iter().map(|p| collapsed(p)));
+    all.sort_unstable();
+    all.dedup();
+    let passwords = &all;
     // What does not parse shows nothing.
     let anchor: Value = clast_browser_engine::from_page_json(&dom).unwrap_or_default();
     let mut shown = anchor.clone();
@@ -120,6 +126,8 @@ mod tests {
         assert_eq!(moved.as_deref(), Some(ANCHOR));
         assert_eq!(whole(&shown, Some("https://b.test/login")), None);
         assert_eq!(whole(&shown, None).as_deref(), Some(ANCHOR));
+        let spaced = anchor(&["Key  Hunter22".into()], PAGE, ANCHOR.into());
+        assert!(!spaced.contains("Key"), "{spaced}");
         let forged = shown.replace(KEPT, "clast.kept");
         assert_eq!(whole(&forged, None).as_deref(), Some(&*forged));
         for _ in 0..MAX_KEPT {

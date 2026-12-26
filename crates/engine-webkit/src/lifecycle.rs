@@ -591,10 +591,11 @@ pub(super) async fn network_record<T: Send + 'static>(
     .await
 }
 
-/// What the tab's password fields held so far.
-pub(super) async fn passwords(id: u64, tab: &TabId) -> Result<Vec<String>> {
+/// What the tab's password fields held so far, with `seen` of what they hold
+/// now.
+pub(super) async fn passwords(id: u64, tab: &TabId, seen: Vec<String>) -> Result<Vec<String>> {
     with_native(id, tab, "read what to hide", |tab, reply| {
-        let _ = reply.send(Ok(tab.passwords.held().values()));
+        let _ = reply.send(Ok(tab.passwords.held_with(seen)));
     })
     .await
 }

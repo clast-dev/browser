@@ -20,6 +20,10 @@ pub(super) async fn a_page_that_copies_a_password_shows_it_nowhere(engine: &WebK
         let line = before.text.lines().find(|l| l.contains(name)).unwrap();
         ref_of(line).to_owned()
     };
+    // Nobody has touched the field that came filled with this.
+    let untouched = context.describe(&tab, &named("Untouched")).await.unwrap();
+    assert_eq!(untouched.test_id.as_deref(), Some("[secret]"));
+
     let code = named("textbox \"Code\"");
     context.fill(&tab, &code, PASSWORD).await.unwrap();
 
@@ -51,8 +55,8 @@ pub(super) async fn a_page_that_copies_a_password_shows_it_nowhere(engine: &WebK
     let whole = format!("- button \"Use [secret]\" [ref={copied}]\n  - text \"Copied\"\n");
     assert_eq!(part.text, whole);
     let described = context.describe(&tab, &copied).await.unwrap();
-    assert_eq!(described.label.as_deref(), Some("Use [secret]"));
-    assert_eq!(described.test_id.as_deref(), Some("use-[secret]"));
+    assert_eq!(described.label.as_deref(), Some("[secret]"));
+    assert_eq!(described.test_id.as_deref(), Some("[secret]"));
 
     let revealed = context.snapshot_with_revealed_passwords(&tab, None).await;
     let revealed = revealed.unwrap();

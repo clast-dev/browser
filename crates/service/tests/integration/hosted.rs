@@ -1972,9 +1972,9 @@ async fn what_an_app_hid_stays_hidden_in_every_use_of_its_snapshots() {
                 HostOp::Snapshot { .. } => HostResult::Snapshot {
                     held: Some(HostHeld {
                         token: held_more.load(Ordering::SeqCst).to_string(),
-                        url: "https://fixture.test/[secret]".into(),
+                        url: "https://fixture.test/[secret]-zulu".into(),
                     }),
-                    url: "https://fixture.test/Hunter22".into(),
+                    url: "https://fixture.test/Hunter22-zulu".into(),
                     content: "- button \"Key [secret]-zulu\" [ref=e1]\n- text \"Free\"\n".into(),
                 },
                 _ => HostResult::Done,
@@ -1992,7 +1992,7 @@ async fn what_an_app_hid_stays_hidden_in_every_use_of_its_snapshots() {
         agent.snapshot_scoped(&tab, scope).await.unwrap()
     };
     let first = since("start").await;
-    assert_eq!(first.url, "https://fixture.test/[secret]");
+    assert_eq!(first.url, "https://fixture.test/[secret]-zulu");
     let same = since(first.baseline.as_deref().unwrap()).await;
     assert_eq!(same.content.text, "");
     changed.store(true, Ordering::SeqCst);
