@@ -279,7 +279,7 @@ pub fn key_hint(key: Key) -> &'static str {
         Key::AgentOpen => "show_inactive, notify or none",
         Key::PersonalEngine => "Automatic uses WebKit. Chromium has a separate profile.",
         Key::AgentEngine => "Flags and environment override this. Firefox requires Linux.",
-        Key::UpdateAgents => "Checked each time the app starts",
+        Key::UpdateAgents => "Agents an older build connected",
         Key::AutoAllowJoin => "Also into your signed-in windows. Agents already in stay",
         Key::CursorRefActions
         | Key::JournalFullUrls
@@ -344,6 +344,7 @@ pub(crate) fn applies(key: Key) -> &'static str {
     match key {
         // A tab that is watched already keeps its rate.
         Key::WatchFps | Key::DriveFps => "applies to the next watch",
+        Key::UpdateAgents => "applies at the next app start",
         _ if applies_live(key) => "applies at once",
         _ => "needs a restart",
     }
@@ -817,6 +818,7 @@ mod tests {
         for key in [Key::WatchFps, Key::DriveFps] {
             assert_eq!(applies(key), "applies to the next watch");
         }
+        assert_eq!(applies(Key::UpdateAgents), "applies at the next app start");
         let starts = |section: Section| {
             let note = saved_note(Path::new("state"), section.keys());
             assert!(note.contains(settings::FILE_NAME), "{note}");
