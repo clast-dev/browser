@@ -86,8 +86,11 @@ impl Passwords {
         else {
             return;
         };
-        // The field says so itself now.
+        // Seen before its field reports it: the entry becomes the field's, and
+        // the page may have used it.
+        let held = self.0.len();
         self.0.retain(|h| !h.field.is_empty() || h.value != value);
+        let settled = settled || self.0.len() < held;
         let last = self.0.iter_mut().rev().find(|h| h.field == field);
         // The service finds a value's starts by itself.
         match last {
@@ -171,6 +174,11 @@ mod tests {
         seen.record(&json!(["f2", "filled", true]).to_string());
         assert_eq!(seen.values(), ["filled", "type", "typed"]);
         assert_eq!(seen.0.len(), 3);
+        // Typing on in such a field keeps what it came with.
+        seen.seen(vec!["came".into()]);
+        seen.record(&json!(["f3", "came", false]).to_string());
+        seen.record(&json!(["f3", "came1", false]).to_string());
+        assert_eq!(seen.values(), ["came", "came1", "filled", "type", "typed"]);
         // After a reload the newer values stay when there are too many.
         let mut reloaded = Passwords::default();
         reloaded.record(&json!(["g1", "typed-later", true]).to_string());
