@@ -1835,11 +1835,11 @@ it finds one. The file of a download that begins later can stay until the
 next page or frame goes, or the workspace ends.
 
 An approved download is saved once complete and can finish after the tab
-navigates or closes, until the workspace ends. An existing file is replaced
-only with `replace: true`. Another volume gets the file under a temporary
-name first, so the chosen path never holds a part of it. A service that is
-killed during that copy, or a drive that does not respond while the service
-stops, can leave the temporary file.
+navigates or closes, or the last app disconnects, until the workspace ends.
+An existing file is replaced only with `replace: true`. Another volume gets
+the file under a temporary name first, so the chosen path never holds a part
+of it. A service that is killed during that copy, or a drive that does not
+respond while the service stops, can leave the temporary file.
 
 A volume without hard links, such as exFAT, has no single step for a new
 file: its name first holds an empty file for a few milliseconds. A kill at

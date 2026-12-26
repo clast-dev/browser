@@ -251,7 +251,16 @@ impl Actor {
         let mut setting = std::pin::pin!(self.mode(state));
         let mut changing = true;
         let mut allowed = false;
+        let mut stale = false;
         loop {
+            // Chromium reports a download before it chooses the file's place.
+            // If it is told to deny in between, it cancels that download, also
+            // an approved one. New ones are refused here until then.
+            if stale && (state == AppState::Attached || self.downloads.is_empty()) {
+                stale = false;
+                changing = true;
+                setting.set(self.mode(state));
+            }
             tokio::select! {
                 biased;
                 _ = ending.changed() => break,
@@ -260,8 +269,8 @@ impl Actor {
                     state = *attached.borrow_and_update();
                     if state == AppState::Closed { break; }
                     allowed = false;
-                    changing = true;
-                    setting.set(self.mode(state));
+                    changing = false;
+                    stale = true;
                 }
                 set = &mut setting, if changing => {
                     // Events ahead of the mode reply might have started before
@@ -1320,6 +1329,37 @@ mod tests {
         assert_eq!(cancels(), 1);
         assert!(part.exists());
         assert!(!complete.exists());
+    }
+
+    /// #943
+    #[tokio::test(start_paused = true)]
+    async fn chromium_is_told_to_deny_only_after_the_approved_downloads() {
+        let (mut actor, app) = opened(false);
+        let (cdp, mut sent, _cdp) = crate::cdp::tests::detached_cdp(Duration::from_secs(60));
+        actor.cdp = Arc::new(cdp);
+        let profile = tempfile::tempdir().unwrap();
+        actor.profile = profile.path().into();
+        let running = watch::channel(Progress::Running).0;
+        actor.downloads.insert(GUID.into(), running);
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        actor.work.spawn(async move {
+            ended.await.unwrap();
+            Job::Download(GUID.into())
+        });
+        let (_events, events) = mpsc::channel(1);
+        let (_lifetime, ending) = watch::channel(());
+        tokio::spawn(actor.run(events, ending, watch::channel(false).0));
+        let mut told = async || {
+            let sent = tokio::time::timeout(Duration::from_secs(1), sent.recv()).await;
+            sent.ok()
+                .map(|sent| String::from_utf8(sent.unwrap()).unwrap())
+        };
+
+        assert!(told().await.unwrap().contains("allowAndName"));
+        app.1.send_replace(AppState::Detached);
+        assert_eq!(told().await, None);
+        end.send(()).unwrap();
+        assert!(told().await.unwrap().contains(r#""behavior":"deny""#));
     }
 
     /// #941. The third download is reported between the look and the reply.

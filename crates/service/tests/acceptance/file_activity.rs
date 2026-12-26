@@ -524,6 +524,40 @@ async fn chromium_reports_a_direct_download_and_saves_an_approved_blank_target_a
 }
 
 #[tokio::test]
+async fn chromium_saves_an_approved_download_and_refuses_new_ones_after_the_app_left() {
+    let (service, (base, _, release)) = (Service::start().await, fixture().await);
+    let Workspace {
+        mut agent,
+        mut app,
+        mut events,
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let tab = agent.open_tab(Some(&base)).await.unwrap();
+    let slow = format!("{base}/slow-attachment");
+    agent.navigate(&tab, &slow).await.unwrap_err();
+    let (id, _, _, _) = request(&mut app).await;
+    let output = tempfile::tempdir().unwrap();
+    let target = output.path().join("approved.bin");
+    let save = AppAnswer::Save {
+        path: path(&target),
+        replace: false,
+    };
+    app.answer(id, save).await.unwrap();
+    app.close().await.unwrap();
+
+    let refused = format!("{base}/attachment");
+    agent.navigate(&tab, &refused).await.unwrap_err();
+    activity(&mut events, FileActivity::Download, FileOutcome::NoApp).await;
+    // Only the approved one is left.
+    until(|| staged_files(service.state.path()).len() == 1).await;
+    release.notify_one();
+    activity(&mut events, FileActivity::Download, FileOutcome::Finished).await;
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "attachment bytes");
+    agent.navigate(&tab, &refused).await.unwrap_err();
+    activity(&mut events, FileActivity::Download, FileOutcome::NoApp).await;
+    until(|| staged_files(service.state.path()).is_empty()).await;
+}
+
+#[tokio::test]
 async fn chromium_tells_the_agent_about_a_download_that_fails_before_the_answer() {
     let (service, (base, _, release)) = (Service::start().await, fixture().await);
     let Workspace {
