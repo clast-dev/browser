@@ -1270,7 +1270,15 @@ impl HostedViews {
                     }),
                 }
             }
-            HostOp::PickStart => ctx.pick_start(page).await.map(|()| HostResult::Done)?,
+            HostOp::PickStart {
+                show_revealed_passwords,
+            } => {
+                match show_revealed_passwords.unwrap_or_default() {
+                    true => ctx.pick_start_with_revealed_passwords(page).await?,
+                    false => ctx.pick_start(page).await?,
+                }
+                HostResult::Done
+            }
             HostOp::PickCancel => ctx.pick_cancel(page).await.map(|()| HostResult::Done)?,
             HostOp::FindAnchor { anchor } => HostResult::Found {
                 r#ref: ctx.find_anchor(page, anchor).await?,

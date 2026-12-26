@@ -81,7 +81,7 @@ struct Projection {
     text: String,
     issued: u64,
     #[serde(default)]
-    cut: Vec<usize>,
+    cut: Vec<(usize, usize)>,
     #[serde(default)]
     held: Vec<String>,
     /// The root element is gone.

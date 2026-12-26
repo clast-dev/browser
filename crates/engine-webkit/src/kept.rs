@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
+use clast_browser_engine::MAX_ANCHOR;
 use objc2_foundation::NSUUID;
 use serde_json::{Value, json};
 
@@ -19,7 +20,7 @@ const KEPT: &str = "clast.app_kept";
 
 struct Kept {
     id: String,
-    page: String,
+    origin: String,
     /// The anchor as the page's script wrote it.
     dom: String,
 }
@@ -43,28 +44,29 @@ pub(super) fn anchor(passwords: &[String], url: &str, dom: String) -> String {
         return dom;
     }
     let id = NSUUID::UUID().UUIDString().to_string();
-    match shown.as_object_mut() {
-        Some(anchor) => anchor.insert(KEPT.into(), id.clone().into()),
-        None => {
-            shown = json!({ KEPT: id });
-            None
-        }
-    };
+    if let Some(anchor) = shown.as_object_mut() {
+        anchor.insert(KEPT.into(), id.clone().into());
+    }
+    let mut shown = shown.to_string();
+    // The name is enough to find it. A larger one would be dropped.
+    if !anchor.is_object() || shown.len() > MAX_ANCHOR {
+        shown = json!({ KEPT: id }).to_string();
+    }
     ANCHORS.with_borrow_mut(|kept| {
         if kept.len() == MAX_KEPT {
             kept.pop_front();
         }
         kept.push_back(Kept {
             id,
-            page: page(url).to_owned(),
+            origin: origin(url).to_owned(),
             dom,
         });
     });
-    shown.to_string()
+    shown
 }
 
 /// The anchor as the page's script wrote it, to look up in the page at `url`.
-/// `None` for a hidden one that is no longer kept, or is of another page: an
+/// `None` for a hidden one that is no longer kept, or is of another origin: an
 /// agent could try its guesses there. Without a `url` for the app's own
 /// lookups, whose anchors no agent chooses.
 pub(super) fn whole(dom: &str, url: Option<&str>) -> Option<String> {
@@ -76,13 +78,17 @@ pub(super) fn whole(dom: &str, url: Option<&str>) -> Option<String> {
     };
     ANCHORS.with_borrow(|kept| {
         let whole = kept.iter().find(|k| k.id == id)?;
-        url.is_none_or(|url| page(url) == whole.page)
+        url.is_none_or(|url| origin(url) == whole.origin)
             .then(|| whole.dom.clone())
     })
 }
 
-fn page(url: &str) -> &str {
-    url.split_once('#').map_or(url, |(page, _)| page)
+/// A page can change the rest of its address before the anchor is looked up.
+/// The service compares the whole of it.
+fn origin(url: &str) -> &str {
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let end = url[host..].find(['/', '?', '#']);
+    end.map_or(url, |end| &url[..host + end])
 }
 
 /// Not keys and numbers, which are the script's own words.
@@ -110,6 +116,8 @@ mod tests {
             whole(&shown, Some("https://a.test/login#top")).as_deref(),
             Some(ANCHOR)
         );
+        let moved = whole(&shown, Some("https://a.test/next?q"));
+        assert_eq!(moved.as_deref(), Some(ANCHOR));
         assert_eq!(whole(&shown, Some("https://b.test/login")), None);
         assert_eq!(whole(&shown, None).as_deref(), Some(ANCHOR));
         let forged = shown.replace(KEPT, "clast.kept");
@@ -118,6 +126,15 @@ mod tests {
             anchor(&["Hunter22".into()], PAGE, ANCHOR.into());
         }
         assert_eq!(whole(&shown, None), None, "only the latest picks are kept");
+    }
+
+    #[test]
+    fn a_hidden_anchor_is_never_too_large() {
+        let long = ANCHOR.replace("div\",1", &format!("{}\",1", "x".repeat(MAX_ANCHOR - 160)));
+        assert!((MAX_ANCHOR - 60..=MAX_ANCHOR).contains(&long.len()));
+        let shown = anchor(&["Hunter22".into()], PAGE, long.clone());
+        assert!(shown.len() <= MAX_ANCHOR && !shown.contains("Hunt"));
+        assert_eq!(whole(&shown, Some(PAGE)), Some(long));
     }
 
     #[test]

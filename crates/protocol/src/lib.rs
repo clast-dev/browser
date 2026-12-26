@@ -785,7 +785,10 @@ pub enum HostOp {
         since: Option<HostTrafficPoint>,
     },
     BriefTraffic,
-    PickStart,
+    PickStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        show_revealed_passwords: Option<bool>,
+    },
     PickCancel,
     SetMarkers {
         markers: Vec<MarkerTarget>,

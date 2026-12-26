@@ -26,6 +26,8 @@ const BRIDGE: &str = include_str!("picker_bridge.js");
 struct Active {
     id: u64,
     revision: u64,
+    /// The anchor shows passwords.
+    reveals: bool,
 }
 
 pub(super) struct PickerState {
@@ -149,6 +151,7 @@ impl Picker {
         &self,
         view: &WKWebView,
         revision: u64,
+        reveals: bool,
         reply: oneshot::Sender<Result<()>>,
     ) {
         let active = &self.ivars().active;
@@ -163,7 +166,11 @@ impl Picker {
                 return;
             }
         };
-        active.set(Some(Active { id, revision }));
+        active.set(Some(Active {
+            id,
+            revision,
+            reveals,
+        }));
         let picker = self.retain();
         let weak_view = Weak::new(view);
         page::evaluate_script(view, &format!("__clastPicker.start({id})"), move |result| {
@@ -292,6 +299,9 @@ impl Picker {
                 }
                 let r#ref = format!("e{reference}");
                 let anchor = report.anchor.filter(|a| a.len() <= MAX_ANCHOR).map(|dom| {
+                    if active.reveals {
+                        return dom;
+                    }
                     let held = self.ivars().passwords.held().values();
                     // SAFETY: the view belongs to this main-thread callback.
                     let url = unsafe { view.URL() }.and_then(|url| url.absoluteString());

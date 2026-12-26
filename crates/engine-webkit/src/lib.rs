@@ -1314,7 +1314,18 @@ impl Context for WebKitContext {
 
     async fn pick_start(&self, tab: &TabId) -> Result<()> {
         self.on_page(tab, "start pick", |view, delegate, reply| {
-            delegate.picker().start(view, delegate.revision(), reply);
+            delegate
+                .picker()
+                .start(view, delegate.revision(), false, reply);
+        })
+        .await
+    }
+
+    async fn pick_start_with_revealed_passwords(&self, tab: &TabId) -> Result<()> {
+        self.on_page(tab, "start pick", |view, delegate, reply| {
+            delegate
+                .picker()
+                .start(view, delegate.revision(), true, reply);
         })
         .await
     }

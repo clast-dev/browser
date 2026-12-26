@@ -2284,6 +2284,15 @@ pub trait Context: Send + Sync + 'static {
         async { Err(EngineError::Unsupported(Capability::Pick)) }
     }
 
+    /// The same for a session that shows revealed passwords, for an engine that
+    /// would hide them in the anchor of the picked element.
+    fn pick_start_with_revealed_passwords(
+        &self,
+        tab: &TabId,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.pick_start(tab)
+    }
+
     /// Ends the tab's pick like Escape does; does nothing when none runs.
     fn pick_cancel(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send {
         let _ = tab;

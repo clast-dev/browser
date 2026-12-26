@@ -868,7 +868,7 @@
 	let truncated = false;
 	let remaining = 64 * 1024;
 	const lines = [];
-	const cutLines = [];
+	const cutTexts = [];
 	// The live form value, which the DOM's attributes do not reflect.
 	function valueOf(node) {
 		markPassword(node);
@@ -904,11 +904,12 @@
 		return [...held].slice(0, 256);
 	}
 
-	function line(depth, role, name, suffix = '') {
+	// `cuts` are the strings of the line that were cut off, by their place in it.
+	function line(depth, role, name, suffix = '', cuts = cut ? [0] : []) {
 		const value = `${'  '.repeat(depth)}- ${role}${name ? ` ${JSON.stringify(name)}` : ''}${suffix}\n`;
 		remaining -= value.length;
 		if (remaining >= 0) {
-			if (cut) cutLines.push(lines.length);
+			for (const at of cuts) cutTexts.push([lines.length, at]);
 			lines.push(value);
 		} else truncated = true;
 	}
@@ -964,6 +965,7 @@
 		cut = false;
 		// Named by its text if by nothing else, to tell one card from the next.
 		const name = role ? nameOf(node, role) || (draggable ? textOf(node) : '') : '';
+		const cuts = name && cut ? [0] : [];
 		if (role) {
 			const disabled = node.matches(':disabled') || node.getAttribute('aria-disabled') === 'true';
 			const checked =
@@ -978,9 +980,11 @@
 				if (ref) suffix += ` [ref=e${ref}]`;
 				else truncated = true;
 			}
+			cut = false;
 			const value = valueOf(node);
 			if (value) suffix += `: ${JSON.stringify(value)}`;
-			line(depth, role, name, suffix);
+			if (value && cut) cuts.push(name ? 1 : 0);
+			line(depth, role, name, suffix, cuts);
 		}
 		// A closed <details> walks only its summary, without visiting each
 		// hidden sibling first, so a huge closed disclosure stays in budget.
@@ -1041,7 +1045,7 @@
 		url: location.href,
 		text: lines.join(''),
 		issued,
-		cut: cutLines,
+		cut: cutTexts,
 		held: showRevealedPasswords ? [] : heldNow()
 	});
 });

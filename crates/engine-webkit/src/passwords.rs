@@ -212,8 +212,8 @@ pub(super) struct Projected {
     pub(super) url: String,
     pub(super) text: String,
     pub(super) revision: u64,
-    /// The lines with a text that was cut off.
-    pub(super) cut: Vec<usize>,
+    /// The texts that were cut off: a line, and which of its JSON strings.
+    pub(super) cut: Vec<(usize, usize)>,
     /// What the page's password fields hold now.
     pub(super) fields: Vec<String>,
 }
@@ -234,10 +234,9 @@ impl Projected {
         } else {
             let lines = self.text.split_inclusive('\n').enumerate();
             let lines = lines.map(|(i, line)| {
-                let cut = self.cut.binary_search(&i).is_ok();
-                in_quotes(line, |text| {
+                in_quotes(line, |at, text| {
                     let shown = hidden.redact(text);
-                    if !cut {
+                    if self.cut.binary_search(&(i, at)).is_err() {
                         return shown;
                     }
                     hide_starts(shown.as_deref().unwrap_or(text), &values).or(shown)
@@ -283,11 +282,12 @@ pub(super) fn hide_described(described: Described, passwords: &[String]) -> Desc
     }
 }
 
-/// `line` of a snapshot with each JSON string in it as `show` answers it, or
-/// as it is.
-fn in_quotes(line: &str, show: impl Fn(&str) -> Option<String>) -> String {
+/// `line` of a snapshot with each JSON string in it as `show` answers it for
+/// its place and text, or as it is.
+fn in_quotes(line: &str, show: impl Fn(usize, &str) -> Option<String>) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
+    let mut at = 0;
     while let Some(start) = rest.find('"') {
         let mut escaped = false;
         let end = rest[start + 1..].find(|c| {
@@ -300,12 +300,13 @@ fn in_quotes(line: &str, show: impl Fn(&str) -> Option<String>) -> String {
         };
         out.push_str(&rest[..start]);
         let quoted = &rest[start..end];
-        match from_page_json::<String>(quoted).map(|text| show(&text)) {
+        match from_page_json::<String>(quoted).map(|text| show(at, &text)) {
             Ok(None) => out.push_str(quoted),
             Ok(Some(shown)) => out.push_str(&serde_json::Value::from(shown).to_string()),
             Err(_) => out.push_str(&format!("\"{MARK}\"")),
         }
         rest = &rest[end..];
+        at += 1;
     }
     out.push_str(rest);
     out
@@ -339,7 +340,7 @@ fn hide_starts(text: &str, passwords: &[String]) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn projected(text: &str, cut: &[usize], fields: &[&str]) -> Projected {
+    fn projected(text: &str, cut: &[(usize, usize)], fields: &[&str]) -> Projected {
         Projected {
             url: "https://hunter22.a.test/Hunter22/Hunter?q=Hunter22".into(),
             text: text.into(),
@@ -372,12 +373,14 @@ mod tests {
 
     #[test]
     fn a_text_cut_off_inside_a_password_does_not_show_its_start() {
-        let page =
-            "- text \"Your Hunte\"\n- text \"Your Hunte\"\n- link \"Hunt Hunter22 at Hun\"\n";
-        let shown = projected(page, &[1, 2], &[]).without(vec!["Hunter22".into()]);
+        let page = "- text \"Your Hunte\"\n- text \"Your Hunte\"\n- link \"Hunt Hunter22 at Hun\"\n\
+                    - textbox \"Hunter\": \"a Hunter\"\n";
+        let shown =
+            projected(page, &[(1, 0), (2, 0), (3, 1)], &[]).without(vec!["Hunter22".into()]);
         assert_eq!(
             shown.text,
-            "- text \"Your Hunte\"\n- text \"Your [secret]\"\n- link \"[secret] [secret] at Hun\"\n"
+            "- text \"Your Hunte\"\n- text \"Your [secret]\"\n- link \"[secret] [secret] at Hun\"\n\
+             - textbox \"Hunter\": \"a [secret]\"\n"
         );
     }
 

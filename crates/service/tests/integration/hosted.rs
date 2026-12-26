@@ -692,7 +692,7 @@ async fn run(
             geometry: None,
         }),
         HostOp::Type { .. } => Ok(HostResult::Done),
-        HostOp::PickStart => done(ctx.pick_start(&tab).await),
+        HostOp::PickStart { .. } => done(ctx.pick_start(&tab).await),
         HostOp::PickCancel => done(ctx.pick_cancel(&tab).await),
         HostOp::SetMarkers { markers } => {
             let mut anchored = Vec::new();
@@ -1975,7 +1975,7 @@ async fn what_an_app_hid_stays_hidden_in_every_use_of_its_snapshots() {
                         url: "https://fixture.test/[secret]".into(),
                     }),
                     url: "https://fixture.test/Hunter22".into(),
-                    content: "- button \"Key [secret]-9999\" [ref=e1]\n- text \"Free\"\n".into(),
+                    content: "- button \"Key [secret]-zulu\" [ref=e1]\n- text \"Free\"\n".into(),
                 },
                 _ => HostResult::Done,
             };
@@ -2010,14 +2010,14 @@ async fn what_an_app_hid_stays_hidden_in_every_use_of_its_snapshots() {
     let steps = [Step::Extract {
         target: target.clone(),
     }];
-    let secret = [("key".to_owned(), SecretValue("Hunter22-9999".into()))];
+    let secret = [("key".to_owned(), SecretValue("Hunter22-zulu".into()))];
     let report = agent
         .automation()
         .workflow_with_secrets(&tab, steps, secret.into())
         .await
         .unwrap();
     assert_eq!(report.failed, None, "{report:?}");
-    assert!(!format!("{report:?}").contains("9999"), "{report:?}");
+    assert!(!format!("{report:?}").contains("zulu"), "{report:?}");
     assert!(!format!("{report:?}").contains("Hunter"), "{report:?}");
 
     agent
@@ -2032,7 +2032,7 @@ async fn what_an_app_hid_stays_hidden_in_every_use_of_its_snapshots() {
     assert_eq!(target.name.as_deref(), Some("[secret]"));
     let shown = format!("{events:?}");
     assert!(
-        !shown.contains("Hunter") && !shown.contains("9999"),
+        !shown.contains("Hunter") && !shown.contains("zulu"),
         "{shown}"
     );
 }
@@ -4534,7 +4534,12 @@ async fn select_tab_shows_a_tab_and_input_needs_it_on_screen() {
     assert_eq!(err.code(), Some(ErrorCode::PickerActive), "{err}");
     assert_eq!(
         seen.lock().unwrap()[before..],
-        [(shown.0.clone(), HostOp::PickStart)]
+        [(
+            shown.0.clone(),
+            HostOp::PickStart {
+                show_revealed_passwords: None
+            }
+        )]
     );
     shell.pick_cancel(&shown).await.unwrap();
     eventually!("the pick to end", agent.select_tab(&other).await.is_ok());

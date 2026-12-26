@@ -1042,7 +1042,7 @@ impl Shared {
                 self.release_pointer(page).await?;
                 HostResult::Done
             }
-            HostOp::PickStart => {
+            HostOp::PickStart { .. } => {
                 // First: the pick may end before this call does.
                 self.with(page, |known| known.picking = Pick::Starting);
                 let started = ctx.pick_start(page).await;

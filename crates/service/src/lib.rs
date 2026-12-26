@@ -5742,7 +5742,12 @@ impl Service {
                 let armed = entry.events.pickers.arm(conn, &client);
                 // Armed before it starts: a pick that ends at once sends
                 // its end event, which disarms, before this call returns.
-                if let Err(e) = ws.pick_start(&TabId(tab)).await {
+                let tab = TabId(tab);
+                let started = match entry.show_revealed_passwords {
+                    true => ws.pick_start_with_revealed_passwords(&tab).await,
+                    false => ws.pick_start(&tab).await,
+                };
+                if let Err(e) = started {
                     if let Some(id) = armed {
                         entry.events.pickers.disarm_if(&client, id);
                     }

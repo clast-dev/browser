@@ -1160,7 +1160,7 @@ impl Shared {
         let claim = Claim::of(&op);
         let opens = matches!(op, wire::HostOp::OpenTab { .. });
         let closes = matches!(op, wire::HostOp::CloseTab);
-        let awaits_pick = matches!(op, wire::HostOp::PickStart);
+        let awaits_pick = matches!(op, wire::HostOp::PickStart { .. });
         let releases_pointer = matches!(
             op,
             wire::HostOp::ReleasePointer
@@ -1608,7 +1608,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::RequestDetails { .. } => Capability::RequestDetails,
         O::ResponseBody { .. } => Capability::ResponseBody,
         O::TrafficPoint | O::TrafficSince { .. } | O::BriefTraffic => Capability::Traffic,
-        O::PickStart | O::PickCancel => Capability::Pick,
+        O::PickStart { .. } | O::PickCancel => Capability::Pick,
         O::SetMarkers { .. } => Capability::Markers,
         O::SetOverlay { .. } | O::ClearOverlay { .. } => Capability::Overlay,
         O::FindAnchor { .. } => Capability::Anchor,
@@ -2923,9 +2923,17 @@ impl Context for HostedContext {
     }
 
     async fn pick_start(&self, tab: &TabId) -> Result<()> {
-        self.page_call(tab, wire::HostOp::PickStart)
-            .await
-            .map(|_| ())
+        let op = wire::HostOp::PickStart {
+            show_revealed_passwords: None,
+        };
+        self.page_call(tab, op).await.map(|_| ())
+    }
+
+    async fn pick_start_with_revealed_passwords(&self, tab: &TabId) -> Result<()> {
+        let op = wire::HostOp::PickStart {
+            show_revealed_passwords: Some(true),
+        };
+        self.page_call(tab, op).await.map(|_| ())
     }
 
     async fn pick_cancel(&self, tab: &TabId) -> Result<()> {

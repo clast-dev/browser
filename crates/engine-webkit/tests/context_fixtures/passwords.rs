@@ -83,20 +83,11 @@ pub(super) async fn a_page_that_copies_a_password_shows_it_nowhere(engine: &WebK
 }
 
 async fn an_anchor_hides_it_and_still_finds_its_element(context: &WebKitContext, tab: &TabId) {
-    let mut events = context.events().unwrap();
     let copied = context.snapshot(tab).await.unwrap().text;
     let line = copied.lines().find(|l| l.contains("Use [secret]")).unwrap();
     let target = ref_of(line).to_owned();
     context.pick_start(tab).await.unwrap();
-    let placed = context.place(tab, &target, vec![[0.5, 0.5]], false, true, true);
-    let at = placed.await.unwrap().points[0];
-    context.mouse(tab, Mouse::Down(at)).await.unwrap();
-    context.mouse(tab, Mouse::Up(at)).await.unwrap();
-    let anchor = loop {
-        if let TabEventKind::Picked { anchor, .. } = events.recv().await.unwrap().kind {
-            break anchor.unwrap();
-        }
-    };
+    let anchor = click_picked(context, tab, &target).await;
     assert!(!anchor.contains("Hunt"), "{anchor}");
     assert!(anchor.contains("[secret]"), "{anchor}");
     let found = context.lookup_anchor(tab, &anchor).await.unwrap();
@@ -106,4 +97,22 @@ async fn an_anchor_hides_it_and_still_finds_its_element(context: &WebKitContext,
     );
     let found = context.find_anchor(tab, &anchor).await.unwrap();
     assert_eq!(found.as_ref(), Some(&target));
+    let started = context.pick_start_with_revealed_passwords(tab);
+    started.await.unwrap();
+    let anchor = click_picked(context, tab, &target).await;
+    assert!(anchor.contains("Use Hunter22"), "{anchor}");
+}
+
+/// Clicks `target` under the picker. Answers the anchor of the pick.
+async fn click_picked(context: &WebKitContext, tab: &TabId, target: &str) -> String {
+    let mut events = context.events().unwrap();
+    let placed = context.place(tab, target, vec![[0.5, 0.5]], false, true, true);
+    let at = placed.await.unwrap().points[0];
+    context.mouse(tab, Mouse::Down(at)).await.unwrap();
+    context.mouse(tab, Mouse::Up(at)).await.unwrap();
+    loop {
+        if let TabEventKind::Picked { anchor, .. } = events.recv().await.unwrap().kind {
+            break anchor.unwrap();
+        }
+    }
 }
