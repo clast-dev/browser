@@ -193,6 +193,31 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
     assert!(!kept.exists(), "the revoked grant is forgotten");
 }
 
+/// #924: looking up a command's syntax never reaches the service, so the
+/// person sees no join request.
+#[tokio::test]
+async fn help_connects_to_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let listener = clast_browser_os::local::Listener::bind(&state.join("browser.sock")).unwrap();
+    for args in [
+        &["snapshot", "--help"][..],
+        &["open", "--help"],
+        &["open", "-h"],
+        &["click", "t1", "--help"],
+        &["--action", "a1", "navigate", "t1", "--help"],
+        &["sessions", "end", "--help"],
+        &["notes", "watch", "--help"],
+        &["bridge", "--help"],
+    ] {
+        let (code, out, err) = finished(run(state, args).await).await;
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert!(out.starts_with("usage: clast-browser"), "{args:?}: {out}");
+    }
+    let connected = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+    assert!(connected.is_err(), "a command connected");
+}
+
 /// A shell window: a connected host whose workspace takes agents, the
 /// requests it sees, and the person's connection that answers them.
 async fn open_window(
