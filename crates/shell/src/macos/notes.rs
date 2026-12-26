@@ -37,6 +37,10 @@ pub(super) struct NotesUi {
     pinned: HashMap<String, AnswerImage>,
     history_open: HashSet<String>,
     round_images: HashMap<(String, u64), AnswerImage>,
+    /// What was picked again for a request, by note and pick.
+    picked: HashMap<(String, u64), AnswerImage>,
+    /// The reply's pick is over: its field gets the keys back.
+    refocus: bool,
 }
 
 struct Composer {
@@ -79,6 +83,11 @@ enum CaptureTarget {
     Pinned,
     Answer,
     Round(u64),
+    /// Picked again for the request of an earlier round, else the current one.
+    Pick {
+        pick: u64,
+        round: Option<u64>,
+    },
 }
 
 fn editable_revision(note: &Note) -> Option<u64> {
@@ -241,6 +250,21 @@ impl NotesUi {
                 .archived_capture(id, *round)
                 .is_some_and(|png| Arc::ptr_eq(&image.png, png))
         });
+        let picks: Vec<_> = next.notes().picks().collect();
+        self.picked
+            .retain(|(id, pick), _| picks.contains(&(id, *pick)));
+        for (id, pick) in picks {
+            if let Some(png) = next.notes().picked_capture(id, pick) {
+                self.picked
+                    .entry((id.clone(), pick))
+                    .or_insert_with(|| AnswerImage::new(png, &cx.focus_handle().tab_stop(true)));
+            }
+        }
+        let picking = |frame: &Frame| {
+            let edit = self.edit.as_ref()?;
+            Some(frame.notes().repick(&edit.note)?.picking)
+        };
+        self.refocus |= picking(previous) == Some(true) && picking(next) == Some(false);
         let listed = |id: &String| next.notes().items().iter().any(|note| &note.note == id);
         self.capture_focus.retain(|id, _| listed(id));
         self.history_open.retain(listed);
@@ -322,17 +346,7 @@ impl Shell {
                 };
                 match shell.notes_frame().notes().picker(&tab) {
                     None => {
-                        if !shell.act_on_notes(NotesAction::Annotate(tab), cx) {
-                            return;
-                        }
-                        if shell.watched_notes().is_some() {
-                            // The window keeps the keys: Escape ends the pick.
-                            shell.watch_view.blur();
-                            focus_chrome(window);
-                            shell.focus.focus(window, cx);
-                        } else {
-                            shell.focus_page(window, cx);
-                        }
+                        shell.start_pick(NotesAction::Annotate(tab), window, cx);
                     }
                     Some(PickerState::Picked { .. }) => {
                         shell.act_on_notes(NotesAction::Discard(tab), cx);
@@ -344,6 +358,83 @@ impl Shell {
                 }
             }));
         hinted("pick-element-hint", tooltip, Place::Toolbar, button)
+    }
+
+    fn start_pick(&mut self, action: NotesAction, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.act_on_notes(action, cx) {
+            return;
+        }
+        if self.watched_notes().is_some() {
+            // The window keeps the keys: Escape ends the pick.
+            self.watch_view.blur();
+            focus_chrome(window);
+            self.focus.focus(window, cx);
+        } else {
+            self.focus_page(window, cx);
+        }
+    }
+
+    /// The note a reply is being written to.
+    pub(super) fn replying_to(&self) -> Option<&Note> {
+        let edit = self.notes_ui().edit.as_ref()?;
+        let mut notes = self.notes_frame().notes().items().iter();
+        notes.find(|note| edit.kind == EditorKind::Reply && note.note == edit.note)
+    }
+
+    /// Why the person cannot pick an element for their reply to `note` now.
+    fn repick_blocked(&self, note: &Note) -> Option<&'static str> {
+        let tab = self.notes_tab().filter(|tab| tab.0 == note.tab);
+        let Some(tab) = tab else {
+            return Some("Show the note's tab to pick again");
+        };
+        if let Some(why) = self.annotate_blocked() {
+            return Some(why);
+        }
+        if self.recording.recording_local() || self.notes_frame().notes().picker(&tab).is_some() {
+            return Some("Finish what you are doing on the page first");
+        }
+        None
+    }
+
+    /// Picks an element for the reply being written. By its shortcut the page
+    /// keeps the focus, so a menu that is open there stays open.
+    pub(super) fn pick_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.replying_to().filter(|_| self.can_act()) else {
+            return;
+        };
+        let pending = self.notes_ui().edit.as_ref().is_some_and(|e| e.pending);
+        if pending || self.repick_blocked(note).is_some() {
+            return;
+        }
+        let action = NotesAction::PickAgain {
+            note: note.note.clone(),
+            tab: Tab(note.tab.clone()),
+        };
+        self.start_pick(action, window, cx);
+    }
+
+    /// Gives the reply's field the keys back after a pick.
+    pub(super) fn refocus_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.notes_ui_mut().refocus) {
+            return;
+        }
+        let Some(edit) = &self.notes_ui().edit else {
+            return;
+        };
+        let focus = edit.input.editor.focus_handle(cx);
+        self.focus_note_field(&focus, window, cx);
+    }
+
+    fn focus_note_field(
+        &mut self,
+        field: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.page_should_have_focus = false;
+        self.focus_page_on_mount = false;
+        focus_chrome(window);
+        field.focus(window, cx);
     }
 
     pub(super) fn notes_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -602,10 +693,8 @@ impl Shell {
                 cx.notify();
             }
         });
-        self.page_should_have_focus = false;
-        self.focus_page_on_mount = false;
-        focus_chrome(window);
-        editor.focus_handle(cx).focus(window, cx);
+        let field = editor.focus_handle(cx);
+        self.focus_note_field(&field, window, cx);
         self.notes_ui_mut().edit = Some(NoteEdit {
             note: id.to_owned(),
             revision,
@@ -625,13 +714,16 @@ impl Shell {
             return;
         };
         let text = edit.input.editor.read(cx).value().trim().to_owned();
-        if text.is_empty() {
+        let repick = self.notes_frame().notes().repick(&edit.note);
+        if text.is_empty() || repick.is_some_and(|repick| repick.picking) {
             return;
         }
+        let pick = repick.and_then(|repick| Some(repick.picked.as_ref()?.pick));
         let action = match (follow_up, edit.kind) {
             (true, _) => NotesAction::FollowUp {
                 note: edit.note.clone(),
                 text,
+                pick,
             },
             (false, EditorKind::Edit) => NotesAction::Edit {
                 note: edit.note.clone(),
@@ -642,6 +734,7 @@ impl Shell {
                 note: edit.note.clone(),
                 request_revision: edit.revision,
                 text,
+                pick,
             },
         };
         if self.act_on_notes(action, cx)
@@ -662,8 +755,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let stale = EditorKind::Reply.revision(note) != Some(edit.revision);
-        let disabled =
-            !self.can_act() || edit.pending || edit.input.editor.read(cx).value().trim().is_empty();
+        let repick = self.notes_frame().notes().repick(&note.note);
+        // Sent now, the reply would go without what is being picked.
+        let disabled = !self.can_act()
+            || edit.pending
+            || repick.is_some_and(|repick| repick.picking)
+            || edit.input.editor.read(cx).value().trim().is_empty();
+        let elsewhere = repick
+            .and_then(|repick| repick.picked.as_ref())
+            .is_some_and(|picked| !clast_browser_sdk::same_page(&picked.url, &note.url));
         div()
             .flex()
             .flex_col()
@@ -676,6 +776,16 @@ impl Shell {
                     .h(theme::ui(76.))
                     .w_full(),
             )
+            .child(self.reply_pick(note, edit.pending, cx))
+            .when(elsewhere, |editor| {
+                editor.child(
+                    div()
+                        .text_xs()
+                        .whitespace_normal()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("This pick is on another page than the note. Save it as a new note, or pick on the note's page."),
+                )
+            })
             .when_some(
                 edit.error
                     .clone()
@@ -695,7 +805,7 @@ impl Shell {
                                 .small()
                                 .primary()
                                 .label("Send")
-                                .disabled(disabled)
+                                .disabled(disabled || elsewhere)
                                 .on_click(cx.listener(|shell, _, _, cx| {
                                     shell.submit_note_edit(false, cx);
                                 })),
@@ -727,13 +837,115 @@ impl Shell {
             )
     }
 
+    /// The element picked again for the reply, and the way to pick one.
+    fn reply_pick(
+        &self,
+        note: &Note,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let id = note.note.clone();
+        let repick = self.notes_frame().notes().repick(&id);
+        let picking = repick.is_some_and(|repick| repick.picking);
+        let picked = repick.and_then(|repick| repick.picked.as_ref());
+        let error = repick.and_then(|repick| repick.error.clone());
+        let missed = repick.is_some_and(|repick| repick.missed);
+        let next = match picked {
+            Some(_) => "Your earlier pick stays.",
+            None => "Pick again, or send the reply without it.",
+        };
+        let blocked = self.repick_blocked(note).filter(|_| !picking);
+        let tab = Tab(note.tab.clone());
+        let say = |color, text: SharedString| {
+            div()
+                .text_xs()
+                .whitespace_normal()
+                .text_color(color)
+                .child(text)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when_some(picked, |area, picked| {
+                let image = self.notes_ui().picked.get(&(id.clone(), picked.pick));
+                let target = CaptureTarget::Pick {
+                    pick: picked.pick,
+                    round: None,
+                };
+                area.child(
+                    div()
+                        .flex()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(thumbnail("New pick", image, 96., false, &id, target, cx)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(hinted(
+                        "note-pick-again-hint",
+                        blocked.unwrap_or("Pick an element for this reply (⌥⌘P)"),
+                        Place::Pointer,
+                        Button::new("note-pick-again")
+                            .accessibility_id("note-pick-again")
+                            .small()
+                            .outline()
+                            .icon(IconName::SquareMousePointer)
+                            .label(if picking { "Cancel pick" } else { "Pick again" })
+                            .disabled(!self.can_act() || pending || blocked.is_some())
+                            .on_click(cx.listener(move |shell, _, window, cx| {
+                                if picking {
+                                    let stop = NotesAction::Discard(tab.clone());
+                                    shell.act_on_notes(stop, cx);
+                                } else {
+                                    shell.pick_again(window, cx);
+                                }
+                            })),
+                    ))
+                    .when(picked.is_some() && !picking, |row| {
+                        row.child(
+                            Button::new("note-pick-remove")
+                                .accessibility_id("note-pick-remove")
+                                .small()
+                                .ghost()
+                                .label("Remove pick")
+                                .disabled(!self.can_act() || pending)
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.act_on_notes(NotesAction::DropPick, cx);
+                                })),
+                        )
+                    }),
+            )
+            .map(|area| match error {
+                _ if picking => area.child(say(
+                    theme.muted_foreground,
+                    "Click an element on the page. Escape cancels.".into(),
+                )),
+                Some(error) => area.child(say(theme.danger, format!("{error} {next}").into())),
+                None if missed => area.child(say(
+                    theme.muted_foreground,
+                    format!("Nothing was picked. {next}").into(),
+                )),
+                None if picked.is_none() => area.child(say(
+                    theme.muted_foreground,
+                    "To show an open menu or a hover, set it up on the page first, then press ⌥⌘P."
+                        .into(),
+                )),
+                None => area,
+            })
+    }
+
     fn cancel_note_edit(&mut self, cx: &mut Context<Self>) {
-        if self
-            .notes_ui()
-            .edit
-            .as_ref()
-            .is_some_and(|edit| !edit.pending)
-        {
+        let edit = self.notes_ui().edit.as_ref().filter(|edit| !edit.pending);
+        if let Some(edit) = edit {
+            // Also for a pick this window has not heard of yet.
+            if edit.kind == EditorKind::Reply {
+                self.act_on_notes(NotesAction::DropPick, cx);
+            }
             self.notes_ui_mut().edit = None;
             cx.notify();
         }
@@ -880,6 +1092,9 @@ impl Shell {
                     .child(format!("Round {number} · {}", note_status(round.status))),
             )
             .child(div().whitespace_normal().child(round.text.clone()))
+            .when_some(round.pick.as_ref(), |entry, pick| {
+                entry.child(self.picked_thumbnail(&id, pick.pick, Some(number), 96., cx))
+            })
             .when_some(round.answer.as_ref(), |entry, answer| {
                 entry.child(
                     div()
@@ -943,6 +1158,27 @@ impl Shell {
                         })),
                 )
             })
+    }
+
+    /// What a sent request was about, when its writer picked again for it.
+    fn picked_thumbnail(
+        &self,
+        id: &str,
+        pick: u64,
+        round: Option<u64>,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        thumbnail(
+            "Picked again",
+            self.notes_ui().picked.get(&(id.to_owned(), pick)),
+            height,
+            self.notes_frame().notes().loading_images,
+            id,
+            CaptureTarget::Pick { pick, round },
+            cx,
+        )
+        .into_any_element()
     }
 
     fn reviewed_note_actions(&self, note: &Note, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1188,6 +1424,9 @@ impl Shell {
                         CaptureTarget::Pinned,
                         cx,
                     ))
+                    .when_some(note.pick.as_ref(), |row, pick| {
+                        row.child(self.picked_thumbnail(&id, pick.pick, None, height, cx))
+                    })
                     .when_some(
                         note.answer.as_ref().filter(|answer| {
                             show_returned_slot(
@@ -1311,6 +1550,9 @@ fn thumbnail(
         CaptureTarget::Pinned => format!("note-before-{id}"),
         CaptureTarget::Answer => format!("note-after-{id}"),
         CaptureTarget::Round(round) => format!("note-round-{id}-{round}"),
+        CaptureTarget::Pick { pick, round } => {
+            format!("note-pick-{id}-{pick}-{}", round.unwrap_or_default())
+        }
     };
     let slot = slot
         .id(SharedString::from(selector.clone()))
@@ -1385,36 +1627,53 @@ impl Shell {
         else {
             return;
         };
-        let (text, returned) = match target {
-            CaptureTarget::Pinned | CaptureTarget::Answer => {
-                (&note.text, self.notes_ui().images.get(id))
-            }
-            CaptureTarget::Round(round) => {
+        let ui = self.notes_ui();
+        let notes = self.notes_frame().notes();
+        let round = match target {
+            CaptureTarget::Round(round) => Some(round),
+            CaptureTarget::Pick { round, .. } => round,
+            _ => None,
+        };
+        let text = match round {
+            Some(round) => {
                 let Some(entry) = note.history.iter().find(|entry| entry.round == round) else {
                     return;
                 };
-                (
-                    &entry.text,
-                    self.notes_ui().round_images.get(&(id.to_owned(), round)),
-                )
+                &entry.text
             }
+            None => &note.text,
         };
-        let after = !matches!(target, CaptureTarget::Pinned);
-        let images = [self.notes_ui().pinned.get(id), returned];
+        let answered = notes.answered_pick(id, round);
+        // An answer shows what its request was about: a pick, else the pin.
+        let before = match target {
+            CaptureTarget::Pinned => None,
+            CaptureTarget::Pick { pick, .. } => Some(pick),
+            CaptureTarget::Answer | CaptureTarget::Round(_) => answered,
+        };
+        let returned = match round {
+            Some(round) => ui.round_images.get(&(id.to_owned(), round)),
+            None => ui.images.get(id).filter(|_| before == answered),
+        };
+        let images = [
+            match before {
+                Some(pick) => ui.picked.get(&(id.to_owned(), pick)),
+                None => ui.pinned.get(id),
+            },
+            returned,
+        ];
+        let after = matches!(target, CaptureTarget::Answer | CaptureTarget::Round(_));
         let Some(origin) = images[usize::from(after)] else {
             return;
+        };
+        let comparison = match returned {
+            Some(_) => notes.comparison(id, round),
+            None => Err("Returned image unavailable"),
         };
         self.open_viewer(
             text.clone(),
             super::viewer::Captures::new(
                 images.map(|image| image.map(|i| i.image.clone())),
-                self.notes_frame().notes().comparison(
-                    id,
-                    match target {
-                        CaptureTarget::Round(round) => Some(round),
-                        _ => None,
-                    },
-                ),
+                comparison,
             ),
             after,
             origin.focus.clone(),

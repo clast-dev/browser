@@ -5,7 +5,7 @@ use std::time::Duration;
 use clast_browser_kit::tabs::Load;
 use clast_browser_sdk::{
     Client, ErrorCode, Event, MarkerOutline, Note, NoteAnswer, NoteCapture, NoteImage, NoteMarkers,
-    NoteStatus, Result, Screenshot, Tab, TabSummary,
+    NotePick, NoteStatus, Result, Screenshot, Tab, TabSummary,
 };
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -34,11 +34,21 @@ pub enum NotesAction {
         note: String,
         request_revision: u64,
         text: String,
+        /// Its [`Repick::picked`].
+        pick: Option<u64>,
     },
     FollowUp {
         note: String,
         text: String,
+        pick: Option<u64>,
     },
+    /// Pick an element of the note's tab for the reply being written.
+    PickAgain {
+        note: String,
+        tab: Tab,
+    },
+    /// The reply being written goes without a new pick.
+    DropPick,
     LoadRoundCapture {
         note: String,
         round: u64,
@@ -51,6 +61,13 @@ pub enum NotesAction {
     /// Navigate the note's tab back to the page it was pinned on and open
     /// the note there (#950).
     GoToPage(String),
+}
+
+impl NotesAction {
+    /// It starts a pick, which needs the person's pointer on the page.
+    pub(crate) fn picks(&self) -> bool {
+        matches!(self, Self::Annotate(_) | Self::PickAgain { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +189,7 @@ pub(super) struct MarkerUpdate {
 /// ends the batch and is shown; the next note refresh tries again.
 pub(super) struct CaptureUpdate {
     pinned: Vec<(String, CaptureImage)>,
+    picked: Vec<((String, u64), CaptureImage)>,
     captures: Vec<(String, u64, Capture)>,
     rounds: Vec<(String, u64, CaptureImage)>,
     error: Option<clast_browser_sdk::Error>,
@@ -267,6 +285,21 @@ pub(crate) struct TargetBox {
     scrolls: u64,
 }
 
+/// The element the person picks again for the reply they are writing. Only
+/// they and the service know of it until the reply is sent.
+#[derive(Clone, PartialEq)]
+pub struct Repick {
+    pub note: String,
+    tab: Tab,
+    /// The next pick on the tab is for the reply.
+    pub picking: bool,
+    pub picked: Option<NotePick>,
+    /// Why there is no picture of the last one. An earlier pick stays.
+    pub error: Option<String>,
+    /// The last one ended without an element, as with Escape in the page.
+    pub missed: bool,
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 enum MovePicker {
     #[default]
@@ -341,6 +374,9 @@ pub struct NotesFrame {
     /// The immutable original, independent of later answers.
     pinned: HashMap<String, CaptureImage>,
     round_captures: HashMap<String, HashMap<u64, RoundCapture>>,
+    repick: Option<Repick>,
+    /// What was picked again for a request, by note and pick.
+    picked: HashMap<(String, u64), CaptureImage>,
     /// Who claimed each tab's notes. A claim can arrive before its tab's
     /// `tab_opened` (Codex on #839).
     holders: HashMap<String, String>,
@@ -451,8 +487,45 @@ impl NotesFrame {
 
     /// The next click on the tab's page picks an element.
     pub(crate) fn picking(&self, tab: &Tab) -> bool {
-        self.annotations.get(&tab.0).is_some_and(Annotation::armed)
+        (self.annotations.get(&tab.0).is_some_and(Annotation::armed) || self.repicks(&tab.0))
             && self.picker(tab) != Some(&PickerState::Cancelling)
+    }
+
+    pub(super) fn repicks(&self, tab: &str) -> bool {
+        (self.repick.as_ref()).is_some_and(|repick| repick.picking && repick.tab.0 == tab)
+    }
+
+    /// The pick of the reply to `note` that is being written.
+    pub fn repick(&self, note: &str) -> Option<&Repick> {
+        self.repick.as_ref().filter(|repick| repick.note == note)
+    }
+
+    /// The PNG of what was picked again for a request of `note`.
+    pub fn picked_capture(&self, note: &str, pick: u64) -> Option<&Arc<Vec<u8>>> {
+        let image = self.picked.get(&(note.to_owned(), pick))?;
+        Some(&image.png)
+    }
+
+    /// The picks of every listed request and of the reply being written.
+    pub(crate) fn picks(&self) -> impl Iterator<Item = (&String, u64)> {
+        let sent = self.notes.iter().flat_map(|note| {
+            let earlier = note.history.iter().map(|round| &round.pick);
+            let picks = earlier.chain([&note.pick]).flatten();
+            picks.map(move |pick| (&note.note, pick.pick))
+        });
+        let ours = self.repick.iter();
+        sent.chain(ours.filter_map(|r| Some((&r.note, r.picked.as_ref()?.pick))))
+    }
+
+    /// The pick the answer of `round`, else the current answer, is about.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn answered_pick(&self, id: &str, round: Option<u64>) -> Option<u64> {
+        let note = self.notes.iter().find(|note| note.note == id)?;
+        // A reopened note still shows the answer of the round before.
+        let round = round.or_else(|| note.answer.as_ref()?.round);
+        let earlier = note.history.iter().find(|r| Some(r.round) == round);
+        let pick = earlier.map_or(&note.pick, |earlier| &earlier.pick);
+        pick.as_ref().map(|pick| pick.pick)
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -519,7 +592,11 @@ impl NotesFrame {
     ) -> std::result::Result<(), &'static str> {
         use clast_browser_sdk::NoteCaptureTarget;
 
-        let before = self.pinned.get(id).ok_or("Original image unavailable")?;
+        let before = match self.answered_pick(id, round) {
+            Some(pick) => self.picked.get(&(id.to_owned(), pick)),
+            None => self.pinned.get(id),
+        };
+        let before = before.ok_or("Original image unavailable")?;
         let after = if let Some(round) = round {
             let Some(RoundCapture::Ready(image)) = self.round_capture(id, round) else {
                 return Err("Round image unavailable");
@@ -750,6 +827,12 @@ impl NotesFrame {
                     self.picker.remove(tab);
                 }
             }
+            // A page that leaves ends its pick, which says so itself. Heard
+            // late, this can be of the page before the one that is picked on.
+            PickerUpdate::Clear(tab)
+                if matches!(event, Event::NavigationCommitted { .. })
+                    && (self.repicks(tab)
+                        || self.picker.get(tab) == Some(&PickerState::Cancelling)) => {}
             PickerUpdate::Clear(tab) => {
                 self.picker.remove(tab);
             }
@@ -776,9 +859,133 @@ impl NotesFrame {
             .retain(|tab, _| self.picker.contains_key(tab));
         Vec::new()
     }
+
+    /// The reply's pick ends without an element, and nobody asked this window
+    /// to end it: the element or the page went, or the person pressed Escape
+    /// in the page.
+    pub(super) fn repick_missed(&self, event: &Event) -> bool {
+        matches!(event, Event::PickCancelled { tab }
+            if self.repicks(tab) && self.picker.get(tab) == Some(&PickerState::Picking))
+    }
+
+    /// Ends the reply's pick when the picker has.
+    fn settle_repick(&mut self) {
+        if let Some(repick) = &mut self.repick
+            && !self.picker.contains_key(&repick.tab.0)
+        {
+            repick.picking = false;
+        }
+    }
 }
 
 impl Session {
+    /// Has the service capture what the person picked for their reply, before
+    /// the window takes the focus from the page: a menu can close then.
+    pub(super) async fn take_repick(&mut self, event: &Event, missed: bool) -> Result<()> {
+        if let Some(repick) = &mut self.notes.repick {
+            repick.missed |= missed;
+        }
+        let Event::Picked {
+            tab,
+            r#ref,
+            revision,
+            ..
+        } = event
+        else {
+            self.notes.settle_repick();
+            return Ok(());
+        };
+        let ours = self.notes.repicks(tab)
+            && matches!(self.notes.picker.get(tab), Some(PickerState::Picked { .. }));
+        if ours {
+            self.notes.picker.remove(tab);
+        }
+        self.notes.settle_repick();
+        if !ours {
+            return Ok(());
+        }
+        let Some(Repick { note, tab, .. }) = self.notes.repick.clone() else {
+            return Ok(());
+        };
+        let taken = async {
+            let requests = self.tabs.requests();
+            let picking = requests
+                .notes()
+                .pick_for_note(&note, &tab, r#ref, *revision);
+            let pick = picking.await?;
+            let shot = requests.notes().note_pick_image(&note, pick.pick).await?;
+            Ok((pick, shot))
+        };
+        let taken = taken.await;
+        let Some(repick) = &mut self.notes.repick else {
+            return Ok(());
+        };
+        match taken {
+            Ok((pick, shot)) => {
+                if let Some(earlier) = repick.picked.replace(pick.clone()) {
+                    self.notes.picked.remove(&(note.clone(), earlier.pick));
+                }
+                self.notes.picked.insert((note, pick.pick), shot.into());
+                Ok(())
+            }
+            Err(clast_browser_sdk::Error::Service(error)) => {
+                repick.error = Some(match error.code {
+                    ErrorCode::StaleRef | ErrorCode::UnknownRef | ErrorCode::NotInteractable => {
+                        "That element went away before its picture was taken.".into()
+                    }
+                    _ => format!("No picture was taken: {}", error.message),
+                });
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Ends the pick of the reply being written, and forgets its picture.
+    async fn drop_repick(&mut self) -> Result<()> {
+        let Some(repick) = self.notes.repick.take() else {
+            return Ok(());
+        };
+        let requests = self.tabs.requests();
+        if repick.picking {
+            if let Err(error) = requests.pick_cancel(&repick.tab).await {
+                // It still runs, as under a dialog: the person can cancel it
+                // again, and what they pick has a place to go.
+                self.notes.repick = Some(repick);
+                return Err(error);
+            }
+            // Until its end is heard, no other pick can start and take it.
+            (self.notes.picker).insert(repick.tab.0.clone(), PickerState::Cancelling);
+        }
+        if let Some(pick) = repick.picked {
+            match requests.notes().discard_note_pick(&repick.note).await {
+                // Its note is gone, and the pick with it.
+                Err(clast_browser_sdk::Error::Service(_)) => {}
+                done => done?,
+            }
+            self.notes.picked.remove(&(repick.note, pick.pick));
+        }
+        Ok(())
+    }
+
+    /// Refuses to send a reply to `note` with another pick than its writer
+    /// saw, or before the one they are making.
+    fn check_repick(&self, note: &str, pick: Option<u64>) -> Result<()> {
+        let Some(repick) = self.notes.repick(note) else {
+            return Ok(());
+        };
+        let picked = repick.picked.as_ref().map(|picked| picked.pick);
+        if !repick.picking && picked == pick {
+            return Ok(());
+        }
+        Err(clast_browser_sdk::Error::Service(
+            clast_browser_sdk::ErrorBody {
+                code: ErrorCode::Busy,
+                message: "The pick for this reply changed. Check it, then send again.".into(),
+            },
+        ))
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) async fn pause_annotation(&mut self, tab: &Tab) -> Result<()> {
         if let Some(annotation) = self.notes.annotations.get_mut(&tab.0)
@@ -842,6 +1049,36 @@ impl Session {
                     self.tabs.requests().pick_cancel(&tab).await?;
                     self.notes.picker.insert(tab.0, PickerState::Cancelling);
                 }
+                return Ok(());
+            }
+            NotesAction::PickAgain { note, tab } => {
+                if self.notes.picker(&tab).is_some() {
+                    return Ok(());
+                }
+                if self.notes.repick(&note).is_none() {
+                    self.drop_repick().await?;
+                }
+                self.tabs.requests().pick_start(&tab).await?;
+                self.notes
+                    .picker
+                    .insert(tab.0.clone(), PickerState::Picking);
+                // Until the next one is there, the last pick stays.
+                let earlier = self.notes.repick.take().and_then(|repick| repick.picked);
+                self.notes.repick = Some(Repick {
+                    note,
+                    tab,
+                    picking: true,
+                    picked: earlier,
+                    error: None,
+                    missed: false,
+                });
+                return Ok(());
+            }
+            NotesAction::DropPick => return self.drop_repick().await,
+            // Escape ends only the pick, and the reply keeps what it has.
+            NotesAction::Discard(tab) if self.notes.repicks(&tab.0) => {
+                self.tabs.requests().pick_cancel(&tab).await?;
+                self.notes.picker.insert(tab.0, PickerState::Cancelling);
                 return Ok(());
             }
             NotesAction::Discard(tab) => {
@@ -935,21 +1172,24 @@ impl Session {
                 note,
                 request_revision,
                 text,
+                pick,
             } => {
+                self.check_repick(&note, pick)?;
                 let result = self
                     .tabs
                     .requests()
                     .notes()
-                    .reply_note(&note, request_revision, &text)
+                    .reply_note_on(&note, request_revision, &text, pick)
                     .await;
                 return self.finish_note_edit(result).await;
             }
-            NotesAction::FollowUp { note, text } => {
+            NotesAction::FollowUp { note, text, pick } => {
+                self.check_repick(&note, pick)?;
                 let result = self
                     .tabs
                     .requests()
                     .notes()
-                    .follow_up_note(&note, &text)
+                    .follow_up_note_on(&note, &text, pick)
                     .await;
                 return self.finish_note_edit(result).await;
             }
@@ -971,6 +1211,8 @@ impl Session {
     async fn finish_note_edit(&mut self, result: Result<Note>) -> Result<()> {
         match result {
             Ok(saved) => {
+                // The service gave the pick to the request, or forgot it.
+                self.notes.repick.take_if(|repick| !repick.picking);
                 let notes = &mut self.notes.notes;
                 if let Some(note) = notes.iter_mut().find(|note| note.note == saved.note) {
                     *note = saved;
@@ -1019,6 +1261,13 @@ impl Session {
         let listed = |id: &String| notes.notes.iter().any(|note| &note.note == id);
         notes.pinned.retain(|id, _| listed(id));
         notes.round_captures.retain(|id, _| listed(id));
+        if !(notes.repick.as_ref()).is_none_or(|repick| listed(&repick.note)) {
+            notes.repick = None;
+        }
+        let picks: HashSet<_> = (notes.picks())
+            .map(|(id, pick)| (id.clone(), pick))
+            .collect();
+        notes.picked.retain(|key, _| picks.contains(key));
         if !notes.opened.as_ref().is_some_and(listed) {
             notes.opened = None;
         }
@@ -1061,9 +1310,13 @@ impl Session {
             .filter(|note| note.screenshot && !notes.pinned.contains_key(&note.note))
             .map(|note| note.note.clone())
             .collect();
+        let picks: HashSet<_> = (notes.picks())
+            .map(|(note, pick)| (note.clone(), pick))
+            .filter(|key| !notes.picked.contains_key(key))
+            .collect();
         let wanted = notes.uncaptured();
         let rounds = std::mem::take(&mut self.captures.requested_rounds);
-        let current = !originals.is_empty() || !wanted.is_empty();
+        let current = !originals.is_empty() || !picks.is_empty() || !wanted.is_empty();
         if !current && rounds.is_empty() {
             return;
         }
@@ -1073,6 +1326,7 @@ impl Session {
         self.captures.jobs.spawn(async move {
             let mut update = CaptureUpdate {
                 pinned: Vec::new(),
+                picked: Vec::new(),
                 captures: Vec::new(),
                 rounds: Vec::new(),
                 error: None,
@@ -1087,6 +1341,16 @@ impl Session {
             for id in originals {
                 match client.notes().note_image(&id, NoteImage::Pinned).await {
                     Ok(shot) => update.pinned.push((id, shot.into())),
+                    Err(clast_browser_sdk::Error::Service(_)) => {}
+                    Err(error) => {
+                        update.error = Some(error);
+                        return update;
+                    }
+                }
+            }
+            for (id, pick) in picks {
+                match client.notes().note_pick_image(&id, pick).await {
+                    Ok(shot) => update.picked.push(((id, pick), shot.into())),
                     Err(clast_browser_sdk::Error::Service(_)) => {}
                     Err(error) => {
                         update.error = Some(error);
@@ -1131,10 +1395,19 @@ impl Session {
         match update {
             Some(CaptureUpdate {
                 pinned,
+                picked,
                 captures,
                 rounds,
                 error,
             }) => {
+                for (key, image) in picked {
+                    if notes
+                        .picks()
+                        .any(|(id, pick)| *id == key.0 && pick == key.1)
+                    {
+                        notes.picked.insert(key, image);
+                    }
+                }
                 for (id, image) in pinned {
                     if notes
                         .notes
@@ -1299,7 +1572,13 @@ impl Session {
                 if ids.is_empty() {
                     return notes.missing.remove(&tab.0).is_some();
                 }
-                let missing = result.missing.into_iter().collect();
+                let missing: HashSet<_> = result.missing.into_iter().collect();
+                // The sync to come says it, if it is still so.
+                if self.markers.dirty && !missing.is_empty() {
+                    // Others may be drawn, for a later sync to clear.
+                    notes.missing.entry(tab.0).or_default();
+                    return false;
+                }
                 if notes.missing.get(&tab.0) != Some(&missing) {
                     notes.missing.insert(tab.0.clone(), missing);
                     return true;
@@ -1339,6 +1618,7 @@ mod tests {
             round: Some(1),
             history: Vec::new(),
             linked_to: None,
+            pick: None,
             legacy_locked: false,
             status: NoteStatus::Draft,
             screenshot: false,
@@ -1437,6 +1717,7 @@ mod tests {
             round: Some(1),
             history: Vec::new(),
             linked_to: None,
+            pick: None,
             legacy_locked: false,
             status: NoteStatus::Resolved,
             screenshot: true,
@@ -1598,6 +1879,107 @@ mod tests {
     }
 
     #[test]
+    fn a_late_pick_does_not_go_to_the_next_reply() {
+        let tab = Tab("t1".into());
+        let mut frame = NotesFrame {
+            repick: Some(Repick {
+                note: "n1".into(),
+                tab: tab.clone(),
+                picking: true,
+                picked: None,
+                error: None,
+                missed: false,
+            }),
+            ..Default::default()
+        };
+        frame.picker.insert("t1".into(), PickerState::Picking);
+        let picked = Event::Picked {
+            tab: "t1".into(),
+            r#ref: "e1".into(),
+            bounds: Bounds {
+                x: 0.,
+                y: 0.,
+                width: 1.,
+                height: 1.,
+            },
+            revision: 1,
+        };
+        let ended = Event::PickCancelled { tab: "t1".into() };
+        // It can be of the page before this one, whose pick goes on.
+        frame.apply_picker_event(&Event::NavigationCommitted {
+            tab: "t1".into(),
+            url: "http://a/".into(),
+        });
+        assert!(frame.picking(&tab));
+        assert!(frame.repick_missed(&ended), "nobody asked for that end");
+        // Asked to end, it holds the tab's picker until its end is heard.
+        for end in [&picked, &ended] {
+            frame.picker.insert("t1".into(), PickerState::Cancelling);
+            assert!(!frame.picking(&tab));
+            assert!(!frame.repick_missed(end));
+            frame.apply_picker_event(end);
+            assert_eq!(frame.picker(&tab), None);
+        }
+        frame.settle_repick();
+        assert!(!frame.repick("n1").unwrap().picking);
+    }
+
+    #[test]
+    fn an_answer_is_compared_with_what_its_own_round_was_about() {
+        let element = clast_browser_sdk::Untrusted {
+            origin: "http://a".into(),
+            nonce: "n".into(),
+            text: String::new(),
+        };
+        let pick = |pick| {
+            Some(NotePick {
+                pick,
+                url: "http://a/".into(),
+                revision: 1,
+                r#ref: "e2".into(),
+                element: element.clone(),
+            })
+        };
+        let round = |round, pick| clast_browser_sdk::NoteRound {
+            round,
+            request_revision: round,
+            text: String::new(),
+            pick,
+            status: NoteStatus::Answered,
+            answer: None,
+            screenshot: true,
+        };
+        let mut note: Note = serde_json::from_value(serde_json::json!({
+            "note": "n1", "tab": "t1", "round": 4, "url": "http://a/", "revision": 1,
+            "ref": "e1", "element": element, "text": "", "status": "open",
+        }))
+        .unwrap();
+        note.history = vec![round(1, None), round(2, pick(7)), round(3, pick(7))];
+        let mut frame = NotesFrame {
+            notes: vec![note],
+            ..Default::default()
+        };
+        let about = |frame: &NotesFrame, round| frame.answered_pick("n1", round);
+        assert_eq!(about(&frame, Some(1)), None);
+        assert_eq!(about(&frame, Some(2)), Some(7));
+        assert_eq!(about(&frame, None), None, "the next text has no pick");
+        frame.notes[0].pick = pick(9);
+        assert_eq!(about(&frame, None), Some(9));
+        // Reopened, the note shows the answer of the round before.
+        frame.notes[0].answer = Some(NoteAnswer {
+            round: Some(3),
+            screenshot: true,
+            text: String::new(),
+            url: "http://a/".into(),
+            revision: 1,
+            element_missing: false,
+        });
+        assert_eq!(about(&frame, None), Some(7));
+        let wanted: HashSet<_> = frame.picks().map(|(_, pick)| pick).collect();
+        assert_eq!(wanted, HashSet::from([7, 9]));
+    }
+
+    #[test]
     fn an_image_fetched_before_an_invalidation_is_not_kept() {
         let answer = NoteAnswer {
             text: "Confirmed".into(),
@@ -1623,6 +2005,7 @@ mod tests {
             round: Some(1),
             history: Vec::new(),
             linked_to: None,
+            pick: None,
             legacy_locked: false,
             status: NoteStatus::Answered,
             screenshot: false,
@@ -1695,6 +2078,7 @@ mod tests {
             round: Some(1),
             history: Vec::new(),
             linked_to: None,
+            pick: None,
             legacy_locked: false,
             status,
             screenshot: false,

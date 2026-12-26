@@ -3138,13 +3138,28 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    `reopen_note` starts a new round with the same request text and keeps the
    last answer visible until the agent answers again. A note holds up to 64
    rounds.
+7. A reply can be about an element as it is now, such as an open menu.
+   `pick_for_note(note, tab, ref, revision)` takes a ref from the snapshot or
+   picker of the note's tab and captures the element at once. Only the
+   connection that made the pick can read, replace or send it. (Subscribers of the
+   workspace still get the `picked` event, as for every pick.)
+   `reply_note_on` sends it with the reply if it is on the note's page, else
+   it fails with `wrong_page`. `follow_up_note_on` pins a new linked draft on
+   its element, on any page. A reply without it, `discard_note_pick` or the
+   end of that connection drops it. If the element is gone by then, the call fails, for one with
+   `stale_ref`, and an earlier pick stays.
+   The note keeps its first element, and its badge stays there. An answer to a
+   reply with a pick shows the picked element. `reopen_note` repeats the
+   request with its pick; the next reply starts without one.
 
 MCP `notes` shows the current request and earlier rounds in chronological
 order. Use the current `request_revision` to acknowledge or answer. All
 rounds share the original pin capture (`note_image` with `image: "pinned"`).
-With `image: "answer"`, omit `round` for the latest answer or pass an earlier
-round number for its PNG. If a capture is unavailable, read the answer text
-in `notes`. SDK callers can read earlier captures with `note_round_image`.
+A round about a picked element names it, and `image: "picked"` is its PNG.
+With `image: "answer"` or `"picked"`, omit `round` for the latest one or pass
+an earlier round number for its PNG. If a capture is unavailable, read the answer text
+in `notes`. SDK callers can read earlier captures with `note_round_image` and
+`note_pick_image`.
 
 With the `markers` capability, `Client::notes().set_note_markers(tab, note_ids)`
 replaces the tab's badges. Pass an empty list to clear them. The reply lists
@@ -3768,8 +3783,8 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `workflow`, `run_saved`, `receipt`, `evidence` | Forbidden, as is attaching an action ID to a request. |
 | `watch`, `watch_clip`, `takeover`, `hand_back`, `drive`, `drive_end`, `watched_dialog` | Forbidden. |
 | `set_overlay`, `clear_overlay` | Forbidden. |
-| `note_ack`, `note_ack_at`, `note_answer`, `note_answer_at`, `note_image`, `note_round_image`, `note_claims`, `note_claim`, `note_release` | Allowed for the notes in its reach. |
-| `note_create`, `note_send`, `note_edit`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `set_note_markers` | Forbidden. |
+| `note_ack`, `note_ack_at`, `note_answer`, `note_answer_at`, `note_image`, `note_round_image`, `note_pick_image`, `note_claims`, `note_claim`, `note_release` | Allowed for the notes in its reach. |
+| `note_create`, `note_send`, `note_edit`, `note_pick`, `note_pick_discard`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `set_note_markers` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `attach_app`, `answer_app_request` | Forbidden. The subscription can report path-free file activity for the shared tabs. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |

@@ -3,8 +3,8 @@
 //! notes leave the SDK (#535).
 
 use crate::{
-    Client, MarkerOutline, Note, NoteClaims, NoteImage, NoteMarkers, Op, Reply, Result, Screenshot,
-    StreamTransport, Tab, unexpected,
+    Client, MarkerOutline, Note, NoteClaims, NoteImage, NoteMarkers, NotePick, Op, Reply, Result,
+    Screenshot, StreamTransport, Tab, unexpected,
 };
 
 impl Client {
@@ -94,9 +94,59 @@ impl Notes<'_> {
 
     /// Preserve unsent edits as a separate draft on the original target.
     pub async fn follow_up_note(self, note: &str, text: &str) -> Result<Note> {
+        self.follow_up_note_on(note, text, None).await
+    }
+
+    /// Like [`Notes::follow_up_note`], on the element of `pick`
+    /// ([`Notes::pick_for_note`]) if there is one.
+    pub async fn follow_up_note_on(
+        self,
+        note: &str,
+        text: &str,
+        pick: Option<u64>,
+    ) -> Result<Note> {
         self.note(Op::NoteFollowUp {
             note: note.into(),
             text: text.into(),
+            pick,
+        })
+        .await
+    }
+
+    /// Captures the element behind `r`, a ref from the snapshot or picker of
+    /// the note's tab at `revision`, as it is now, for a reply not sent yet.
+    /// Only its writer sees the pick until [`Notes::reply_note_on`] or
+    /// [`Notes::follow_up_note_on`] takes it. The next one
+    /// replaces it, and it goes with this connection.
+    pub async fn pick_for_note(
+        self,
+        note: &str,
+        tab: &Tab,
+        r: &str,
+        revision: u64,
+    ) -> Result<NotePick> {
+        let op = Op::NotePick {
+            note: note.into(),
+            tab: tab.0.clone(),
+            r#ref: r.into(),
+            revision,
+        };
+        match self.0.request(op).await? {
+            Reply::NotePick(pick) => Ok(pick),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Forgets the pick no reply took, if there is one.
+    pub async fn discard_note_pick(self, note: &str) -> Result<()> {
+        self.0.done(Op::NotePickDiscard { note: note.into() }).await
+    }
+
+    /// The PNG of a pick of this note, sent or the caller's own.
+    pub async fn note_pick_image(self, note: &str, pick: u64) -> Result<Screenshot> {
+        self.capture(Op::NotePickImage {
+            note: note.into(),
+            pick,
         })
         .await
     }
@@ -179,10 +229,23 @@ impl Notes<'_> {
 
     /// Publish a reply only if the answered request is still current.
     pub async fn reply_note(self, note: &str, request_revision: u64, text: &str) -> Result<Note> {
+        self.reply_note_on(note, request_revision, text, None).await
+    }
+
+    /// Like [`Notes::reply_note`], about the element of `pick`
+    /// ([`Notes::pick_for_note`]) if there is one.
+    pub async fn reply_note_on(
+        self,
+        note: &str,
+        request_revision: u64,
+        text: &str,
+        pick: Option<u64>,
+    ) -> Result<Note> {
         self.note(Op::NoteReply {
             note: note.into(),
             request_revision,
             text: text.into(),
+            pick,
         })
         .await
     }

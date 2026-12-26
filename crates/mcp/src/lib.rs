@@ -27,9 +27,9 @@ use base64::Engine as _;
 use clast_browser_sdk::{
     Area, Client, CloseReason, ConsoleLog, Dialog, ElementShot, Endpoint, Error, ErrorBody,
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, JoinableList, Level, MAX_SLEEP_MS,
-    MISSED_EVENTS, NetworkFilter, Note, NoteAnswer, NoteClaims, NoteImage, NoteStatus, Notice,
-    Origin, ReplyIdentity, ResponseBody, Role, SnapshotScope, Tab, Target, Unit,
-    WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice,
+    MISSED_EVENTS, NetworkFilter, Note, NoteAnswer, NoteClaims, NoteImage, NotePick, NoteStatus,
+    Notice, Origin, ReplyIdentity, ResponseBody, Role, Screenshot, SnapshotScope, Tab, Target,
+    Unit, WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice,
     describe_receipt, exe_build, older_build, parse_workspace_engine, session_key,
 };
 use clast_browser_sdk::{Compared, describe_compared};
@@ -547,7 +547,7 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
             && rest.get("round").is_some()
             && rest["image"] == "pinned" =>
         {
-            Err("round applies only to answer images".to_owned())
+            Err("round does not apply to the pinned image".to_owned())
         }
         _ => check_args(&rest, spec),
     };
@@ -769,7 +769,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
         "note_answer" => &[NOTE, REQUEST_REVISION, ("text", Kind::Str, true)],
         "note_image" => &[
             NOTE,
-            ("image", Kind::OneOf(&["pinned", "answer"]), true),
+            ("image", Kind::OneOf(&["pinned", "picked", "answer"]), true),
             ("round", Kind::Positive, false),
         ],
         "claim" | "release" => &[TAB],
@@ -2355,6 +2355,7 @@ impl Session {
                 let round = args.get("round").and_then(Value::as_u64);
                 let shot = match (arg("image"), round) {
                     ("pinned", _) => c.notes().note_image(id, NoteImage::Pinned).await,
+                    ("picked", round) => picked_image(c, id, round).await,
                     (_, Some(round)) => c.notes().note_round_image(id, round).await,
                     (_, None) => c.notes().note_image(id, NoteImage::Answer).await,
                 };
@@ -2680,6 +2681,9 @@ fn note_text(n: &Note) -> String {
         n.element.marked(),
         n.text
     );
+    if let Some(pick) = &n.pick {
+        text.push_str(&note_pick_text(pick));
+    }
     if let Some(answer) = &n.answer {
         let earlier_round = answer.round.filter(|round| Some(*round) != n.round);
         text.push_str(&note_answer_text(answer, earlier_round));
@@ -2716,11 +2720,47 @@ fn note_with_history(n: &Note) -> String {
             "\nround {} ({status}), request_revision: {}\nthe person wrote: {}",
             round.round, round.request_revision, round.text
         ));
+        if let Some(pick) = &round.pick {
+            text.push_str(&note_pick_text(pick));
+        }
         if let Some(answer) = &round.answer {
             text.push_str(&note_answer_text(answer, None));
         }
     }
     text
+}
+
+/// The element a request is about instead of the note's first one.
+fn note_pick_text(pick: &NotePick) -> String {
+    format!(
+        "\nabout an element the person picked for this round, at revision {} of {}; screenshot: note_image with image picked\npicked element (ref {} in that revision):\n{}",
+        pick.revision,
+        pick.url,
+        pick.r#ref,
+        pick.element.marked()
+    )
+}
+
+/// The picture of the element picked for `round`, else for the current one.
+async fn picked_image(
+    client: &mut Client,
+    id: &str,
+    round: Option<u64>,
+) -> Result<Screenshot, Error> {
+    let notes = client.notes().list_notes(false).await?;
+    let note = notes.iter().find(|note| note.note == id);
+    let pick = note.and_then(
+        |note| match round.filter(|round| Some(*round) != note.round) {
+            Some(round) => {
+                let earlier = note.history.iter().find(|earlier| earlier.round == round)?;
+                earlier.pick.as_ref()
+            }
+            None => note.pick.as_ref(),
+        },
+    );
+    // Without one, the service says which is unknown: the note or its pick.
+    let pick = pick.map_or(0, |pick| pick.pick);
+    client.notes().note_pick_image(id, pick).await
 }
 
 fn note_answer_text(answer: &NoteAnswer, earlier_round: Option<u64>) -> String {
@@ -3050,7 +3090,7 @@ fn tools() -> Value {
         { "name": "release", "description": "Give up a tab's notes taken with claim.", "inputSchema": on_tab.clone() },
         { "name": "note_ack", "description": "Take on a note at the request_revision from notes before acting.", "inputSchema": schema(json!({ "note": string, "request_revision": count }), &["note"]) },
         { "name": "note_answer", "description": "Answer an acknowledged request_revision once the fix shows in its tab.", "inputSchema": schema(json!({ "note": string, "request_revision": count, "text": string }), &["note", "text"]) },
-        { "name": "note_image", "description": "Pin or answer PNG. Pass round for an earlier answer.", "inputSchema": schema(json!({ "note": string, "image": { "enum": ["pinned", "answer"] }, "round": { "type": "integer", "minimum": 1 } }), &["note", "image"]) },
+        { "name": "note_image", "description": "A note's pinned, picked or answer PNG. Pass round for an earlier pick or answer.", "inputSchema": schema(json!({ "note": string, "image": { "enum": ["pinned", "picked", "answer"] }, "round": { "type": "integer", "minimum": 1 } }), &["note", "image"]) },
         {
             "name": "request_human",
             "description": "Ask the person to come to a tab for a login, CAPTCHA or confirmation; don't guess. Call again with resolved: true once they are done.",

@@ -6026,33 +6026,37 @@ impl Service {
                 if screenshot && !self.caps(entry).contains(&Capability::Screenshot) {
                     return Err(fail(EngineError::Unsupported(Capability::Screenshot)));
                 }
-                let pin = (tab.clone(), r#ref);
-                let (note, place, pinned) = self
-                    .note_create(ws.as_ref(), epoch, pin, revision, text, screenshot)
+                let pinned = self
+                    .note_pin(ws.as_ref(), &tab, r#ref, revision, screenshot)
                     .await?;
                 // Also for a draft of the person's: an agent reads it later.
                 let shown = Shown::new(entry, ws, epoch, &tab, !entry.show_revealed_passwords);
-                let element = &note.element;
-                let mut label = element.text.clone();
-                // The engine hid them in the line of a snapshot, not in the
-                // picker's anchor.
-                if place.1.is_some()
-                    && let Some(known) = shown.known().await
-                {
-                    known.str(&mut label);
-                }
-                let hidden = [
-                    shown.address(&note.url).await,
-                    shown.address(&element.origin).await,
-                    (element.text.clone(), label),
-                ];
+                let hidden = pinned_texts(&shown, &pinned).await;
+                let note = Note {
+                    note: String::new(),
+                    history: vec![],
+                    round: None,
+                    linked_to: None,
+                    request_revision: None,
+                    legacy_locked: false,
+                    tab: client_tab(tab.clone(), epoch),
+                    element: pinned.label,
+                    url: pinned.url,
+                    revision,
+                    r#ref: pinned.r#ref,
+                    text,
+                    pick: None,
+                    status: NoteStatus::Draft,
+                    screenshot,
+                    answer: None,
+                };
                 let mut store = lock(&entry.notes);
                 let note = store.create(
                     epoch,
                     note,
                     tab,
-                    place,
-                    pinned.map(Arc::new),
+                    (pinned.element, pinned.dom),
+                    pinned.png.map(Arc::new),
                     access.writes_for_person(),
                 )?;
                 store.shows(&note.note, hidden);
@@ -6109,21 +6113,53 @@ impl Service {
                 }
                 Ok(store.answer_with(saved, hides))
             }
+            Op::NotePick {
+                note,
+                tab,
+                r#ref,
+                revision,
+            } => {
+                let client = client_tab(tab.clone(), epoch);
+                if lock(&entry.notes).client_tab(epoch, &note).as_ref() != Some(&client) {
+                    return Err(Failure::from(ErrorBody {
+                        code: ErrorCode::BadRequest,
+                        message: format!("note {note} is not on tab {client}"),
+                    }));
+                }
+                let pinned = self
+                    .note_pin(ws.as_ref(), &tab, r#ref, revision, true)
+                    .await?;
+                let shown = Shown::new(entry, ws, epoch, &tab, !entry.show_revealed_passwords);
+                let hidden = pinned_texts(&shown, &pinned).await.to_vec();
+                let mut store = lock(&entry.notes);
+                let pick = store.pick(epoch, &note, pinned, hidden, conn, hides)?;
+                Ok(Reply::NotePick(pick))
+            }
+            Op::NotePickDiscard { note } => {
+                lock(&entry.notes).discard_pick(epoch, &note, conn)?;
+                Ok(Reply::Done)
+            }
+            Op::NotePickImage { note, pick } => {
+                let png = lock(&entry.notes).pick_image(epoch, &note, pick, conn)?;
+                Ok(note_image_reply(png))
+            }
             Op::NoteReply {
                 note,
                 request_revision,
                 text,
+                pick,
             } => {
                 check_text(&text)?;
                 let mut store = lock(&entry.notes);
-                let saved = store.reply(epoch, &note, request_revision, text)?;
+                let saved = store.reply(epoch, &note, request_revision, text, pick, conn)?;
                 entry.events.send(note_changed(&saved));
                 Ok(store.answer_with(saved, hides))
             }
-            Op::NoteFollowUp { note, text } => {
+            Op::NoteFollowUp { note, text, pick } => {
                 check_text(&text)?;
+                let writer = (conn, access.writes_for_person());
                 let mut store = lock(&entry.notes);
-                let draft = store.follow_up(epoch, &note, text, access.writes_for_person())?;
+                let draft = store.follow_up(epoch, &note, text, pick, writer)?;
                 Ok(store.answer_with(draft, hides))
             }
             Op::SetNoteMarkers {
@@ -6815,26 +6851,17 @@ impl Service {
         }
     }
 
-    /// The note to pin on `r` in `tab`, its element's semantic path or DOM
-    /// anchor, and its PNG, checked against the tab's current revision.
-    async fn note_create(
+    /// What a note keeps of the element behind `r` in `tab`, checked against
+    /// the tab's current revision.
+    async fn note_pin(
         &self,
         ws: &Ctx<DynContext>,
-        epoch: u32,
-        (tab, r): (String, String),
+        tab: &str,
+        r: String,
         revision: u64,
-        text: String,
         screenshot: bool,
-    ) -> Result<
-        (
-            Note,
-            (Option<notes::Element>, Option<String>),
-            Option<notes::Png>,
-        ),
-        ErrorBody,
-    > {
-        check_text(&text)?;
-        let id = TabId(tab.clone());
+    ) -> Result<notes::Pinned, ErrorBody> {
+        let id = TabId(tab.to_owned());
         let snap = ws.snapshot(&id).await.map_err(error)?;
         if snap.revision != revision {
             return Err(stale_note_ref(&r, revision, snap.revision));
@@ -6852,7 +6879,7 @@ impl Service {
             Some(_) => None,
             None => ws.picked_anchor(&id, &r, revision).await.map_err(error)?,
         };
-        let pinned = if screenshot {
+        let png = if screenshot {
             let area = clast_browser_engine::Area::Element(r.clone());
             let shot = ws.screenshot(&id, &area).await.map_err(error)?;
             if shot.revision != revision {
@@ -6860,20 +6887,13 @@ impl Service {
             }
             Some(notes::Png::new(
                 shot,
-                notes::capture_target(&tab, revision, &r),
+                notes::capture_target(tab, revision, &r),
             ))
         } else {
             None
         };
-        let note = Note {
-            note: String::new(),
-            history: vec![],
-            round: None,
-            linked_to: None,
-            request_revision: None,
-            legacy_locked: false,
-            tab: client_tab(tab, epoch),
-            element: self.untrusted(
+        Ok(notes::Pinned {
+            label: self.untrusted(
                 &snap.url,
                 match (&element, dom.as_deref().and_then(notes::dom_label)) {
                     (Some(e), _) => e.line.clone(),
@@ -6884,12 +6904,10 @@ impl Service {
             url: snap.url,
             revision,
             r#ref: r,
-            text,
-            status: NoteStatus::Draft,
-            screenshot,
-            answer: None,
-        };
-        Ok((note, (element, dom), pinned))
+            element,
+            dom,
+            png,
+        })
     }
 
     /// The tab's snapshot and viewport screenshot, kept as the workspace's
@@ -9341,6 +9359,7 @@ impl TabScope<'_> {
             | Op::NoteAnswer { note, .. }
             | Op::NoteAnswerAt { note, .. }
             | Op::NoteImage { note, .. }
+            | Op::NotePickImage { note, .. }
             | Op::NoteRoundImage { note, .. } => self.reaches_note(note),
             _ => false,
         }
@@ -10504,6 +10523,7 @@ async fn hide_held(shown: Option<&Shown<'_>>, reply: &mut Reply) {
         Reply::Trace(_)
         | Reply::Note(_)
         | Reply::Notes { .. }
+        | Reply::NotePick(_)
         | Reply::TabInfo { .. }
         | Reply::Tabs { .. }
         | Reply::Snapshot(_)
@@ -10699,6 +10719,9 @@ fn named_note(op: &Op) -> Option<&str> {
         Op::NoteEdit { note, .. }
         | Op::NoteReply { note, .. }
         | Op::NoteFollowUp { note, .. }
+        | Op::NotePick { note, .. }
+        | Op::NotePickDiscard { note }
+        | Op::NotePickImage { note, .. }
         | Op::NoteAck { note }
         | Op::NoteAckAt { note, .. }
         | Op::NoteAnswer { note, .. }
@@ -10824,6 +10847,24 @@ async fn find_anchor<C: Context>(
         Err(EngineError::Unsupported(_)) => Ok(None),
         found => found,
     }
+}
+
+/// The page texts of `pinned`, each with what an agent reads for it.
+async fn pinned_texts(shown: &Shown<'_>, pinned: &notes::Pinned) -> [(String, String); 3] {
+    let element = &pinned.label;
+    let mut label = element.text.clone();
+    // The engine hid them in the line of a snapshot, not in the picker's
+    // anchor.
+    if pinned.dom.is_some()
+        && let Some(known) = shown.known().await
+    {
+        known.str(&mut label);
+    }
+    [
+        shown.address(&pinned.url).await,
+        shown.address(&element.origin).await,
+        (element.text.clone(), label),
+    ]
 }
 
 /// The answer's capture: the note's element in the tab's current revision,
@@ -11298,6 +11339,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::DriveEnd { tab, .. }
         | Op::WatchedDialog { tab, .. }
         | Op::NoteCreate { tab, .. }
+        | Op::NotePick { tab, .. }
         | Op::SetNoteMarkers { tab, .. }
         | Op::NoteClaim { tab, .. }
         | Op::NoteRelease { tab }
@@ -11344,6 +11386,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::Subscribe
         | Op::NoteClaims { .. }
         | Op::NoteEdit { .. }
+        | Op::NotePickDiscard { .. }
+        | Op::NotePickImage { .. }
         | Op::NoteFollowUp { .. }
         | Op::NoteReply { .. }
         | Op::NoteRoundImage { .. }
@@ -11415,6 +11459,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ChromiumRecordStop { tab }
         | Op::Workflow { tab, .. }
         | Op::NoteCreate { tab, .. }
+        | Op::NotePick { tab, .. }
         | Op::SetNoteMarkers { tab, .. }
         | Op::Drive { tab, .. }
         // Selecting a sleeping view wakes it, which reloads the page.
@@ -11423,6 +11468,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         // A note's answer reloads the note's tab; `run` names it.
         Op::NoteAnswer { .. }
         | Op::NoteEdit { .. }
+        | Op::NotePickDiscard { .. }
+        | Op::NotePickImage { .. }
         | Op::NoteFollowUp { .. }
         | Op::NoteReply { .. }
         | Op::NoteRoundImage { .. }
@@ -11584,6 +11631,8 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::RunSaved { .. }
         | Op::Evidence { .. }
         | Op::NoteEdit { .. }
+        | Op::NotePickDiscard { .. }
+        | Op::NotePickImage { .. }
         | Op::NoteFollowUp { .. }
         | Op::NoteReply { .. }
         | Op::NoteRoundImage { .. }
@@ -11595,7 +11644,9 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::NoteReopen { .. }
         | Op::NoteImage { .. } => return None,
         Op::NoteCreate { .. } => Capability::Snapshot,
-        Op::NoteAnswer { .. } | Op::NoteAnswerAt { .. } => Capability::Screenshot,
+        Op::NotePick { .. } | Op::NoteAnswer { .. } | Op::NoteAnswerAt { .. } => {
+            Capability::Screenshot
+        }
         Op::SetNoteMarkers { .. } => Capability::Markers,
         Op::SetOverlay { .. } | Op::ClearOverlay { .. } => Capability::Overlay,
         Op::PickedAnchor { .. } | Op::LookupAnchor { .. } => Capability::AnchorLookup,

@@ -60,7 +60,7 @@ use clast_browser_sdk::{
 #[cfg(any(test, target_os = "macos"))]
 mod cursor_preview;
 mod notes;
-pub use notes::{NotesAction, NotesFrame, PickerState};
+pub use notes::{NotesAction, NotesFrame, PickerState, Repick};
 use tokio::task::JoinSet;
 
 /// A user intent. Tab-specific actions keep the id the user acted on, even
@@ -350,7 +350,9 @@ impl Session {
 
     /// Apply a received event.
     pub async fn apply_event(&mut self, event: &Event) -> Result<()> {
+        let missed = self.notes.repick_missed(event);
         let cancel = self.notes.apply_picker_event(event);
+        self.take_repick(event, missed).await?;
         if let Event::Picked { tab, .. } | Event::PickCancelled { tab } = event {
             self.rearm_annotation(&Tab(tab.clone())).await?;
         }
