@@ -340,14 +340,19 @@ impl SessionsView {
     }
 
     /// What a click on `row` does, unless its session is gone: a list that
-    /// came after the row was drawn can give the id to another session.
+    /// came after the row was drawn can give the id to another session. The
+    /// second click of a double click does nothing: after Undo × is there, and
+    /// after × the next row.
     fn click<F: Fn(&mut Self, &Row, &mut Context<Self>) + 'static>(
         row: &Row,
         act: F,
         cx: &Context<Self>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<F> {
         let (view, row) = (cx.weak_entity(), row.clone());
-        move |_, _, cx| {
+        move |event, _, cx| {
+            if event.click_count() > 1 {
+                return;
+            }
             let same = |s: &SessionInfo| s.id == row.id && s.created_ms == row.created_ms;
             let click = |view: &mut Self, cx: &mut Context<Self>| {
                 if view.listed().iter().any(same) {
@@ -1322,6 +1327,10 @@ mod tests {
         assert_eq!(events.take(), []);
         let row = sessions::row(&later, 0);
         let new = view.update(window, |_, cx| SessionsView::click(&row, ends, cx));
+        let mut second = gpui::MouseClickEvent::default();
+        second.up.click_count = 2;
+        window.update(|window, cx| new(&ClickEvent::Mouse(second), window, cx));
+        assert_eq!(events.take(), [], "the second click of a double click");
         window.update(|window, cx| new(&ClickEvent::Mouse(Default::default()), window, cx));
         assert_eq!(
             events.take(),
