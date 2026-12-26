@@ -133,10 +133,7 @@ async fn a_popup_of_a_silent_server_makes_room_and_keeps_its_address() {
     context.set_max_loaded_tabs(Some(1)).unwrap();
     let began = Instant::now();
     context.open_tab(None).await.unwrap();
-    assert!(
-        began.elapsed() < Duration::from_millis(1500),
-        "the page is asked nothing"
-    );
+    assert!(began.elapsed() < DEADLINE, "the page is asked nothing");
     let info = context.tab_info(&late).await.unwrap();
     assert!(
         info.url.starts_with(&format!("{origin}/late?")),
