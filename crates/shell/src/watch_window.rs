@@ -16,8 +16,8 @@ use clast_browser_sdk::{
 };
 use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke,
-    MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Img,
+    Keystroke, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
     RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, SvgRenderer, Task, UTF16Selection,
     Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, img, point, prelude::*,
     px, rgb, size,
@@ -553,6 +553,8 @@ struct WatchWindow {
     dialog_input: DialogInput,
     /// Scrolls a dialog's message, or the whole dialog in a low page area.
     message_scroll: ScrollHandle,
+    /// The open dialog scrolls as a whole, as last drawn.
+    dialog_scrolls: Cell<bool>,
     popup: Option<popup::OpenPanel>,
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
@@ -613,6 +615,7 @@ impl WatchWindow {
             prompt: None,
             dialog_input: DialogInput::default(),
             message_scroll: ScrollHandle::new(),
+            dialog_scrolls: Cell::default(),
             popup: None,
             last_popup: None,
             address_bar: AddressBar::default(),
@@ -1019,6 +1022,7 @@ impl WatchWindow {
                     } else {
                         prompt.line.edit(&stroke.key);
                     }
+                    self.show_prompt_line();
                     cx.notify();
                 }
             }
@@ -1026,6 +1030,13 @@ impl WatchWindow {
             _ => {}
         }
         cx.stop_propagation();
+    }
+
+    /// The field of a prompt is at the end of the dialog.
+    fn show_prompt_line(&self) {
+        if self.prompt.is_some() && self.dialog_scrolls.get() {
+            self.message_scroll.scroll_to_bottom();
+        }
     }
 
     fn scroll_message(&self, distance: Pixels, cx: &mut Context<Self>) {
@@ -1151,6 +1162,7 @@ impl WatchWindow {
             if let Some(DriveInput::Text { text }) = edit(&mut self.composer) {
                 line.insert(&text);
             }
+            self.show_prompt_line();
             cx.notify();
         } else if self.can_reach_page()
             && self.popup.is_none()
@@ -1292,6 +1304,7 @@ impl WatchWindow {
         let room = DIALOG_ROOM + if truncated { SHORTENED_ROOM } else { 0. };
         // Without a message there is nothing else to scroll.
         let whole = message.is_empty() || self.page_bounds.get().size.height < theme::ui(room);
+        self.dialog_scrolls.set(whole);
         let body = div()
             .id(("dialog-body", id))
             .min_h_0()
@@ -1896,10 +1909,7 @@ impl Render for WatchWindow {
                         }
                     }))
                     .children(self.frame.as_ref().map(|frame| {
-                        img(frame.image.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain)
-                            .when(ended, |image| image.opacity(0.4))
+                        page_picture(frame.image.clone()).when(ended, |image| image.opacity(0.4))
                     }))
                     // An element hears moves only while hovered; a drag goes on
                     // outside the page.
@@ -1979,6 +1989,17 @@ impl Render for WatchWindow {
                     .children(self.dialog_panel(window, cx)),
             )
     }
+}
+
+/// The page, drawn where [`point_on_frame`] looks for it. In the flow the
+/// image's own aspect ratio would win over the height of the page area.
+fn page_picture(image: Arc<RenderImage>) -> Img {
+    img(image)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .object_fit(ObjectFit::Contain)
 }
 
 fn point_on_frame(
@@ -2123,6 +2144,50 @@ mod tests {
             point_on_frame(notice, with_notice, css, true),
             Some([400., 0.])
         );
+    }
+
+    /// The page area under a toolbar, as the window lays it out.
+    struct PageArea {
+        toolbar: Pixels,
+        image: Arc<RenderImage>,
+    }
+
+    impl Render for PageArea {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let picture = page_picture(self.image.clone());
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().h(self.toolbar).flex_none())
+                .child(
+                    div()
+                        .debug_selector(|| "page".into())
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(picture.debug_selector(|| "picture".into())),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn the_page_is_drawn_where_the_pointer_looks_for_it(cx: &mut gpui::TestAppContext) {
+        let page = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"/>"#;
+        let image = Image::from_bytes(ImageFormat::Svg, page.to_vec());
+        let image = image.to_image_data(cx.update(|cx| cx.svg_renderer()));
+        let image = image.unwrap();
+        // Wider and narrower than the page's own shape.
+        for toolbar in [px(162.), px(20.)] {
+            let image = image.clone();
+            let (_, cx) = cx.add_window_view(|_, _| PageArea { toolbar, image });
+            cx.simulate_resize(size(px(960.), px(650.)));
+            cx.run_until_parked();
+            let page = cx.debug_bounds("page").unwrap();
+            assert_eq!(page.size.height, px(650.) - toolbar);
+            assert_eq!(cx.debug_bounds("picture"), Some(page));
+        }
     }
 
     #[test]
