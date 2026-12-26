@@ -133,11 +133,12 @@
 				return label ? textOf(label) : '';
 			})
 			.join(' ');
-		return (
-			cut(referenced) ||
-			cut(attribute(el, 'aria-label')) ||
-			(tagOf(el) === 'img' ? cut(attribute(el, 'alt')) : '')
-		);
+		const given = cut(referenced) || cut(attribute(el, 'aria-label'));
+		if (given) return given;
+		if (tagOf(el) === 'img') return cut(attribute(el, 'alt'));
+		if (tagOf(el) !== 'fieldset') return '';
+		const legend = [...childrenOf(el)].find((child) => tagOf(child) === 'legend');
+		return legend ? textOf(legend) : '';
 	};
 
 	const same = (a, b) =>

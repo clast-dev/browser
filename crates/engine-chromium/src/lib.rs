@@ -9615,7 +9615,7 @@ mod tests {
                  <div id=tools role=toolbar aria-labelledby='gone t'>Text</div>\
                  <nav id=nav aria-label=Main>Text</nav><h2 id=head>Cart</h2>\
                  <h6 id=named aria-label=Named>Text</h6><aside id=aside aria-label=More>Text</aside>\
-                 <fieldset id=group aria-label=Size>Text</fieldset><ol id=steps aria-label=Steps></ol>\
+                 <fieldset id=group><legend>Size</legend>Text</fieldset><ol id=steps aria-label=Steps></ol>\
                  <ul id=list aria-label=Todo><li id=item aria-label=First>One</li></ul>\
                  <ul id=unlisted role=none><li>One</li></ul><img id=logo alt=Logo>\
                  <form id=form name=role aria-label=Search><input name=getAttribute></form>",
