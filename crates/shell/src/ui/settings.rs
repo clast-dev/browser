@@ -119,6 +119,8 @@ pub(crate) struct SettingsView {
     /// blur, so a field that was merely focused never writes back a value
     /// the file has since moved past.
     typed: HashSet<String>,
+    /// The refusals, by key, that [`Self::save_typed`] went to.
+    told: HashSet<(&'static str, String)>,
     engines: engines::EnginesUi,
     /// The files' modification times when last read.
     read: [Option<SystemTime>; 2],
@@ -254,6 +256,7 @@ impl SettingsView {
             inputs,
             errors: HashMap::new(),
             typed: HashSet::new(),
+            told: HashSet::new(),
             engines,
             read: [None; 2],
             restart: Restart::Idle,
@@ -351,10 +354,20 @@ impl SettingsView {
 
     /// Shows the entry's section and marks its row.
     pub fn jump(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to(entry.section, entry.target, window, cx);
+    }
+
+    fn go_to(
+        &mut self,
+        section: Section,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.end_search(window, cx);
-        self.show_section(entry.section, Some(entry.target), cx);
+        self.show_section(section, Some(target), cx);
         let anchor = ScrollAnchor::for_handle(self.scroll.clone());
-        if entry.target != Target::Section {
+        if target != Target::Section {
             let anchor = anchor.clone();
             // Give the new section a layout before the anchor reads its position.
             window.on_next_frame(move |window, cx| {
@@ -362,7 +375,7 @@ impl SettingsView {
                 window.on_next_frame(|window, _| window.refresh());
             });
         }
-        self.mark = Some((entry.target, anchor));
+        self.mark = Some((target, anchor));
         self.focus.focus(window, cx);
     }
 
@@ -484,30 +497,26 @@ impl SettingsView {
 
     /// Saves what the person typed and has not saved, for a window that
     /// goes on before the field hears that it lost the focus. Returns `false`
-    /// after showing a refusal the person has not seen yet.
+    /// after going to a refused field: once for each refusal, so the person
+    /// reads why and can still leave.
     pub fn save_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let typed = |key: &Key| self.typed.contains(key.name());
-        let mut refused = None;
-        for key in Key::ALL.into_iter().filter(typed).collect::<Vec<_>>() {
-            // One of another section came as the person left that section.
-            let seen =
-                (self.error(key.name()).cloned()).filter(|_| self.section.keys().contains(&key));
+        let typed: Vec<_> = Key::ALL.into_iter().filter(typed).collect();
+        for &key in &typed {
             let text = self.inputs[key.name()].read(cx).value();
             self.save_field(key, &text, window, cx);
-            let error = self.error(key.name());
-            if error.is_some() && error != seen.as_ref() {
-                refused.get_or_insert(key);
+        }
+        for key in typed {
+            let section = (self.offer.sections.iter()).find(|s| s.keys().contains(&key));
+            if let (Some(error), Some(&section)) = (self.error(key.name()).cloned(), section)
+                && self.told.insert((key.name(), error))
+            {
+                self.go_to(section, Target::Key(key), window, cx);
+                self.inputs[key.name()].update(cx, |input, cx| input.focus(window, cx));
+                return false;
             }
         }
-        let Some(key) = refused else {
-            return true;
-        };
-        if !self.section.keys().contains(&key)
-            && let Some(&section) = (self.offer.sections.iter()).find(|s| s.keys().contains(&key))
-        {
-            self.open(section, cx);
-        }
-        false
+        true
     }
 
     /// Adds what the ports' field holds to the list. An emptied field only
@@ -999,7 +1008,7 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     use clast_browser_sdk::settings::Source;
-    use gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, point};
+    use gpui::{Focusable as _, Keystroke, Modifiers, TestAppContext, VisualTestContext, point};
     use gpui_component::Root;
 
     use super::*;
@@ -1180,19 +1189,60 @@ mod tests {
         assert_eq!(save(cx), (true, Some("4".to_owned())));
         assert_eq!(events.take(), [SettingsEvent::Saved], "once");
 
-        // A refusal is shown once, also from another section.
-        cx.update(|window, _| window.activate_window());
-        input.update_in(cx, |input, window, cx| input.focus(window, cx));
         type_in("many", cx);
-        cx.update(|window, cx| window.blur(cx));
-        cx.run_until_parked();
-        view.update(cx, |view, cx| {
-            assert!(view.error(Key::MaxLoaded.name()).is_some(), "refused");
-            view.open(Section::Service, cx);
-        });
         assert_eq!(save(cx), (false, Some("4".to_owned())));
-        assert_eq!(view.read_with(cx, |view, _| view.section()), Section::Tabs);
-        assert_eq!(save(cx), (true, Some("4".to_owned())), "seen, so dropped");
+        type_in("5", cx);
+        assert_eq!(save(cx), (true, Some("5".to_owned())), "corrected");
+    }
+
+    /// Two values are refused, one as the person went on to the other
+    /// section, and a search hides both. Each shows once, with its field
+    /// focused; then nothing holds the window back.
+    #[gpui::test]
+    fn each_refusal_shows_once_before_the_window_goes_on(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(OFFER, dir.path(), cx);
+        cx.update(|window, _| window.activate_window());
+        let field = |key: Key, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.inputs[key.name()].clone())
+        };
+        for (section, key, text) in [
+            (Section::Tabs, Key::MaxLoaded, "many"),
+            (Section::Service, Key::ServiceExitIdleAfter, "later"),
+        ] {
+            view.update(cx, |view, cx| view.open(section, cx));
+            field(key, cx).update_in(cx, |input, window, cx| {
+                input.focus(window, cx);
+                input.set_value("", window, cx);
+                input.insert(text.to_owned(), window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.blur(cx));
+            cx.run_until_parked();
+            assert!(view.read_with(cx, |view, _| view.error(key.name()).is_some()));
+        }
+        let search = view.read_with(cx, |view, _| view.search.clone());
+        search.update_in(cx, |input, window, cx| {
+            input.insert("journal".to_owned(), window, cx);
+        });
+        let save = |cx: &mut VisualTestContext| {
+            let saved = view.update_in(cx, |view, window, cx| view.save_typed(window, cx));
+            cx.run_until_parked();
+            saved
+        };
+        for (section, key) in [
+            (Section::Tabs, Key::MaxLoaded),
+            (Section::Service, Key::ServiceExitIdleAfter),
+        ] {
+            assert!(!save(cx), "{key:?}");
+            view.read_with(cx, |view, cx| {
+                assert!(!view.searching(cx));
+                assert_eq!(view.marked(), Some((section, Target::Key(key))));
+            });
+            let input = field(key, cx);
+            assert!(cx.update(|window, cx| input.focus_handle(cx).is_focused(window)));
+        }
+        assert!(save(cx), "both were shown");
     }
 
     /// A value the service does not run with yet waits for a restart, which
