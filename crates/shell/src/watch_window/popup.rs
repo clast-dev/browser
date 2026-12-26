@@ -527,11 +527,13 @@ fn pointer_area(view: Entity<WatchWindow>, part: Part) -> impl IntoElement {
                     }
                 }
             };
+            // The picker can be scrolled, so a part of this can be out of view.
+            let shown = bounds.intersect(&window.content_mask().bounds);
             let pressed = view.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture
                     && event.button == MouseButton::Left
-                    && bounds.contains(&event.position)
+                    && shown.contains(&event.position)
                 {
                     pressed.update(cx, |view, cx| {
                         view.drag_color(Some(part));

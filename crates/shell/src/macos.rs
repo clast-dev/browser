@@ -4126,9 +4126,16 @@ mod tests {
                 shell.select_settings_section(crate::settings::Section::Appearance, cx);
                 shell.set_interface_size(110, cx);
                 assert_eq!(shell.error, None, "the row says why");
+                assert!(shell.interface_size_error(cx).is_some());
                 shell.select_settings_section(crate::settings::Section::Tabs, cx);
+                std::fs::remove_dir(&file).unwrap();
+                shell.set_interface_size(100, cx);
+                assert_eq!(shell.interface_size_error(cx), None, "saved since");
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
                 shell.set_interface_size(125, cx);
                 assert!(shell.error.take().unwrap().contains("interface size"));
+                assert_eq!(shell.interface_size_error(cx), None, "not twice");
                 shell.toggle_settings(window, cx);
                 shell.set_interface_size(150, cx);
                 assert!(shell.error.take().unwrap().contains("interface size"));

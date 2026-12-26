@@ -56,6 +56,8 @@ use crate::watched_input::{
 
 const BAR: f32 = 42.;
 const DIALOG_LINE_HEIGHT: f32 = 20.;
+/// The height a prompt needs with one line of its message in view.
+const DIALOG_ROOM: f32 = 150.;
 
 /// The rem this window's own views are laid out for. The component library's
 /// root sets the smaller one of the shared screens before each frame.
@@ -547,9 +549,8 @@ struct WatchWindow {
     composing_in: Composition,
     prompt: Option<Prompt>,
     dialog_input: DialogInput,
+    /// Scrolls a dialog's message, or the whole dialog in a low page area.
     message_scroll: ScrollHandle,
-    /// The whole dialog scrolls where the page area is too low for it.
-    dialog_scroll: ScrollHandle,
     popup: Option<popup::OpenPanel>,
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
@@ -610,7 +611,6 @@ impl WatchWindow {
             prompt: None,
             dialog_input: DialogInput::default(),
             message_scroll: ScrollHandle::new(),
-            dialog_scroll: ScrollHandle::new(),
             popup: None,
             last_popup: None,
             address_bar: AddressBar::default(),
@@ -905,7 +905,6 @@ impl WatchWindow {
         self.prompt = None;
         self.dialog_input = DialogInput::default();
         self.message_scroll = ScrollHandle::new();
-        self.dialog_scroll = ScrollHandle::new();
         self.popup = None;
         self.last_popup = None;
         self.address_bar.reset();
@@ -1044,7 +1043,6 @@ impl WatchWindow {
             .track(id(&control).filter(|_| control.driving));
         if new_dialog {
             self.message_scroll = ScrollHandle::new();
-            self.dialog_scroll = ScrollHandle::new();
         }
         if !control.driving {
             self.clear_strip_notice();
@@ -1289,6 +1287,7 @@ impl WatchWindow {
             dialog_message(&opened.dialog.message.text)
         };
         let scroll = self.message_scroll.clone();
+        let low = self.page_bounds.get().size.height < theme::ui(DIALOG_ROOM);
         let body = div()
             .id(("dialog-body", id))
             .min_h_0()
@@ -1296,9 +1295,11 @@ impl WatchWindow {
             .flex()
             .flex_col()
             .gap_1()
-            .overflow_y_scroll()
-            .track_scroll(&self.dialog_scroll)
-            .restrict_scroll_to_axis()
+            .when(low, |body| {
+                body.overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .restrict_scroll_to_axis()
+            })
             .child(
                 div()
                     .flex_none()
@@ -1334,23 +1335,26 @@ impl WatchWindow {
             .children((!message.is_empty()).then(|| {
                 div()
                     .relative()
-                    .min_h(theme::ui(DIALOG_LINE_HEIGHT))
-                    .max_h(theme::ui(280.))
                     .flex()
                     .flex_col()
                     .bg(rgb(0x10151d))
+                    .when(low, |message| message.flex_none())
+                    .when(!low, |message| message.min_h_0().max_h(theme::ui(280.)))
                     .child(
                         div()
                             .id(("message", id))
                             .min_h_0()
                             .px(inset)
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll)
-                            .restrict_scroll_to_axis()
+                            .when(!low, |message| {
+                                message
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .restrict_scroll_to_axis()
+                            })
                             .whitespace_normal()
                             .child(message),
                     )
-                    .child(scrollbar(scroll))
+                    .when(!low, |message| message.child(scrollbar(scroll.clone())))
             }))
             .children(truncated.then(|| div().flex_none().child("The page message was shortened.")))
             .children(
@@ -1381,7 +1385,7 @@ impl WatchWindow {
                         .line_height(theme::ui(DIALOG_LINE_HEIGHT))
                         .rounded_md()
                         .child(body)
-                        .child(scrollbar(self.dialog_scroll.clone())),
+                        .when(low, |panel| panel.child(scrollbar(scroll))),
                 ),
         )
     }
@@ -1900,7 +1904,14 @@ impl Render for WatchWindow {
                             |_, _, _| {},
                             move |bounds, (), window, cx| {
                                 let state = view.read(cx);
-                                state.page_bounds.set(bounds);
+                                let before = state.page_bounds.replace(bounds);
+                                // A dialog is laid out for the page area.
+                                if before.size != bounds.size && state.control.dialog.is_some() {
+                                    let view = view.clone();
+                                    window.on_next_frame(move |_, cx| {
+                                        view.update(cx, |_, cx| cx.notify());
+                                    });
+                                }
                                 if state.can_reach_page()
                                     && state.popup.is_none()
                                     && state.address_bar.edit().is_none()

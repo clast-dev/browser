@@ -559,8 +559,11 @@ impl Shell {
         // The row says why when it shows; the window does otherwise.
         let shows_row = self.settings.as_ref().is_some_and(|ui| {
             ui.view.update(cx, |view, cx| {
-                view.show_result(SIZE, result.clone());
-                view.section() == Section::Appearance && !view.searching(cx)
+                let shows = view.section() == Section::Appearance && !view.searching(cx);
+                if shows || result.is_ok() {
+                    view.show_result(SIZE, result.clone());
+                }
+                shows
             })
         });
         if let Err(error) = result
@@ -569,6 +572,12 @@ impl Shell {
             self.error = Some(error);
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn interface_size_error(&self, cx: &gpui::App) -> Option<String> {
+        let view = self.settings.as_ref()?.view.read(cx);
+        view.error(SIZE).cloned()
     }
 
     /// The next offered size above (`larger`) or below the current one.
