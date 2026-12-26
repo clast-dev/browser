@@ -2593,6 +2593,15 @@ async fn an_anchor_finds_its_element_in_a_later_document() {
     assert_eq!(lookup(&anchor).await.unwrap(), AnchorMatch::Missing);
     let invalid = lookup("{").await.unwrap_err();
     assert!(matches!(invalid, EngineError::InvalidAnchor), "{invalid}");
+
+    // No ref is left for it. A snapshot gives out 512, and a page holds 2048.
+    load(&format!("{plain}{}", "<button></button>".repeat(2048))).await;
+    for _ in 0..4 {
+        context.snapshot(&tab).await.unwrap();
+    }
+    assert_eq!(find().await, None);
+    let full = lookup(&anchor).await.unwrap_err();
+    assert!(full.to_string().contains("too many"), "{full}");
 }
 
 #[tokio::test]

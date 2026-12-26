@@ -49,7 +49,9 @@ const START: &str = "(id, makePicker, project, anchor, report) => {
 }";
 
 /// Called with the shared scripts, the anchor script's operation, the anchor
-/// and the ref number for a match that has none yet.
+/// and the ref number for a match that has none yet. As on WebKit, `find` has
+/// no match on a page that already holds the most refs it may: a note's answer
+/// is then kept with a picture of the viewport.
 const LOOK_UP: &str = "(project, anchor, operation, saved, candidate) => {
     let match = anchor(operation, saved);
     if (operation === 'find') {
@@ -57,7 +59,8 @@ const LOOK_UP: &str = "(project, anchor, operation, saved, candidate) => {
     }
     if (match.status === 'found') {
         const number = project('pick', [candidate, match.element]);
-        match = number === null ? { status: 'full' } : { status: 'found', number };
+        if (number !== null) match = { status: 'found', number };
+        else match = { status: operation === 'find' ? 'missing' : 'full' };
     }
     return JSON.stringify({ url: location.href, match });
 }";

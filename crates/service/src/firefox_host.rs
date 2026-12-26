@@ -732,13 +732,21 @@ impl Session {
             HostOp::Wake => ctx.wake(&page).await.map(|()| HostResult::Done)?,
             HostOp::PickStart => ctx.pick_start(&page).await.map(|()| HostResult::Done)?,
             HostOp::PickCancel => ctx.pick_cancel(&page).await.map(|()| HostResult::Done)?,
-            HostOp::FindAnchor { anchor } => HostResult::Found {
-                r#ref: ctx.find_anchor(&page, anchor).await?,
-                more: false,
-            },
-            HostOp::LookupAnchor { anchor } => HostResult::AnchorMatch {
-                outcome: ctx.lookup_anchor(&page, anchor).await?,
-            },
+            // The ref is stale, not one of the next page, if that comes
+            // before the answer is sent.
+            HostOp::FindAnchor { anchor } => {
+                captured = Some(ctx.status(&page)?.revision);
+                HostResult::Found {
+                    r#ref: ctx.find_anchor(&page, anchor).await?,
+                    more: false,
+                }
+            }
+            HostOp::LookupAnchor { anchor } => {
+                captured = Some(ctx.status(&page)?.revision);
+                HostResult::AnchorMatch {
+                    outcome: ctx.lookup_anchor(&page, anchor).await?,
+                }
+            }
             HostOp::Viewport => {
                 let [width, height] = ctx.viewport(&page).await?;
                 HostResult::Viewport { width, height }
