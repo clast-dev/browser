@@ -242,6 +242,11 @@ mod pulse {
         limit: Duration::from_secs(30),
     };
 
+    /// `done`, or a failure once it takes far longer than any limit here.
+    async fn in_time<T>(done: impl Future<Output = T>) -> T {
+        timeout(20 * PULSE.limit, done).await.expect("it ends")
+    }
+
     /// A client with a pulse, greeted, and the other end of its connection.
     async fn over_a_network() -> (MultiplexClient, BufReader<DuplexStream>) {
         let (near, far) = tokio::io::duplex(1 << 20);
@@ -271,7 +276,7 @@ mod pulse {
         let mut last = Instant::now();
         for _ in 0..12 {
             let mut asked = String::new();
-            far.read_line(&mut asked).await.unwrap();
+            in_time(far.read_line(&mut asked)).await.unwrap();
             assert!(last.elapsed() <= PULSE.every, "{:?}", last.elapsed());
             last = Instant::now();
             let asked: Value = serde_json::from_str(&asked).unwrap();
@@ -283,14 +288,14 @@ mod pulse {
         assert!(!client.is_lost());
         // Asking does not hold a connection open that nobody uses.
         drop(client);
-        far.read_to_end(&mut Vec::new()).await.unwrap();
+        in_time(far.read_to_end(&mut Vec::new())).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn hearing_nothing_for_thirty_seconds_fails_what_waits() {
         let (client, _far) = over_a_network().await;
         let started = Instant::now();
-        let error = client.workspace_capabilities().await.unwrap_err();
+        let error = in_time(client.workspace_capabilities()).await.unwrap_err();
         assert_eq!(started.elapsed().as_secs(), 30);
         assert!(error.to_string().contains("heard nothing"), "{error}");
         assert!(client.is_lost());
@@ -329,7 +334,7 @@ mod pulse {
             let mut watch = client.watch("w1", &tab).await.unwrap();
             watch.next().await.unwrap().unwrap()
         };
-        let (picture, ()) = tokio::join!(watching, service);
+        let (picture, ()) = in_time(async { tokio::join!(watching, service) }).await;
         assert_eq!(picture.image, [0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }

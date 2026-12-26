@@ -30,13 +30,18 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(60);
 /// How long `ssh` gets to end by itself.
 const END_WITHIN: Duration = Duration::from_secs(5);
 
-/// The end of what `ssh` and the server's command said, for the person.
-const MAX_SAID: usize = 2 << 10;
+/// The end of what `ssh` and the server's command said, to tell what failed.
+/// A `clast-browser` that does not know `bridge` says several kilobytes.
+const MAX_SAID: usize = 64 << 10;
 
-/// Every forwarding off, no terminal, and no question to anyone: there is
-/// nobody at this `ssh`. Everything else is as the person configured it. It
-/// uses a connection they share between their own `ssh` commands, but never
-/// offers its own, which would end theirs with it.
+/// The end of that for the person.
+const MAX_TOLD: usize = 1 << 10;
+
+/// Every forwarding off, no terminal, no question to anyone, and nothing
+/// else that writes to its output. Everything else is as the person
+/// configured it. It uses a connection they already share between their own
+/// `ssh` commands, which may be the only way in after a second factor, but
+/// never offers its own, which would end theirs with it.
 const SSH_OPTIONS: &[&str] = &[
     "-T",
     "-a",
@@ -46,6 +51,7 @@ const SSH_OPTIONS: &[&str] = &[
     "-oTunnel=no",
     "-oControlMaster=no",
     "-oRemoteCommand=none",
+    "-oPermitLocalCommand=no",
     "-oLogLevel=ERROR",
 ];
 
@@ -158,9 +164,9 @@ impl RemoteEndpoint {
     }
 
     async fn connect(&self) -> Result<MultiplexClient> {
-        let mut ssh = self.start()?;
+        let mut ssh = Ssh(self.start()?);
         let (Some(input), Some(output), Some(errors)) =
-            (ssh.stdin.take(), ssh.stdout.take(), ssh.stderr.take())
+            (ssh.0.stdin.take(), ssh.0.stdout.take(), ssh.0.stderr.take())
         else {
             unreachable!("piped");
         };
@@ -172,7 +178,7 @@ impl RemoteEndpoint {
             Ok(Ok((client, run))) => {
                 tokio::spawn(async move {
                     run.await;
-                    end(&mut ssh).await;
+                    ssh.end().await;
                 });
                 return Ok(client);
             }
@@ -182,12 +188,10 @@ impl RemoteEndpoint {
         // Both ends of the pipes are gone, so it ends, unless it still
         // tries to connect.
         let code = match error {
-            Some(_) => end(&mut ssh).await,
-            None => {
-                let _ = ssh.kill().await;
-                None
-            }
+            Some(_) => ssh.end().await,
+            None => None,
         };
+        drop(ssh);
         let _ = timeout(END_WITHIN, listening).await;
         Err(self.failed(error, code, &said.text()))
     }
@@ -201,9 +205,20 @@ impl RemoteEndpoint {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // `BatchMode` is not passed on to the `ssh` of a jump host. It
+            // has no window and no terminal to ask in either.
+            .env("SSH_ASKPASS_REQUIRE", "never")
             .kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        // SAFETY: setsid is async-signal-safe and touches no memory.
+        unsafe {
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
         command.spawn().map_err(|e| Error::Remote {
             reason: RemoteFailure::Ssh,
             message: format!(
@@ -227,9 +242,11 @@ impl RemoteEndpoint {
     /// time ran out, with the exit code of `ssh` and what was `said`.
     fn failed(&self, error: Option<Error>, code: Option<i32>, said: &str) -> Error {
         let server = &self.server;
-        let because = match said {
+        let start = said.char_indices().rev().take(MAX_TOLD).last();
+        let told = &said[start.map_or(0, |(start, _)| start)..];
+        let because = match told {
             "" => String::new(),
-            said => format!(": {said}"),
+            told => format!(": {told}"),
         };
         let (reason, message) = match (error, code) {
             (None, _) => {
@@ -268,9 +285,9 @@ impl RemoteEndpoint {
                 (RemoteFailure::Service, why)
             }
             (Some(error), _) => {
-                let why = match said {
+                let why = match told {
                     "" => error.to_string(),
-                    said => said.to_owned(),
+                    told => told.to_owned(),
                 };
                 let why = format!("the browser service on {server} did not answer: {why}");
                 (RemoteFailure::Service, why)
@@ -295,20 +312,33 @@ impl RemoteEndpoint {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Waits for `ssh`, whose pipes are gone, and stops it if it stays: a
-/// network that failed without a word holds it for minutes.
-async fn end(ssh: &mut Child) -> Option<i32> {
-    match timeout(END_WITHIN, ssh.wait()).await {
-        Ok(ended) => ended.ok()?.code(),
-        Err(_) => {
-            let _ = ssh.kill().await;
-            None
+/// A running `ssh`, which ends with this, and on Unix what it started to get
+/// through a jump host.
+struct Ssh(Child);
+
+impl Ssh {
+    /// Waits for it to end by itself, now that its pipes are gone. A network
+    /// that failed without a word would hold it for minutes.
+    async fn end(&mut self) -> Option<i32> {
+        let ended = timeout(END_WITHIN, self.0.wait()).await.ok()?;
+        ended.ok()?.code()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Ssh {
+    fn drop(&mut self) {
+        // `None` once it ended, when the number may be another process's.
+        let id = self.0.id().and_then(|id| libc::pid_t::try_from(id).ok());
+        if let Some(id) = id {
+            // SAFETY: only signals the group that `setsid` made for it.
+            unsafe { libc::kill(-id, libc::SIGKILL) };
         }
     }
 }
 
-/// `path` as a shell's word. Plain paths stay as they are, also for a
-/// Windows server, whose shells do not know these quotes.
+/// `path` as a shell's word. Double quotes work in `sh`, fish and `cmd.exe`,
+/// but in none of them with every character. PowerShell takes neither.
 fn in_shell(path: &str) -> String {
     let (home, rest) = match path.strip_prefix("~/") {
         Some(rest) => ("~/", rest),
@@ -317,6 +347,9 @@ fn in_shell(path: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || r"/\:._-+@".contains(c);
     if rest.chars().all(plain) {
         return path.to_owned();
+    }
+    if !rest.contains(['$', '`', '"']) && !rest.ends_with('\\') {
+        return format!("{home}\"{rest}\"");
     }
     format!("{home}'{}'", rest.replace('\'', r"'\''"))
 }
@@ -421,7 +454,9 @@ mod tests {
         for plain in ["clast-browser", "~/bin/clast-browser", r"C:\Tools\b.exe"] {
             assert_eq!(in_shell(plain), plain);
         }
-        assert_eq!(in_shell("~/my apps/b"), "~/'my apps/b'");
+        assert_eq!(in_shell("~/my apps/b"), "~/\"my apps/b\"");
+        let windows = r"C:\Program Files\b.exe";
+        assert_eq!(in_shell(windows), format!("\"{windows}\""));
         assert_eq!(in_shell("/a/$(x);'b'"), r"'/a/$(x);'\''b'\'''");
     }
 

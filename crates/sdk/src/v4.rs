@@ -668,19 +668,35 @@ async fn run(
     let (seen, mut pictures) = mpsc::unbounded_channel();
     // Only a connection with a pulse has a bridge, which wants to know.
     let seen = every.map(|_| seen);
+    let mut ending = Ending {
+        routes: routes.clone(),
+        reason: "its runtime shut down".into(),
+    };
     let result = tokio::select! {
         read = receive(&mut reader, &routes, seen) => read,
         write = send(&mut writer, &mut commands, &mut pictures, &routes, every) => write,
         silent = silence(pulse) => silent,
     };
-    let reason = result
+    ending.reason = result
         .err()
         .map_or_else(|| "writer closed".into(), |e| e.to_string());
-    let mut routes = routes.lock().unwrap();
-    routes.failure = Some(reason.clone());
-    for entry in routes.entries.drain().map(|(_, entry)| entry) {
-        if let Some((_, inbox)) = entry.stream {
-            inbox.end(Some(connection_lost(&reason)), true);
+}
+
+/// Tells everyone who waits that the connection ended, also when its task is
+/// dropped with the runtime.
+struct Ending {
+    routes: Routes,
+    reason: String,
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let mut routes = self.routes.lock().unwrap();
+        routes.failure = Some(self.reason.clone());
+        for entry in routes.entries.drain().map(|(_, entry)| entry) {
+            if let Some((_, inbox)) = entry.stream {
+                inbox.end(Some(connection_lost(&self.reason)), true);
+            }
         }
     }
 }

@@ -310,7 +310,7 @@ impl Outbox {
                 return Ok(());
             }
             let kind = Kind::of(&message);
-            if kind != Kind::Other {
+            if matches!(kind, Kind::Picture(_) | Kind::Screenshot) {
                 let mut header = [0; IMAGE_HEADER_LEN];
                 from.read_exact(&mut header).await?;
                 message.extend_from_slice(&header);
@@ -328,6 +328,9 @@ impl Outbox {
                 held.pictures.retain(|(id, _)| *id != watch);
                 held.pictures.push_back((watch, message));
             } else {
+                if let Kind::End(watch) = kind {
+                    held.pictures.retain(|(id, _)| *id != watch);
+                }
                 held.unsent += message.len();
                 held.messages.push_back(message);
             }
@@ -354,12 +357,14 @@ impl Outbox {
     }
 }
 
-/// What a line of the service is, by the image that follows it.
-#[derive(PartialEq)]
+/// What a line of the service is.
 enum Kind {
-    /// A picture of the watch with this id.
+    /// A picture of the watch with this id follows.
     Picture(u64),
+    /// Its image follows.
     Screenshot,
+    /// The watch with this id says nothing after this.
+    End(u64),
     Other,
 }
 
@@ -369,14 +374,13 @@ impl Kind {
         let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) else {
             return Self::Other;
         };
-        if message["type"] == "frame"
-            && let Some(watch) = message["stream_id"].as_u64()
-        {
-            Self::Picture(watch)
-        } else if message["type"] == "response" && message["result"]["screenshot"].is_object() {
-            Self::Screenshot
-        } else {
-            Self::Other
+        match (message["type"].as_str(), message["stream_id"].as_u64()) {
+            (Some("frame"), Some(watch)) => Self::Picture(watch),
+            (Some("stream_end"), Some(stream)) => Self::End(stream),
+            (Some("response"), _) if message["result"]["screenshot"].is_object() => {
+                Self::Screenshot
+            }
+            _ => Self::Other,
         }
     }
 }
@@ -617,6 +621,50 @@ mod tests {
             person.write_all(SEEN).await.unwrap();
             hear(&mut person, &picture(watch, 19, MAX_UNSEEN)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_watch_that_ended_sends_no_picture_after_that() {
+        let end = b"{\"type\":\"stream_end\",\"stream_id\":1}\n".to_vec();
+        let messages = vec![
+            picture(1, 0, MAX_UNSEEN),
+            picture(1, 1, MAX_UNSEEN),
+            picture(2, 2, MAX_UNSEEN),
+            end.clone(),
+        ];
+        let (mut person, all_said) = bridged(messages);
+        person.write_all(HELLO).await.unwrap();
+        let said = tokio::time::timeout(SOON, all_said).await;
+        said.expect("the service waits for no picture").unwrap();
+        hear(&mut person, &picture(1, 0, MAX_UNSEEN)).await;
+        hear(&mut person, &end).await;
+        person.write_all(SEEN).await.unwrap();
+        hear(&mut person, &picture(2, 2, MAX_UNSEEN)).await;
+    }
+
+    #[tokio::test]
+    async fn the_service_never_hears_an_acknowledgement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, listener) = endpoint(&dir);
+        let heard = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut heard = Vec::new();
+            // Windows ends a pipe with an error.
+            let _ = stream.read_to_end(&mut heard).await;
+            heard
+        });
+        let said = [HELLO, SEEN, SEEN, HELLO, SEEN].concat();
+        let (output, _replies) = duplex(PART);
+        let options = BridgeOptions {
+            newest_picture: true,
+            ..NO_LIMIT
+        };
+        endpoint
+            .bridge(said.as_slice(), output, options)
+            .await
+            .unwrap();
+        let heard = tokio::time::timeout(SOON, heard).await.unwrap().unwrap();
+        assert_eq!(heard, [HELLO, HELLO].concat());
     }
 
     #[tokio::test]

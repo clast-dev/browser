@@ -38,7 +38,7 @@ impl Ssh {
         let (path, state) = (path.display(), state.display());
         let script = if cfg!(windows) {
             format!(
-                "{before}\r\nset \"PATH={path};%PATH%\"\r\n\
+                "{before}\r\nset \"PATH={path};%SystemRoot%\\System32\"\r\n\
                  set \"CLAST_BROWSER_STATE_DIR={state}\"\r\n\
                  set \"CLAST_BROWSER_SOCKET=\"\r\nset \"CLAST_BROWSER_AUTOSTART=off\"\r\n\
                  cmd /d /c \"clast-browser bridge --silence-limit 30 --newest-picture\"\r\n\
@@ -194,10 +194,10 @@ async fn calls_and_watches_share_one_connection_and_control_has_its_own() {
     timeout(SOON, watch.next()).await.unwrap().unwrap().unwrap();
     let starts = ssh.starts();
     assert_eq!(starts.len(), 1, "{starts:?}");
-    if cfg!(unix) {
-        let command = "-- me@server clast-browser bridge --silence-limit 30 --newest-picture";
-        assert!(starts[0].ends_with(command), "{starts:?}");
-    }
+    // Windows quotes the last one.
+    let start = starts[0].replace('"', "");
+    let command = "-- me@server clast-browser bridge --silence-limit 30 --newest-picture";
+    assert!(start.trim_end().ends_with(command), "{start}");
 
     let mut driver = remote.driver().await.unwrap();
     assert_eq!(ssh.starts().len(), 2);
@@ -265,7 +265,16 @@ async fn a_server_without_the_browser_is_told_from_one_that_is_too_old() {
     let (reason, message) = refused(&nowhere).await;
     assert_eq!(reason, RemoteFailure::NoBrowser, "{message}");
 
-    let (reason, message) = refused(&says(&ssh, "usage: clast-browser serve", 2)).await;
+    // What one from before `bridge` says to it.
+    let browser = env!("CARGO_BIN_EXE_clast-browser");
+    let old = if cfg!(windows) {
+        ssh.script(&format!(
+            "\"{browser}\" no-such-command\r\nexit %ERRORLEVEL%\r\n"
+        ))
+    } else {
+        ssh.script(&format!("exec '{browser}' no-such-command\n"))
+    };
+    let (reason, message) = refused(&old).await;
     assert_eq!(reason, RemoteFailure::NoBridge, "{message}");
 }
 
@@ -330,18 +339,38 @@ async fn a_shell_that_greets_every_login_is_named_as_the_reason() {
     assert!(message.contains("must print nothing"), "{message}");
 }
 
-#[tokio::test]
-async fn an_endless_wait_can_be_given_up() {
+#[test]
+fn an_endpoint_works_in_the_runtime_after_the_one_it_connected_in() {
+    let runtime = || tokio::runtime::Runtime::new().unwrap();
+    let serving = runtime();
+    let server = serving.block_on(server());
     let ssh = Ssh::new();
-    let wait = if cfg!(windows) {
-        "ping -n 60 127.0.0.1 >nul\r\n"
-    } else {
-        "exec sleep 60\n"
-    };
-    let remote = ssh.script(wait);
+    let remote = ssh.to(&server.state);
+    let watching = remote.watch(&server.session, &server.tab);
+    let mut watch = runtime().block_on(watching).unwrap();
+    runtime().block_on(async {
+        remote.list_sessions().await.unwrap();
+        let rest = async { while let Ok(Some(_)) = watch.next().await {} };
+        timeout(SOON, rest).await.expect("the old watch ends");
+    });
+}
+
+/// `ssh` runs another one for a jump host, which does not end with it.
+#[cfg(unix)]
+#[tokio::test]
+async fn giving_up_ends_ssh_and_what_it_started() {
+    let ssh = Ssh::new();
+    let remote = ssh.script("sleep 60 &\necho \"$! helper\" >> \"$0.log\"\nwait\n");
     let asked = timeout(Duration::from_secs(2), remote.list_sessions()).await;
     assert!(asked.is_err());
-    // Nothing of the first one is in the way of the second.
-    let asked = timeout(Duration::from_secs(2), remote.driver()).await;
-    assert!(asked.is_err());
+    let started = ssh.starts();
+    assert_eq!(started.len(), 2, "{started:?}");
+    until("their end", async || {
+        started.iter().all(|line| {
+            let id = line.split(' ').next().unwrap();
+            // SAFETY: signal 0 only asks whether the process is there.
+            unsafe { libc::kill(id.parse().unwrap(), 0) != 0 }
+        })
+    })
+    .await;
 }

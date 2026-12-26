@@ -298,9 +298,13 @@ for session in server.list_sessions().await? {
 
 - It uses the person's SSH configuration, keys and host key checks, but no
   terminal and none of the forwardings. It never asks for a password, a
-  passphrase or an unknown host key: sign in once with `ssh` first.
+  passphrase or an unknown host key: sign in once with `ssh` first. It joins a
+  connection you already share (`ControlPath`), with what that one forwards,
+  and never shares its own. A `Host` meant for tunnels, with `StdinNull` or
+  `SessionType none`, does not work.
 - `clast-browser` has to be on the `PATH` of a command run over SSH, which is
-  often shorter than that of a terminal. `with_browser` names another path.
+  often shorter than that of a terminal. `with_browser` names another path. On a Windows
+  server that runs PowerShell for SSH, it must have no spaces.
 - Calls and watches share one connection. Each `driver` has its own, and the
   tab goes back to its agent when that closes.
 - Both ends give up after 30 seconds without a word from the other. The next
