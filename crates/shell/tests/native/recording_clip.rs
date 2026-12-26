@@ -7,11 +7,11 @@ use std::time::Duration;
 use clast_browser_sdk::{Client, Endpoint, WorkspaceEngine, WorkspaceOptions};
 use clast_browser_shell::{PickerState, Shell};
 use gpui::{AppContext as _, AsyncApp, Entity};
-use objc2::runtime::{NSObject, NSObjectProtocol as _};
-use objc2::{msg_send, rc::Retained, sel};
+use objc2::{rc::Retained, runtime::NSObject};
 use objc2_app_kit::{NSImageView, NSView};
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSString};
 
+use super::buttons::find_button;
 use super::{
     Fixtures, ShellWindow, capture, chrome, click, enter_address, javascript, mounted, wait_for,
     wait_for_next_frame,
@@ -54,40 +54,8 @@ pub(super) const PAGE: &str = r#"<!doctype html>
 </script>"#;
 
 pub(super) fn button_frame(node: &NSObject, name: &NSString) -> Option<NSRect> {
-    find_button(node, name, false)
-}
-
-/// The first button called `name`, or the first one that takes a click.
-fn find_button(node: &NSObject, name: &NSString, enabled: bool) -> Option<NSRect> {
-    // SAFETY: AccessKit nodes and AppKit views are read on the main thread.
-    // The node class decides which NSAccessibility selectors it implements.
-    unsafe {
-        if node.respondsToSelector(sel!(accessibilityTitle))
-            && node.respondsToSelector(sel!(accessibilityRole))
-            && node.respondsToSelector(sel!(accessibilityFrame))
-        {
-            let title: Option<Retained<NSString>> = msg_send![node, accessibilityTitle];
-            let role: Option<Retained<NSString>> = msg_send![node, accessibilityRole];
-            let takes_clicks = || -> bool {
-                node.respondsToSelector(sel!(isAccessibilityEnabled))
-                    && msg_send![node, isAccessibilityEnabled]
-            };
-            if title.as_deref() == Some(name)
-                && role.as_deref() == Some(&NSString::from_str("AXButton"))
-                && (!enabled || takes_clicks())
-            {
-                let frame: NSRect = msg_send![node, accessibilityFrame];
-                return (frame.size.width > 0. && frame.size.height > 0.).then_some(frame);
-            }
-        }
-        if !node.respondsToSelector(sel!(accessibilityChildren)) {
-            return None;
-        }
-        let children: Option<Retained<NSArray<NSObject>>> = msg_send![node, accessibilityChildren];
-        children?
-            .iter()
-            .find_map(|child| find_button(&child, name, enabled))
-    }
+    let name = name.to_string();
+    find_button(node, false, &|title| title == name)
 }
 
 pub(super) async fn click_button(
@@ -96,13 +64,15 @@ pub(super) async fn click_button(
     view: &NSView,
     title: &str,
 ) {
-    let name = NSString::from_str(title);
     let native = view.window().unwrap();
     let content = native.contentView().unwrap();
     // Discard and playback resize the toolbar. Read the button's new
     // coordinates only once the preceding layout has reached AccessKit.
     wait_for_next_frame(cx, window).await;
-    let frame = wait_for(cx, title, |_| find_button(&content, &name, true)).await;
+    let frame = wait_for(cx, title, |_| {
+        find_button(&content, true, &|name| name == title)
+    })
+    .await;
     let screen = NSPoint::new(
         frame.origin.x + frame.size.width / 2.,
         frame.origin.y + frame.size.height / 2.,
