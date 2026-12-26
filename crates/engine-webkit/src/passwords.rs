@@ -1,11 +1,14 @@
-//! What the tab's password fields held, hidden in what the tab recorded. On
-//! Chromium the service hides them in its traffic. Here a person types them,
-//! so they stay in this process, as their sign-ins do ([`crate::sign_in`]).
+//! What the tab's password fields held, hidden in what the tab recorded and
+//! in what its page shows. On Chromium the service hides them. Here a person
+//! types them, so they stay in this process, as their sign-ins do
+//! ([`crate::sign_in`]).
 
 use std::cell::RefCell;
 use std::ops::Range;
 
-use clast_browser_engine::passwords::{BINDING, Passwords, WATCH, WORLD};
+use clast_browser_engine::hidden::{Hidden, MIN_COPIED, occurrences};
+use clast_browser_engine::passwords::{self, BINDING, Passwords, WATCH, WORLD};
+use clast_browser_engine::{Described, HeldByApp, PageSnapshot, from_page_json};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
@@ -119,19 +122,37 @@ fn ends(next: Option<&Written>) -> bool {
 }
 
 /// How many characters at the start of `text` to hide for `password`: all of
-/// it, or the start of it a page sent while it was being typed.
-fn found(text: &[Written], starts: bool, password: &[char]) -> Option<usize> {
+/// it, or with `part` the start of it a page sent while it was being typed.
+fn found(text: &[Written], starts: bool, password: &[char], part: bool) -> Option<usize> {
     let same = |(t, p): &(&Written, &char)| t.0 == **p || (t.0 == '+' && **p == ' ');
     let n = text.iter().zip(password).take_while(same).count();
     let whole = n == password.len();
     let ended = ends(text.get(n));
-    let hidden = (n >= MIN && (whole || ended)) || (whole && n > 0 && starts && ended);
+    let hidden = (n >= MIN && (whole || (part && ended))) || (whole && n > 0 && starts && ended);
     hidden.then_some(n)
 }
 
 /// `text` without `passwords`, also where it has them percent- or
 /// JSON-encoded, as in a URL.
 pub(super) fn hide(text: &str, passwords: &[String]) -> String {
+    hide_written(text, passwords, true)
+}
+
+/// The address of a page without `passwords`, also as its host has them. Only
+/// whole ones: a path can be the start of one.
+fn hide_address(url: &str, passwords: &[String]) -> String {
+    let mut in_host = Hidden::default();
+    passwords.iter().for_each(|p| in_host.add(p, MIN_COPIED));
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let end = url[host..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |at| host + at);
+    let shown = in_host.in_host().redact(&url[host..end]);
+    let host = shown.map(|shown| format!("{}{shown}{}", &url[..host], &url[end..]));
+    hide_written(host.as_deref().unwrap_or(url), passwords, false)
+}
+
+fn hide_written(text: &str, passwords: &[String], part: bool) -> String {
     let mut wanted: Vec<Vec<char>> = Vec::new();
     for password in passwords {
         let json = serde_json::Value::from(&**password).to_string();
@@ -155,7 +176,7 @@ pub(super) fn hide(text: &str, passwords: &[String]) -> String {
             let starts = at == 0 || ends(read.get(at - 1));
             let longest = wanted
                 .iter()
-                .filter_map(|password| found(&read[at..], starts, password))
+                .filter_map(|password| found(&read[at..], starts, password, part))
                 .max();
             if let Some(n) = longest {
                 hidden.push(read[at].1.start..read[at + n - 1].1.end);
@@ -168,6 +189,11 @@ pub(super) fn hide(text: &str, passwords: &[String]) -> String {
         }
         read = next;
     }
+    marked(text, hidden)
+}
+
+/// `text` with a mark for each run of `hidden`.
+fn marked(text: &str, mut hidden: Vec<Range<usize>>) -> String {
     hidden.sort_by_key(|range| range.start);
     let (mut out, mut from) = (String::new(), 0);
     for range in hidden {
@@ -181,9 +207,205 @@ pub(super) fn hide(text: &str, passwords: &[String]) -> String {
     out
 }
 
+/// A snapshot as the page's script wrote it.
+pub(super) struct Projected {
+    pub(super) url: String,
+    pub(super) text: String,
+    pub(super) revision: u64,
+    /// The lines with a text that was cut off.
+    pub(super) cut: Vec<usize>,
+    /// What the page's password fields hold now.
+    pub(super) fields: Vec<String>,
+}
+
+impl Projected {
+    /// The snapshot without what the tab's password fields held, `passwords`,
+    /// or hold now, by the rules of the Chromium engine.
+    pub(super) fn without(self, passwords: Vec<String>) -> PageSnapshot {
+        let mut hidden = Hidden::default();
+        passwords.iter().for_each(|p| hidden.add(p, MIN_COPIED));
+        self.fields.iter().for_each(|p| hidden.add(p, 1));
+        let mut values = passwords;
+        values.extend(self.fields);
+        values.sort_unstable();
+        values.dedup();
+        let (shown_url, text) = if hidden.is_empty() {
+            (self.url.clone(), self.text)
+        } else {
+            let lines = self.text.split_inclusive('\n').enumerate();
+            let lines = lines.map(|(i, line)| {
+                let cut = self.cut.binary_search(&i).is_ok();
+                in_quotes(line, |text| {
+                    let shown = hidden.redact(text);
+                    if !cut {
+                        return shown;
+                    }
+                    hide_starts(shown.as_deref().unwrap_or(text), &values).or(shown)
+                })
+            });
+            let text = lines.collect();
+            (hide_address(&self.url, &values), text)
+        };
+        PageSnapshot {
+            url: self.url,
+            text,
+            revision: self.revision,
+            held: Some(HeldByApp {
+                token: passwords::token(&values),
+                url: shown_url,
+            }),
+        }
+    }
+}
+
+/// What `describe.js` read of an element, without `passwords`. It cuts texts
+/// off, at most one unit before 64: one that ends in the start of a password
+/// does not show.
+pub(super) fn hide_described(described: Described, passwords: &[String]) -> Described {
+    let mut hidden = Hidden::default();
+    passwords.iter().for_each(|p| hidden.add(p, MIN_COPIED));
+    if hidden.is_empty() {
+        return described;
+    }
+    let hide = |text: Option<String>| {
+        text.map(|text| {
+            let cut = text.encode_utf16().count() >= 63;
+            if cut && hide_starts(&text, passwords).is_some() {
+                return MARK.to_owned();
+            }
+            hidden.redact(&text).unwrap_or(text)
+        })
+    };
+    Described {
+        label: hide(described.label),
+        text: hide(described.text),
+        test_id: hide(described.test_id),
+    }
+}
+
+/// `line` of a snapshot with each JSON string in it as `show` answers it, or
+/// as it is.
+fn in_quotes(line: &str, show: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find('"') {
+        let mut escaped = false;
+        let end = rest[start + 1..].find(|c| {
+            let ends = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            ends
+        });
+        let Some(end) = end.map(|at| start + at + 2) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let quoted = &rest[start..end];
+        match from_page_json::<String>(quoted).map(|text| show(&text)) {
+            Ok(None) => out.push_str(quoted),
+            Ok(Some(shown)) => out.push_str(&serde_json::Value::from(shown).to_string()),
+            Err(_) => out.push_str(&format!("\"{MARK}\"")),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `text`, which was cut off or is put together from texts that were, without
+/// the start of a value where one of them can end. `None` when it has none.
+fn hide_starts(text: &str, passwords: &[String]) -> Option<String> {
+    let mut hidden = Vec::new();
+    for password in passwords {
+        // As the page's script writes white space.
+        let password = password.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some((last, char)) = password.char_indices().nth(MIN - 1) else {
+            continue;
+        };
+        for at in occurrences(text, &password[..last + char.len_utf8()]) {
+            let pairs = text[at..].chars().zip(password.chars());
+            let same = pairs.take_while(|(t, p)| t == p);
+            let end = at + same.map(|(t, _)| t.len_utf8()).sum::<usize>();
+            // `\u{FFFD}`: cut inside a character.
+            let ends = |c: char| c.is_whitespace() || c == '\u{FFFD}';
+            if text[end..].chars().next().is_none_or(ends) {
+                hidden.push(at..end);
+            }
+        }
+    }
+    (!hidden.is_empty()).then(|| marked(text, hidden))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn projected(text: &str, cut: &[usize], fields: &[&str]) -> Projected {
+        Projected {
+            url: "https://hunter22.a.test/Hunter22/Hunter?q=Hunter22".into(),
+            text: text.into(),
+            revision: 1,
+            cut: cut.to_vec(),
+            fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_shows_no_password_in_names_values_and_its_address() {
+        let page = "- document \"Hi\"\n  - button \"Copy \\\"Hunter22\\\"\" [ref=e1]: \"ab\"\n  \
+                    - text \"Hunter\"\n  - text \"ab c\"\n";
+        let shown = projected(page, &[], &[]).without(vec!["Hunter22".into(), "ab".into()]);
+        assert_eq!(
+            shown.text,
+            "- document \"Hi\"\n  - button \"Copy \\\"[secret]\\\"\" [ref=e1]: \"[secret]\"\n  \
+             - text \"Hunter\"\n  - text \"ab c\"\n"
+        );
+        assert_eq!(
+            shown.shown_url(),
+            "https://[secret].a.test/[secret]/Hunter?q=[secret]"
+        );
+        // One that a field holds now is hidden in any text.
+        let shown = projected(page, &[], &["ab"]).without(vec![]);
+        assert!(shown.text.contains("\"[secret] c\""), "{}", shown.text);
+        let shown = projected(page, &[], &[]).without(vec![]);
+        assert_eq!(shown.text, page);
+    }
+
+    #[test]
+    fn a_text_cut_off_inside_a_password_does_not_show_its_start() {
+        let page =
+            "- text \"Your Hunte\"\n- text \"Your Hunte\"\n- link \"Hunt Hunter22 at Hun\"\n";
+        let shown = projected(page, &[1, 2], &[]).without(vec!["Hunter22".into()]);
+        assert_eq!(
+            shown.text,
+            "- text \"Your Hunte\"\n- text \"Your [secret]\"\n- link \"[secret] [secret] at Hun\"\n"
+        );
+    }
+
+    #[test]
+    fn what_a_snapshot_hides_has_a_token_that_changes_with_it() {
+        let token = |passwords: &[&str], fields: &[&str]| {
+            let passwords = passwords.iter().map(|p| (*p).to_owned()).collect();
+            let shown = projected("", &[], fields).without(passwords);
+            shown.held.unwrap().token
+        };
+        assert_eq!(token(&["b", "a"], &[]), token(&["a"], &["b", "a"]));
+        assert_ne!(token(&["a"], &[]), token(&["a", "b"], &[]));
+        assert_ne!(token(&[], &[]), token(&["a"], &[]));
+    }
+
+    #[test]
+    fn a_description_hides_a_password_and_one_cut_off_whole() {
+        let long = format!("{} Hunter", "x".repeat(57));
+        let described = Described {
+            label: Some("Copy Hunter22".into()),
+            text: Some(long),
+            test_id: Some("Hunter".into()),
+        };
+        let shown = hide_described(described, &["Hunter22".into()]);
+        assert_eq!(shown.label.as_deref(), Some("Copy [secret]"));
+        assert_eq!(shown.text.as_deref(), Some("[secret]"));
+        assert_eq!(shown.test_id.as_deref(), Some("Hunter"));
+    }
 
     #[test]
     fn a_password_is_hidden_however_the_page_wrote_it() {

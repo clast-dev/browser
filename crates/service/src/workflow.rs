@@ -440,8 +440,11 @@ impl<C: Context> Runner<'_, C> {
                 let passwords = passwords.map_err(crate::fail)?;
                 let known = self.known.as_ref();
                 let known = known.and_then(|r| r.over([&hidden[..]]));
-                let (frame, own) = crate::scope::own_text(&snap.text);
-                let mut url = frame.map_or(snap.url, str::to_owned);
+                let (frame, mut own) = crate::scope::own_text(&snap.text);
+                if known.is_some() && snap.held.is_some() {
+                    own = crate::scope::hide_marked(&own);
+                }
+                let mut url = frame.unwrap_or(snap.shown_url()).to_owned();
                 secrets::hide_address(&passwords, known.as_deref(), &mut url);
                 let text: Vec<String> = quoted(&own).collect();
                 let mut text = text.join("\n");

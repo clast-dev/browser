@@ -5,7 +5,17 @@
 (function (operation, argument) {
 	const maxNewRefs = 512;
 	const maxRefs = 2048;
-	const normalize = (value) => (value ?? '').slice(0, 256).replace(/\s+/g, ' ').trim();
+	// Whether a text read since this was last reset is only the start of one:
+	// it can end inside a password, which the app then looks for.
+	let cut = false;
+	const clip = (value) => {
+		cut ||= value.length > 256;
+		return value.slice(0, 256);
+	};
+	const normalize = (value) =>
+		clip(value ?? '')
+			.replace(/\s+/g, ' ')
+			.trim();
 	const state = (globalThis.__clastPage ??= {
 		ids: new WeakMap(),
 		nodes: new Map()
@@ -808,6 +818,7 @@
 			}
 		};
 		visit(root);
+		cut ||= value.length >= 256;
 		return normalize(value);
 	}
 
@@ -857,6 +868,7 @@
 	let truncated = false;
 	let remaining = 64 * 1024;
 	const lines = [];
+	const cutLines = [];
 	// The live form value, which the DOM's attributes do not reflect.
 	function valueOf(node) {
 		markPassword(node);
@@ -866,21 +878,39 @@
 		if (node instanceof HTMLSelectElement) {
 			return normalize([...node.selectedOptions].map((option) => option.label).join(', '));
 		}
-		if (node instanceof HTMLTextAreaElement) return node.value.slice(0, 256);
+		if (node instanceof HTMLTextAreaElement) return clip(node.value);
 		if (
 			node instanceof HTMLInputElement &&
 			!/^(button|checkbox|file|hidden|image|password|radio|reset|submit)$/.test(node.type)
 		) {
-			return node.value.slice(0, 256);
+			return clip(node.value);
 		}
 		return '';
+	}
+
+	// What the page's password fields hold now, for the app to hide elsewhere.
+	function heldNow() {
+		const held = new Set();
+		const roots = [document];
+		for (const root of roots) {
+			const walk = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+			while (walk.nextNode()) {
+				const node = walk.currentNode;
+				if (node.shadowRoot instanceof ShadowRoot) roots.push(node.shadowRoot);
+				markPassword(node);
+				if (state.passwords?.has(node) && node.value) held.add(node.value.slice(0, 65536));
+			}
+		}
+		return [...held].slice(0, 256);
 	}
 
 	function line(depth, role, name, suffix = '') {
 		const value = `${'  '.repeat(depth)}- ${role}${name ? ` ${JSON.stringify(name)}` : ''}${suffix}\n`;
 		remaining -= value.length;
-		if (remaining >= 0) lines.push(value);
-		else truncated = true;
+		if (remaining >= 0) {
+			if (cut) cutLines.push(lines.length);
+			lines.push(value);
+		} else truncated = true;
 	}
 
 	// A closed <details> renders only its summary; the rest keeps its own
@@ -911,6 +941,7 @@
 			return;
 		}
 		if (node.nodeType === Node.TEXT_NODE) {
+			cut = node.length > 256;
 			const name = normalize(node.substringData(0, 256));
 			if (visible && name && name !== parentName) line(depth, 'text', name);
 			return;
@@ -930,6 +961,7 @@
 		const draggable = shown && node.getAttribute('draggable')?.toLowerCase() === 'true';
 		// A plain one is a group, as in Chromium's accessibility tree.
 		const role = (shown && roleOf(node)) || (draggable ? 'group' : '');
+		cut = false;
 		// Named by its text if by nothing else, to tell one card from the next.
 		const name = role ? nameOf(node, role) || (draggable ? textOf(node) : '') : '';
 		if (role) {
@@ -968,6 +1000,7 @@
 
 	pruneRefs();
 	if (rootRef === null) {
+		cut = false;
 		line(0, 'document', normalize(document.title));
 		if (document.body) walk(document.body, 1, '', 0, true);
 	} else {
@@ -1004,5 +1037,11 @@
 		return false;
 	}
 	if (truncated) lines.push('  - note "Snapshot truncated"\n');
-	return JSON.stringify({ url: location.href, text: lines.join(''), issued });
+	return JSON.stringify({
+		url: location.href,
+		text: lines.join(''),
+		issued,
+		cut: cutLines,
+		held: showRevealedPasswords ? [] : heldNow()
+	});
 });

@@ -3,7 +3,7 @@
 //! is the engines' common format: one `- role "name" [attrs]: "value"` line
 //! per element, indented two spaces per level, names and values JSON-quoted.
 
-use clast_browser_protocol::SnapshotScope;
+use clast_browser_protocol::{SECRET_MARK, SnapshotScope};
 
 pub(crate) struct Scoped {
     pub(crate) text: String,
@@ -220,6 +220,29 @@ pub(crate) fn own_text(text: &str) -> (Option<&str>, String) {
     (origin, own)
 }
 
+/// A snapshot in which an app hid passwords it does not tell, with each name or
+/// value that has a mark hidden whole: next to the mark can be the rest of a
+/// secret that the service has to hide, which it would not know there.
+pub(crate) fn hide_marked(snapshot: &str) -> String {
+    let mut shown = String::with_capacity(snapshot.len());
+    let mut rest = snapshot;
+    while let Some(start) = rest.find('"') {
+        let end = rest.len() - after_quote(&rest[start + 1..]).len();
+        shown.push_str(&rest[..start]);
+        match &rest[start..end] {
+            quoted if quoted.contains(SECRET_MARK) => {
+                shown.push('"');
+                shown.push_str(SECRET_MARK);
+                shown.push('"');
+            }
+            quoted => shown.push_str(quoted),
+        }
+        rest = &rest[end..];
+    }
+    shown.push_str(rest);
+    shown
+}
+
 /// The role and name of every line that has a name, with or without a ref.
 pub(crate) fn named(text: &str) -> impl Iterator<Item = (&str, String)> {
     text.lines().filter_map(|raw| {
@@ -368,6 +391,16 @@ mod tests {
         assert_eq!(
             own_text(part),
             (Some("https://[secret].test"), part.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_text_next_to_a_mark_is_hidden_with_it() {
+        let page = "- document \"Shop\"\n  - button \"Key [secret]-9 \\\" x\" [ref=e1]: \"[secret]\"\n  \
+                    - text \"Free\"\n";
+        assert_eq!(
+            hide_marked(page),
+            "- document \"Shop\"\n  - button \"[secret]\" [ref=e1]: \"[secret]\"\n  - text \"Free\"\n"
         );
     }
 

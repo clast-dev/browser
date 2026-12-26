@@ -15,7 +15,8 @@ use objc2_web_kit::{
 use serde::Deserialize;
 use tokio::sync::{broadcast, oneshot};
 
-use crate::{markers::Markers, page};
+use crate::passwords::PasswordHandler;
+use crate::{kept, markers::Markers, page};
 
 const BINDING: &str = "clastPick";
 const MARKERS_BINDING: &str = "clastMarkers";
@@ -33,6 +34,7 @@ pub(super) struct PickerState {
     active: Cell<Option<Active>>,
     picked: RefCell<PickedRefs>,
     markers: Markers,
+    passwords: Retained<PasswordHandler>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +99,7 @@ impl Picker {
         config: &WKWebViewConfiguration,
         tab: TabId,
         events: broadcast::WeakSender<TabEvent>,
+        passwords: Retained<PasswordHandler>,
     ) -> Retained<Self> {
         let mtm = config.mtm();
         let this = Self::alloc(mtm).set_ivars(PickerState {
@@ -105,6 +108,7 @@ impl Picker {
             active: Cell::new(None),
             picked: RefCell::default(),
             markers: Markers::default(),
+            passwords,
         });
         let bridge = BRIDGE.trim_end().trim_end_matches(';');
         let project = page::DOM.trim_end().trim_end_matches(';');
@@ -287,7 +291,12 @@ impl Picker {
                     page::remember(view, reference..reference + 1);
                 }
                 let r#ref = format!("e{reference}");
-                let anchor = report.anchor.filter(|a| a.len() <= MAX_ANCHOR);
+                let anchor = report.anchor.filter(|a| a.len() <= MAX_ANCHOR).map(|dom| {
+                    let held = self.ivars().passwords.held().values();
+                    // SAFETY: the view belongs to this main-thread callback.
+                    let url = unsafe { view.URL() }.and_then(|url| url.absoluteString());
+                    kept::anchor(&held, &url.map_or_else(String::new, |u| u.to_string()), dom)
+                });
                 self.ivars().picked.borrow_mut().record(
                     active.revision,
                     r#ref.clone(),

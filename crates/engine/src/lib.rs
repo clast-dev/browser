@@ -818,6 +818,26 @@ pub struct PageSnapshot {
     pub url: String,
     pub text: String,
     pub revision: u64,
+    /// From an engine whose app keeps the passwords it hid. `None` when
+    /// [`Context::typed_passwords`] and [`Context::snapshot_and_hidden`] tell
+    /// them, or nothing was to be hidden.
+    pub held: Option<HeldByApp>,
+}
+
+impl PageSnapshot {
+    /// The page's address without the passwords that its app keeps.
+    pub fn shown_url(&self) -> &str {
+        self.held.as_ref().map_or(&self.url, |held| &held.url)
+    }
+}
+
+/// What an app says of the passwords it hid in a [`PageSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldByApp {
+    /// Stands for them ([`passwords::token`]).
+    pub token: String,
+    /// The page's address without them.
+    pub url: String,
 }
 
 /// The PNG and the page revision captured in it.

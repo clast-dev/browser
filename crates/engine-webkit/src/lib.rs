@@ -11,6 +11,7 @@ mod dialog;
 mod drag;
 mod full_page;
 pub mod inspector;
+mod kept;
 mod keys;
 mod lifecycle;
 mod markers;
@@ -29,8 +30,8 @@ mod upload;
 use base64::Engine as _;
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context, Described, Dialog, Engine,
-    EngineError, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
+    AnchorMatch, Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context, Described, Dialog,
+    Engine, EngineError, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
     LoginField, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, Recorded,
     RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, StartCheck, TabEvent, TabId,
     TabInfo, Traffic, TrafficPoint, UploadFile, Viewport,
@@ -364,6 +365,22 @@ impl WebKitContext {
 
     fn shown(&self, tab: &TabId) -> Option<dialog::Shown> {
         self.dialogs.lock().unwrap().get(tab).cloned()
+    }
+
+    /// The page's snapshot, or that of the element `root`, before what to
+    /// hide in it is.
+    async fn projected(
+        &self,
+        tab: &TabId,
+        root: Option<&str>,
+        show_revealed: bool,
+    ) -> Result<passwords::Projected> {
+        let root = root.map(str::to_owned);
+        self.on_page(tab, "snapshot", move |view, delegate, reply| {
+            let url = delegate.metadata(view).info.url;
+            page::snapshot(view, delegate.clone(), url, root, show_revealed, reply);
+        })
+        .await
     }
 
     /// [`lifecycle::on_page`], ending as soon as the page opens a dialog:
@@ -802,20 +819,13 @@ impl Context for WebKitContext {
     }
 
     async fn snapshot(&self, tab: &TabId) -> Result<PageSnapshot> {
-        self.on_page(tab, "snapshot", |view, delegate, reply| {
-            let url = delegate.metadata(view).info.url;
-            page::snapshot(view, delegate.clone(), url, None, false, reply);
-        })
-        .await
+        let snapshot = self.projected(tab, None, false).await?;
+        Ok(snapshot.without(lifecycle::passwords(self.id, tab).await?))
     }
 
     async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
-        let r = r.to_owned();
-        self.on_page(tab, "snapshot", move |view, delegate, reply| {
-            let url = delegate.metadata(view).info.url;
-            page::snapshot(view, delegate.clone(), url, Some(r), false, reply);
-        })
-        .await
+        let snapshot = self.projected(tab, Some(r), false).await?;
+        Ok(snapshot.without(lifecycle::passwords(self.id, tab).await?))
     }
 
     async fn snapshot_with_revealed_passwords(
@@ -823,12 +833,13 @@ impl Context for WebKitContext {
         tab: &TabId,
         root: Option<&str>,
     ) -> Result<PageSnapshot> {
-        let root = root.map(str::to_owned);
-        self.on_page(tab, "snapshot", move |view, delegate, reply| {
-            let url = delegate.metadata(view).info.url;
-            page::snapshot(view, delegate.clone(), url, root, true, reply);
+        let shown = self.projected(tab, root, true).await?;
+        Ok(PageSnapshot {
+            url: shown.url,
+            text: shown.text,
+            revision: shown.revision,
+            held: None,
         })
-        .await
     }
 
     async fn screenshot(&self, tab: &TabId, area: &Area) -> Result<Screenshot> {
@@ -1353,9 +1364,14 @@ impl Context for WebKitContext {
 
     async fn find_anchor(&self, tab: &TabId, anchor: &str) -> Result<Option<String>> {
         let anchor = anchor.to_owned();
-        self.on_page(tab, "find anchor", move |view, delegate, reply| {
-            page::find_anchor(view, delegate.clone(), &anchor, reply);
-        })
+        self.on_page(
+            tab,
+            "find anchor",
+            move |view, delegate, reply| match kept::whole(&anchor, None) {
+                Some(anchor) => page::find_anchor(view, delegate.clone(), &anchor, reply),
+                None => drop(reply.send(Ok(None))),
+            },
+        )
         .await
     }
 
@@ -1366,7 +1382,11 @@ impl Context for WebKitContext {
     ) -> Result<clast_browser_engine::AnchorMatch> {
         let anchor = anchor.to_owned();
         self.on_page(tab, "look up anchor", move |view, delegate, reply| {
-            page::lookup_anchor(view, delegate.clone(), &anchor, reply);
+            let url = delegate.metadata(view).info.url;
+            match kept::whole(&anchor, Some(&url)) {
+                Some(anchor) => page::lookup_anchor(view, delegate.clone(), &anchor, reply),
+                None => drop(reply.send(Ok(AnchorMatch::Missing))),
+            }
         })
         .await
     }
@@ -1494,10 +1514,13 @@ impl Context for WebKitContext {
         let r = r.to_owned();
         // Guarded like any page call: a dialog that opens meanwhile ends it
         // rather than leaving it, and the tab's queue, waiting on the answer.
-        self.on_page(tab, "describe", move |view, delegate, reply| {
-            page::describe(view, delegate.clone(), r, reply);
-        })
-        .await
+        let described = self
+            .on_page(tab, "describe", move |view, delegate, reply| {
+                page::describe(view, delegate.clone(), r, reply);
+            })
+            .await?;
+        let passwords = lifecycle::passwords(self.id, tab).await?;
+        Ok(passwords::hide_described(described, &passwords))
     }
 
     async fn inspect(

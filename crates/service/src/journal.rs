@@ -571,11 +571,17 @@ impl Session {
         hidden: &[String],
         scoped: bool,
     ) -> HiddenIn {
+        // Of what the engine hid only its app knows: a name with a mark can have
+        // the rest of a secret.
+        let marked = |name: &String| snap.held.is_some() && name.contains(SECRET_MARK);
         let found: Vec<_> = scope::refs(&snap.text)
             .map(|found| {
                 let target = JournalTarget {
                     role: Some(found.role.to_owned()),
-                    name: found.name,
+                    name: found.name.map(|name| match marked(&name) {
+                        true => SECRET_MARK.to_owned(),
+                        false => name,
+                    }),
                     frame: found.frame.map(str::to_owned),
                     ..JournalTarget::default()
                 };
@@ -607,7 +613,7 @@ impl Session {
             }
             if scoped && last.revision == snap.revision {
                 last.refs.extend(refs);
-                last.url.clone_from(&snap.url);
+                snap.shown_url().clone_into(&mut last.url);
                 last.hidden.clone_from(&hidden);
                 last.hidden_bytes = hidden_bytes;
                 return hidden;
@@ -617,7 +623,7 @@ impl Session {
             tab.to_owned(),
             Snapshot {
                 revision: snap.revision,
-                url: snap.url.clone(),
+                url: snap.shown_url().to_owned(),
                 refs,
                 hidden: hidden.clone(),
                 hidden_bytes,
@@ -1889,6 +1895,7 @@ mod tests {
             session.snapshot(
                 "t1",
                 &PageSnapshot {
+                    held: None,
                     revision,
                     url: format!("https://fixture.test/{revision}"),
                     text: format!("- button [ref={reference}]\n"),
@@ -1923,6 +1930,7 @@ mod tests {
         session.remember_secrets([SecretValue("my-ab-data-key".into())].iter());
         let read = |reference: &str, name, field: &str| {
             let snap = PageSnapshot {
+                held: None,
                 revision: 1,
                 url: "https://shop.test".into(),
                 text: format!("- button \"{name}\" [ref={reference}]\n"),
@@ -1968,6 +1976,7 @@ mod tests {
         };
         let read = |held: &[String], revision, scoped| {
             let snap = PageSnapshot {
+                held: None,
                 revision,
                 url: "https://shop.test".into(),
                 text: "- button \"Go\" [ref=e1]\n".into(),
@@ -2233,6 +2242,7 @@ mod tests {
         session.snapshot(
             "t1",
             &PageSnapshot {
+                held: None,
                 revision: 1,
                 url: "https://shop.test".into(),
                 text: "- document \"Shop\"\n  \

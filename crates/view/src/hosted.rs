@@ -21,7 +21,7 @@ use clast_browser_engine_webkit::{
     copy_cookies, delete_cookies,
 };
 use clast_browser_sdk::host::{
-    HostCall, HostCalls, HostElementShot, HostEvent, HostOp, HostResult, HostSender,
+    HostCall, HostCalls, HostElementShot, HostEvent, HostHeld, HostOp, HostResult, HostSender,
     HostTrafficPoint, LoginField, MarkerTarget, MouseEvent, SiteCookieKey, ViewState,
 };
 use clast_browser_sdk::settings::{File, Key};
@@ -1153,6 +1153,10 @@ impl HostedViews {
                 };
                 captured = Some(snapshot.revision);
                 HostResult::Snapshot {
+                    held: snapshot.held.map(|held| HostHeld {
+                        token: held.token,
+                        url: held.url,
+                    }),
                     url: snapshot.url,
                     content: snapshot.text,
                 }

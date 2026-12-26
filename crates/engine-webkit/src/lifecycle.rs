@@ -310,10 +310,11 @@ impl Tab {
             crate::keys::install(&config);
             crate::pointer::install(&config);
             let missing = crate::unthrottle::configure(&config);
-            let picker = Picker::install(&config, id.clone(), context.events.downgrade());
+            let passwords = PasswordHandler::install(&config);
+            let events = context.events.downgrade();
+            let picker = Picker::install(&config, id.clone(), events, passwords.clone());
             SignInHandler::install(&config, id.clone(), context.logins.downgrade());
             let console = ConsoleHandler::install(&config);
-            let passwords = PasswordHandler::install(&config);
             let metadata = Metadata::new(id.clone(), opener, context.metadata.downgrade());
             let delegate = NavigationDelegate::new(mtm, picker, metadata);
             let this = PageView::alloc(mtm).set_ivars(Cell::new(None));
@@ -586,6 +587,14 @@ pub(super) async fn network_record<T: Send + 'static>(
             .and_then(|network| read(network, tab.delegate.revision()))
             .map(|record| (record, tab.passwords.held()));
         let _ = reply.send(result);
+    })
+    .await
+}
+
+/// What the tab's password fields held so far.
+pub(super) async fn passwords(id: u64, tab: &TabId) -> Result<Vec<String>> {
+    with_native(id, tab, "read what to hide", |tab, reply| {
+        let _ = reply.send(Ok(tab.passwords.held().values()));
     })
     .await
 }

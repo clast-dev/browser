@@ -11,14 +11,15 @@ use std::time::Duration;
 use clast_browser_engine::{AnchorMatch, Context, EngineError, TabEventKind, TabId};
 use clast_browser_engine_fake::{FAKE_TITLE, FakeContext, FakeEngine};
 use clast_browser_sdk::host::{
-    Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostOp, HostResponseBody,
+    Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostHeld, HostOp, HostResponseBody,
     HostResult, HostSender, HostTrafficPoint, ViewState,
 };
 use clast_browser_sdk::{
-    AnchorLookup, Area, BrowserMode, Client, CloseReason, Condition, DialogKind, DriveInput,
-    Endpoint, Error, ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline,
+    AnchorLookup, Area, BrowserMode, Client, CloseReason, Compared, Condition, DialogKind,
+    DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline,
     NetworkFilter, NoteImage, NoteStatus, Notice, OverlayItem, ProfileHost, ScriptsQuery,
-    SnapshotScope, Step, Subscription, Tab, Target, Watch, WorkspaceEngine, WorkspaceOptions,
+    SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Watch, WholeReason,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -366,6 +367,7 @@ async fn a_load_waiting_for_a_hosts_turn_does_not_outlive_a_takeover() {
     };
     let snapshot = || {
         Ok(HostResult::Snapshot {
+            held: None,
             url: "http://a/".into(),
             content: "- document".into(),
         })
@@ -672,6 +674,7 @@ async fn run(
             None => ctx.snapshot(&tab).await,
         }
         .map(|s| HostResult::Snapshot {
+            held: None,
             content: if hidden || removed {
                 "- document".into()
             } else {
@@ -1913,6 +1916,7 @@ async fn opt_in_revealed_password_snapshots_stay_out_of_the_journal() {
                         assert_eq!(show_revealed_passwords, opt_in.then_some(true));
                         let value = if opt_in { SECRET } else { "[secret]" };
                         HostResult::Snapshot {
+                            held: None,
                             url: "https://fixture.test/".into(),
                             content: format!("- button \"Code {value}\" [ref=e1]\n"),
                         }
@@ -1948,6 +1952,91 @@ async fn opt_in_revealed_password_snapshots_stay_out_of_the_journal() {
     }
 }
 
+/// #649: the Mac app hides passwords itself and tells only that they changed
+/// and how the page's address may be shown.
+#[tokio::test]
+async fn what_an_app_hid_stays_hidden_in_every_use_of_its_snapshots() {
+    let env = start().await;
+    let mut owner = env.client(&env.owner).await;
+    let options = WorkspaceOptions::new(WorkspaceEngine::Hosted);
+    let grant = owner.create_workspace_on(options).await.unwrap();
+    let caps = ["open", "snapshot", "snapshot_root", "input"];
+    let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "webkit", &caps)
+        .await
+        .unwrap();
+    let changed = Arc::new(AtomicBool::new(false));
+    let held_more = changed.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            let result = match call.call {
+                HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    held: Some(HostHeld {
+                        token: held_more.load(Ordering::SeqCst).to_string(),
+                        url: "https://fixture.test/[secret]".into(),
+                    }),
+                    url: "https://fixture.test/Hunter22".into(),
+                    content: "- button \"Key [secret]-9999\" [ref=e1]\n- text \"Free\"\n".into(),
+                },
+                _ => HostResult::Done,
+            };
+            sender.reply(call.id, 1, Ok(result)).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&grant.token).await;
+    let tab = agent.open_tab(Some("https://fixture.test/")).await.unwrap();
+    let mut since = async |baseline: &str| {
+        let scope = SnapshotScope {
+            since: Some(baseline.into()),
+            ..SnapshotScope::default()
+        };
+        agent.snapshot_scoped(&tab, scope).await.unwrap()
+    };
+    let first = since("start").await;
+    assert_eq!(first.url, "https://fixture.test/[secret]");
+    let same = since(first.baseline.as_deref().unwrap()).await;
+    assert_eq!(same.content.text, "");
+    changed.store(true, Ordering::SeqCst);
+    let whole = since(same.baseline.as_deref().unwrap()).await;
+    assert_eq!(
+        whole.compared,
+        Some(Compared::Whole {
+            reason: WholeReason::Password
+        })
+    );
+
+    // The service does not know that a part of the workflow's secret is the
+    // password, so what is next to the mark goes too.
+    let target = Target::Ref(ref_of(&whole.content.text));
+    let steps = [Step::Extract {
+        target: target.clone(),
+    }];
+    let secret = [("key".to_owned(), SecretValue("Hunter22-9999".into()))];
+    let report = agent
+        .automation()
+        .workflow_with_secrets(&tab, steps, secret.into())
+        .await
+        .unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    assert!(!format!("{report:?}").contains("9999"), "{report:?}");
+    assert!(!format!("{report:?}").contains("Hunter"), "{report:?}");
+
+    agent
+        .click(&tab, &ref_of(&whole.content.text))
+        .await
+        .unwrap();
+    env.service.flush_journal().await;
+    let journal = owner.automation();
+    let (events, _) = journal.journal_show(&grant.workspace, None).await.unwrap();
+    let click = events.iter().find(|event| event.op == "click").unwrap();
+    let target = click.target.as_ref().unwrap();
+    assert_eq!(target.name.as_deref(), Some("[secret]"));
+    let shown = format!("{events:?}");
+    assert!(
+        !shown.contains("Hunter") && !shown.contains("9999"),
+        "{shown}"
+    );
+}
+
 /// #731: a host does not tell what its password fields held, so the journal
 /// has only the two snapshots to go by.
 #[tokio::test]
@@ -1976,6 +2065,7 @@ async fn a_text_check_of_a_revealed_password_stays_out_of_the_journal() {
                         Err(error(ErrorCode::Engine, "the snapshot failed"))
                     } else {
                         Ok(HostResult::Snapshot {
+                            held: None,
                             url: "https://fixture.test/".into(),
                             content: format!("- button \"Code {value}\" [ref=e1]\n"),
                         })
@@ -2027,6 +2117,7 @@ async fn a_hosted_screenshot_the_host_cannot_take_stays_unsupported() {
         while let Ok(Some(call)) = calls.next_call().await {
             let result = match &call.call {
                 HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    held: None,
                     url: "http://fixture.test/".into(),
                     content: "- document\n  - region \"Big\" [ref=e1]\n".into(),
                 }),
@@ -2186,6 +2277,7 @@ async fn a_drag_whose_host_quits_after_the_press_is_unknown() {
             seen.lock().unwrap().push(call.call.clone());
             let result = match &call.call {
                 HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    held: None,
                     url: "http://fixture.test/a".into(),
                     content: "- slider \"Volume\" [ref=e1]".into(),
                 },
@@ -2320,6 +2412,7 @@ async fn select_option_and_paste_reach_only_a_host_that_declares_them() {
                 .push((call.revision, call.call.clone()));
             let result = match &call.call {
                 HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    held: None,
                     url: "http://fixture.test/a".into(),
                     content: "- combobox \"Size\" [ref=e1]".into(),
                 },
@@ -2396,6 +2489,7 @@ async fn uploading_host(env: &Env, token: &str) -> (Arc<Mutex<Vec<HostOp>>>, Arc
             seen.lock().unwrap().push(call.call.clone());
             let result = match &call.call {
                 HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    held: None,
                     url: "http://fixture.test/a".into(),
                     content: "- button \"Doc\" [ref=e1]".into(),
                 },
@@ -2556,6 +2650,7 @@ async fn dialogs_reach_only_a_host_that_declares_them() {
                     message: "a confirm dialog is open".into(),
                 }),
                 HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    held: None,
                     url: "http://fixture.test/a".into(),
                     content: "- button \"Ask\" [ref=e1]".into(),
                 }),
@@ -2688,6 +2783,7 @@ async fn an_up_that_opens_a_dialog_ends_the_hold() {
                         })
                     }
                     HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                        held: None,
                         url: "http://fixture.test/a".into(),
                         content: "- button \"Box\" [ref=e1]".into(),
                     }),
@@ -2755,6 +2851,7 @@ async fn a_dialog_does_not_outlive_its_host() {
                     log.lock().unwrap().push(call.call.clone());
                     let result = match &call.call {
                         HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                            held: None,
                             url: "http://fixture.test/a".into(),
                             content: "- button \"Ask\" [ref=e1]".into(),
                         }),
@@ -2961,6 +3058,7 @@ async fn a_dialog_closed_right_after_the_answer_still_means_the_call_ran() {
                     .unwrap();
             } else if let HostOp::Snapshot { .. } = &call.call {
                 let snapshot = HostResult::Snapshot {
+                    held: None,
                     url: "http://fixture.test/a".into(),
                     content: "- button \"Ask\" [ref=e1]".into(),
                 };
@@ -3020,6 +3118,7 @@ async fn a_call_the_host_refused_for_a_newer_dialog_did_not_run() {
                     continue;
                 }
                 HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    held: None,
                     url: "http://fixture.test/a".into(),
                     content: "- button \"Count\" [ref=e1]".into(),
                 },
@@ -3077,6 +3176,7 @@ async fn a_dialog_opened_right_after_no_dialog_still_gates_the_tab() {
             match &call.call {
                 HostOp::Snapshot { .. } => {
                     let snapshot = HostResult::Snapshot {
+                        held: None,
                         url: "http://fixture.test/a".into(),
                         content: "- button \"Ask\" [ref=e1]".into(),
                     };
@@ -3208,6 +3308,7 @@ async fn selector_steps_reach_a_host_that_declares_locate() {
                     })
                 }
                 HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    held: None,
                     url: "http://fixture.test/a".into(),
                     content: "- paragraph: Saved".into(),
                 }),
@@ -3303,6 +3404,7 @@ async fn fill_on_a_moving_page(
             seen.lock().unwrap().push(call.call.clone());
             let result = match &call.call {
                 HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    held: None,
                     url: "http://fixture.test/a".into(),
                     content: "- textbox \"Name\" [ref=e1]".into(),
                 }),
@@ -3408,6 +3510,7 @@ async fn press_and_fill_reach_a_host_that_declares_them() {
                 .push((call.revision, call.call.clone()));
             let result = match &call.call {
                 HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    held: None,
                     url: "http://fixture.test/a".into(),
                     content: "- textbox \"Name\" [ref=e1]".into(),
                 },
@@ -4639,6 +4742,7 @@ async fn login_window(env: &Env, caps: &[&str]) -> LoginWindow {
                 .push((call.revision, call.call.clone()));
             let result = match &call.call {
                 HostOp::Snapshot { .. } => HostResult::Snapshot {
+                    held: None,
                     url: "https://example.test/login".into(),
                     content: "- textbox \"Password\" [ref=e1]".into(),
                 },

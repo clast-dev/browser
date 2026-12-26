@@ -11,13 +11,14 @@ use block2::RcBlock;
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::{
     ALT, AnchorMatch, Area, CONTROL, CaptureGeometry, Described, EngineError, InspectOptions,
-    InspectTarget, Inspected, Located, LoginField, META, PageSnapshot, Result, SHIFT, SearchLink,
-    SelectedOption, describe_expression, inspect_expression, parse_inspected,
+    InspectTarget, Inspected, Located, LoginField, META, Result, SHIFT, SearchLink, SelectedOption,
+    describe_expression, inspect_expression, parse_inspected,
 };
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly, Message as _};
 
 use crate::navigation::NavigationDelegate;
+use crate::passwords::Projected;
 use crate::sign_in;
 use crate::{backstage, dialog, full_page};
 use objc2::runtime::AnyObject;
@@ -79,6 +80,10 @@ struct Projection {
     url: String,
     text: String,
     issued: u64,
+    #[serde(default)]
+    cut: Vec<usize>,
+    #[serde(default)]
+    held: Vec<String>,
     /// The root element is gone.
     #[serde(default)]
     stale: bool,
@@ -91,7 +96,7 @@ pub(crate) fn snapshot(
     url: String,
     root: Option<String>,
     show_revealed_passwords: bool,
-    reply: Sender<Result<PageSnapshot>>,
+    reply: Sender<Result<Projected>>,
 ) {
     let revision = delegate.revision();
     let root = match root.map(|r| (ref_number(&r), r)) {
@@ -131,10 +136,12 @@ pub(crate) fn snapshot(
             }
             let view = weak_view.load().ok_or_else(|| engine("web view closed"))?;
             remember(&view, first..first + projection.issued);
-            Ok(PageSnapshot {
+            Ok(Projected {
                 url,
                 text: projection.text,
                 revision,
+                cut: projection.cut,
+                fields: projection.held,
             })
         });
         let _ = reply.send(result);

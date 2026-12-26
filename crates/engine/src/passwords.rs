@@ -3,6 +3,9 @@
 //! world of every document and reports through [`BINDING`], which the page's
 //! own scripts cannot reach.
 
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+
 /// The isolated world [`WATCH`] runs in; the binding exists only there.
 pub const WORLD: &str = "clast-passwords";
 pub const BINDING: &str = "clastPassword";
@@ -14,7 +17,8 @@ const MAX_BYTES: usize = 1 << 20;
 /// Reports `[field, value, settled]`: each edit of a password field, and
 /// every password field's value when the page may be about to send it. A
 /// field that was a password field once counts after the page shows it as
-/// text. Registered first at the window, so no page listener stops it.
+/// text. Registered first at the window, so no page listener stops it. Fields
+/// in open shadow roots, which no selector reaches, take a walk of the page.
 pub const WATCH: &str = "(() => {
     const doc = crypto.getRandomValues(new Uint32Array(2)).join('-');
     const fields = new Map();
@@ -31,7 +35,16 @@ pub const WATCH: &str = "(() => {
         clastPassword(JSON.stringify([field.id, value, settled]));
     };
     const settle = () => {
-        for (const el of document.querySelectorAll('input[type=password i]')) note(el, true);
+        const roots = [document];
+        for (const root of roots) {
+            for (const el of root.querySelectorAll('input[type=password i]')) note(el, true);
+            const walk = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+            while (walk.nextNode()) {
+                const inner = walk.currentNode.shadowRoot;
+                // A form's control can have the name.
+                if (inner && inner instanceof ShadowRoot) roots.push(inner);
+            }
+        }
         for (const el of [...fields.keys()]) {
             note(el, true);
             if (!el.isConnected) fields.delete(el);
@@ -46,6 +59,14 @@ pub const WATCH: &str = "(() => {
     }
     addEventListener('keydown', (e) => { if (e.key === 'Enter') settle(); }, true);
 })()";
+
+/// Stands for `values`, in order, where they must not be told: another one
+/// says that they changed. Keyed, so that no value can be guessed from it, and
+/// the same only within this process.
+pub fn token(values: &[String]) -> String {
+    static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    format!("{:016x}", KEY.hash_one(values))
+}
 
 #[derive(Clone, Default)]
 pub struct Passwords(Vec<Held>);

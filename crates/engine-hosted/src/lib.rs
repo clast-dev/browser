@@ -21,9 +21,9 @@ use clast_browser_engine::geometry::Frame;
 use clast_browser_engine::{
     AnchorMatch, Area, BodyContent, Bounds, BriefRequest, BriefTraffic, Capability, Chord,
     CloseReason, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog,
-    DialogKind, DriveInput, Driven, EVENT_BUFFER, ElementShot, Engine, EngineError, HeldKey,
-    InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding, LoginField,
-    NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
+    DialogKind, DriveInput, Driven, EVENT_BUFFER, ElementShot, Engine, EngineError, HeldByApp,
+    HeldKey, InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding,
+    LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
     RequestDetails, RequestStep, ResponseBody, Result, Screenshot, SelectedOption, SentBody,
     StartCheck, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
     TabObserver, TabStats, Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
@@ -1338,7 +1338,11 @@ impl HostedContext {
             )
             .await?;
         match answer.result {
-            wire::HostResult::Snapshot { url, content } => Ok(PageSnapshot {
+            wire::HostResult::Snapshot { url, content, held } => Ok(PageSnapshot {
+                held: held.map(|held| HeldByApp {
+                    token: held.token,
+                    url: held.url,
+                }),
                 url,
                 text: scope_snapshot(&content, &ref_suffix(answer.epoch, answer.revision)),
                 revision: answer.revision,
@@ -3822,6 +3826,7 @@ mod tests {
                 "woken twice"
             );
             let content = wire::HostResult::Snapshot {
+                held: None,
                 url: url.clone(),
                 content: String::new(),
             };
@@ -4069,6 +4074,7 @@ mod tests {
         });
         let call = session.next_call().await.unwrap();
         let content = wire::HostResult::Snapshot {
+            held: None,
             url: "http://a/".into(),
             content: "- button \"B\" [ref=e1]\n".into(),
         };

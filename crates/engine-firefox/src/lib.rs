@@ -1304,6 +1304,7 @@ impl FirefoxContext {
             }
         }
         Ok(PageSnapshot {
+            held: None,
             url,
             text: projection.text,
             revision,

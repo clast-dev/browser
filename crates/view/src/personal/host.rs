@@ -829,6 +829,7 @@ impl Shared {
                 };
                 captured = Some(snapshot.revision);
                 HostResult::Snapshot {
+                    held: None,
                     url: snapshot.url,
                     content: snapshot.text,
                 }

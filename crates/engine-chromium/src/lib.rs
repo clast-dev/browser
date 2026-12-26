@@ -4682,6 +4682,7 @@ impl Shared {
             }
         };
         let snapshot = PageSnapshot {
+            held: None,
             url,
             text,
             revision,

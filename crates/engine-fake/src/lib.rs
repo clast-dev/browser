@@ -1074,6 +1074,7 @@ impl Context for FakeContext {
             FAKE_SNAPSHOT
         };
         self.with_page(tab, |page| PageSnapshot {
+            held: None,
             url: page.history[page.index].0.clone(),
             text: canned.replace("e1", &page.button_ref()),
             revision: page.revision,
@@ -1169,6 +1170,7 @@ impl Context for FakeContext {
     async fn snapshot_root(&self, tab: &TabId, r: &str) -> Result<PageSnapshot> {
         self.is_visible(tab, r).await?;
         self.with_page(tab, |page| PageSnapshot {
+            held: None,
             url: page.history[page.index].0.clone(),
             text: format!("- button \"Fake button\" [ref={r}]\n"),
             revision: page.revision,
