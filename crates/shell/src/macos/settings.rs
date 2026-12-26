@@ -23,15 +23,15 @@ use gpui_kit_assets::IconName;
 use super::login::{self, LoginItem};
 use super::sidebar_hint::{Place, hinted};
 use super::{Command, Shell, sidebar, theme};
+use crate::INTERFACE_SIZES;
 use crate::agents::{self, Action, Agent, Report, Status};
 use crate::login::AtLogin;
 use crate::settings::{self as model, CURSOR_GROUPS, Section};
 use crate::settings_search::{Entry, Target};
 use crate::ui::settings::{
-    CONTROL_WIDTH, Offer, Own, POLL, Restart, SettingsEvent, SettingsView, card, modified,
-    page_width, problem, setting_row, show, text_field,
+    CONTROL_WIDTH, Offer, Own, POLL, Restart, SIZE, SettingsEvent, SettingsView, card, modified,
+    page_width, problem, set_interface_size, setting_row, show, text_field,
 };
-use crate::{INTERFACE_SIZES, save_interface_size};
 
 mod agent_updates;
 mod import;
@@ -137,8 +137,6 @@ const TINT: &str = "colour.tint";
 const PRESETS: &str = "presets";
 /// The Start at login setting's id and error key.
 const LOGIN: &str = "start-at-login";
-/// The Interface size buttons' id.
-const SIZE: &str = "interface-size";
 
 /// The settings the Mac app has: all of them.
 const OFFER: Offer = Offer {
@@ -149,6 +147,7 @@ const OFFER: Offer = Offer {
         Section::Profile => model::profile_description(super::profile::available()),
         _ => section.description(),
     },
+    size_hint: Some(model::SIZE_HINT),
     restarts: true,
 };
 
@@ -552,14 +551,33 @@ impl Shell {
     }
 
     pub(super) fn set_interface_size(&mut self, percent: u32, cx: &mut Context<Self>) {
-        theme::set_interface_size(percent, cx);
         let Some(dir) = &self.preferences else {
+            theme::set_interface_size(percent, cx);
             return;
         };
-        if let Err(error) = save_interface_size(dir, percent) {
-            self.error = Some(format!("Could not save the interface size: {error}"));
+        let result = set_interface_size(dir, percent, cx);
+        // The row says why when it shows; the window does otherwise.
+        let shows_row = self.settings.as_ref().is_some_and(|ui| {
+            ui.view.update(cx, |view, cx| {
+                let shows = view.section() == Section::Appearance && !view.searching(cx);
+                if shows || result.is_ok() {
+                    view.show_result(SIZE, result.clone());
+                }
+                shows
+            })
+        });
+        if let Err(error) = result
+            && !shows_row
+        {
+            self.error = Some(error);
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn interface_size_error(&self, cx: &gpui::App) -> Option<String> {
+        let view = self.settings.as_ref()?.view.read(cx);
+        view.error(SIZE).cloned()
     }
 
     /// The next offered size above (`larger`) or below the current one.
@@ -713,7 +731,6 @@ impl Shell {
             ..Own::default()
         };
         match ui.view.read(cx).section() {
-            Section::Appearance => above(card().child(Self::size_row(ui, cx)).into_any_element()),
             Section::Import => above(self.cookie_import_controls(ui, cx)),
             Section::Updates => above(self.updates_controls(cx)),
             Section::Passwords => above(self.passwords_controls(ui, cx)),
@@ -792,40 +809,6 @@ impl Shell {
             .child(preview::hint(ui, cx))
             .child(preview::play_button(ui, cx));
         ui.mark_row(Target::Section, heading.into_any_element(), cx)
-    }
-
-    fn size_row(ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
-        let sizes = INTERFACE_SIZES.into_iter().map(|percent| {
-            let chosen = theme::interface_size() == percent;
-            let button = Button::new((SIZE, percent as usize))
-                .small()
-                .label(format!("{percent}%"))
-                .accessibility_label(format!("{}: {percent}%", model::SIZE_LABEL))
-                .selected(chosen)
-                .toggled(chosen)
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    shell.set_interface_size(percent, cx);
-                }));
-            div()
-                .debug_selector(move || format!("{SIZE}-{percent}"))
-                .child(button)
-        });
-        ui.mark_row(
-            Target::InterfaceSize,
-            setting_row(
-                model::SIZE_LABEL,
-                Some(model::SIZE_HINT.to_owned()),
-                None,
-                None,
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(sizes)
-                    .into_any_element(),
-            ),
-            cx,
-        )
     }
 
     fn login_row(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {

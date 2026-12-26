@@ -23,6 +23,7 @@ use super::theme;
 use crate::address_prefix::{self, Prefix};
 use crate::settings::{self as model, Section, ServiceRow};
 use crate::settings_search::{self, Entry, Target};
+use crate::{INTERFACE_SIZES, save_interface_size};
 
 mod engines;
 
@@ -30,6 +31,8 @@ mod engines;
 pub(crate) const POLL: Duration = Duration::from_secs(1);
 pub(crate) const CONTROL_WIDTH: f32 = 180.;
 const ROW_HEIGHT: f32 = 30.;
+/// The Interface size buttons' id and error key.
+pub(crate) const SIZE: &str = "interface-size";
 
 /// What the person did that the view's window acts on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,6 +54,8 @@ pub(crate) struct Offer {
     /// The engines to choose from, as the file names them.
     pub engines: &'static [&'static str],
     pub describe: fn(Section) -> &'static str,
+    /// The keys that change the interface size, if the window has any.
+    pub size_hint: Option<&'static str>,
     /// The window can restart the service for values that wait for it.
     pub restarts: bool,
 }
@@ -132,6 +137,13 @@ pub(crate) struct SettingsView {
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
+
+/// Resizes the shell's own UI, and keeps the choice for the next start.
+pub(crate) fn set_interface_size(dir: &Path, percent: u32, cx: &mut App) -> Result<(), String> {
+    theme::set_interface_size(percent, cx);
+    save_interface_size(dir, percent)
+        .map_err(|error| format!("Could not save the interface size: {error}"))
+}
 
 pub(crate) fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
@@ -630,6 +642,9 @@ impl SettingsView {
                             page.child(self.heading())
                         };
                         page.children(own.above)
+                            .when(self.section == Section::Appearance, |page| {
+                                page.child(card().child(self.size_row(cx)))
+                            })
                             .children(self.service_controls(own.row, cx))
                             .when(self.section == Section::Search, |page| {
                                 page.child(self.engines_card(cx))
@@ -700,6 +715,41 @@ impl SettingsView {
                     )
                     .on_click(cx.listener(move |view, _, window, cx| view.jump(entry, window, cx)))
             }))
+    }
+
+    fn size_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sizes = INTERFACE_SIZES.into_iter().map(|percent| {
+            let chosen = theme::interface_size() == percent;
+            let button = Button::new((SIZE, percent as usize))
+                .small()
+                .label(format!("{percent}%"))
+                .accessibility_label(format!("{}: {percent}%", model::SIZE_LABEL))
+                .selected(chosen)
+                .toggled(chosen)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    let result = set_interface_size(&view.state_dir, percent, cx);
+                    view.show_result(SIZE, result);
+                    cx.notify();
+                }));
+            div()
+                .debug_selector(move || format!("{SIZE}-{percent}"))
+                .child(button)
+        });
+        self.mark_row(
+            Target::InterfaceSize,
+            setting_row(
+                model::SIZE_LABEL,
+                self.offer.size_hint.map(str::to_owned),
+                None,
+                self.errors.get(SIZE).cloned(),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(sizes)
+                    .into_any_element(),
+            ),
+        )
     }
 
     fn engine_choices(&self, row: &ServiceRow, cx: &mut Context<Self>) -> AnyElement {
@@ -1031,6 +1081,7 @@ mod tests {
         without: &[],
         engines: &["automatic", "chromium"],
         describe: Section::description,
+        size_hint: Some(model::SIZE_HINT),
         restarts: true,
     };
 
@@ -1334,6 +1385,43 @@ mod tests {
         assert_eq!(
             events.take(),
             [SettingsEvent::Opened(Section::Service, None)]
+        );
+    }
+
+    #[gpui::test]
+    fn an_interface_size_applies_and_is_saved_or_says_why_not(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let (view, cx) = open(OFFER, &state, cx);
+        view.update(cx, |view, cx| view.open(Section::Appearance, cx));
+        cx.run_until_parked();
+        let choose = |selector, cx: &mut VisualTestContext| {
+            let button = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(button.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        choose("interface-size-150", cx);
+        assert_eq!(theme::interface_size(), 150);
+        assert_eq!(crate::interface_size(&state), 150);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.error(SIZE).cloned()),
+            None
+        );
+
+        // The choice holds for this run even when it cannot be kept.
+        std::fs::remove_dir_all(&state).unwrap();
+        choose("interface-size-80", cx);
+        assert_eq!(theme::interface_size(), 80);
+        let error = view.read_with(cx, |view, _| view.error(SIZE).cloned());
+        assert!(error.unwrap().starts_with("Could not save"));
+
+        std::fs::create_dir(&state).unwrap();
+        choose("interface-size-100", cx);
+        assert_eq!(crate::interface_size(&state), 100);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.error(SIZE).cloned()),
+            None
         );
     }
 
