@@ -327,50 +327,53 @@ impl Ssh {
         #[cfg(unix)]
         {
             let ending = async {
-                while !self.has_ended() {
+                while self.has_ended() == Some(false) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             };
             timeout(END_WITHIN, ending).await.ok()?;
             // Before the wait below, which gives its number away.
-            stop_group(self.0.id());
+            self.stop_group();
         }
         let ended = timeout(END_WITHIN, self.0.wait()).await.ok()?;
         ended.ok()?.code()
     }
 
-    /// Whether it ended. It is still to be waited for after this.
+    /// Whether it ended, with its number still its own. `None` once it has
+    /// been waited for, which the system does itself in a program that
+    /// ignores `SIGCHLD`.
     #[cfg(unix)]
-    fn has_ended(&self) -> bool {
-        let Some(id) = self.0.id() else {
-            return true;
-        };
+    fn has_ended(&self) -> Option<bool> {
+        let id = self.0.id()?;
         // SAFETY: all zeros is a valid `siginfo_t`, which `waitid` fills in
         // when the child ended. `WNOWAIT` leaves the child as it is.
         unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
             let options = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
-            libc::waitid(libc::P_PID, id, &mut info, options) != 0 || info.si_signo != 0
+            let known = libc::waitid(libc::P_PID, id, &mut info, options) == 0;
+            known.then_some(info.si_signo != 0)
+        }
+    }
+
+    /// Stops it and what it started and left.
+    #[cfg(unix)]
+    fn stop_group(&self) {
+        // Another process may have its number by now.
+        if self.has_ended().is_none() {
+            return;
+        }
+        if let Some(id) = self.0.id().and_then(|id| libc::pid_t::try_from(id).ok()) {
+            // SAFETY: only signals the group that `setsid` made for it.
+            unsafe { libc::kill(-id, libc::SIGKILL) };
         }
     }
 }
 
+#[cfg(unix)]
 impl Drop for Ssh {
     fn drop(&mut self) {
-        // `None` once it has been waited for.
-        stop_group(self.0.id());
+        self.stop_group();
     }
-}
-
-/// Stops what `ssh` with this process id started and left.
-fn stop_group(id: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(id) = id.and_then(|id| libc::pid_t::try_from(id).ok()) {
-        // SAFETY: only signals the group that `setsid` made for it.
-        unsafe { libc::kill(-id, libc::SIGKILL) };
-    }
-    #[cfg(windows)]
-    let _ = id;
 }
 
 /// `path` as a shell's word. Double quotes work in `sh`, fish and `cmd.exe`,
@@ -504,5 +507,27 @@ mod tests {
         let text = said.text();
         assert!(text.ends_with("x [31mlast words"), "{text}");
         assert!(text.len() <= MAX_SAID);
+    }
+
+    /// As in a program that ignores `SIGCHLD`: the system may give the number
+    /// of such a child to another process at any time.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_that_someone_else_waited_for_is_not_signalled() {
+        let child = |script| {
+            let mut command = Command::new("/bin/sh");
+            Ssh(command.args(["-c", script]).spawn().unwrap())
+        };
+        let mut running = child("exec sleep 60");
+        assert_eq!(running.has_ended(), Some(false));
+        running.0.kill().await.unwrap();
+        assert_eq!(running.has_ended(), None);
+
+        let mut gone = child("exit 3");
+        let id = libc::pid_t::try_from(gone.0.id().unwrap()).unwrap();
+        // SAFETY: waits for the child of this test.
+        unsafe { libc::waitpid(id, std::ptr::null_mut(), 0) };
+        assert_eq!(gone.has_ended(), None);
+        assert_eq!(timeout(END_WITHIN, gone.end()).await.unwrap(), None);
     }
 }
