@@ -277,8 +277,38 @@ per command, and errors go to standard error.
   connection too, with exit code 1. The other end has to send a request more
   often than that. A protocol 3 watch cannot, since any message ends it.
 
+- Pictures of a watch are large, and SSH takes in megabytes of them before a
+  slow line has sent any. With `--newest-picture`, for protocol 4, only the
+  newest picture of each watch is kept while 256 KiB or more of earlier ones
+  have not arrived. The other end has to send the line `{"type":"seen"}` for
+  each picture it received. Replies pass the pictures that wait.
+
 In the SDK it is `Endpoint::bridge` (feature `browser`), for any pair of byte
-streams.
+streams. `RemoteEndpoint` is the other end: it runs `ssh` and lists, watches
+and drives as `Endpoint` does.
+
+```rust
+use clast_browser_sdk::RemoteEndpoint;
+
+let server = RemoteEndpoint::new("user@server")?;
+for session in server.list_sessions().await? {
+    println!("{}: {} tabs", session.id, session.tabs);
+}
+```
+
+- It uses the person's SSH configuration, keys and host key checks, but no
+  terminal and none of the forwardings. It never asks for a password, a
+  passphrase or an unknown host key: sign in once with `ssh` first.
+- `clast-browser` has to be on the `PATH` of a command run over SSH, which is
+  often shorter than that of a terminal. `with_browser` names another path.
+- Calls and watches share one connection. Each `driver` has its own, and the
+  tab goes back to its agent when that closes.
+- Both ends give up after 30 seconds without a word from the other. The next
+  call connects again.
+- `Error::Remote` says what is missing: `ssh` failed, the server has no
+  `clast-browser`, one from before `bridge` or `--newest-picture`, or a
+  service that shares no protocol with this SDK. The SDK never starts, stops
+  or replaces a service there. The bridge does what every command there does.
 
 ### Settings
 

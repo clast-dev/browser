@@ -1,0 +1,347 @@
+//! The SDK's endpoint for a service on another machine, with a script in
+//! place of `ssh`: it runs the command it is given in a shell whose `PATH`
+//! is the "server's", as `ssh` does, and with the real `bridge` at the end.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use clast_browser_kit::tab_control::sdk::{Driver, Watched};
+use clast_browser_kit::tab_control::{Command, CopyDone, Frame, Screen, Update, Window, run};
+use clast_browser_os::local;
+use clast_browser_sdk::{Error, ErrorCode, RemoteEndpoint, RemoteFailure};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use crate::bridge::{CLICK, SOON, Server, server};
+
+/// An `ssh` that leaves a line in `ssh.log` for each start.
+struct Ssh {
+    dir: tempfile::TempDir,
+}
+
+impl Ssh {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// Runs the command it is given on the machine with this state.
+    fn to(&self, state: &Path) -> RemoteEndpoint {
+        let bin = Path::new(env!("CARGO_BIN_EXE_clast-browser"));
+        self.with_path(bin.parent().unwrap(), state, "")
+    }
+
+    fn with_path(&self, path: &Path, state: &Path, before: &str) -> RemoteEndpoint {
+        let (path, state) = (path.display(), state.display());
+        let script = if cfg!(windows) {
+            format!(
+                "{before}\r\nset \"PATH={path};%PATH%\"\r\n\
+                 set \"CLAST_BROWSER_STATE_DIR={state}\"\r\n\
+                 set \"CLAST_BROWSER_SOCKET=\"\r\nset \"CLAST_BROWSER_AUTOSTART=off\"\r\n\
+                 cmd /d /c \"clast-browser bridge --silence-limit 30 --newest-picture\"\r\n\
+                 exit %ERRORLEVEL%\r\n"
+            )
+        } else {
+            format!(
+                "{before}\nfor command; do :; done\nunset CLAST_BROWSER_SOCKET\n\
+                 export CLAST_BROWSER_STATE_DIR='{state}' CLAST_BROWSER_AUTOSTART=off\n\
+                 PATH='{path}':/usr/bin:/bin exec /bin/sh -c \"exec $command\"\n"
+            )
+        };
+        self.script(&script)
+    }
+
+    fn script(&self, body: &str) -> RemoteEndpoint {
+        let remote = RemoteEndpoint::new("me@server").unwrap();
+        let log = self.log();
+        if cfg!(windows) {
+            let script = self.dir.path().join("ssh.cmd");
+            let log = log.display();
+            let body = format!("@echo off\r\necho %* >> \"{log}\"\r\n{body}");
+            std::fs::write(&script, body).unwrap();
+            remote.with_ssh(script, [""; 0])
+        } else {
+            let script = self.dir.path().join("ssh");
+            let body = format!("echo \"$$ $*\" >> '{}'\n{body}", log.display());
+            std::fs::write(&script, body).unwrap();
+            // Not run itself: a file just written can be busy.
+            remote.with_ssh("/bin/sh", [script])
+        }
+    }
+
+    fn log(&self) -> PathBuf {
+        self.dir.path().join("ssh.log")
+    }
+
+    fn starts(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(self.log()).unwrap_or_default();
+        log.lines().map(str::to_owned).collect()
+    }
+}
+
+/// The window of someone who helps the agent.
+#[derive(Default)]
+struct Person {
+    frames: Mutex<usize>,
+    copied: Mutex<Vec<String>>,
+    failed: Mutex<Vec<String>>,
+}
+
+impl Screen for Person {
+    fn put_frame(&self, _: Frame) -> bool {
+        *self.frames.lock().unwrap() += 1;
+        true
+    }
+}
+
+impl Window for Person {
+    async fn update(&self, update: Update) -> bool {
+        if let Update::DriveFailed(why) | Update::Ended(why) = update {
+            self.failed.lock().unwrap().push(why);
+        }
+        true
+    }
+
+    fn copied(&self, text: &str, _: bool) {
+        self.copied.lock().unwrap().push(text.to_owned());
+    }
+
+    fn paste_text(&self, held: Option<String>, _: bool) -> Option<String> {
+        held
+    }
+}
+
+async fn until(what: &str, done: impl AsyncFn() -> bool) {
+    let waiting = async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = timeout(SOON, waiting).await;
+    waited.unwrap_or_else(|_| panic!("{what} did not happen"));
+}
+
+async fn under_control(server: &mut Server) -> bool {
+    match server.agent.reload(&server.tab).await {
+        Ok(()) => false,
+        Err(error) if error.code() == Some(ErrorCode::UnderHumanControl) => true,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[tokio::test]
+async fn the_kits_tab_control_helps_an_agent_on_a_server() {
+    let mut server = server().await;
+    let ssh = Ssh::new();
+    let remote = ssh.to(&server.state);
+    let sessions = remote.list_sessions().await.unwrap();
+    assert_eq!(sessions[0].id, server.session);
+    let tabs = remote.session_tabs(&server.session).await.unwrap();
+    assert_eq!(tabs[0].tab, server.tab);
+
+    let person = Person::default();
+    let (session, tab) = (server.session.clone(), server.tab.clone());
+    let mut watched = Watched::new(remote.clone(), session.clone(), tab.clone());
+    let mut driver = Driver::new(remote, session, tab);
+    let (commands, mut queued) = mpsc::unbounded_channel();
+    let helping = run(&mut watched, &mut driver, &person, &mut queued);
+    let server = tokio::sync::Mutex::new(&mut server);
+    let controlled = async |wanted| under_control(*server.lock().await).await == wanted;
+    let story = async {
+        until("a picture", async || *person.frames.lock().unwrap() > 0).await;
+        assert!(controlled(false).await, "watching takes nothing");
+
+        commands.send(Command::Input(CLICK)).unwrap();
+        until("taking the tab", async || controlled(true).await).await;
+        let done = CopyDone::default();
+        let copy = Command::Copy {
+            cut: false,
+            after_copy: false,
+            done: done.clone(),
+        };
+        commands.send(copy).unwrap();
+        until("the copy", async || done.get()).await;
+        assert_eq!(*person.copied.lock().unwrap(), ["fake selection"]);
+
+        commands.send(Command::HandBack).unwrap();
+        until("the hand back", async || controlled(false).await).await;
+        commands.send(Command::Input(CLICK)).unwrap();
+        until("taking it again", async || controlled(true).await).await;
+    };
+    tokio::select! {
+        ended = helping => panic!("{ended:?}"),
+        () = story => {}
+    }
+    assert!(person.failed.lock().unwrap().is_empty());
+    // The window closes without handing back.
+    drop(driver);
+    until("the tab going back", async || controlled(false).await).await;
+}
+
+#[tokio::test]
+async fn calls_and_watches_share_one_connection_and_control_has_its_own() {
+    let mut server = server().await;
+    let ssh = Ssh::new();
+    let remote = ssh.to(&server.state);
+    let (session, tab) = (server.session.clone(), server.tab.clone());
+    let clone = remote.clone();
+    let (listed, watched) = tokio::join!(remote.list_sessions(), clone.watch(&session, &tab));
+    listed.unwrap();
+    let mut watch = watched.unwrap();
+    timeout(SOON, watch.next()).await.unwrap().unwrap().unwrap();
+    let starts = ssh.starts();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    if cfg!(unix) {
+        let command = "-- me@server clast-browser bridge --silence-limit 30 --newest-picture";
+        assert!(starts[0].ends_with(command), "{starts:?}");
+    }
+
+    let mut driver = remote.driver().await.unwrap();
+    assert_eq!(ssh.starts().len(), 2);
+    driver.browser().drive(&session, &tab, CLICK).await.unwrap();
+    timeout(SOON, watch.close()).await.unwrap().unwrap();
+    assert!(under_control(&mut server).await, "closing a watch keeps it");
+
+    drop(driver);
+    timeout(SOON, server.agent_has_its_tab()).await.unwrap();
+    remote.list_sessions().await.unwrap();
+    assert_eq!(ssh.starts().len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lost_connection_is_opened_again_by_the_next_call() {
+    let server = server().await;
+    let ssh = Ssh::new();
+    let remote = ssh.to(&server.state);
+    let mut watch = remote.watch(&server.session, &server.tab).await.unwrap();
+    let pid = ssh.starts()[0].split(' ').next().unwrap().to_owned();
+    // SAFETY: only signals the process this test started.
+    unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+    let lost = async { while let Ok(Some(_)) = watch.next().await {} };
+    timeout(SOON, lost).await.unwrap();
+    remote.list_sessions().await.unwrap();
+    assert_eq!(ssh.starts().len(), 2);
+}
+
+async fn refused(remote: &RemoteEndpoint) -> (RemoteFailure, String) {
+    match timeout(SOON, remote.list_sessions()).await.unwrap() {
+        Err(Error::Remote { reason, message }) => (reason, message),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A script that says `said` on standard error and ends with `code`.
+fn says(ssh: &Ssh, said: &str, code: i32) -> RemoteEndpoint {
+    if cfg!(windows) {
+        ssh.script(&format!("echo {said} 1>&2\r\nexit {code}\r\n"))
+    } else {
+        ssh.script(&format!("echo '{said}' >&2\nexit {code}\n"))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_ssh_is_told_with_what_it_said() {
+    let ssh = Ssh::new();
+    let said = "ssh: Could not resolve hostname server";
+    let (reason, message) = refused(&says(&ssh, said, 255)).await;
+    assert_eq!(reason, RemoteFailure::Ssh);
+    assert_eq!(message, format!("ssh to me@server failed: {said}"));
+
+    let missing = RemoteEndpoint::new("server").unwrap();
+    let missing = missing.with_ssh(ssh.dir.path().join("none"), [""; 0]);
+    let (reason, message) = refused(&missing).await;
+    assert_eq!(reason, RemoteFailure::Ssh);
+    assert!(message.starts_with("could not start "), "{message}");
+}
+
+#[tokio::test]
+async fn a_server_without_the_browser_is_told_from_one_that_is_too_old() {
+    let ssh = Ssh::new();
+    let nowhere = ssh.with_path(&ssh.dir.path().join("none"), ssh.dir.path(), "");
+    let (reason, message) = refused(&nowhere).await;
+    assert_eq!(reason, RemoteFailure::NoBrowser, "{message}");
+
+    let (reason, message) = refused(&says(&ssh, "usage: clast-browser serve", 2)).await;
+    assert_eq!(reason, RemoteFailure::NoBridge, "{message}");
+}
+
+/// A service that refuses every hello the way `spoken` would.
+async fn without_protocol_4(spoken: &'static str) -> (RemoteFailure, String) {
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(state.path().join("owner-token"), "owner").unwrap();
+    let listener = local::Listener::bind(state.path().join("browser.sock")).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut hello = String::new();
+            let read = BufReader::new(read).read_line(&mut hello).await;
+            // The bridge first looks whether a service answers.
+            if read.is_err() || !hello.contains("\"protocol\":4") {
+                continue;
+            }
+            let refusal = format!(
+                "{{\"type\":\"rejected\",\"error\":{{\"code\":\"bad_request\",\"message\":\"{spoken}\"}}}}\n"
+            );
+            write.write_all(refusal.as_bytes()).await.unwrap();
+        }
+    });
+    refused(&Ssh::new().to(state.path())).await
+}
+
+#[tokio::test]
+async fn without_a_common_protocol_it_says_which_side_to_update() {
+    let old = "protocol 4 unsupported, service speaks 1 to 3";
+    for old in ["protocol 4 unsupported", old] {
+        let (reason, message) = without_protocol_4(old).await;
+        assert_eq!(reason, RemoteFailure::Protocol, "{message}");
+        assert!(
+            message.ends_with("too old for this; update it there"),
+            "{message}"
+        );
+    }
+    let (reason, message) =
+        without_protocol_4("protocol 4 unsupported, service speaks 5 to 6").await;
+    assert_eq!(reason, RemoteFailure::Protocol, "{message}");
+    assert!(message.ends_with("update this computer's"), "{message}");
+}
+
+#[tokio::test]
+async fn it_starts_no_service_and_says_why_the_server_has_none() {
+    let state = tempfile::tempdir().unwrap();
+    let (reason, message) = refused(&Ssh::new().to(state.path())).await;
+    assert_eq!(reason, RemoteFailure::Service, "{message}");
+    assert!(message.contains("clast-browser: "), "{message}");
+    assert!(!local::answers(&state.path().join("browser.sock")));
+}
+
+#[tokio::test]
+async fn a_shell_that_greets_every_login_is_named_as_the_reason() {
+    let server = server().await;
+    let bin = Path::new(env!("CARGO_BIN_EXE_clast-browser"));
+    let ssh = Ssh::new();
+    let remote = ssh.with_path(bin.parent().unwrap(), &server.state, "echo Welcome");
+    let (reason, message) = refused(&remote).await;
+    assert_eq!(reason, RemoteFailure::Service, "{message}");
+    assert!(message.contains("must print nothing"), "{message}");
+}
+
+#[tokio::test]
+async fn an_endless_wait_can_be_given_up() {
+    let ssh = Ssh::new();
+    let wait = if cfg!(windows) {
+        "ping -n 60 127.0.0.1 >nul\r\n"
+    } else {
+        "exec sleep 60\n"
+    };
+    let remote = ssh.script(wait);
+    let asked = timeout(Duration::from_secs(2), remote.list_sessions()).await;
+    assert!(asked.is_err());
+    // Nothing of the first one is in the way of the second.
+    let asked = timeout(Duration::from_secs(2), remote.driver()).await;
+    assert!(asked.is_err());
+}

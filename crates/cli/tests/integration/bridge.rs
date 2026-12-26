@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-const SOON: Duration = Duration::from_secs(20);
+pub const SOON: Duration = Duration::from_secs(20);
 
 fn bridge(state: &Path) -> Child {
     bridge_with(state, &[])
@@ -37,15 +37,51 @@ fn bridge_with(state: &Path, options: &[&str]) -> Child {
         .unwrap()
 }
 
-/// A service on the "server" and an endpoint on the "laptop" that reaches it
-/// only through `bridge`.
+/// A service with an agent that has a tab.
+pub struct Server {
+    pub state: PathBuf,
+    pub session: String,
+    pub tab: Tab,
+    pub agent: Client,
+    dir: tempfile::TempDir,
+}
+
+pub async fn server() -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("s");
+    std::fs::create_dir(&state).unwrap();
+    let socket = state.join("browser.sock");
+    let listener = local::Listener::bind(&socket).unwrap();
+    let (service, owner) = Service::new(DrivingEngine(KeyLog::default()), state.join("files"));
+    std::fs::write(state.join("owner-token"), &owner).unwrap();
+    tokio::spawn(service.serve(listener));
+
+    let mut person = Client::connect(&socket, &owner).await.unwrap();
+    let grant = person.create_workspace().await.unwrap();
+    let mut agent = Client::connect(&socket, &grant.token).await.unwrap();
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    Server {
+        state,
+        session: grant.workspace,
+        tab,
+        agent,
+        dir,
+    }
+}
+
+impl Server {
+    pub async fn agent_has_its_tab(&mut self) {
+        while self.agent.reload(&self.tab).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// An endpoint on the "laptop" that reaches the server only through
+/// `bridge`.
 struct Remote {
-    server: PathBuf,
+    server: Server,
     laptop: Endpoint,
-    session: String,
-    tab: Tab,
-    agent: Client,
-    _dir: tempfile::TempDir,
 }
 
 async fn remote() -> Remote {
@@ -53,26 +89,14 @@ async fn remote() -> Remote {
 }
 
 async fn remote_with(options: &'static [&'static str]) -> Remote {
-    let dir = tempfile::tempdir().unwrap();
-    let (server, laptop) = (dir.path().join("s"), dir.path().join("l"));
-    std::fs::create_dir(&server).unwrap();
+    let server = server().await;
+    let laptop = server.dir.path().join("l");
     std::fs::create_dir(&laptop).unwrap();
-    let socket = server.join("browser.sock");
-    let listener = local::Listener::bind(&socket).unwrap();
-    let (service, owner) = Service::new(DrivingEngine(KeyLog::default()), server.join("files"));
-    std::fs::write(server.join("owner-token"), &owner).unwrap();
-    tokio::spawn(service.serve(listener));
-
-    let mut person = Client::connect(&socket, &owner).await.unwrap();
-    let grant = person.create_workspace().await.unwrap();
-    let mut agent = Client::connect(&socket, &grant.token).await.unwrap();
-    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
-
     // The laptop knows no token.
     std::fs::write(laptop.join("owner-token"), "").unwrap();
     let near = laptop.join("browser.sock");
     let listener = local::Listener::bind(&near).unwrap();
-    let state = server.clone();
+    let state = server.state.clone();
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
@@ -102,22 +126,10 @@ async fn remote_with(options: &'static [&'static str]) -> Remote {
             token: None,
             host_token: None,
         },
-        session: grant.workspace,
-        tab,
-        agent,
-        _dir: dir,
     }
 }
 
-impl Remote {
-    async fn agent_has_its_tab(&mut self) {
-        while self.agent.reload(&self.tab).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
-
-const CLICK: DriveInput = DriveInput::Click {
+pub const CLICK: DriveInput = DriveInput::Click {
     x: 1.0,
     y: 2.0,
     count: 1,
@@ -128,21 +140,28 @@ async fn a_person_elsewhere_lists_watches_drives_and_hands_back_by_leaving() {
     let mut r = remote().await;
     let sessions = r.laptop.list_sessions().await.unwrap();
     assert_eq!(sessions.len(), 1, "{sessions:?}");
-    assert_eq!(sessions[0].id, r.session);
+    assert_eq!(sessions[0].id, r.server.session);
 
-    let mut watch = r.laptop.watch(&r.session, &r.tab).await.unwrap();
+    let mut watch = r
+        .laptop
+        .watch(&r.server.session, &r.server.tab)
+        .await
+        .unwrap();
     let frame = timeout(SOON, watch.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(frame.format, FrameFormat::Png);
 
     let mut driver = r.laptop.driver().await.unwrap();
     let browser = driver.browser();
-    browser.drive(&r.session, &r.tab, CLICK).await.unwrap();
-    let refused = r.agent.reload(&r.tab).await.unwrap_err();
+    browser
+        .drive(&r.server.session, &r.server.tab, CLICK)
+        .await
+        .unwrap();
+    let refused = r.server.agent.reload(&r.server.tab).await.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
 
     // The person's machine goes away without handing back.
     drop(driver);
-    timeout(SOON, r.agent_has_its_tab()).await.unwrap();
+    timeout(SOON, r.server.agent_has_its_tab()).await.unwrap();
 }
 
 /// A network that fails without a word closes no connection.
@@ -150,7 +169,7 @@ async fn a_person_elsewhere_lists_watches_drives_and_hands_back_by_leaving() {
 async fn a_person_who_falls_silent_for_too_long_loses_the_tab() {
     let mut r = remote_with(&["--silence-limit", "3"]).await;
     let mut driver = r.laptop.driver().await.unwrap();
-    let (session, tab) = (r.session.clone(), r.tab.clone());
+    let (session, tab) = (r.server.session.clone(), r.server.tab.clone());
     let click = async |driver: &mut Client| {
         let browser = driver.browser();
         browser.drive(&session, &tab, CLICK).await
@@ -160,9 +179,9 @@ async fn a_person_who_falls_silent_for_too_long_loses_the_tab() {
         click(&mut driver).await.unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let refused = r.agent.reload(&r.tab).await.unwrap_err();
+    let refused = r.server.agent.reload(&r.server.tab).await.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
-    timeout(SOON, r.agent_has_its_tab()).await.unwrap();
+    timeout(SOON, r.server.agent_has_its_tab()).await.unwrap();
     assert!(click(&mut driver).await.is_err(), "still connected");
 }
 
@@ -187,12 +206,18 @@ async fn the_newer_protocol_with_its_binary_images_passes_too() {
     let mut person = person;
     assert!(person.multiplex().is_some(), "protocol 4");
     let sessions = person.browser().list_sessions().await.unwrap();
-    assert_eq!(sessions[0].id, r.session);
+    assert_eq!(sessions[0].id, r.server.session);
     let browser = person.browser();
-    browser.drive(&r.session, &r.tab, CLICK).await.unwrap();
+    browser
+        .drive(&r.server.session, &r.server.tab, CLICK)
+        .await
+        .unwrap();
     let browser = person.browser();
-    browser.drive_end(&r.session, &r.tab).await.unwrap();
-    let watch = clast_browser_sdk::Watch::open(person, &r.session, &r.tab).await;
+    browser
+        .drive_end(&r.server.session, &r.server.tab)
+        .await
+        .unwrap();
+    let watch = clast_browser_sdk::Watch::open(person, &r.server.session, &r.server.tab).await;
     let mut watch = watch.unwrap();
     let frame = timeout(SOON, watch.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(frame.image, clast_browser_engine_fake::FAKE_PNG);
@@ -203,7 +228,7 @@ async fn the_newer_protocol_with_its_binary_images_passes_too() {
 #[tokio::test]
 async fn a_token_of_its_own_is_not_replaced_and_the_refusal_arrives() {
     let r = remote().await;
-    let mut child = bridge(&r.server);
+    let mut child = bridge(&r.server.state);
     let mut input = child.stdin.take().unwrap();
     input
         .write_all(b"{\"type\":\"hello\",\"protocol\":3,\"token\":\"wrong\"}\n")
@@ -224,8 +249,8 @@ async fn a_token_of_its_own_is_not_replaced_and_the_refusal_arrives() {
 #[tokio::test]
 async fn the_owner_token_is_never_printed() {
     let r = remote().await;
-    let owner = std::fs::read_to_string(r.server.join("owner-token")).unwrap();
-    let mut child = bridge(&r.server);
+    let owner = std::fs::read_to_string(r.server.state.join("owner-token")).unwrap();
+    let mut child = bridge(&r.server.state);
     let mut input = child.stdin.take().unwrap();
     input
         .write_all(b"{\"type\":\"hello\",\"protocol\":3,\"token\":\"\"}\n")
@@ -268,7 +293,7 @@ async fn without_a_service_it_fails_and_says_so_only_on_standard_error() {
 #[tokio::test]
 async fn a_first_message_without_an_end_is_refused() {
     let r = remote().await;
-    let mut child = bridge(&r.server);
+    let mut child = bridge(&r.server.state);
     let mut input = child.stdin.take().unwrap();
     let _ = input.write_all(&vec![b'x'; 64 << 10]).await;
     let out = timeout(SOON, child.wait_with_output()).await.unwrap();
