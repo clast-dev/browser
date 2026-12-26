@@ -53,7 +53,7 @@ async fn measure(endpoint: Endpoint, updates: mpsc::UnboundedSender<Update>) {
             }
             Ok(Err(error)) => {
                 service = None;
-                Err(failure(&error, endpoint.state_dir.as_deref()))
+                Err(failure(&error, &endpoint))
             }
             Err(_) => Err(NO_ANSWER.into()),
         };

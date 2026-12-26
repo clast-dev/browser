@@ -17,6 +17,7 @@ mod local_files;
 mod notes_watch;
 mod one_binary;
 mod receipts;
+mod remote;
 mod replay;
 mod request_rules;
 mod session_limits;

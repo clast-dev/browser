@@ -230,3 +230,122 @@ async fn truncated_binary_records_fail_all_calls_and_streams() {
         }
     }).await.unwrap();
 }
+
+#[cfg(feature = "browser")]
+mod pulse {
+    use tokio::io::DuplexStream;
+
+    use super::*;
+
+    const PULSE: Pulse = Pulse {
+        every: Duration::from_secs(10),
+        limit: Duration::from_secs(30),
+    };
+
+    /// `done`, or a failure once it takes far longer than any limit here.
+    async fn in_time<T>(done: impl Future<Output = T>) -> T {
+        timeout(20 * PULSE.limit, done).await.expect("it ends")
+    }
+
+    /// A client with a pulse, greeted, and the other end of its connection.
+    async fn over_a_network() -> (MultiplexClient, BufReader<DuplexStream>) {
+        let (near, far) = tokio::io::duplex(1 << 20);
+        let mut far = BufReader::new(far);
+        let (read, write) = tokio::io::split(near);
+        let welcome = async {
+            let mut hello = String::new();
+            far.read_line(&mut hello).await.unwrap();
+            let welcome = json!({"type": "welcome", "protocol": 4, "role": {"kind": "owner"}});
+            say(&mut far, &welcome).await;
+        };
+        let greeted = MultiplexClient::greet(read, write, "", Some(PULSE));
+        let (greeted, ()) = tokio::join!(greeted, welcome);
+        let (client, run) = greeted.unwrap();
+        tokio::spawn(run);
+        (client, far)
+    }
+
+    async fn say(far: &mut BufReader<DuplexStream>, message: &Value) {
+        let line = json_line(serde_json::to_vec(message)).unwrap();
+        far.get_mut().write_all(&line).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_connection_asks_something_every_ten_seconds_and_lasts() {
+        let (client, mut far) = over_a_network().await;
+        let mut last = Instant::now();
+        for _ in 0..12 {
+            let mut asked = String::new();
+            in_time(far.read_line(&mut asked)).await.unwrap();
+            assert!(last.elapsed() <= PULSE.every, "{:?}", last.elapsed());
+            last = Instant::now();
+            let asked: Value = serde_json::from_str(&asked).unwrap();
+            assert_eq!(asked["op"]["op"], "get_browser_app");
+            let answer = json!({"type": "response", "id": asked["id"],
+                "result": {"ok": {"kind": "browser_app"}}});
+            say(&mut far, &answer).await;
+        }
+        assert!(!client.is_lost());
+        // Asking does not hold a connection open that nobody uses.
+        drop(client);
+        in_time(far.read_to_end(&mut Vec::new())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_whose_task_never_ran_is_lost() {
+        let welcome: &[u8] =
+            b"{\"type\":\"welcome\",\"protocol\":4,\"role\":{\"kind\":\"owner\"}}\n";
+        let greeted = MultiplexClient::greet(welcome, tokio::io::sink(), "", None).await;
+        let (client, run) = greeted.unwrap();
+        assert!(!client.is_lost());
+        drop(run);
+        assert!(client.is_lost());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hearing_nothing_for_thirty_seconds_fails_what_waits() {
+        let (client, _far) = over_a_network().await;
+        let started = Instant::now();
+        let error = in_time(client.workspace_capabilities()).await.unwrap_err();
+        assert_eq!(started.elapsed().as_secs(), 30);
+        assert!(error.to_string().contains("heard nothing"), "{error}");
+        assert!(client.is_lost());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_picture_that_comes_slowly_is_no_silence_and_is_acknowledged() {
+        let (client, mut far) = over_a_network().await;
+        let (read, mut write) = tokio::io::split(far.get_mut());
+        let mut read = BufReader::new(read);
+        let service = async {
+            let mut heard = String::new();
+            while !heard.contains("\"watch\"") {
+                heard.clear();
+                read.read_line(&mut heard).await.unwrap();
+            }
+            let watch: Value = serde_json::from_str(&heard).unwrap();
+            let id = watch["id"].as_u64().unwrap();
+            let done = json!({"type": "response", "id": id, "result": {"ok": {"kind": "done"}}});
+            let frame = json!({"type": "frame", "stream_id": id, "tab": "t1", "revision": 1});
+            let mut said = format!("{done}\n{frame}\n").into_bytes();
+            said.extend(ImageHeader::new(ImageKind::Watch, id, 8).unwrap().encode());
+            write.write_all(&said).await.unwrap();
+            for byte in 0..8 {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                write.write_all(&[byte]).await.unwrap();
+            }
+            let mut heard = Vec::new();
+            while heard != SEEN {
+                heard.clear();
+                read.read_until(b'\n', &mut heard).await.unwrap();
+            }
+        };
+        let tab = Tab("t1".into());
+        let watching = async {
+            let mut watch = client.watch("w1", &tab).await.unwrap();
+            watch.next().await.unwrap().unwrap()
+        };
+        let (picture, ()) = in_time(async { tokio::join!(watching, service) }).await;
+        assert_eq!(picture.image, [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+}

@@ -78,7 +78,7 @@ async fn read_running(
 ) {
     loop {
         let read = match timeout(ANSWER_WITHIN, endpoint.settings()).await {
-            Ok(read) => read.map_err(|error| failure(&error, endpoint.state_dir.as_deref())),
+            Ok(read) => read.map_err(|error| failure(&error, &endpoint)),
             Err(_) => Err(NO_ANSWER.into()),
         };
         if running.send(read).is_err() {

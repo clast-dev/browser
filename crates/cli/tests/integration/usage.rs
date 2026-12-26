@@ -11,6 +11,11 @@ const NO_DIR: &str = if cfg!(windows) {
 };
 
 fn run(args: &[&str]) -> (i32, String) {
+    let (code, _, stderr) = output(args);
+    (code, stderr)
+}
+
+fn output(args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_clast-browser"))
         .args(args)
         .env_remove("CLAST_BROWSER_TOKEN")
@@ -21,6 +26,7 @@ fn run(args: &[&str]) -> (i32, String) {
         .unwrap();
     (
         out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
 }
@@ -118,6 +124,65 @@ fn bad_commands_print_usage_without_touching_the_service() {
         assert_eq!(code, 2, "{args:?}: {stderr}");
         assert!(
             stderr.starts_with("usage: clast-browser"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+/// #924: `--help` and `-h` print the usage on standard output.
+#[test]
+fn help_after_any_command_prints_the_usage() {
+    for args in [
+        &["--help"][..],
+        &["-h"],
+        &["--version", "--help"],
+        &["mcp", "--help"],
+        &["compare-screenshots", "-h"],
+        &["tabs", "--help"],
+        &["type", "--help"],
+        &["type", "t1", "--help"],
+        &["paste", "--help"],
+        &["screenshot", "t1", "--help"],
+        &["snapshot", "t1", "--depth", "2", "-h"],
+        &["scripts", "t1", "--help"],
+        &["request-human", "t1", "--resolved", "--help"],
+        &["config", "set", "--help"],
+        &["sessions", "--help"],
+        &["app", "set", "--help"],
+        &["run", "flow", "--help"],
+        &["--action", "--help"],
+        &["--action", "a1", "fill", "--help"],
+    ] {
+        let (code, stdout, stderr) = output(args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        assert!(
+            stdout.starts_with("usage: clast-browser"),
+            "{args:?}: {stdout}"
+        );
+        assert_eq!(stderr, "", "{args:?}");
+    }
+}
+
+/// `--help` where a command takes free text is that text: these go on to
+/// the missing token.
+#[test]
+fn help_as_free_text_is_not_a_request_for_help() {
+    for args in [
+        &["type", "t1", "e1", "--help"][..],
+        &["fill", "t1", "e1", "-h"],
+        &["select-option", "t1", "e1", "-h"],
+        &["paste", "t1", "--help"],
+        &["paste", "t1", "e1", "--help"],
+        &["answer-dialog", "t1", "accept", "--help"],
+        &["request-human", "t1", "other", "--help"],
+        &["scripts", "t1", "--search", "--help"],
+        &["network", "t1", "--url", "-h"],
+        &["--action", "a1", "type", "t1", "e1", "--help"],
+    ] {
+        let (code, stdout, stderr) = output(args);
+        assert_eq!(code, 1, "{args:?}: {stdout}{stderr}");
+        assert!(
+            stderr.contains("clast-browser workspace"),
             "{args:?}: {stderr}"
         );
     }

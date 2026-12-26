@@ -6,6 +6,7 @@
 //! clast-browser serve --socket PATH --state-dir DIR [...]  # the service; see clast_browser_service::daemon
 //! clast-browser mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox]  # MCP on stdio
 //! clast-browser --version                # the build id, as the app bundle's script set it
+//! clast-browser COMMAND --help           # or -h: the usage, with no service or window involved
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser workspace --show-revealed-passwords  # test accounts only
 //! eval "$(clast-browser workspace --unattended)"  # a private test workspace, never a prompt
@@ -78,10 +79,12 @@
 //! clast-browser config list              # each setting, its value and its source
 //! clast-browser config get KEY           # tabs.max_loaded
 //! clast-browser config set KEY VALUE     # writes settings.toml
-//! clast-browser bridge [--silence-limit SECONDS]  # carries one connection to this machine's
-//!     # service over standard input and output, as its owner: what a client on
-//!     # another machine starts through ssh, not for typing.
-//!     # With the limit, hearing nothing from there for that long ends it
+//! clast-browser bridge [--silence-limit SECONDS] [--newest-picture]
+//!     # carries one connection to this machine's service over standard input
+//!     # and output, as its owner: what a client on another machine starts
+//!     # through ssh, not for typing.
+//!     # With the limit, hearing nothing from there for that long ends it.
+//!     # With --newest-picture, pictures wait until the client got earlier ones
 //! clast-browser install-service          # launchd/systemd start the service on first connection
 //! clast-browser uninstall-service        # removes those units, keeps the state dir
 //! clast-browser sessions list            # one line per workspace, see below
@@ -179,10 +182,10 @@ use std::time::Duration;
 use clast_browser_sdk::describe_compared;
 use clast_browser_sdk::host::BrowserApp;
 use clast_browser_sdk::{
-    Area, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason, JoinRole,
-    MediaFeatures, Origin, Provenance, SecretValue, SessionState, SnapshotScope, Tab, Target, Unit,
-    WorkflowReport, WorkspaceEngine, WorkspaceOptions, describe_notice, describe_receipt,
-    parse_workspace_engine, settings, workspace_engine_from_env,
+    Area, BridgeOptions, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason,
+    JoinRole, MediaFeatures, Origin, Provenance, SecretValue, SessionState, SnapshotScope, Tab,
+    Target, Unit, WorkflowReport, WorkspaceEngine, WorkspaceOptions, describe_notice,
+    describe_receipt, parse_workspace_engine, settings, workspace_engine_from_env,
 };
 use clast_browser_sdk::{
     Level, MISSED_EVENTS, MessageFilter, NetworkFilter, REQUEST_RULE_FORM, RequestRule,
@@ -196,11 +199,13 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, describe_test_sign_in, login_fill_error,
     site_signin_error,
 };
+use clast_browser_service::daemon;
 
 /// Each command on a line of its own, so changes that add commands merge.
 const USAGE: &str = concat!(
     "usage: clast-browser ",
     "--version | ",
+    "[COMMAND] --help | ",
     "serve --socket PATH --state-dir DIR [...] | ",
     "mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | ",
     "[--action ID] CHANGE | ",
@@ -252,7 +257,7 @@ const USAGE: &str = concat!(
     "config list | ",
     "config get KEY | ",
     "config set KEY VALUE | ",
-    "bridge [--silence-limit SECONDS] | ",
+    "bridge [--silence-limit SECONDS] [--newest-picture] | ",
     "install-service | ",
     "uninstall-service | ",
     "app show | ",
@@ -287,11 +292,17 @@ fn main() -> ExitCode {
 }
 
 fn command() -> ExitCode {
-    let mut raw = std::env::args_os().skip(1);
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if asks_help(&args) {
+        let serve = args[0] == "serve";
+        println!("{}", if serve { daemon::USAGE } else { USAGE });
+        return ExitCode::SUCCESS;
+    }
+    let mut raw = args.into_iter();
     match raw.next() {
         // SAFETY: dispatched first in the process; no thread runs yet.
-        Some(first) if first == "serve" => unsafe { clast_browser_service::daemon::main(raw) },
-        Some(first) if first == "firefox-host" => clast_browser_service::daemon::firefox_host(raw),
+        Some(first) if first == "serve" => unsafe { daemon::main(raw) },
+        Some(first) if first == "firefox-host" => daemon::firefox_host(raw),
         Some(first) if first == "compare-screenshots" => compare(raw.collect()),
         Some(first) if first == "--version" => {
             if raw.next().is_some() {
@@ -332,37 +343,69 @@ fn command() -> ExitCode {
             clast_browser_mcp::serve_unattended(engine.as_deref(), mode.as_deref(), unattended)
         }
         Some(first) if first == "bridge" => {
-            let options: Vec<_> = raw.collect();
-            let limit = match options.as_slice() {
-                [] => None,
-                [flag, seconds] if flag == "--silence-limit" => {
-                    let seconds = seconds.to_str().and_then(|s| s.parse::<u32>().ok());
-                    let Some(seconds @ 1..) = seconds else {
-                        eprintln!("{USAGE}");
-                        return ExitCode::from(2);
-                    };
-                    Some(Duration::from_secs(seconds.into()))
+            let mut options = BridgeOptions::default();
+            while let Some(flag) = raw.next() {
+                if flag == "--newest-picture" {
+                    options.newest_picture = true;
+                    continue;
                 }
-                _ => {
+                let seconds = raw.next().filter(|_| flag == "--silence-limit");
+                let seconds = seconds.and_then(|s| s.to_str()?.parse::<u32>().ok());
+                let Some(seconds @ 1..) = seconds else {
                     eprintln!("{USAGE}");
                     return ExitCode::from(2);
-                }
-            };
-            bridge(limit)
+                };
+                options.silence_limit = Some(Duration::from_secs(seconds.into()));
+            }
+            bridge(options)
         }
         _ => verbs(),
     }
 }
 
+/// Whether `--help` or `-h` stands anywhere but in a command's free text.
+/// Asked before anything else: a tab, URL or id takes any word, so
+/// `snapshot --help` would ask to join the person's window (#924).
+fn asks_help(args: &[OsString]) -> bool {
+    let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let command = match args.as_slice() {
+        ["--action", id, rest @ ..] if !is_help(id) => rest,
+        all => all,
+    };
+    (0..command.len()).any(|i| is_help(command[i]) && !is_text(command, i))
+}
+
+fn is_help(arg: &str) -> bool {
+    matches!(arg, "--help" | "-h")
+}
+
+/// Whether argument `i` is free text, or belongs to the program that
+/// `app set` names.
+fn is_text(command: &[&str], i: usize) -> bool {
+    let (before, after) = (&command[..i], &command[i + 1..]);
+    matches!(
+        before,
+        ["type" | "fill" | "select-option", _, _]
+            | ["paste", _, _]
+            | ["answer-dialog", _, "accept" | "dismiss"]
+            | ["scripts", _, .., "--search"]
+            | ["network", _, .., "--url"]
+            | ["app", "set", "--socket", _, _, ..]
+    ) || matches!(before, ["request-human", _, reason] if human_reason(reason).is_some())
+        // With more after it, it stands where the ref does.
+        || matches!((before, after), (["paste", _], []))
+}
+
 /// `bridge`: has its own runtime, because a read of standard input that the
 /// other end holds open would keep the verbs' one from ending.
-fn bridge(silence_limit: Option<Duration>) -> ExitCode {
+fn bridge(options: BridgeOptions) -> ExitCode {
     let runtime = tokio::runtime::Runtime::new().expect("start the runtime");
     let done = runtime.block_on(async {
         let endpoint = Endpoint::from_env()?;
         endpoint.ensure_service().await?;
         let (input, output) = (tokio::io::stdin(), tokio::io::stdout());
-        endpoint.bridge(input, output, silence_limit).await
+        endpoint.bridge(input, output, options).await
     });
     runtime.shutdown_background();
     match done {

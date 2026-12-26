@@ -1,15 +1,21 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
-use clast_browser_os::local::{ReadHalf, Stream, WriteHalf};
+use clast_browser_os::local::Stream;
 use clast_browser_protocol::v4::{
     ClientMessage, IMAGE_HEADER_LEN, ImageHeader, ImageKind, Outcome, PROTOCOL_VERSION,
     ServerMessage,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::{Instant, MissedTickBehavior};
 
 use super::{
     Area, CloseReason, Error, ErrorBody, ErrorCode, Event, MediaFeatures, Notice, Op, Reply,
@@ -71,8 +77,37 @@ impl MultiplexClient {
         let socket = Stream::connect(socket).await?;
         #[cfg(target_os = "macos")]
         let peer_pid = clast_browser_os::local::peer_pid(&socket);
-        let (reader, mut writer) = socket.into_split();
-        let mut reader = BufReader::new(reader);
+        let (reader, writer) = socket.into_split();
+        let client = match Self::greet(reader, writer, token, None).await {
+            Ok((client, run)) => {
+                tokio::spawn(run);
+                client
+            }
+            Err(Error::Rejected(error)) if refuses_v4(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        #[cfg(target_os = "macos")]
+        let client = Self { peer_pid, ..client };
+        Ok(Some(client))
+    }
+
+    /// Says hello over any pair of byte streams. The client works while the
+    /// returned future runs, which ends with the connection.
+    pub(super) async fn greet<R, W>(
+        reader: R,
+        mut writer: W,
+        token: &str,
+        pulse: Option<Pulse>,
+    ) -> Result<(Self, impl Future<Output = ()> + use<R, W>)>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let heard = Heard::default();
+        let mut reader = BufReader::new(Listening {
+            reader,
+            heard: heard.clone(),
+        });
         let hello = super::ClientMessage::Hello {
             protocol: PROTOCOL_VERSION,
             token: token.to_owned(),
@@ -80,15 +115,10 @@ impl MultiplexClient {
         writer
             .write_all(&json_line(serde_json::to_vec(&hello))?)
             .await?;
+        writer.flush().await?;
         let mut line = Vec::new();
         read_line(&mut reader, &mut line).await?;
         if let Ok(super::ServerMessage::Rejected { error }) = serde_json::from_slice(&line) {
-            if error.code == ErrorCode::BadRequest
-                && (error.message == "protocol 4 unsupported"
-                    || error.message.starts_with("protocol 4 unsupported,"))
-            {
-                return Ok(None);
-            }
             return Err(Error::Rejected(error));
         }
         let welcome = serde_json::from_slice(&line).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -101,14 +131,28 @@ impl MultiplexClient {
         };
         let (commands, rx) = mpsc::channel(96);
         let routes = Routes::default();
-        tokio::spawn(run(reader, writer, rx, routes.clone()));
-        Ok(Some(Self {
+        let pulse = pulse.map(|pulse| (pulse, heard));
+        // Made here, so that a runtime that ends before the first poll of
+        // `run` still tells.
+        let ending = Ending {
+            routes: routes.clone(),
+            reason: "its runtime shut down".into(),
+        };
+        let run = run(reader, writer, rx, ending, pulse);
+        let client = Self {
             role,
             commands,
             routes,
             #[cfg(target_os = "macos")]
-            peer_pid,
-        }))
+            peer_pid: None,
+        };
+        Ok((client, run))
+    }
+
+    /// Whether the connection has ended, so that every call fails.
+    #[cfg(feature = "browser")]
+    pub(super) fn is_lost(&self) -> bool {
+        self.routes.lock().unwrap().failure.is_some()
     }
 
     pub fn role(&self) -> &Role {
@@ -380,6 +424,13 @@ impl MultiplexClient {
     }
 }
 
+/// Whether the service refused a hello because it does not speak version 4.
+pub(super) fn refuses_v4(error: &ErrorBody) -> bool {
+    error.code == ErrorCode::BadRequest
+        && (error.message == "protocol 4 unsupported"
+            || error.message.starts_with("protocol 4 unsupported,"))
+}
+
 fn expect_done(reply: MultiplexReply) -> Result<()> {
     match reply.into_reply() {
         Reply::Done => Ok(()),
@@ -613,39 +664,158 @@ impl Inbox {
 }
 
 async fn run(
-    mut reader: BufReader<ReadHalf>,
-    mut writer: WriteHalf,
+    mut reader: BufReader<impl AsyncRead + Unpin>,
+    mut writer: impl AsyncWrite + Unpin,
     mut commands: mpsc::Receiver<Command>,
-    routes: Routes,
+    mut ending: Ending,
+    pulse: Option<(Pulse, Heard)>,
 ) {
+    let every = pulse.as_ref().map(|(pulse, _)| pulse.every);
+    let (seen, mut pictures) = mpsc::unbounded_channel();
+    // Only a connection with a pulse has a bridge, which wants to know.
+    let seen = every.map(|_| seen);
+    let routes = &ending.routes;
     let result = tokio::select! {
-        read = receive(&mut reader, &routes) => read,
-        write = send(&mut writer, &mut commands) => write,
+        read = receive(&mut reader, routes, seen) => read,
+        write = send(&mut writer, &mut commands, &mut pictures, routes, every) => write,
+        silent = silence(pulse) => silent,
     };
-    let reason = result
+    ending.reason = result
         .err()
         .map_or_else(|| "writer closed".into(), |e| e.to_string());
-    let mut routes = routes.lock().unwrap();
-    routes.failure = Some(reason.clone());
-    for entry in routes.entries.drain().map(|(_, entry)| entry) {
-        if let Some((_, inbox)) = entry.stream {
-            inbox.end(Some(connection_lost(&reason)), true);
+}
+
+/// Tells everyone who waits that the connection ended, also when its task is
+/// dropped with the runtime.
+struct Ending {
+    routes: Routes,
+    reason: String,
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let mut routes = self.routes.lock().unwrap();
+        routes.failure = Some(self.reason.clone());
+        for entry in routes.entries.drain().map(|(_, entry)| entry) {
+            if let Some((_, inbox)) = entry.stream {
+                inbox.end(Some(connection_lost(&self.reason)), true);
+            }
         }
     }
 }
 
-async fn send(writer: &mut WriteHalf, commands: &mut mpsc::Receiver<Command>) -> Result<()> {
-    while let Some(command) = commands.recv().await {
-        let line = match command {
-            Command::Request(line) => line,
-            Command::Cancel(id) => json_line(serde_json::to_vec(&ClientMessage::Cancel { id }))?,
-        };
-        writer.write_all(&line).await?;
-    }
-    Ok(())
+/// What a client says for each picture of a watch it received. It is for
+/// `clast-browser bridge`, which does not pass it on.
+pub(super) const SEEN: &[u8] = b"{\"type\":\"seen\"}\n";
+
+/// How a connection over a network, to `clast-browser bridge`, shows both
+/// ends that it is alive. It also acknowledges each picture of a watch.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "browser"), allow(dead_code))]
+pub(super) struct Pulse {
+    /// How often this end asks for something small.
+    pub every: Duration,
+    /// Hearing nothing for this long ends the connection.
+    pub limit: Duration,
 }
 
-async fn read_line(reader: &mut BufReader<ReadHalf>, line: &mut Vec<u8>) -> io::Result<()> {
+/// When something last came from the other end.
+#[derive(Clone)]
+struct Heard(Arc<Mutex<Instant>>);
+
+impl Default for Heard {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+}
+
+/// Notes every part of a message: a picture on a slow line is no silence.
+struct Listening<R> {
+    reader: R,
+    heard: Heard,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Listening<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let read = Pin::new(&mut self.reader).poll_read(cx, buf);
+        if read.is_ready() {
+            *self.heard.0.lock().unwrap() = Instant::now();
+        }
+        read
+    }
+}
+
+/// Ends once nothing came for the limit.
+async fn silence(pulse: Option<(Pulse, Heard)>) -> Result<()> {
+    let Some((Pulse { limit, .. }, heard)) = pulse else {
+        return std::future::pending().await;
+    };
+    loop {
+        let until = *heard.0.lock().unwrap() + limit;
+        if until <= Instant::now() {
+            let limit = limit.as_secs();
+            let why = format!("heard nothing from the server for {limit} seconds");
+            return Err(io::Error::new(io::ErrorKind::TimedOut, why).into());
+        }
+        tokio::time::sleep_until(until).await;
+    }
+}
+
+async fn send(
+    writer: &mut (impl AsyncWrite + Unpin),
+    commands: &mut mpsc::Receiver<Command>,
+    pictures: &mut mpsc::UnboundedReceiver<()>,
+    routes: &Routes,
+    pulse: Option<Duration>,
+) -> Result<()> {
+    let mut beat = pulse.map(tokio::time::interval);
+    if let Some(beat) = &mut beat {
+        beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    }
+    loop {
+        let next_beat = async {
+            match &mut beat {
+                Some(beat) => beat.tick().await,
+                None => std::future::pending().await,
+            }
+        };
+        let line = tokio::select! {
+            command = commands.recv() => match command {
+                Some(Command::Request(line)) => line,
+                Some(Command::Cancel(id)) => {
+                    json_line(serde_json::to_vec(&ClientMessage::Cancel { id }))?
+                }
+                None => return Ok(()),
+            },
+            Some(()) = pictures.recv() => SEEN.to_vec(),
+            _ = next_beat => beat_line(routes)?,
+        };
+        writer.write_all(&line).await?;
+        writer.flush().await?;
+    }
+}
+
+/// The smallest question to an owner's service. Nobody waits for the answer:
+/// hearing it is enough.
+fn beat_line(routes: &Routes) -> Result<Vec<u8>> {
+    let mut routes = routes.lock().unwrap();
+    let id = routes.next_id;
+    routes.next_id += 1;
+    json_line(serde_json::to_vec(&ClientMessage::Request {
+        id,
+        action: None,
+        op: Op::GetBrowserApp,
+    }))
+}
+
+async fn read_line(
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
+    line: &mut Vec<u8>,
+) -> io::Result<()> {
     const MAX_REPLY_LINE: u64 = 128 << 20;
     line.clear();
     reader.take(MAX_REPLY_LINE).read_until(b'\n', line).await?;
@@ -664,7 +834,7 @@ async fn read_line(reader: &mut BufReader<ReadHalf>, line: &mut Vec<u8>) -> io::
 }
 
 async fn read_image(
-    reader: &mut BufReader<ReadHalf>,
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
     kind: ImageKind,
     id: u64,
 ) -> io::Result<Vec<u8>> {
@@ -682,7 +852,11 @@ async fn read_image(
     Ok(image)
 }
 
-async fn receive(reader: &mut BufReader<ReadHalf>, routes: &Routes) -> Result<()> {
+async fn receive(
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
+    routes: &Routes,
+    seen: Option<mpsc::UnboundedSender<()>>,
+) -> Result<()> {
     let mut line = Vec::new();
     loop {
         read_line(reader, &mut line).await?;
@@ -758,6 +932,9 @@ async fn receive(reader: &mut BufReader<ReadHalf>, routes: &Routes) -> Result<()
                 ..
             } => {
                 let image = read_image(reader, ImageKind::Watch, stream_id).await?;
+                if let Some(seen) = &seen {
+                    let _ = seen.send(());
+                }
                 let routes = routes.lock().unwrap();
                 if let Some((kind, inbox)) = routes
                     .entries
