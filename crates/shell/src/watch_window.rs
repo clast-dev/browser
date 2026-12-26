@@ -43,7 +43,7 @@ use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
 use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, Step, Update};
 
 use crate::instance::{Claim, Request, claim};
-use crate::sessions::canonical;
+use crate::sessions::{SessionKey, canonical};
 use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
@@ -118,6 +118,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let link = Link {
                     endpoint,
                     session,
+                    created_ms: None,
                     tasks,
                     svg,
                 };
@@ -246,6 +247,9 @@ fn on_resize_band(padding: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels
 struct Link {
     endpoint: Endpoint,
     session: String,
+    /// When the session was made, if the list opened it: the list marks it
+    /// when the person comes back.
+    created_ms: Option<u64>,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
 }
@@ -812,6 +816,7 @@ impl WatchWindow {
                     let link = Link {
                         endpoint,
                         session,
+                        created_ms: None,
                         tasks,
                         svg,
                     };
@@ -819,7 +824,10 @@ impl WatchWindow {
                         WatchWindow::new(link, tab, window, cx)
                     });
                 } else {
-                    let left = Some(self.link.session.clone());
+                    let left = self.link.created_ms.map(|created_ms| SessionKey {
+                        id: self.link.session.clone(),
+                        created_ms,
+                    });
                     replace_view(window, cx, |window, cx| {
                         HomeWindow::new(endpoint, tasks, svg, left, window, cx)
                     });

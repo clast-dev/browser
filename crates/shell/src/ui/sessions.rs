@@ -7,8 +7,8 @@ use std::time::Instant;
 use clast_browser_avatar::{GRID, Ink, Shape};
 use clast_browser_sdk::{AgentMark, SessionInfo, Stats, Tab};
 use gpui::{
-    AnyElement, AnyView, App, Context, Div, EventEmitter, Pixels, ScrollHandle, SharedString,
-    Stateful, Window, div, prelude::*,
+    AnyElement, AnyView, App, ClickEvent, Context, Div, EventEmitter, Pixels, ScrollHandle,
+    SharedString, Stateful, Window, div, prelude::*,
 };
 use gpui_component::{
     Disableable as _, Icon, Selectable as _, Sizable as _,
@@ -18,7 +18,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use super::{scrollbar, theme};
-use crate::sessions::{self, Change, Ended, Groups, Row, UNDO_FOR, unix_ms};
+use crate::sessions::{self, Change, Ended, Groups, Row, SessionKey, UNDO_FOR, unix_ms};
 
 /// The most the open section takes from a sidebar.
 pub(crate) const SECTION_HEIGHT: f32 = 220.;
@@ -30,7 +30,7 @@ pub(crate) enum SessionsEvent {
     Toggle,
     /// Show this tab live, with the line that names it.
     Watch {
-        session: String,
+        session: SessionKey,
         tab: Tab,
         banner: String,
     },
@@ -63,16 +63,18 @@ pub(crate) struct SessionsView {
     ended: Ended,
     /// The service's stats, and when they were read.
     stats: Option<(Rc<Stats>, Instant)>,
+    /// When the last connection ended: older stats tell of other sessions.
+    disconnected: Option<Instant>,
     /// The space whose delete waits for the person's confirmation.
     deleting: Option<String>,
     /// Sessions whose revive the service has not answered: one at a time,
     /// so an earlier one's failure never ends a later pick.
     reviving: Vec<String>,
-    /// The ends the service is asked to take back, and until when Undo can:
-    /// offered again when it refuses.
+    /// The ends the service is asked to take back, in the order it answers,
+    /// and until when Undo can: offered again when it refuses.
     undoing: Vec<(String, u64)>,
     /// The session the keys chose on a page.
-    pub selected: Option<String>,
+    pub selected: Option<SessionKey>,
     scroll: ScrollHandle,
 
     // The window sets these before it draws the view.
@@ -99,6 +101,7 @@ impl SessionsView {
             list: None,
             ended: Ended::default(),
             stats: None,
+            disconnected: None,
             deleting: None,
             reviving: Vec::new(),
             undoing: Vec::new(),
@@ -143,7 +146,7 @@ impl SessionsView {
 
     /// Takes the service's stats, read at this time, or that it gave none.
     pub fn show_stats(&mut self, stats: Option<(Rc<Stats>, Instant)>, cx: &mut Context<Self>) {
-        self.stats = stats;
+        self.stats = stats.filter(|(_, at)| self.disconnected.is_none_or(|end| *at > end));
         cx.notify();
     }
 
@@ -152,11 +155,11 @@ impl SessionsView {
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.list = None;
         self.stats = None;
+        self.disconnected = Some(Instant::now());
         self.ended = Ended::default();
         self.deleting = None;
         self.reviving.clear();
         self.undoing.clear();
-        self.selected = None;
         cx.notify();
     }
 
@@ -237,18 +240,37 @@ impl SessionsView {
     }
 
     /// Takes the last end back. A page also takes back one it did not ask
-    /// for itself, as before the person left it and came back.
+    /// for itself, as before the person left it and came back: the chosen
+    /// one or the only one, since the list does not say which was last.
     #[must_use]
     pub fn undo(&mut self, cx: &mut Context<Self>) -> Option<Change> {
         let Some(id) = self.ended.latest(unix_ms()).map(str::to_owned) else {
             let groups = (self.layout == Layout::Page).then(|| self.groups(cx))?;
-            let ending = groups.active.iter().rfind(|row| row.ending)?;
-            return Some(Change::CancelEnd(ending.id.clone()));
+            let ending: Vec<_> = groups.active.iter().filter(|row| row.ending).collect();
+            let only = ending.first().filter(|_| ending.len() == 1);
+            let row = ending.iter().find(|row| self.is_selected(row)).or(only)?;
+            return self.keep(&row.id);
         };
         let until = self.ended.undo(&id, unix_ms())?;
         self.undoing.push((id.clone(), until));
         cx.notify();
         Some(Change::CancelEnd(id))
+    }
+
+    /// Takes back the end of a session whose row shows; `None` while the
+    /// service is at it already.
+    fn keep(&mut self, id: &str) -> Option<Change> {
+        if self.undoing.iter().any(|(undone, _)| undone == id) {
+            return None;
+        }
+        // Its row offers Undo again by itself when the service refuses.
+        self.undoing.push((id.to_owned(), 0));
+        Some(Change::CancelEnd(id.to_owned()))
+    }
+
+    fn undone(&mut self, id: &str) -> Option<(String, u64)> {
+        let at = self.undoing.iter().position(|(undone, _)| undone == id)?;
+        Some(self.undoing.remove(at))
     }
 
     /// `None` while the service is at it already.
@@ -265,7 +287,7 @@ impl SessionsView {
     pub fn done(&mut self, change: &Change) {
         match change {
             Change::Revive(id) => self.reviving.retain(|reviving| reviving != id),
-            Change::CancelEnd(id) => self.undoing.retain(|(undone, _)| undone != id),
+            Change::CancelEnd(id) => drop(self.undone(id)),
             Change::End(_) | Change::DeleteSpace(_) => {}
         }
     }
@@ -282,8 +304,7 @@ impl SessionsView {
             }
             // It still ends: Undo is offered again for the time left.
             Change::CancelEnd(id) => {
-                let at = self.undoing.iter().position(|(undone, _)| undone == id);
-                if let Some((id, until)) = at.map(|at| self.undoing.remove(at))
+                if let Some((id, until)) = self.undone(id)
                     && unix_ms() < until
                 {
                     self.ended.restore(id, until);
@@ -302,16 +323,35 @@ impl SessionsView {
 
     fn watch(row: &Row, tab: &str, cx: &mut Context<Self>) {
         cx.emit(SessionsEvent::Watch {
-            session: row.id.clone(),
+            session: row.key(),
             tab: Tab(tab.to_owned()),
             banner: sessions::watch_banner(row),
         });
     }
 
+    /// What a click on `row` does, unless its session is gone: a list that
+    /// came after the row was drawn can give the id to another session.
+    fn click<F: Fn(&mut Self, &Row, &mut Context<Self>) + 'static>(
+        row: &Row,
+        act: F,
+        cx: &Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<F> {
+        let (view, row) = (cx.weak_entity(), row.clone());
+        move |_, _, cx| {
+            let same = |s: &SessionInfo| s.id == row.id && s.created_ms == row.created_ms;
+            let click = |view: &mut Self, cx: &mut Context<Self>| {
+                if view.listed().iter().any(same) {
+                    act(view, &row, cx);
+                }
+            };
+            view.update(cx, click).ok();
+        }
+    }
+
     fn selected_place(&self, cx: &App) -> Option<usize> {
-        let selected = self.selected.as_deref()?;
+        self.selected.as_ref()?;
         let groups = self.groups(cx);
-        rows(&groups).position(|row| row.id == selected)
+        rows(&groups).position(|row| self.is_selected(row))
     }
 
     /// Brings the row at `place` into view. A heading stands before each
@@ -328,10 +368,11 @@ impl SessionsView {
     pub fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let groups = self.groups(cx);
         let rows: Vec<_> = rows(&groups).collect();
-        let Some(place) = neighbor(&rows, self.selected.as_deref(), forward) else {
+        let at = rows.iter().position(|row| self.is_selected(row));
+        let Some(place) = neighbor(rows.len(), at, forward) else {
             return;
         };
-        self.selected = Some(rows[place].id.clone());
+        self.selected = Some(rows[place].key());
         self.show_place(Some(place));
         cx.notify();
     }
@@ -360,7 +401,8 @@ impl SessionsView {
     }
 
     fn is_selected(&self, row: &Row) -> bool {
-        self.selected.as_ref() == Some(&row.id)
+        (self.selected.as_ref())
+            .is_some_and(|key| key.id == row.id && key.created_ms == row.created_ms)
     }
 
     fn selected_row(&self, cx: &App) -> Option<Row> {
@@ -496,7 +538,7 @@ impl SessionsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let answer = |delete: bool| {
-            cx.listener(move |view: &mut Self, _: &gpui::ClickEvent, _, cx| {
+            cx.listener(move |view: &mut Self, _: &ClickEvent, _, cx| {
                 let change = view.delete_space(delete, cx);
                 view.ask(change, cx);
             })
@@ -566,6 +608,9 @@ impl SessionsView {
                 // On a page the row itself watches a session's only tab.
                 let tabs = row.watchable.len() > usize::from(page);
                 div()
+                    // A press on a row whose id goes to another session before
+                    // the release clicks nothing.
+                    .id(SharedString::from(format!("{}@{}", row.id, row.created_ms)))
                     .flex()
                     .flex_col()
                     .flex_shrink_0()
@@ -579,13 +624,13 @@ impl SessionsView {
 
     /// A page's row as a card, which stands out while its agent asks for the
     /// person or the keys chose it.
-    fn card(&self, card: Div, row: &Row) -> Div {
+    fn card(&self, card: Stateful<Div>, row: &Row) -> Stateful<Div> {
         let chosen = self.is_selected(row);
         card.rounded(theme::RADIUS_SM)
             .border_1()
-            .border_color(match (chosen, row.needs_you) {
-                (true, _) => theme::FG_2,
-                (false, true) => theme::WARNING,
+            .border_color(match (row.needs_you, chosen) {
+                (true, _) => theme::WARNING,
+                (false, true) => theme::FG_2,
                 (false, false) => theme::LINE,
             })
             .map(|card| match chosen {
@@ -608,7 +653,8 @@ impl SessionsView {
     /// One button per tab of the session that can be watched (#9).
     fn watch_buttons(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (left, bottom) = match self.layout {
-            Layout::Page => (42., 6.),
+            // Under the label, beside the avatar.
+            Layout::Page => (44., 8.),
             Layout::Section => (30., 2.),
         };
         div()
@@ -624,14 +670,20 @@ impl SessionsView {
                     .is_some_and(|(session, shown)| *session == row.id && shown.0 == *tab);
                 let id = format!("watch-{}-{tab}", row.id);
                 let hint = sessions::watch_tooltip(self.fresh_stats(), &row.id, tab);
-                let (picked, tab) = (row.clone(), tab.clone());
-                let button = self
-                    .button(id.clone())
+                let tab = tab.clone();
+                let watch = Self::click(row, move |_, row, cx| Self::watch(row, &tab, cx), cx);
+                let button = match self.layout {
+                    Layout::Page => Button::new(SharedString::from(id.clone()))
+                        .small()
+                        .outline(),
+                    Layout::Section => self.button(id.clone()),
+                };
+                let button = button
                     .label(format!("Tab {}", i + 1))
                     .selected(selected)
                     .accessibility_label(format!("Watch tab {} of {}", i + 1, row.label))
                     .disabled(!self.acts)
-                    .on_click(cx.listener(move |_, _, _, cx| Self::watch(&picked, &tab, cx)));
+                    .on_click(watch);
                 self.hinted(format!("{id}-hint"), hint, button)
             }))
     }
@@ -644,7 +696,6 @@ impl SessionsView {
         };
         let (hint, card) = (self.hint.clone(), row.card.join("\n"));
         let (avatar, color) = (row.avatar.clone(), row.color);
-        let (end_id, revive_id) = (row.id.clone(), row.id.clone());
         let (end_tooltip, end_label) = if row.space {
             (
                 "Delete space…",
@@ -720,11 +771,11 @@ impl SessionsView {
             .flex()
             .items_center()
             .gap_2()
+            // To the card's edge, so that a click there watches too.
+            .when(page, |about| about.pl(theme::ui(10.)).py(theme::ui(8.)))
             .when_some(target, |about, tab| {
-                let picked = row.clone();
-                about
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| Self::watch(&picked, &tab, cx)))
+                let watch = Self::click(row, move |_, row, cx| Self::watch(row, &tab, cx), cx);
+                about.cursor_pointer().on_click(watch)
             })
             .child(match &row.avatar {
                 Some(shapes) => avatar_view(shapes, face, row.color),
@@ -743,7 +794,7 @@ impl SessionsView {
             .gap_2()
             .map(|line| match page {
                 // Its card has the rest.
-                true => line.px(theme::ui(10.)).py(theme::ui(8.)),
+                true => line.pr(theme::ui(10.)),
                 false => line
                     .px(theme::ui(4.))
                     .py(theme::ui(3.))
@@ -774,10 +825,14 @@ impl SessionsView {
                     self.button(format!("revive-{}", row.id))
                         .label("Revive")
                         .disabled(!self.acts)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            let change = view.revive(&revive_id);
-                            view.ask(change, cx);
-                        })),
+                        .on_click(Self::click(
+                            row,
+                            |view, row, cx| {
+                                let change = view.revive(&row.id);
+                                view.ask(change, cx);
+                            },
+                            cx,
+                        )),
                 )
             })
             .child(if page && row.ending {
@@ -788,9 +843,14 @@ impl SessionsView {
                     self.button(format!("undo-{}", row.id))
                         .label("Undo")
                         .disabled(!self.acts)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.ask(Some(Change::CancelEnd(end_id.clone())), cx);
-                        })),
+                        .on_click(Self::click(
+                            row,
+                            |view, row, cx| {
+                                let change = view.keep(&row.id);
+                                view.ask(change, cx);
+                            },
+                            cx,
+                        )),
                 )
             } else {
                 self.hinted(
@@ -800,10 +860,14 @@ impl SessionsView {
                         .icon(IconName::Close)
                         .accessibility_label(end_label)
                         .disabled(!self.acts)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            let change = view.end(&end_id, cx);
-                            view.ask(change, cx);
-                        })),
+                        .on_click(Self::click(
+                            row,
+                            |view, row, cx| {
+                                let change = view.end(&row.id, cx);
+                                view.ask(change, cx);
+                            },
+                            cx,
+                        )),
                 )
             })
     }
@@ -883,13 +947,10 @@ fn rows(groups: &Groups) -> impl Iterator<Item = &Row> {
     groups.active.iter().chain(&groups.settled)
 }
 
-/// The place the keys go to from `selected`: the next or the previous row,
+/// The place of `len` the keys go to from `at`: the next or the previous one,
 /// around the ends.
-fn neighbor(rows: &[&Row], selected: Option<&str>, forward: bool) -> Option<usize> {
-    let last = rows.len().checked_sub(1)?;
-    let at = rows
-        .iter()
-        .position(|row| Some(row.id.as_str()) == selected);
+fn neighbor(len: usize, at: Option<usize>, forward: bool) -> Option<usize> {
+    let last = len.checked_sub(1)?;
     Some(match (at, forward) {
         (Some(at), true) if at < last => at + 1,
         (_, true) => 0,
@@ -1008,6 +1069,13 @@ mod tests {
         .unwrap()
     }
 
+    fn key(id: &str) -> SessionKey {
+        SessionKey {
+            id: id.into(),
+            created_ms: 0,
+        }
+    }
+
     fn click(window: &mut VisualTestContext, selector: &'static str) {
         let at = window.debug_bounds(selector).expect(selector).center();
         window.simulate_click(at, Modifiers::none());
@@ -1051,7 +1119,7 @@ mod tests {
         assert_eq!(
             events.take(),
             [SessionsEvent::Watch {
-                session: "w2".into(),
+                session: key("w2"),
                 tab: Tab("t1".into()),
                 banner: "Watching w2 · Chromium".into(),
             }]
@@ -1083,7 +1151,7 @@ mod tests {
         let mut step = |forward, chosen: &str| {
             view.update(window, |view, cx| {
                 view.step(forward, cx);
-                assert_eq!(view.selected.as_deref(), Some(chosen));
+                assert_eq!(view.selected, Some(key(chosen)));
             });
         };
         step(false, "w3");
@@ -1095,11 +1163,11 @@ mod tests {
             view.watch_selected(cx);
             view.revive_selected(cx);
             view.end_selected(cx);
-            view.selected = Some("gone".into());
+            view.selected = Some(key("gone"));
             view.end_selected(cx);
             view.step(true, cx);
-            assert_eq!(view.selected.as_deref(), Some("w1"));
-            view.selected = Some("w3".into());
+            assert_eq!(view.selected, Some(key("w1")));
+            view.selected = Some(key("w3"));
             view.revive_selected(cx);
             // The service is at it already.
             view.revive_selected(cx);
@@ -1171,12 +1239,80 @@ mod tests {
             view.done(&undo);
         });
         assert_eq!(shown(window), ["w1"]);
+        view.update(window, |view, cx| view.disconnect(cx));
+        assert!(window.read(|cx| view.read(cx).ended.hidden().is_empty()));
+        // Undone twice: the first answer is not about the second Undo.
         view.update(window, |view, cx| {
-            view.selected = Some("w1".into());
-            view.disconnect(cx);
-            assert!(view.ended.hidden().is_empty());
-            assert_eq!(view.selected, None, "`w1` is another session now");
+            for _ in 0..2 {
+                view.end("w1", cx).unwrap();
+                assert_eq!(view.undo(cx), Some(undo.clone()));
+            }
+            view.done(&undo);
+            view.failed(&undo, cx);
+            assert_eq!(view.ended.latest(unix_ms()), Some("w1"));
         });
+    }
+
+    /// A restarted service gave the id of the chosen session to another.
+    #[gpui::test]
+    fn neither_a_choice_nor_an_old_row_acts_on_a_session_that_took_the_id(cx: &mut TestAppContext) {
+        let first = session("w1", "active", &["t1"], &[]);
+        let later = SessionInfo {
+            created_ms: 1,
+            ..first.clone()
+        };
+        let stats: Stats = serde_json::from_value(serde_json::json!({"sessions": []})).unwrap();
+        let stats = Rc::new(stats);
+        let (view, events, window) = open(Layout::Page, vec![first.clone()], cx);
+        let at = window.debug_bounds("end-w1-hint").unwrap().center();
+        let old = Instant::now();
+        view.update(window, |view, cx| {
+            view.step(true, cx);
+            assert_eq!(view.selected, Some(key("w1")));
+            view.disconnect(cx);
+            view.set_list(Some(vec![later]), cx);
+            view.end_selected(cx);
+            view.watch_selected(cx);
+            view.show_stats(Some((stats.clone(), old)), cx);
+            assert!(view.fresh_stats().is_none(), "of the service before");
+            view.show_stats(Some((stats, Instant::now())), cx);
+            assert!(view.fresh_stats().is_some());
+        });
+        assert_eq!(events.take(), []);
+
+        // Pressed on the old row, released on the new one.
+        view.update(window, |view, cx| {
+            view.set_list(Some(vec![first.clone()]), cx)
+        });
+        window.run_until_parked();
+        window.simulate_mouse_down(at, gpui::MouseButton::Left, Modifiers::none());
+        let later = SessionInfo {
+            created_ms: 1,
+            ..first.clone()
+        };
+        view.update(window, |view, cx| {
+            view.set_list(Some(vec![later.clone()]), cx)
+        });
+        window.run_until_parked();
+        window.simulate_mouse_up(at, gpui::MouseButton::Left, Modifiers::none());
+        assert_eq!(events.take(), []);
+
+        // Clicked before the new list was drawn.
+        let row = sessions::row(&first, 0);
+        let ends = |view: &mut SessionsView, row: &Row, cx: &mut Context<SessionsView>| {
+            let change = view.end(&row.id, cx);
+            view.ask(change, cx);
+        };
+        let old = view.update(window, |_, cx| SessionsView::click(&row, ends, cx));
+        window.update(|window, cx| old(&ClickEvent::Mouse(Default::default()), window, cx));
+        assert_eq!(events.take(), []);
+        let row = sessions::row(&later, 0);
+        let new = view.update(window, |_, cx| SessionsView::click(&row, ends, cx));
+        window.update(|window, cx| new(&ClickEvent::Mouse(Default::default()), window, cx));
+        assert_eq!(
+            events.take(),
+            [SessionsEvent::Ask(Change::End("w1".into()))]
+        );
     }
 
     #[gpui::test]
@@ -1204,11 +1340,25 @@ mod tests {
         click(window, "undo-w1-hint");
         assert_eq!(events.take(), undo);
         view.update(window, |view, cx| {
+            // The service is at it already.
             view.undo_last(cx);
-            view.selected = Some("w1".into());
+            view.failed(&Change::CancelEnd("w1".into()), cx);
+            view.undo_last(cx);
+            view.done(&Change::CancelEnd("w1".into()));
+            view.selected = Some(key("w1"));
             view.end_selected(cx);
         });
         assert_eq!(events.take(), undo, "Ctrl+Z too, and it cannot end twice");
+        // The list does not say which of two ended last.
+        let two = ["w1", "w2"].map(|id| session(id, "ending", &["t1"], &[]));
+        view.update(window, |view, cx| {
+            view.selected = None;
+            view.set_list(Some(two.to_vec()), cx);
+            view.undo_last(cx);
+            view.selected = Some(key("w1"));
+            view.undo_last(cx);
+        });
+        assert_eq!(events.take(), undo, "the chosen one");
         let (view, _, window) = open(Layout::Section, list, cx);
         assert!(window.debug_bounds("undo-w1-hint").is_none());
         view.update(window, |view, cx| assert_eq!(view.undo(cx), None));

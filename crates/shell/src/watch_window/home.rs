@@ -22,7 +22,7 @@ use super::history::HistoryWindow;
 use super::strip::next_poll;
 use super::usage::UsageWindow;
 use super::{Link, WatchWindow, connect_driver, replace_view};
-use crate::sessions::{Change, POLL_EVERY};
+use crate::sessions::{Change, POLL_EVERY, SessionKey};
 use crate::ui::sessions::{Layout, SessionsEvent, SessionsView};
 use crate::ui::{RAW_KEYS, theme};
 use crate::usage::sample_stats;
@@ -30,6 +30,7 @@ use crate::watched_input::connection_message;
 
 const NOT_RUNNING: &str = "The browser service is not running. It starts when an agent needs it.";
 pub(super) const NO_ANSWER: &str = "The browser service does not answer.";
+const LOST: &str = "The connection to the browser service was lost.";
 const RECONNECTED: &str = "The connection to the browser service was lost. Try again.";
 
 /// How long the service may take for its stats or one change.
@@ -43,10 +44,11 @@ pub(super) fn failure(error: &Error, state_dir: Option<&Path>) -> String {
         error.kind(),
         ErrorKind::ConnectionRefused | ErrorKind::NotFound
     ));
-    if never_ran || stopped {
-        NOT_RUNNING.into()
-    } else {
-        connection_message(error).map_or_else(|| error.to_string(), str::to_owned)
+    match error {
+        _ if never_ran || stopped => NOT_RUNNING.into(),
+        // It stopped under the open connection; the next poll says more.
+        Error::Io(_) => LOST.into(),
+        _ => connection_message(error).map_or_else(|| error.to_string(), str::to_owned),
     }
 }
 
@@ -183,7 +185,7 @@ impl HomeWindow {
         endpoint: Endpoint,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
-        left: Option<String>,
+        left: Option<SessionKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -245,7 +247,7 @@ impl HomeWindow {
                 self.message = message;
                 let before = std::mem::replace(&mut self.connection, connection);
                 self.view.update(cx, |view, cx| {
-                    // The first connection keeps the session the person left.
+                    // Stats read while the first one opened stay.
                     if before != 0 && before != connection {
                         view.disconnect(cx);
                     }
@@ -307,10 +309,11 @@ impl HomeWindow {
         });
     }
 
-    fn watch(&self, session: &str, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+    fn watch(&self, session: &SessionKey, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         let link = Link {
             endpoint: self.endpoint.clone(),
-            session: session.to_owned(),
+            session: session.id.clone(),
+            created_ms: Some(session.created_ms),
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         };
@@ -394,6 +397,8 @@ mod tests {
         assert_eq!(failure(&missing, Some(dir.path())), missing.to_string());
         let refused = Error::Io(ErrorKind::ConnectionRefused.into());
         assert_eq!(failure(&refused, Some(dir.path())), NOT_RUNNING);
+        let broken = Error::Io(ErrorKind::BrokenPipe.into());
+        assert_eq!(failure(&broken, Some(dir.path())), LOST);
     }
 
     #[gpui::test]
@@ -415,7 +420,10 @@ mod tests {
         let window = cx.add_window(|window, cx| {
             let tasks = runtime.handle().clone();
             // Back from watching `w1`.
-            let left = Some("w1".into());
+            let left = Some(SessionKey {
+                id: "w1".into(),
+                created_ms: 0,
+            });
             let view = cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, left, window, cx));
             home = Some(view.clone());
             Root::new(view, window, cx)
@@ -462,8 +470,10 @@ mod tests {
         // The service restarted: what was hidden is another session now.
         press(cx, "delete");
         assert_eq!(asked.try_recv().unwrap(), (3, Change::End("w1".into())));
+        let mut others = sessions;
+        others[0].created_ms = 1;
         home.update(cx, |home, cx| {
-            home.take(Update::Listed(4, Ok(sessions)), cx);
+            home.take(Update::Listed(4, Ok(others)), cx);
         });
         press(cx, "ctrl-z");
         press(cx, "delete");

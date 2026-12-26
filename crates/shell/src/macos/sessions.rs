@@ -41,10 +41,8 @@ impl SessionCommand {
                 return true;
             }
             Self::Change(change) => {
-                if let Err(error) = ask(&change, endpoint).await {
-                    let refused = Update::SessionChange(change, Some(error));
-                    let _ = updates.send(refused).await;
-                }
+                let error = ask(&change, endpoint).await.err();
+                let _ = updates.send(Update::SessionChange(change, error)).await;
             }
         }
         let sessions = endpoint.list_sessions().await.ok();
@@ -81,7 +79,7 @@ impl SessionsUi {
                 session,
                 tab,
                 banner,
-            } => shell.watch_tab(session.clone(), tab.clone(), banner.clone(), cx),
+            } => shell.watch_tab(session.id.clone(), tab.clone(), banner.clone(), cx),
             SessionsEvent::Ask(change) => {
                 shell.change_session(change.clone(), cx);
             }
@@ -496,14 +494,15 @@ mod tests {
             .update(cx, |shell, _, cx| shell.end_session(first.clone(), cx))
             .unwrap();
         check_counts(cx, (1, 1));
-        dispatch(cx, commands.try_recv().unwrap(), 1);
+        // The answer, then the list.
+        dispatch(cx, commands.try_recv().unwrap(), 2);
         assert_eq!(state(&first), Some(SessionState::Ending));
 
         window
             .update(cx, |shell, _, cx| shell.undo_end(cx))
             .unwrap();
         check_counts(cx, (2, 1));
-        dispatch(cx, commands.try_recv().unwrap(), 1);
+        dispatch(cx, commands.try_recv().unwrap(), 2);
         assert_eq!(state(&first), Some(SessionState::Active));
 
         window
@@ -519,7 +518,7 @@ mod tests {
             .update(cx, |shell, _, cx| shell.end_session(second.clone(), cx))
             .unwrap();
         check_counts(cx, (2, 0));
-        dispatch(cx, commands.try_recv().unwrap(), 1);
+        dispatch(cx, commands.try_recv().unwrap(), 2);
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), async {
                 while endpoint

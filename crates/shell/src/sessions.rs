@@ -26,9 +26,17 @@ pub const POLL_EVERY: Duration = Duration::from_secs(5);
 /// Longer texts an agent wrote end in an ellipsis.
 const MAX_TOLD: usize = 200;
 
+/// One session. A restarted service can give its id to another, made later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionKey {
+    pub id: String,
+    pub created_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub id: String,
+    pub created_ms: u64,
     /// The session's chip color, as `0xRRGGBB`.
     pub color: u32,
     pub glyph: String,
@@ -85,6 +93,13 @@ pub struct Groups {
 }
 
 impl Row {
+    pub fn key(&self) -> SessionKey {
+        SessionKey {
+            id: self.id.clone(),
+            created_ms: self.created_ms,
+        }
+    }
+
     /// The tab to watch when the person picks the session: the first one
     /// that asks for them, else the one opened last.
     pub fn tab(&self) -> Option<&str> {
@@ -244,6 +259,7 @@ pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
     let card = card(session, space, worktree, now_ms);
     Row {
         id: session.id.clone(),
+        created_ms: session.created_ms,
         color,
         glyph,
         avatar: session

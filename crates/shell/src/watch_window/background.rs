@@ -256,6 +256,7 @@ impl Background {
         Link {
             endpoint: self.endpoint.clone(),
             session,
+            created_ms: None,
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         }

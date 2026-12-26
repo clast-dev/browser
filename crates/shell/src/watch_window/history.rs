@@ -14,6 +14,7 @@ use tokio::time::timeout;
 use super::home::{HomeWindow, NO_ANSWER, failure};
 use super::replace_view;
 use crate::history::{Change, change};
+use crate::sessions::SessionKey;
 use crate::ui::history::{Back, HistoryEvent, HistoryView};
 use crate::ui::theme;
 
@@ -67,7 +68,7 @@ pub(super) struct HistoryWindow {
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
     /// The session marked in the list the person came from.
-    selected: Option<String>,
+    selected: Option<SessionKey>,
     /// The keys that opened the screen are still down, and their repeats do
     /// not close it.
     held: bool,
@@ -84,7 +85,7 @@ impl HistoryWindow {
         endpoint: Endpoint,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
-        selected: Option<String>,
+        selected: Option<SessionKey>,
         held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
