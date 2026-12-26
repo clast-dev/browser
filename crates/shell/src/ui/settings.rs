@@ -483,13 +483,29 @@ impl SettingsView {
     }
 
     /// Saves what the person typed and has not saved, for a window that
-    /// goes on before the field hears that it lost the focus.
-    pub fn save_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// goes on before the field hears that it lost the focus. Returns `false`
+    /// after showing a refusal the person has not seen yet.
+    pub fn save_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let typed = |key: &Key| self.typed.contains(key.name());
+        let mut refused = None;
         for key in Key::ALL.into_iter().filter(typed).collect::<Vec<_>>() {
+            let seen = self.error(key.name()).cloned();
             let text = self.inputs[key.name()].read(cx).value();
             self.save_field(key, &text, window, cx);
+            let error = self.error(key.name());
+            if error.is_some() && error != seen.as_ref() {
+                refused.get_or_insert(key);
+            }
         }
+        let Some(key) = refused else {
+            return true;
+        };
+        if !self.section.keys().contains(&key)
+            && let Some(&section) = (self.offer.sections.iter()).find(|s| s.keys().contains(&key))
+        {
+            self.open(section, cx);
+        }
+        false
     }
 
     /// Adds what the ports' field holds to the list. An emptied field only
@@ -1144,17 +1160,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (view, events, cx) = open_with_events(OFFER, dir.path(), cx);
         let input = view.read_with(cx, |view, _| view.inputs[Key::MaxLoaded.name()].clone());
-        input.update_in(cx, |input, window, cx| {
-            input.set_value("", window, cx);
-            input.insert("4".to_owned(), window, cx);
-        });
-        cx.run_until_parked();
+        let type_in = |text: &'static str, cx: &mut VisualTestContext| {
+            input.update_in(cx, |input, window, cx| {
+                input.set_value("", window, cx);
+                input.insert(text.to_owned(), window, cx);
+            });
+            cx.run_until_parked();
+        };
+        let save = |cx: &mut VisualTestContext| {
+            let saved = view.update_in(cx, |view, window, cx| view.save_typed(window, cx));
+            let file = service::File::read(dir.path()).unwrap();
+            (saved, file.get(Key::MaxLoaded).map(str::to_owned))
+        };
+        type_in("4", cx);
         assert!(!service::path(dir.path()).exists());
-        view.update_in(cx, |view, window, cx| view.save_typed(window, cx));
-        let file = service::File::read(dir.path()).unwrap();
-        assert_eq!(file.get(Key::MaxLoaded), Some("4"));
-        view.update_in(cx, |view, window, cx| view.save_typed(window, cx));
+        assert_eq!(save(cx), (true, Some("4".to_owned())));
+        assert_eq!(save(cx), (true, Some("4".to_owned())));
         assert_eq!(events.take(), [SettingsEvent::Saved], "once");
+
+        // A refusal is shown once, also from another section.
+        type_in("many", cx);
+        view.update(cx, |view, cx| view.open(Section::Service, cx));
+        assert_eq!(save(cx), (false, Some("4".to_owned())));
+        assert_eq!(view.read_with(cx, |view, _| view.section()), Section::Tabs);
+        assert_eq!(save(cx), (true, Some("4".to_owned())), "seen, so dropped");
     }
 
     /// A value the service does not run with yet waits for a restart, which

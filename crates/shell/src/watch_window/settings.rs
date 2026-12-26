@@ -56,7 +56,7 @@ const OFFER: Offer = Offer {
     },
     describe: |section| match section {
         Section::Tabs if cfg!(target_os = "linux") => {
-            "Choose the engine for new agent workspaces, and manage idle tabs. Firefox tabs only freeze: they do not sleep, and no limit unloads them."
+            "Choose the engine for new agent workspaces, and manage idle tabs. Sleep and the limit are for Chromium: an idle Firefox tab only slows down."
         }
         Section::Tabs => "Choose the engine for new agent workspaces, and manage idle tabs.",
         Section::Agents => "How often a tab you watch or drive is drawn.",
@@ -117,7 +117,8 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         window.set_window_title("Clast Browser — Settings");
-        let focus = cx.focus_handle();
+        // Tab comes back to it after the last control, for the arrows.
+        let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
         let view = cx.new(|cx| SettingsView::new(state_dir, OFFER, focus.clone(), window, cx));
         let (ask, asks) = mpsc::unbounded_channel();
@@ -161,9 +162,12 @@ impl SettingsWindow {
         }
     }
 
+    /// Closes unless what was typed is refused: the person reads why first,
+    /// and leaves with the same again.
     fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.view.update(cx, |view, cx| view.save_typed(window, cx));
-        self.close(window, cx);
+        if self.view.update(cx, |view, cx| view.save_typed(window, cx)) {
+            self.close(window, cx);
+        }
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -363,6 +367,9 @@ mod tests {
         cx.update(|window, cx| window.focus_next(cx));
         press(cx, "up", false);
         assert_eq!(section(cx), Section::Service, "the search has the focus");
+        cx.update(|window, cx| window.focus_prev(cx));
+        press(cx, "up", false);
+        assert_eq!(section(cx), Section::Journal, "back from the search");
     }
 
     #[gpui::test]
