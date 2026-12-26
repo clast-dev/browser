@@ -29,8 +29,9 @@ use crate::ui::{RAW_KEYS, theme};
 use crate::usage::sample_stats;
 use crate::watched_input::connection_message;
 
-const NOT_RUNNING: &str = "The browser service is not running. It starts when an agent needs it.";
-const OTHER_STATE_DIR: &str = "The files of this browser service are not where this window looks. Quit Clast Browser and start it again with CLAST_BROWSER_STATE_DIR set to the service's state directory.";
+pub(super) const NOT_RUNNING: &str =
+    "The browser service is not running. It starts when an agent needs it.";
+pub(super) const OTHER_STATE_DIR: &str = "The files of this browser service are not where this window looks. Quit Clast Browser and start it again with CLAST_BROWSER_STATE_DIR set to the service's state directory.";
 pub(super) const NO_ANSWER: &str = "The browser service does not answer.";
 const LOST: &str = "The connection to the browser service was lost.";
 const RECONNECTED: &str = "The connection to the browser service was lost. Try again.";

@@ -375,7 +375,9 @@ value in the file, a flag or a variable, refuses the start with
 On Linux and Windows, **Settings** in the window's session list, or Ctrl+,,
 changes the keys that work there: idle tabs, the agents' engine, sessions, the
 frame rates, the journal and when the service stops. It shows which saved
-values wait until the service next starts.
+values wait until the service next starts. While a service with another state
+directory answers, it shows no settings and asks for `CLAST_BROWSER_STATE_DIR`:
+that service would not read them.
 
 On Mac, choose both defaults in **Settings → Tabs**. Automatic opens personal
 tabs in WebKit. File → New WebKit Tab and File → New Chromium Tab override
