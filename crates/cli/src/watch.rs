@@ -255,7 +255,12 @@ async fn workspace(endpoint: &Endpoint, key: Option<&str>) -> Result<String, Err
     match key {
         Some(key) => endpoint.auto_workspace_token(Some(key)).await,
         None => Err(Error::Protocol(
-            "no workspace to watch: set CLAST_BROWSER_TOKEN, run inside a harness session (T3 Code, Claude Code, Codex) or open the Clast Browser window".into(),
+            if cfg!(target_os = "macos") {
+                "no workspace to watch: set CLAST_BROWSER_TOKEN, run inside a harness session (T3 Code, Claude Code, Codex) or open the Clast Browser window"
+            } else {
+                "no workspace to watch: set CLAST_BROWSER_TOKEN or run inside a harness session (T3 Code, Claude Code, Codex)"
+            }
+            .into(),
         )),
     }
 }

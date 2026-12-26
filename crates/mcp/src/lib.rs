@@ -1297,6 +1297,9 @@ impl OwnBuild {
             .is_some_and(|now| now != started && older_build(&now, service).is_none());
         let fix = if replaced {
             "Ask the person to restart this MCP server, or start a new agent session: its program is already updated."
+        } else if cfg!(not(target_os = "macos")) {
+            // The window has no settings here before #540.
+            "Ask the person to register the newer clast-browser with this agent, and then restart this MCP server."
         } else {
             "Ask the person to open Clast Browser, choose Connect, Fix or Retry for this agent under Settings > Agents (or register the newer clast-browser with it), and then restart this MCP server."
         };

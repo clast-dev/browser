@@ -132,10 +132,20 @@ async fn the_cli_joins_the_shell_once_and_asks_again_after_a_revoke() {
     assert_eq!(code, 1, "{err}");
     let hint = if cfg!(windows) {
         "in PowerShell: $env:CLAST_BROWSER_TOKEN"
-    } else {
+    } else if cfg!(target_os = "macos") {
         "open the Clast Browser window"
+    } else {
+        "eval \"$(clast-browser workspace)\""
     };
     assert!(err.contains(hint), "{err}");
+    // #927: elsewhere the window takes no joins.
+    let window = err.contains("Clast Browser window");
+    assert_eq!(window, cfg!(target_os = "macos"), "{err}");
+    let (code, _, err) = finished(run(state, &["notes", "watch"]).await).await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("set CLAST_BROWSER_TOKEN"), "{err}");
+    let window = err.contains("Clast Browser window");
+    assert_eq!(window, cfg!(target_os = "macos"), "{err}");
     let mut owner = Client::connect(&socket, &owner).await.unwrap();
     assert!(owner.browser().list_sessions().await.unwrap().is_empty());
 

@@ -1043,9 +1043,9 @@ A restarted server still resumes its harness session with the same engine.
 A `CLAST_BROWSER_TOKEN` selects its existing workspace. The server reports
 on stderr when it ignores an explicit engine in favor of that token.
 
-With the Clast Browser window open, the CLI needs no token: its first run
-joins the window and acts there (see [Joining](#joining-by-approval) for
-the Allow prompt you can turn on). It keeps the
+On a Mac with the Clast Browser window open, the CLI needs no token: its
+first run joins the window and acts there (see
+[Joining](#joining-by-approval) for the Allow prompt you can turn on). It keeps the
 grant in `<state dir>/cli-grant` (readable by you only), so later runs do
 not ask again. A grant revoked in **File → Manage Approved Agents**, or one
 of a window that is gone, is forgotten and the next run asks again. With no
