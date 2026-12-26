@@ -29,6 +29,11 @@ async fn serve(answer: watch::Receiver<bool>) -> String {
                 let body = if request[..read].starts_with(b"GET /late?") {
                     let _ = answer.wait_for(|answers| *answers).await;
                     "<title>late</title><input type=password value=hunter2>"
+                } else if request[..read].starts_with(b"GET /noisy ") {
+                    // More messages than the events on their way may be.
+                    "<a href=/ onclick='this.href=`/late?`; setTimeout(() => {
+                        for (let i = 0; i < 5000; i++) console.log(i) }, 40)' target=_blank \
+                        style='position:fixed;inset:0'>open</a>"
                 } else {
                     "<a href=/ onclick='this.href=`/late?${Math.random()}`' target=_blank \
                         style='position:fixed;inset:0'>open</a>"
@@ -210,4 +215,22 @@ async fn a_stopped_first_page_can_be_left_and_shown_again() {
     // As long as the window tries.
     let again = tokio::time::timeout(Duration::from_secs(2), again);
     again.await.expect("the stream before has ended");
+}
+
+#[tokio::test]
+async fn a_noisy_page_keeps_no_new_tab_waiting() {
+    let (_chromium, context, _answer, origin) = start(DEADLINE * 5).await;
+    let noisy = format!("{origin}/noisy");
+    let opener = context.open_tab(Some(&noisy)).await.unwrap();
+    let click = DriveInput::Click {
+        at: [40., 40.],
+        count: 1,
+    };
+    context.drive(&opener, &click).await.unwrap();
+    // While the popup's setup waits and the messages come.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let tab = context.open_tab(Some(&origin)).await.unwrap();
+        context.snapshot(&tab).await.unwrap();
+    }
 }

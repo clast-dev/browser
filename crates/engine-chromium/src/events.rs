@@ -67,6 +67,7 @@ pub async fn watch(
         main: target,
         pending: None,
         loading: None,
+        first: First::default(),
     };
     loop {
         let kinds = match events.recv().await {
@@ -102,6 +103,17 @@ struct Page {
     pending: Option<String>,
     /// The committed document whose load event has not fired yet.
     loading: Option<String>,
+    first: First,
+}
+
+/// How far a tab's first page is.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum First {
+    #[default]
+    Awaited,
+    /// None came. What Chromium says next is of the blank page under it.
+    Failed,
+    Past,
 }
 
 impl Page {
@@ -129,6 +141,7 @@ impl Page {
                     return Vec::new();
                 };
                 self.pending = None;
+                self.first = First::Past;
                 let fragment = str_at(p, "/frame/urlFragment").unwrap_or("");
                 let url = bounded(&format!("{url}{fragment}"));
                 // A document back from the back-forward cache is loaded
@@ -147,13 +160,14 @@ impl Page {
                     TabEventKind::Load(LoadState::Loading),
                 ]
             }
-            // Once a first page fails, Chromium tells of the blank page it
-            // had begun with, whose end it never tells (#801).
+            // Chromium says so of the blank page the tab began with, but
+            // never that it is complete (#801).
             "Page.lifecycleEvent"
                 if in_main
                     && str_at(p, "/name") == Some("DOMContentLoaded")
-                    && self.loading.is_none() =>
+                    && self.first == First::Failed =>
             {
+                self.first = First::Past;
                 Vec::new()
             }
             "Page.lifecycleEvent" if in_main && str_at(p, "/name") == Some("load") => {
@@ -165,11 +179,16 @@ impl Page {
             // (stopped, connection dropped). Either way it is over.
             // Both can be unfinished (a redirect started while the document
             // loaded); one stop ends both, the older first.
-            "Page.frameStoppedLoading" if in_main => [self.loading.take(), self.pending.take()]
-                .into_iter()
-                .flatten()
-                .map(|url| TabEventKind::NavigationFailed { url })
-                .collect(),
+            "Page.frameStoppedLoading" if in_main => {
+                if self.first == First::Awaited && self.pending.is_some() {
+                    self.first = First::Failed;
+                }
+                [self.loading.take(), self.pending.take()]
+                    .into_iter()
+                    .flatten()
+                    .map(|url| TabEventKind::NavigationFailed { url })
+                    .collect()
+            }
             _ => page_event(method, p, &self.main).into_iter().collect(),
         }
     }
@@ -228,6 +247,7 @@ mod tests {
             main: "T".into(),
             pending: None,
             loading: None,
+            first: First::default(),
         };
         let started =
             json!({"frameId": "T", "url": "http://a/", "navigationType": "differentDocument"});
@@ -275,6 +295,7 @@ mod tests {
             main: "T".into(),
             pending: None,
             loading: None,
+            first: First::default(),
         };
         let started =
             json!({"frameId": "T", "url": "http://a/", "navigationType": "differentDocument"});
@@ -286,8 +307,11 @@ mod tests {
                 url: "http://a/".into()
             }]
         );
-        let blank = json!({"frameId": "T", "name": "DOMContentLoaded"});
-        assert_eq!(page.on("Page.lifecycleEvent", &blank), vec![]);
+        let ready = json!({"frameId": "T", "name": "DOMContentLoaded"});
+        assert_eq!(page.on("Page.lifecycleEvent", &ready), vec![]);
+        // A document a script writes there counts.
+        let interactive = vec![TabEventKind::Load(LoadState::Interactive)];
+        assert_eq!(page.on("Page.lifecycleEvent", &ready), interactive);
     }
 
     /// A back-forward-cache restore is complete at its commit, and the stop
@@ -298,6 +322,7 @@ mod tests {
             main: "T".into(),
             pending: None,
             loading: None,
+            first: First::default(),
         };
         let back = json!({"frameId": "T", "url": "http://a/", "navigationType": "historyDifferentDocument"});
         assert_eq!(page.on("Page.frameStartedNavigating", &back).len(), 1);
@@ -325,6 +350,7 @@ mod tests {
             main: "T".into(),
             pending: None,
             loading: None,
+            first: First::default(),
         };
         let history = json!({"frameId": "T", "url": "http://a/204", "navigationType": "historyDifferentDocument"});
         assert_eq!(page.on("Page.frameStartedNavigating", &history).len(), 1);

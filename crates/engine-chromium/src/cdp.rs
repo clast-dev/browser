@@ -290,11 +290,14 @@ pub struct Shown {
     pub default_answer: Option<String>,
 }
 
+const ATTACHED: &str = "Target.attachedToTarget";
+
 /// The writing end of the pipe.
 struct Commands {
     next_id: AtomicU64,
     out: mpsc::UnboundedSender<Vec<u8>>,
     file_events: Mutex<Option<Vec<mpsc::Sender<Event>>>>,
+    held_pages: Mutex<Vec<mpsc::UnboundedSender<Event>>>,
 }
 
 impl Commands {
@@ -311,6 +314,20 @@ impl Commands {
         let mut bytes = serde_json::to_vec(&msg).expect("serializable");
         bytes.push(0);
         let _ = self.out.send(bytes);
+    }
+
+    /// Whether somebody took the page in `params` that waits to be resumed.
+    fn held_page(&self, params: &Value) -> bool {
+        let mut takers = lock(&self.held_pages);
+        takers.retain(|taker| {
+            let event = Event {
+                session: None,
+                method: ATTACHED.to_owned(),
+                params: params.clone(),
+            };
+            taker.send(event).is_ok()
+        });
+        !takers.is_empty()
     }
 
     fn file_event(&self, session: Option<&str>, method: &str, params: &Value) {
@@ -539,6 +556,15 @@ impl Cdp {
             routes.retain(|route| !route.is_closed());
             routes.push(send);
         }
+        receive
+    }
+
+    /// Each page the browser holds until its session resumes it, off the
+    /// broadcast: a page whose event a busy one pushed out would wait for
+    /// good (#801).
+    pub fn subscribe_held_pages(&self) -> mpsc::UnboundedReceiver<Event> {
+        let (send, receive) = mpsc::unbounded_channel();
+        lock(&self.commands.held_pages).push(send);
         receive
     }
 
@@ -790,6 +816,14 @@ impl Revision {
         if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
             tracked.first_page = true;
         }
+    }
+
+    /// Whether that page is on its way ([`Revision::first_page_later`]).
+    pub fn opens_first_page(&self) -> bool {
+        let first = lock(&self.revisions)
+            .get(&self.session)
+            .is_some_and(|tracked| tracked.first_page);
+        first && self.opening()
     }
 
     /// Whether the reader sends [`show`] once a document is there: the page
@@ -1122,6 +1156,7 @@ impl Browser {
             next_id: AtomicU64::new(1),
             out,
             file_events: Mutex::new(Some(Vec::new())),
+            held_pages: Mutex::default(),
         });
         // Weak: the writer ends with the last sender.
         let reader_commands = Arc::downgrade(&commands);
@@ -1320,6 +1355,13 @@ fn read_loop(
                 .map(Value::take)
                 .unwrap_or(Value::Null);
             if session.is_none() && worker_event(&mut workers, &revisions, &method, &params) {
+                continue;
+            }
+            if session.is_none()
+                && method == ATTACHED
+                && params["waitingForDebugger"] == true
+                && (commands.upgrade()).is_some_and(|commands| commands.held_page(&params))
+            {
                 continue;
             }
             // Recorded before any state below changes, so a caller that saw
@@ -2094,6 +2136,7 @@ pub(crate) mod tests {
                 next_id: AtomicU64::new(1),
                 out,
                 file_events: Mutex::new(Some(Vec::new())),
+                held_pages: Mutex::default(),
             }),
             launch_failure: Arc::default(),
             timeout,

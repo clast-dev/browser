@@ -1316,8 +1316,6 @@ struct Tab {
     /// The script writing back the sessionStorage of the unloaded tab this
     /// page replaced, until its first navigation is done.
     restoring_storage: std::sync::Mutex<Option<String>>,
-    /// Its setup waits for its first page ([`Shared::finish_setup`]).
-    setting_up: Arc<AtomicBool>,
 }
 
 /// What a tab showed before [`Shared::leave_held`].
@@ -2824,9 +2822,9 @@ impl Shared {
             .is_some();
         // A page that crashed runs nothing to stop.
         let crashed = self.cdp.crashed(&tab.session);
-        // One without a page yet would answer none of this.
-        let empty = tab.setting_up.load(Ordering::Relaxed);
-        if *frozen || picking || crashed || empty || !unused_but(tab, idle, 1) {
+        // It would answer none of this.
+        let opening = tab.revision.opens_first_page();
+        if *frozen || picking || crashed || opening || !unused_but(tab, idle, 1) {
             return Ok(false);
         }
         // Marked first: a freeze whose reply times out may still reach the
@@ -3152,7 +3150,6 @@ impl Shared {
             notes_drawn: Mutex::default(),
             restyled: Arc::default(),
             restoring_storage: std::sync::Mutex::default(),
-            setting_up: Arc::default(),
         };
         if let Some(attached) = self
             .attached
@@ -3218,10 +3215,7 @@ impl Shared {
             let wait = until.saturating_duration_since(Instant::now());
             match tokio::time::timeout(wait, &mut answers).await {
                 Ok(answered) => answered?,
-                Err(_) => {
-                    tab.setting_up.store(true, Ordering::Relaxed);
-                    return Ok((tab, Some((answers, ask))));
-                }
+                Err(_) => return Ok((tab, Some((answers, ask)))),
             }
         } else {
             for (method, params) in setup {
@@ -3248,7 +3242,6 @@ impl Shared {
         // Weak, and without the tab: a silent page keeps neither its context
         // nor its place among the loaded tabs.
         let (this, target) = (Arc::downgrade(self), tab.target.clone());
-        let setting_up = tab.setting_up.clone();
         tokio::spawn(async move {
             let mut set_up = answers.await;
             let Some(this) = this.upgrade() else { return };
@@ -3265,7 +3258,6 @@ impl Shared {
             if set_up.is_err() {
                 this.close_target(&target).await;
             }
-            setting_up.store(false, Ordering::Relaxed);
         });
     }
 
@@ -5235,6 +5227,7 @@ impl Opens {
 /// decided on.
 struct PageDiscovery {
     events: tokio::sync::broadcast::Receiver<cdp::Event>,
+    held: tokio::sync::mpsc::UnboundedReceiver<cdp::Event>,
     seen: HashSet<String>,
 }
 
@@ -5304,10 +5297,12 @@ impl ChromiumContext {
 
     async fn discover_pages(&self) -> Result<PageDiscovery> {
         let events = self.cdp.subscribe();
+        let held = self.cdp.subscribe_held_pages();
         let (method, params) = cdp::discover(true);
         self.cdp.call(None, method, params).await.map_err(engine)?;
         Ok(PageDiscovery {
             events,
+            held,
             seen: HashSet::new(),
         })
     }
@@ -5359,6 +5354,9 @@ impl ChromiumContext {
                         // A missed popup is found by this scan.
                         Err(RecvError::Lagged(_)) => {}
                         Err(RecvError::Closed) => return,
+                    },
+                    Some(e) = discovery.held.recv() => if !opens.hear(&e) {
+                        continue;
                     },
                     Some(asks) = asked.recv() => waiting = Some(asks),
                 }
@@ -5413,6 +5411,9 @@ impl ChromiumContext {
                 Err(TryRecvError::Lagged(_)) => again = true,
                 Err(_) => break,
             }
+        }
+        while let Ok(e) = discovery.held.try_recv() {
+            again |= opens.hear(&e);
         }
         self.let_go(opens).await;
         let seen = &mut discovery.seen;
