@@ -140,3 +140,34 @@ impl Shell {
             .child(self.usage.view.clone())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    #[gpui::test]
+    fn the_window_says_when_it_cannot_keep_the_gauges_options(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        // A folder in the place of the file.
+        std::fs::create_dir(dir.path().join("usage-indicator")).unwrap();
+        let preferences = Some(dir.path().to_owned());
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.toggle_usage(window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("2");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-Memory").is_some());
+        let error = cx.read(|cx| shell.read(cx).error.clone()).unwrap();
+        assert!(
+            error.starts_with("Could not save the usage indicator"),
+            "{error}"
+        );
+    }
+}
