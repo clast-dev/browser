@@ -418,11 +418,15 @@ mod tests {
     async fn a_service_with_another_state_directory_is_told_apart_from_none() {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = endpoint(dir.path());
+        let stopped = |read: &Read| matches!(read, Read::Unknown(why) if why == NOT_RUNNING);
         let read = read_settings(&endpoint).await;
-        assert!(matches!(read, Read::Unknown(_)), "no service: {read:?}");
-        let _service = local::listen(&endpoint.socket).unwrap();
+        assert!(stopped(&read), "no service: {read:?}");
+        let service = local::listen(&endpoint.socket).unwrap();
         let read = read_settings(&endpoint).await;
         assert!(matches!(read, Read::Elsewhere), "no token here: {read:?}");
+        drop(service);
+        let read = read_settings(&endpoint).await;
+        assert!(stopped(&read), "only this ends a mismatch: {read:?}");
     }
 
     /// A service that refuses the token `old`, and hangs up on another one.
