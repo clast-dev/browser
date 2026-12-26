@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::history::HistoryWindow;
+use super::settings::SettingsWindow;
 use super::strip::next_poll;
 use super::usage::UsageWindow;
 use super::{Link, WatchWindow, connect_driver, replace_view};
@@ -281,7 +282,8 @@ impl HomeWindow {
             "tab" => view.update(cx, |view, cx| view.step(!modifiers.shift, cx)),
             "down" => view.update(cx, |view, cx| view.step(true, cx)),
             "up" => view.update(cx, |view, cx| view.step(false, cx)),
-            "h" | "u" | "z" if control && event.is_held => {}
+            "h" | "u" | "z" | "," if control && event.is_held => {}
+            "," if control => self.show_settings(window, cx),
             "h" if control => self.show_history(true, window, cx),
             "u" if control => self.show_usage(window, cx),
             "z" if control => view.update(cx, |view, cx| view.undo_last(cx)),
@@ -309,6 +311,18 @@ impl HomeWindow {
         let (svg, selected) = (self.svg.clone(), self.view.read(cx).selected.clone());
         replace_view(window, cx, |window, cx| {
             UsageWindow::new(endpoint, tasks, svg, selected, window, cx)
+        });
+    }
+
+    fn show_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // A service reached without its files has no settings to change here.
+        let Some(state_dir) = self.endpoint.state_dir.clone() else {
+            return;
+        };
+        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
+        let (svg, selected) = (self.svg.clone(), self.view.read(cx).selected.clone());
+        replace_view(window, cx, |window, cx| {
+            SettingsWindow::new(endpoint, state_dir, tasks, svg, selected, window, cx)
         });
     }
 
@@ -373,7 +387,12 @@ impl Render for HomeWindow {
                     )
                     .child(button("history", "History").on_click(
                         cx.listener(|home, _, window, cx| home.show_history(false, window, cx)),
-                    )),
+                    ))
+                    .when(self.endpoint.state_dir.is_some(), |strip| {
+                        strip.child(button("settings", "Settings").on_click(
+                            cx.listener(|home, _, window, cx| home.show_settings(window, cx)),
+                        ))
+                    }),
             )
             .children(refused.map(|error| line(error).text_color(theme::NEGATIVE)))
             .map(|home| match &self.message {

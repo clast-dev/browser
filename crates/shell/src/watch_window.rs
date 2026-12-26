@@ -31,6 +31,7 @@ mod background;
 mod history;
 mod home;
 mod popup;
+mod settings;
 mod strip;
 mod usage;
 
