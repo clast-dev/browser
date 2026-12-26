@@ -6,9 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clast_browser_avatar::{Shape, avatar};
 use clast_browser_sdk::{
-    BrowserMode, PidCheck, ProcessStats, Provenance, SESSION_COLORS, SessionInfo, SessionState,
-    Stats, TabStats,
+    BrowserMode, Endpoint, ErrorCode, HumanRequestInfo, PidCheck, ProcessStats, Provenance,
+    SESSION_COLORS, SessionInfo, SessionState, Stats, TabStats,
 };
+
+use crate::status::reason;
+use crate::watched_input::visible_char;
 
 /// A session with no agent call for this long shows an "idle" hint.
 pub const IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -34,6 +37,10 @@ pub struct Row {
     /// No agent call for [`IDLE_AFTER`].
     pub idle: bool,
     pub needs_you: bool,
+    /// What its agent asks the person for, one line for each request.
+    pub needs: Vec<String>,
+    /// The tabs it asks in.
+    pub asked: Vec<String>,
     pub ending: bool,
     /// Settled rows: how long it stays, or that it stays until ended.
     pub keeps: Option<String>,
@@ -75,6 +82,14 @@ pub struct Groups {
 }
 
 impl Row {
+    /// The tab to watch when the person picks the session: the first one
+    /// that asks for them, else the one opened last.
+    pub fn tab(&self) -> Option<&str> {
+        let watchable = |asked: &String| self.watchable.iter().find(|tab| canonical(tab) == *asked);
+        let tab = self.asked.iter().find_map(watchable);
+        tab.or(self.watchable.last()).map(String::as_str)
+    }
+
     /// The line under the label: tabs, then what the person should know.
     pub fn detail(&self) -> String {
         let tabs = if self.tabs == 1 {
@@ -93,6 +108,35 @@ impl Row {
             .chain(hints.into_iter().flatten())
             .collect::<Vec<_>>()
             .join(" · ")
+    }
+}
+
+/// Something the person asks the service to do with a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Change {
+    End(String),
+    /// Ends a project's own space, with its logins and tabs; the person
+    /// confirmed it.
+    DeleteSpace(String),
+    CancelEnd(String),
+    Revive(String),
+}
+
+impl Change {
+    /// Asks the service on `endpoint`, or says for the person why it did not
+    /// happen.
+    pub(crate) async fn run(&self, endpoint: &Endpoint) -> Result<(), String> {
+        let (done, what) = match self {
+            Self::End(id) => (endpoint.end_session(id).await, "end the session"),
+            Self::DeleteSpace(id) => (endpoint.delete_space(id).await, "delete the space"),
+            Self::CancelEnd(id) => (endpoint.cancel_end(id).await, "undo"),
+            Self::Revive(id) => (endpoint.revive_session(id).await, "revive the session"),
+        };
+        match (self, done) {
+            // It ended by itself since the list was read.
+            (Self::End(_), Err(error)) if error.code() == Some(ErrorCode::UnknownSession) => Ok(()),
+            (_, done) => done.map_err(|error| format!("Could not {what}: {error}")),
+        }
     }
 }
 
@@ -120,6 +164,17 @@ pub fn add_backstage(
 ) {
     for row in groups.active.iter_mut().filter(|row| backstage(&row.id)) {
         if let Some(session) = sessions.iter().find(|s| s.id == row.id) {
+            row.watchable.clone_from(&session.open_tabs);
+        }
+    }
+}
+
+/// Offers the open tabs of the settled headless sessions too: watching one
+/// loads it again. The Mac's sidebar leaves them out.
+pub(crate) fn add_settled(groups: &mut Groups, sessions: &[SessionInfo]) {
+    for row in &mut groups.settled {
+        let session = sessions.iter().find(|session| session.id == row.id);
+        if let Some(session) = session.filter(|s| s.mode == Some(BrowserMode::Headless)) {
             row.watchable.clone_from(&session.open_tabs);
         }
     }
@@ -187,6 +242,12 @@ pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
         tabs: session.tabs,
         idle,
         needs_you: !session.human_requests.is_empty(),
+        needs: session.human_requests.iter().map(needs).collect(),
+        asked: session
+            .human_requests
+            .iter()
+            .map(|request| canonical(&request.tab))
+            .collect(),
         ending: session.state == SessionState::Ending,
         keeps,
         card,
@@ -224,6 +285,44 @@ pub(crate) fn engine_name(engine: Option<&str>) -> String {
 /// The line above a watched tab: "Watching <session> · Chromium".
 pub fn watch_banner(row: &Row) -> String {
     format!("Watching {} · {}", row.label, row.engine)
+}
+
+/// What `request` asks, on one line.
+fn needs(request: &HumanRequestInfo) -> String {
+    let needs = format!("Needs you: {}", reason(request.reason));
+    match clean(request.detail.as_deref().unwrap_or_default()).as_str() {
+        "" => needs,
+        detail => format!("{needs} — {detail}"),
+    }
+}
+
+/// The id the tab list uses: the service also accepts `t1@0` for `t1`.
+pub(crate) fn canonical(tab: &str) -> String {
+    match tab.rsplit_once('@') {
+        Some((id, epoch)) => match epoch.parse::<u32>() {
+            Ok(0) => id.to_owned(),
+            Ok(n) => format!("{id}@{n}"),
+            Err(_) => tab.to_owned(),
+        },
+        None => tab.to_owned(),
+    }
+}
+
+/// Text of a page or an agent on one line: control and direction-changing
+/// characters become white space, runs of white space become one space.
+pub(crate) fn clean(text: &str) -> String {
+    let text: String = text.chars().map(visible_char).collect();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text`, ending in an ellipsis when it is longer than `max` characters.
+pub(crate) fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() > max {
+        let head: String = text.chars().take(max - 1).collect();
+        format!("{}…", head.trim_end())
+    } else {
+        text.to_owned()
+    }
 }
 
 fn keeps(session: &SessionInfo, now_ms: u64) -> String {
@@ -277,8 +376,13 @@ fn card(
 pub const HEAP_NOTE: &str = "Estimate: tabs can share a renderer, so a heap may count twice";
 
 /// The footer's tooltip after the engine's name.
-pub const TOTALS_NOTE: &str = "processes, estimated. CPU: about 1 s, 100% = one core. \
-                               Memory: physical footprint, as in Activity Monitor.";
+pub const TOTALS_NOTE: &str = if cfg!(target_os = "macos") {
+    "processes, estimated. CPU: about 1 s, 100% = one core. \
+     Memory: physical footprint, as in Activity Monitor."
+} else {
+    "processes, estimated. CPU: about 1 s, 100% = one core. \
+     Memory: each process's own plus its part of what they share."
+};
 
 /// Adds each session's tabs and heap from `stats` to its hover card, after
 /// its tab count. A session `stats` does not list keeps its card.

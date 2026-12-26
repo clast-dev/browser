@@ -181,12 +181,8 @@ enum Update {
     Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
     /// Every workspace as the service lists it; `None` when it did not answer.
     Sessions(Option<Vec<clast_browser_sdk::SessionInfo>>),
-    /// The service answered this session's revive, with why it failed.
-    Revived(String, Option<String>),
-    /// The service did not delete this space, and why.
-    DeleteFailed(String, String),
-    /// The service did not take this session's end back, and why.
-    UndoFailed(String, String),
+    /// The service answered this change, with why it failed.
+    SessionChange(crate::sessions::Change, Option<String>),
     /// The history for the History view's search, or why the change or the
     /// read failed.
     History(Result<Vec<clast_browser_sdk::HistoryEntry>, String>),
@@ -1049,12 +1045,13 @@ impl Shell {
             viewport: None,
             lights_size: 100,
             sidebar_resize: None,
-            sessions: SessionsUi {
-                open: preferences
+            sessions: SessionsUi::new(
+                preferences
                     .as_deref()
                     .is_some_and(crate::sessions::section_open),
-                ..SessionsUi::default()
-            },
+                window,
+                cx,
+            ),
             watching: None,
             unfinished: watch::Unfinished::default(),
             showing: None,
@@ -1369,7 +1366,9 @@ impl Shell {
         }
         self.connected = false;
         self.sessions.waking = None;
-        self.sessions.reviving.clear();
+        self.sessions
+            .view
+            .update(cx, |view, cx| view.disconnect(cx));
         // The next workspace reuses tab ids; an offer must not follow one.
         self.save_offer = None;
         self.fill_offers.clear();
@@ -1384,10 +1383,8 @@ impl Shell {
         self.pairing = PairingUi::default();
         self.agent_tabs = AgentTabs::default();
         self.workspace = None;
-        self.sessions.list = None;
         // A restarted service gives their ids to other sessions.
         self.personal.workspaces.clear();
-        self.sessions.stats = None;
         self.disconnect_usage(window, cx);
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
@@ -1882,16 +1879,8 @@ impl Shell {
                 self.set_sessions(list, cx);
                 return;
             }
-            Update::Revived(id, error) => {
-                self.revived(&id, error, cx);
-                return;
-            }
-            Update::DeleteFailed(id, error) => {
-                self.delete_failed(&id, &error, cx);
-                return;
-            }
-            Update::UndoFailed(id, error) => {
-                self.undo_failed(&id, &error, cx);
+            Update::SessionChange(change, error) => {
+                self.session_changed(&change, error, cx);
                 return;
             }
             Update::Usage(reading) => {
@@ -3347,6 +3336,7 @@ fn start_test_service_with<E: clast_browser_engine::Engine>(
 mod tests {
     use super::*;
     use crate::save_interface_size;
+    use crate::sessions::Change;
     use clast_browser_sdk::JoinScope;
 
     #[test]
@@ -3406,11 +3396,11 @@ mod tests {
             .update(cx, |shell, window, cx| {
                 shell.connected = true;
                 shell.update(stats(), window, cx);
-                assert!(shell.stats_totals().is_some());
+                assert!(shell.stats_totals(cx).is_some());
                 shell.disconnect(None, window, cx);
-                assert_eq!(shell.stats_totals(), None, "cleared");
+                assert_eq!(shell.stats_totals(cx), None, "cleared");
                 shell.update(stats(), window, cx);
-                assert_eq!(shell.stats_totals(), None, "a late read is dropped");
+                assert_eq!(shell.stats_totals(cx), None, "a late read is dropped");
             })
             .unwrap();
     }
@@ -3435,7 +3425,7 @@ mod tests {
                 assert!(!shell.sessions.open, "collapsed by default");
                 shell.connected = true;
                 shell.update(Update::Sessions(Some(sessions_list())), window, cx);
-                assert_eq!(counts(shell), (2, 1));
+                assert_eq!(counts(shell, cx), (2, 1));
                 let stats = serde_json::from_value(serde_json::json!({"sessions": [
                     {"id": "w1", "tabs": [{"tab": "t1", "loaded": false}]},
                 ]}))
@@ -3445,13 +3435,13 @@ mod tests {
                     window,
                     cx,
                 );
-                let card = shell.session_groups().active[0].card.clone();
+                let card = shell.session_groups(cx).active[0].card.clone();
                 assert_eq!(card[..2], ["Tabs: 1", "t1: unloaded"], "{card:?}");
 
                 shell.end_session("w1".into(), cx);
-                assert_eq!(counts(shell), (1, 1), "End removes the row");
+                assert_eq!(counts(shell, cx), (1, 1), "End removes the row");
                 shell.undo_end(cx);
-                assert_eq!(counts(shell), (2, 1), "Undo brings it back");
+                assert_eq!(counts(shell, cx), (2, 1), "Undo brings it back");
 
                 shell.revive_session("w3".into(), cx);
                 shell.toggle_sessions(cx);
@@ -3466,10 +3456,10 @@ mod tests {
             sent.push(match command {
                 SessionCommand::Refresh => "refresh".to_owned(),
                 SessionCommand::Stats => "stats".to_owned(),
-                SessionCommand::End(id) => format!("end {id}"),
-                SessionCommand::DeleteSpace(id) => format!("delete {id}"),
-                SessionCommand::CancelEnd(id) => format!("cancel_end {id}"),
-                SessionCommand::Revive(id) => format!("revive {id}"),
+                SessionCommand::Change(Change::End(id)) => format!("end {id}"),
+                SessionCommand::Change(Change::DeleteSpace(id)) => format!("delete {id}"),
+                SessionCommand::Change(Change::CancelEnd(id)) => format!("cancel_end {id}"),
+                SessionCommand::Change(Change::Revive(id)) => format!("revive {id}"),
             });
         }
         // The window's poll may also have asked for a refresh and stats.
@@ -3527,17 +3517,17 @@ mod tests {
                     cx,
                 );
                 assert_eq!(
-                    shell.stats_totals().as_deref(),
+                    shell.stats_totals(cx).as_deref(),
                     Some("CPU ≈2% · Memory ≈100 MB")
                 );
-                let card = shell.session_card("w1").unwrap();
+                let card = shell.session_card("w1", cx).unwrap();
                 assert!(
                     card.iter().any(|line| line == "t1: ≈1 MB JS heap"),
                     "{card:?}"
                 );
                 assert!(
                     !shell
-                        .session_card("w2")
+                        .session_card("w2", cx)
                         .unwrap()
                         .iter()
                         .any(|line| line.contains("JS heap"))
@@ -3621,13 +3611,12 @@ mod tests {
             let mut sent = Vec::new();
             while let Ok(command) = commands.try_recv() {
                 match command {
-                    Command::Sessions(SessionCommand::End(id)) => sent.push(format!("end {id}")),
-                    Command::Sessions(SessionCommand::DeleteSpace(id)) => {
-                        sent.push(format!("delete {id}"));
-                    }
-                    Command::Sessions(SessionCommand::Revive(id)) => {
-                        sent.push(format!("revive {id}"));
-                    }
+                    Command::Sessions(SessionCommand::Change(change)) => sent.push(match change {
+                        Change::End(id) => format!("end {id}"),
+                        Change::DeleteSpace(id) => format!("delete {id}"),
+                        Change::Revive(id) => format!("revive {id}"),
+                        Change::CancelEnd(id) => format!("cancel_end {id}"),
+                    }),
                     Command::Watch(_) => sent.push("watch".to_owned()),
                     _ => {}
                 }
@@ -3644,9 +3633,9 @@ mod tests {
                 let listed = serde_json::from_value(space).unwrap();
                 shell.update(Update::Sessions(Some(listed)), window, cx);
                 shell.end_session("w9".into(), cx);
-                assert_eq!(shell.deleting_space(), Some("w9"));
+                assert_eq!(shell.deleting_space(cx), Some("w9"));
                 shell.delete_space(false, cx);
-                assert_eq!(shell.deleting_space(), None);
+                assert_eq!(shell.deleting_space(cx), None);
             })
             .unwrap();
         assert!(sent().is_empty(), "kept");
@@ -3660,7 +3649,8 @@ mod tests {
                 shell.watch_tab("w9".into(), other.clone(), banner.clone(), cx);
                 let waking = shell.sessions.waking.as_ref();
                 assert!(waking.is_some_and(|(_, tab, _)| *tab == other));
-                let failed = Update::Revived("w9".into(), Some("no app".into()));
+                let revive = Change::Revive("w9".into());
+                let failed = Update::SessionChange(revive, Some("no app".into()));
                 shell.update(failed, window, cx);
                 assert!(shell.sessions.waking.is_none());
                 assert!(shell.error.as_deref().unwrap().contains("no app"));
@@ -3670,7 +3660,7 @@ mod tests {
                 shell.end_session("w9".into(), cx);
                 shell.delete_space(true, cx);
                 assert!(shell.sessions.waking.is_none());
-                assert_eq!(shell.session_counts(), (0, 0));
+                assert_eq!(shell.session_counts(cx), (0, 0));
             })
             .unwrap();
         assert_eq!(sent(), ["revive w9", "revive w9", "delete w9"]);
@@ -3678,15 +3668,17 @@ mod tests {
             .update(cx, |shell, window, cx| {
                 // Undo refused: the space still ends, and Undo stays.
                 shell.undo_end(cx);
-                assert_eq!(shell.session_counts(), (0, 1));
-                let failed = Update::UndoFailed("w9".into(), "busy".into());
+                assert_eq!(shell.session_counts(cx), (0, 1));
+                let undo = Change::CancelEnd("w9".into());
+                let failed = Update::SessionChange(undo, Some("busy".into()));
                 shell.update(failed, window, cx);
-                assert_eq!(shell.session_counts(), (0, 0));
+                assert_eq!(shell.session_counts(cx), (0, 0));
                 assert!(shell.error.as_deref().unwrap().contains("busy"));
                 // The delete itself refused: the row is back.
-                let failed = Update::DeleteFailed("w9".into(), "offline".into());
+                let delete = Change::DeleteSpace("w9".into());
+                let failed = Update::SessionChange(delete, Some("offline".into()));
                 shell.update(failed, window, cx);
-                assert_eq!(shell.session_counts(), (0, 1));
+                assert_eq!(shell.session_counts(cx), (0, 1));
                 assert!(shell.error.as_deref().unwrap().contains("offline"));
             })
             .unwrap();

@@ -36,7 +36,7 @@ const AREAS: &[(&str, &[&str], &str)] = &[
         "session and space separation: sessions and spaces",
         &["sessions", "spaces"],
         "service/sessions.rs service/spaces.rs shell/sessions.rs shell/macos/sessions.rs \
-         shell/macos/show.rs",
+         shell/macos/show.rs shell/ui/sessions.rs",
     ),
     (
         "session and space separation: spaces in the app",
@@ -526,6 +526,7 @@ mod tests {
             ),
             ("shell/src/macos/pairing.rs", &["login_fill"]),
             ("shell/src/macos/show.rs", &["sessions", "spaces"]),
+            ("shell/src/ui/sessions.rs", &["sessions", "spaces"]),
             (
                 "service/src/spaces.rs",
                 &["engine_host", "sessions", "spaces"],

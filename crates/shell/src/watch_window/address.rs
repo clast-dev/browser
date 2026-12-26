@@ -9,7 +9,8 @@ use gpui::{
 use super::{Command, WatchWindow, content_width, line_field};
 use crate::search::{search_engine, submission_url};
 use crate::watched_input::Composer;
-use crate::watched_input::dialogs::{LineEdit, visible_char};
+use crate::watched_input::dialogs::LineEdit;
+use crate::watched_input::visible_char;
 
 pub(super) const BAR: Pixels = px(36.);
 const BUTTON: Pixels = px(28.);

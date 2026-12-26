@@ -43,13 +43,14 @@ use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
 use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, Step, Update};
 
 use crate::instance::{Claim, Request, claim};
-use crate::ui::{self, RAW_KEYS, ShellAssets};
+use crate::sessions::canonical;
+use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
-    dialog_origin, prompt_for, visible_char,
+    dialog_origin, prompt_for,
 };
 use crate::watched_input::{
-    Composer, Composition, Field, PageCursor, page_point, page_point_clamped,
+    Composer, Composition, Field, PageCursor, page_point, page_point_clamped, visible_char,
 };
 
 const BAR: Pixels = px(42.0);
@@ -66,7 +67,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let watched = match (args.next(), args.next(), args.next()) {
         (None, ..) => None,
-        (Some(session), Some(tab), None) => Some((session, Tab(strip::canonical(&tab)))),
+        (Some(session), Some(tab), None) => Some((session, Tab(canonical(&tab)))),
         _ => return Err("Usage: clast-browser-shell [SESSION TAB]".into()),
     };
     #[cfg(target_os = "linux")]
@@ -1431,27 +1432,6 @@ fn line_field(
             .left_0()
             .size_full(),
         )
-}
-
-fn scrollbar(scroll: ScrollHandle) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, (), window, _| {
-            let max = scroll.max_offset().y;
-            let height = bounds.size.height;
-            if max > px(0.) && height > px(0.) {
-                let thumb = (height * (height / (height + max))).clamp(px(12.).min(height), height);
-                let y = bounds.top() + (height - thumb) * (-scroll.offset().y / max);
-                let thumb = Bounds::new(point(bounds.left(), y), size(bounds.size.width, thumb));
-                window.paint_quad(fill(thumb, rgb(0x9bb7d5)));
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .right(px(2.))
-    .h_full()
-    .w(px(4.))
 }
 
 impl EntityInputHandler for WatchWindow {

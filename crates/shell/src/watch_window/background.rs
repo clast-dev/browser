@@ -13,11 +13,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 use super::home::HomeWindow;
-use super::strip::{canonical, clean, cut};
 use super::{Link, WatchWindow, replace_view, rooted, shown, window_options};
 use crate::alerts::{About, Alert, Alerts, Permission, Step, open_requests};
 use crate::instance::Request;
-use crate::sessions::POLL_EVERY;
+use crate::sessions::{POLL_EVERY, canonical, clean, cut};
 use crate::status::menu_lines;
 
 #[cfg_attr(target_os = "linux", path = "background/linux.rs")]

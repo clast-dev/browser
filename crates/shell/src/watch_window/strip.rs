@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gpui::Keystroke;
 
-use crate::watched_input::dialogs::visible_char;
+use crate::sessions::{canonical, clean, cut};
 
 /// How often the window reads the tab list.
 const POLL: Duration = Duration::from_secs(1);
@@ -36,35 +36,6 @@ impl StripTab {
             label: label(&id, title, url),
             id,
         }
-    }
-}
-
-/// The id the tab list uses: the service also accepts `t1@0` for `t1`.
-pub(super) fn canonical(tab: &str) -> String {
-    match tab.rsplit_once('@') {
-        Some((id, epoch)) => match epoch.parse::<u32>() {
-            Ok(0) => id.to_owned(),
-            Ok(n) => format!("{id}@{n}"),
-            Err(_) => tab.to_owned(),
-        },
-        None => tab.to_owned(),
-    }
-}
-
-/// Text of a page or an agent on one line: control and direction-changing
-/// characters become white space, runs of white space become one space.
-pub(super) fn clean(text: &str) -> String {
-    let text: String = text.chars().map(visible_char).collect();
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// `text`, ending in an ellipsis when it is longer than `max` characters.
-pub(super) fn cut(text: &str, max: usize) -> String {
-    if text.chars().count() > max {
-        let head: String = text.chars().take(max - 1).collect();
-        format!("{}…", head.trim_end())
-    } else {
-        text.to_owned()
     }
 }
 

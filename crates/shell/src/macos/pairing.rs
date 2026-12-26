@@ -14,10 +14,10 @@ use super::theme;
 use super::{
     Shell, menu_bar,
     page_slot::chrome_view,
-    sessions::{AGENT_CHIP, agent_chip},
     site_signin::{self, LoginFillAsk, SigninRequest},
 };
 use crate::alerts::{AgentOpen, Alert};
+use crate::ui::sessions::{AGENT_CHIP, agent_chip};
 
 #[derive(Clone)]
 pub(super) enum PairingCommand {
