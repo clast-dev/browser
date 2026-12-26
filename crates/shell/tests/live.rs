@@ -814,7 +814,10 @@ async fn a_reply_is_sent_with_what_the_page_showed_at_its_pick() {
     again();
     hover(60.0, 225.0);
     click(60.0, 225.0);
-    let frame = see(&mut shown, &|repick| repick.error.is_some()).await;
+    let frame = see(&mut shown, &|repick| {
+        repick.error.is_some() || repick.missed
+    })
+    .await;
     assert_eq!(taken(&frame), (tool.clone(), over.clone()));
     assert_eq!(frame.notes().items(), std::slice::from_ref(&answered));
     assert_eq!(

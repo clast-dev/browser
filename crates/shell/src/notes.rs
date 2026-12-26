@@ -294,8 +294,10 @@ pub struct Repick {
     /// The next pick on the tab is for the reply.
     pub picking: bool,
     pub picked: Option<NotePick>,
-    /// Why the last one was not taken.
+    /// Why there is no picture of the last one. An earlier pick stays.
     pub error: Option<String>,
+    /// The last one ended without an element, as with Escape in the page.
+    pub missed: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -880,8 +882,8 @@ impl Session {
     /// Has the service capture what the person picked for their reply, before
     /// the window takes the focus from the page: a menu can close then.
     pub(super) async fn take_repick(&mut self, event: &Event, missed: bool) -> Result<()> {
-        if let Some(repick) = self.notes.repick.as_mut().filter(|_| missed) {
-            repick.error = Some("Nothing was picked.".into());
+        if let Some(repick) = &mut self.notes.repick {
+            repick.missed |= missed;
         }
         let Event::Picked {
             tab,
@@ -927,7 +929,6 @@ impl Session {
                 Ok(())
             }
             Err(clast_browser_sdk::Error::Service(error)) => {
-                // An earlier pick stays, here and in the service.
                 repick.error = Some(match error.code {
                     ErrorCode::StaleRef | ErrorCode::UnknownRef | ErrorCode::NotInteractable => {
                         "That element went away before its picture was taken.".into()
@@ -1069,6 +1070,7 @@ impl Session {
                     picking: true,
                     picked: earlier,
                     error: None,
+                    missed: false,
                 });
                 return Ok(());
             }
@@ -1880,6 +1882,7 @@ mod tests {
                 picking: true,
                 picked: None,
                 error: None,
+                missed: false,
             }),
             ..Default::default()
         };

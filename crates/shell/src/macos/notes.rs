@@ -850,6 +850,11 @@ impl Shell {
         let picking = repick.is_some_and(|repick| repick.picking);
         let picked = repick.and_then(|repick| repick.picked.as_ref());
         let error = repick.and_then(|repick| repick.error.clone());
+        let missed = repick.is_some_and(|repick| repick.missed);
+        let next = match picked {
+            Some(_) => "Your earlier pick stays.",
+            None => "Pick again, or send the reply without it.",
+        };
         let blocked = self.repick_blocked(note).filter(|_| !picking);
         let tab = Tab(note.tab.clone());
         let say = |color, text: SharedString| {
@@ -920,9 +925,10 @@ impl Shell {
                     theme.muted_foreground,
                     "Click an element on the page. Escape cancels.".into(),
                 )),
-                Some(error) => area.child(say(
-                    theme.danger,
-                    format!("{error} Pick again, or send the reply without it.").into(),
+                Some(error) => area.child(say(theme.danger, format!("{error} {next}").into())),
+                None if missed => area.child(say(
+                    theme.muted_foreground,
+                    format!("Nothing was picked. {next}").into(),
                 )),
                 None if picked.is_none() => area.child(say(
                     theme.muted_foreground,
