@@ -8497,10 +8497,15 @@ async fn stream_frames(
         let mut resize_waits_for_release = false;
         let shot = match scaled.or(owed) {
             Some(Scaled { scale, css }) => {
-                // Held, so a press waits for a capture already running.
+                // Held, so a press waits for a capture already running. A page
+                // that never paints answers none, and the tab's next stream
+                // waits for the end of this one.
                 let capturing = match turn.take() {
                     Some(turn) => turn,
-                    None => Arc::clone(&live.capture).lock_owned().await,
+                    None => tokio::select! {
+                        turn = Arc::clone(&live.capture).lock_owned() => turn,
+                        () = sender.closed() => break,
+                    },
                 };
                 // The page may have changed during the wait.
                 let captured = live.revision.get();
@@ -8532,7 +8537,11 @@ async fn stream_frames(
                         if let Some(resized) = owed {
                             // A blank page may paint only once after reset. A
                             // slow or stale image does not satisfy this resize.
-                            shot.await.ok().flatten().filter(|jpeg| {
+                            let shot = tokio::select! {
+                                shot = shot => shot,
+                                () = sender.closed() => break,
+                            };
+                            shot.ok().flatten().filter(|jpeg| {
                                 let fit =
                                     f64::from(STREAM_MAX_SIDE) / resized.css[0].max(resized.css[1]);
                                 let size = resized.css.map(|side| side * resized.scale.min(fit));

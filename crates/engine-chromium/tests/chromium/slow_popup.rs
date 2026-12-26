@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use clast_browser_engine::{Context, DriveInput, Engine, TabEvent, TabEventKind, TabId};
+use clast_browser_engine::{
+    Context, DriveInput, Engine, EngineError, TabEvent, TabEventKind, TabId,
+};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
@@ -40,7 +42,7 @@ async fn serve(answer: watch::Receiver<bool>) -> String {
     origin
 }
 
-async fn start() -> (Chromium, ChromiumContext, watch::Sender<bool>, String) {
+async fn start(call_timeout: Duration) -> (Chromium, ChromiumContext, watch::Sender<bool>, String) {
     let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
         .await
         .unwrap()
@@ -48,7 +50,7 @@ async fn start() -> (Chromium, ChromiumContext, watch::Sender<bool>, String) {
     let opts = LaunchOptions {
         no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
         adopt_popups: true,
-        call_timeout: DEADLINE,
+        call_timeout,
         ..LaunchOptions::default()
     };
     let chromium = Chromium::launch(&exe, &opts).await.unwrap();
@@ -82,7 +84,7 @@ async fn open(
 
 #[tokio::test]
 async fn a_popup_is_a_tab_before_its_server_answers_and_works_after() {
-    let (_chromium, context, answer, origin) = start().await;
+    let (_chromium, context, answer, origin) = start(DEADLINE).await;
     let opener = context.open_tab(Some(&origin)).await.unwrap();
     let mut events = context.events().unwrap();
     let stopped = open(&context, &opener, &mut events).await;
@@ -125,7 +127,7 @@ async fn a_popup_is_a_tab_before_its_server_answers_and_works_after() {
 
 #[tokio::test]
 async fn a_popup_of_a_silent_server_makes_room_and_keeps_its_address() {
-    let (_chromium, context, _answer, origin) = start().await;
+    let (_chromium, context, _answer, origin) = start(DEADLINE).await;
     let opener = context.open_tab(Some(&origin)).await.unwrap();
     let mut events = context.events().unwrap();
     let late = open(&context, &opener, &mut events).await;
@@ -144,7 +146,7 @@ async fn a_popup_of_a_silent_server_makes_room_and_keeps_its_address() {
 
 #[tokio::test]
 async fn a_stopped_first_page_leaves_a_blank_tab_that_unloads_and_returns() {
-    let (_chromium, context, _answer, origin) = start().await;
+    let (_chromium, context, _answer, origin) = start(DEADLINE).await;
     let opener = context.open_tab(Some(&origin)).await.unwrap();
     let mut events = context.events().unwrap();
     let late = open(&context, &opener, &mut events).await;
@@ -165,7 +167,7 @@ async fn a_stopped_first_page_leaves_a_blank_tab_that_unloads_and_returns() {
 
 #[tokio::test]
 async fn many_silent_popups_wait_together() {
-    let (_chromium, context, _answer, origin) = start().await;
+    let (_chromium, context, _answer, origin) = start(DEADLINE).await;
     let opener = context.open_tab(Some(&origin)).await.unwrap();
     let click = DriveInput::Click {
         at: [40., 40.],
@@ -179,4 +181,33 @@ async fn many_silent_popups_wait_together() {
     assert_eq!(context.tab_ids().await.len(), 13);
     // One wait each would be three seconds.
     assert!(began.elapsed() < Duration::from_secs(2));
+}
+
+/// The blank page under a stopped first one never painted: a picture of it at
+/// its new size may never come, and must not keep the tab from another stream.
+#[tokio::test]
+async fn a_stopped_first_page_can_be_left_and_shown_again() {
+    let patient = LaunchOptions::default().call_timeout;
+    let (_chromium, context, _answer, origin) = start(patient).await;
+    let opener = context.open_tab(Some(&origin)).await.unwrap();
+    let mut events = context.events().unwrap();
+    let late = open(&context, &opener, &mut events).await;
+    let frames = context.frames(&late).await.unwrap();
+    // The new size waits for the page, so it comes with the stop.
+    let (shown, stopped) = tokio::join!(context.set_view(&late, [700., 500.], 1.), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        context.stop(&late).await
+    });
+    shown.and(stopped).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(frames);
+    let again = async {
+        while let Err(error) = context.frames(&late).await {
+            assert!(matches!(error, EngineError::Busy(_)), "{error}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    // As long as the window tries.
+    let again = tokio::time::timeout(Duration::from_secs(2), again);
+    again.await.expect("the stream before has ended");
 }
