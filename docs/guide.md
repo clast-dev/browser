@@ -73,7 +73,7 @@ to ask for your help on its tab. See [Watching a tab](reference.md#watching-a-ta
 | Record a change on the page | On WebKit, pick an element and choose **Record element**. The recorder can also capture an element in watched Chromium. Save a QuickTime movie or an animated PNG. |
 
 See the [Mac app reference](../crates/shell/README.md),
-[cursor settings](agent-cursor.md), and [element recording instructions](reference.md#record-an-element-on-mac).
+[cursor settings](agent-cursor.md), and [element recording instructions](reference.md#record-an-element).
 
 ## Give an agent a browser task
 

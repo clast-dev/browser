@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
 use gpui::{
-    AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Focusable as _, Image, ImageFormat,
-    ObjectFit, SharedString, Stateful, StyledImage as _, Subscription, Window, div, img,
-    prelude::*,
+    App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Focusable as _, Image,
+    ImageFormat, ObjectFit, SharedString, Stateful, StyledImage as _, Subscription, Window, div,
+    img, prelude::*,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -332,11 +332,11 @@ impl Shell {
             .accessibility_label(picker_label)
             .disabled(
                 !self.can_act()
-                    || self.recording.recording_local()
+                    || self.recording.recording_local(cx)
                     || active.is_none()
                     || self.annotate_blocked().is_some()
                     || self.watching.as_ref().is_some_and(|watch| {
-                        !self.recording.status().is_empty() || (watch.notes.arming() && !picking)
+                        self.recording.is_open(cx) || (watch.notes.arming() && !picking)
                     })
                     || matches!(picker, Some(PickerState::Cancelling)),
             )
@@ -382,7 +382,7 @@ impl Shell {
     }
 
     /// Why the person cannot pick an element for their reply to `note` now.
-    fn repick_blocked(&self, note: &Note) -> Option<&'static str> {
+    fn repick_blocked(&self, note: &Note, cx: &App) -> Option<&'static str> {
         let tab = self.notes_tab().filter(|tab| tab.0 == note.tab);
         let Some(tab) = tab else {
             return Some("Show the note's tab to pick again");
@@ -390,7 +390,7 @@ impl Shell {
         if let Some(why) = self.annotate_blocked() {
             return Some(why);
         }
-        if self.recording.recording_local() || self.notes_frame().notes().picker(&tab).is_some() {
+        if self.recording.recording_local(cx) || self.notes_frame().notes().picker(&tab).is_some() {
             return Some("Finish what you are doing on the page first");
         }
         None
@@ -403,7 +403,7 @@ impl Shell {
             return;
         };
         let pending = self.notes_ui().edit.as_ref().is_some_and(|e| e.pending);
-        if pending || self.repick_blocked(note).is_some() {
+        if pending || self.repick_blocked(note, cx).is_some() {
             return;
         }
         let action = NotesAction::PickAgain {
@@ -855,7 +855,7 @@ impl Shell {
             Some(_) => "Your earlier pick stays.",
             None => "Pick again, or send the reply without it.",
         };
-        let blocked = self.repick_blocked(note).filter(|_| !picking);
+        let blocked = self.repick_blocked(note, cx).filter(|_| !picking);
         let tab = Tab(note.tab.clone());
         let say = |color, text: SharedString| {
             div()
