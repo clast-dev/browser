@@ -56,8 +56,10 @@ use crate::watched_input::{
 
 const BAR: f32 = 42.;
 const DIALOG_LINE_HEIGHT: f32 = 20.;
-/// The height a prompt needs with one line of its message in view.
+/// The height a prompt needs with one line of its message in view, and what
+/// the note under a shortened message adds.
 const DIALOG_ROOM: f32 = 150.;
+const SHORTENED_ROOM: f32 = 24.;
 
 /// The rem this window's own views are laid out for. The component library's
 /// root sets the smaller one of the shared screens before each frame.
@@ -1287,7 +1289,9 @@ impl WatchWindow {
             dialog_message(&opened.dialog.message.text)
         };
         let scroll = self.message_scroll.clone();
-        let low = self.page_bounds.get().size.height < theme::ui(DIALOG_ROOM);
+        let room = DIALOG_ROOM + if truncated { SHORTENED_ROOM } else { 0. };
+        // Without a message there is nothing else to scroll.
+        let whole = message.is_empty() || self.page_bounds.get().size.height < theme::ui(room);
         let body = div()
             .id(("dialog-body", id))
             .min_h_0()
@@ -1295,7 +1299,7 @@ impl WatchWindow {
             .flex()
             .flex_col()
             .gap_1()
-            .when(low, |body| {
+            .when(whole, |body| {
                 body.overflow_y_scroll()
                     .track_scroll(&scroll)
                     .restrict_scroll_to_axis()
@@ -1338,14 +1342,14 @@ impl WatchWindow {
                     .flex()
                     .flex_col()
                     .bg(rgb(0x10151d))
-                    .when(low, |message| message.flex_none())
-                    .when(!low, |message| message.min_h_0().max_h(theme::ui(280.)))
+                    .when(whole, |message| message.flex_none())
+                    .when(!whole, |message| message.min_h_0().max_h(theme::ui(280.)))
                     .child(
                         div()
                             .id(("message", id))
                             .min_h_0()
                             .px(inset)
-                            .when(!low, |message| {
+                            .when(!whole, |message| {
                                 message
                                     .overflow_y_scroll()
                                     .track_scroll(&scroll)
@@ -1354,7 +1358,7 @@ impl WatchWindow {
                             .whitespace_normal()
                             .child(message),
                     )
-                    .when(!low, |message| message.child(scrollbar(scroll.clone())))
+                    .when(!whole, |message| message.child(scrollbar(scroll.clone())))
             }))
             .children(truncated.then(|| div().flex_none().child("The page message was shortened.")))
             .children(
@@ -1385,7 +1389,7 @@ impl WatchWindow {
                         .line_height(theme::ui(DIALOG_LINE_HEIGHT))
                         .rounded_md()
                         .child(body)
-                        .when(low, |panel| panel.child(scrollbar(scroll))),
+                        .when(whole, |panel| panel.child(scrollbar(scroll))),
                 ),
         )
     }
