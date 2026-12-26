@@ -1831,6 +1831,13 @@ A download needs an open tab. Both `open_tab` and `navigate` say the address
 started a download and return `navigation_failed`. Of those two calls,
 only `navigate` on an existing tab asks the app.
 
+A download link whose page or frame is gone before the server answers asks
+nobody and sends no event, as Chromium does not report such a download. The
+service stops it and removes its file. It looks for these at growing
+intervals for about 20 minutes after a page or frame goes, and longer while
+it finds one. The file of a download that begins later can stay until the
+next page or frame goes, or the workspace ends.
+
 An approved download is saved once complete and can finish after the tab
 navigates or closes, until the workspace ends. An existing file is replaced
 only with `replace: true`. Another volume gets the file under a temporary

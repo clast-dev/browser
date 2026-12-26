@@ -4,7 +4,7 @@ use clast_browser_sdk::{
     AppAnswer, AppHost, AppRequestEnd, AppWant, FileActivity, FileOutcome, SecretValue,
 };
 use std::sync::Arc;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 const WAIT: Duration = Duration::from_secs(8);
 const FILE_ACTIVITY_PAGE: &str = include_str!("file-activity.html");
@@ -739,4 +739,99 @@ async fn chromium_open_tab_to_an_attachment_refuses_without_asking_an_app() {
         [live]
     );
     until(|| staged_files(service.state.path()).is_empty()).await;
+}
+
+/// Serves a page whose downloads wait for the server. Each request for one
+/// sends how to let it begin, and how to see that the browser gave it up.
+async fn late_downloads() -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let link = format!("<a download href={base}/late>");
+    let page = format!(
+        "<title>Late</title>{link}Download late</a>
+         <a download=kept.txt href='data:text/plain,kept'>Download now</a>
+         <button onclick=\"document.querySelector('iframe').remove()\">Remove the frame</button>
+         <iframe srcdoc='{link}Download from a frame</a>'></iframe>"
+    );
+    let (requests, asked) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (requests, page) = (requests.clone(), page.clone());
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if !buf[..n].starts_with(b"GET /late") {
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close";
+                    let response = format!("{head}\r\n\r\n{page}");
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    return;
+                }
+                let (begin, begins) = oneshot::channel();
+                let (_running, gave_up) = oneshot::channel();
+                if requests.send((begin, gave_up)).is_err() || begins.await.is_err() {
+                    return;
+                }
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 1000000000\r\n\r\n";
+                let mut sent = stream.write_all(head.as_bytes()).await;
+                while sent.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    sent = stream.write_all(&buf).await;
+                }
+            });
+        }
+    });
+    (base, asked)
+}
+
+/// #941: Chromium reports no download whose document is gone when the server
+/// answers, but still writes its file.
+#[tokio::test]
+async fn chromium_stops_a_download_that_begins_after_its_page_went() {
+    let (service, (base, mut asked)) = (Service::start().await, late_downloads().await);
+    let Workspace {
+        mut agent, mut app, ..
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let staged = || staged_files(service.state.path());
+
+    // One that waits for its answer all along keeps its file.
+    let open = agent.open_tab(Some(&base)).await.unwrap();
+    click(&mut agent, &open, "Download now").await;
+    let (kept, ..) = request(&mut app).await;
+    until(|| staged().iter().any(|file| file.extension().is_none())).await;
+    let waiting = staged();
+
+    for (link, leave) in [
+        ("Download late", "close"),
+        ("Download late", "navigate"),
+        ("Download from a frame", "remove"),
+    ] {
+        let tab = agent.open_tab(Some(&base)).await.unwrap();
+        click(&mut agent, &tab, link).await;
+        let (begin, gave_up) = tokio::time::timeout(WAIT, asked.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{link} was not asked for"))
+            .unwrap();
+        match leave {
+            "close" => agent.close_tab(&tab).await.unwrap(),
+            "navigate" => agent.navigate(&tab, &format!("{base}/next")).await.unwrap(),
+            _ => click(&mut agent, &tab, "Remove the frame").await,
+        }
+        begin.send(()).unwrap();
+        let ended = tokio::time::timeout(WAIT, gave_up).await;
+        assert!(ended.is_ok(), "after {leave} the download still runs");
+        until(|| staged() == waiting).await;
+    }
+
+    let output = tempfile::tempdir().unwrap();
+    let chosen = output.path().join("kept.txt");
+    let save = AppAnswer::Save {
+        path: path(&chosen),
+        replace: false,
+    };
+    app.answer(kept, save).await.unwrap();
+    until(|| chosen.exists() && staged().is_empty()).await;
+    assert_eq!(std::fs::read_to_string(&chosen).unwrap(), "kept");
 }

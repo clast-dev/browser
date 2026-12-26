@@ -12,6 +12,7 @@ use clast_browser_engine::{
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::cdp::{Cdp, Event};
 use crate::download_target::{self, Saves, Staging};
@@ -19,6 +20,17 @@ use crate::download_target::{self, Saves, Staging};
 const RECENT_DOWNLOADS: usize = 256;
 /// How long a new tab that shows a page may take to become a tab here.
 const ADOPTED_WITHIN: Duration = Duration::from_secs(2);
+/// The pauses between the looks for unreported downloads once a document has
+/// gone: about 20 minutes, as the server decides when such a download begins.
+const LOOKS: [Duration; 7] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+    Duration::from_secs(240),
+    Duration::from_secs(900),
+];
 
 pub(super) fn intercept_picker() -> (&'static str, Value) {
     (
@@ -106,6 +118,8 @@ impl Files {
             downloads: HashMap::new(),
             pickers: HashSet::new(),
             staging: None,
+            looks: 0,
+            next_look: None,
             open: open.clone(),
             active: Arc::clone(&active),
             closes: Arc::clone(&closes),
@@ -201,6 +215,9 @@ struct Actor {
     downloads: HashMap<String, watch::Sender<Progress>>,
     pickers: HashSet<(String, u64)>,
     staging: Option<Arc<Staging>>,
+    /// How many of [`LOOKS`] have been set, and when the last of them is due.
+    looks: usize,
+    next_look: Option<Instant>,
     open: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     /// Whether a tab that only downloads closes.
@@ -211,6 +228,8 @@ struct Actor {
 enum Job {
     Download(String),
     Picker((String, u64)),
+    /// Downloads with a file here. Any event about them has arrived.
+    Found(Vec<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -263,9 +282,19 @@ impl Actor {
                     match job {
                         Ok(Job::Download(guid)) => self.finished(&guid),
                         Ok(Job::Picker(key)) => { self.pickers.remove(&key); }
+                        Ok(Job::Found(guids)) => {
+                            for _ in 0..events.len() {
+                                let Ok(event) = events.try_recv() else { break };
+                                self.event(event, state == AppState::Attached, allowed);
+                            }
+                            self.stop_unreported(&guids);
+                        }
                         Err(_) => break,
                     }
                 }
+                // Ahead of the events, as a busy page would put it off.
+                () = tokio::time::sleep_until(self.next_look.unwrap_or_else(Instant::now)),
+                    if self.next_look.is_some() => self.look(),
                 event = events.recv() => match event {
                     Some(event) => self.event(event, state == AppState::Attached, allowed),
                     None => break,
@@ -308,8 +337,75 @@ impl Actor {
         }
     }
 
+    /// Chromium reports a download on the document that asked for it. If that
+    /// is gone by the time the server answers, the download runs unreported.
+    fn document_gone(&mut self) {
+        if self.staging.is_none() {
+            return;
+        }
+        let due = Instant::now() + LOOKS[0];
+        self.next_look = Some(self.next_look.map_or(due, |set| set.min(due)));
+        self.looks = 1;
+    }
+
+    fn look(&mut self) {
+        self.next_look = LOOKS.get(self.looks).map(|pause| Instant::now() + *pause);
+        self.looks += 1;
+        let Some(staging) = &self.staging else { return };
+        let mut guids = staging.guids();
+        guids.retain(|guid| is_guid(guid) && !self.downloads.contains_key(guid));
+        if guids.is_empty() {
+            return;
+        }
+        // While there are any, another look follows, also after the last one.
+        let pause = LOOKS[LOOKS.len() - 1];
+        self.next_look.get_or_insert_with(|| Instant::now() + pause);
+        // Chromium reports a download before it writes the file, so the reply
+        // comes after the events of all that are to be reported.
+        let cdp = self.cdp.clone();
+        self.work.spawn(async move {
+            let replied = cdp.call(None, "Browser.getVersion", json!({})).await;
+            Job::Found(replied.map(|_| guids).unwrap_or_default())
+        });
+    }
+
+    /// Of `guids`, the downloads that nobody was asked about.
+    fn stop_unreported(&mut self, guids: &[String]) {
+        let Some(staging) = &self.staging else { return };
+        for guid in guids {
+            if self.downloads.contains_key(guid) {
+                continue;
+            }
+            if staging.in_progress(guid) {
+                self.cancel(guid);
+                // Chromium tries this only once. The next look finds what it
+                // puts at the final name meanwhile.
+                staging.discard_part(guid);
+            } else {
+                staging.discard(guid);
+            }
+        }
+    }
+
+    fn cancel(&self, guid: &str) {
+        self.cdp.send_and_forget(
+            None,
+            "Browser.cancelDownload",
+            json!({ "browserContextId": self.context, "guid": guid }),
+        );
+    }
+
     fn event(&mut self, event: Event, attached: bool, allowed: bool) {
         let p = &event.params;
+        if matches!(
+            event.method.as_str(),
+            "Page.frameNavigated"
+                | "Page.frameDetached"
+                | "Target.detachedFromTarget"
+                | "Target.targetDestroyed"
+        ) {
+            self.document_gone();
+        }
         match (event.method.as_str(), event.session.as_deref()) {
             ("Page.frameNavigated", Some(session)) => self.commit(session, &p["frame"]),
             ("Page.documentOpened", Some(session)) => self.rewritten(session, &p["frame"]),
@@ -695,11 +791,7 @@ impl Actor {
             // Chromium keeps the part of an interrupted download to resume it,
             // until it is cancelled.
             if terminal == Progress::Failed || staging.in_progress(guid) {
-                self.cdp.send_and_forget(
-                    None,
-                    "Browser.cancelDownload",
-                    json!({ "browserContextId": self.context, "guid": guid }),
-                );
+                self.cancel(guid);
             }
         }
     }
@@ -759,8 +851,11 @@ fn behavior(context: &str, staging: Option<&str>) -> Value {
 }
 
 fn guid(p: &Value) -> Option<&str> {
-    let guid = p["guid"].as_str()?;
-    (guid.len() == 36 && guid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).then_some(guid)
+    p["guid"].as_str().filter(|guid| is_guid(guid))
+}
+
+fn is_guid(guid: &str) -> bool {
+    guid.len() == 36 && guid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
 fn security_origin(origin: &Value) -> String {
@@ -1077,6 +1172,8 @@ mod tests {
             downloads: HashMap::new(),
             pickers: HashSet::new(),
             staging: None,
+            looks: 0,
+            next_look: None,
             open: Arc::new(AtomicBool::new(true)),
             active: Arc::default(),
             closes: Arc::default(),
@@ -1223,5 +1320,65 @@ mod tests {
         assert_eq!(cancels(), 1);
         assert!(part.exists());
         assert!(!complete.exists());
+    }
+
+    /// #941. The third download is reported between the look and the reply.
+    #[tokio::test]
+    async fn only_files_of_downloads_nobody_was_asked_about_are_removed() {
+        let (mut actor, _app) = opened(false);
+        let (cdp, mut sent, _events) = crate::cdp::tests::detached_cdp(Duration::from_secs(1));
+        actor.cdp = Arc::new(cdp);
+        let profile = tempfile::tempdir().unwrap();
+        let staging = Arc::new(Staging::new(profile.path()).unwrap());
+        actor.staging = Some(staging.clone());
+        let [complete, part, asked] = ["1", "2", "3"].map(|digit| digit.repeat(36));
+        for name in [&complete, &format!("{part}.crdownload"), &asked] {
+            std::fs::write(staging.path().join(name), "bytes").unwrap();
+        }
+
+        for method in ["Page.frameDetached", "Target.detachedFromTarget"] {
+            actor.next_look = None;
+            send(&mut actor, None, method, json!({}));
+            assert!(actor.next_look.is_some(), "{method}");
+        }
+        actor.looks = LOOKS.len();
+        actor.look();
+        // Also after the last pause, as the reply or a removal can fail.
+        assert!(actor.next_look.is_some());
+        assert_eq!(actor.work.len(), 1);
+        let running = watch::channel(Progress::Running).0;
+        actor.downloads.insert(asked.clone(), running);
+        while sent.try_recv().is_ok() {}
+        actor.stop_unreported(&[complete.clone(), part.clone(), asked.clone()]);
+
+        assert_eq!(staging.guids(), [asked]);
+        let cancels: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok())
+            .map(|sent| String::from_utf8_lossy(&sent).into_owned())
+            .collect();
+        assert_eq!(cancels.len(), 1, "{cancels:?}");
+        assert!(cancels[0].contains("Browser.cancelDownload") && cancels[0].contains(&part));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn looks_end_and_a_busy_page_does_not_put_them_off() {
+        let (mut actor, _app) = opened(false);
+        actor.document_gone();
+        assert_eq!(actor.next_look, None);
+        let profile = tempfile::tempdir().unwrap();
+        actor.staging = Some(Arc::new(Staging::new(profile.path()).unwrap()));
+        actor.document_gone();
+        let first = actor.next_look;
+        tokio::time::advance(LOOKS[0] / 2).await;
+        actor.document_gone();
+        assert_eq!(actor.next_look, first);
+        let mut looks = 0;
+        while let Some(due) = actor.next_look {
+            tokio::time::sleep_until(due).await;
+            actor.look();
+            looks += 1;
+        }
+        assert_eq!(looks, LOOKS.len());
+        actor.document_gone();
+        assert_eq!(actor.next_look, Some(Instant::now() + LOOKS[0]));
     }
 }
