@@ -115,6 +115,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
 /// tests drive it with a fake engine and the native view host. The MCP
 /// adapter's and the CLI's tests run a real service in-process. The view's
 /// tests check its host hello against what the hosted backend accepts (#947).
+/// The CLI's tests also run the kit's tab control over `bridge` (#897), which
+/// only its binary has.
 const DEV_ONLY: &[(&str, &[&str])] = &[
     ("clast-browser-view", &["clast-browser-engine-hosted"]),
     (
@@ -133,7 +135,11 @@ const DEV_ONLY: &[(&str, &[&str])] = &[
     ),
     (
         "clast-browser-cli",
-        &["clast-browser-engine", "clast-browser-engine-fake"],
+        &[
+            "clast-browser-engine",
+            "clast-browser-engine-fake",
+            "clast-browser-kit",
+        ],
     ),
     // The shell drives session and note commands over a real service using
     // a fake engine, without starting a browser process.

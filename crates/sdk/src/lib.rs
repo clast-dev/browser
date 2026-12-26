@@ -29,7 +29,7 @@
 //!
 //! | Feature          | Handle                  | What it holds                                                     |
 //! | ---------------- | ----------------------- | ----------------------------------------------------------------- |
-//! | `browser`        | `client.browser()`      | The person's side: drive and take over a tab, settings, sessions, history, spaces, who joins; watching a tab is `Watch::open`, a client elsewhere `Endpoint::bridge` |
+//! | `browser`        | `client.browser()`      | The person's side: drive and take over a tab, settings, sessions, history, spaces, who joins; watching a tab is `Watch::open`, a service on another machine `RemoteEndpoint` |
 //! | `recording`      | `client.recording()`    | Recordings and performance traces                                 |
 //! | `compare`        | `compare_screenshots`   | Compare local screenshot PNGs                                      |
 //! | `inspect`        | `client.inspect()`      | Elements, console, network, page scripts and site brief           |
@@ -69,6 +69,8 @@ mod notes;
 mod overlay;
 #[cfg(feature = "recording")]
 mod recording;
+#[cfg(feature = "browser")]
+mod remote;
 #[cfg(feature = "signin")]
 mod signin;
 mod site_brief;
@@ -79,6 +81,8 @@ mod v4;
 pub use anchors::Anchors;
 #[cfg(feature = "automation")]
 pub use automation::{Automation, Evidence, SavedWorkflow};
+#[cfg(feature = "browser")]
+pub use bridge::BridgeOptions;
 #[cfg(feature = "browser")]
 pub use browser::AppHost;
 #[cfg(feature = "browser")]
@@ -105,6 +109,8 @@ pub use notes::Notes;
 pub use overlay::{Overlay, OverlayItem, OverlayPlacement};
 #[cfg(feature = "recording")]
 pub use recording::{Recorder, describe_recording, describe_trace};
+#[cfg(feature = "browser")]
+pub use remote::{AnyEndpoint, RemoteEndpoint};
 #[cfg(feature = "signin")]
 pub use signin::{LoginFill, Signin, SiteSignin, describe_login_fill, describe_site_signin};
 pub use site_brief::describe_site_brief;
@@ -269,6 +275,30 @@ pub enum Error {
     /// names the file and the fix.
     #[error("{0}")]
     Binary(String),
+    /// There is no connection to the service on another machine
+    /// (`RemoteEndpoint`, feature `browser`). The message names the machine,
+    /// the reason and the fix.
+    #[error("{message}")]
+    Remote {
+        reason: RemoteFailure,
+        message: String,
+    },
+}
+
+/// What is missing for a connection to a service on another machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteFailure {
+    /// `ssh` could not run, reach the server or sign in.
+    Ssh,
+    /// The server has no `clast-browser` that a command over SSH can run.
+    NoBrowser,
+    /// The server's `clast-browser` is from before its `bridge` command.
+    NoBridge,
+    /// The service and this program have no protocol in common. The message
+    /// says which of them to update.
+    Protocol,
+    /// The server's service did not start or answer.
+    Service,
 }
 
 impl Error {
@@ -720,12 +750,14 @@ impl Client {
     pub async fn connect_negotiated(socket: impl AsRef<Path>, token: &str) -> Result<Self> {
         let socket = socket.as_ref();
         match MultiplexClient::negotiate(socket, token).await? {
-            Some(client) => {
-                let role = client.role().clone();
-                Ok(Self::new(Transport::V4(client), role))
-            }
+            Some(client) => Ok(Self::multiplexed(client)),
             None => Self::connect(socket, token).await,
         }
+    }
+
+    fn multiplexed(client: MultiplexClient) -> Self {
+        let role = client.role().clone();
+        Self::new(Transport::V4(client), role)
     }
 
     /// The multiplexing capability negotiated for this connection, if any.
