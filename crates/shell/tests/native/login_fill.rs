@@ -239,7 +239,7 @@ async fn join(
             .unwrap()
     });
     until(cx, "the join prompt", |cx| {
-        cx.update(|cx| env.shell.read(cx).join_request())
+        cx.update(|cx| env.shell.read(cx).join_request(cx))
     })
     .await;
     env.shell
@@ -333,7 +333,7 @@ fn start_fill(runtime: &tokio::runtime::Handle, env: &Env, token: &str, field: &
 async fn prompt(cx: &mut AsyncApp, env: &Env, fill: &Fill) -> clast_browser_shell::LoginFillPrompt {
     until(cx, "the login fill prompt", |cx| {
         assert!(!fill.is_finished(), "the fill was answered unasked");
-        cx.read_entity(&env.shell, |shell, _| shell.login_fill_request())
+        cx.read_entity(&env.shell, |shell, cx| shell.login_fill_request(cx))
     })
     .await
 }
@@ -402,7 +402,7 @@ async fn fill_without_asking(
 ) -> clast_browser_sdk::LoginFill {
     let fill = start_fill(runtime, env, token, field);
     until(cx, "the covered fill", |cx| {
-        let asked = cx.read_entity(&env.shell, |shell, _| shell.login_fill_request());
+        let asked = cx.read_entity(&env.shell, |shell, cx| shell.login_fill_request(cx));
         assert_eq!(asked, None, "a covered fill asked again");
         fill.is_finished().then_some(())
     })
@@ -591,7 +591,7 @@ async fn several_logins_make_the_person_pick(
     let again = fill_without_asking(cx, runtime, env, &token, &field).await;
     assert_eq!(again.username, "grace");
     assert_eq!(
-        cx.read_entity(&env.shell, |shell, _| shell.login_fill_request()),
+        cx.read_entity(&env.shell, |shell, cx| shell.login_fill_request(cx)),
         None
     );
     until(cx, "the second fill", |_| {
@@ -626,7 +626,7 @@ async fn several_logins_make_the_person_pick(
         a.kind == SigninKind::LoginFill && a.scope == SigninScope::Site
     };
     let approvals = until(cx, "the approvals", |cx| {
-        cx.read_entity(&env.shell, |shell, _| shell.site_signins())
+        cx.read_entity(&env.shell, |shell, cx| shell.site_signins(cx))
             .filter(|approvals| approvals.iter().any(site_fill))
     })
     .await;
@@ -636,7 +636,7 @@ async fn several_logins_make_the_person_pick(
     env.shell
         .update(cx, |shell, cx| shell.revoke_site_signin(&approval, cx));
     until(cx, "the revoked approval to leave the list", |cx| {
-        cx.read_entity(&env.shell, |shell, _| shell.site_signins())
+        cx.read_entity(&env.shell, |shell, cx| shell.site_signins(cx))
             .filter(|approvals| !approvals.iter().any(site_fill))
     })
     .await;
@@ -670,7 +670,7 @@ async fn an_identifier_first_sign_in_fills_one_login_on_both_pages(
         "{refused}"
     );
     assert_eq!(
-        cx.read_entity(&env.shell, |shell, _| shell.login_fill_request()),
+        cx.read_entity(&env.shell, |shell, cx| shell.login_fill_request(cx)),
         None
     );
 
@@ -709,7 +709,7 @@ async fn an_identifier_first_sign_in_fills_one_login_on_both_pages(
         (LoginField::Password, "grace", "[secret]")
     );
     assert_eq!(
-        cx.read_entity(&env.shell, |shell, _| shell.login_fill_request()),
+        cx.read_entity(&env.shell, |shell, cx| shell.login_fill_request(cx)),
         None
     );
     until(cx, "the page to receive the password", |_| {

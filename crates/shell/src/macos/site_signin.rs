@@ -7,35 +7,11 @@
 use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
-use clast_browser_sdk::{CookieSameSite, Event, LoginField, ProfileHost, SigninScope, SiteCookie};
+use clast_browser_sdk::{CookieSameSite, Event, ProfileHost, SigninScope, SiteCookie};
 use clast_browser_view::{SameSite, StoreCookie, StoreId, read_cookies};
 use tokio::sync::{mpsc, watch};
 
-/// A request waiting for the person.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct SigninRequest {
-    pub request: u64,
-    pub workspace: String,
-    pub site: String,
-    /// What the agent reported; untrusted.
-    pub project: Option<String>,
-    /// Set for an agent's request to fill a saved login rather than to
-    /// copy the site's cookies.
-    pub fill: Option<LoginFillAsk>,
-}
-
-/// What a login fill request adds to a [`SigninRequest`].
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct LoginFillAsk {
-    /// The agent's name, as it joined.
-    pub name: String,
-    /// The saved logins for the page's origin: the person picks one.
-    pub usernames: Vec<String>,
-    /// An earlier approval covers the fill; only the pick is open.
-    pub approved: Option<SigninScope>,
-    /// What is filled: a password, or only the username of a first step.
-    pub field: LoginField,
-}
+use crate::ui::pairing::{LoginFillAsk, SigninRequest};
 
 struct Answer {
     request: u64,

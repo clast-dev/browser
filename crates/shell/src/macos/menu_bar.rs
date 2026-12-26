@@ -533,7 +533,7 @@ fn open_request(cx: &mut App, session: String, target: alerts::Target) {
 }
 
 /// The alert asking the person to approve `request`.
-fn signin_alert(request: &super::site_signin::SigninRequest) -> Alert {
+fn signin_alert(request: &crate::ui::pairing::SigninRequest) -> Alert {
     let who = match (&request.fill, &request.project) {
         (Some(fill), _) => fill.name.clone(),
         (None, Some(project)) => format!("An agent ({project})"),

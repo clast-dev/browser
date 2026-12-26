@@ -2144,14 +2144,14 @@ async fn joined_agents_mark_their_tabs(cx: &mut AsyncApp, env: &Env<'_>, native:
         });
         // `run` turns `auto_allow_join` off.
         wait_for(cx, "the join request", |cx| {
-            cx.read_entity(&env.shell, |shell, _| shell.join_request())
+            cx.read_entity(&env.shell, |shell, cx| shell.join_request(cx))
         })
         .await;
         env.act(cx, |shell, cx| shell.answer_join(true, cx));
         agents.push(joining.await.unwrap());
         wait_for(cx, "the join request to go", |cx| {
-            cx.read_entity(&env.shell, |shell, _| {
-                shell.join_request().is_none().then_some(())
+            cx.read_entity(&env.shell, |shell, cx| {
+                shell.join_request(cx).is_none().then_some(())
             })
         })
         .await;

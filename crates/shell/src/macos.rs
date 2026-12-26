@@ -88,7 +88,7 @@ use self::{
     idle::{MemoryPressure, NativePages, OpenNotes},
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, chrome_view, focus_chrome},
-    pairing::{JOINED_NOTICE_FOR, PairingCommand, PairingUi, PairingUpdate},
+    pairing::{PairingCommand, PairingUi},
     sessions::{SessionCommand, SessionsUi},
     show::{GuestSlot, Showing},
     watch::{
@@ -99,7 +99,10 @@ use crate::history::Change;
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::search_engines::Engines;
-use crate::ui;
+use crate::ui::{
+    self,
+    pairing::{PairingAsk, PairingUpdate},
+};
 use crate::usage::Reading;
 use crate::watched_input::disconnect_message;
 use crate::{
@@ -248,12 +251,6 @@ enum Command {
 impl From<Action> for Command {
     fn from(action: Action) -> Self {
         Self::Browser(action)
-    }
-}
-
-impl From<PairingCommand> for Command {
-    fn from(action: PairingCommand) -> Self {
-        Self::Pairing(action)
     }
 }
 
@@ -1019,7 +1016,7 @@ impl Shell {
             recording: recording::Ui::default(),
             activity: ActivityUi::default(),
             usage: usage::UsageUi::load(preferences.as_deref(), window, cx),
-            pairing: PairingUi::default(),
+            pairing: PairingUi::new(cx),
             agent_tabs: AgentTabs::default(),
             wake_on_selection: false,
             focus_page_on_mount: false,
@@ -1182,40 +1179,44 @@ impl Shell {
 
     /// The join request the prompt shows: the agent's name and reported
     /// project.
-    pub fn join_request(&self) -> Option<(String, Option<String>)> {
-        self.pairing.shown_request()
+    pub fn join_request(&self, cx: &App) -> Option<(String, Option<String>)> {
+        self.pairing(cx).shown_request()
     }
 
     /// Answers the shown join request with Allow (the default scope) or
     /// Deny, for native checks.
     #[doc(hidden)]
     pub fn answer_join(&mut self, allow: bool, cx: &mut Context<Self>) {
-        if let Some(request) = self.shown_join_id() {
-            self.answer_join_prompt(request, allow, None, cx);
-        }
+        let view = self.pairing.view.clone();
+        let answer = view.update(cx, |view, cx| {
+            view.answer(view.shown_join_id()?, allow, None, cx)
+        });
+        self.ask_pairing(answer, cx);
     }
 
     /// Picks the project's own space or this window in the shown join
     /// request, for native checks.
     #[doc(hidden)]
     pub fn choose_join_space(&mut self, own_space: bool, cx: &mut Context<Self>) {
-        if let Some(request) = self.shown_join_id() {
-            self.pick_space(request, own_space, cx);
-        }
+        self.pairing.view.update(cx, |view, cx| {
+            if let Some(request) = view.shown_join_id() {
+                view.pick_space(request, own_space, cx);
+            }
+        });
     }
 
     /// The site sign-in request the prompt shows: the agent's workspace, the
     /// site and the project it reported.
-    pub fn signin_request(&self) -> Option<(String, String, Option<String>)> {
-        self.pairing.shown_signin()
+    pub fn signin_request(&self, cx: &App) -> Option<(String, String, Option<String>)> {
+        self.pairing(cx).shown_signin()
     }
 
     /// The login fill request the prompt shows: the agent's name, the site,
     /// the project it reported, the saved logins to pick from, and the scope
     /// an earlier approval already gives it.
     #[doc(hidden)]
-    pub fn login_fill_request(&self) -> Option<LoginFillPrompt> {
-        let (shown, fill) = self.pairing.shown_fill()?;
+    pub fn login_fill_request(&self, cx: &App) -> Option<LoginFillPrompt> {
+        let (shown, fill) = self.pairing(cx).shown_fill()?;
         Some(LoginFillPrompt {
             agent: fill.name.clone(),
             site: shown.site.clone(),
@@ -1230,18 +1231,21 @@ impl Shell {
     /// for native checks.
     #[doc(hidden)]
     pub fn pick_fill_login(&mut self, username: &str, cx: &mut Context<Self>) {
-        if let Some(request) = self.pairing.shown_signin_id() {
-            self.pick_login(request, username, cx);
-        }
+        self.pairing.view.update(cx, |view, cx| {
+            if let Some(request) = view.shown_signin_id() {
+                view.pick_login(request, username, cx);
+            }
+        });
     }
 
     /// Answers the shown site sign-in or login fill request with `scope`, or
     /// denies it with none, for native checks. A fill gets the login picked.
     #[doc(hidden)]
     pub fn answer_signin(&mut self, scope: Option<SigninScope>, cx: &mut Context<Self>) {
-        if let Some(request) = self.pairing.shown_signin_id() {
-            self.answer_signin_prompt(request, scope, cx);
-        }
+        let view = self.pairing(cx);
+        let shown = view.shown_signin_id();
+        let answer = shown.and_then(|request| view.answer_signin(request, scope));
+        self.ask_pairing(answer, cx);
     }
 
     /// Opens Manage Approved Agents, for native checks.
@@ -1251,15 +1255,15 @@ impl Shell {
     }
 
     /// The site sign-in approvals Manage Approved Agents lists, once read.
-    pub fn site_signins(&self) -> Option<Vec<SigninEntry>> {
-        self.pairing.site_signins().map(<[_]>::to_vec)
+    pub fn site_signins(&self, cx: &App) -> Option<Vec<SigninEntry>> {
+        self.pairing(cx).site_signins().map(<[_]>::to_vec)
     }
 
     /// Revokes a site sign-in approval as the list's button does, for
     /// native checks.
     #[doc(hidden)]
     pub fn revoke_site_signin(&mut self, approval: &str, cx: &mut Context<Self>) {
-        self.send(PairingCommand::RevokeSignin(approval.to_owned()), cx);
+        self.ask_pairing(Some(PairingAsk::RevokeSignin(approval.to_owned())), cx);
     }
 
     /// The persistent store of the person's profile, when this window uses
@@ -1380,7 +1384,7 @@ impl Shell {
         // pages: inspection allowed here must not follow an id there.
         self.page.retain_inspectable(|_| false);
         self.notes = NotesUi::default();
-        self.pairing = PairingUi::default();
+        self.pairing.view.update(cx, |view, cx| view.disconnect(cx));
         self.agent_tabs = AgentTabs::default();
         self.workspace = None;
         // A restarted service gives their ids to other sessions.
@@ -1807,7 +1811,6 @@ impl Shell {
                 return;
             }
             Update::Pairing(update) => {
-                let joined = matches!(update, PairingUpdate::Joined { .. });
                 let requested = match &update {
                     PairingUpdate::Requested { request, .. } => Some(*request),
                     _ => None,
@@ -1819,24 +1822,11 @@ impl Shell {
                 {
                     self.share_ended();
                 }
-                if let Some(error) = self.pairing.update(update) {
+                let view = self.pairing.view.clone();
+                if let Some(error) = view.update(cx, |view, cx| view.update(update, cx)) {
                     self.error = Some(error);
                 }
                 self.sync_joins(requested, window, cx);
-                if joined && let Some(notice) = self.pairing.joined_notice() {
-                    cx.spawn(async move |shell, cx| {
-                        cx.background_executor().timer(JOINED_NOTICE_FOR).await;
-                        let _ = shell.update(cx, |shell, cx| {
-                            shell.pairing.clear_joined(notice);
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                    // An open approved-agents list shows the new grant.
-                    if self.pairing.is_managing() {
-                        self.send(PairingCommand::ListGrants, cx);
-                    }
-                }
                 cx.notify();
                 return;
             }
@@ -2879,12 +2869,7 @@ impl Render for Shell {
                     .when_some(self.request_banners(cx), |frame, banners| {
                         frame.child(banners)
                     })
-                    .when_some(self.join_prompt(cx), |frame, prompt| frame.child(prompt))
-                    .when_some(self.signin_prompt(cx), |frame, prompt| frame.child(prompt))
-                    .when_some(self.join_notice(cx), |frame, notice| frame.child(notice))
-                    .when_some(self.approved_agents(cx), |frame, agents| {
-                        frame.child(agents)
-                    })
+                    .child(self.pairing.view.clone())
                     .when_some(error, |frame, error| {
                         frame.child(
                             div()
@@ -4425,13 +4410,13 @@ mod tests {
         cx.simulate_click(allow.center(), gpui::Modifiers::none());
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::Pairing(PairingCommand::Answer {
+            Ok(Command::Pairing(PairingCommand::Ask(PairingAsk::Answer {
                 request: 7,
                 allow: true,
                 scope: None,
                 own_space: false,
                 ..
-            }))
+            })))
         ));
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
@@ -4509,7 +4494,7 @@ mod tests {
             window.set_rem_size(cx.theme().font_size);
             shell.update(cx, |shell, cx| {
                 shell.connected = true;
-                let request = site_signin::SigninRequest {
+                let request = crate::ui::pairing::SigninRequest {
                     request: 4,
                     workspace: "w1".into(),
                     site: "example.com".into(),
@@ -4539,7 +4524,7 @@ mod tests {
             let (_, updates) = mpsc::channel(1);
             Shell::new(window, cx, actions, updates, None)
         });
-        let waiting = |request, project: Option<&str>| site_signin::SigninRequest {
+        let waiting = |request, project: Option<&str>| crate::ui::pairing::SigninRequest {
             request,
             workspace: "w1".into(),
             site: "example.com".into(),
@@ -4556,7 +4541,7 @@ mod tests {
                     cx,
                 );
                 assert_eq!(
-                    shell.signin_request(),
+                    shell.signin_request(cx),
                     Some((
                         "w1".to_owned(),
                         "example.com".to_owned(),
@@ -4570,11 +4555,13 @@ mod tests {
         // The prompt stays until the profile host takes the request away.
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::Pairing(PairingCommand::AnswerSignin {
-                request: 4,
-                scope: Some(SigninScope::Project),
-                username: None,
-            }))
+            Ok(Command::Pairing(PairingCommand::Ask(
+                PairingAsk::AnswerSignin {
+                    request: 4,
+                    scope: Some(SigninScope::Project),
+                    username: None,
+                }
+            )))
         ));
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
@@ -4583,13 +4570,13 @@ mod tests {
                     window,
                     cx,
                 );
-                assert_eq!(shell.signin_request().unwrap().2, None);
+                assert_eq!(shell.signin_request(cx).unwrap().2, None);
                 shell.update(
                     Update::Pairing(PairingUpdate::SigninRequests(Vec::new())),
                     window,
                     cx,
                 );
-                assert_eq!(shell.signin_request(), None);
+                assert_eq!(shell.signin_request(cx), None);
             });
         });
     }
@@ -4654,7 +4641,9 @@ mod tests {
             .unwrap();
         let answer = std::iter::from_fn(|| commands.try_recv().ok())
             .find_map(|command| match command {
-                Command::Pairing(answer @ PairingCommand::AnswerSignin { .. }) => Some(answer),
+                Command::Pairing(answer @ PairingCommand::Ask(PairingAsk::AnswerSignin { .. })) => {
+                    Some(answer)
+                }
                 _ => None,
             })
             .expect("the window answers the prompt");
@@ -4720,7 +4709,7 @@ mod tests {
         let filling = runtime.spawn(async move { agent.signin().fill_login(&tab, &field).await });
         show_requests(cx, window, &runtime);
         let shown = window
-            .update(cx, |shell, _, _| shell.login_fill_request())
+            .update(cx, |shell, _, cx| shell.login_fill_request(cx))
             .unwrap();
         assert_eq!(
             shown,
@@ -4757,7 +4746,7 @@ mod tests {
         });
         show_requests(cx, window, &runtime);
         let shown = window
-            .update(cx, |shell, _, _| shell.signin_request())
+            .update(cx, |shell, _, cx| shell.signin_request(cx))
             .unwrap();
         assert_eq!(shown, Some((workspace, "example.test".to_owned(), None)));
         assert!(!asking.is_finished(), "the request was answered unasked");
@@ -4808,13 +4797,13 @@ mod tests {
         cx.simulate_click(always.center(), gpui::Modifiers::none());
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::Pairing(PairingCommand::Answer {
+            Ok(Command::Pairing(PairingCommand::Ask(PairingAsk::Answer {
                 request: 8,
                 allow: true,
                 scope: Some(JoinScope::Project),
                 own_space,
                 ..
-            })) if own_space == offered
+            }))) if own_space == offered
         ));
     }
 
@@ -4967,7 +4956,8 @@ mod tests {
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
                 shell.connected = true;
-                shell.pairing.show_grants();
+                let view = shell.pairing.view.clone();
+                view.update(cx, |view, cx| view.show_grants(cx));
                 let joined = PairingUpdate::Joined {
                     name: "MCP agent".into(),
                     project: None,
@@ -4982,11 +4972,14 @@ mod tests {
         assert!(
             matches!(
                 commands.try_recv(),
-                Ok(Command::Pairing(PairingCommand::ListGrants))
+                Ok(Command::Pairing(PairingCommand::Ask(
+                    PairingAsk::ListGrants
+                )))
             ),
             "the open approved-agents list refreshes"
         );
-        cx.executor().advance_clock(JOINED_NOTICE_FOR);
+        cx.executor()
+            .advance_clock(crate::ui::pairing::JOINED_NOTICE_FOR);
         cx.run_until_parked();
         assert!(cx.debug_bounds("joined-notice").is_none());
     }

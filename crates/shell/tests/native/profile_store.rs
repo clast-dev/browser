@@ -517,7 +517,7 @@ async fn a_profile_window_asks_before_an_agent_joins(
         .unwrap();
     let mut waited = 0;
     let shown = loop {
-        if let Some(shown) = cx.update(|cx| shell.read(cx).join_request()) {
+        if let Some(shown) = cx.update(|cx| shell.read(cx).join_request(cx)) {
             break shown;
         }
         assert!(!asking.is_finished(), "the join was granted without asking");
@@ -638,7 +638,7 @@ async fn a_profile_window_answers_site_sign_in_requests(
     let asking = ask_for_sign_in(runtime, &endpoint.socket, &grant.token, Some("/work/app"));
     let shown = until(cx, "the sign-in prompt", |cx| {
         assert!(!asking.is_finished(), "the request was answered unasked");
-        cx.read_entity(&shell, |shell, _| shell.signin_request())
+        cx.read_entity(&shell, |shell, cx| shell.signin_request(cx))
     })
     .await;
     assert_eq!(
@@ -661,7 +661,7 @@ async fn a_profile_window_answers_site_sign_in_requests(
     let again = ask_for_sign_in(runtime, &endpoint.socket, &grant.token, None);
     while !again.is_finished() {
         assert_eq!(
-            cx.read_entity(&shell, |shell, _| shell.signin_request()),
+            cx.read_entity(&shell, |shell, cx| shell.signin_request(cx)),
             None,
             "a covered request asked again"
         );
@@ -674,7 +674,7 @@ async fn a_profile_window_answers_site_sign_in_requests(
     // Manage Approved Agents lists the approval and revokes it.
     shell.update(cx, |shell, cx| shell.open_approved_agents(cx));
     let approvals = until(cx, "the approvals", |cx| {
-        cx.read_entity(&shell, |shell, _| shell.site_signins())
+        cx.read_entity(&shell, |shell, cx| shell.site_signins(cx))
             .filter(|approvals| !approvals.is_empty())
     })
     .await;
@@ -685,7 +685,7 @@ async fn a_profile_window_answers_site_sign_in_requests(
     let approval = approvals[0].approval.clone();
     shell.update(cx, |shell, cx| shell.revoke_site_signin(&approval, cx));
     until(cx, "the revoked approval to leave the list", |cx| {
-        cx.read_entity(&shell, |shell, _| shell.site_signins())
+        cx.read_entity(&shell, |shell, cx| shell.site_signins(cx))
             .filter(Vec::is_empty)
     })
     .await;
@@ -693,7 +693,7 @@ async fn a_profile_window_answers_site_sign_in_requests(
     // Revoked, the next request asks again.
     let asking = ask_for_sign_in(runtime, &endpoint.socket, &grant.token, None);
     until(cx, "a prompt after the revoke", |cx| {
-        cx.read_entity(&shell, |shell, _| shell.signin_request())
+        cx.read_entity(&shell, |shell, cx| shell.signin_request(cx))
     })
     .await;
     asking.abort();
