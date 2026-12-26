@@ -76,7 +76,8 @@ impl TabControl for ChromiumTabs<'_, '_> {
     fn send(&mut self, command: TabCommand) -> Result<(), String> {
         if let TabCommand::Select(tab) = command {
             self.shell.select_personal(tab, self.window, self.cx);
-            return Ok(());
+            // The worker could not take the request to show it.
+            return self.shell.error.take().map_or(Ok(()), Err);
         }
         self.shell.personal.send(personal::Request::Tab(command))
     }

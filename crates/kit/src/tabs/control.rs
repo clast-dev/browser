@@ -40,16 +40,17 @@ impl TabCommand {
     }
 
     /// What a tab must be able to do for it.
-    pub fn ability(&self) -> Ability {
+    pub fn needs(&self) -> &'static [Ability] {
         match self {
-            Self::Open(_) => Ability::Open,
-            Self::Select(_) => Ability::Select,
-            Self::Close(_) => Ability::Close,
-            Self::Load(_, Load::Address(_)) => Ability::Go,
-            Self::Load(_, Load::Back) => Ability::Back,
-            Self::Load(_, Load::Forward) => Ability::Forward,
-            Self::Load(_, Load::Reload) => Ability::Reload,
-            Self::Stop(_) => Ability::Stop,
+            Self::Open(None) => &[Ability::Open],
+            Self::Open(Some(_)) => &[Ability::Open, Ability::Go],
+            Self::Select(_) => &[Ability::Select],
+            Self::Close(_) => &[Ability::Close],
+            Self::Load(_, Load::Address(_)) => &[Ability::Go],
+            Self::Load(_, Load::Back) => &[Ability::Back],
+            Self::Load(_, Load::Forward) => &[Ability::Forward],
+            Self::Load(_, Load::Reload) => &[Ability::Reload],
+            Self::Stop(_) => &[Ability::Stop],
         }
     }
 }
@@ -159,9 +160,10 @@ pub trait TabControl {
     fn send(&mut self, command: TabCommand) -> Result<(), String>;
 
     fn control(&mut self, command: TabCommand) -> Result<(), ControlError> {
-        let ability = command.ability();
-        if !self.supports(ability) {
-            return Err(ControlError::Unsupported(ability));
+        for ability in command.needs() {
+            if !self.supports(*ability) {
+                return Err(ControlError::Unsupported(*ability));
+            }
         }
         self.send(command).map_err(ControlError::NotSent)
     }
@@ -232,28 +234,34 @@ async fn run(
             }
         }
         reported.clone_from(session.tabs());
-        let (tab, result) = tokio::select! {
+        let (tab, goes_on, error) = tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { return };
                 let tab = command.tab().cloned();
-                (tab, session.control(command).await)
+                let Err(error) = session.control(command).await else { continue };
+                // The service refused this one request. Anything else is
+                // the end of the connection.
+                let refused = matches!(
+                    error,
+                    ActionError::InvalidAddress | ActionError::Sdk(Error::Service(_))
+                );
+                (tab, refused, error)
             }
-            event = session.recv() => (None, match event {
-                Ok(TabEvent::Browser(event)) => session.apply(&event).await.map(drop),
-                Ok(TabEvent::LoadFinished) => Ok(()),
-                Err(error) => Err(error),
-            }.map_err(ActionError::from)),
+            event = session.recv() => {
+                let applied = match event {
+                    Ok(TabEvent::Browser(event)) => session.apply(&event).await.map(drop),
+                    Ok(TabEvent::LoadFinished) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                // Without what the event brought, the tabs would be wrong
+                // from here on.
+                let Err(error) = applied else { continue };
+                (None, false, error.into())
+            }
         };
-        if let Err(error) = result {
-            let _ = changes.send(TabChange::Failed(tab, error.to_string()));
-            // The service refused one request. Anything else is the end of
-            // the connection.
-            if !matches!(
-                error,
-                ActionError::InvalidAddress | ActionError::Sdk(Error::Service(_))
-            ) {
-                return;
-            }
+        let _ = changes.send(TabChange::Failed(tab, error.to_string()));
+        if !goes_on {
+            return;
         }
     }
 }

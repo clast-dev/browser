@@ -27,10 +27,15 @@ type Failure = Box<dyn std::error::Error>;
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
-    let endpoint = Endpoint::from_env()?;
+    // Without a token this makes a workspace of its own, which it may end.
+    let endpoint = Endpoint {
+        token: None,
+        host_token: None,
+        ..Endpoint::from_env()?
+    };
     let (mut session, _) = TabSession::connect(&endpoint).await?;
     let Role::Host { workspace } = session.requests().role().clone() else {
-        return Err("Unset CLAST_BROWSER_TOKEN, which names an agent's workspace.".into());
+        return Err("The service gave no workspace to host.".into());
     };
     let (tabs, mut changes) = SessionTabs::start(session);
     let mut browser = Browser {

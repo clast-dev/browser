@@ -67,15 +67,26 @@ async fn connect_retries_the_crash_receipt_without_an_exit_event() {
             )
             .await;
         }
-        // The sidebar footer reads workspace usage once tabs are known.
-        let request = receive(&mut requests).await;
-        assert_eq!(request["op"]["op"], "usage");
-        send(
-            &mut requests,
-            json!({"type":"response","id":request["id"],
-                   "result":{"ok":{"kind":"usage","loaded_tabs":0,"unloaded_tabs":0}}}),
-        )
-        .await;
+        // Then which buttons the tabs have, and the usage in the sidebar's
+        // footer.
+        for (op, reply) in [
+            (
+                "workspace_capabilities",
+                json!({"kind":"workspace_capabilities","capabilities":["open"]}),
+            ),
+            (
+                "usage",
+                json!({"kind":"usage","loaded_tabs":0,"unloaded_tabs":0}),
+            ),
+        ] {
+            let request = receive(&mut requests).await;
+            assert_eq!(request["op"]["op"], op);
+            send(
+                &mut requests,
+                json!({"type":"response","id":request["id"],"result":{"ok":reply}}),
+            )
+            .await;
+        }
     });
 
     let session = tokio::time::timeout(Duration::from_secs(5), Session::connect(&endpoint))

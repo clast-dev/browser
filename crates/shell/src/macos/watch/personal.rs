@@ -183,7 +183,7 @@ async fn stream_page(
 ) -> Result<(), String> {
     // The page may have finished loading before this stream showed it.
     let mut loaded = true;
-    let mut loading = false;
+    let mut loads = context.loading();
     loop {
         dismiss_dialog(context, tab, slot, updates, waiting)
             .await
@@ -196,7 +196,9 @@ async fn stream_page(
                 return Ok(());
             }
         }
-        match context.tab_info(tab).await {
+        let info = context.tab_info(tab).await;
+        let loading = loads.borrow_and_update().contains(tab);
+        match info {
             Ok(info) => {
                 let row = row(clast_browser_sdk::Tab(tab.0.clone()), info, loading);
                 let changed = Reply::Tab(TabChange::Changed(row));
@@ -212,40 +214,37 @@ async fn stream_page(
             Err(_) => {}
         }
         loop {
-            match events.recv().await {
+            let event = tokio::select! {
+                event = events.recv() => event,
+                changed = loads.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    if loads.borrow_and_update().contains(tab) == loading {
+                        continue;
+                    }
+                    break;
+                }
+            };
+            match event {
                 Ok(event) if event.tab == *tab => match event.kind {
                     TabEventKind::Closed => return Ok(()),
-                    TabEventKind::NavigationStarted { .. } => {
-                        loading = true;
-                        break;
-                    }
-                    TabEventKind::NavigationFailed { .. } => {
-                        loading = false;
-                        break;
-                    }
-                    TabEventKind::Load(state) => {
-                        loaded = state == LoadState::Complete;
-                        loading = !loaded;
+                    TabEventKind::Load(LoadState::Complete) => {
+                        loaded = true;
                         break;
                     }
                     TabEventKind::NavigationCommitted { .. }
+                    | TabEventKind::NavigationFailed { .. }
                     | TabEventKind::UrlChanged { .. }
                     | TabEventKind::TitleChanged { .. }
+                    | TabEventKind::Load(_)
+                    | TabEventKind::Missed
                     | TabEventKind::DialogOpened(_)
                     | TabEventKind::DialogClosed => break,
-                    // The end of the load may be among them, and a tab that
-                    // seems to load for good could not be reloaded.
-                    TabEventKind::Missed => {
-                        loading = false;
-                        break;
-                    }
                     _ => {}
                 },
                 Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    loading = false;
-                    break;
-                }
+                Err(broadcast::error::RecvError::Lagged(_)) => break,
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             }
         }

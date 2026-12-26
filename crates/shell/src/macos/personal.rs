@@ -979,6 +979,33 @@ mod tests {
             .unwrap()
             .unwrap();
         loading(&mut rx, true).await;
+
+        // It still loads after a look at another tab, though the page says
+        // nothing new.
+        tx.send(Request::Tab(TabCommand::Open(None))).await.unwrap();
+        let other = loop {
+            if let Update::Personal(Reply::Tab(TabChange::Opened(tab))) = rx.recv().await.unwrap() {
+                break tab;
+            }
+        };
+        let mut watches = Vec::new();
+        for (shown, loads) in [(&other, false), (&tab, true)] {
+            let (watch, show) = Watching::personal(shown.clone());
+            watches.push(watch);
+            tx.send(Request::Show(show)).await.unwrap();
+            let row = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Update::Personal(Reply::Tab(TabChange::Changed(row))) =
+                        rx.recv().await.unwrap()
+                        && row.tab == *shown
+                    {
+                        break row;
+                    }
+                }
+            });
+            assert_eq!(row.await.unwrap().loading, loads, "{shown:?}");
+        }
+
         tx.send(Request::Tab(TabCommand::Stop(tab))).await.unwrap();
         loading(&mut rx, false).await;
     }

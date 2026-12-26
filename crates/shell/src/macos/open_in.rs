@@ -223,6 +223,7 @@ impl Shell {
     /// Starts `load` in a personal WebKit tab, or without one ends the load
     /// the tab has.
     pub(super) fn load_private_webkit(&mut self, tab: &Tab, load: Option<Load>, cx: &gpui::App) {
+        self.error = None;
         let Some(native) = self.private_webkit(tab) else {
             return;
         };

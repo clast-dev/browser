@@ -1563,7 +1563,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.home.as_ref().is_some_and(|home| home.opening)
-            || !self.send(Action::Tab(TabCommand::Open(Some(url))), cx)
+            || !self.control(&Kind::Window, TabCommand::Open(Some(url)), window, cx)
         {
             return false;
         }
@@ -1582,7 +1582,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let action = if self.home_visible() {
+        let go = if self.home_visible() {
             if self.home.as_ref().is_some_and(|home| home.opening) {
                 return;
             }
@@ -1595,11 +1595,11 @@ impl Shell {
             }
             return;
         } else if let Some(tab) = self.frame.active() {
-            Action::Tab(TabCommand::Load(tab.tab.clone(), Load::Address(url)))
+            TabCommand::Load(tab.tab.clone(), Load::Address(url))
         } else {
             return;
         };
-        if self.send(action, cx) {
+        if self.control(&Kind::Window, go, window, cx) {
             // Once submitted, a navigation event may replace this value
             // with the committed URL unless the user has started a new edit.
             self.synced_address = value.to_string();
@@ -2267,8 +2267,8 @@ impl Shell {
                 None => (kind, TabCommand::Stop(tab)),
             });
             let can = press.as_ref().is_none_or(|(kind, command)| {
-                self.tabs_of(kind, command.tab(), window, cx)
-                    .supports(command.ability())
+                let tabs = self.tabs_of(kind, command.tab(), window, cx);
+                command.needs().iter().all(|need| tabs.supports(*need))
             });
             if can {
                 buttons.push(self.navigation_button(label, icon, available, press, cx));

@@ -22,14 +22,63 @@ use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, HeldChrome, LaunchOptions, PageDiscovery, default_cache_dir,
     hold_chrome,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 
 /// Only presentation and navigation reach the window. Opening, closing
 /// and the lifetime of the profile stay with the view host. The service
 /// reaches a tab only while a [`TabHost`] serves it.
 ///
 /// The second field has the tabs whose dialogs an agent answers.
-pub struct PersonalContext(ChromiumContext, Mutex<HashSet<TabId>>, Option<Asking>);
+pub struct PersonalContext(
+    ChromiumContext,
+    Mutex<HashSet<TabId>>,
+    Option<Asking>,
+    Loading,
+);
+
+/// Which tabs load, also those no window shows meanwhile.
+struct Loading(watch::Receiver<HashSet<TabId>>, tokio::task::JoinHandle<()>);
+
+impl Loading {
+    fn follow(context: &ChromiumContext) -> Self {
+        let (sender, loading) = watch::channel(HashSet::new());
+        let events = context.events();
+        let task = tokio::spawn(async move {
+            let Ok(mut events) = events else { return };
+            loop {
+                let (tab, loads) = match events.recv().await {
+                    Ok(TabEvent { tab, kind }) => match kind {
+                        TabEventKind::NavigationStarted { .. } => (tab, true),
+                        TabEventKind::Load(state) => (tab, state != LoadState::Complete),
+                        // The end of the load may be among the missed events,
+                        // and a tab that seems to load for good could not be
+                        // reloaded.
+                        TabEventKind::NavigationFailed { .. }
+                        | TabEventKind::Closed
+                        | TabEventKind::Missed => (tab, false),
+                        _ => continue,
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        sender.send_replace(HashSet::new());
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                };
+                sender.send_if_modified(|loading| match loads {
+                    true => loading.insert(tab),
+                    false => loading.remove(&tab),
+                });
+            }
+        });
+        Self(loading, task)
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        self.1.abort();
+    }
+}
 
 /// The desk, and this context's number there.
 struct Asking(Arc<Desk>, u64);
@@ -51,7 +100,13 @@ impl PersonalContext {
             context.close_download_tabs();
             Asking(desk.clone(), number)
         });
-        Self(context, Mutex::default(), asking)
+        let loading = Loading::follow(&context);
+        Self(context, Mutex::default(), asking, loading)
+    }
+
+    /// The tabs that load now.
+    pub fn loading(&self) -> watch::Receiver<HashSet<TabId>> {
+        self.3.0.clone()
     }
 
     /// Whether a download goes on that the person wants.
