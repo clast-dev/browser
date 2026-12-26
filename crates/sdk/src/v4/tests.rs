@@ -291,6 +291,17 @@ mod pulse {
         in_time(far.read_to_end(&mut Vec::new())).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn a_connection_whose_task_never_ran_is_lost() {
+        let welcome: &[u8] =
+            b"{\"type\":\"welcome\",\"protocol\":4,\"role\":{\"kind\":\"owner\"}}\n";
+        let greeted = MultiplexClient::greet(welcome, tokio::io::sink(), "", None).await;
+        let (client, run) = greeted.unwrap();
+        assert!(!client.is_lost());
+        drop(run);
+        assert!(client.is_lost());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn hearing_nothing_for_thirty_seconds_fails_what_waits() {
         let (client, _far) = over_a_network().await;

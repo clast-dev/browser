@@ -39,9 +39,9 @@ const MAX_TOLD: usize = 1 << 10;
 
 /// Every forwarding off, no terminal, no question to anyone, and nothing
 /// else that writes to its output. Everything else is as the person
-/// configured it. It uses a connection they already share between their own
-/// `ssh` commands, which may be the only way in after a second factor, but
-/// never offers its own, which would end theirs with it.
+/// configured it, but for sharing one connection between `ssh` commands: this
+/// one would keep theirs open with all it forwards, and theirs would end with
+/// this one.
 const SSH_OPTIONS: &[&str] = &[
     "-T",
     "-a",
@@ -50,6 +50,7 @@ const SSH_OPTIONS: &[&str] = &[
     "-oClearAllForwardings=yes",
     "-oTunnel=no",
     "-oControlMaster=no",
+    "-oControlPath=none",
     "-oRemoteCommand=none",
     "-oPermitLocalCommand=no",
     "-oLogLevel=ERROR",
@@ -115,7 +116,10 @@ impl RemoteEndpoint {
     }
 
     /// Runs `program` with `args` before its own arguments instead of the
-    /// `ssh` on the `PATH`.
+    /// `ssh` on the `PATH`. As `ssh` takes the first value of an option,
+    /// `-oControlPath=...` here joins a connection the person shares, which a
+    /// login with a second factor may need. It then stays open, with what it
+    /// forwards, as long as this endpoint uses it.
     pub fn with_ssh(
         mut self,
         program: impl AsRef<OsStr>,
@@ -286,10 +290,10 @@ impl RemoteEndpoint {
             }
             (Some(error), _) => {
                 let why = match told {
-                    "" => error.to_string(),
-                    told => told.to_owned(),
+                    "" => format!(": {error}"),
+                    told => format!(". The clast-browser there said: {told}"),
                 };
-                let why = format!("the browser service on {server} did not answer: {why}");
+                let why = format!("the browser service on {server} did not answer{why}");
                 (RemoteFailure::Service, why)
             }
         };
@@ -320,21 +324,30 @@ impl Ssh {
     /// Waits for it to end by itself, now that its pipes are gone. A network
     /// that failed without a word would hold it for minutes.
     async fn end(&mut self) -> Option<i32> {
+        let id = self.0.id();
         let ended = timeout(END_WITHIN, self.0.wait()).await.ok()?;
+        // At once, before another process can get the number.
+        stop_group(id);
         ended.ok()?.code()
     }
 }
 
-#[cfg(unix)]
 impl Drop for Ssh {
     fn drop(&mut self) {
-        // `None` once it ended, when the number may be another process's.
-        let id = self.0.id().and_then(|id| libc::pid_t::try_from(id).ok());
-        if let Some(id) = id {
-            // SAFETY: only signals the group that `setsid` made for it.
-            unsafe { libc::kill(-id, libc::SIGKILL) };
-        }
+        // `None` once it has been waited for.
+        stop_group(self.0.id());
     }
+}
+
+/// Stops what `ssh` with this process id started and left.
+fn stop_group(id: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(id) = id.and_then(|id| libc::pid_t::try_from(id).ok()) {
+        // SAFETY: only signals the group that `setsid` made for it.
+        unsafe { libc::kill(-id, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    let _ = id;
 }
 
 /// `path` as a shell's word. Double quotes work in `sh`, fish and `cmd.exe`,

@@ -324,9 +324,11 @@ impl Outbox {
             }
             let mut held = self.held.lock().unwrap();
             if let Kind::Picture(watch) = kind {
-                // Behind those of the other watches, which waited longer.
-                held.pictures.retain(|(id, _)| *id != watch);
-                held.pictures.push_back((watch, message));
+                // It takes the turn of the one it replaces.
+                match held.pictures.iter_mut().find(|(id, _)| *id == watch) {
+                    Some((_, older)) => *older = message,
+                    None => held.pictures.push_back((watch, message)),
+                }
             } else {
                 if let Kind::End(watch) = kind {
                     held.pictures.retain(|(id, _)| *id != watch);
@@ -621,6 +623,23 @@ mod tests {
             person.write_all(SEEN).await.unwrap();
             hear(&mut person, &picture(watch, 19, MAX_UNSEEN)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn watches_take_turns_however_often_their_pictures_change() {
+        let outbox = Outbox::default();
+        let mut turns = Vec::new();
+        for _ in 0..6 {
+            let new = [1, 2, 3, 1, 2, 3].map(|watch| picture(watch, 0, MAX_UNSEEN));
+            outbox.take(&mut new.concat().as_slice()).await.unwrap();
+            let sent = outbox.held.lock().unwrap().next().unwrap();
+            let Kind::Picture(watch) = Kind::of(sent.split(|b| *b == b'\n').next().unwrap()) else {
+                panic!("not a picture");
+            };
+            turns.push(watch);
+            outbox.seen(1);
+        }
+        assert_eq!(turns, [1, 2, 3, 1, 2, 3]);
     }
 
     #[tokio::test]

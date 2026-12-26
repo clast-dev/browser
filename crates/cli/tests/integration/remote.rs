@@ -355,22 +355,25 @@ fn an_endpoint_works_in_the_runtime_after_the_one_it_connected_in() {
     });
 }
 
-/// `ssh` runs another one for a jump host, which does not end with it.
+/// `ssh` runs another one for a jump host, which does not always end with it.
 #[cfg(unix)]
 #[tokio::test]
-async fn giving_up_ends_ssh_and_what_it_started() {
-    let ssh = Ssh::new();
-    let remote = ssh.script("sleep 60 &\necho \"$! helper\" >> \"$0.log\"\nwait\n");
-    let asked = timeout(Duration::from_secs(2), remote.list_sessions()).await;
-    assert!(asked.is_err());
-    let started = ssh.starts();
-    assert_eq!(started.len(), 2, "{started:?}");
-    until("their end", async || {
-        started.iter().all(|line| {
-            let id = line.split(' ').next().unwrap();
-            // SAFETY: signal 0 only asks whether the process is there.
-            unsafe { libc::kill(id.parse().unwrap(), 0) != 0 }
+async fn ssh_leaves_nothing_running_whether_it_fails_or_is_given_up() {
+    for last in ["wait", "exit 255"] {
+        let ssh = Ssh::new();
+        let beats = ssh.dir.path().join("beats");
+        let script = "while :; do echo >> \"$1\"; sleep 0.05; done > /dev/null &\n";
+        let script = script.replace("$1", beats.to_str().unwrap());
+        let remote = ssh.script(&format!("{script}sleep 0.5\n{last}\n"));
+        let asked = timeout(Duration::from_secs(3), remote.list_sessions()).await;
+        assert_eq!(asked.is_err(), last == "wait", "{asked:?}");
+        // Not by its process id: a dead one can keep that for a while.
+        let length = || std::fs::metadata(&beats).unwrap().len();
+        until("the helper's end", async || {
+            let before = length();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            length() == before
         })
-    })
-    .await;
+        .await;
+    }
 }

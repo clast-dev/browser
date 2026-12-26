@@ -132,7 +132,13 @@ impl MultiplexClient {
         let (commands, rx) = mpsc::channel(96);
         let routes = Routes::default();
         let pulse = pulse.map(|pulse| (pulse, heard));
-        let run = run(reader, writer, rx, routes.clone(), pulse);
+        // Made here, so that a runtime that ends before the first poll of
+        // `run` still tells.
+        let ending = Ending {
+            routes: routes.clone(),
+            reason: "its runtime shut down".into(),
+        };
+        let run = run(reader, writer, rx, ending, pulse);
         let client = Self {
             role,
             commands,
@@ -661,20 +667,17 @@ async fn run(
     mut reader: BufReader<impl AsyncRead + Unpin>,
     mut writer: impl AsyncWrite + Unpin,
     mut commands: mpsc::Receiver<Command>,
-    routes: Routes,
+    mut ending: Ending,
     pulse: Option<(Pulse, Heard)>,
 ) {
     let every = pulse.as_ref().map(|(pulse, _)| pulse.every);
     let (seen, mut pictures) = mpsc::unbounded_channel();
     // Only a connection with a pulse has a bridge, which wants to know.
     let seen = every.map(|_| seen);
-    let mut ending = Ending {
-        routes: routes.clone(),
-        reason: "its runtime shut down".into(),
-    };
+    let routes = &ending.routes;
     let result = tokio::select! {
-        read = receive(&mut reader, &routes, seen) => read,
-        write = send(&mut writer, &mut commands, &mut pictures, &routes, every) => write,
+        read = receive(&mut reader, routes, seen) => read,
+        write = send(&mut writer, &mut commands, &mut pictures, routes, every) => write,
         silent = silence(pulse) => silent,
     };
     ending.reason = result
