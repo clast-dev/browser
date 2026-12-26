@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 
-use clast_browser_engine::hidden::{Hidden, MIN_COPIED, occurrences};
+use clast_browser_engine::hidden::{Hidden, MIN_COPIED};
 use clast_browser_engine::passwords::{self, BINDING, Passwords, WATCH, WORLD};
 use clast_browser_engine::{Described, HeldByApp, PageSnapshot, from_page_json};
 use objc2::rc::Retained;
@@ -24,9 +24,6 @@ const MARK: &str = "[secret]";
 const MIN: usize = 4;
 /// A longer value is in no host.
 const MAX_HOST_BYTES: usize = 1 << 10;
-/// How much of a value can be the start that a cut text ends in: a name is put
-/// together from 8 texts of 256 characters.
-const MAX_START: usize = 4 << 10;
 /// How often text is decoded: a URL in a parameter of a URL is encoded twice.
 const DECODED: usize = 3;
 
@@ -253,15 +250,11 @@ impl Projected {
         let (shown_url, text) = if hidden.is_empty() {
             (self.url.clone(), self.text)
         } else {
-            let starts = starts(&values);
             let lines = self.text.split_inclusive('\n').enumerate();
             let lines = lines.map(|(i, line)| {
-                in_quotes(line, |at, text| {
-                    let shown = hidden.redact(text);
-                    if self.cut.binary_search(&(i, at)).is_err() {
-                        return shown;
-                    }
-                    hide_starts(shown.as_deref().unwrap_or(text), &starts).or(shown)
+                in_quotes(line, |at, text| match self.cut.binary_search(&(i, at)) {
+                    Ok(_) => hidden.redact_cut(text),
+                    Err(_) => hidden.redact(text),
                 })
             });
             let text = lines.collect();
@@ -292,13 +285,13 @@ pub(super) fn hide_described(described: Described, passwords: &[String]) -> Desc
     if hidden.is_empty() {
         return described;
     }
-    let starts = starts(passwords);
     let hide = |text: Option<String>| {
         text.map(|text| {
-            let cut = text.encode_utf16().count() >= 63;
-            let hides =
-                hidden.redact(&text).is_some() || (cut && hide_starts(&text, &starts).is_some());
-            if hides { MARK.to_owned() } else { text }
+            let shown = match text.encode_utf16().count() >= 63 {
+                true => hidden.redact_cut(&text),
+                false => hidden.redact(&text),
+            };
+            shown.map_or(text, |_| MARK.to_owned())
         })
     };
     Described {
@@ -344,43 +337,6 @@ pub(super) fn collapsed(value: &str) -> String {
     let space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
     let words = value.split(space).filter(|word| !word.is_empty());
     words.collect::<Vec<_>>().join(" ")
-}
-
-/// What [`hide_starts`] looks for of each of `passwords`: a field's value keeps
-/// its white space.
-fn starts(passwords: &[String]) -> Vec<String> {
-    let start = |password: &String| {
-        let end = password.char_indices().nth(MAX_START);
-        let start = end.map_or(&**password, |(end, _)| &password[..end]);
-        [start.to_owned(), collapsed(start)]
-    };
-    let mut starts: Vec<_> = passwords.iter().flat_map(start).collect();
-    starts.sort_unstable();
-    starts.dedup();
-    starts
-}
-
-/// `text`, which was cut off or is put together from texts that were, without
-/// the start of one of `starts` where one of them can end. `None` when it has
-/// none.
-fn hide_starts(text: &str, starts: &[String]) -> Option<String> {
-    let mut hidden = Vec::new();
-    for password in starts {
-        let Some((last, char)) = password.char_indices().nth(MIN - 1) else {
-            continue;
-        };
-        for at in occurrences(text, &password[..last + char.len_utf8()]) {
-            let pairs = text[at..].chars().zip(password.chars());
-            let same = pairs.take_while(|(t, p)| t == p);
-            let end = at + same.map(|(t, _)| t.len_utf8()).sum::<usize>();
-            // `\u{FFFD}`: cut inside a character.
-            let ends = |c: char| c.is_whitespace() || c == '\u{FFFD}';
-            if text[end..].chars().next().is_none_or(ends) {
-                hidden.push(at..end);
-            }
-        }
-    }
-    (!hidden.is_empty()).then(|| marked(text, hidden))
 }
 
 #[cfg(test)]
