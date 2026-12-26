@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use clast_browser_sdk::settings::{self as service, Key, Setting};
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, ScrollAnchor, ScrollHandle,
-    SharedString, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, ScrollAnchor,
+    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
     Disableable as _, Icon, Selectable as _, Sizable as _,
@@ -430,7 +430,17 @@ impl SettingsView {
                 show(input, text, window, cx);
             }
         }
+        self.keep_keys(window, cx);
         cx.notify();
+    }
+
+    /// A file that cannot be read shows no fields, and a field that is not
+    /// drawn would swallow the window's keys.
+    fn keep_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = |input: &Entity<InputState>| input.focus_handle(cx).is_focused(window);
+        if self.rows.is_err() && self.inputs.values().any(focused) {
+            self.focus.focus(window, cx);
+        }
     }
 
     /// Whether `event` on the field `id` saves it: Enter always, blur only
@@ -513,10 +523,8 @@ impl SettingsView {
                 && self.told.insert((key.name(), error))
             {
                 self.go_to(section, Target::Key(key), window, cx);
-                // A file that cannot be read shows no fields.
-                if self.rows.is_ok() {
-                    self.inputs[key.name()].update(cx, |input, cx| input.focus(window, cx));
-                }
+                self.inputs[key.name()].update(cx, |input, cx| input.focus(window, cx));
+                self.keep_keys(window, cx);
                 return false;
             }
         }
@@ -1012,7 +1020,7 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     use clast_browser_sdk::settings::Source;
-    use gpui::{Focusable as _, Keystroke, Modifiers, TestAppContext, VisualTestContext, point};
+    use gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, point};
     use gpui_component::Root;
 
     use super::*;
@@ -1200,16 +1208,21 @@ mod tests {
         type_in("many", cx);
         assert_eq!(save(cx), (false, Some("5".to_owned())), "a new edit");
 
-        // A broken file shows no field that could take the keys.
+        // The file breaks before and after the field gets the focus: none is
+        // drawn that could swallow the keys.
         type_in("lots", cx);
         std::fs::write(service::path(dir.path()), "[tabs").unwrap();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.rows.is_ok() && !view.save_typed(window, cx));
+            assert!(input.focus_handle(cx).is_focused(window));
+        });
         cx.executor().advance_clock(POLL * 2);
         cx.run_until_parked();
+        type_in("few", cx);
         view.update_in(cx, |view, window, cx| {
-            assert!(view.rows.is_err());
-            assert!(!view.save_typed(window, cx));
+            assert!(view.rows.is_err() && view.focus.is_focused(window));
+            view.save_typed(window, cx);
             assert!(view.focus.is_focused(window));
-            assert!(view.save_typed(window, cx));
         });
     }
 
