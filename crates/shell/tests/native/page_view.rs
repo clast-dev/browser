@@ -2124,7 +2124,7 @@ async fn note_round_history(
         .await
         .unwrap();
 
-    let pick = reply_picks_again(cx, window, shell, id, &chrome).await;
+    reply_picks_again(cx, window, shell, id, &chrome).await;
 
     recording_clip::click_button(cx, window, &chrome, "Send").await;
     let pending = wait_for(cx, "sending the reply opens round two", |cx| {
@@ -2133,8 +2133,7 @@ async fn note_round_history(
             .then_some(note)
     })
     .await;
-    assert_eq!(pending.pick, Some(pick));
-    assert_eq!(pending.r#ref, first.r#ref);
+    assert_eq!(pending.pick, None);
     assert!(pending.answer.is_none());
     assert_eq!(pending.history.len(), 1);
     assert_eq!(pending.history[0].round, 1);
@@ -2309,15 +2308,15 @@ async fn note_round_history(
     agent
 }
 
-/// #357: the reply shows a menu as it was at the pick, though the menu closes
-/// once the reply has the keys again.
+/// #357: the reply shows a menu that was open at the pick, until the person
+/// removes the pick.
 async fn reply_picks_again(
     cx: &mut AsyncApp,
     window: ShellWindow,
     shell: &Entity<Shell>,
     id: &str,
     chrome: &NSView,
-) -> clast_browser_sdk::NotePick {
+) {
     let native = chrome.window().unwrap();
     let page = mounted(cx, window).unwrap();
     javascript(
@@ -2381,8 +2380,12 @@ async fn reply_picks_again(
     .await;
     capture_note_state(cx, &native, "note-pick-again-picked").await;
     javascript(&page, "document.querySelector('#menu').remove(); 'ok'").await;
+    recording_clip::click_button(cx, window, chrome, "Remove pick").await;
+    wait_for(cx, "the reply without its pick", |cx| {
+        repick(cx).is_none().then_some(())
+    })
+    .await;
     println!("ok a_reply_picks_an_open_menu");
-    picked
 }
 
 async fn type_note_reply(

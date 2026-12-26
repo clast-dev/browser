@@ -914,7 +914,8 @@ impl Shell {
     fn cancel_note_edit(&mut self, cx: &mut Context<Self>) {
         let edit = self.notes_ui().edit.as_ref().filter(|edit| !edit.pending);
         if let Some(edit) = edit {
-            if self.notes_frame().notes().repick(&edit.note).is_some() {
+            // Also for a pick this window has not heard of yet.
+            if edit.kind == EditorKind::Reply {
                 self.act_on_notes(NotesAction::DropPick, cx);
             }
             self.notes_ui_mut().edit = None;
