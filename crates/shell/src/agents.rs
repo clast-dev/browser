@@ -691,7 +691,10 @@ pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
             env.ensure_link()?;
             // A right entry stays, with the options the person added to it
             // (`--engine`, Codex's `env_vars`); only the skill is rewritten.
-            if status(agent, env) != Status::Current {
+            // Without options, one by name gets the link's path: the agent
+            // can run with another `PATH`.
+            let named = entry(agent, env).is_ok_and(|e| e.command == SERVER && !e.customized());
+            if named || status(agent, env) != Status::Current {
                 remove()?;
                 add()?;
             }
@@ -1264,10 +1267,9 @@ esac
         assert_eq!(fs::read_to_string(&store).unwrap(), text, "left as it was");
     }
 
-    /// Once the link runs the new build, an entry that finds it on `PATH`
-    /// does too and keeps its words.
+    /// The agent can have another `PATH` than the app, with an old copy.
     #[test]
-    fn a_start_updates_an_entry_that_finds_the_link_on_path() {
+    fn a_start_gives_an_entry_by_name_the_path_of_the_link() {
         let mut fx = fixture(&[Agent::Claude], false);
         let nightly = |fx: &Fixture, build: &str| {
             let program = fx._dir.path().join(build).join(SERVER);
@@ -1284,8 +1286,7 @@ esac
         let bin = fx.env.link.parent().unwrap().display();
         fx.env.path = format!("{}:{bin}", fx.env.path.display()).into();
         let store = store(&fx.env, Agent::Claude);
-        let text = format!("  Command: {SERVER}\n  Args: mcp\n");
-        fs::write(&store, &text).unwrap();
+        fs::write(&store, format!("  Command: {SERVER}\n  Args: mcp\n")).unwrap();
 
         let updated = update(&fx.env, None);
         assert_eq!(
@@ -1296,7 +1297,9 @@ esac
             )]
         );
         assert!(fx.env.links_bundled());
-        assert_eq!(fs::read_to_string(&store).unwrap(), text);
+        let entry = fs::read_to_string(&store).unwrap();
+        let link = format!("Command: {}\n", fx.env.link.display());
+        assert!(entry.contains(&link), "{entry}");
         assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
     }
 
