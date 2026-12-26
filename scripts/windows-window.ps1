@@ -304,6 +304,17 @@ try {
   Await 'Ctrl+H goes back to the sessions' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
   Capture 'history-closed'
 
+  # The second reading, after 5 seconds, is the first with a CPU share.
+  [Desk]::Press(0x11, 0x55)
+  Await 'Ctrl+U opens the usage' { $app.Refresh(); $app.MainWindowTitle -match 'Usage$' } | Out-Null
+  Start-Sleep 8
+  Capture 'usage'
+  [Desk]::Press(0x33)
+  Await 'the gauge shows CPU and RAM from now on' { (Get-Content "$state/usage-indicator" -ErrorAction SilentlyContinue) -eq 'Both false' } | Out-Null
+  Capture 'usage-both'
+  [Desk]::Press(0x1B)
+  Await 'Escape goes back to the sessions' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
+
   # With its icon in the taskbar the app outlives the window.
   $script:arrow = Await 'the taskbar has the icon' { Icon }
   CloseWindow

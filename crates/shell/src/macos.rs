@@ -100,6 +100,7 @@ use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::search_engines::Engines;
 use crate::ui;
+use crate::usage::Reading;
 use crate::watched_input::disconnect_message;
 use crate::{
     AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, Load, NotesAction, PickerState,
@@ -190,8 +191,8 @@ enum Update {
     /// read failed.
     History(Result<Vec<clast_browser_sdk::HistoryEntry>, String>),
     /// What the browser and each session cost; `None` when it did not answer.
-    Stats(Option<(clast_browser_sdk::Stats, usage::Reading)>),
-    Usage(usage::Reading),
+    Stats(Option<(clast_browser_sdk::Stats, Reading)>),
+    Usage(Reading),
     /// The service stopped for a restart; the window connects again.
     Restarting,
     /// The service refused to restart, with its reason (other sessions).
@@ -407,7 +408,7 @@ async fn drive(
             .tabs
             .requests()
             .peer_pid()
-            .and_then(usage::Process::identify);
+            .and_then(crate::usage::Process::identify);
         loop {
             let tabs = session.tabs();
             let active = tabs.active().map(|tab| tab.tab.clone());
@@ -490,7 +491,7 @@ async fn drive(
                             if stats.as_ref().is_none_or(|read| read.0.is_finished()) {
                                 let (endpoint, updates) = (endpoint.clone(), updates.clone());
                                 stats = Some(StatsRead(tokio::spawn(async move {
-                                    let read = usage::sample_stats(&endpoint).await;
+                                    let read = crate::usage::sample_stats(&endpoint, service).await.ok();
                                     let _ = updates.send(Update::Stats(read)).await;
                                 })));
                             }
@@ -498,7 +499,7 @@ async fn drive(
                         }
                         Some(Command::Sessions(command)) => {
                             if matches!(command, SessionCommand::Refresh)
-                                && updates.send(Update::Usage(usage::sample(service))).await.is_err()
+                                && updates.send(Update::Usage(crate::usage::sample(service))).await.is_err()
                             {
                                 return Ok(None);
                             }
@@ -794,7 +795,6 @@ pub struct Shell {
     recording: recording::Ui,
     activity: ActivityUi,
     usage: usage::UsageUi,
-    usage_focus: gpui::FocusHandle,
     pairing: PairingUi,
     agent_tabs: AgentTabs,
     wake_on_selection: bool,
@@ -977,9 +977,7 @@ impl Shell {
                     .update(cx, |shell, cx| {
                         shell.refresh_sessions();
                         // Age out the gauge even if the connection stops answering.
-                        if shell.usage.reading.is_some() || shell.usage.detail.is_some() {
-                            cx.notify();
-                        }
+                        shell.usage.view.update(cx, |view, cx| view.age(cx));
                     })
                     .is_err()
                 {
@@ -1024,8 +1022,7 @@ impl Shell {
             viewer: None,
             recording: recording::Ui::default(),
             activity: ActivityUi::default(),
-            usage: usage::UsageUi::load(preferences.as_deref()),
-            usage_focus: cx.focus_handle(),
+            usage: usage::UsageUi::load(preferences.as_deref(), window, cx),
             pairing: PairingUi::default(),
             agent_tabs: AgentTabs::default(),
             wake_on_selection: false,
@@ -1391,10 +1388,7 @@ impl Shell {
         // A restarted service gives their ids to other sessions.
         self.personal.workspaces.clear();
         self.sessions.stats = None;
-        if self.usage_focus.contains_focused(window, cx) {
-            self.focus.focus(window, cx);
-        }
-        self.usage.disconnect();
+        self.disconnect_usage(window, cx);
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
         if self.personal_tab().is_none() {
@@ -1902,8 +1896,7 @@ impl Shell {
             }
             Update::Usage(reading) => {
                 if self.connected {
-                    self.usage.record(reading);
-                    cx.notify();
+                    self.record_usage(reading, cx);
                 }
                 return;
             }
@@ -1913,8 +1906,7 @@ impl Shell {
                 if !self.connected {
                     return;
                 }
-                (self.sessions.stats, self.usage.detail) = stats.unzip();
-                cx.notify();
+                self.show_stats(stats, cx);
                 return;
             }
             Update::History(entries) => {
@@ -3407,7 +3399,7 @@ mod tests {
             let stats = serde_json::json!({"sessions": [], "browser": {"engine": "chromium"}});
             Update::Stats(Some((
                 serde_json::from_value(stats).unwrap(),
-                usage::sample(None),
+                crate::usage::sample(None),
             )))
         };
         window
@@ -3449,7 +3441,7 @@ mod tests {
                 ]}))
                 .unwrap();
                 shell.update(
-                    Update::Stats(Some((stats, usage::sample(None)))),
+                    Update::Stats(Some((stats, crate::usage::sample(None)))),
                     window,
                     cx,
                 );
@@ -3530,7 +3522,7 @@ mod tests {
                 ]},
             })).unwrap();
                 shell.update(
-                    Update::Stats(Some((stats, usage::sample(None)))),
+                    Update::Stats(Some((stats, crate::usage::sample(None)))),
                     window,
                     cx,
                 );
@@ -4935,7 +4927,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
-                assert!(shell.usage_focus.is_focused(window));
+                assert!(shell.usage.view.focus_handle(cx).is_focused(window));
                 shell.update(Update::Disconnected("Offline".into()), window, cx);
                 assert!(shell.focus.is_focused(window));
             })
