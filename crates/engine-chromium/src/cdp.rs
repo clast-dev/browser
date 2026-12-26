@@ -1065,7 +1065,7 @@ pub struct Browser {
     /// The profile when the caller gave none ([`crate::LaunchOptions::profile`]).
     _profile: Option<tempfile::TempDir>,
     pub(crate) profile: std::path::PathBuf,
-    pub(crate) saves: Arc<crate::download_target::Saves>,
+    pub(crate) saves: Arc<clast_browser_os::downloads::Saves>,
 }
 
 impl Browser {

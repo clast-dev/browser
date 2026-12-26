@@ -195,8 +195,8 @@ The macOS shell sleeps background tabs after 11 minutes. Set
 in seconds. Set it to `0` to disable both timed and memory-pressure sleep.
 macOS warning and critical memory-pressure events advance the sweep, in order
 from the least recently active tab. The selected tab, loading views, loopback
-and `*.localhost` pages, and tabs with unresolved notes (including drafts)
-stay awake. Before teardown, WebKit reports the view's media playback state.
+and `*.localhost` pages, tabs whose page waits for a download's place or a
+file, and tabs with unresolved notes (including drafts) stay awake. Before teardown, WebKit reports the view's media playback state.
 The shell keeps playing views awake and skips sleep if playback state is
 unavailable.
 
@@ -595,6 +595,14 @@ While WebKit still reports that the view is loading, metadata refresh skips
 same-document changes. A load that never finishes can leave `pushState`,
 title and history changes unpublished. Same-document Back in that state
 can wait for the navigation timeout.
+
+`AppKitHost::answer_files` lets the app answer the downloads and file pickers
+of the host's tabs (#533). It returns the events, under service tab ids, and
+the handle that answers them. The service has no part in it. A download that
+WebKit makes of a main-frame load ends that load with `load_state` `complete`
+and no commit. A tab a page opened only to download closes with `closed`, and
+the tab that opened it asks. Until the app calls it, WebKit cancels both and
+shows an attachment it can display, as for an agent session the app hosts.
 
 The host advertises history and pick. Start and cancel the picker through the
 SDK. The host forwards the result or cancellation with the service tab ID

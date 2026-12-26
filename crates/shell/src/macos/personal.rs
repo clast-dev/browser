@@ -408,9 +408,10 @@ impl Ui {
         owner.map(|(owner, _)| owner.clone())
     }
 
-    /// Whether the page of `tab` waits for the person's answer.
-    pub(super) fn asks(&self, tab: &Tab) -> bool {
-        self.files.asks(tab)
+    /// Whether the page of a tab waits for the person's answer: one of the
+    /// window's own, if the first is true.
+    pub(super) fn asks(&self, place: (bool, &Tab)) -> bool {
+        self.files.asks(place)
     }
 
     /// What an agent has of `tab`, shared itself or opened by a shared one.
@@ -605,7 +606,7 @@ impl Shell {
                 }
             }
             Reply::Tab(change) => self.personal_changed(change, window, cx),
-            Reply::File(event, answers) => self.personal_file(event, answers, window, cx),
+            Reply::File(event, answers) => self.page_file(false, event, answers, window, cx),
             Reply::Share(tab, reply) => self.personal_share(tab, reply, cx),
             Reply::Lent(id) => {
                 self.personal.workspaces.insert(id.clone());

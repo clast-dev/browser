@@ -1,6 +1,6 @@
 //! Asks the window about the downloads and file pickers of the person's own
-//! Chromium tabs (#533). The service has no part in it, also for a tab that
-//! an agent has: only the person says where a file goes.
+//! tabs (#533). The service has no part in it, also for a tab that an agent
+//! has: only the person says where a file goes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,8 +12,8 @@ use clast_browser_engine::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// How many questions of one tab may be open. A download runs while its
-/// question waits, so a page could otherwise fill the disk.
+/// How many questions of one tab may be open. A Chromium download runs while
+/// its question waits, so a page could otherwise fill the disk.
 const MAX_OPEN: usize = 4;
 
 /// One question of a page, open until [`FileAnswers::answer`] or
@@ -41,7 +41,7 @@ pub enum FileEvent {
 
 /// The window's end of the open questions.
 #[derive(Clone)]
-pub struct FileAnswers(pub(super) Arc<Desk>);
+pub struct FileAnswers(pub(crate) Arc<Desk>);
 
 impl FileAnswers {
     /// False if the request is over.
@@ -58,10 +58,12 @@ impl FileAnswers {
     }
 }
 
-pub(super) struct Desk {
+/// Tells the requests of every window's desks apart.
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct Desk {
     events: mpsc::UnboundedSender<FileEvent>,
     state: Mutex<State>,
-    next: AtomicU64,
 }
 
 /// Events go out under its lock, so they come in the order things happened.
@@ -87,12 +89,11 @@ struct Open {
 }
 
 impl Desk {
-    pub(super) fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<FileEvent>) {
+    pub(crate) fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<FileEvent>) {
         let (events, received) = mpsc::unbounded_channel();
         let desk = Self {
             events,
             state: Mutex::default(),
-            next: AtomicU64::new(1),
         };
         (Arc::new(desk), received)
     }
@@ -101,17 +102,13 @@ impl Desk {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn number(&self) -> u64 {
-        self.next.fetch_add(1, Ordering::Relaxed)
-    }
-
     fn tell(&self, event: FileEvent) {
         let _ = self.events.send(event);
     }
 
     /// What answers the pages of one browser context, and its number here.
-    pub(super) fn sink(self: &Arc<Self>) -> (Arc<dyn AppRequests>, u64) {
-        let context = self.number();
+    pub(crate) fn sink(self: &Arc<Self>) -> (Arc<dyn AppRequests>, u64) {
+        let context = NEXT.fetch_add(1, Ordering::Relaxed);
         let sink = Sink {
             desk: self.clone(),
             context,
@@ -145,7 +142,7 @@ impl Desk {
         }
     }
 
-    pub(super) fn closed(&self, context: u64, tab: &TabId) {
+    pub(crate) fn closed(&self, context: u64, tab: &TabId) {
         let mut state = self.state();
         let key = (context, tab.clone());
         state.agents.remove(&key);
@@ -157,7 +154,7 @@ impl Desk {
 
     /// An agent put files in an input of `tab`, so the question that its
     /// click on it opened is over. One the person opened stays.
-    pub(super) fn uploaded(&self, context: u64, tab: &TabId) {
+    pub(crate) fn uploaded(&self, context: u64, tab: &TabId) {
         self.end(&mut self.state(), |asked| {
             let its = asked.by_agent && asked.want == FileActivity::FilePicker;
             its && asked.context == context && &asked.tab == tab
@@ -165,7 +162,7 @@ impl Desk {
     }
 
     /// Who acts in `tab` now.
-    pub(super) fn acts(&self, context: u64, tab: &TabId, agent: bool) {
+    pub(crate) fn acts(&self, context: u64, tab: &TabId, agent: bool) {
         let tab = (context, tab.clone());
         let agents = &mut self.state().agents;
         match agent {
@@ -176,7 +173,7 @@ impl Desk {
 
     /// Whether a file of `context` is still on its way to where the person
     /// wants it.
-    pub(super) fn saving(&self, context: u64) -> bool {
+    pub(crate) fn saving(&self, context: u64) -> bool {
         let state = self.state();
         (state.open.values()).any(|asked| asked.context == context && asked.wanted)
     }
@@ -217,7 +214,7 @@ impl AppRequests for Sink {
             *filename = download_name(filename);
         }
         let (answer, answered) = oneshot::channel();
-        let id = self.desk.number();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut state = self.desk.state();
         let key = (self.context, tab.clone());
         let of_tab =
@@ -258,6 +255,10 @@ impl AppRequests for Sink {
             state.closed.retain(|(context, _)| *context != self.context);
             state.agents.retain(|(context, _)| *context != self.context);
         }
+    }
+
+    fn person_acts(&self, tab: &TabId) {
+        self.desk.acts(self.context, tab, false);
     }
 
     fn report(&self, _: &TabId, want: FileActivity, outcome: FileOutcome, request: Option<u64>) {

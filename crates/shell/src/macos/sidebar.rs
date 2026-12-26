@@ -245,7 +245,7 @@ impl Shell {
                             .and_then(|access| access.agent.as_ref())
                             .map(|agent| agent_chip(&agent.mark));
                         let held = access.is_some_and(|access| access.held);
-                        let asks = !active && self.personal.asks(&tab);
+                        let asks = !active && self.personal.asks((false, &tab));
                         let title = page
                             .row
                             .as_ref()
@@ -292,12 +292,7 @@ impl Shell {
                             )
                             .children(chip)
                             .when(held, |row| row.child(held_marker()))
-                            .when(asks, |row| {
-                                let id = SharedString::from(format!("asks-{}", page.tab.0));
-                                let marker = row_marker(IconName::Download, theme::INFO);
-                                let hint = "Waiting for your answer";
-                                row.child(hinted(id, hint, Place::Pointer, marker))
-                            })
+                            .when(asks, |row| row.child(asks_marker(&page.tab)))
                             .when(!self.sidebar_collapsed, |row| {
                                 row.child(
                                     Button::new(SharedString::from(format!(
@@ -428,6 +423,7 @@ impl Shell {
             let selector = format!("tab-agent-{}", tab.tab.0);
             agent_chip(&agent.mark).debug_selector(|| selector)
         });
+        let asks = !active && self.personal.asks((true, &tab.tab));
         let tooltip = tab_tooltip(tab, claimant, &label, asleep);
         let row = div()
             .id(SharedString::from(format!("tab-{}", tab.tab.0)))
@@ -476,6 +472,14 @@ impl Shell {
                 .when(held, |row| {
                     row.child(held_marker().absolute().bottom_0().right(-theme::ui(4.)))
                 })
+                .when(asks, |row| {
+                    row.child(
+                        asks_marker(&tab.tab)
+                            .absolute()
+                            .top_0()
+                            .right(-theme::ui(4.)),
+                    )
+                })
                 .when(claimant.is_some(), |row| {
                     row.child(claim_marker().absolute().bottom_0().left(-theme::ui(4.)))
                 })
@@ -504,7 +508,8 @@ impl Shell {
                         .when(tab.loading, |row| row.child(activity_dot()))
                         .children(chip)
                         .when(claimant.is_some(), |row| row.child(claim_marker()))
-                        .when(held, |row| row.child(held_marker())),
+                        .when(held, |row| row.child(held_marker()))
+                        .when(asks, |row| row.child(asks_marker(&tab.tab))),
                 )
                 .child(
                     div()
@@ -815,6 +820,12 @@ fn claim_marker() -> gpui::Div {
 
 fn held_marker() -> gpui::Div {
     row_marker(IconName::CircleUser, theme::POSITIVE)
+}
+
+fn asks_marker(tab: &Tab) -> gpui::Stateful<gpui::Div> {
+    let id = SharedString::from(format!("asks-{}", tab.0));
+    let marker = row_marker(IconName::Download, theme::INFO);
+    hinted(id, "Waiting for your answer", Place::Pointer, marker)
 }
 
 fn row_marker(icon: IconName, color: theme::Oklch) -> gpui::Div {

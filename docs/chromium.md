@@ -73,6 +73,12 @@ while the question waits, in a private folder that is emptied afterwards.
   page opened it asks.
 - Choosing a folder is not supported yet. The page gets a cancel.
 
+The window's own WebKit tabs ask the same way, in a bar above the page, with
+two differences. Their download starts only once you answer, so an open
+question takes no disk space, and a server that waits too long can end it.
+Closing the window or restarting the browser service stops it. A WebKit tab
+from **Open in Other Engine** cannot save or choose files yet.
+
 ### When the service reaches a personal tab
 
 The service knows none of these tabs until you right-click one in the

@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 use clast_browser_sdk::{
     Client, Endpoint, Error, ErrorCode, Event, Role, SigninEntry, SigninScope, Tab,
 };
+use clast_browser_view::personal::{FileAnswers, FileEvent};
 use clast_browser_view::{
     AgentCursorState, AppKitHost, Error as ViewError, LoginForm, SavedLogins, SignIn, StoreId,
     ViewEvent,
@@ -181,6 +182,8 @@ enum Update {
     SignedIn(Tab, SignIn),
     /// The tab's page shows a login form (#102).
     LoginForm(Tab, LoginForm),
+    /// The page of one of the window's own tabs wants to save or read files.
+    File(FileEvent, FileAnswers),
     WorkspaceRejected(&'static str, Option<oneshot::Sender<()>>),
     Disconnected(String),
     /// The service's effective settings; `None` when it did not answer.
@@ -335,6 +338,7 @@ async fn drive(
         reopen: Reopen,
     ) -> Result<Option<Reopen>, ActionError> {
         let mut view_events = host.take_view_events().expect("new host receiver");
+        let (file_answers, mut file_events) = host.answer_files();
         let mut session = Session::connect(&endpoint).await?;
         let fresh = session.tabs().active().is_none() && session.tabs().browser_exit().is_none();
         let profile = host
@@ -626,6 +630,7 @@ async fn drive(
                         _ => Update::Changed(session.frame()),
                     }
                 }
+                Some(event) = file_events.recv() => Update::File(event, file_answers.clone()),
                 event = view_events.recv() => match event {
                     Ok(view @ (ViewEvent::Ready(_) | ViewEvent::Slept(_))) => {
                         let (tab, asleep) = match view {
@@ -1364,6 +1369,7 @@ impl Shell {
             .update(cx, |view, cx| view.disconnect(cx));
         // The next workspace reuses tab ids; an offer must not follow one.
         self.save_offer = None;
+        self.own_pages_gone();
         self.fill_offers.clear();
         self.reset_address_edit(cx);
         self.workspace_token = None;
@@ -1852,6 +1858,10 @@ impl Shell {
                 self.note_login_form(&tab, &form, cx);
                 self.offer_to_fill(tab, &form);
                 cx.notify();
+                return;
+            }
+            Update::File(event, answers) => {
+                self.page_file(true, event, answers, window, cx);
                 return;
             }
             Update::Sessions(list) => {
@@ -2971,6 +2981,7 @@ impl Render for Shell {
                                 ),
                         )
                     })
+                    .children(self.file_bar(cx))
                     .children(self.save_offer_bar(cx))
                     .children(self.fill_offer_bar(cx))
                     .when(
