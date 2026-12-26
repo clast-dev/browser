@@ -6,11 +6,13 @@
 //!
 //! The overlay's host element is in the page's DOM: page code can remove it,
 //! which ends the pick at the overlay's next event.
+//!
+//! The picked element's anchor finds it again in a later document.
 
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Bounds, EngineError, MAX_ANCHOR, Result, TabEventKind, TabId, anchor_expression,
+    AnchorMatch, Bounds, EngineError, MAX_ANCHOR, Result, TabEventKind, TabId, anchor_expression,
     from_page_json, picker_expression,
 };
 use futures_util::FutureExt as _;
@@ -45,6 +47,44 @@ const START: &str = "(id, makePicker, project, anchor, report) => {
     });
     globalThis.clastPick = { id, cancel: pick.cancel };
 }";
+
+/// Called with the shared scripts, the anchor script's operation, the anchor
+/// and the ref number for a match that has none yet. As on WebKit, `find` has
+/// no match on a page that already holds the most refs it may: a note's answer
+/// is then kept with a picture of the viewport.
+const LOOK_UP: &str = "(project, anchor, operation, saved, candidate) => {
+    let match = anchor(operation, saved);
+    if (operation === 'find') {
+        match = match ? { status: 'found', element: match } : { status: 'missing' };
+    }
+    if (match.status === 'found') {
+        const number = project('pick', [candidate, match.element]);
+        if (number !== null) match = { status: 'found', number };
+        else match = { status: operation === 'find' ? 'missing' : 'full' };
+    }
+    return JSON.stringify({ url: location.href, match });
+}";
+
+/// What [`LOOK_UP`] answers, with the address of the document it read.
+#[derive(Deserialize)]
+struct LookedUp {
+    url: String,
+    r#match: Match,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum Match {
+    Found {
+        number: u64,
+    },
+    Ambiguous,
+    Missing,
+    Invalid,
+    Unreadable,
+    /// The page already holds the most refs it may.
+    Full,
+}
 
 /// A number only this document's sandbox has.
 const DOCUMENT: &str = "String(globalThis.clastDocument ??= Math.random())";
@@ -252,6 +292,51 @@ impl FirefoxContext {
         }
         starting.done = true;
         Ok(())
+    }
+
+    /// The element `anchor` names in the current document, by `operation` of
+    /// the anchor script: `find` or `lookup`.
+    pub(crate) async fn look_up(
+        &self,
+        tab: &TabId,
+        operation: &str,
+        anchor: &str,
+    ) -> Result<AnchorMatch> {
+        let context = &*self.awake(tab).await?;
+        let (url, revision) = self.page(context, |p| (p.url.clone(), p.revision))?;
+        let candidate = self.reserve_refs(1)?;
+        let call = format!(
+            "({LOOK_UP})(({}), ({}), {}, {}, {candidate})",
+            dom_function(),
+            anchor_expression(),
+            json!(operation),
+            json!(anchor),
+        );
+        let found: LookedUp = from_page_json(&self.evaluate(context, call).await?)
+            .map_err(|e| engine(format!("invalid anchor result: {e}")))?;
+        // As for a snapshot: a ref counts for the document the events describe.
+        if found.url != url || self.page(context, |p| p.revision)? != revision {
+            return Err(EngineError::StaleRevision(
+                "page changed while looking up the anchor".into(),
+            ));
+        }
+        match found.r#match {
+            Match::Found { number } => {
+                if number == candidate
+                    && let Some(page) = lock(&self.tabs).0.get_mut(context)
+                {
+                    page.issue(number..number + 1);
+                }
+                Ok(AnchorMatch::Found {
+                    r#ref: format!("e{number}"),
+                })
+            }
+            Match::Ambiguous => Ok(AnchorMatch::Ambiguous),
+            Match::Missing => Ok(AnchorMatch::Missing),
+            Match::Invalid => Err(EngineError::InvalidAnchor),
+            Match::Unreadable => Err(engine("could not read the anchor's matches")),
+            Match::Full => Err(engine("too many element refs on this page")),
+        }
     }
 
     /// Ends the pick at once. Its overlay is gone when this returns, unless

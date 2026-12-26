@@ -3125,7 +3125,8 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    capture is the viewport. A fix that hot reloads the page keeps its
    revision; the capture still shows the page as it is now. If the picker
    found an element without a snapshot path, the service uses its pinned
-   ref in the original revision and reports it missing after navigation.
+   ref in the original revision, and after a navigation looks for it by its
+   tag, text and place in the page.
    The element is looked for only on the note's page: its URL without the
    fragment or tracking parameters (`utm_*`, `gclid`, ...). On another page
    the answer fails with `wrong_page`, naming the note's URL, and captures
