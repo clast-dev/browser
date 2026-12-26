@@ -5,8 +5,8 @@
 use clast_browser_sdk::{DriveInput, Popup};
 use gpui::{
     Context, CursorStyle, DispatchPhase, Entity, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollStrategy, UniformListScrollHandle, Window, canvas, div,
-    hsla, linear_color_stop, linear_gradient, prelude::*, px, rgb, uniform_list,
+    MouseUpEvent, Pixels, Point, ScrollHandle, ScrollStrategy, UniformListScrollHandle, Window,
+    canvas, div, hsla, linear_color_stop, linear_gradient, prelude::*, px, rgb, uniform_list,
 };
 
 use super::{Command, Control, WatchWindow, scrollbar};
@@ -51,6 +51,8 @@ enum Kind {
     Color {
         picker: ColorPicker,
         drag: Option<Part>,
+        /// The page area can be too low for the picker.
+        scroll: ScrollHandle,
     },
 }
 
@@ -81,6 +83,7 @@ impl OpenPanel {
             Popup::Color { value, .. } => Kind::Color {
                 picker: ColorPicker::new(value),
                 drag: None,
+                scroll: ScrollHandle::new(),
             },
         };
         Self {
@@ -258,7 +261,19 @@ impl WatchWindow {
             place(anchor, content, min_height, area).map(|side| px(side as f32));
         let body = match &open.kind {
             Kind::Menu { menu, scroll, .. } => menu_body(menu, scroll, cx).into_any_element(),
-            Kind::Color { picker, .. } => color_body(picker, cx).into_any_element(),
+            Kind::Color { picker, scroll, .. } => div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("picker")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .child(color_body(picker, cx)),
+                )
+                .child(scrollbar(scroll.clone()))
+                .into_any_element(),
         };
         let close =
             |view: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -512,11 +527,13 @@ fn pointer_area(view: Entity<WatchWindow>, part: Part) -> impl IntoElement {
                     }
                 }
             };
+            // The picker can be scrolled, so a part of this can be out of view.
+            let shown = bounds.intersect(&window.content_mask().bounds);
             let pressed = view.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture
                     && event.button == MouseButton::Left
-                    && bounds.contains(&event.position)
+                    && shown.contains(&event.position)
                 {
                     pressed.update(cx, |view, cx| {
                         view.drag_color(Some(part));

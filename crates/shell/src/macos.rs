@@ -4107,6 +4107,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_interface_size_that_is_not_saved_says_why_once(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(theme::install);
+        let dir = tempfile::tempdir().unwrap();
+        let preferences = Some(dir.path().to_owned());
+        let (shell, cx) = cx.add_window_view(move |window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        // Nothing can be written over a folder.
+        let file = dir.path().join("shell-interface-size");
+        std::fs::create_dir(&file).unwrap();
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                assert!(shell.show_settings(window, cx));
+                shell.select_settings_section(crate::settings::Section::Appearance, cx);
+                shell.set_interface_size(110, cx);
+                assert_eq!(shell.error, None, "the row says why");
+                assert!(shell.interface_size_error(cx).is_some());
+                shell.select_settings_section(crate::settings::Section::Tabs, cx);
+                std::fs::remove_dir(&file).unwrap();
+                shell.set_interface_size(100, cx);
+                assert_eq!(shell.interface_size_error(cx), None, "saved since");
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+                shell.set_interface_size(125, cx);
+                assert!(shell.error.take().unwrap().contains("interface size"));
+                assert_eq!(shell.interface_size_error(cx), None, "not twice");
+                shell.toggle_settings(window, cx);
+                shell.set_interface_size(150, cx);
+                assert!(shell.error.take().unwrap().contains("interface size"));
+            });
+        });
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
+    }
+
+    #[gpui::test]
     fn dragged_sidebar_width_survives_a_relaunch(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let dir = tempfile::tempdir().unwrap();

@@ -2,20 +2,19 @@
 //! reload, for the person while they control the tab.
 
 use clast_browser_sdk::DriveInput;
-use gpui::{
-    ClipboardItem, Context, CursorStyle, Keystroke, Pixels, Window, div, prelude::*, px, rgb,
-};
+use gpui::{ClipboardItem, Context, CursorStyle, Keystroke, Window, div, prelude::*, rgb};
 
 use super::{Command, WatchWindow, content_width, line_field};
 use crate::search::{search_engine, submission_url};
+use crate::ui::theme;
 use crate::watched_input::Composer;
 use crate::watched_input::dialogs::LineEdit;
 use crate::watched_input::visible_char;
 
-pub(super) const BAR: Pixels = px(36.);
-const BUTTON: Pixels = px(28.);
-const GAP: Pixels = px(6.);
-const PADDING: Pixels = px(12.);
+const BAR: f32 = 36.;
+const BUTTON: f32 = 28.;
+const GAP: f32 = 6.;
+const PADDING: f32 = 12.;
 
 /// An address longer than this shows cut off and starts an empty edit.
 const MAX_ADDRESS: usize = 2048;
@@ -241,7 +240,7 @@ impl WatchWindow {
             div()
                 .id(id)
                 .flex_none()
-                .size(BUTTON)
+                .size(theme::ui(BUTTON))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -258,7 +257,7 @@ impl WatchWindow {
                         }))
                 })
         });
-        let width = content_width(window) - PADDING * 2. - (BUTTON + GAP) * 3.;
+        let width = content_width(window) - theme::ui(PADDING * 2. + (BUTTON + GAP) * 3.);
         let field = match self.address_bar.edit().filter(|_| enabled) {
             Some(edit) => line_field(self, edit, width, window, cx).into_any_element(),
             None => {
@@ -268,8 +267,8 @@ impl WatchWindow {
                     .id("address")
                     .flex()
                     .items_center()
-                    .h(px(30.))
-                    .px(px(8.))
+                    .h(theme::ui(30.))
+                    .px(theme::ui(8.))
                     .border_1()
                     .border_color(rgb(0x465269))
                     .rounded_sm()
@@ -289,11 +288,11 @@ impl WatchWindow {
             }
         };
         div()
-            .h(BAR)
+            .h(theme::ui(BAR))
             .flex_none()
-            .px(PADDING)
-            .pb(px(6.))
-            .gap(GAP)
+            .px(theme::ui(PADDING))
+            .pb(theme::ui(6.))
+            .gap(theme::ui(GAP))
             .flex()
             .items_center()
             .text_sm()
