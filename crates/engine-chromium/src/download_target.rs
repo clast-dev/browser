@@ -48,9 +48,11 @@ impl Staging {
         self.0.path()
     }
 
+    /// Removes what is at the final name. The part is Chromium's to remove
+    /// when it cancels: on Unix it first puts an empty file at the final name
+    /// and then moves the part there, so without the part that file stays.
     pub(super) fn discard(&self, guid: &str) {
         let _ = fs::remove_file(self.path().join(guid));
-        let _ = fs::remove_file(self.path().join(format!("{guid}.crdownload")));
     }
 
     pub(super) fn in_progress(&self, guid: &str) -> bool {
