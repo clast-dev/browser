@@ -2006,10 +2006,12 @@ async fn request_site_signin_copies_through_the_profile_host() {
         unavailable.starts_with("host_unavailable: "),
         "{unavailable}"
     );
-    assert!(
-        unavailable.contains("ask the person to open it"),
-        "{unavailable}"
-    );
+    let advice = if cfg!(target_os = "macos") {
+        "ask the person to open it"
+    } else {
+        "ask the person to sign in in this session's browser instead"
+    };
+    assert!(unavailable.contains(advice), "{unavailable}");
 
     let mut host = ProfileHost::attach(Client::connect(&socket, &owner).await.unwrap())
         .await
@@ -2188,7 +2190,12 @@ async fn fill_login_fills_through_the_profile_host_and_shows_no_password() {
         .err("fill_login", json!({ "tab": "t1", "ref": field }))
         .await;
     assert!(refused.starts_with("forbidden: "), "{refused}");
-    assert!(refused.contains("may fill saved logins"), "{refused}");
+    let advice = if cfg!(target_os = "macos") {
+        "may fill saved logins"
+    } else {
+        "Saved logins need the Clast Browser app on a Mac for now."
+    };
+    assert!(refused.contains(advice), "{refused}");
 }
 
 /// #911: `request_human` is listed with its schema, sets a request the

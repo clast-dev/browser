@@ -117,7 +117,12 @@ async fn fill_login_prints_who_it_filled_and_never_the_password() {
     let (code, out, err) = run(&socket, &grant.token, &fill).await;
     assert_eq!((code, out.as_str()), (1, ""), "{err}");
     assert!(err.contains("Forbidden"), "{err}");
-    assert!(err.contains("may fill saved logins"), "{err}");
+    let advice = if cfg!(target_os = "macos") {
+        "may fill saved logins"
+    } else {
+        "Saved logins need the Clast Browser app on a Mac for now."
+    };
+    assert!(err.contains(advice), "{err}");
 
     let (code, _, err) = run(&socket, &joined.token, &["fill-login", "t1"]).await;
     assert_eq!(code, 2, "{err}");
