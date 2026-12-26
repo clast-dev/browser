@@ -27,6 +27,7 @@ filter = """
   | binary_id(clast-browser-cli::integration)
   | binary_id(clast-browser-cli::socket_activation)
   | binary_id(clast-browser-mcp::contract)
+  | (binary_id(clast-browser-shell::launch) & test(=a_running_service_is_attached_not_started_again))
   | binary_id(clast-browser-shell::live)
   | ((package(clast-browser-shell) | package(clast-browser-view)) & test(personal::))
 """
