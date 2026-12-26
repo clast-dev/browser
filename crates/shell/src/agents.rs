@@ -1264,6 +1264,42 @@ esac
         assert_eq!(fs::read_to_string(&store).unwrap(), text, "left as it was");
     }
 
+    /// Once the link runs the new build, an entry that finds it on `PATH`
+    /// does too and keeps its words.
+    #[test]
+    fn a_start_updates_an_entry_that_finds_the_link_on_path() {
+        let mut fx = fixture(&[Agent::Claude], false);
+        let nightly = |fx: &Fixture, build: &str| {
+            let program = fx._dir.path().join(build).join(SERVER);
+            fs::create_dir_all(program.parent().unwrap()).unwrap();
+            script(
+                &program,
+                &format!("#!/bin/sh\necho 0.1.0-nightly.{build}\n"),
+            );
+            program
+        };
+        let old = nightly(&fx, "20261201.aaaaaaa");
+        fx.env.bundled = Some(nightly(&fx, "20261202.bbbbbbb"));
+        symlink(&old, &fx.env.link).unwrap();
+        let bin = fx.env.link.parent().unwrap().display();
+        fx.env.path = format!("{}:{bin}", fx.env.path.display()).into();
+        let store = store(&fx.env, Agent::Claude);
+        let text = format!("  Command: {SERVER}\n  Args: mcp\n");
+        fs::write(&store, &text).unwrap();
+
+        let updated = update(&fx.env, None);
+        assert_eq!(
+            updated,
+            [(
+                Agent::Claude,
+                Ok("0.1.0-nightly.20261202.bbbbbbb".to_owned())
+            )]
+        );
+        assert!(fx.env.links_bundled());
+        assert_eq!(fs::read_to_string(&store).unwrap(), text);
+        assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
+    }
+
     #[test]
     fn remove_keeps_other_files_in_the_skill_directory() {
         let fx = fixture(&[Agent::Codex], true);

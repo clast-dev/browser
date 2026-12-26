@@ -989,7 +989,9 @@ that an older build of its channel connected under Settings > Agents: the
 link, the registration and the skill. The agent's row then says “Updated to …”,
 or why it could not, with Retry. Entries you turned off, gave options of their
 own, or pointed at a newer or local build stay as they are.
-`sessions.update_agents = "off"` turns this off.
+`sessions.update_agents = "off"` turns this off. On Linux, a window started on
+one tab, or with `CLAST_BROWSER_SOCKET` but no `CLAST_BROWSER_STATE_DIR`,
+updates nothing.
 
 ### The `/clast-browser` command
 

@@ -99,6 +99,7 @@ use crate::history::Change;
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::search_engines::Engines;
+use crate::ui::settings::agents::{AgentApps, agent_apps};
 use crate::ui::{
     self,
     pairing::{PairingAsk, PairingUpdate},
@@ -826,6 +827,7 @@ pub struct Shell {
     logins: LoginStore,
     /// The agents' environment in place of the process's, for tests.
     agents_env: Option<crate::agents::Env>,
+    agents: Entity<AgentApps>,
     guest: GuestSlot,
     watch_view: WatchView,
     /// Where the window is, for the next one.
@@ -1050,6 +1052,7 @@ impl Shell {
             fill_offers: Vec::new(),
             logins: LoginStore::shell(),
             agents_env: None,
+            agents: agent_apps(cx),
             guest,
             watch_view,
             page_keys,

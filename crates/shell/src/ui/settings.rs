@@ -128,7 +128,9 @@ pub(crate) struct SettingsView {
     /// The refusals, by key, that [`Self::save_typed`] went to.
     told: HashSet<(&'static str, String)>,
     engines: engines::EnginesUi,
-    agents: agents::AgentApps,
+    agents: Entity<agents::AgentApps>,
+    /// Where to look for the agents instead of the process's environment.
+    pub agents_env: Option<crate::agents::Env>,
     /// The files' modification times when last read.
     read: [Option<SystemTime>; 2],
     pub restart: Restart,
@@ -257,8 +259,8 @@ impl SettingsView {
         });
         let mut engines = engines::EnginesUi::new(window, cx);
         subscriptions.append(&mut engines.subscriptions);
-        let agents = agents::AgentApps::new(cx);
-        subscriptions.push(cx.observe(agents.updates(), |view, _, cx| view.agents_updated(cx)));
+        let agents = agents::agent_apps(cx);
+        subscriptions.push(cx.observe(&agents, |_, _, cx| cx.notify()));
         let mut view = Self {
             section: offer.sections[0],
             state_dir,
@@ -275,6 +277,7 @@ impl SettingsView {
             told: HashSet::new(),
             engines,
             agents,
+            agents_env: None,
             read: [None; 2],
             restart: Restart::Idle,
             ready: false,
@@ -1450,18 +1453,48 @@ mod tests {
     /// Only a window that offers the agent apps reads the agents.
     #[gpui::test]
     fn the_agents_are_read_when_their_section_opens(cx: &mut TestAppContext) {
-        for offered in [true, false] {
+        for offered in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let without: &[Target] = if offered { &[] } else { &[Target::AgentApps] };
             let (view, cx) = open(Offer { without, ..OFFER }, dir.path(), cx);
             let read = |cx: &mut VisualTestContext| {
                 cx.run_until_parked();
-                view.read_with(cx, |view, _| view.agent_reports().is_some())
+                view.read_with(cx, |view, cx| view.agents.read(cx).reports().is_some())
             };
             assert!(!read(cx));
             view.update(cx, |view, cx| view.open(Section::Agents, cx));
             assert_eq!(read(cx), offered);
         }
+    }
+
+    /// Settings can close, and open again, while an agent's CLI runs.
+    #[gpui::test]
+    fn a_change_of_an_agent_goes_on_without_its_view(cx: &mut TestAppContext) {
+        use crate::agents::{Action, Agent};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(OFFER, dir.path(), cx);
+        view.update(cx, |view, cx| {
+            view.change_agent(Agent::Claude, Action::Connect, cx);
+        });
+        let apps = cx.update(|window, cx| {
+            let focus = cx.focus_handle();
+            let again = cx.new(|cx| SettingsView::new(dir.path().into(), OFFER, focus, window, cx));
+            again.update(cx, |view, cx| view.read_agents(cx));
+            again.read(cx).agents.clone()
+        });
+        assert!(
+            apps.read_with(cx, |apps, _| apps.reports().is_none()),
+            "it runs"
+        );
+        cx.update(|window, _| window.remove_window());
+        drop(view);
+        cx.run_until_parked();
+        apps.read_with(cx, |apps, _| {
+            assert!(apps.reports().is_some());
+            let error = apps.error().unwrap();
+            assert!(error.contains("Claude Code is not installed"), "{error}");
+        });
     }
 
     /// Enter in the search opens the best hit's section and marks its row,

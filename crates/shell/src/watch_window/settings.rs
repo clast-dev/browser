@@ -532,6 +532,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         use crate::agents::{Agent, Env, Status};
+        use crate::ui::settings::agents::agent_apps;
 
         let state = tempfile::tempdir().unwrap();
         let program = |name: &str, text: &str| {
@@ -554,7 +555,7 @@ esac
         );
         let bundled = program("app/clast-browser", "#!/bin/sh\necho build-7\n");
         let env = Env {
-            path: state.path().join("bin").into_os_string(),
+            path: format!("{}:/usr/bin:/bin", state.path().join("bin").display()).into(),
             home: state.path().to_owned(),
             link: state.path().join("link/clast-browser"),
             bundled: Some(bundled.clone()),
@@ -566,14 +567,17 @@ esac
         let host = open_without_a_service(cx);
         let view = host.read_with(cx, |host, _| host.view.clone().unwrap());
         view.update(cx, |view, cx| {
-            view.use_agents_env(Some(env));
+            view.agents_env = Some(env);
             view.open(Section::Agents, cx);
         });
         cx.run_until_parked();
         let status = |cx: &mut VisualTestContext| {
-            let reports = view.read_with(cx, |view, _| view.agent_reports()).unwrap();
-            let claude = reports.into_iter().find(|r| r.agent == Agent::Claude);
-            claude.unwrap().status
+            cx.update(|_, cx| {
+                let apps = agent_apps(cx);
+                let reports = apps.read(cx).reports().unwrap();
+                let claude = reports.iter().find(|r| r.agent == Agent::Claude);
+                claude.unwrap().status.clone()
+            })
         };
         let click = |button: &'static str, cx: &mut VisualTestContext| {
             let at = cx.debug_bounds(button).expect(button).center();

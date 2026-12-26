@@ -28,7 +28,6 @@ use crate::agents::{Action, Agent, Report};
 use crate::login::AtLogin;
 use crate::settings::{self as model, CURSOR_GROUPS, Section};
 use crate::settings_search::{Entry, Target};
-use crate::ui::settings::agents::agent_updates;
 use crate::ui::settings::{
     CONTROL_WIDTH, Offer, Own, POLL, Restart, SIZE, SettingsEvent, SettingsView, card, modified,
     page_width, problem, set_interface_size, setting_row, show, text_field,
@@ -265,7 +264,7 @@ impl Shell {
         let agents_env = self.agents_env.clone();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new(state_dir.clone(), OFFER, focus, window, cx);
-            view.use_agents_env(agents_env);
+            view.agents_env = agents_env;
             view
         });
         let mut subscriptions = vec![
@@ -550,13 +549,15 @@ impl Shell {
     /// native shell checks.
     #[doc(hidden)]
     pub fn agent_reports(&self, cx: &gpui::App) -> Option<Vec<Report>> {
-        self.settings.as_ref()?.view.read(cx).agent_reports()
+        Some(self.agents.read(cx).reports()?.to_vec())
     }
 
     /// The app's first window updates the agents an older build connected.
     pub(super) fn update_agents_at_start(&mut self, cx: &mut Context<Self>) {
         let (dir, env) = (self.preferences.as_deref(), self.agents_env.clone());
-        agent_updates(cx).update(cx, |updates, cx| updates.start(dir, env, cx));
+        self.agents
+            .clone()
+            .update(cx, |apps, cx| apps.start(dir, env, cx));
     }
 
     /// Runs `action` on `agent` as its button does. For the native shell
@@ -1218,7 +1219,7 @@ mod tests {
 
     use super::*;
     use crate::agents::{self, Status};
-    use crate::ui::settings::agents::{AgentUpdates, agent_text};
+    use crate::ui::settings::agents::{AgentApps, agent_apps, agent_text};
 
     /// A stand-in `claude` keeping one entry in `STORE`, printing what
     /// `claude mcp get` prints for it.
@@ -1362,7 +1363,7 @@ esac
                 .update(cx, |shell, _, cx| {
                     let reports = shell.agent_reports(cx).expect("the agents were read");
                     let report = reports.iter().find(|r| r.agent == Agent::Claude).unwrap();
-                    agent_text(report, agent_updates(cx).read(cx).outcome(Agent::Claude))
+                    agent_text(report, shell.agents.read(cx).outcome(Agent::Claude))
                 })
                 .unwrap()
         };
@@ -1383,10 +1384,13 @@ esac
         let failing = claude.replace("add) ", "add) echo 'disk full' >&2; exit 1; ");
         executable(&path("bin/claude"), &failing);
         cx.update(|cx| {
-            let updates = agent_updates(cx);
-            updates.update(cx, |updates, _| *updates = AgentUpdates::default());
+            let apps = agent_apps(cx);
+            apps.update(cx, |apps, _| *apps = AgentApps::default());
         });
-        update(cx, |shell, cx| shell.update_agents_at_start(cx));
+        update(cx, |shell, cx| {
+            shell.update_agents_at_start(cx);
+            shell.show_agent_apps(cx);
+        });
         let (_, wrong) = row(cx);
         assert_eq!(wrong.as_deref(), Some("Could not update it: disk full"));
 

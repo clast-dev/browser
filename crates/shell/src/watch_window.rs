@@ -45,6 +45,7 @@ use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, 
 
 use crate::instance::{Claim, Request, claim};
 use crate::sessions::{SessionKey, canonical};
+use crate::ui::settings::agents::agent_apps;
 use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar, theme};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
@@ -81,6 +82,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let endpoint = Endpoint::from_env()?;
+    // The service of a socket given alone can have its settings, and with
+    // them `sessions.update_agents`, in another state directory.
+    let given = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    let elsewhere = given("CLAST_BROWSER_SOCKET") && !given("CLAST_BROWSER_STATE_DIR");
     // One app per service has the status item: a later launch hands over and
     // exits. A launch on one tab is a window of its own.
     let instance = match watched {
@@ -145,9 +150,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     })
                 })
                 .map(|window| {
-                    if cfg!(target_os = "linux") {
-                        ui::settings::agents::agent_updates(cx).update(cx, |updates, cx| {
-                            updates.start(endpoint.state_dir.as_deref(), None, cx);
+                    if cfg!(target_os = "linux") && !elsewhere {
+                        agent_apps(cx).update(cx, |apps, cx| {
+                            apps.start(endpoint.state_dir.as_deref(), None, cx);
                         });
                     }
                     if let Some(launches) = launches {
