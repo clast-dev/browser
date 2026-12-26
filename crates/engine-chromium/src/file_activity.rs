@@ -251,7 +251,18 @@ impl Actor {
         let mut setting = std::pin::pin!(self.mode(state));
         let mut changing = true;
         let mut allowed = false;
+        let mut stale = false;
         loop {
+            // Chromium reports a download before it chooses the file's place.
+            // If it is told to deny in between, it cancels that download, also
+            // an approved one. New ones are refused here until then.
+            if stale && (state == AppState::Attached || self.downloads.is_empty()) {
+                stale = false;
+                changing = true;
+                setting.set(self.mode(state));
+                // One that was not reported can have begun until now.
+                self.look_again();
+            }
             tokio::select! {
                 biased;
                 _ = ending.changed() => break,
@@ -260,8 +271,8 @@ impl Actor {
                     state = *attached.borrow_and_update();
                     if state == AppState::Closed { break; }
                     allowed = false;
-                    changing = true;
-                    setting.set(self.mode(state));
+                    changing = false;
+                    stale = true;
                 }
                 set = &mut setting, if changing => {
                     // Events ahead of the mode reply might have started before
@@ -339,7 +350,7 @@ impl Actor {
 
     /// Chromium reports a download on the document that asked for it. If that
     /// is gone by the time the server answers, the download runs unreported.
-    fn document_gone(&mut self) {
+    fn look_again(&mut self) {
         if self.staging.is_none() {
             return;
         }
@@ -404,7 +415,7 @@ impl Actor {
                 | "Target.detachedFromTarget"
                 | "Target.targetDestroyed"
         ) {
-            self.document_gone();
+            self.look_again();
         }
         match (event.method.as_str(), event.session.as_deref()) {
             ("Page.frameNavigated", Some(session)) => self.commit(session, &p["frame"]),
@@ -1322,6 +1333,42 @@ mod tests {
         assert!(!complete.exists());
     }
 
+    /// #943
+    #[tokio::test(start_paused = true)]
+    async fn chromium_is_told_to_deny_only_after_the_approved_downloads() {
+        let (mut actor, app) = opened(false);
+        let (cdp, mut sent, _cdp) = crate::cdp::tests::detached_cdp(Duration::from_secs(60));
+        actor.cdp = Arc::new(cdp);
+        let profile = tempfile::tempdir().unwrap();
+        actor.profile = profile.path().into();
+        let running = watch::channel(Progress::Running).0;
+        actor.downloads.insert(GUID.into(), running);
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        actor.work.spawn(async move {
+            ended.await.unwrap();
+            Job::Download(GUID.into())
+        });
+        let (_events, events) = mpsc::channel(1);
+        let (_lifetime, ending) = watch::channel(());
+        tokio::spawn(actor.run(events, ending, watch::channel(false).0));
+        let mut told = async || {
+            let sent = tokio::time::timeout(Duration::from_secs(1), sent.recv()).await;
+            sent.ok()
+                .map(|sent| String::from_utf8(sent.unwrap()).unwrap())
+        };
+
+        assert!(told().await.unwrap().contains("allowAndName"));
+        app.1.send_replace(AppState::Detached);
+        assert_eq!(told().await, None);
+        let base = std::fs::read_dir(profile.path().join("download-staging"));
+        let staging = base.unwrap().next().unwrap().unwrap().path();
+        std::fs::write(staging.join("1".repeat(36)), "unreported").unwrap();
+        end.send(()).unwrap();
+        assert!(told().await.unwrap().contains(r#""behavior":"deny""#));
+        // The question ahead of removing what was not reported.
+        assert!(told().await.unwrap().contains("Browser.getVersion"));
+    }
+
     /// #941. The third download is reported between the look and the reply.
     #[tokio::test]
     async fn only_files_of_downloads_nobody_was_asked_about_are_removed() {
@@ -1362,14 +1409,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn looks_end_and_a_busy_page_does_not_put_them_off() {
         let (mut actor, _app) = opened(false);
-        actor.document_gone();
+        actor.look_again();
         assert_eq!(actor.next_look, None);
         let profile = tempfile::tempdir().unwrap();
         actor.staging = Some(Arc::new(Staging::new(profile.path()).unwrap()));
-        actor.document_gone();
+        actor.look_again();
         let first = actor.next_look;
         tokio::time::advance(LOOKS[0] / 2).await;
-        actor.document_gone();
+        actor.look_again();
         assert_eq!(actor.next_look, first);
         let mut looks = 0;
         while let Some(due) = actor.next_look {
@@ -1378,7 +1425,7 @@ mod tests {
             looks += 1;
         }
         assert_eq!(looks, LOOKS.len());
-        actor.document_gone();
+        actor.look_again();
         assert_eq!(actor.next_look, Some(Instant::now() + LOOKS[0]));
     }
 }
