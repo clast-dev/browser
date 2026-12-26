@@ -260,6 +260,8 @@ impl Actor {
                 stale = false;
                 changing = true;
                 setting.set(self.mode(state));
+                // One that was not reported can have begun until now.
+                self.look_again();
             }
             tokio::select! {
                 biased;
@@ -348,7 +350,7 @@ impl Actor {
 
     /// Chromium reports a download on the document that asked for it. If that
     /// is gone by the time the server answers, the download runs unreported.
-    fn document_gone(&mut self) {
+    fn look_again(&mut self) {
         if self.staging.is_none() {
             return;
         }
@@ -413,7 +415,7 @@ impl Actor {
                 | "Target.detachedFromTarget"
                 | "Target.targetDestroyed"
         ) {
-            self.document_gone();
+            self.look_again();
         }
         match (event.method.as_str(), event.session.as_deref()) {
             ("Page.frameNavigated", Some(session)) => self.commit(session, &p["frame"]),
@@ -1358,8 +1360,13 @@ mod tests {
         assert!(told().await.unwrap().contains("allowAndName"));
         app.1.send_replace(AppState::Detached);
         assert_eq!(told().await, None);
+        let base = std::fs::read_dir(profile.path().join("download-staging"));
+        let staging = base.unwrap().next().unwrap().unwrap().path();
+        std::fs::write(staging.join("1".repeat(36)), "unreported").unwrap();
         end.send(()).unwrap();
         assert!(told().await.unwrap().contains(r#""behavior":"deny""#));
+        // The question ahead of removing what was not reported.
+        assert!(told().await.unwrap().contains("Browser.getVersion"));
     }
 
     /// #941. The third download is reported between the look and the reply.
@@ -1402,14 +1409,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn looks_end_and_a_busy_page_does_not_put_them_off() {
         let (mut actor, _app) = opened(false);
-        actor.document_gone();
+        actor.look_again();
         assert_eq!(actor.next_look, None);
         let profile = tempfile::tempdir().unwrap();
         actor.staging = Some(Arc::new(Staging::new(profile.path()).unwrap()));
-        actor.document_gone();
+        actor.look_again();
         let first = actor.next_look;
         tokio::time::advance(LOOKS[0] / 2).await;
-        actor.document_gone();
+        actor.look_again();
         assert_eq!(actor.next_look, first);
         let mut looks = 0;
         while let Some(due) = actor.next_look {
@@ -1418,7 +1425,7 @@ mod tests {
             looks += 1;
         }
         assert_eq!(looks, LOOKS.len());
-        actor.document_gone();
+        actor.look_again();
         assert_eq!(actor.next_look, Some(Instant::now() + LOOKS[0]));
     }
 }
