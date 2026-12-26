@@ -276,7 +276,7 @@ impl SettingsView {
     }
 }
 
-/// An agent row's status line, with the bundled build, and what is wrong.
+/// An agent row's status line, with the link's build, and what is wrong.
 /// `outcome` is what the app's last update of it came to.
 pub(crate) fn agent_text(report: &Report, outcome: Option<&Outcome>) -> (String, Option<String>) {
     let (status, problems) = match &report.status {
@@ -298,7 +298,7 @@ pub(crate) fn agent_text(report: &Report, outcome: Option<&Outcome>) -> (String,
         (Some(Ok(build)), _) if report.status == Status::Current => {
             hint.push_str(&format!(" · Updated to {build}"));
         }
-        (_, Some(build)) if detected => hint.push_str(&format!(" · bundled build {build}")),
+        (_, Some(build)) if detected => hint.push_str(&format!(" · the link runs build {build}")),
         _ => {}
     }
     let problems = match outcome {
