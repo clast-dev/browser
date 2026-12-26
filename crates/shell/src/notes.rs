@@ -825,6 +825,12 @@ impl NotesFrame {
                     self.picker.remove(tab);
                 }
             }
+            // A page that leaves ends its pick, which says so itself. Heard
+            // late, this can be of the page before the one that is picked on.
+            PickerUpdate::Clear(tab)
+                if matches!(event, Event::NavigationCommitted { .. })
+                    && (self.repicks(tab)
+                        || self.picker.get(tab) == Some(&PickerState::Cancelling)) => {}
             PickerUpdate::Clear(tab) => {
                 self.picker.remove(tab);
             }
@@ -856,7 +862,7 @@ impl NotesFrame {
     /// to end it: the element or the page went, or the person pressed Escape
     /// in the page.
     pub(super) fn repick_missed(&self, event: &Event) -> bool {
-        matches!(event, Event::PickCancelled { tab } | Event::NavigationCommitted { tab, .. }
+        matches!(event, Event::PickCancelled { tab }
             if self.repicks(tab) && self.picker.get(tab) == Some(&PickerState::Picking))
     }
 
@@ -885,12 +891,6 @@ impl Session {
         } = event
         else {
             self.notes.settle_repick();
-            if let Event::NavigationCommitted { tab, .. } = event
-                && missed
-            {
-                // Heard late, this can be of a page before the one it is on.
-                let _ = self.tabs.requests().pick_cancel(&Tab(tab.clone())).await;
-            }
             return Ok(());
         };
         let ours = self.notes.repicks(tab)
@@ -1896,6 +1896,11 @@ mod tests {
             revision: 1,
         };
         let ended = Event::PickCancelled { tab: "t1".into() };
+        // It can be of the page before this one, whose pick goes on.
+        frame.apply_picker_event(&Event::NavigationCommitted {
+            tab: "t1".into(),
+            url: "http://a/".into(),
+        });
         assert!(frame.picking(&tab));
         assert!(frame.repick_missed(&ended), "nobody asked for that end");
         // Asked to end, it holds the tab's picker until its end is heard.

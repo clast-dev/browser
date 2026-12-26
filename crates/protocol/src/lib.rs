@@ -2630,15 +2630,15 @@ pub enum Op {
     },
     /// Captures an element of the note's tab as it is now, for a reply or
     /// follow-up that is not sent yet. Takes a ref as [`Op::NoteCreate`]
-    /// does. The [`Reply::NotePick`] stays private to its writer until then,
-    /// replaces their earlier one for this note, and goes with the connection.
+    /// does. The [`Reply::NotePick`] stays private to this connection until
+    /// then, replaces its earlier one for this note, and goes with it.
     NotePick {
         note: String,
         tab: String,
         r#ref: String,
         revision: u64,
     },
-    /// Forgets the writer's pick that no reply took.
+    /// Forgets this connection's pick that no reply took.
     NotePickDiscard {
         note: String,
     },

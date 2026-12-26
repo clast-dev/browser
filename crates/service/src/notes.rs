@@ -190,9 +190,8 @@ struct Pick {
     png: std::sync::Arc<Png>,
     /// As [`Entry::hidden`], for its own texts.
     hidden: Vec<(String, String)>,
-    /// The person's: no agent learns of it before it is sent.
-    host: bool,
-    /// The connection it was made on, with which it goes until it is sent.
+    /// The connection it was made on. Until it is sent, no other one learns
+    /// of it, and it goes with that connection.
     conn: u64,
 }
 
@@ -238,7 +237,7 @@ struct Entry {
     /// The picks of its requests, reached by [`Note::pick`] and
     /// [`NoteRound::pick`].
     picks: Vec<Pick>,
-    /// Those no reply took yet, one for each kind of writer.
+    /// Those no reply took yet, one for each connection that made one.
     pending: Vec<Pick>,
     host_draft: bool,
     sent: Sent,
@@ -350,10 +349,10 @@ impl Entry {
             .map_or_else(|| self.anchor(), Pick::anchor)
     }
 
-    /// Takes the writer's pending pick, which must be `wanted`; without one,
+    /// Takes the pending pick of `conn`, which must be `wanted`; without one,
     /// drops it.
-    fn take_pick(&mut self, wanted: Option<u64>, host: bool) -> Result<Option<Pick>, ErrorBody> {
-        let mine = self.pending.iter().position(|pick| pick.host == host);
+    fn take_pick(&mut self, wanted: Option<u64>, conn: u64) -> Result<Option<Pick>, ErrorBody> {
+        let mine = self.pending.iter().position(|pick| pick.conn == conn);
         if let Some(wanted) = wanted
             && mine.is_none_or(|at| self.pending[at].shown.pick != wanted)
         {
@@ -692,20 +691,20 @@ impl Notes {
         Ok(())
     }
 
-    /// Keeps `pinned` for the next reply or follow-up of its writer to note
-    /// `id`, in place of the one before.
+    /// Keeps `pinned` for the next reply or follow-up of `conn` to note `id`,
+    /// in place of the one before.
     pub(crate) fn pick(
         &mut self,
         epoch: u32,
         id: &str,
         pinned: Pinned,
         hidden: Vec<(String, String)>,
-        (conn, host): (u64, bool),
+        conn: u64,
         hides: bool,
     ) -> Result<NotePick, ErrorBody> {
         let png = pinned.png.expect("a pick has its capture");
         let earlier = self.entry(epoch, id)?.pending.iter();
-        let freed: usize = (earlier.filter(|pick| pick.host == host))
+        let freed: usize = (earlier.filter(|pick| pick.conn == conn))
             .map(|pick| pick.png.bytes.len())
             .sum();
         if self.bytes() - freed + png.bytes.len() > MAX_IMAGE_BYTES {
@@ -720,14 +719,13 @@ impl Notes {
             element: pinned.label,
         };
         let pending = &mut self.entry(epoch, id)?.pending;
-        pending.retain(|pick| pick.host != host);
+        pending.retain(|pick| pick.conn != conn);
         pending.push(Pick {
             shown: shown.clone(),
             element: pinned.element,
             dom: pinned.dom,
             png: png.into(),
             hidden: hidden.clone(),
-            host,
             conn,
         });
         if hides {
@@ -740,9 +738,9 @@ impl Notes {
         &mut self,
         epoch: u32,
         id: &str,
-        host: bool,
+        conn: u64,
     ) -> Result<(), ErrorBody> {
-        self.entry(epoch, id)?.take_pick(None, host).map(drop)
+        self.entry(epoch, id)?.take_pick(None, conn).map(drop)
     }
 
     pub(crate) fn pick_image(
@@ -750,10 +748,10 @@ impl Notes {
         epoch: u32,
         id: &str,
         pick: u64,
-        host: bool,
+        conn: u64,
     ) -> Result<Png, ErrorBody> {
         let e = self.entry(epoch, id)?;
-        let own = e.pending.iter().filter(|pick| pick.host == host);
+        let own = e.pending.iter().filter(|pick| pick.conn == conn);
         (e.picks.iter().chain(own))
             .find(|kept| kept.shown.pick == pick)
             .map(|kept| (*kept.png).clone())
@@ -769,7 +767,7 @@ impl Notes {
         id: &str,
         text: String,
         pick: Option<u64>,
-        host: bool,
+        (conn, host): (u64, bool),
     ) -> Result<Note, ErrorBody> {
         self.at(epoch);
         // Before it takes the pick, which the person could not get back.
@@ -782,7 +780,7 @@ impl Notes {
         let mut note = e.note.clone();
         note.text = text;
         let tab = e.tab.clone();
-        if let Some(pick) = e.take_pick(pick, host)? {
+        if let Some(pick) = e.take_pick(pick, conn)? {
             // Linked only once it is kept with a pin of its own.
             note.linked_to = None;
             note.url = pick.shown.url;
@@ -813,7 +811,7 @@ impl Notes {
         revision: u64,
         text: String,
         pick: Option<u64>,
-        host: bool,
+        conn: u64,
     ) -> Result<Note, ErrorBody> {
         let e = self.entry(epoch, id)?;
         e.require_revision(Some(revision))?;
@@ -824,7 +822,7 @@ impl Notes {
         )?;
         e.check_rounds()?;
         // Its page is where the answer looks, and where the person is sent.
-        let mut own = e.pending.iter().filter(|kept| kept.host == host);
+        let mut own = e.pending.iter().filter(|kept| kept.conn == conn);
         if own.any(|kept| {
             Some(kept.shown.pick) == pick
                 && !clast_browser_protocol::same_page(&e.note.url, &kept.shown.url)
@@ -836,7 +834,7 @@ impl Notes {
                 ),
             });
         }
-        let pick = e.take_pick(pick, host)?;
+        let pick = e.take_pick(pick, conn)?;
         e.next_round(Some(text))?;
         let mut hidden = Vec::new();
         if let Some(mut pick) = pick {
@@ -1607,10 +1605,10 @@ mod tests {
         let answered = notes.answer(0, &id, &target, answer(2), png([1], 2));
         let asked = answered.unwrap().request_revision.unwrap();
         notes
-            .reply(0, &id, asked, "again".into(), None, true)
+            .reply(0, &id, asked, "again".into(), None, PERSON)
             .unwrap();
         let linked = notes
-            .follow_up(0, &id, "other".into(), None, true)
+            .follow_up(0, &id, "other".into(), None, (PERSON, true))
             .unwrap()
             .note;
 
@@ -1658,11 +1656,15 @@ mod tests {
         id
     }
 
-    fn pick(notes: &mut Notes, id: &str, r: &str, host: bool) -> u64 {
-        pick_on(notes, id, r, host, "http://a/#open")
+    /// Two connections.
+    const PERSON: u64 = 5;
+    const AGENT: u64 = 4;
+
+    fn pick(notes: &mut Notes, id: &str, r: &str, conn: u64) -> u64 {
+        pick_on(notes, id, r, conn, "http://a/#open")
     }
 
-    fn pick_on(notes: &mut Notes, id: &str, r: &str, host: bool, url: &str) -> u64 {
+    fn pick_on(notes: &mut Notes, id: &str, r: &str, conn: u64, url: &str) -> u64 {
         let pinned = Pinned {
             url: url.into(),
             revision: 2,
@@ -1677,7 +1679,7 @@ mod tests {
             png: Some(png(r, 2)),
         };
         let hidden = vec![(url.into(), "http://a/#[secret]".into())];
-        let picked = notes.pick(0, id, pinned, hidden, (5, host), false);
+        let picked = notes.pick(0, id, pinned, hidden, conn, false);
         picked.unwrap().pick
     }
 
@@ -1686,15 +1688,15 @@ mod tests {
         let mut notes = Notes::default();
         let id = answered(&mut notes);
         let first = notes.items[0].note.clone();
-        let replaced = pick(&mut notes, &id, "e7", true);
-        let menu = pick(&mut notes, &id, "e8", true);
+        let replaced = pick(&mut notes, &id, "e7", PERSON);
+        let menu = pick(&mut notes, &id, "e8", PERSON);
         assert_eq!(notes.items[0].note, first, "nothing is sent yet");
-        assert!(notes.pick_image(0, &id, replaced, true).is_err());
-        let stale = notes.reply(0, &id, 2, "look".into(), Some(replaced), true);
+        assert!(notes.pick_image(0, &id, replaced, PERSON).is_err());
+        let stale = notes.reply(0, &id, 2, "look".into(), Some(replaced), PERSON);
         assert_eq!(stale.unwrap_err().code, ErrorCode::NoteState);
         assert_eq!(notes.items[0].note, first);
 
-        let reply = notes.reply(0, &id, 2, "look".into(), Some(menu), true);
+        let reply = notes.reply(0, &id, 2, "look".into(), Some(menu), PERSON);
         let reply = reply.unwrap();
         assert_eq!(reply.pick.as_ref().unwrap().r#ref, "e8");
         assert_eq!((&reply.r#ref, &reply.url), (&first.r#ref, &first.url));
@@ -1719,10 +1721,10 @@ mod tests {
         notes
             .answer(0, &id, &target, answer(4), png([4], 4))
             .unwrap();
-        let next = notes.reply(0, &id, 4, "fine".into(), None, true).unwrap();
+        let next = notes.reply(0, &id, 4, "fine".into(), None, PERSON).unwrap();
         assert_eq!(next.pick, None);
         assert_eq!(next.history[2].pick, reply.pick);
-        assert_eq!(notes.pick_image(0, &id, menu, false).unwrap(), png("e8", 2));
+        assert_eq!(notes.pick_image(0, &id, menu, AGENT).unwrap(), png("e8", 2));
 
         let mut read = next.clone();
         notes.hide(&mut read);
@@ -1734,10 +1736,10 @@ mod tests {
     fn a_pick_on_another_page_only_starts_a_new_note() {
         let mut notes = Notes::default();
         let id = answered(&mut notes);
-        let other = pick_on(&mut notes, &id, "e7", true, "http://a/other");
-        let refused = notes.reply(0, &id, 2, "look".into(), Some(other), true);
+        let other = pick_on(&mut notes, &id, "e7", PERSON, "http://a/other");
+        let refused = notes.reply(0, &id, 2, "look".into(), Some(other), PERSON);
         assert_eq!(refused.unwrap_err().code, ErrorCode::WrongPage);
-        let new = notes.follow_up(0, &id, "look".into(), Some(other), true);
+        let new = notes.follow_up(0, &id, "look".into(), Some(other), (PERSON, true));
         assert_eq!(new.unwrap().url, "http://a/other", "the refusal kept it");
     }
 
@@ -1748,36 +1750,36 @@ mod tests {
         while notes.items.len() < MAX_NOTES {
             draft(&mut notes, 0);
         }
-        let mine = pick(&mut notes, &id, "e7", true);
-        let refused = notes.follow_up(0, &id, "look".into(), Some(mine), true);
+        let mine = pick(&mut notes, &id, "e7", PERSON);
+        let refused = notes.follow_up(0, &id, "look".into(), Some(mine), (PERSON, true));
         assert_eq!(refused.unwrap_err().code, ErrorCode::NoteLimit);
-        assert!(notes.pick_image(0, &id, mine, true).is_ok());
+        assert!(notes.pick_image(0, &id, mine, PERSON).is_ok());
     }
 
     #[test]
     fn a_pick_is_private_to_its_writer_until_it_is_sent() {
         let mut notes = Notes::default();
         let id = answered(&mut notes);
-        let mine = pick(&mut notes, &id, "e7", true);
-        assert!(notes.pick_image(0, &id, mine, false).is_err());
-        pick(&mut notes, &id, "e8", false);
-        notes.discard_pick(0, &id, false).unwrap();
-        let theirs = notes.reply(0, &id, 2, "x".into(), Some(mine), false);
+        let mine = pick(&mut notes, &id, "e7", PERSON);
+        assert!(notes.pick_image(0, &id, mine, AGENT).is_err());
+        pick(&mut notes, &id, "e8", AGENT);
+        notes.discard_pick(0, &id, AGENT).unwrap();
+        let theirs = notes.reply(0, &id, 2, "x".into(), Some(mine), AGENT);
         assert!(theirs.is_err());
         assert_eq!(
-            notes.pick_image(0, &id, mine, true).unwrap(),
+            notes.pick_image(0, &id, mine, PERSON).unwrap(),
             png("e7", 2),
             "an agent cannot drop it"
         );
-        notes.disconnected(4);
-        assert!(notes.pick_image(0, &id, mine, true).is_ok());
-        notes.disconnected(5);
-        assert!(notes.pick_image(0, &id, mine, true).is_err());
-        let mine = pick(&mut notes, &id, "e7", true);
+        notes.disconnected(AGENT);
+        assert!(notes.pick_image(0, &id, mine, PERSON).is_ok());
+        notes.disconnected(PERSON);
+        assert!(notes.pick_image(0, &id, mine, PERSON).is_err());
+        let mine = pick(&mut notes, &id, "e7", PERSON);
         notes
-            .reply(0, &id, 2, "only text".into(), None, true)
+            .reply(0, &id, 2, "only text".into(), None, PERSON)
             .unwrap();
-        assert!(notes.pick_image(0, &id, mine, true).is_err());
+        assert!(notes.pick_image(0, &id, mine, PERSON).is_err());
         assert_eq!(notes.bytes(), 1, "its picture goes with it");
     }
 
@@ -1786,10 +1788,10 @@ mod tests {
         let mut notes = Notes::default();
         let id = answered(&mut notes);
         notes.items[0].pinned = Some(png([7], 1).into());
-        let menu = pick(&mut notes, &id, "e7", true);
+        let menu = pick(&mut notes, &id, "e7", PERSON);
         let before = notes.bytes();
         let new = notes
-            .follow_up(0, &id, "another issue".into(), Some(menu), true)
+            .follow_up(0, &id, "another issue".into(), Some(menu), (PERSON, true))
             .unwrap();
         assert_eq!(new.linked_to.as_ref(), Some(&id));
         assert_eq!((&*new.r#ref, new.revision, new.pick), ("e7", 2, None));
@@ -1808,7 +1810,7 @@ mod tests {
         notes.items[0].pinned = Some(png(vec![7; MAX_IMAGE_BYTES], 1).into());
         notes.items[0].note.screenshot = true;
         let separate = notes
-            .follow_up(0, &id, "different".into(), None, true)
+            .follow_up(0, &id, "different".into(), None, (PERSON, true))
             .unwrap();
         assert!(separate.screenshot);
         assert_eq!(notes.bytes(), MAX_IMAGE_BYTES);
@@ -1832,7 +1834,9 @@ mod tests {
         notes
             .answer(0, &id, &target, answer(1), png(vec![0; MAX_IMAGE_BYTES], 1))
             .unwrap();
-        notes.reply(0, &id, 2, "second".into(), None, true).unwrap();
+        notes
+            .reply(0, &id, 2, "second".into(), None, PERSON)
+            .unwrap();
         notes.acknowledge(0, &id, Some(3)).unwrap();
         let target = notes.target(0, &id, Some(3)).unwrap();
         let saved = notes
@@ -1843,7 +1847,7 @@ mod tests {
         assert!(!saved.screenshot);
         assert_eq!(notes.bytes(), MAX_IMAGE_BYTES);
         assert!(notes.image(0, &id, NoteImage::Answer).is_err());
-        let next = notes.reply(0, &id, 3, "more".into(), None, true).unwrap();
+        let next = notes.reply(0, &id, 3, "more".into(), None, PERSON).unwrap();
         assert!(next.history[0].screenshot);
         assert_eq!(
             notes.items[0].capture(1).unwrap().bytes.len(),
@@ -1866,12 +1870,12 @@ mod tests {
             .answer(0, &id, &first, answer(7), png([7], 7))
             .unwrap();
         let late = notes.target(0, &id, Some(2)).unwrap();
-        let reply = notes.reply(0, &id, 2, "next".into(), None, true).unwrap();
+        let reply = notes.reply(0, &id, 2, "next".into(), None, PERSON).unwrap();
         assert!(reply.answer.is_none());
         assert_eq!(reply.history[0].status, NoteStatus::Answered);
         assert!(
             notes
-                .reply(0, &id, 2, "duplicate".into(), None, true)
+                .reply(0, &id, 2, "duplicate".into(), None, PERSON)
                 .is_err()
         );
         notes.acknowledge(0, &id, Some(3)).unwrap();
@@ -1880,7 +1884,11 @@ mod tests {
         newer.text = "updated".into();
         notes.answer(0, &id, &second, newer, png([8], 8)).unwrap();
         assert!(notes.answer(0, &id, &late, answer(9), png([9], 9)).is_err());
-        assert!(notes.reply(0, &id, 2, "stale".into(), None, true).is_err());
+        assert!(
+            notes
+                .reply(0, &id, 2, "stale".into(), None, PERSON)
+                .is_err()
+        );
         let (opened, _) = notes
             .step(0, &id, &[NoteStatus::Answered], NoteStatus::Open)
             .unwrap();
@@ -1895,7 +1903,7 @@ mod tests {
         assert_eq!(notes.round_image(0, &id, 1).unwrap(), png([7], 7));
         assert_eq!(notes.round_image(0, &id, 2).unwrap(), png([8], 8));
         let separate = notes
-            .follow_up(0, &id, "different".into(), None, true)
+            .follow_up(0, &id, "different".into(), None, (PERSON, true))
             .unwrap();
         assert_eq!(separate.linked_to.as_ref(), Some(&id));
         assert!(separate.history.is_empty());
@@ -1918,7 +1926,7 @@ mod tests {
                 resolved.request_revision.unwrap(),
                 format!("request {i}"),
                 None,
-                true,
+                PERSON,
             );
             if i == MAX_ROUNDS {
                 assert_eq!(result.unwrap_err().code, ErrorCode::NoteState);

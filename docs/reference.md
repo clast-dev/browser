@@ -3140,13 +3140,13 @@ gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
    rounds.
 7. A reply can be about an element as it is now, such as an open menu.
    `pick_for_note(note, tab, ref, revision)` takes a ref from the snapshot or
-   picker of the note's tab and captures the element at once. Only its writer
-   can read the pick, and the next one replaces it. (Subscribers of the
+   picker of the note's tab and captures the element at once. Only the
+   connection that made the pick can read, replace or send it. (Subscribers of the
    workspace still get the `picked` event, as for every pick.)
    `reply_note_on` sends it with the reply if it is on the note's page, else
    it fails with `wrong_page`. `follow_up_note_on` pins a new linked draft on
    its element, on any page. A reply without it, `discard_note_pick` or the
-   end of the connection that made it drops it. If the element is gone by then, the call fails, for one with
+   end of that connection drops it. If the element is gone by then, the call fails, for one with
    `stale_ref`, and an earlier pick stays.
    The note keeps its first element, and its badge stays there. An answer to a
    reply with a pick shows the picked element. `reopen_note` repeats the

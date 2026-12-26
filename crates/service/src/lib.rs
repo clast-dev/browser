@@ -6131,18 +6131,16 @@ impl Service {
                     .await?;
                 let shown = Shown::new(entry, ws, epoch, &tab, !entry.show_revealed_passwords);
                 let hidden = pinned_texts(&shown, &pinned).await.to_vec();
-                let writer = (conn, access.writes_for_person());
                 let mut store = lock(&entry.notes);
-                let pick = store.pick(epoch, &note, pinned, hidden, writer, hides)?;
+                let pick = store.pick(epoch, &note, pinned, hidden, conn, hides)?;
                 Ok(Reply::NotePick(pick))
             }
             Op::NotePickDiscard { note } => {
-                lock(&entry.notes).discard_pick(epoch, &note, access.writes_for_person())?;
+                lock(&entry.notes).discard_pick(epoch, &note, conn)?;
                 Ok(Reply::Done)
             }
             Op::NotePickImage { note, pick } => {
-                let person = access.writes_for_person();
-                let png = lock(&entry.notes).pick_image(epoch, &note, pick, person)?;
+                let png = lock(&entry.notes).pick_image(epoch, &note, pick, conn)?;
                 Ok(note_image_reply(png))
             }
             Op::NoteReply {
@@ -6152,17 +6150,16 @@ impl Service {
                 pick,
             } => {
                 check_text(&text)?;
-                let person = access.writes_for_person();
                 let mut store = lock(&entry.notes);
-                let saved = store.reply(epoch, &note, request_revision, text, pick, person)?;
+                let saved = store.reply(epoch, &note, request_revision, text, pick, conn)?;
                 entry.events.send(note_changed(&saved));
                 Ok(store.answer_with(saved, hides))
             }
             Op::NoteFollowUp { note, text, pick } => {
                 check_text(&text)?;
+                let writer = (conn, access.writes_for_person());
                 let mut store = lock(&entry.notes);
-                let draft =
-                    store.follow_up(epoch, &note, text, pick, access.writes_for_person())?;
+                let draft = store.follow_up(epoch, &note, text, pick, writer)?;
                 Ok(store.answer_with(draft, hides))
             }
             Op::SetNoteMarkers {
