@@ -218,11 +218,7 @@ impl SettingsView {
                 move |view, input, event, window, cx| {
                     if view.saves(key.name(), event) {
                         let text = input.read(cx).value();
-                        if key == Key::PortRange {
-                            view.add_ports(&text, window, cx);
-                        } else {
-                            view.set_service(key, &text, window, cx);
-                        }
+                        view.save_field(key, &text, window, cx);
                     }
                 },
             ));
@@ -476,6 +472,24 @@ impl SettingsView {
         self.edit(key.name(), window, cx, |dir| {
             model::set_service(dir, key, text)
         });
+    }
+
+    fn save_field(&mut self, key: Key, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if key == Key::PortRange {
+            self.add_ports(text, window, cx);
+        } else {
+            self.set_service(key, text, window, cx);
+        }
+    }
+
+    /// Saves what the person typed and has not saved, for a window that
+    /// goes on before the field hears that it lost the focus.
+    pub fn save_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = |key: &Key| self.typed.contains(key.name());
+        for key in Key::ALL.into_iter().filter(typed).collect::<Vec<_>>() {
+            let text = self.inputs[key.name()].read(cx).value();
+            self.save_field(key, &text, window, cx);
+        }
     }
 
     /// Adds what the ports' field holds to the list. An emptied field only
@@ -1123,6 +1137,24 @@ mod tests {
             assert_eq!(text(Key::MaxLoaded), "many");
             assert_eq!(text(Key::FreezeAfter), "45s");
         });
+    }
+
+    #[gpui::test]
+    fn what_was_typed_is_saved_when_the_window_goes_on(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, events, cx) = open_with_events(OFFER, dir.path(), cx);
+        let input = view.read_with(cx, |view, _| view.inputs[Key::MaxLoaded.name()].clone());
+        input.update_in(cx, |input, window, cx| {
+            input.set_value("", window, cx);
+            input.insert("4".to_owned(), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!service::path(dir.path()).exists());
+        view.update_in(cx, |view, window, cx| view.save_typed(window, cx));
+        let file = service::File::read(dir.path()).unwrap();
+        assert_eq!(file.get(Key::MaxLoaded), Some("4"));
+        view.update_in(cx, |view, window, cx| view.save_typed(window, cx));
+        assert_eq!(events.take(), [SettingsEvent::Saved], "once");
     }
 
     /// A value the service does not run with yet waits for a restart, which

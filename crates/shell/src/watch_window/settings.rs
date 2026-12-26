@@ -161,6 +161,11 @@ impl SettingsWindow {
         }
     }
 
+    fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view.update(cx, |view, cx| view.save_typed(window, cx));
+        self.close(window, cx);
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
         let (svg, selected) = (self.svg.clone(), self.selected.clone());
@@ -199,16 +204,19 @@ impl Render for SettingsWindow {
                     cx.stop_propagation();
                     return;
                 }
-                let closes = match stroke.key.as_str() {
-                    "escape" => !stroke.modifiers.modified(),
-                    "," => stroke.modifiers == Modifiers::control(),
-                    _ => false,
-                };
                 // The keys that opened the screen may still be down.
-                if closes && !event.is_held {
-                    host.close(window, cx);
-                    cx.stop_propagation();
+                if event.is_held {
+                    return;
                 }
+                match stroke.key.as_str() {
+                    // Escape drops what is being typed.
+                    "escape" if !stroke.modifiers.modified() => host.close(window, cx),
+                    "," if stroke.modifiers == Modifiers::control() => {
+                        host.save_and_close(window, cx);
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
             }))
             .child(
                 div()
@@ -230,7 +238,9 @@ impl Render for SettingsWindow {
                             .tooltip("Back to sessions (Ctrl+,)")
                             .tooltip_placement(Placement::Bottom)
                             .accessibility_label("Back to sessions")
-                            .on_click(cx.listener(|host, _, window, cx| host.close(window, cx))),
+                            .on_click(cx.listener(|host, _, window, cx| {
+                                host.save_and_close(window, cx);
+                            })),
                     ),
             )
             .children(self.unknown.clone().map(|why| {
