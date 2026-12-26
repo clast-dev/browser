@@ -824,10 +824,7 @@ impl SettingsView {
                     .py(theme::ui(10.))
                     .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(theme::FG_3)
-                    .child(format!(
-                        "Saved in {}, the file clast-browser config edits. The browser service reads it when it starts.",
-                        service::path(&self.state_dir).display()
-                    )),
+                    .child(model::saved_note(&self.state_dir, &keys)),
             );
         Some(card.into_any_element())
     }
@@ -865,10 +862,8 @@ impl SettingsView {
             model::key_label(key),
             Some(if is_engine(key) {
                 hint.to_owned()
-            } else if model::applies_live(key) {
-                format!("{hint} · applies at once")
             } else {
-                format!("{hint} · needs a restart")
+                format!("{hint} · {}", model::applies(key))
             }),
             row.pending.clone(),
             self.errors.get(key.name()).cloned(),

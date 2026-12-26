@@ -339,6 +339,29 @@ pub fn applies_live(key: Key) -> bool {
     )
 }
 
+/// When a saved value counts, as its row says.
+pub(crate) fn applies(key: Key) -> &'static str {
+    match key {
+        // A tab that is watched already keeps its rate.
+        Key::WatchFps | Key::DriveFps => "applies to the next watch",
+        _ if applies_live(key) => "applies at once",
+        _ => "needs a restart",
+    }
+}
+
+/// What the card with the rows of `keys` says about their file.
+pub(crate) fn saved_note(state_dir: &Path, keys: &[Key]) -> String {
+    let file = settings::path(state_dir);
+    let note = format!(
+        "Saved in {}, the file clast-browser config edits.",
+        file.display()
+    );
+    if keys.iter().all(|&key| applies_live(key)) {
+        return note;
+    }
+    format!("{note} The browser service reads it when it starts.")
+}
+
 /// A `settings.toml` key as the view shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceRow {
@@ -783,6 +806,24 @@ mod tests {
                 Key::SearchEngine
             ]
         );
+    }
+
+    #[test]
+    fn a_row_and_its_card_say_the_same_about_a_restart() {
+        for key in Key::ALL {
+            let row = applies(key) == "needs a restart";
+            assert_eq!(row, !applies_live(key), "{key:?}");
+        }
+        for key in [Key::WatchFps, Key::DriveFps] {
+            assert_eq!(applies(key), "applies to the next watch");
+        }
+        let starts = |section: Section| {
+            let note = saved_note(Path::new("state"), section.keys());
+            assert!(note.contains(settings::FILE_NAME), "{note}");
+            note.contains("when it starts")
+        };
+        assert!(!starts(Section::Agents) && !starts(Section::Search));
+        assert!(starts(Section::Tabs) && starts(Section::Service));
     }
 
     #[test]
