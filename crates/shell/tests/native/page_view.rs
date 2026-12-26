@@ -2083,7 +2083,6 @@ async fn note_round_history(
     wait_for_next_frame(cx, window).await;
     let reply_x = right - 70.;
     let resolve_x = right - 162.;
-    let editor_left = right - 185.;
     let history = (right - 116., 188.);
     let select_note = |cx: &mut AsyncApp| {
         cx.read_entity(shell, |shell, _| {
@@ -2125,13 +2124,16 @@ async fn note_round_history(
         .await
         .unwrap();
 
-    click_toolbar(cx, window, &chrome, (editor_left, 418.)).await;
+    reply_picks_again(cx, window, shell, id, &chrome).await;
+
+    recording_clip::click_button(cx, window, &chrome, "Send").await;
     let pending = wait_for(cx, "sending the reply opens round two", |cx| {
         let note = select_note(cx);
         (note.round == Some(2) && note.status == NoteStatus::Open && note.text == reply)
             .then_some(note)
     })
     .await;
+    assert_eq!(pending.pick, None);
     assert!(pending.answer.is_none());
     assert_eq!(pending.history.len(), 1);
     assert_eq!(pending.history[0].round, 1);
@@ -2181,7 +2183,7 @@ async fn note_round_history(
     let new_text = "Check the counter button separately";
     type_note_reply(cx, window, &chrome, (reply_x, 336.), new_text).await;
     capture_note_state(cx, &native, "note-history-new-note-option").await;
-    click_toolbar(cx, window, &chrome, (right - 132., 444.)).await;
+    recording_clip::click_button(cx, window, &chrome, "New note").await;
     wait_for(
         cx,
         "New note saves the reply as a linked private note",
@@ -2304,6 +2306,86 @@ async fn note_round_history(
     wait_for_next_frame(cx, window).await;
     println!("ok note_round_history");
     agent
+}
+
+/// #357: the reply shows a menu that was open at the pick, until the person
+/// removes the pick.
+async fn reply_picks_again(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    id: &str,
+    chrome: &NSView,
+) {
+    let native = chrome.window().unwrap();
+    let page = mounted(cx, window).unwrap();
+    javascript(
+        &page,
+        "(() => { const menu = document.createElement('div'); menu.id = 'menu'; \
+         menu.setAttribute('role', 'menu'); menu.tabIndex = -1; menu.textContent = 'Archive'; \
+         menu.style = 'position:fixed;left:20px;top:300px;width:200px;height:80px;background:#207b7b'; \
+         menu.addEventListener('focusout', () => { menu.hidden = true; }); \
+         document.body.append(menu); return 'ok'; })()",
+    )
+    .await;
+    let repick = |cx: &mut AsyncApp| {
+        cx.read_entity(shell, |shell, _| shell.frame().notes().repick(id).cloned())
+    };
+    let shortcut = NSEventModifierFlags::Command | NSEventModifierFlags::Option;
+    native.makeFirstResponder(Some(&page));
+    javascript(&page, "document.querySelector('#menu').focus(); 'ok'").await;
+
+    // Escape ends the pick alone: the reply and its words stay.
+    key(&native, "p", 35, shortcut);
+    wait_for(cx, "the shortcut picks again", |cx| {
+        repick(cx).filter(|repick| repick.picking)
+    })
+    .await;
+    capture_note_state(cx, &native, "note-pick-again-picking").await;
+    key(&native, "\u{1b}", 53, NSEventModifierFlags::empty());
+    wait_for(cx, "Escape ends the second pick", |cx| {
+        repick(cx).filter(|repick| !repick.picking)
+    })
+    .await;
+    wait_for(cx, "the reply gets the keys back", |_| {
+        (!page_has_focus(&page)).then_some(())
+    })
+    .await;
+
+    native.makeFirstResponder(Some(&page));
+    javascript(
+        &page,
+        "document.querySelector('#menu').hidden = false; document.querySelector('#menu').focus(); 'ok'",
+    )
+    .await;
+    key(&native, "p", 35, shortcut);
+    wait_for(cx, "the pick over an open menu", |cx| {
+        repick(cx).filter(|repick| repick.picking)
+    })
+    .await;
+    let hidden = "String(document.querySelector('#menu').hidden)";
+    assert_eq!(javascript(&page, hidden).await, "false");
+    click(&page, 100., 340.);
+    let picked = wait_for(cx, "the picture of the menu", |cx| repick(cx)?.picked).await;
+    assert!(picked.element.text.contains("Archive"), "{picked:?}");
+    let png = cx.read_entity(shell, |shell, _| {
+        let notes = shell.frame().notes();
+        notes.picked_capture(id, picked.pick).unwrap().clone()
+    });
+    let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    assert_eq!(side(16) * 80, side(20) * 200, "the whole menu");
+    wait_for(cx, "the reply gets the keys back", |_| {
+        (!page_has_focus(&page)).then_some(())
+    })
+    .await;
+    capture_note_state(cx, &native, "note-pick-again-picked").await;
+    javascript(&page, "document.querySelector('#menu').remove(); 'ok'").await;
+    recording_clip::click_button(cx, window, chrome, "Remove pick").await;
+    wait_for(cx, "the reply without its pick", |cx| {
+        repick(cx).is_none().then_some(())
+    })
+    .await;
+    println!("ok a_reply_picks_an_open_menu");
 }
 
 async fn type_note_reply(

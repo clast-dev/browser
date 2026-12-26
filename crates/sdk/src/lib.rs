@@ -125,10 +125,10 @@ pub use clast_browser_protocol::{
     DialogKind, ErrorBody, ErrorCode, Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep,
     GrantEntry, JoinEnd, JoinRole, JoinScope, Joinable, Level, LoadState, LoadTimings, LongTask,
     MAX_EXTRACT_BYTES, MAX_SLEEP_MS, MarkerOutline, NetworkLog, NetworkRequest, Note, NoteAnswer,
-    NoteCapture, NoteCaptureTarget, NoteImage, NoteMarkers, NoteRound, NoteStatus, Notice,
-    Provenance, Recording, ResponseBody, Role, SessionInfo, SessionState, Snapshot, SnapshotScope,
-    Step, Target, TraceSummary, Untrusted, Usage, WORKFLOW_DEADLINE_MS, WorkflowReport,
-    WorkflowStep, WorkspaceEngine, same_page,
+    NoteCapture, NoteCaptureTarget, NoteImage, NoteMarkers, NotePick, NoteRound, NoteStatus,
+    Notice, Provenance, Recording, ResponseBody, Role, SessionInfo, SessionState, Snapshot,
+    SnapshotScope, Step, Target, TraceSummary, Untrusted, Usage, WORKFLOW_DEADLINE_MS,
+    WorkflowReport, WorkflowStep, WorkspaceEngine, same_page,
 };
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};

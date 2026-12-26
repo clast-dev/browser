@@ -10,8 +10,8 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 use super::recording_clip::{button_frame, click_button, watched_view};
 use super::{
-    ShellWindow, capture, capture_note_state, click, field_editor, key, key_event, wait_for,
-    wait_for_next_frame,
+    Clipboard, ShellWindow, capture, capture_note_state, click, field_editor, key, key_event,
+    wait_for, wait_for_next_frame,
 };
 
 fn composer(view: &NSView) -> Option<Retained<NSView>> {
@@ -34,6 +34,9 @@ async fn page_clicks(agent: &mut Client, tab: &Tab) -> String {
 
 /// Where the page's `#second` is drawn, as a part of the watched frame.
 const SECOND: [f64; 2] = [0.2, 0.15];
+
+/// Replies sent with a pick of their own.
+const REPLIES: u64 = 2;
 
 /// The agent's tab under test.
 pub(super) struct Watched<'a> {
@@ -193,16 +196,81 @@ pub(super) async fn check(
         })
     })
     .await;
-    let target = tab.clone();
-    runtime
+    let (target, seen) = (tab.clone(), clicks.clone());
+    agent = runtime
         .spawn(async move {
             let sent = agent.notes().list_notes(false).await.unwrap();
             assert_eq!(sent.len(), 1);
             assert!(sent[0].element.text.contains("Clip target"));
-            assert_eq!(page_clicks(&mut agent, &target).await, clicks);
+            assert_eq!(page_clicks(&mut agent, &target).await, seen);
+            agent
         })
         .await
         .unwrap();
+
+    // Each reply takes a pick of its own along. Its buttons are in view
+    // without scrolling the panel.
+    let size = view.bounds().size;
+    native.setContentSize(NSSize::new(size.width, 900.));
+    wait_for_next_frame(cx, window).await;
+    for round in 1..=REPLIES {
+        let (target, clicks) = (tab.clone(), clicks.clone());
+        agent = runtime
+            .spawn(async move {
+                let notes = agent.notes().list_notes(false).await.unwrap();
+                let (id, request) = (&notes[0].note, notes[0].request_revision.unwrap());
+                let ack = agent.notes().acknowledge_note_at(id, request).await;
+                ack.unwrap();
+                let answer = agent.notes().answer_note_at(id, request, "Done").await;
+                answer.unwrap();
+                assert_eq!(page_clicks(&mut agent, &target).await, clicks);
+                agent
+            })
+            .await
+            .unwrap();
+        wait_for(cx, "the answer in the panel", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                let note = shell.notes_frame().notes().items().first()?;
+                (note.status == NoteStatus::Answered).then_some(())
+            })
+        })
+        .await;
+        click_button(cx, window, view, "Reply").await;
+        wait_for_next_frame(cx, window).await;
+        {
+            let mut clipboard = Clipboard::save();
+            clipboard.write("This one");
+            key(&native, "v", 9, NSEventModifierFlags::Command);
+        }
+        let shortcut = NSEventModifierFlags::Command | NSEventModifierFlags::Option;
+        key(&native, "p", 35, shortcut);
+        wait_for(cx, "the watched pick for the reply", |cx| {
+            (picker(cx) == Some(PickerState::Picking)).then_some(())
+        })
+        .await;
+        wait_for_next_frame(cx, window).await;
+        click_at(SECOND);
+        let picked = wait_for(cx, "the picture for the reply", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                let notes = shell.notes_frame().notes();
+                notes.repick(&notes.items().first()?.note)?.picked.clone()
+            })
+        })
+        .await;
+        if round == 1 {
+            capture_note_state(cx, &native, "watched-note-picked-again").await;
+        }
+        click_button(cx, window, view, "Send").await;
+        wait_for(cx, "the reply goes with its pick", |cx| {
+            cx.read_entity(shell, |shell, _| {
+                let note = shell.notes_frame().notes().items().first()?;
+                (note.round == Some(round + 1) && note.pick.as_ref() == Some(&picked)).then_some(())
+            })
+        })
+        .await;
+    }
+    native.setContentSize(size);
+    wait_for_next_frame(cx, window).await;
 
     click_button(cx, window, view, "Annotate").await;
     wait_for(cx, "a new watched pick", |cx| {

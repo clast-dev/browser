@@ -349,12 +349,30 @@ async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
         .await
         .unwrap();
     assert!(returned.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    // A reply can carry a new picture, of a known ref: the click turns the
+    // button purple.
+    let page = ws.snapshot(&tab).await.unwrap();
+    let button = ref_of(&page.content.text, "Add one");
+    ws.click(&tab, &button).await.unwrap();
+    let picked = ws
+        .notes()
+        .pick_for_note(&note.note, &tab, &button, page.revision)
+        .await
+        .unwrap();
     let reply = ws
         .notes()
-        .reply_note(&note.note, current, "Check once more")
+        .reply_note_on(&note.note, current, "Check once more", Some(picked.pick))
         .await
         .unwrap();
     assert_eq!(reply.status, NoteStatus::Open);
+    assert_eq!(reply.pick.as_ref(), Some(&picked));
+    let fresh = ws
+        .notes()
+        .note_pick_image(&note.note, picked.pick)
+        .await
+        .unwrap();
+    assert!(fresh.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_ne!(fresh.png, original);
     let next = ws.notes().list_notes(false).await.unwrap().remove(0);
     assert_eq!(next, reply);
     assert_eq!(next.history[0].text, "Check the revised button");

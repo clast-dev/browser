@@ -271,7 +271,7 @@ impl Shell {
         if self.watched_notes().is_none() {
             return self.send(Action::Notes(action), cx);
         }
-        let arming = matches!(action, NotesAction::Annotate(_));
+        let arming = action.picks();
         if !self.run_notes(arming, cx) {
             return false;
         }

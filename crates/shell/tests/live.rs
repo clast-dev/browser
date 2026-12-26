@@ -10,7 +10,8 @@ use clast_browser_sdk::{
     WorkspaceOptions,
 };
 use clast_browser_shell::{
-    Action, ActionError, DevServers, Frame, NotesAction, PickerState, Session, SessionEvent,
+    Action, ActionError, DevServers, Frame, NotesAction, PickerState, Repick, Session,
+    SessionEvent,
     watched_notes::{self, Command as NotesCommand, Done},
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -73,7 +74,10 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                 } else {
                     ""
                 };
-                let body = format!("<!doctype html><title>{title}</title>{button}");
+                let body = match request.starts_with("GET /states ") {
+                    true => include_str!("../../../fixtures/note-states.html").to_owned(),
+                    false => format!("<!doctype html><title>{title}</title>{button}"),
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -500,6 +504,7 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
             note: id.clone(),
             request_revision: reopened,
             text: text.clone(),
+            pick: None,
         }))
         .await
         .unwrap();
@@ -662,6 +667,201 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
         agent.notes().list_notes(false).await.unwrap().last(),
         sent.first()
     );
+}
+
+/// #357: the person picks again for a reply, while the page shows a menu or
+/// what a hover brings up.
+#[tokio::test]
+async fn a_reply_is_sent_with_what_the_page_showed_at_its_pick() {
+    let url = format!("{}/states", fixtures(Arc::new(SlowPage::default())).await);
+    let (_daemon, endpoint) = daemon::start().await;
+    let mut owner = endpoint.driver().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let options = async |agent: &mut Client| {
+        let page = agent.snapshot(&tab).await.unwrap();
+        let line = page.content.text.lines().find(|l| l.contains("Options"));
+        let (_, rest) = line.unwrap().split_once("[ref=").unwrap();
+        let r#ref = rest.split(']').next().unwrap().to_owned();
+        (r#ref, page.revision)
+    };
+    let (button, revision) = options(&mut agent).await;
+    let note = agent
+        .notes()
+        .create_note(&tab, &button, revision, "Check the menu", true)
+        .await
+        .unwrap()
+        .note;
+    let sent = agent.notes().send_notes().await.unwrap().remove(0);
+    let request = sent.request_revision.unwrap();
+    let answer = async |agent: &mut Client, request, text| {
+        let ack = agent.notes().acknowledge_note_at(&note, request).await;
+        ack.unwrap();
+        let answered = agent.notes().answer_note_at(&note, request, text).await;
+        answered.unwrap()
+    };
+    let answered = answer(&mut agent, request, "Done").await;
+
+    let (commands, received) = mpsc::unbounded_channel();
+    let (updates, mut shown) = mpsc::channel(64);
+    tokio::spawn(watched_notes::run(
+        endpoint.clone(),
+        grant.workspace.clone(),
+        tab.clone(),
+        received,
+        updates,
+        |update| update,
+    ));
+    let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
+    let input = |input| commands.send(NotesCommand::Input(input)).ok().unwrap();
+    let click = |x, y| input(DriveInput::Click { x, y, count: 1 });
+    let hover = |x, y| {
+        input(DriveInput::Move {
+            x,
+            y,
+            pressed: false,
+        });
+    };
+    let see = async |shown: &mut mpsc::Receiver<watched_notes::Update>,
+                     ready: &dyn Fn(&Repick) -> bool| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = shown.recv().await.expect("the notes still run");
+                assert_eq!(update.error, None);
+                let frame = update.frame;
+                if frame.notes().repick(&note).is_some_and(ready) {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("the pick changed in time")
+    };
+    let again = || {
+        act(NotesAction::PickAgain {
+            note: note.clone(),
+            tab: tab.clone(),
+        });
+    };
+    let taken = |frame: &Frame| {
+        let picked = frame.notes().repick(&note).unwrap().picked.clone().unwrap();
+        let image = frame.notes().picked_capture(&note, picked.pick).unwrap();
+        (picked, image.clone())
+    };
+
+    // Cancelled, there is nothing, and the tab is the agent's again.
+    again();
+    see(&mut shown, &|repick| repick.picking).await;
+    let held = agent.click(&tab, &button).await.unwrap_err();
+    assert_eq!(held.code(), Some(ErrorCode::UnderHumanControl));
+    act(NotesAction::Discard(tab.clone()));
+    let frame = see(&mut shown, &|repick| !repick.picking).await;
+    assert!(frame.notes().repick(&note).unwrap().picked.is_none());
+    assert_eq!(frame.notes().items(), std::slice::from_ref(&answered));
+
+    // The menu that is open when the pick starts is what the reply shows.
+    let (button, _) = options(&mut agent).await;
+    agent.click(&tab, &button).await.unwrap();
+    again();
+    click(100.0, 110.0);
+    let (menu, image) = taken(&see(&mut shown, &|repick| repick.picked.is_some()).await);
+    assert_eq!(menu.element.text, r#"menu "Options""#, "{menu:?}");
+
+    // Sent before its new pick is there, the reply would go without it.
+    again();
+    act(NotesAction::Reply {
+        note: note.clone(),
+        request_revision: request,
+        text: "Too early".into(),
+        pick: Some(menu.pick),
+    });
+    let refused = timeout(Duration::from_secs(10), async {
+        loop {
+            let update = shown.recv().await.expect("the notes still run");
+            if update.done == Done::Edit {
+                return update;
+            }
+        }
+    });
+    let refused = refused.await.unwrap();
+    assert!(refused.error.is_some());
+    assert_eq!(
+        refused.frame.notes().items(),
+        std::slice::from_ref(&answered)
+    );
+
+    // A control that shows only under the pointer takes the menu's place,
+    // though the pointer leaves it right after the click.
+    hover(150.0, 170.0);
+    hover(240.0, 170.0);
+    click(240.0, 170.0);
+    hover(500.0, 500.0);
+    let next = see(&mut shown, &|repick| {
+        repick.picked.as_ref().is_some_and(|p| *p != menu)
+    })
+    .await;
+    let (tool, over) = taken(&next);
+    assert!(tool.element.text.contains("Download"), "{tool:?}");
+    assert_ne!(image, over);
+
+    // One that is gone before its picture is explained, and changes nothing.
+    again();
+    hover(60.0, 225.0);
+    click(60.0, 225.0);
+    let frame = see(&mut shown, &|repick| {
+        repick.error.is_some() || repick.missed
+    })
+    .await;
+    assert_eq!(taken(&frame), (tool.clone(), over.clone()));
+    assert_eq!(frame.notes().items(), std::slice::from_ref(&answered));
+    assert_eq!(
+        agent.notes().list_notes(false).await.unwrap(),
+        std::slice::from_ref(&answered)
+    );
+    let private = agent.notes().note_pick_image(&note, tool.pick).await;
+    assert_eq!(private.unwrap_err().code(), Some(ErrorCode::NoteState));
+
+    act(NotesAction::Reply {
+        note: note.clone(),
+        request_revision: request,
+        text: "This one too".into(),
+        pick: Some(tool.pick),
+    });
+    let reply = timeout(Duration::from_secs(10), async {
+        loop {
+            let notes = agent.notes().list_notes(false).await.unwrap();
+            if notes[0].round == Some(2) {
+                break notes[0].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let reply = reply.await.unwrap();
+    assert_eq!(reply.pick.as_ref(), Some(&tool));
+    assert_eq!(reply.r#ref, sent.r#ref);
+    let seen = agent.notes().note_pick_image(&note, tool.pick).await;
+    assert_eq!(seen.unwrap().png, *over);
+
+    // The tab goes back while its markers are placed. That made the note's
+    // own element look missing after about every second lost pick.
+    for _ in 0..3 {
+        agent.reload(&tab).await.unwrap();
+        again();
+        hover(60.0, 225.0);
+        click(60.0, 225.0);
+        let quiet = tokio::time::Instant::now() + Duration::from_secs(1);
+        while let Ok(update) = tokio::time::timeout_at(quiet, shown.recv()).await {
+            let frame = update.expect("the notes still run").frame;
+            let notes = frame.notes();
+            assert!(!notes.missing(&notes.items()[0]));
+        }
+    }
 }
 
 /// #352: the person annotates an agent's Chromium tab they watch.

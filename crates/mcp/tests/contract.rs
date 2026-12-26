@@ -4079,16 +4079,39 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
     let err = agent.err("note_ack", json!({ "note": "n99" })).await;
     assert!(err.starts_with("unknown_note: "), "{err}");
 
+    let page = person.snapshot(&Tab(tab.0.clone())).await.unwrap();
+    let r#ref = ref_of(&page.content.text, r#"button "Add one""#);
+    let picked = person
+        .notes()
+        .pick_for_note(&note.note, &Tab(tab.0.clone()), &r#ref, page.revision)
+        .await
+        .unwrap();
     let reply = person
         .notes()
-        .reply_note(
+        .reply_note_on(
             &note.note,
             resolved.request_revision.unwrap(),
             "also give it more padding",
+            Some(picked.pick),
         )
         .await
         .unwrap();
     let listed = agent.ok("notes", json!({})).await;
+    assert!(listed.contains("picked element (ref "), "{listed}");
+    for args in [
+        json!({ "note": note.note, "image": "picked" }),
+        json!({ "note": note.note, "image": "picked", "round": 2 }),
+    ] {
+        let (err, shot) = agent.tool("note_image", args).await;
+        assert!(!err && png_size(&shot).0 > 0, "{shot:?}");
+    }
+    let err = agent
+        .err(
+            "note_image",
+            json!({ "note": note.note, "image": "picked", "round": 1 }),
+        )
+        .await;
+    assert!(err.starts_with("note_state: "), "{err}");
     let (current, history) = listed.split_once("earlier rounds (oldest first):").unwrap();
     assert!(current.contains("round: 2"), "{listed}");
     assert!(current.contains("request_revision: 3"), "{listed}");

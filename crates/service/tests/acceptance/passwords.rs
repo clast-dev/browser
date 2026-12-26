@@ -1242,6 +1242,26 @@ async fn notes_and_anchors_hide_a_password_in_addresses_and_still_find_their_ele
     let listed = person.notes().list_notes(false).await.unwrap();
     assert_eq!(listed[0].answer.as_ref().unwrap().url, real);
 
+    // What a reply is about reads the same way.
+    let picked = person
+        .notes()
+        .pick_for_note(&note.note, &tab, &r#ref, revision);
+    let picked = picked.await.unwrap();
+    assert_eq!(picked.url, real);
+    let reply = person
+        .notes()
+        .reply_note_on(&note.note, request, "And this", Some(picked.pick));
+    let request = reply.await.unwrap().request_revision.unwrap();
+    let listed = agent.notes().list_notes(false).await.unwrap();
+    let listed = listed[0].pick.as_ref().unwrap();
+    assert_eq!(listed.url, shown);
+    assert!(!format!("{listed:?}").contains(PASSWORD), "{listed:?}");
+    agent
+        .notes()
+        .acknowledge_note_at(&note.note, request)
+        .await
+        .unwrap();
+
     // The same page for another value it held reads the same, and is not it.
     let text = agent.snapshot(&tab).await.unwrap().content.text;
     let field = ref_of(&text, "textbox \"Code\"");

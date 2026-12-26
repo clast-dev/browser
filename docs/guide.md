@@ -41,6 +41,8 @@ python3 -m http.server 8766 --bind 127.0.0.1 --directory "$demo_dir"
    viewport capture.
 4. Choose **Resolve** when the change looks right, or **Reply** to ask for
    another pass. **Reopen** on a resolved note sends the same request again.
+   To show another element in your reply, click **Pick again**. To show an open
+   menu or a hover, bring it up on the page first and press **⌥⌘P**.
 
 Stop the server with Ctrl+C when you're done. See the [notes reference](reference.md#notes)
 for note rounds, missing elements, and what the agent sees.
