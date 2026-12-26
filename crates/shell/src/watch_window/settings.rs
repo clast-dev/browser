@@ -18,7 +18,7 @@ use gpui_kit_assets::IconName;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::home::{HomeWindow, NO_ANSWER, OTHER_STATE_DIR, failure};
+use super::home::{HomeWindow, NO_ANSWER, NOT_RUNNING, OTHER_STATE_DIR, failure};
 use super::{content_width, replace_view};
 use crate::sessions::{POLL_EVERY, SessionKey};
 use crate::settings::Section;
@@ -117,7 +117,8 @@ async fn read_running(
 }
 
 pub(super) struct SettingsWindow {
-    /// `None` while a change would be saved for no service.
+    /// `None` before the first read, and while the service that answers
+    /// would not use what is saved.
     view: Option<Entity<SettingsView>>,
     focus: FocusHandle,
     endpoint: Endpoint,
@@ -160,10 +161,7 @@ impl SettingsWindow {
                 }
             }
         });
-        // Without a token here the first read ends at once, and may tell of
-        // a service with another state directory.
-        let has_token = state_dir.join("owner-token").exists();
-        let mut host = Self {
+        Self {
             view: None,
             focus,
             endpoint,
@@ -174,14 +172,15 @@ impl SettingsWindow {
             selected,
             message: None,
             _listener: listener,
-        };
-        if has_token {
-            host.show_view(window, cx);
         }
-        host
     }
 
     fn take(&mut self, read: Read, window: &mut Window, cx: &mut Context<Self>) {
+        // A service with another state directory that hangs is still there.
+        let elsewhere = self.message.as_ref().is_some_and(|m| m == OTHER_STATE_DIR);
+        if elsewhere && matches!(&read, Read::Unknown(why) if why != NOT_RUNNING) {
+            return;
+        }
         cx.notify();
         let (running, message) = match read {
             Read::Running(running) => (Some(running), None),
@@ -371,7 +370,6 @@ mod tests {
     /// The start screen of a window whose service never answers: nothing
     /// drives the runtime.
     fn home(cx: &mut TestAppContext, state: &Path) -> gpui::AnyWindowHandle {
-        std::fs::write(state.join("owner-token"), "t").unwrap();
         cx.update(crate::ui::init);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -402,6 +400,13 @@ mod tests {
             let root = window.root::<Root>().flatten().unwrap();
             shown::<SettingsWindow>(root.into(), cx)
         })
+    }
+
+    fn open_without_a_service(cx: &mut VisualTestContext) -> Entity<SettingsWindow> {
+        press(cx, "ctrl-,", false);
+        let host = settings(cx).unwrap();
+        take(&host, Read::Unknown(NOT_RUNNING.into()), cx);
+        host
     }
 
     fn take(host: &Entity<SettingsWindow>, read: Read, cx: &mut VisualTestContext) {
@@ -469,9 +474,7 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(window, cx);
         let file = state.path().join("settings.toml");
         let type_in_last_field = |cx: &mut VisualTestContext| {
-            press(cx, "ctrl-,", false);
-            let host = settings(cx).unwrap();
-            take(&host, Read::Unknown("not running".into()), cx);
+            let host = open_without_a_service(cx);
             for _ in OFFER.sections {
                 press(cx, "down", false);
             }
@@ -493,7 +496,9 @@ mod tests {
 
         let host = type_in_last_field(cx);
         take(&host, Read::Elsewhere, cx);
-        take(&host, Read::Unknown("not running".into()), cx);
+        take(&host, Read::Unknown(NO_ANSWER.into()), cx);
+        assert!(cx.debug_bounds("settings-Service").is_none(), "it hangs");
+        take(&host, Read::Unknown(NOT_RUNNING.into()), cx);
         assert!(cx.debug_bounds("settings-Service").is_some(), "back again");
         press(cx, "escape", false);
 
@@ -504,17 +509,18 @@ mod tests {
         assert!(saved.contains("7m"), "{saved}");
     }
 
+    /// A token here can be an old one, of no use to the service that answers.
     #[gpui::test]
-    fn no_row_shows_before_a_window_without_a_token_knows_the_service(cx: &mut TestAppContext) {
+    fn no_row_shows_before_the_first_read(cx: &mut TestAppContext) {
         let state = tempfile::tempdir().unwrap();
+        std::fs::write(state.path().join("owner-token"), "t").unwrap();
         let window = home(cx, state.path());
-        std::fs::remove_file(state.path().join("owner-token")).unwrap();
         let cx = &mut VisualTestContext::from_window(window, cx);
         press(cx, "ctrl-,", false);
+        assert!(cx.debug_bounds("settings-Service").is_none());
         let host = settings(cx).unwrap();
-        assert!(host.read_with(cx, |host, _| host.view.is_none()));
-        take(&host, Read::Unknown("not running".into()), cx);
-        assert!(host.read_with(cx, |host, _| host.view.is_some()));
+        take(&host, Read::Unknown(NO_ANSWER.into()), cx);
+        assert!(cx.debug_bounds("settings-Service").is_some());
     }
 
     #[gpui::test]
@@ -538,10 +544,8 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let window = home(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
-        press(cx, "ctrl-,", false);
-        let view = settings(cx)
-            .unwrap()
-            .read_with(cx, |host, _| host.view.clone().unwrap());
+        let host = open_without_a_service(cx);
+        let view = host.read_with(cx, |host, _| host.view.clone().unwrap());
         let section = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.section());
         press(cx, "up", false);
         assert_eq!(section(cx), Section::Tabs, "the first stays");
@@ -564,10 +568,8 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let window = home(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
-        press(cx, "ctrl-,", false);
-        let view = settings(cx)
-            .unwrap()
-            .read_with(cx, |host, _| host.view.clone().unwrap());
+        let host = open_without_a_service(cx);
+        let view = host.read_with(cx, |host, _| host.view.clone().unwrap());
         for width in [420., 960.] {
             cx.simulate_resize(gpui::size(px(width), px(650.)));
             for section in OFFER.sections {
