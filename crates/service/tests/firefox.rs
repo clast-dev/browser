@@ -485,6 +485,10 @@ async fn a_person_picks_an_element_in_firefox_for_a_note() {
         .await
         .unwrap();
     assert_eq!(note.r#ref, r#ref);
+    assert_eq!(
+        note.element.text,
+        r#"heading "Count: 0" under a "Pick target""#
+    );
     assert!(note.screenshot);
     person
         .browser()

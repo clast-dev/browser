@@ -88,6 +88,11 @@ async fn serve() -> u16 {
                          `<section aria-label='For ${v}'><button aria-label='Copy ${v}'>\
                          ${'x'.repeat(58)} ${v}</button></section>`)\">Show</button><div id=o></div>"
                         .to_owned(),
+                    "/menu" => "<title>Login</title>\
+                         <label>Code <input id=c type=password></label>\
+                         <button onclick=\"m.ariaLabel = 'Options ' + c.value; this.textContent = 'Shown'\">Show</button>\
+                         <a href=# style=display:block><div id=m role=menu aria-label=Options>Archive</div></a>"
+                        .to_owned(),
                     "/telling" => format!(
                         "<title>Login</title>\
                          <label>Code <input id=c type=password></label>\
@@ -1316,6 +1321,50 @@ async fn labelled(
     let anchor = agent.anchors().picked(tab, &r#ref).await.unwrap();
     let saved = serde_json::to_string(&anchor).unwrap();
     (r#ref, anchor, saved)
+}
+
+/// Picks the menu of `/menu`, and answers its note's element as `agent`
+/// reads it.
+async fn menu_note(agent: &mut Client, events: &mut Subscription, tab: &Tab) -> String {
+    let text = agent.snapshot(tab).await.unwrap().content.text;
+    assert!(text.contains("- menu \"Options"), "{text}");
+    agent.pick_start(tab).await.unwrap();
+    // The menu fills the link, and a click hits the innermost element.
+    let link = ref_of(&text, "link \"");
+    agent.click(tab, &link).await.unwrap();
+    let Event::Picked {
+        r#ref, revision, ..
+    } = pick_result(events, &tab.0).await
+    else {
+        panic!("the click did not pick");
+    };
+    assert_ne!(r#ref, link);
+    let note = agent
+        .notes()
+        .create_note(tab, &r#ref, revision, "Check it", false);
+    note.await.unwrap().element.text
+}
+
+#[tokio::test]
+async fn a_note_names_a_picked_menu_as_the_snapshot_does_without_a_password() {
+    let (service, port) = (Service::start().await, serve().await);
+    let (mut agent, mut events) = service.subscribed().await;
+    let agent = &mut agent;
+    let page = format!("http://a.localhost:{port}/menu");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let element = menu_note(agent, &mut events, &tab).await;
+    assert_eq!(element, r#"menu "Options""#);
+
+    let text = agent.snapshot(&tab).await.unwrap().content.text;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&tab, &field, PASSWORD).await.unwrap();
+    press(agent, &tab, "Show").await.unwrap();
+    shows(agent, &tab, "Shown").await;
+    let element = menu_note(agent, &mut events, &tab).await;
+    assert_eq!(element, r#"menu "Options [secret]""#);
+    let listed = format!("{:?}", agent.notes().list_notes(true).await.unwrap());
+    assert!(listed.contains("[secret]"), "{listed}");
+    assert!(!listed.contains(PASSWORD), "{listed}");
 }
 
 /// Both read the same once their passwords are hidden, and are told apart.
