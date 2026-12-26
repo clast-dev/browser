@@ -6,6 +6,7 @@
 //! clast-browser serve --socket PATH --state-dir DIR [...]  # the service; see clast_browser_service::daemon
 //! clast-browser mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox]  # MCP on stdio
 //! clast-browser --version                # the build id, as the app bundle's script set it
+//! clast-browser COMMAND --help           # or -h: the usage, with no service or window involved
 //! eval "$(clast-browser workspace)"      # export CLAST_BROWSER_TOKEN=...
 //! clast-browser workspace --show-revealed-passwords  # test accounts only
 //! eval "$(clast-browser workspace --unattended)"  # a private test workspace, never a prompt
@@ -196,11 +197,13 @@ use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, describe_test_sign_in, login_fill_error,
     site_signin_error,
 };
+use clast_browser_service::daemon;
 
 /// Each command on a line of its own, so changes that add commands merge.
 const USAGE: &str = concat!(
     "usage: clast-browser ",
     "--version | ",
+    "[COMMAND] --help | ",
     "serve --socket PATH --state-dir DIR [...] | ",
     "mcp [--unattended] [--mode visible|own-space | --engine auto|chromium|webkit|firefox] | ",
     "[--action ID] CHANGE | ",
@@ -287,11 +290,17 @@ fn main() -> ExitCode {
 }
 
 fn command() -> ExitCode {
-    let mut raw = std::env::args_os().skip(1);
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if asks_help(&args) {
+        let serve = args[0] == "serve";
+        println!("{}", if serve { daemon::USAGE } else { USAGE });
+        return ExitCode::SUCCESS;
+    }
+    let mut raw = args.into_iter();
     match raw.next() {
         // SAFETY: dispatched first in the process; no thread runs yet.
-        Some(first) if first == "serve" => unsafe { clast_browser_service::daemon::main(raw) },
-        Some(first) if first == "firefox-host" => clast_browser_service::daemon::firefox_host(raw),
+        Some(first) if first == "serve" => unsafe { daemon::main(raw) },
+        Some(first) if first == "firefox-host" => daemon::firefox_host(raw),
         Some(first) if first == "compare-screenshots" => compare(raw.collect()),
         Some(first) if first == "--version" => {
             if raw.next().is_some() {
@@ -352,6 +361,40 @@ fn command() -> ExitCode {
         }
         _ => verbs(),
     }
+}
+
+/// Whether `--help` or `-h` stands anywhere but in a command's free text.
+/// Asked before anything else: a tab, URL or id takes any word, so
+/// `snapshot --help` would ask to join the person's window (#924).
+fn asks_help(args: &[OsString]) -> bool {
+    let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let command = match args.as_slice() {
+        ["--action", id, rest @ ..] if !is_help(id) => rest,
+        all => all,
+    };
+    (0..command.len()).any(|i| is_help(command[i]) && !is_text(command, i))
+}
+
+fn is_help(arg: &str) -> bool {
+    matches!(arg, "--help" | "-h")
+}
+
+/// Whether argument `i` is free text, or belongs to the program that
+/// `app set` names.
+fn is_text(command: &[&str], i: usize) -> bool {
+    let (before, after) = (&command[..i], &command[i + 1..]);
+    matches!(
+        before,
+        ["type" | "fill" | "select-option", _, _]
+            | ["paste", _, _]
+            | ["answer-dialog", _, "accept" | "dismiss"]
+            | ["scripts", _, .., "--search"]
+            | ["network", _, .., "--url"]
+            | ["app", "set", "--socket", _, _, ..]
+    ) || matches!(before, ["request-human", _, reason] if human_reason(reason).is_some())
+        // With more after it, it stands where the ref does.
+        || matches!((before, after), (["paste", _], []))
 }
 
 /// `bridge`: has its own runtime, because a read of standard input that the

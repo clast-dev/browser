@@ -1025,6 +1025,10 @@ clast-browser tabs
 clast-browser close "$tab"
 ```
 
+`--help` or `-h` after any command prints the usage and exits 0, without a
+service, a token or a window. Where a command takes free text, as `type` and
+`paste` do, it is that text.
+
 A command whose reader closes the pipe early, as `grep -q` and `head` do, still
 does its work and ends with the exit code it would have had: 0 if it succeeded.
 The rest of its output is dropped, and `notes watch` ends at its next line. Any

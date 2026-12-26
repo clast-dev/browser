@@ -47,6 +47,11 @@ async fn the_person_chooses_the_browser_app_and_goes_back() {
     let (code, _, err) = run(state, false, &set("no-app")).await;
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("there is no program at"), "{err}");
+    // After the program, `--help` is that program's own argument (#924).
+    let own_help = ["app", "set", "--socket", "my.sock", "no-app", "--help"];
+    let (code, _, err) = run(state, false, &own_help).await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("there is no program at"), "{err}");
     // Nobody is there to choose.
     let (code, _, err) = run(state, true, &set("my-app")).await;
     assert_eq!(code, 1, "{err}");

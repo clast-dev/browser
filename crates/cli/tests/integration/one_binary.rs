@@ -59,13 +59,15 @@ fn mcp_takes_no_arguments() {
 
 #[test]
 fn serve_names_itself_in_its_usage() {
+    let usage = "usage: clast-browser serve --socket PATH";
     let out = clast_browser(&["serve", "--help"], "");
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with(usage), "{stdout}");
+    let out = clast_browser(&["serve"], "");
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.starts_with("usage: clast-browser serve --socket PATH"),
-        "{stderr}"
-    );
+    assert!(stderr.starts_with(usage), "{stderr}");
 }
 
 /// The app's install script links `clast-browser` and asks the link which
