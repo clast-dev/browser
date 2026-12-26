@@ -323,6 +323,14 @@ try {
   foreach ($key in 0x09, 0x4D, 0x4F, 0x53, 0x54, 0x0D) { [Desk]::Press($key) }
   Start-Sleep 1
   Capture 'settings-found'
+  # The limit's field comes after the search, Close, two engines and three
+  # times. What it had goes first.
+  foreach ($stop in 1..8) { [Desk]::Press(0x09) }
+  [Desk]::Press(0x11, 0x41)
+  [Desk]::Press(0x37)
+  [Desk]::Press(0x0D)
+  Await 'Enter saves the loaded-tab limit' { (Get-Content "$state/settings.toml" -ErrorAction SilentlyContinue) -match '^max_loaded = 7$' } | Out-Null
+  Capture 'settings-saved'
   [Desk]::Press(0x1B)
   Await 'Escape leaves the settings' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
 

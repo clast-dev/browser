@@ -324,6 +324,23 @@ impl SettingsView {
         self.show_section(section, None, cx);
     }
 
+    /// Shows the next section of the list, or the one before; the ends stay.
+    pub fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let sections = self.offer.sections;
+        let at = sections.iter().position(|section| *section == self.section);
+        let next = at.and_then(|at| {
+            if forward {
+                sections.get(at + 1)
+            } else {
+                sections.get(at.checked_sub(1)?)
+            }
+        });
+        if let Some(&section) = next {
+            self.end_search(window, cx);
+            self.open(section, cx);
+        }
+    }
+
     fn show_section(&mut self, section: Section, target: Option<Target>, cx: &mut Context<Self>) {
         self.section = section;
         self.mark = None;

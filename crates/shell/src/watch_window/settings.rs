@@ -7,8 +7,8 @@ use std::time::Duration;
 use clast_browser_sdk::Endpoint;
 use clast_browser_sdk::settings::{Key, Setting};
 use gpui::{
-    Context, Entity, FocusHandle, KeyDownEvent, Modifiers, Subscription, SvgRenderer, Task, Window,
-    div, prelude::*,
+    Context, Entity, FocusHandle, KeyDownEvent, Modifiers, SharedString, Subscription, SvgRenderer,
+    Task, Window, div, prelude::*,
 };
 use gpui_component::{
     Placement, Sizable as _,
@@ -18,7 +18,7 @@ use gpui_kit_assets::IconName;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::home::HomeWindow;
+use super::home::{HomeWindow, NO_ANSWER, failure};
 use super::{content_width, replace_view};
 use crate::sessions::{POLL_EVERY, SessionKey};
 use crate::settings::Section;
@@ -55,6 +55,9 @@ const OFFER: Offer = Offer {
         &["automatic", "chromium"]
     },
     describe: |section| match section {
+        Section::Tabs if cfg!(target_os = "linux") => {
+            "Choose the engine for new agent workspaces, and manage idle tabs. Firefox tabs only freeze: they do not sleep, and no limit unloads them."
+        }
         Section::Tabs => "Choose the engine for new agent workspaces, and manage idle tabs.",
         Section::Agents => "How often a tab you watch or drive is drawn.",
         Section::Service => "When the browser service stops on its own.",
@@ -63,16 +66,22 @@ const OFFER: Offer = Offer {
     restarts: false,
 };
 
+/// What the service runs with, or for the person why it does not say.
+type Running = Result<Vec<Setting>, String>;
+
 /// Reads what the service runs with, now, when asked and from time to time:
-/// it can restart meanwhile. `None` when it does not answer.
+/// it can restart meanwhile.
 async fn read_running(
     endpoint: Endpoint,
     mut asks: mpsc::UnboundedReceiver<()>,
-    running: mpsc::UnboundedSender<Option<Vec<Setting>>>,
+    running: mpsc::UnboundedSender<Running>,
 ) {
     loop {
-        let read = timeout(ANSWER_WITHIN, endpoint.settings()).await;
-        if running.send(read.ok().and_then(Result::ok)).is_err() {
+        let read = match timeout(ANSWER_WITHIN, endpoint.settings()).await {
+            Ok(read) => read.map_err(|error| failure(&error, endpoint.state_dir.as_deref())),
+            Err(_) => Err(NO_ANSWER.into()),
+        };
+        if running.send(read).is_err() {
             return;
         }
         tokio::select! {
@@ -90,6 +99,8 @@ pub(super) struct SettingsWindow {
     svg: SvgRenderer,
     /// The session marked in the list the person came from.
     selected: Option<SessionKey>,
+    /// Why nobody knows which saved values the service uses.
+    unknown: Option<SharedString>,
     _events: Subscription,
     _listener: Task<()>,
 }
@@ -123,6 +134,11 @@ impl SettingsWindow {
         let listener = cx.spawn_in(window, async move |this, cx| {
             while let Some(running) = answers.recv().await {
                 let shown = this.update_in(cx, |host, window, cx| {
+                    let (running, unknown) = match running {
+                        Ok(running) => (Some(running), None),
+                        Err(why) => (None, Some(why.into())),
+                    };
+                    host.unknown = unknown;
                     host.view
                         .update(cx, |view, cx| view.show_running(running, window, cx));
                 });
@@ -139,6 +155,7 @@ impl SettingsWindow {
             tasks,
             svg,
             selected,
+            unknown: None,
             _events: events,
             _listener: listener,
         }
@@ -173,6 +190,15 @@ impl Render for SettingsWindow {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
                 let stroke = &event.keystroke;
+                let arrow = matches!(stroke.key.as_str(), "up" | "down");
+                // A focused control keeps its arrows.
+                if arrow && !stroke.modifiers.modified() && host.focus.is_focused(window) {
+                    host.view.update(cx, |view, cx| {
+                        view.step(stroke.key == "down", window, cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
                 let closes = match stroke.key.as_str() {
                     "escape" => !stroke.modifiers.modified(),
                     "," => stroke.modifiers == Modifiers::control(),
@@ -207,6 +233,14 @@ impl Render for SettingsWindow {
                             .on_click(cx.listener(|host, _, window, cx| host.close(window, cx))),
                     ),
             )
+            .children(self.unknown.clone().map(|why| {
+                div()
+                    .flex_none()
+                    .px(theme::ui(12.))
+                    .py(theme::ui(8.))
+                    .text_color(theme::FG_3)
+                    .child(why)
+            }))
             .child(
                 div()
                     .flex_1()
@@ -296,6 +330,29 @@ mod tests {
             press(cx, keys, false);
             assert!(settings(cx).is_none(), "{keys}");
         }
+    }
+
+    #[gpui::test]
+    fn the_arrows_walk_the_sections_but_not_from_a_field(cx: &mut TestAppContext) {
+        let state = tempfile::tempdir().unwrap();
+        let window = home(cx, state.path());
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        press(cx, "ctrl-,", false);
+        let view = settings(cx)
+            .unwrap()
+            .read_with(cx, |host, _| host.view.clone());
+        let section = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.section());
+        press(cx, "up", false);
+        assert_eq!(section(cx), Section::Tabs, "the first stays");
+        press(cx, "down", false);
+        assert_eq!(section(cx), Section::Sessions);
+        for _ in 0..OFFER.sections.len() {
+            press(cx, "down", false);
+        }
+        assert_eq!(section(cx), Section::Service, "the last stays");
+        cx.update(|window, cx| window.focus_next(cx));
+        press(cx, "up", false);
+        assert_eq!(section(cx), Section::Service, "the search has the focus");
     }
 
     #[gpui::test]
