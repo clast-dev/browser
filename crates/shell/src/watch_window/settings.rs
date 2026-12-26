@@ -603,12 +603,14 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let window = home(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
-        cx.simulate_resize(gpui::size(px(420.), px(260.)));
+        // A lower window scrolls to the sizes, and a click needs them in view.
+        cx.simulate_resize(gpui::size(px(420.), px(650.)));
         open_without_a_service(cx);
         press(cx, "down", false);
         let strip = |cx: &mut VisualTestContext| cx.debug_bounds("settings-Tabs").unwrap();
         let before = strip(cx).size.height;
         let largest = cx.debug_bounds("interface-size-150").unwrap();
+        assert!(largest.bottom() <= px(650.), "in view: {largest:?}");
         cx.simulate_click(largest.center(), Modifiers::none());
         cx.run_until_parked();
         assert_eq!(strip(cx).size.height, before * 1.5);
