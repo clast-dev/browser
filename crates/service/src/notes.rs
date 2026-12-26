@@ -1014,9 +1014,10 @@ pub(crate) struct Markers<'a> {
 }
 
 /// A note's label for an element only the picker named, from its DOM
-/// anchor (#822): its tag, a slice of its text and the heading or labelled
-/// ancestor it is under, as `div "Project settings" under heading
-/// "Projects"`. Names are JSON-quoted, as in snapshot lines.
+/// anchor (#822): its role or else its tag, its accessible name or else a
+/// slice of its text, and the heading or labelled ancestor it is under, as
+/// `div "Project settings" under heading "Projects"`. Names are JSON-quoted,
+/// as in snapshot lines.
 pub(crate) fn dom_label(anchor: &str) -> Option<String> {
     let v: serde_json::Value = clast_browser_engine::from_page_json(anchor).ok()?;
     let text = |v: &serde_json::Value| {
@@ -1024,8 +1025,9 @@ pub(crate) fn dom_label(anchor: &str) -> Option<String> {
             .filter(|t| !t.is_empty())
             .map(|t| serde_json::Value::from(t).to_string())
     };
-    let mut label = v.get("tag")?.as_str()?.to_owned();
-    if let Some(name) = text(&v["text"]) {
+    let tag = v.get("tag")?.as_str()?;
+    let mut label = v["role"].as_str().unwrap_or(tag).to_owned();
+    if let Some(name) = text(&v["name"]).or_else(|| text(&v["text"])) {
         label = format!("{label} {name}");
     }
     let context = &v["context"];
@@ -1149,6 +1151,12 @@ mod tests {
         assert_eq!(
             label(r#"{"tag":"canvas","text":"","context":null}"#),
             "canvas"
+        );
+        assert_eq!(
+            label(
+                r#"{"tag":"div","text":"Archive","context":null,"role":"menu","name":"Options"}"#
+            ),
+            r#"menu "Options""#
         );
         assert_eq!(dom_label("not json"), None);
     }

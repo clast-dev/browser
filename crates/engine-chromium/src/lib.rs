@@ -9605,6 +9605,78 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_anchor_names_an_element_as_the_snapshot_does() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<p id=t>Your <b>files</b></p><div id=plain>Text</div>\
+                 <div id=menu role=menu aria-label=Options><div role=menuitem>Archive</div></div>\
+                 <div id=tools role=toolbar aria-labelledby='gone t'>Text</div>\
+                 <nav id=nav aria-label=Main>Text</nav><h2 id=head>Cart</h2>\
+                 <h6 id=named aria-label=Named>Text</h6><aside id=aside aria-label=More>Text</aside>\
+                 <fieldset id=group aria-label=Size>Text</fieldset><ol id=steps aria-label=Steps></ol>\
+                 <ul id=list aria-label=Todo><li id=item aria-label=First>One</li></ul>\
+                 <ul id=unlisted role=none><li>One</li></ul><img id=logo alt=Logo>\
+                 <form id=form name=role aria-label=Search><input name=getAttribute></form>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let describe = async |id: &str| {
+            let expression = format!(
+                "({})('describe', document.getElementById('{id}'))",
+                anchor_expression()
+            );
+            let params = json!({ "expression": expression, "returnByValue": true });
+            let reply = context.call(&page, "Runtime.evaluate", params).await;
+            let anchor = reply.unwrap()["result"]["value"].as_str().map(String::from);
+            serde_json::from_str::<Value>(&anchor.unwrap()).unwrap()
+        };
+        let snapshot = context.snapshot(&tab).await.unwrap().text;
+        for (id, role, name) in [
+            ("menu", "menu", "Options"),
+            ("tools", "toolbar", "Your files"),
+            ("nav", "navigation", "Main"),
+            ("named", "heading", "Named"),
+            ("aside", "complementary", "More"),
+            ("group", "group", "Size"),
+            ("steps", "list", "Steps"),
+            ("list", "list", "Todo"),
+            ("item", "listitem", "First"),
+        ] {
+            let anchor = describe(id).await;
+            assert_eq!([&anchor["role"], &anchor["name"]], [role, name], "{anchor}");
+            let line = format!("- {role} \"{name}\"");
+            assert!(snapshot.contains(&line), "{line}: {snapshot}");
+        }
+        // Its text is its name.
+        let head = describe("head").await;
+        assert_eq!([&head["role"], &head["text"]], ["heading", "Cart"]);
+        assert!(snapshot.contains("- heading \"Cart\""), "{snapshot}");
+        let named = ["logo", "form"].map(async |id| describe(id).await["name"].clone());
+        assert_eq!(
+            futures_util::future::join_all(named).await,
+            ["Logo", "Search"]
+        );
+        for id in ["plain", "unlisted"] {
+            let anchor = describe(id).await;
+            assert!(
+                anchor["role"].is_null() && anchor["name"].is_null(),
+                "{anchor}"
+            );
+        }
+
+        // An anchor from before it had them.
+        let mut old = describe("menu").await;
+        let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("role").is_some() && fields.remove("name").is_some());
+        let old = old.to_string();
+        assert!(context.find_anchor(&tab, &old).await.unwrap().is_some());
+        let found = context.lookup_anchor(&tab, &old).await.unwrap();
+        assert!(matches!(found, AnchorMatch::Found { .. }), "{found:?}");
+    }
+
     /// #660: an installed engine far past its update window, with every
     /// network fetch failing, still starts: the start path hands back a
     /// warning instead of an error, and that engine launches and opens a tab.

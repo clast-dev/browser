@@ -21,6 +21,9 @@
 // lookalike is. A removed element therefore never hands its note to a
 // lookalike that moved into its place.
 //
+// The role and accessible name, when it has them, are for its label only:
+// nothing finds an element by them, and anchors saved without them work.
+//
 // Page text is untrusted, and page scripts can shadow DOM properties (a
 // form control named `id` hides the form's `id`), so every DOM read goes
 // through the prototypes' own getters and methods, all work is bounded, and
@@ -99,6 +102,44 @@
 		return text ? { kind: 'heading', text } : null;
 	};
 
+	// Native roles whose name in every engine's snapshot is not the tag's.
+	const nativeRoles = {
+		aside: 'complementary',
+		fieldset: 'group',
+		h1: 'heading',
+		h2: 'heading',
+		h3: 'heading',
+		h4: 'heading',
+		h5: 'heading',
+		h6: 'heading',
+		li: 'listitem',
+		nav: 'navigation',
+		ol: 'list',
+		ul: 'list'
+	};
+	const roleOf = (el) => {
+		const explicit = cut(attribute(el, 'role')).split(' ', 1)[0];
+		if (/^(none|presentation|generic)$/.test(explicit)) return '';
+		if (/^[a-z][a-z0-9-]{0,31}$/.test(explicit)) return explicit;
+		return Object.hasOwn(nativeRoles, tagOf(el)) ? nativeRoles[tagOf(el)] : '';
+	};
+	// The name its author gave it. What its text names has none here.
+	const nameOf = (el) => {
+		const referenced = (attribute(el, 'aria-labelledby') ?? '')
+			.slice(0, 4 * MAX_TEXT)
+			.split(/\s+/, 8)
+			.map((id) => {
+				const label = id && root(id);
+				return label ? textOf(label) : '';
+			})
+			.join(' ');
+		return (
+			cut(referenced) ||
+			cut(attribute(el, 'aria-label')) ||
+			(tagOf(el) === 'img' ? cut(attribute(el, 'alt')) : '')
+		);
+	};
+
 	const same = (a, b) =>
 		(a?.kind ?? null) === (b?.kind ?? null) && (a?.text ?? null) === (b?.text ?? null);
 	const isLookalike = (anchor, el) =>
@@ -163,8 +204,13 @@
 			const identity = identityOf(el);
 			const scope = scopeOf(el);
 			const strict = { identity, scope, count: strictMatches(alike, { identity, scope }).length };
-			const saved = JSON.stringify({ ...legacy, strict });
-			if (new TextEncoder().encode(saved).length <= MAX_ANCHOR_BYTES) return saved;
+			const role = roleOf(el);
+			const name = nameOf(el);
+			const label = { ...(role && { role }), ...(name && { name }) };
+			for (const extra of [{ ...label, strict }, { strict }]) {
+				const saved = JSON.stringify({ ...legacy, ...extra });
+				if (new TextEncoder().encode(saved).length <= MAX_ANCHOR_BYTES) return saved;
+			}
 		} catch {
 			// A failed strict read still leaves a usable legacy note anchor.
 		}
