@@ -108,12 +108,16 @@ async fn remote_with(options: &'static [&'static str]) -> Remote {
                 let up = async {
                     let _ = tokio::io::copy(&mut read, &mut input).await;
                     drop(input);
+                    std::future::pending::<()>().await;
                 };
-                let down = async {
-                    let _ = tokio::io::copy(&mut output, &mut write).await;
-                    drop(write);
-                };
-                tokio::join!(up, down);
+                // As `ssh`, it leaves when the command does. A Windows pipe
+                // stays open while either half of it does, and what the
+                // person said last may have reached a command that just ended.
+                tokio::select! {
+                    () = up => {}
+                    _ = tokio::io::copy(&mut output, &mut write) => {}
+                }
+                drop((read, write));
                 child.wait().await.unwrap();
             });
         }
@@ -182,7 +186,8 @@ async fn a_person_who_falls_silent_for_too_long_loses_the_tab() {
     let refused = r.server.agent.reload(&r.server.tab).await.unwrap_err();
     assert_eq!(refused.code(), Some(ErrorCode::UnderHumanControl));
     timeout(SOON, r.server.agent_has_its_tab()).await.unwrap();
-    assert!(click(&mut driver).await.is_err(), "still connected");
+    let last = timeout(SOON, click(&mut driver)).await;
+    assert!(last.expect("an answer").is_err(), "still connected");
 }
 
 #[test]
