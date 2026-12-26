@@ -1810,8 +1810,7 @@ impl Render for WatchWindow {
             Some(Pending::HandBack) => "Handing back…",
             Some(Pending::TakeControl) => "Taking control…",
             None if self.control.opening => "Opening the page…",
-            None if driving => "Human control",
-            None => "Agent control",
+            None => holder(driving),
         };
         let notice = self
             .notice()
@@ -1827,23 +1826,20 @@ impl Render for WatchWindow {
         let (gap, inset) = if compact { (4., 8.) } else { (12., 12.) };
         // The words of an ended watch have the room of the buttons it lacks.
         let status_icon = (width < theme::ui(ICON_BELOW) && live).then(|| {
-            div()
+            let (icon, text) = status_mark(driving, status);
+            let mark = div()
                 .id("status")
                 .debug_selector(|| "status".to_owned())
+                .flex_none()
                 .role(gpui::Role::Image)
-                .aria_label(status)
+                .aria_label(text.clone())
+                .tooltip(move |window, cx| ui::hint(text.clone(), window, cx))
+                .child(Icon::new(icon).size(theme::ui(18.)));
+            div()
                 .flex_1()
                 .flex()
                 .justify_end()
-                .tooltip(move |window, cx| ui::hint(status.into(), window, cx))
-                .child(
-                    Icon::new(if driving {
-                        IconName::User
-                    } else {
-                        IconName::Bot
-                    })
-                    .size(theme::ui(18.)),
-                )
+                .child(mark)
                 .into_any_element()
         });
         let toolbar_row = div()
@@ -1899,6 +1895,8 @@ impl Render for WatchWindow {
                 div()
                     .id("pick-clip-hint")
                     .flex_none()
+                    .role(gpui::Role::Group)
+                    .aria_description(text)
                     .tooltip(move |window, cx| ui::hint(text.into(), window, cx))
                     .child(
                         Button::new("pick-clip")
@@ -1954,10 +1952,13 @@ impl Render for WatchWindow {
                             .text_sm()
                             .line_height(theme::ui(18.))
                             .whitespace_normal()
-                            .child(message),
+                            .child(message.clone()),
                     )
                     .children((notice != Notice::State).then(|| {
-                        let close = Button::new("close-notice")
+                        // By its text: a press closes no notice that came
+                        // in place of the one it began on.
+                        let id = SharedString::from(format!("close-notice-{message}"));
+                        let close = Button::new(id)
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
@@ -2254,6 +2255,31 @@ impl Render for WatchWindow {
     }
 }
 
+/// Who has control of the tab.
+fn holder(driving: bool) -> &'static str {
+    if driving {
+        "Human control"
+    } else {
+        "Agent control"
+    }
+}
+
+/// The icon for who has control and what it says, with `status` when that
+/// tells of something else.
+fn status_mark(driving: bool, status: &str) -> (IconName, SharedString) {
+    let holder = holder(driving);
+    let icon = if driving {
+        IconName::User
+    } else {
+        IconName::Bot
+    };
+    if status == holder {
+        (icon, holder.into())
+    } else {
+        (icon, format!("{holder}. {status}").into())
+    }
+}
+
 /// The page, drawn where [`point_on_frame`] looks for it. In the flow the
 /// image's own aspect ratio would win over the height of the page area.
 fn page_picture(image: Arc<RenderImage>) -> Img {
@@ -2436,6 +2462,39 @@ mod tests {
         cx.update(|_, cx| theme::set_interface_size(100, cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("status").is_none(), "in words");
+    }
+
+    #[test]
+    fn the_icon_names_who_has_control_whatever_the_tab_does() {
+        let text = |driving, status| status_mark(driving, status).1;
+        assert_eq!(text(true, "Human control"), "Human control");
+        assert_eq!(text(false, "Agent control"), "Agent control");
+        let opening = text(true, "Opening the page…");
+        assert_eq!(opening, "Human control. Opening the page…");
+    }
+
+    #[gpui::test]
+    fn a_press_closes_only_the_notice_it_began_on(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        let error = |view: &mut WatchWindow, text: &str| {
+            view.control.error = Some(text.into());
+        };
+        view.update(cx, |view, cx| {
+            error(view, "The first.");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let at = cx.debug_bounds("close-notice").unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        view.update(cx, |view, cx| {
+            error(view, "The second.");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        view.update(cx, |view, _| assert!(!view.error_closed));
+        cx.simulate_click(at, Modifiers::none());
+        view.update(cx, |view, _| assert!(view.error_closed));
     }
 
     #[gpui::test]
