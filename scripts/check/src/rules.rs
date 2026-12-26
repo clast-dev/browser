@@ -267,11 +267,17 @@ const TEST: &str = "cargo test --locked";
 /// The same tests with cargo-nextest, which runs test binaries side by side
 /// (`.config/nextest.toml`). It cannot list doctests or the two binaries with
 /// `harness = false` that `cargo test` runs, so Cargo runs those.
-const NEXTEST: [&str; 3] = [
-    "cargo nextest run --locked --no-fail-fast",
-    "cargo test --locked --doc",
-    "cargo test --locked --test site_cookies --test context_fixtures",
-];
+const NEXTEST_RUN: &str = "cargo nextest run --locked --no-fail-fast";
+const EXTRA_TESTS: &str = "cargo test --locked --test site_cookies --test context_fixtures";
+const NEXTEST: [&str; 3] = [NEXTEST_RUN, "cargo test --locked --doc", EXTRA_TESTS];
+
+/// Window programs already use the desktop lock. Only the headless suites
+/// need admission, not doctests or the checker's own tests.
+pub fn browser_suite(command: &[String]) -> bool {
+    [TEST, NEXTEST_RUN, EXTRA_TESTS]
+        .iter()
+        .any(|suite| command.iter().eq(suite.split_whitespace()))
+}
 
 /// The test commands for `host`.
 fn tests(host: Host) -> Vec<Vec<String>> {

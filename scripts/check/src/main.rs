@@ -24,6 +24,11 @@ Options:
   --print       Print the checks and run nothing
   --help        Show this help
 
+When browser-gate is on PATH it admits browser suites with `run --`.
+Without nextest, the suite defaults to two test threads (RUST_TEST_THREADS).
+In linked Git worktrees checks default to CARGO_INCREMENTAL=0 to avoid a
+second compiler cache per checkout. Set CARGO_INCREMENTAL=1 to opt back in.
+
 Only a risky area's own files select window tests (the table in
 scripts/check/src/rules.rs); a shared file or an unknown path does not, and
 the daily run of all of them covers it. window runs them, all or the named
@@ -251,16 +256,46 @@ fn print(checks: &[Check]) {
     }
 }
 
-/// Runs one command in the repository. `Err` means it could not start.
-fn run(repo: &Path, command: &[String]) -> std::io::Result<bool> {
-    eprintln!("==> {}", shown(command));
-    let mut child = if command[0].ends_with(".sh") {
+fn browser_gate() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(format!("browser-gate{}", std::env::consts::EXE_SUFFIX)))
+        .find(|path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                path.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            path.is_file()
+        })
+}
+
+fn check_command(repo: &Path, command: &[String], gate: Option<&Path>) -> Command {
+    let suite = rules::browser_suite(command);
+    let mut child = if let Some(gate) = gate.filter(|_| suite) {
+        let mut child = Command::new(gate);
+        child.args(["run", "--"]).arg(&command[0]);
+        child
+    } else if command[0].ends_with(".sh") {
         Command::new(repo.join(&command[0]))
     } else {
         Command::new(&command[0])
     };
+    if suite && command[1] == "test" && std::env::var_os("RUST_TEST_THREADS").is_none() {
+        child.env("RUST_TEST_THREADS", "2");
+    }
     child.args(&command[1..]).current_dir(repo);
-    without_package_env(&mut child);
+    check_env(repo, &mut child);
+    child
+}
+
+/// Runs one command in the repository. `Err` means it could not start.
+fn run(repo: &Path, command: &[String]) -> std::io::Result<bool> {
+    eprintln!("==> {}", shown(command));
+    let gate = browser_gate();
+    let mut child = check_command(repo, command, gate.as_deref());
     // Nextest runs every test in its own process, so each would build the
     // daemon (`tests/support/build_daemon.rs`). Build it once, the way the
     // tests do, and hand every test the path Cargo reports.
@@ -275,12 +310,26 @@ fn run(repo: &Path, command: &[String]) -> std::io::Result<bool> {
             }
         };
     }
-    Ok(child.status()?.success())
+    let status = child.status()?;
+    if status.code() == Some(3) && gate.is_some() && rules::browser_suite(command) {
+        return Err(std::io::Error::other(
+            "browser-gate did not admit the suite",
+        ));
+    }
+    Ok(status.success())
 }
 
 /// `cargo run` describes this package in the environment; a build started
 /// from here would see it and rebuild what reads it (`ring` does).
-fn without_package_env(command: &mut Command) {
+fn check_env(repo: &Path, command: &mut Command) {
+    // Both the daemon build and the tests must agree on the build profile.
+    if std::env::var_os("CARGO_INCREMENTAL").is_none()
+        && repo.join(".git").is_file()
+        && git(repo, &["rev-parse", "--git-path", "commondir"])
+            .is_ok_and(|path| repo.join(path.trim_end()).is_file())
+    {
+        command.env("CARGO_INCREMENTAL", "0");
+    }
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy().into_owned();
         if name.starts_with("CARGO_PKG_") || name.starts_with("CARGO_MANIFEST_") {
@@ -302,7 +351,7 @@ fn build_daemon(repo: &Path) -> std::io::Result<PathBuf> {
         "clast-browserd",
         "--message-format=json-render-diagnostics",
     ]);
-    without_package_env(&mut cargo);
+    check_env(repo, &mut cargo);
     let out = cargo.stderr(std::process::Stdio::inherit()).output()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let path = stdout
@@ -526,6 +575,52 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_wraps_live_suites_without_changing_cargo_arguments() {
+        let gate = Path::new("/tools/browser-gate");
+        for args in [
+            "nextest run --locked --no-fail-fast",
+            "test --locked",
+            "test --locked --test site_cookies --test context_fixtures",
+        ] {
+            let words: Vec<_> = format!("cargo {args}")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            let gated = check_command(Path::new("."), &words, Some(gate));
+            assert_eq!(gated.get_program(), gate);
+            assert_eq!(
+                gated.get_args().collect::<Vec<_>>(),
+                ["run", "--"]
+                    .into_iter()
+                    .chain(words.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+            );
+            let plain = check_command(Path::new("."), &words, None);
+            assert_eq!(plain.get_program(), "cargo");
+            assert!(plain.get_args().eq(args.split_whitespace()));
+            let threads = plain.get_envs().find(|(k, _)| *k == "RUST_TEST_THREADS");
+            if words[1] == "test" && std::env::var_os("RUST_TEST_THREADS").is_none() {
+                assert_eq!(threads.unwrap().1.unwrap(), "2");
+            } else {
+                assert!(threads.is_none());
+            }
+        }
+        for args in [
+            "cargo test --locked --doc",
+            "cargo test --locked --no-fail-fast --test page_view",
+            "cargo test --manifest-path scripts/check/Cargo.toml --locked",
+            "cargo clippy --locked",
+            "cargo fmt --all --check",
+        ] {
+            let words: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(
+                check_command(Path::new("."), &words, Some(gate)).get_program(),
+                "cargo"
+            );
+        }
+    }
 
     fn root() -> PathBuf {
         repo(Path::new(".")).unwrap()
