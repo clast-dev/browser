@@ -1828,7 +1828,8 @@ impl Render for WatchWindow {
         let status_icon = (width < theme::ui(ICON_BELOW) && live).then(|| {
             let (icon, text) = status_mark(driving, status);
             let mark = div()
-                .id("status")
+                // By its text: an open tooltip goes when that changes.
+                .id(SharedString::from(format!("status-{text}")))
                 .debug_selector(|| "status".to_owned())
                 .flex_none()
                 .role(gpui::Role::Image)
@@ -1885,28 +1886,20 @@ impl Render for WatchWindow {
                     .child(label)
             }))
             .children((self.records && !ended).then(|| {
-                let text = if driving {
-                    "Hand back control before picking"
-                } else {
-                    "Pick an element to record privately for up to 60 seconds"
-                };
-                // The button's own tooltip is one line, wider than the
-                // smallest window.
-                div()
-                    .id("pick-clip-hint")
-                    .flex_none()
-                    .role(gpui::Role::Group)
-                    .aria_description(text)
-                    .tooltip(move |window, cx| ui::hint(text.into(), window, cx))
-                    .child(
-                        Button::new("pick-clip")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Video)
-                            .accessibility_label("Pick element to record")
-                            .disabled(!self.can_record(cx))
-                            .on_click(cx.listener(|view, _, _, cx| view.record(cx))),
-                    )
+                Button::new("pick-clip")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Video)
+                    .accessibility_label("Pick element to record")
+                    // The button wraps no tooltip, and the smallest window
+                    // has no room for this one in a line.
+                    .tooltip(if driving {
+                        "Hand back control before picking"
+                    } else {
+                        "Pick an element to record\nprivately for up to 60 seconds"
+                    })
+                    .disabled(!self.can_record(cx))
+                    .on_click(cx.listener(|view, _, _, cx| view.record(cx)))
             }))
             .child(status_icon.unwrap_or_else(|| {
                 div()
@@ -1955,9 +1948,10 @@ impl Render for WatchWindow {
                             .child(message.clone()),
                     )
                     .children((notice != Notice::State).then(|| {
-                        // By its text: a press closes no notice that came
-                        // in place of the one it began on.
-                        let id = SharedString::from(format!("close-notice-{message}"));
+                        // A press closes no notice that came in place of the
+                        // one it began on.
+                        let asked = self.control.transition;
+                        let id = SharedString::from(format!("close-notice-{asked}-{message}"));
                         let close = Button::new(id)
                             .ghost()
                             .xsmall()
@@ -2476,25 +2470,27 @@ mod tests {
     #[gpui::test]
     fn a_press_closes_only_the_notice_it_began_on(cx: &mut TestAppContext) {
         let (view, cx) = watching(cx);
-        let error = |view: &mut WatchWindow, text: &str| {
-            view.control.error = Some(text.into());
+        let fail = |cx: &mut VisualTestContext, text: &str, transition| {
+            view.update(cx, |view, cx| {
+                view.control.error = Some(text.into());
+                view.control.transition = transition;
+                cx.notify();
+            });
+            cx.run_until_parked();
         };
-        view.update(cx, |view, cx| {
-            error(view, "The first.");
-            cx.notify();
-        });
-        cx.run_until_parked();
-        let at = cx.debug_bounds("close-notice").unwrap().center();
-        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-        view.update(cx, |view, cx| {
-            error(view, "The second.");
-            cx.notify();
-        });
-        cx.run_until_parked();
-        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
-        view.update(cx, |view, _| assert!(!view.error_closed));
-        cx.simulate_click(at, Modifiers::none());
-        view.update(cx, |view, _| assert!(view.error_closed));
+        // Another error, and the same one for something asked since.
+        for (text, transition) in [("The second.", 0), ("The first.", 1)] {
+            fail(cx, "The first.", 0);
+            let at = cx.debug_bounds("close-notice").unwrap().center();
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            fail(cx, text, transition);
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            view.update(cx, |view, _| assert!(!view.error_closed, "{text}"));
+            cx.simulate_click(at, Modifiers::none());
+            view.update(cx, |view, _| {
+                assert!(std::mem::take(&mut view.error_closed), "{text}");
+            });
+        }
     }
 
     #[gpui::test]
