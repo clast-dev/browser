@@ -18,13 +18,10 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use super::{scrollbar, theme};
-use crate::sessions::{self, Change, Ended, Groups, Row, UNDO_FOR, clean, cut, unix_ms};
+use crate::sessions::{self, Change, Ended, Groups, Row, UNDO_FOR, unix_ms};
 
 /// The most the open section takes from a sidebar.
 pub(crate) const SECTION_HEIGHT: f32 = 220.;
-
-/// Longer texts an agent wrote end in an ellipsis.
-const MAX_TEXT: usize = 200;
 
 /// What the person asked the view's window for.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,9 +68,9 @@ pub(crate) struct SessionsView {
     /// Sessions whose revive the service has not answered: one at a time,
     /// so an earlier one's failure never ends a later pick.
     reviving: Vec<String>,
-    /// The end the service was last asked to take back, and until when Undo
-    /// can: offered again when it refuses.
-    undoing: Option<(String, u64)>,
+    /// The ends the service is asked to take back, and until when Undo can:
+    /// offered again when it refuses.
+    undoing: Vec<(String, u64)>,
     /// The session the keys chose on a page.
     pub selected: Option<String>,
     scroll: ScrollHandle,
@@ -104,7 +101,7 @@ impl SessionsView {
             stats: None,
             deleting: None,
             reviving: Vec::new(),
-            undoing: None,
+            undoing: Vec::new(),
             selected: None,
             scroll: ScrollHandle::new(),
             open: false,
@@ -143,11 +140,15 @@ impl SessionsView {
         cx.notify();
     }
 
-    /// Forgets what belongs to the connection that ended.
+    /// Forgets what belongs to the connection that ended: a restarted service
+    /// gives the ids to other sessions.
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.list = None;
         self.stats = None;
+        self.ended = Ended::default();
+        self.deleting = None;
         self.reviving.clear();
+        self.undoing.clear();
         cx.notify();
     }
 
@@ -227,11 +228,17 @@ impl SessionsView {
         self.ended.expire(unix_ms(), listed);
     }
 
+    /// Takes the last end back. A page also takes back one it did not ask
+    /// for itself, as before the person left it and came back.
     #[must_use]
     pub fn undo(&mut self, cx: &mut Context<Self>) -> Option<Change> {
-        let id = self.ended.latest(unix_ms())?.to_owned();
+        let Some(id) = self.ended.latest(unix_ms()).map(str::to_owned) else {
+            let groups = (self.layout == Layout::Page).then(|| self.groups(cx))?;
+            let ending = groups.active.iter().rfind(|row| row.ending)?;
+            return Some(Change::CancelEnd(ending.id.clone()));
+        };
         let until = self.ended.undo(&id, unix_ms())?;
-        self.undoing = Some((id.clone(), until));
+        self.undoing.push((id.clone(), until));
         cx.notify();
         Some(Change::CancelEnd(id))
     }
@@ -248,8 +255,10 @@ impl SessionsView {
 
     /// The service did what `change` asks.
     pub fn done(&mut self, change: &Change) {
-        if let Change::Revive(id) = change {
-            self.reviving.retain(|reviving| reviving != id);
+        match change {
+            Change::Revive(id) => self.reviving.retain(|reviving| reviving != id),
+            Change::CancelEnd(id) => self.undoing.retain(|(undone, _)| undone != id),
+            Change::End(_) | Change::DeleteSpace(_) => {}
         }
     }
 
@@ -257,13 +266,18 @@ impl SessionsView {
     /// it still is.
     pub fn failed(&mut self, change: &Change, cx: &mut Context<Self>) {
         match change {
-            // The service still has it: its row comes back.
+            // The service still has it: its row comes back, and an Undo on its
+            // way has nothing to take back.
             Change::End(id) | Change::DeleteSpace(id) => {
                 self.ended.undo(id, unix_ms());
+                self.undoing.retain(|(undone, _)| undone != id);
             }
             // It still ends: Undo is offered again for the time left.
             Change::CancelEnd(id) => {
-                if let Some((id, until)) = self.undoing.take_if(|(undone, _)| undone == id) {
+                let at = self.undoing.iter().position(|(undone, _)| undone == id);
+                if let Some((id, until)) = at.map(|at| self.undoing.remove(at))
+                    && unix_ms() < until
+                {
                     self.ended.restore(id, until);
                 }
             }
@@ -316,8 +330,8 @@ impl SessionsView {
 
     /// Ends the chosen session, as its button does.
     pub fn end_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_row(cx).map(|row| row.id) {
-            let change = self.end(&id, cx);
+        if let Some(row) = self.selected_row(cx).filter(|row| !row.ending) {
+            let change = self.end(&row.id, cx);
             self.ask(change, cx);
         }
     }
@@ -619,7 +633,7 @@ impl SessionsView {
                             .truncate()
                             .text_size(theme::ui(theme::TEXT_SM))
                             .text_color(theme::FG)
-                            .child(cut(&clean(&row.label), MAX_TEXT)),
+                            .child(row.label.clone()),
                     ),
             )
             .child(
@@ -640,7 +654,7 @@ impl SessionsView {
                     div()
                         .text_size(theme::ui(theme::TEXT_XS))
                         .text_color(theme::WARNING)
-                        .child(cut(needs, MAX_TEXT))
+                        .child(needs.clone())
                 }))
             });
         // By session and tab, not place: a press whose row moves or gets
@@ -717,7 +731,21 @@ impl SessionsView {
                         })),
                 )
             })
-            .child(
+            .child(if page && row.ending {
+                // Ended before the person came back here, or elsewhere.
+                self.hinted(
+                    format!("undo-{}-hint", row.id),
+                    "Keep the session (Ctrl+Z)",
+                    Button::new(SharedString::from(format!("undo-{}", row.id)))
+                        .ghost()
+                        .xsmall()
+                        .label("Undo")
+                        .disabled(!self.acts)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.ask(Some(Change::CancelEnd(end_id.clone())), cx);
+                        })),
+                )
+            } else {
                 self.hinted(
                     format!("end-{}-hint", row.id),
                     end_tooltip,
@@ -731,8 +759,8 @@ impl SessionsView {
                             let change = view.end(&end_id, cx);
                             view.ask(change, cx);
                         })),
-                ),
-            )
+                )
+            })
     }
 }
 
@@ -1066,6 +1094,62 @@ mod tests {
         window.run_until_parked();
         assert_eq!(listed(&view, window), []);
         assert!(window.debug_bounds("undo-end").is_some());
+    }
+
+    #[gpui::test]
+    fn a_refused_end_leaves_nothing_to_undo(cx: &mut TestAppContext) {
+        let list = vec![
+            session("w1", "active", &["t1"], &[]),
+            session("w2", "active", &["t1"], &[]),
+        ];
+        let (view, _, window) = open(Layout::Page, list, cx);
+        let shown = |window: &VisualTestContext| -> Vec<_> {
+            let listed = listed(&view, window).into_iter();
+            listed.map(|(id, _)| id).collect()
+        };
+        let (end, undo) = (Change::End("w1".into()), Change::CancelEnd("w1".into()));
+        view.update(window, |view, cx| {
+            assert_eq!(view.end("w1", cx), Some(end.clone()));
+            assert_eq!(view.undo(cx), Some(undo.clone()));
+            view.failed(&end, cx);
+            view.failed(&undo, cx);
+        });
+        assert_eq!(shown(window), ["w1", "w2"], "it never ended");
+        // Two at once: each refusal is about its own session.
+        view.update(window, |view, cx| {
+            for id in ["w1", "w2"] {
+                view.end(id, cx).unwrap();
+            }
+            assert_eq!(view.undo(cx), Some(Change::CancelEnd("w2".into())));
+            assert_eq!(view.undo(cx), Some(undo.clone()));
+            view.failed(&Change::CancelEnd("w2".into()), cx);
+            view.done(&undo);
+        });
+        assert_eq!(shown(window), ["w1"]);
+        view.update(window, |view, cx| view.disconnect(cx));
+        assert!(window.read(|cx| view.read(cx).ended.hidden().is_empty()));
+    }
+
+    /// The person ended it, opened Usage and came back.
+    #[gpui::test]
+    fn a_page_offers_undo_for_a_session_that_is_ending(cx: &mut TestAppContext) {
+        let list = vec![
+            session("w1", "ending", &["t1"], &[]),
+            session("w2", "active", &["t1"], &[]),
+        ];
+        let undo = [SessionsEvent::Ask(Change::CancelEnd("w1".into()))];
+        let (view, events, window) = open(Layout::Page, list.clone(), cx);
+        click(window, "undo-w1-hint");
+        assert_eq!(events.take(), undo);
+        view.update(window, |view, cx| {
+            view.undo_last(cx);
+            view.selected = Some("w1".into());
+            view.end_selected(cx);
+        });
+        assert_eq!(events.take(), undo, "Ctrl+Z too, and it cannot end twice");
+        let (view, _, window) = open(Layout::Section, list, cx);
+        assert!(window.debug_bounds("undo-w1-hint").is_none());
+        view.update(window, |view, cx| assert_eq!(view.undo(cx), None));
     }
 
     #[gpui::test]

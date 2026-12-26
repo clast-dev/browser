@@ -6,7 +6,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Endpoint, Error, SessionInfo, Stats, Tab};
+use clast_browser_sdk::{Client, Endpoint, Error, SessionInfo, Stats, Tab};
 use gpui::{
     Context, Entity, FocusHandle, KeyDownEvent, Modifiers, SharedString, Subscription, SvgRenderer,
     Task, Window, div, prelude::*,
@@ -15,7 +15,7 @@ use gpui_component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::history::HistoryWindow;
@@ -30,6 +30,7 @@ use crate::watched_input::connection_message;
 
 const NOT_RUNNING: &str = "The browser service is not running. It starts when an agent needs it.";
 pub(super) const NO_ANSWER: &str = "The browser service does not answer.";
+const RECONNECTED: &str = "The connection to the browser service was lost. Try again.";
 
 /// How long the service may take for its stats or one change.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
@@ -52,18 +53,58 @@ pub(super) fn failure(error: &Error, state_dir: Option<&Path>) -> String {
 /// The sessions, or for the person why there is no list.
 type Listing = Result<Vec<SessionInfo>, String>;
 
-/// Reads the sessions while the start screen is open. It starts no service;
-/// one from `install-service` starts on the connection. `None` until the
-/// first answer.
-async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing>>) {
-    let mut client = None;
+/// Numbers the connections to the service. A session's id means the same
+/// session only on the connection that listed it: a restarted service gives
+/// the ids to others.
+type Connection = u64;
+
+enum Update {
+    /// The sessions, from this connection.
+    Listed(Connection, Listing),
+    /// What the sessions cost, and when that was read; `None` when the
+    /// service did not say.
+    Stats(Option<(Stats, Instant)>),
+    /// The service's answer to a change, with why it refused.
+    Changed(Change, Option<String>),
+}
+
+/// Reads the sessions while the start screen is open, and asks the service
+/// for the person's changes in their order. It starts no service; one from
+/// `install-service` starts on the connection. A change asked for before the
+/// screen went still reaches the service.
+async fn serve_sessions(
+    endpoint: Endpoint,
+    mut asked: mpsc::UnboundedReceiver<(Connection, Change)>,
+    updates: mpsc::UnboundedSender<Update>,
+) {
+    let mut client: Option<Client> = None;
+    let mut connection = 0;
     let mut wait = Duration::ZERO;
     let mut slow = false;
+    let mut last = None;
     loop {
         tokio::select! {
-            () = updates.closed() => return,
+            biased;
+            ask = asked.recv() => {
+                let Some((from, change)) = ask else { return };
+                let error = match client.as_mut().filter(|_| from == connection) {
+                    None => Some(RECONNECTED.into()),
+                    Some(open) => match timeout(ANSWER_WITHIN, change.run(open)).await {
+                        Ok(done) => done.err(),
+                        Err(_) => {
+                            // Its answer may still come, on this connection.
+                            client = None;
+                            Some(NO_ANSWER.into())
+                        }
+                    },
+                };
+                updates.send(Update::Changed(change, error)).ok();
+                wait = Duration::ZERO;
+                continue;
+            }
             () = tokio::time::sleep(wait) => {}
         }
+        connection += Connection::from(client.is_none());
         let listed = timeout(Duration::from_secs(3), async {
             connect_driver(&mut client, &endpoint)
                 .await?
@@ -89,21 +130,17 @@ async fn poll_sessions(endpoint: Endpoint, updates: watch::Sender<Option<Listing
             }
         };
         slow = false;
-        updates.send_if_modified(|current| {
-            let changed = current.as_ref() != Some(&listing);
-            if changed {
-                *current = Some(listing);
-            }
-            changed
-        });
+        let listed = Some((connection, listing));
+        // While there is no list, the number says nothing.
+        let same = match (&last, &listed) {
+            (Some((_, Err(before))), Some((_, Err(now)))) => before == now,
+            (last, listed) => last == listed,
+        };
+        if !same && let Some((connection, listing)) = listed.clone() {
+            updates.send(Update::Listed(connection, listing)).ok();
+            last = listed;
+        }
     }
-}
-
-enum Update {
-    /// What the sessions cost, and when that was read.
-    Stats(Stats, Instant),
-    /// The service's answer to a change, with why it refused.
-    Changed(Change, Option<String>),
 }
 
 /// Reads what the sessions cost while the start screen is open.
@@ -116,26 +153,9 @@ async fn poll_stats(endpoint: Endpoint, updates: mpsc::UnboundedSender<Update>) 
             () = updates.closed() => return,
             read = timeout(ANSWER_WITHIN, sample_stats(&endpoint, None)) => read,
         };
-        if let Ok(Ok((stats, reading))) = read {
-            updates.send(Update::Stats(stats, reading.at)).ok();
-        }
-    }
-}
-
-/// Asks the service for the person's changes, one after the other, so an
-/// Undo never overtakes its End. A change asked for before the screen went
-/// still reaches the service.
-async fn change_sessions(
-    endpoint: Endpoint,
-    mut asked: mpsc::UnboundedReceiver<Change>,
-    updates: mpsc::UnboundedSender<Update>,
-) {
-    while let Some(change) = asked.recv().await {
-        let error = match timeout(ANSWER_WITHIN, change.run(&endpoint)).await {
-            Ok(done) => done.err(),
-            Err(_) => Some(NO_ANSWER.into()),
-        };
-        updates.send(Update::Changed(change, error)).ok();
+        let stats = read.ok().and_then(Result::ok);
+        let stats = stats.map(|(stats, reading)| (stats, reading.at));
+        updates.send(Update::Stats(stats)).ok();
     }
 }
 
@@ -145,13 +165,15 @@ pub(super) struct HomeWindow {
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
     view: Entity<SessionsView>,
-    asks: mpsc::UnboundedSender<Change>,
+    asks: mpsc::UnboundedSender<(Connection, Change)>,
+    /// The connection the shown sessions come from.
+    connection: Connection,
     /// What to say in place of the sessions.
     message: Option<SharedString>,
     /// Why the last change did not happen.
     refused: Option<SharedString>,
     _events: Subscription,
-    _listeners: [Task<()>; 2],
+    _listener: Task<()>,
 }
 
 impl HomeWindow {
@@ -179,27 +201,15 @@ impl HomeWindow {
             SessionsEvent::Watch { session, tab, .. } => home.watch(session, tab, window, cx),
             SessionsEvent::Ask(change) => {
                 home.refused = None;
-                home.asks.send(change.clone()).ok();
+                home.asks.send((home.connection, change.clone())).ok();
                 cx.notify();
-            }
-        });
-        let (listed, mut listings) = watch::channel(None);
-        tasks.spawn(poll_sessions(endpoint.clone(), listed));
-        let lists = cx.spawn(async move |this, cx| {
-            while listings.changed().await.is_ok() {
-                let listing = listings.borrow_and_update().clone();
-                if let Some(listing) = listing
-                    && this.update(cx, |home, cx| home.list(listing, cx)).is_err()
-                {
-                    break;
-                }
             }
         });
         let (updates, mut updated) = mpsc::unbounded_channel();
         let (asks, asked) = mpsc::unbounded_channel();
         tasks.spawn(poll_stats(endpoint.clone(), updates.clone()));
-        tasks.spawn(change_sessions(endpoint.clone(), asked, updates));
-        let answers = cx.spawn(async move |this, cx| {
+        tasks.spawn(serve_sessions(endpoint.clone(), asked, updates));
+        let listener = cx.spawn(async move |this, cx| {
             while let Some(update) = updated.recv().await {
                 if this.update(cx, |home, cx| home.take(update, cx)).is_err() {
                     break;
@@ -213,30 +223,34 @@ impl HomeWindow {
             svg,
             view,
             asks,
+            connection: 0,
             message: Some("Connecting…".into()),
             refused: None,
             _events: events,
-            _listeners: [lists, answers],
+            _listener: listener,
         }
-    }
-
-    fn list(&mut self, listing: Listing, cx: &mut Context<Self>) {
-        let (sessions, message) = match listing {
-            Ok(sessions) => (Some(sessions), None),
-            Err(message) => (None, Some(message.into())),
-        };
-        self.message = message;
-        self.view.update(cx, |view, cx| {
-            view.acts = sessions.is_some();
-            view.set_list(sessions, cx);
-        });
-        cx.notify();
     }
 
     fn take(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
-            Update::Stats(stats, at) => self.view.update(cx, |view, cx| {
-                view.show_stats(Some((Rc::new(stats), at)), cx);
+            Update::Listed(connection, listing) => {
+                let (sessions, message) = match listing {
+                    Ok(sessions) => (Some(sessions), None),
+                    Err(message) => (None, Some(message.into())),
+                };
+                self.message = message;
+                let again = std::mem::replace(&mut self.connection, connection) != connection;
+                self.view.update(cx, |view, cx| {
+                    if again {
+                        view.disconnect(cx);
+                    }
+                    view.acts = sessions.is_some();
+                    view.set_list(sessions, cx);
+                });
+                cx.notify();
+            }
+            Update::Stats(stats) => self.view.update(cx, |view, cx| {
+                view.show_stats(stats.map(|(stats, at)| (Rc::new(stats), at)), cx);
             }),
             Update::Changed(change, None) => self.view.update(cx, |view, _| view.done(&change)),
             Update::Changed(change, Some(error)) => {
@@ -409,7 +423,7 @@ mod tests {
         let (asks, mut asked) = mpsc::unbounded_channel();
         home.update(cx, |home, cx| {
             home.asks = asks;
-            home.list(Ok(sessions), cx);
+            home.take(Update::Listed(3, Ok(sessions.clone())), cx);
         });
         let press = |cx: &mut VisualTestContext, keys: &str| {
             cx.simulate_event(KeyDownEvent {
@@ -423,9 +437,10 @@ mod tests {
         assert!(asked.try_recv().is_err(), "no session is chosen yet");
         press(cx, "down");
         press(cx, "delete");
-        assert_eq!(asked.try_recv().unwrap(), Change::End("w1".into()));
+        assert_eq!(asked.try_recv().unwrap(), (3, Change::End("w1".into())));
         press(cx, "ctrl-z");
-        assert_eq!(asked.try_recv().unwrap(), Change::CancelEnd("w1".into()));
+        let undo = (3, Change::CancelEnd("w1".into()));
+        assert_eq!(asked.try_recv().unwrap(), undo);
 
         let refused = Update::Changed(Change::CancelEnd("w1".into()), Some("busy".into()));
         home.update(cx, |home, cx| {
@@ -433,8 +448,21 @@ mod tests {
             assert_eq!(home.refused.as_deref(), Some("busy"));
         });
         press(cx, "ctrl-z");
-        assert_eq!(asked.try_recv().unwrap(), Change::CancelEnd("w1".into()));
+        assert_eq!(asked.try_recv().unwrap(), undo);
         home.update(cx, |home, _| assert!(home.refused.is_none()));
+
+        // The service restarted: what was hidden is another session now.
+        press(cx, "delete");
+        assert_eq!(asked.try_recv().unwrap(), (3, Change::End("w1".into())));
+        home.update(cx, |home, cx| {
+            home.take(Update::Listed(4, Ok(sessions)), cx);
+        });
+        press(cx, "ctrl-z");
+        assert!(asked.try_recv().is_err(), "nothing of it ends");
+        press(cx, "delete");
+        assert_eq!(asked.try_recv().unwrap(), (4, Change::End("w1".into())));
+        press(cx, "ctrl-z");
+        asked.try_recv().unwrap();
 
         press(cx, "enter");
         cx.update(|window, cx| {

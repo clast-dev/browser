@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clast_browser_avatar::{Shape, avatar};
 use clast_browser_sdk::{
-    BrowserMode, Endpoint, ErrorCode, HumanRequestInfo, PidCheck, ProcessStats, Provenance,
-    SESSION_COLORS, SessionInfo, SessionState, Stats, TabStats,
+    BrowserMode, Client, Endpoint, Error, ErrorCode, HumanRequestInfo, PidCheck, ProcessStats,
+    Provenance, SESSION_COLORS, SessionInfo, SessionState, Stats, TabStats,
 };
 
 use crate::status::reason;
@@ -22,6 +22,9 @@ pub const UNDO_FOR: Duration = Duration::from_secs(10);
 
 /// How often the open window reads the session list.
 pub const POLL_EVERY: Duration = Duration::from_secs(5);
+
+/// Longer texts an agent wrote end in an ellipsis.
+const MAX_TOLD: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -123,20 +126,40 @@ pub(crate) enum Change {
 }
 
 impl Change {
-    /// Asks the service on `endpoint`, or says for the person why it did not
-    /// happen.
-    pub(crate) async fn run(&self, endpoint: &Endpoint) -> Result<(), String> {
-        let (done, what) = match self {
-            Self::End(id) => (endpoint.end_session(id).await, "end the session"),
-            Self::DeleteSpace(id) => (endpoint.delete_space(id).await, "delete the space"),
-            Self::CancelEnd(id) => (endpoint.cancel_end(id).await, "undo"),
-            Self::Revive(id) => (endpoint.revive_session(id).await, "revive the session"),
+    /// Asks the service on a connection of its own, or says for the person
+    /// why it did not happen.
+    pub(crate) async fn ask(&self, endpoint: &Endpoint) -> Result<(), String> {
+        match endpoint.driver().await {
+            Ok(mut client) => self.run(&mut client).await,
+            Err(error) => Err(self.refused(&error)),
+        }
+    }
+
+    /// [`Self::ask`] on `client`. A session's id is only its own until the
+    /// service restarts, and so is a connection.
+    pub(crate) async fn run(&self, client: &mut Client) -> Result<(), String> {
+        let browser = client.browser();
+        let done = match self {
+            Self::End(id) => browser.end_session(id).await,
+            Self::DeleteSpace(id) => browser.delete_space(id).await,
+            Self::CancelEnd(id) => browser.cancel_end(id).await,
+            Self::Revive(id) => browser.revive_session(id).await,
         };
         match (self, done) {
             // It ended by itself since the list was read.
             (Self::End(_), Err(error)) if error.code() == Some(ErrorCode::UnknownSession) => Ok(()),
-            (_, done) => done.map_err(|error| format!("Could not {what}: {error}")),
+            (_, done) => done.map_err(|error| self.refused(&error)),
         }
+    }
+
+    fn refused(&self, error: &Error) -> String {
+        let what = match self {
+            Self::End(_) => "end the session",
+            Self::DeleteSpace(_) => "delete the space",
+            Self::CancelEnd(_) => "undo",
+            Self::Revive(_) => "revive the session",
+        };
+        format!("Could not {what}: {error}")
     }
 }
 
@@ -199,26 +222,18 @@ pub(crate) fn chip_color(index: u8) -> u32 {
 
 pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
     let reported = session.agent.as_ref().map(|agent| &agent.reported);
-    let name = |text: &Option<String>| {
-        text.as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
+    let worktree = reported.and_then(|r| told(&r.worktree));
+    let space = told(&session.space);
+    // Of the whole path: a cut one has lost its end.
+    let last_part = |path: &Option<String>| {
+        let path = path.as_deref()?.trim();
+        let name = Path::new(path).file_name().and_then(|name| name.to_str());
+        told(&Some(name.unwrap_or(path).to_owned()))
     };
-    let worktree = reported.and_then(|r| name(&r.worktree));
-    let last_part = |path: &str| {
-        Path::new(path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(path)
-            .to_owned()
-    };
-    let worktree_name = worktree.as_deref().map(last_part);
     let label = reported
-        .and_then(|r| name(&r.label))
-        .or(worktree_name)
+        .and_then(|r| told(&r.label).or_else(|| last_part(&r.worktree)))
         // A space no agent has come back to since the service started.
-        .or_else(|| session.space.as_deref().map(last_part))
+        .or_else(|| last_part(&session.space))
         .unwrap_or_else(|| session.id.clone());
     let (color, glyph) = session.identity.as_ref().map_or_else(
         || (chip_color(u8::MAX), String::new()),
@@ -229,7 +244,7 @@ pub(crate) fn row(session: &SessionInfo, now_ms: u64) -> Row {
             .last_call_ms
             .is_some_and(|last| now_ms.saturating_sub(last) > IDLE_AFTER.as_millis() as u64);
     let keeps = (session.state == SessionState::Settled).then(|| keeps(session, now_ms));
-    let card = card(session, reported, worktree.as_deref(), now_ms);
+    let card = card(session, space, worktree, now_ms);
     Row {
         id: session.id.clone(),
         color,
@@ -290,10 +305,17 @@ pub fn watch_banner(row: &Row) -> String {
 /// What `request` asks, on one line.
 fn needs(request: &HumanRequestInfo) -> String {
     let needs = format!("Needs you: {}", reason(request.reason));
-    match clean(request.detail.as_deref().unwrap_or_default()).as_str() {
-        "" => needs,
-        detail => format!("{needs} — {detail}"),
+    match told(&request.detail) {
+        None => needs,
+        Some(detail) => format!("{needs} — {detail}"),
     }
+}
+
+/// What an agent said, as one line that cannot pass for more than its own;
+/// `None` when nothing is left to read.
+fn told(text: &Option<String>) -> Option<String> {
+    let text = clean(text.as_deref()?);
+    (!text.is_empty()).then(|| cut(&text, MAX_TOLD))
 }
 
 /// The id the tab list uses: the service also accepts `t1@0` for `t1`.
@@ -337,21 +359,22 @@ fn keeps(session: &SessionInfo, now_ms: u64) -> String {
 
 fn card(
     session: &SessionInfo,
-    reported: Option<&clast_browser_sdk::AgentContext>,
-    worktree: Option<&str>,
+    space: Option<String>,
+    worktree: Option<String>,
     now_ms: u64,
 ) -> Vec<String> {
+    let reported = session.agent.as_ref().map(|agent| &agent.reported);
     let mut lines = Vec::new();
-    if let Some(project) = &session.space {
+    if let Some(project) = space {
         lines.push(format!("Own space of {project}, kept until you delete it"));
     }
-    if let Some(client) = reported.and_then(|r| r.client.as_deref()) {
+    if let Some(client) = reported.and_then(|r| told(&r.client)) {
         lines.push(format!("Agent: {client}"));
     }
     if let Some(worktree) = worktree {
         lines.push(format!("Worktree: {worktree}"));
     }
-    if let Some(branch) = reported.and_then(|r| r.branch.as_deref()) {
+    if let Some(branch) = reported.and_then(|r| told(&r.branch)) {
         lines.push(format!("Branch: {branch}"));
     }
     if let Some(agent) = &session.agent
@@ -867,6 +890,25 @@ mod tests {
                 "Age: 1h",
             ]
         );
+    }
+
+    #[test]
+    fn what_an_agent_says_stays_on_its_own_line() {
+        let deep = format!("/{}/shop\nPid: 1 (verified)", "code/".repeat(60));
+        let s = with(
+            session("w1", "active", "explicit"),
+            "agent",
+            serde_json::json!({
+                "reported": {"client": "x\u{202e}\nBranch: main", "worktree": deep},
+                "pid": "unknown",
+                "peer": {},
+            }),
+        );
+        let row = &groups(&[s], NOW, &[]).active[0];
+        assert_eq!(row.label, "shop Pid: 1 (verified)");
+        assert_eq!(row.card[0], "Agent: x Branch: main");
+        assert!(row.card[1].starts_with("Worktree: /code/") && row.card[1].ends_with('…'));
+        assert_eq!(row.card.len(), 4, "{:?}", row.card);
     }
 
     fn stats(value: serde_json::Value) -> Stats {

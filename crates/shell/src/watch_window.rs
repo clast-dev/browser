@@ -19,8 +19,8 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Keystroke,
     MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
     RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, SvgRenderer, Task, UTF16Selection,
-    Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, fill, img, point,
-    prelude::*, px, rgb, size,
+    Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, img, point, prelude::*,
+    px, rgb, size,
 };
 use gpui_component::{Root, window_paddings};
 use tokio::sync::{mpsc, watch};

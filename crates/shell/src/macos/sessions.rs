@@ -33,7 +33,7 @@ impl SessionCommand {
             Self::Change(change @ Change::Revive(_)) => {
                 let (endpoint, updates) = (endpoint.clone(), updates.clone());
                 tokio::spawn(async move {
-                    let error = change.run(&endpoint).await.err();
+                    let error = change.ask(&endpoint).await.err();
                     let _ = updates.send(Update::SessionChange(change, error)).await;
                     let sessions = endpoint.list_sessions().await.ok();
                     let _ = updates.send(Update::Sessions(sessions)).await;
@@ -41,7 +41,7 @@ impl SessionCommand {
                 return true;
             }
             Self::Change(change) => {
-                if let Err(error) = change.run(endpoint).await {
+                if let Err(error) = change.ask(endpoint).await {
                     let refused = Update::SessionChange(change, Some(error));
                     let _ = updates.send(refused).await;
                 }
