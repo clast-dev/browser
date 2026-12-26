@@ -7,8 +7,9 @@ use clast_browser_sdk::{
 };
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
-use super::{Load, PageHost, Tabs};
+use super::{Abilities, Load, PageHost, Surface, TabCommand, Tabs};
 use crate::watched_input::SERVICE_STOPPED;
+use crate::{ActionError, navigation_url};
 
 type LoadResult = std::result::Result<(), String>;
 type LoadCompletion = std::result::Result<(Id, LoadResult), JoinError>;
@@ -33,6 +34,7 @@ pub struct TabSession {
     endpoint: Endpoint,
     token: String,
     tabs: Tabs,
+    abilities: Abilities,
     loads: JoinSet<LoadResult>,
     running: HashMap<String, AbortHandle>,
     host: Option<Arc<dyn PageHost>>,
@@ -55,12 +57,19 @@ impl TabSession {
             result => result?,
         };
         tabs.replace(listing.clone());
+        let abilities = match requests.workspace_capabilities().await {
+            Ok(capabilities) => Abilities::from(&capabilities),
+            // It does not say, so each request finds out.
+            Err(Error::Service(_)) => Abilities::ALL,
+            Err(error) => return Err(error),
+        };
         let session = Self {
             requests,
             events,
             endpoint: endpoint.clone(),
             token,
             tabs,
+            abilities,
             loads: JoinSet::new(),
             running: HashMap::new(),
             host: None,
@@ -75,6 +84,41 @@ impl TabSession {
 
     pub fn tabs(&self) -> &Tabs {
         &self.tabs
+    }
+
+    /// What the workspace's browser can do.
+    pub fn abilities(&self) -> Abilities {
+        self.abilities
+    }
+
+    /// How the window shows these tabs.
+    pub fn surface(&self) -> Surface {
+        match self.host {
+            Some(_) => Surface::Native,
+            None => Surface::Streamed,
+        }
+    }
+
+    /// Carries out what the person asked for, if the browser can.
+    pub async fn control(&mut self, command: TabCommand) -> std::result::Result<(), ActionError> {
+        if let Some(missing) = command.missing(|need| self.abilities.supports(need)) {
+            return Err(ActionError::Unsupported(missing));
+        }
+        match command {
+            TabCommand::Open(address) => {
+                let address = address.as_deref().map(navigation_url).transpose()?;
+                self.open(address).await?;
+            }
+            TabCommand::Select(tab) => self.select(tab).await?,
+            TabCommand::Close(tab) => self.close(&tab).await?,
+            TabCommand::Load(tab, Load::Address(address)) => {
+                let address = Load::Address(navigation_url(&address)?);
+                self.load(tab, address).await?;
+            }
+            TabCommand::Load(tab, load) => self.load(tab, load).await?,
+            TabCommand::Stop(tab) => self.stop(&tab).await?,
+        }
+        Ok(())
     }
 
     /// The connection for the window's other requests, one at a time. The

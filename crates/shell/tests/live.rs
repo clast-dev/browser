@@ -10,8 +10,8 @@ use clast_browser_sdk::{
     WorkspaceOptions,
 };
 use clast_browser_shell::{
-    Action, ActionError, DevServers, Frame, NotesAction, PickerState, Repick, Session,
-    SessionEvent,
+    Action, ActionError, DevServers, Frame, Load, NotesAction, PickerState, Repick, Session,
+    SessionEvent, TabCommand,
     watched_notes::{self, Command as NotesCommand, Done},
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -134,7 +134,10 @@ async fn clicking_a_dev_server_navigates_the_new_tab() {
     let (_daemon, endpoint) =
         prepare_workspace(daemon::start_with_settings(Some(&settings)).await).await;
     let mut session = Session::connect(&endpoint).await.unwrap();
-    session.act(Action::Open).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     assert!(session.frame().shows_new_tab());
     let blank = session.frame().active().unwrap().tab.clone();
     // The scan can finish while the tab still reports that it loads.
@@ -220,11 +223,17 @@ async fn pick_confirmation(
     endpoint: &Endpoint,
     base: &str,
 ) -> (Tab, Client, String) {
-    session.act(Action::Open).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     let tab = session.frame().active().unwrap().tab.clone();
     let page = format!("{base}/notes");
     session
-        .act(Action::Submit(tab.clone(), page.clone()))
+        .act(Action::Tab(TabCommand::Load(
+            tab.clone(),
+            Load::Address(page.clone()),
+        )))
         .await
         .unwrap();
     until(session, |frame, _| {
@@ -410,7 +419,10 @@ async fn notes_wait_without_an_agent_and_show_answer_captures_and_other_pages() 
     assert!(session.frame().notes().capture(&id).is_some());
     let page = format!("{base}/one");
     session
-        .act(Action::Submit(tab.clone(), page.clone()))
+        .act(Action::Tab(TabCommand::Load(
+            tab.clone(),
+            Load::Address(page.clone()),
+        )))
         .await
         .unwrap();
     until(&mut session, |frame, _| {
@@ -1040,7 +1052,10 @@ async fn a_watched_tab_is_annotated_moved_and_undone_before_the_agent_hears_of_i
 async fn shell_keeps_other_tabs_responsive_during_slow_navigation() {
     let (_daemon, endpoint) = start_daemon().await;
     let mut session = Session::connect(&endpoint).await.unwrap();
-    session.act(Action::Open).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     let first = session.frame().active().unwrap().tab.clone();
     let slow = Arc::new(SlowPage::default());
     let base = fixtures(slow.clone()).await;
@@ -1049,25 +1064,43 @@ async fn shell_keeps_other_tabs_responsive_during_slow_navigation() {
 
     timeout(Duration::from_secs(10), async {
         session
-            .act(Action::Submit(first.clone(), slow_url.clone()))
+            .act(Action::Tab(TabCommand::Load(
+                first.clone(),
+                Load::Address(slow_url.clone()),
+            )))
             .await
             .unwrap();
         slow.requested.notified().await;
         assert!(session.frame().active().unwrap().loading);
-        session.act(Action::Open).await.unwrap();
+        session
+            .act(Action::Tab(TabCommand::Open(None)))
+            .await
+            .unwrap();
         let second = session.frame().active().unwrap().tab.clone();
         assert_ne!(first, second);
         session
-            .act(Action::Submit(second.clone(), one.clone()))
+            .act(Action::Tab(TabCommand::Load(
+                second.clone(),
+                Load::Address(one.clone()),
+            )))
             .await
             .unwrap();
         page(&mut session, &second, &one, "One", true, false).await;
-        session.act(Action::Select(first.clone())).await.unwrap();
+        session
+            .act(Action::Tab(TabCommand::Select(first.clone())))
+            .await
+            .unwrap();
         assert_eq!(session.frame().active().unwrap().tab, first);
         assert!(session.frame().active().unwrap().loading);
-        session.act(Action::Select(second.clone())).await.unwrap();
+        session
+            .act(Action::Tab(TabCommand::Select(second.clone())))
+            .await
+            .unwrap();
         assert_eq!(session.frame().active().unwrap().tab, second);
-        session.act(Action::Close(second)).await.unwrap();
+        session
+            .act(Action::Tab(TabCommand::Close(second)))
+            .await
+            .unwrap();
         until(&mut session, |frame, _| frame.tabs().len() == 1).await;
         assert_eq!(session.frame().active().unwrap().tab, first);
         assert!(session.frame().active().unwrap().loading);
@@ -1076,24 +1109,36 @@ async fn shell_keeps_other_tabs_responsive_during_slow_navigation() {
     .expect("the shell must handle tab actions and events before the slow response is released");
 
     session
-        .act(Action::Submit(first.clone(), one.clone()))
+        .act(Action::Tab(TabCommand::Load(
+            first.clone(),
+            Load::Address(one.clone()),
+        )))
         .await
         .unwrap();
     page(&mut session, &first, &one, "One", true, false).await;
 
-    session.act(Action::Open).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     let closing = session.frame().active().unwrap().tab.clone();
     session
-        .act(Action::Submit(closing.clone(), slow_url))
+        .act(Action::Tab(TabCommand::Load(
+            closing.clone(),
+            Load::Address(slow_url),
+        )))
         .await
         .unwrap();
     timeout(Duration::from_secs(10), slow.requested.notified())
         .await
         .unwrap();
-    timeout(Duration::from_secs(10), session.act(Action::Close(closing)))
-        .await
-        .expect("closing a loading tab must not wait for the response")
-        .unwrap();
+    timeout(
+        Duration::from_secs(10),
+        session.act(Action::Tab(TabCommand::Close(closing))),
+    )
+    .await
+    .expect("closing a loading tab must not wait for the response")
+    .unwrap();
     let mut finished = false;
     until(&mut session, |frame, event| {
         finished |= matches!(event, SessionEvent::NavigationFinished);
@@ -1110,13 +1155,19 @@ async fn shell_keeps_other_tabs_responsive_during_slow_navigation() {
 async fn shell_stops_a_held_load_without_a_navigation_error() {
     let (_daemon, endpoint) = start_daemon().await;
     let mut session = Session::connect(&endpoint).await.unwrap();
-    session.act(Action::Open).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     let tab = session.frame().active().unwrap().tab.clone();
     let slow = Arc::new(SlowPage::default());
     let base = fixtures(slow.clone()).await;
 
     session
-        .act(Action::Submit(tab.clone(), format!("{base}/slow")))
+        .act(Action::Tab(TabCommand::Load(
+            tab.clone(),
+            Load::Address(format!("{base}/slow")),
+        )))
         .await
         .unwrap();
     timeout(Duration::from_secs(10), slow.requested.notified())
@@ -1126,7 +1177,7 @@ async fn shell_stops_a_held_load_without_a_navigation_error() {
 
     timeout(
         Duration::from_secs(10),
-        session.act(Action::Stop(tab.clone())),
+        session.act(Action::Tab(TabCommand::Stop(tab.clone()))),
     )
     .await
     .expect("Stop must return before the held response")
@@ -1140,7 +1191,10 @@ async fn shell_stops_a_held_load_without_a_navigation_error() {
 
     let one = format!("{base}/one");
     session
-        .act(Action::Submit(tab.clone(), one.clone()))
+        .act(Action::Tab(TabCommand::Load(
+            tab.clone(),
+            Load::Address(one.clone()),
+        )))
         .await
         .unwrap();
     page(&mut session, &tab, &one, "One", true, false).await;
@@ -1150,14 +1204,20 @@ async fn shell_stops_a_held_load_without_a_navigation_error() {
 async fn shell_without_a_host_explains_why_it_cannot_navigate_a_controlled_tab() {
     let (_daemon, endpoint) = start_daemon().await;
     let mut session = Session::connect(&endpoint).await.unwrap();
-    session.act(Action::Open).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     let tab = session.frame().active().unwrap().tab.clone();
     session.act(Action::TakeControl(tab.clone())).await.unwrap();
 
     let base = fixtures(Arc::new(SlowPage::default())).await;
     let url = format!("{base}/one");
     session
-        .act(Action::Submit(tab.clone(), url.clone()))
+        .act(Action::Tab(TabCommand::Load(
+            tab.clone(),
+            Load::Address(url.clone()),
+        )))
         .await
         .unwrap();
     let active = session.tabs().active().unwrap();
@@ -1179,7 +1239,10 @@ async fn shell_without_a_host_explains_why_it_cannot_navigate_a_controlled_tab()
 
     session.act(Action::HandBack(tab.clone())).await.unwrap();
     session
-        .act(Action::Submit(tab.clone(), url.clone()))
+        .act(Action::Tab(TabCommand::Load(
+            tab.clone(),
+            Load::Address(url.clone()),
+        )))
         .await
         .unwrap();
     page(&mut session, &tab, &url, "One", true, false).await;
@@ -1214,7 +1277,7 @@ async fn shell_shows_and_stops_a_peers_held_navigation() {
     assert!(active.loading, "the peer's navigation must show Stop");
     timeout(
         Duration::from_secs(10),
-        session.act(Action::Stop(tab.clone())),
+        session.act(Action::Tab(TabCommand::Stop(tab.clone()))),
     )
     .await
     .expect("Stop must return before the held response")
@@ -1243,7 +1306,10 @@ async fn shell_shows_and_stops_a_peers_held_navigation() {
     // Submit while the peer's second start event is still queued.
     let one = format!("{base}/one");
     session
-        .act(Action::Submit(tab.clone(), one.clone()))
+        .act(Action::Tab(TabCommand::Load(
+            tab.clone(),
+            Load::Address(one.clone()),
+        )))
         .await
         .unwrap();
     let stopped = timeout(Duration::from_secs(10), navigation)
@@ -1315,7 +1381,10 @@ async fn shell_connects_after_its_workspace_browser_crashed() {
         session.frame().browser_exit_message(),
         Some("The browser crashed. Open a new tab to continue.")
     );
-    session.act(Action::Open).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     assert_ne!(session.frame().active().unwrap().tab, old_tab);
     assert!(session.frame().browser_exit_message().is_none());
 }
@@ -1328,36 +1397,60 @@ async fn shell_browses_using_sdk_requests_and_events() {
         .unwrap();
     let mut session = Session::connect(&endpoint).await.unwrap();
 
-    session.act(Action::Open).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     let first = session.frame().active().unwrap().tab.clone();
     let base = fixtures(Arc::new(SlowPage::default())).await;
     let (one, two) = (format!("{base}/one"), format!("{base}/%E6%97%A5%E6%9C%AC"));
     session
-        .act(Action::Submit(first.clone(), format!(" {one} ")))
+        .act(Action::Tab(TabCommand::Load(
+            first.clone(),
+            Load::Address(format!(" {one} ")),
+        )))
         .await
         .unwrap();
     page(&mut session, &first, &one, "One", true, false).await;
 
-    session.act(Action::Open).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     let second = session.frame().active().unwrap().tab.clone();
     assert_ne!(first, second);
     assert_eq!(peer.list_tabs().await.unwrap().len(), 2);
-    session.act(Action::Select(first.clone())).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Select(first.clone())))
+        .await
+        .unwrap();
     assert_eq!(session.frame().active().unwrap().tab, first);
     assert_eq!(session.frame().active().unwrap().url, one);
 
     session
-        .act(Action::Submit(first.clone(), format!("{base}/日本")))
+        .act(Action::Tab(TabCommand::Load(
+            first.clone(),
+            Load::Address(format!("{base}/日本")),
+        )))
         .await
         .unwrap();
     page(&mut session, &first, &two, "日本", true, false).await;
-    session.act(Action::Back(first.clone())).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Load(first.clone(), Load::Back)))
+        .await
+        .unwrap();
     page(&mut session, &first, &one, "One", true, true).await;
-    session.act(Action::Forward(first.clone())).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Load(first.clone(), Load::Forward)))
+        .await
+        .unwrap();
     page(&mut session, &first, &two, "日本", true, false).await;
 
     let revision = peer.tab_info(&first).await.unwrap().revision;
-    session.act(Action::Reload(first.clone())).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Load(first.clone(), Load::Reload)))
+        .await
+        .unwrap();
     until(&mut session, |_, event| {
         matches!(event, SessionEvent::Browser(Event::NavigationCommitted { tab, url }) if *tab == first.0 && *url == two)
     })
@@ -1376,7 +1469,10 @@ async fn shell_browses_using_sdk_requests_and_events() {
     .await;
     assert_eq!(session.frame().active().unwrap().tab, first);
 
-    session.act(Action::Close(first.clone())).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Close(first.clone())))
+        .await
+        .unwrap();
     until(&mut session, |frame, _| frame.tabs().len() == 1).await;
     assert_eq!(session.frame().active().unwrap().tab, second);
     assert_eq!(peer.list_tabs().await.unwrap()[0].tab, second);
@@ -1385,13 +1481,16 @@ async fn shell_browses_using_sdk_requests_and_events() {
     until(&mut session, |frame, _| frame.tabs().len() == 2).await;
     peer.close_tab(&third).await.unwrap();
     assert!(matches!(
-        session.act(Action::Select(third)).await,
+        session.act(Action::Tab(TabCommand::Select(third))).await,
         Err(ActionError::Sdk(error)) if error.code() == Some(ErrorCode::TabClosed)
     ));
     assert_eq!(session.frame().active().unwrap().tab, second);
     until(&mut session, |frame, _| frame.tabs().len() == 1).await;
 
-    session.act(Action::Close(second)).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Close(second)))
+        .await
+        .unwrap();
     until(&mut session, |frame, _| frame.tabs().is_empty()).await;
     assert!(session.frame().active().is_none());
     assert!(peer.list_tabs().await.unwrap().is_empty());

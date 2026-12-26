@@ -4,7 +4,8 @@ use clast_browser_view::personal::{DriveInput, Personal};
 
 use super::*;
 use crate::watched_notes::{self, Command as NotesCommand};
-use crate::{Frame, NotesAction, PickerState};
+use crate::{Frame, NotesAction, PickerState, TabCommand};
+use clast_browser_kit::tabs::TabChange;
 
 /// Counts its loads, so that a reload shows; the title follows the field.
 const PAGE: &str = "<!doctype html><title>start</title>
@@ -1031,13 +1032,16 @@ async fn a_crash_of_chromium_ends_the_share_with_no_request() {
     let (updates, mut replies) = mpsc::channel(256);
     let (requests, _actor) =
         super::super::start(Some(dir.clone()), Some(f.endpoint.clone()), updates);
-    requests.send(super::super::Request::Open).await.unwrap();
+    requests
+        .send(super::super::Request::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     let mut next = async || match replies.recv().await.unwrap() {
         Update::Personal(reply) => Some(reply),
         _ => None,
     };
     let tab = loop {
-        if let Some(Reply::Opened(tab)) = next().await {
+        if let Some(Reply::Tab(TabChange::Opened(tab))) = next().await {
             break tab;
         }
     };

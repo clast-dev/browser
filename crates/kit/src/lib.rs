@@ -22,6 +22,8 @@ use clast_browser_sdk::Error;
 pub enum ActionError {
     #[error("Enter an HTTP or HTTPS address.")]
     InvalidAddress,
+    #[error("This tab cannot {0}.")]
+    Unsupported(tabs::Ability),
     #[error(transparent)]
     Sdk(#[from] Error),
 }

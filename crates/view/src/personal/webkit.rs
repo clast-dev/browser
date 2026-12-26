@@ -68,4 +68,8 @@ impl PrivatePage {
             crate::ViewNavigation::Reload => self.context.reload(&self.tab).await,
         }
     }
+
+    pub async fn stop(&self) -> EngineResult<()> {
+        self.context.stop(&self.tab).await
+    }
 }

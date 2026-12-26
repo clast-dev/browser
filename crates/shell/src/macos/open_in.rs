@@ -1,8 +1,6 @@
+use super::control::view_navigation;
 use super::*;
-use clast_browser_view::{
-    ViewNavigation,
-    personal::webkit::{LoadPhase, PrivatePage},
-};
+use clast_browser_view::personal::webkit::{LoadPhase, PrivatePage};
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +10,10 @@ pub(super) struct NativePage {
     view: Retained<NSView>,
     _updates: gpui::Task<()>,
     load: Option<tokio::task::JoinHandle<()>>,
+    /// The id of the page's newest load.
+    newest: u64,
+    /// The load the person stopped. WebKit reports it as failed.
+    stopped: Option<u64>,
 }
 
 impl Drop for NativePage {
@@ -58,7 +60,7 @@ impl Shell {
     /// The view of the personal WebKit page on screen, if one is.
     pub(super) fn private_webkit_view(&self) -> Option<Retained<NSView>> {
         let shown = self.personal_tab()?;
-        let page = self.personal.tabs.iter().find(|p| &p.tab == shown)?;
+        let page = self.personal.page(shown)?;
         Some(page.webkit.as_ref()?.view.clone())
     }
 
@@ -67,10 +69,10 @@ impl Shell {
             return None;
         }
         if let Some(tab) = self.personal_tab() {
-            let page = self.personal.tabs.iter().find(|p| &p.tab == tab)?;
+            let page = self.personal.page(tab)?;
             return Some(Source {
                 tab: tab.clone(),
-                url: transferable(&page.info.as_ref()?.url)?,
+                url: transferable(&page.row.as_ref()?.url)?,
                 chromium: page.webkit.is_none(),
             });
         }
@@ -176,23 +178,20 @@ impl Shell {
                 if cx
                     .update(|window, cx| {
                         shell.update(cx, |shell, cx| {
-                            if let Some(watch) = shell
-                                .watching
-                                .as_ref()
-                                .filter(|w| w.personal && w.tab == id)
-                            {
-                                shell.personal_page(&watch.slot.clone(), state.info, window, cx);
-                            } else if let Some(page) =
-                                shell.personal.tabs.iter_mut().find(|p| p.tab == id)
-                            {
-                                page.info = Some(state.info);
+                            let (load, phase) = (state.load.id, state.load.phase);
+                            let loading = phase == LoadPhase::Running;
+                            let row = personal::row(id.clone(), state.info, loading);
+                            shell.personal_changed(TabChange::Changed(row), window, cx);
+                            let mut stopped = false;
+                            if let Some(native) = shell.private_webkit(&id) {
+                                native.newest = load;
+                                stopped = native.stopped == Some(load);
                             }
-                            if shell.personal_tab() == Some(&id)
-                                && state.load.phase == LoadPhase::Failed
-                            {
-                                shell.error = Some("WebKit could not load this address.".into());
+                            if phase == LoadPhase::Failed && !stopped {
+                                let why = "WebKit could not load this address.".to_owned();
+                                let failed = TabChange::Failed(Some(id.clone()), why);
+                                shell.personal_changed(failed, window, cx);
                             }
-                            cx.notify();
                         })
                     })
                     .is_err()
@@ -208,42 +207,40 @@ impl Shell {
             view,
             _updates: task,
             load: None,
+            newest: 0,
+            stopped: None,
         });
         self.personal.tabs.push(entry);
         self.select_personal(tab.clone(), window, cx);
-        self.navigate_private_webkit(&Action::Submit(tab, url), cx);
+        self.load_private_webkit(&tab, Some(Load::Address(url)), cx);
     }
 
-    pub(super) fn navigate_private_webkit(
-        &mut self,
-        action: &Action,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let (tab, nav) = match action {
-            Action::Submit(tab, url) => (tab, ViewNavigation::Address(url.clone())),
-            Action::Back(tab) => (tab, ViewNavigation::Back),
-            Action::Forward(tab) => (tab, ViewNavigation::Forward),
-            Action::Reload(tab) => (tab, ViewNavigation::Reload),
-            _ => return false,
-        };
-        let Some(native) = self
-            .personal
-            .tabs
-            .iter_mut()
-            .find(|p| &p.tab == tab)
-            .and_then(|p| p.webkit.as_mut())
-        else {
-            return false;
+    fn private_webkit(&mut self, tab: &Tab) -> Option<&mut NativePage> {
+        let mut pages = self.personal.tabs.iter_mut();
+        pages.find(|page| page.tab == *tab)?.webkit.as_mut()
+    }
+
+    /// Starts `load` in a personal WebKit tab, or without one ends the load
+    /// the tab has.
+    pub(super) fn load_private_webkit(&mut self, tab: &Tab, load: Option<Load>, cx: &gpui::App) {
+        self.error = None;
+        let Some(native) = self.private_webkit(tab) else {
+            return;
         };
         if let Some(load) = native.load.take() {
             load.abort();
         }
-        self.error = None;
+        if load.is_none() {
+            native.stopped = Some(native.newest);
+        }
         let page = native.page.clone();
         native.load = Some(cx.global::<Installed>().0.spawn(async move {
-            let _ = page.navigate(nav).await;
+            // The page's updates say how it went.
+            let _ = match load {
+                Some(load) => page.navigate(view_navigation(load)).await,
+                None => page.stop().await,
+            };
         }));
-        true
     }
 
     pub(super) fn layout_private_webkit(

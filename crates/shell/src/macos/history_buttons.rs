@@ -4,16 +4,15 @@
 
 use std::cell::RefCell;
 
-use clast_browser_sdk::{DriveInput, Tab};
-use clast_browser_view::ViewNavigation;
+use clast_browser_kit::tabs::{Load, TabCommand};
 use gpui::{AsyncApp, Context, WeakEntity, Window};
 use objc2::rc::Retained;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView};
 
+use super::Shell;
+use super::control::{Kind, OnScreen};
 use super::page_slot::chrome_view;
-use super::watch::{DriveCommand, InputMonitor};
-use super::{Shell, personal};
-use crate::Action;
+use super::watch::InputMonitor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Direction {
@@ -40,10 +39,6 @@ impl Direction {
         }
     }
 
-    pub(super) fn in_view(self) -> ViewNavigation {
-        self.pick([ViewNavigation::Back, ViewNavigation::Forward])
-    }
-
     /// This direction's half of what is there `[back, forward]`.
     fn pick<T>(self, [back, forward]: [T; 2]) -> T {
         match self {
@@ -53,9 +48,6 @@ impl Direction {
     }
 }
 
-/// The tab on screen: its session, `None` for the window's own, and its id.
-type OnScreen = (Option<String>, Tab);
-
 /// Navigates when a history button pressed over the page is released.
 pub(super) fn monitor(
     window: &Window,
@@ -63,6 +55,7 @@ pub(super) fn monitor(
     cx: AsyncApp,
 ) -> Option<InputMonitor> {
     let number = chrome_view(window)?.window()?.windowNumber();
+    let handle = window.window_handle();
     let mask =
         NSEventMask::OtherMouseDown | NSEventMask::OtherMouseDragged | NSEventMask::OtherMouseUp;
     let pressed = RefCell::new(None::<(Direction, OnScreen)>);
@@ -86,8 +79,10 @@ pub(super) fn monitor(
                 else {
                     return false;
                 };
-                let _ = shell.update(&mut cx, |shell, cx| {
-                    shell.move_in_history(direction, &tab, cx);
+                let _ = handle.update(&mut cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| {
+                        shell.move_in_history(direction, &tab, window, cx);
+                    })
                 });
                 true
             }
@@ -121,24 +116,8 @@ impl Shell {
     /// Whether the window's own or a personal page on screen can go
     /// `[back, forward]`.
     pub(super) fn page_history(&self) -> [bool; 2] {
-        if let Some(tab) = self.own_page() {
-            return [tab.can_go_back, tab.can_go_forward];
-        }
-        let shown = self.personal_tab();
-        self.personal
-            .tabs
-            .iter()
-            .find(|page| Some(&page.tab) == shown)
-            .and_then(|page| page.info.as_ref())
-            .map_or([false; 2], |info| [info.can_go_back, info.can_go_forward])
-    }
-
-    /// The tab whose page a press lands in.
-    pub(super) fn on_screen(&self) -> Option<OnScreen> {
-        let shown = self
-            .watched()
-            .map(|(s, tab)| (Some(s.to_owned()), tab.clone()));
-        shown.or_else(|| self.own_page().map(|page| (None, page.tab.clone())))
+        self.page_row()
+            .map_or([false; 2], |row| [row.can_go_back, row.can_go_forward])
     }
 
     /// Moves `pressed`, unless another tab has taken its place on screen
@@ -148,34 +127,25 @@ impl Shell {
         &mut self,
         direction: Direction,
         pressed: &OnScreen,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.on_screen().as_ref() != Some(pressed) {
             return;
         }
-        if let Some(showing) = &self.showing {
-            let leads = showing
+        let (kind, tab) = pressed;
+        let leads = match (kind, &self.showing) {
+            (Kind::Agent(_), Some(showing)) => showing
                 .page
                 .as_ref()
-                .is_some_and(|page| direction.pick([page.can_go_back, page.can_go_forward]));
-            if let Some(view) = self.guest.page().filter(|_| leads) {
-                showing.navigate(view, direction);
-            }
-            return;
-        }
-        if let Some(watching) = self.watching.as_ref().filter(|w| !w.personal) {
-            let input = direction.pick([DriveInput::Back, DriveInput::Forward]);
-            let _ = watching.drive.send(DriveCommand::Input(input));
-            return;
-        }
-        if !self.can_act() || !direction.pick(self.page_history()) {
-            return;
-        }
-        let action: fn(Tab) -> Action = direction.pick([Action::Back, Action::Forward]);
-        if let Some(tab) = self.personal_tab().cloned() {
-            self.send_personal(personal::Request::Navigate(action(tab)), cx);
-        } else if let Some(tab) = self.own_page().map(|page| page.tab.clone()) {
-            self.send(action(tab), cx);
+                .is_some_and(|page| direction.pick([page.can_go_back, page.can_go_forward])),
+            // The frames do not say, so the page finds out.
+            (Kind::Agent(_), None) => true,
+            _ => self.can_act() && direction.pick(self.page_history()),
+        };
+        if leads {
+            let load = direction.pick([Load::Back, Load::Forward]);
+            self.control(kind, TabCommand::Load(tab.clone(), load), window, cx);
         }
     }
 }

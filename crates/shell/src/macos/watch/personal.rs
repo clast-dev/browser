@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_kit::tab_control::{self, Drive, DriveError, Frames, Sent};
+use clast_browser_kit::tabs::TabChange;
 use clast_browser_sdk::{Bounds, DriveInput, Popup, PopupOption};
 use clast_browser_view::personal::{
     DialogOutcome, DriveInput as EngineInput, Driven, EngineError, FrameStream, LoadState,
@@ -9,7 +10,7 @@ use clast_browser_view::personal::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::macos::personal::Reply;
+use crate::macos::personal::{Reply, row};
 
 use super::{Frame, FrameSlot, Stream, StreamWindow, Update, WatchStart, WatchUpdate};
 
@@ -172,6 +173,9 @@ impl Frames for PersonalFrames {
     }
 }
 
+/// The wait before a page is asked again that could not say where it is.
+const REREAD: Duration = Duration::from_millis(100);
+
 async fn stream_page(
     context: &ChromiumContext,
     tab: &TabId,
@@ -182,6 +186,9 @@ async fn stream_page(
 ) -> Result<(), String> {
     // The page may have finished loading before this stream showed it.
     let mut loaded = true;
+    let mut loads = context.loading();
+    // The load state the window last heard.
+    let mut told = None;
     loop {
         dismiss_dialog(context, tab, slot, updates, waiting)
             .await
@@ -194,25 +201,44 @@ async fn stream_page(
                 return Ok(());
             }
         }
-        match context.tab_info(tab).await {
+        let info = context.tab_info(tab).await;
+        let loading = loads.borrow_and_update().contains(tab);
+        match info {
             Ok(info) => {
-                if updates
-                    .send(Update::PersonalPage(slot.clone(), info))
-                    .await
-                    .is_err()
-                {
+                let row = row(clast_browser_sdk::Tab(tab.0.clone()), info, loading);
+                let changed = Reply::Tab(TabChange::Changed(row));
+                if updates.send(Update::Personal(changed)).await.is_err() {
                     return Ok(());
                 }
+                told = Some(loading);
             }
             Err(error @ (EngineError::UnknownTab(_) | EngineError::Crashed(_))) => {
                 return Err(ended_message(error));
             }
             // A navigation can change the page while tab_info reads it. Its
-            // remaining events will trigger another read.
+            // remaining events trigger another read, and so does a load
+            // state that the window has yet to hear.
             Err(_) => {}
         }
+        // One wait for all the events below: those of other tabs must not
+        // put it off.
+        let reread = tokio::time::sleep(REREAD);
+        tokio::pin!(reread);
         loop {
-            match events.recv().await {
+            let event = tokio::select! {
+                event = events.recv() => event,
+                changed = loads.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    if loads.borrow_and_update().contains(tab) == loading {
+                        continue;
+                    }
+                    break;
+                }
+                () = &mut reread, if told != Some(loading) => break,
+            };
+            match event {
                 Ok(event) if event.tab == *tab => match event.kind {
                     TabEventKind::Closed => return Ok(()),
                     TabEventKind::Load(LoadState::Complete) => {
@@ -500,7 +526,9 @@ mod tests {
                 match received.recv().await.unwrap() {
                     Update::Watch(_, WatchUpdate::Dialog(_, _)) => notice = true,
                     Update::Watch(_, WatchUpdate::Frame) => frame = watch.slot.take().is_some(),
-                    Update::PersonalPage(_, info) => cancelled |= info.title == "cancelled",
+                    Update::Personal(Reply::Tab(TabChange::Changed(row))) => {
+                        cancelled |= row.title == "cancelled"
+                    }
                     Update::Watch(_, WatchUpdate::Ended(reason)) => panic!("{reason}"),
                     _ => {}
                 }
@@ -546,8 +574,8 @@ mod tests {
                         assert!(slot.take().unwrap().image.starts_with(&[0xff, 0xd8]));
                         shown = true;
                     }
-                    Update::PersonalPage(_, info) => {
-                        assert_eq!(info.url, page.as_str());
+                    Update::Personal(Reply::Tab(TabChange::Changed(row))) => {
+                        assert_eq!(row.url, page.as_str());
                         reported = true;
                     }
                     Update::Watch(_, WatchUpdate::Ended(message)) => panic!("{message}"),
@@ -567,8 +595,10 @@ mod tests {
         let followed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 match received.recv().await.unwrap() {
-                    Update::PersonalPage(_, info) if info.url.ends_with("#next") => {
-                        assert!(info.can_go_back);
+                    Update::Personal(Reply::Tab(TabChange::Changed(row)))
+                        if row.url.ends_with("#next") =>
+                    {
+                        assert!(row.can_go_back);
                         return;
                     }
                     Update::Watch(

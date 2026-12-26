@@ -10,6 +10,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use clast_browser_kit::tabs::Load;
 use clast_browser_sdk::{Client, Error, Event, LoadState, Tab};
 use clast_browser_view::{AppKitHost, Bounds, ViewHost};
 use gpui::{Context, Pixels, Task, Window};
@@ -22,6 +23,7 @@ use objc2_foundation::NSPointInRect;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
+use super::control::view_navigation;
 use super::engine_host::{self, Backstage};
 use super::history_buttons::Direction;
 use super::page_slot::{self, FILL};
@@ -107,11 +109,11 @@ async fn follow(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Control {
     Take,
-    /// Moves the tab through its history while the person has it.
-    Navigate(Direction),
+    /// Loads a page in the tab while the person has it.
+    Navigate(Load),
     HandBack,
 }
 
@@ -235,7 +237,7 @@ impl Showing {
         let (state, host, target) = (input.clone(), backstage.clone(), tab.clone());
         let control = cx.spawn(async move |shell, cx| {
             let mut lease: Option<Client> = None;
-            // One move through the history at a time. Each starts only in
+            // One load at a time. Each starts only in
             // the hold it was asked for: after a hand back the tab may be
             // an agent's. One that has started finishes.
             let turn = Rc::new(tokio::sync::Mutex::new(()));
@@ -244,7 +246,7 @@ impl Showing {
             let mut rpc = JoinSet::new();
             while let Some(command) = received.recv().await {
                 let tab = target.clone();
-                if let Control::Navigate(direction) = command {
+                if let Control::Navigate(load) = command {
                     if lease.is_some() {
                         let (host, turn) = (host.clone(), turn.clone());
                         let asked = Rc::downgrade(&hold);
@@ -253,7 +255,7 @@ impl Showing {
                         cx.spawn(async move |_| {
                             let _turn = turn.lock().await;
                             if asked.strong_count() > 0 {
-                                let _ = host.host.navigate_view(&tab, direction.in_view()).await;
+                                let _ = host.host.navigate_view(&tab, view_navigation(load)).await;
                             }
                         })
                         .detach();
@@ -265,9 +267,10 @@ impl Showing {
                 }
                 let connection = lease.take();
                 let (socket, token) = (host.socket.clone(), host.token.clone());
+                let asked = command.clone();
                 rpc.spawn_on(
                     async move {
-                        match command {
+                        match asked {
                             // An agent's call running in the tab finishes
                             // first; the person's input waits at most this long.
                             Control::Take => tokio::time::timeout(TAKE_TIMEOUT, async {
@@ -397,7 +400,7 @@ impl Showing {
     }
 
     /// Moves the tab, shown in `page`, taking it from the agents first.
-    pub(super) fn navigate(&self, page: Retained<NSView>, direction: Direction) {
+    pub(super) fn navigate(&self, page: Retained<NSView>, load: Load) {
         let mut input = self.input.borrow_mut();
         if matches!(*input, Input::Watching | Input::Draining(_)) {
             let drain = match std::mem::replace(&mut *input, Input::Watching) {
@@ -414,7 +417,7 @@ impl Showing {
             });
             let _ = self.commands.send(Control::Take);
         }
-        let _ = self.commands.send(Control::Navigate(direction));
+        let _ = self.commands.send(Control::Navigate(load));
     }
 
     pub(super) fn hand_back(&self) {

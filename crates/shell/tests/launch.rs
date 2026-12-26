@@ -6,7 +6,7 @@ use std::process::Command;
 
 use clast_browser_sdk::Endpoint;
 use clast_browser_shell::launch::{LaunchError, Service, ensure_service};
-use clast_browser_shell::{Action, Session};
+use clast_browser_shell::{Action, Session, TabCommand};
 
 #[path = "support/daemon.rs"]
 mod daemon;
@@ -110,7 +110,10 @@ async fn a_running_service_is_attached_not_started_again() {
     // A session that provisions its own workspace acts for the person, so
     // it may take a tab over.
     let mut session = Session::connect(&endpoint).await.unwrap();
-    session.act(Action::Open).await.unwrap();
+    session
+        .act(Action::Tab(TabCommand::Open(None)))
+        .await
+        .unwrap();
     let tab = session.frame().active().unwrap().tab.clone();
     session.act(Action::TakeControl(tab)).await.unwrap();
 }

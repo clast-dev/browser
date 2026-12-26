@@ -7,6 +7,7 @@ use gpui::Context;
 use url::{Host, Url};
 
 use super::{Action, Installed, Shell, import_keychain::Keychain, profile};
+use crate::{Load, TabCommand};
 
 #[derive(Clone)]
 pub(super) struct Source {
@@ -127,7 +128,7 @@ impl Shell {
                         .as_ref()
                         .is_some_and(|live| host.ptr_eq(&Arc::downgrade(live)))
                 {
-                    shell.send(Action::Reload(tab), cx);
+                    shell.send(Action::Tab(TabCommand::Load(tab, Load::Reload)), cx);
                 }
                 shell.notice = Some(result.unwrap_or_else(|error| error));
                 cx.notify();

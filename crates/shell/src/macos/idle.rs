@@ -7,13 +7,14 @@ use block2::RcBlock;
 use clast_browser_kit::sleep::KeepAwake;
 use clast_browser_kit::tabs::{HostFuture, Load, MaySleep, PageHost};
 use clast_browser_sdk::{Client, Endpoint, Result, Tab};
-use clast_browser_view::{AppKitHost, ViewNavigation};
+use clast_browser_view::AppKitHost;
 use dispatch2::{
     _dispatch_source_type_memorypressure, DispatchObject, DispatchQueue, DispatchRetained,
     DispatchSource, dispatch_source_memorypressure_flags_t as Pressure,
 };
 use tokio::sync::Notify;
 
+use super::control::view_navigation;
 use crate::notes::has_open_note;
 
 pub(super) fn timeout() -> Duration {
@@ -96,12 +97,7 @@ impl PageHost for NativePages {
         tab: &'a Tab,
         load: Load,
     ) -> HostFuture<'a, std::result::Result<(), String>> {
-        let action = match load {
-            Load::Address(url) => ViewNavigation::Address(url),
-            Load::Back => ViewNavigation::Back,
-            Load::Forward => ViewNavigation::Forward,
-            Load::Reload => ViewNavigation::Reload,
-        };
+        let action = view_navigation(load);
         Box::pin(async move {
             self.0
                 .navigate_view(tab, action)

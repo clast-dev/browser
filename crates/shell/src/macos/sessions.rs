@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use super::menu_bar::Banners;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Action, Command, Shell, Update, engine_host, theme};
+use crate::TabCommand;
 use crate::alerts::{self, Reveal, Target};
 use crate::sessions::{self, Ended, Row, UNDO_FOR};
 
@@ -169,7 +170,7 @@ impl Shell {
             Reveal::Watch(banner) => self.watch_tab(session, Tab(tab), banner, cx),
             Reveal::Select => {
                 self.stop_watching(cx);
-                self.send(Action::Select(Tab(tab)), cx);
+                self.send(Action::Tab(TabCommand::Select(Tab(tab))), cx);
             }
             Reveal::Row => {
                 if self.sidebar_collapsed {

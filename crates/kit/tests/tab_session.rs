@@ -4,7 +4,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use clast_browser_kit::tabs::{HostFuture, Load, MaySleep, PageHost, TabEvent, TabSession, Tabs};
+use clast_browser_kit::tabs::{
+    Ability, ControlError, HostFuture, Load, MaySleep, PageHost, SessionTabs, Surface, TabChange,
+    TabCommand, TabControl as _, TabEvent, TabSession, Tabs,
+};
 use clast_browser_sdk::{Endpoint, Event, Tab};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -30,6 +33,10 @@ struct State {
     hold_navigation: bool,
     /// The tabs whose held navigation the session gave up.
     abandoned: Vec<String>,
+    /// What the workspace's browser can do; `None` answers with an error.
+    capabilities: Option<Vec<&'static str>>,
+    /// The service does not list its tabs.
+    refuse_lists: bool,
 }
 
 impl State {
@@ -42,7 +49,19 @@ impl State {
         self.asked.push(op.clone());
         let tab = op["tab"].as_str().unwrap_or_default().to_owned();
         let known = self.tabs.iter().any(|(id, _)| *id == tab);
+        match (op["op"].as_str().unwrap(), &self.capabilities) {
+            ("workspace_capabilities", Some(can)) => {
+                return json!({"ok": {"kind": "workspace_capabilities", "capabilities": can}});
+            }
+            ("workspace_capabilities", None) => {
+                return json!({"err": {"code": "host_unavailable", "message": "no host"}});
+            }
+            _ => {}
+        }
         match op["op"].as_str().unwrap() {
+            "list_tabs" if self.refuse_lists => {
+                json!({"err": {"code": "timeout", "message": "the browser is busy"}})
+            }
             "list_tabs" => {
                 let tabs: Vec<_> = self
                     .tabs
@@ -391,4 +410,139 @@ async fn a_browsers_exit_ends_its_loads_and_a_new_tab_starts_over() {
     session.open(None).await.unwrap();
     assert_eq!(shown(session.tabs()), Some("t1"));
     assert_eq!(session.tabs().browser_exit(), None);
+}
+
+/// The changes up to the one `last` accepts, without what the rows say.
+async fn changes(
+    from: &mut mpsc::UnboundedReceiver<TabChange>,
+    last: impl Fn(&TabChange) -> bool,
+) -> Vec<String> {
+    let mut heard = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let change = from.recv().await.expect("the session goes on");
+            heard.push(match &change {
+                TabChange::Opened(tab) => format!("opened {}", tab.0),
+                TabChange::Changed(row) => format!("{} at {}", row.tab.0, row.url),
+                TabChange::Shown(tab) => {
+                    format!("shown {}", tab.as_ref().map_or("none", |tab| &tab.0))
+                }
+                TabChange::Closed(tab) => format!("closed {}", tab.0),
+                TabChange::Failed(tab, why) => format!("{tab:?} failed: {why}"),
+            });
+            if last(&change) {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("only heard {heard:?}"));
+    heard
+}
+
+#[tokio::test]
+async fn a_window_controls_its_tabs_and_hears_what_became_of_them() {
+    let service = Service::start(&["a"]);
+    let (mut tabs, mut from) = SessionTabs::start(service.connect().await);
+    assert_eq!(tabs.surface(), Surface::Streamed);
+    let shows = |id: &'static str| {
+        move |change: &TabChange| *change == TabChange::Shown(Some(Tab(id.into())))
+    };
+    assert_eq!(
+        changes(&mut from, shows("a")).await,
+        ["opened a", "a at https://a.test/", "shown a"]
+    );
+
+    tabs.control(TabCommand::Open(None)).unwrap();
+    assert_eq!(
+        changes(&mut from, shows("t1")).await,
+        ["opened t1", "t1 at about:blank", "shown t1"]
+    );
+    tabs.control(TabCommand::Select(Tab("a".into()))).unwrap();
+    changes(&mut from, shows("a")).await;
+
+    let address = |address: &str| {
+        let load = Load::Address(address.into());
+        TabCommand::Load(Tab("a".into()), load)
+    };
+    tabs.control(address("ftp://a.test/")).unwrap();
+    let refused = changes(&mut from, |change| matches!(change, TabChange::Failed(..))).await;
+    assert!(
+        refused.last().unwrap().contains("HTTP or HTTPS"),
+        "{refused:?}"
+    );
+    tabs.control(address("a.test/next")).unwrap();
+    service
+        .wait("the load", || service.asked("navigate") == 1)
+        .await;
+
+    tabs.control(TabCommand::Close(Tab("a".into()))).unwrap();
+    let closed = changes(&mut from, shows("t1")).await;
+    assert!(closed.contains(&"closed a".to_owned()), "{closed:?}");
+
+    // Letting go of the tabs ends the session.
+    drop(tabs);
+    let ended = async { while from.recv().await.is_some() {} };
+    let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+    ended.expect("the session ends");
+}
+
+#[tokio::test]
+async fn what_the_browser_cannot_do_is_refused_before_it_is_sent() {
+    let service = Service::start(&["a"]);
+    service.state.lock().unwrap().capabilities = Some(vec!["open", "navigate"]);
+    let (mut tabs, _from) = SessionTabs::start(service.connect().await);
+    for (ability, supported) in [
+        (Ability::Open, true),
+        (Ability::Go, true),
+        (Ability::Select, true),
+        (Ability::Close, true),
+        (Ability::Back, false),
+        (Ability::Forward, false),
+        (Ability::Reload, false),
+        (Ability::Stop, false),
+    ] {
+        assert_eq!(tabs.supports(ability), supported, "{ability:?}");
+    }
+    let back = tabs.control(TabCommand::Load(Tab("a".into()), Load::Back));
+    assert_eq!(back, Err(ControlError::Unsupported(Ability::Back)));
+    assert_eq!(back.unwrap_err().to_string(), "This tab cannot go back.");
+
+    // The next command arrives, so the refused one had its chance to.
+    let load = Load::Address("https://a.test/next".into());
+    tabs.control(TabCommand::Load(Tab("a".into()), load))
+        .unwrap();
+    service
+        .wait("the load", || service.asked("navigate") == 1)
+        .await;
+    assert_eq!(service.asked("back"), 0);
+
+    // A tab that could not load its address is not opened blank either.
+    service.state.lock().unwrap().capabilities = Some(vec!["open"]);
+    let (mut tabs, _from) = SessionTabs::start(service.connect().await);
+    let open = tabs.control(TabCommand::Open(Some("https://a.test/".into())));
+    assert_eq!(open, Err(ControlError::Unsupported(Ability::Go)));
+    assert_eq!(tabs.control(TabCommand::Open(None)), Ok(()));
+
+    // Nor by a window that asks the session itself.
+    service
+        .wait("the blank tab", || service.asked("open_tab") == 1)
+        .await;
+    let mut session = service.connect().await;
+    let open = TabCommand::Open(Some("https://a.test/".into()));
+    let refused = session.control(open).await.unwrap_err();
+    assert_eq!(refused.to_string(), "This tab cannot go to an address.");
+    assert_eq!(service.asked("open_tab"), 1);
+}
+
+#[tokio::test]
+async fn a_session_that_missed_events_ends_when_it_cannot_make_them_up() {
+    let service = Service::start(&["a"]);
+    let (_tabs, mut from) = SessionTabs::start(service.connect().await);
+    service.state.lock().unwrap().refuse_lists = true;
+    service.event(json!({"kind": "lagged", "missed": 7}));
+    let failed = changes(&mut from, |change| matches!(change, TabChange::Failed(..))).await;
+    assert!(failed.last().unwrap().contains("busy"), "{failed:?}");
+    let next = tokio::time::timeout(Duration::from_secs(5), from.recv()).await;
+    assert_eq!(next.expect("the session ends"), None);
 }
