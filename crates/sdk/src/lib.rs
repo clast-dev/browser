@@ -2710,7 +2710,7 @@ pub fn login_fill_error(e: Error) -> Error {
             "Saved logins need the Clast Browser app on a Mac for now."
         }
         ErrorCode::HostUnavailable if !APP_HOLDS_LOGINS => {
-            "Saved logins need the Clast Browser app on a Mac for now: ask the person to sign in in this session's browser instead."
+            "Saved logins need the Clast Browser app on a Mac for now. A person who can take control of a tab of this session can sign in there instead."
         }
         ErrorCode::Forbidden => {
             "Only an agent the person let join a Clast Browser profile window may fill saved logins."
@@ -2747,7 +2747,7 @@ pub fn site_signin_error(e: Error) -> Error {
     };
     let advice = match body.code {
         ErrorCode::HostUnavailable if !APP_HOLDS_LOGINS => {
-            "Copying a sign-in needs the Clast Browser app on a Mac for now: ask the person to sign in in this session's browser instead."
+            "Copying a sign-in needs the Clast Browser app on a Mac for now. A person who can take control of a tab of this session can sign in there instead."
         }
         ErrorCode::HostUnavailable => {
             "The Clast Browser app holds the person's sign-ins and is not running: ask the person to open it, then try again."
@@ -2807,6 +2807,40 @@ mod tests {
             let mapped = private_refusal(Error::Service(b.clone()));
             assert_eq!(mapped.code(), Some(b.code));
         }
+    }
+
+    /// #927: opening the app helps only where it holds the person's logins.
+    #[test]
+    fn a_refused_sign_in_asks_for_the_app_only_on_a_mac() {
+        let refused = |code| {
+            Error::Service(ErrorBody {
+                code,
+                message: "no.".into(),
+            })
+        };
+        let said = |e| match e {
+            Error::Service(body) => body.message,
+            e => panic!("{e}"),
+        };
+        let texts = [
+            said(login_fill_error(refused(ErrorCode::Forbidden))),
+            said(login_fill_error(refused(ErrorCode::HostUnavailable))),
+            said(site_signin_error(refused(ErrorCode::HostUnavailable))),
+        ];
+        let expected = if cfg!(target_os = "macos") {
+            [
+                "no. Only an agent the person let join a Clast Browser profile window may fill saved logins.",
+                "no. The Clast Browser app holds the person's logins and is not running: ask the person to open it, then try again.",
+                "no. The Clast Browser app holds the person's sign-ins and is not running: ask the person to open it, then try again.",
+            ]
+        } else {
+            [
+                "no. Saved logins need the Clast Browser app on a Mac for now.",
+                "no. Saved logins need the Clast Browser app on a Mac for now. A person who can take control of a tab of this session can sign in there instead.",
+                "no. Copying a sign-in needs the Clast Browser app on a Mac for now. A person who can take control of a tab of this session can sign in there instead.",
+            ]
+        };
+        assert_eq!(texts, expected);
     }
 
     #[test]

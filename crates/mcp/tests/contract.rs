@@ -426,7 +426,11 @@ async fn an_outdated_mcp_names_both_builds_and_the_fix() {
         "out of date",
         &format!("build {ours}"),
         "9.9.9-nightly.21000101.abcdef0",
-        "Settings > Agents",
+        if cfg!(target_os = "macos") {
+            "Settings > Agents"
+        } else {
+            "register the newer clast-browser with this agent"
+        },
     ] {
         assert!(notice.contains(part), "{part:?} is not in {notice:?}");
     }
@@ -2009,7 +2013,7 @@ async fn request_site_signin_copies_through_the_profile_host() {
     let advice = if cfg!(target_os = "macos") {
         "ask the person to open it"
     } else {
-        "ask the person to sign in in this session's browser instead"
+        "can sign in there instead"
     };
     assert!(unavailable.contains(advice), "{unavailable}");
 
