@@ -373,7 +373,11 @@ impl Session {
                 self.markers.host_changed();
                 self.refresh_notes().await;
             }
-            Event::NoteChanged { .. } | Event::NoteLocked { .. } => self.refresh_notes().await,
+            // Who has a tab, or its notes, decides which notes nobody has.
+            Event::NoteChanged { .. }
+            | Event::NoteLocked { .. }
+            | Event::NotesClaimed { .. }
+            | Event::SharesChanged => self.refresh_notes().await,
             Event::TabClosed { tab } => {
                 self.notes.closed(tab);
                 self.markers.set_asleep(&Tab(tab.clone()), false);
@@ -494,15 +498,27 @@ pub fn reads_notes(
     let acts = |grant: &str| row.agent.as_ref().is_some_and(|agent| agent.grant == grant);
     holder.is_some()
         || shares_tab(grants, &row.tab)
-        || grants.iter().filter(|grant| !grant.own_space).any(|grant| {
-            grant.connected
-                && match grant.role {
-                    clast_browser_sdk::JoinRole::Agent => true,
-                    // It holds the tab that opened this one.
-                    clast_browser_sdk::JoinRole::Tab => acts(&grant.grant),
-                    _ => false,
-                }
-        })
+        || joined(grants)
+        // It holds the tab that opened this one.
+        || connected(grants, clast_browser_sdk::JoinRole::Tab).any(|grant| acts(&grant.grant))
+}
+
+/// Whether an agent that joined the window is connected: it reads the notes of
+/// every tab, also those sent before it came.
+pub fn joined(grants: &[clast_browser_sdk::GrantEntry]) -> bool {
+    connected(grants, clast_browser_sdk::JoinRole::Agent)
+        .next()
+        .is_some()
+}
+
+fn connected(
+    grants: &[clast_browser_sdk::GrantEntry],
+    role: clast_browser_sdk::JoinRole,
+) -> impl Iterator<Item = &clast_browser_sdk::GrantEntry> {
+    let here = move |grant: &&clast_browser_sdk::GrantEntry| {
+        !grant.own_space && grant.connected && grant.role == role
+    };
+    grants.iter().filter(here)
 }
 
 /// `copied`, the notice of a copied code, with what becomes of the `notes`

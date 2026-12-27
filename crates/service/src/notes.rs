@@ -611,6 +611,27 @@ impl Notes {
             .collect()
     }
 
+    /// Tells the person which of `notes`, as listed, are open while no shared
+    /// tab's agent `reads` them.
+    pub(crate) fn mark_unreached(&self, notes: &mut [Note], reads: impl Fn(&str, Sent) -> bool) {
+        for note in notes.iter_mut().filter(|n| n.status == NoteStatus::Open) {
+            let kept = self.items.iter().find(|e| e.note.note == note.note);
+            note.unreached = kept.is_some_and(|e| !reads(&note.tab, e.sent));
+        }
+    }
+
+    /// Sends the open note `id` to every agent that has its tab now.
+    pub(crate) fn send_again(&mut self, epoch: u32, id: &str) -> Result<Note, ErrorBody> {
+        let sends = self.sends + 1;
+        let e = self.entry(epoch, id)?;
+        check(&e.note, &[NoteStatus::Open], NoteStatus::Open)?;
+        e.sent.at = sends;
+        e.advance_request();
+        let note = e.note.clone();
+        self.sends = sends;
+        Ok(note)
+    }
+
     /// Old readers have no way to detect a later edit. Lock before returning
     /// the text, under the same mutex as the list snapshot.
     /// `reaches` tells which notes the reader gets, by their client tab and
@@ -1496,6 +1517,7 @@ mod tests {
             text: "too small".into(),
             pick: None,
             status: NoteStatus::Open,
+            unreached: false,
             screenshot: false,
             answer: None,
         };
