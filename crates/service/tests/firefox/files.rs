@@ -19,6 +19,7 @@ const PAGE: &str = "<title>Files</title>
 <a href='/shown.pdf'>Shown document</a>
 <input type=password aria-label=Password>
 <button onclick='copy()'>Download with password</button>
+<input type=file id=cleared aria-label='Cleared input'>
 <output id=log></output>
 <script>
   const note = (event) => {
@@ -30,6 +31,13 @@ const PAGE: &str = "<title>Files</title>
     for (const type of ['change', 'cancel']) input.addEventListener(type, note);
   };
   listen(attached);
+  // Heard before the input's own listeners.
+  document.addEventListener('cancel', () => log.textContent += 'document ', true);
+  cleared.addEventListener('change', (event) => {
+    note(event);
+    cleared.value = '';
+  });
+  cleared.addEventListener('cancel', note);
   function pick() {
     const input = document.createElement('input');
     input.type = 'file';
@@ -262,7 +270,7 @@ async fn firefox_refuses_files_at_once_without_an_app() {
         assert_eq!(told, (activity, FileOutcome::NoApp), "{name}");
         assert!(asked.elapsed() < Duration::from_secs(1), "{name}");
     }
-    noted(&mut agent, &tab, "cancel() cancel()").await;
+    noted(&mut agent, &tab, "document cancel() cancel()").await;
     until("the refused download to end", || {
         staged(&service).is_empty() && site.loading.load(Ordering::SeqCst) == 0
     })
@@ -283,16 +291,16 @@ async fn firefox_saves_a_download_after_a_yes_and_ends_it_after_a_no() {
     let tab = agent.open_tab(Some(&site.url)).await.unwrap();
     let loading = || site.loading.load(Ordering::SeqCst);
 
-    // Two of one name at once: the page's name stays, and each has its own end.
+    // Two of one name at once: Firefox numbers one, and each has its own end.
     let mut asked = Vec::new();
-    for _ in 0..2 {
+    for filename in ["report.txt", "report(1).txt"] {
         click(&mut agent, &tab, "Slow report").await;
         let question = question(&mut app).await;
         assert_eq!((&question.tab, &question.origin), (&tab.0, &site.url));
         assert_eq!(question.by_person, Some(false));
         let want = AppWant::Download {
             url: format!("{}/slow/report.txt", site.url),
-            filename: "report.txt".into(),
+            filename: filename.into(),
         };
         assert_eq!(question.want, want);
         asked.push(question.request);
@@ -349,6 +357,28 @@ async fn firefox_saves_a_download_after_a_yes_and_ends_it_after_a_no() {
     let finished = (FileActivity::Download, FileOutcome::Finished);
     while outcome(&mut events).await != finished {}
     assert_eq!(agent.list_tabs().await.unwrap().len(), 1);
+
+    // One whose tab closes as it begins, asked about or not, does not go on.
+    site.finish.send_replace(false);
+    for wait in [0, 5, 20, 60] {
+        let tab = agent.open_tab(Some(&site.url)).await.unwrap();
+        click(&mut agent, &tab, "Slow report").await;
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        agent.close_tab(&tab).await.unwrap();
+    }
+    // Asked about before the tab went, one waits for its answer.
+    let answers = async {
+        while let Event::AppRequested { request, .. } = next(&mut app).await {
+            let _ = app.answer(request, AppAnswer::Refuse).await;
+        }
+    };
+    let ended = until("the downloads of closed tabs to end", || {
+        loading() == 0 && staged(&service).is_empty()
+    });
+    tokio::select! {
+        () = ended => {}
+        () = async { answers.await; std::future::pending().await } => {}
+    }
 }
 
 #[tokio::test]
@@ -366,26 +396,22 @@ async fn firefox_puts_chosen_files_in_the_input_that_asked() {
         std::fs::write(file, "content").unwrap();
     }
     let tab = agent.open_tab(Some(&site.url)).await.unwrap();
+    let mut logged = Vec::new();
     // The last choice is the file the input has, which no browser calls a change.
     for (name, answer, log) in [
-        ("Attached input", AppAnswer::Refuse, "cancel()"),
-        ("Attached input", choice(&one), "cancel() change(one.txt)"),
-        (
-            "Pick without an input",
-            choice(&two),
-            "cancel() change(one.txt) change(two.txt)",
-        ),
-        (
-            "Attached input",
-            choice(&one),
-            "cancel() change(one.txt) change(two.txt) cancel(one.txt)",
-        ),
+        ("Attached input", AppAnswer::Refuse, "document cancel()"),
+        ("Attached input", choice(&one), "change(one.txt)"),
+        ("Pick without an input", choice(&two), "change(two.txt)"),
+        // Its page takes the file and empties the input for the next one.
+        ("Cleared input", choice(&two), "change(two.txt)"),
+        ("Attached input", choice(&one), "document cancel(one.txt)"),
     ] {
         click(&mut agent, &tab, name).await;
         let question = question(&mut app).await;
         assert_eq!(question.want, AppWant::Files { multiple: false });
         app.answer(question.request, answer).await.unwrap();
-        noted(&mut agent, &tab, log).await;
+        logged.push(log);
+        noted(&mut agent, &tab, &logged.join(" ")).await;
     }
 
     // In a frame of another site, whose question ends with its page.
@@ -427,7 +453,10 @@ async fn firefox_puts_chosen_files_in_the_input_that_asked() {
 async fn an_address_that_is_a_download_loads_no_page_in_firefox() {
     let (service, site) = (Service::start().await, site().await);
     let Workspace {
-        mut agent, mut app, ..
+        mut agent,
+        mut app,
+        mut events,
+        ..
     } = workspace(&service).await;
     let address = format!("{}/report.txt", site.url);
 
@@ -435,6 +464,8 @@ async fn an_address_that_is_a_download_loads_no_page_in_firefox() {
     assert_eq!(refused.code(), Some(ErrorCode::NavigationFailed));
     assert!(refused.to_string().contains("download"), "{refused}");
     assert!(agent.list_tabs().await.unwrap().is_empty());
+    let told = (FileActivity::Download, FileOutcome::Refused);
+    assert_eq!(outcome(&mut events).await, told);
 
     let tab = agent.open_tab(Some(&site.url)).await.unwrap();
     let refused = agent.navigate(&tab, &address).await.unwrap_err();

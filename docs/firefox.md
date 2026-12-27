@@ -212,9 +212,11 @@ engine does it:
   Two kinds of input still hear the early `cancel`: one in a closed shadow
   root, and one outside the document that gets its click through
   `dispatchEvent`. A chosen file arrives there too.
-- The questions leave out what the tab's password fields hold and held. When a document
-  of the tab does not say that within half a second, the app sees only the
-  origin of the download's address, and `download` as its name.
+- The questions leave out what the tab's password fields hold and held. When a
+  document of the tab does not say that within half a second, the app sees only
+  the origin of the download's address, and `download` as its name.
+- While an unfinished download has the same name, Firefox numbers the next one,
+  and the app sees `report(1).txt`.
 - A PDF sent as an attachment is saved, not opened.
 
 ## Bumping
