@@ -24,9 +24,12 @@ pub(super) struct NotesPanel {
 impl NotesPanel {
     pub(super) fn new(cx: &mut Context<Shell>) -> Self {
         let view = cx.new(|_| {
-            NotesView::new(Some(|text, window, cx| {
-                sidebar_hint::build(text, None, Place::Pointer, window, cx)
-            }))
+            NotesView::new(
+                Some(|text, window, cx| {
+                    sidebar_hint::build(text, None, Place::Pointer, window, cx)
+                }),
+                Some("⌥⌘P"),
+            )
         });
         Self { view, events: None }
     }
@@ -85,6 +88,8 @@ impl Shell {
             conn: self.share_conn(),
             stays_on_tab: !own,
             scroll,
+            send_menu: true,
+            fills: false,
         };
         let panel = match &mut self.watching {
             Some(watch) if watch.notes.tab.is_some() => {

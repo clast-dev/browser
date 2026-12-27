@@ -71,6 +71,10 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                            document.querySelector('output').textContent = `Clicks: ${++clicks}`;
                          });
                      </script>"
+                } else if request.starts_with("GET /disabled ") {
+                    "<style>button { position: absolute; top: 0; width: 100px; height: 36px }</style>
+                     <button>First</button><button disabled style='left: 100px'>Disabled</button>
+                     <button style='left: 200px'>Last</button>"
                 } else {
                     ""
                 };
@@ -1046,6 +1050,232 @@ async fn a_watched_tab_is_annotated_moved_and_undone_before_the_agent_hears_of_i
     let grants = owner.browser().grants(Some(&grant.workspace)).await;
     assert_eq!(grants.unwrap(), []);
     agent.snapshot(&tab).await.unwrap();
+}
+
+/// #541: the person sends a note on a watched Chromium tab, reads the answer
+/// with its capture and resolves it.
+#[tokio::test]
+async fn a_watched_tabs_note_is_sent_read_and_resolved() {
+    let url = format!("{}/notes", fixtures(Arc::new(SlowPage::default())).await);
+    let (_daemon, endpoint) = daemon::start().await;
+    let mut owner = endpoint.driver().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let (commands, received) = mpsc::unbounded_channel();
+    let (updates, mut shown) = mpsc::channel(64);
+    tokio::spawn(watched_notes::run(
+        endpoint.clone(),
+        grant.workspace.clone(),
+        tab.clone(),
+        received,
+        updates,
+        |update| update,
+    ));
+    let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
+    let mut see = async |ready: &dyn Fn(&Frame) -> bool| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = shown.recv().await.expect("the notes still run");
+                assert_eq!(update.error, None);
+                if ready(&update.frame) {
+                    return update.frame.notes().items().first().cloned();
+                }
+            }
+        })
+        .await
+        .expect("the notes changed in time")
+    };
+
+    act(NotesAction::Annotate(tab.clone()));
+    let click = DriveInput::Click {
+        x: 40.0,
+        y: 18.0,
+        count: 1,
+    };
+    commands.send(NotesCommand::Input(click)).ok().unwrap();
+    see(&|frame| matches!(frame.notes().picker(&tab), Some(PickerState::Picked { .. }))).await;
+    act(NotesAction::Queue {
+        tab: tab.clone(),
+        text: "Make it green".into(),
+    });
+    act(NotesAction::Send(tab.clone()));
+    let status = |frame: &Frame, status| {
+        let note = frame.notes().items().first();
+        note.is_some_and(|note| note.status == status)
+    };
+    let sent = see(&|frame| status(frame, NoteStatus::Open)).await.unwrap();
+
+    let request = sent.request_revision.unwrap();
+    let id = &sent.note;
+    let ack = agent.notes().acknowledge_note_at(id, request).await;
+    ack.unwrap();
+    let answer = "It is green now";
+    let answered = agent.notes().answer_note_at(id, request, answer).await;
+    answered.unwrap();
+    let answered = see(&|frame| {
+        status(frame, NoteStatus::Answered) && frame.notes().capture(&sent.note).is_some()
+    })
+    .await
+    .unwrap();
+    assert_eq!(answered.answer.unwrap().text, "It is green now");
+
+    act(NotesAction::Resolve(sent.note.clone()));
+    see(&|frame| status(frame, NoteStatus::Resolved)).await;
+    let listed = agent.notes().list_notes(true).await.unwrap();
+    assert_eq!(listed[0].status, NoteStatus::Resolved);
+}
+
+/// #541: Add right after a click pins the note where the person clicked, and
+/// notes that ended take no command they would not answer.
+#[tokio::test]
+async fn a_note_follows_the_last_click_and_ended_notes_take_no_more() {
+    let url = format!("{}/notes", fixtures(Arc::new(SlowPage::default())).await);
+    let (_daemon, endpoint) = daemon::start().await;
+    let mut owner = endpoint.driver().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let (commands, received) = mpsc::unbounded_channel();
+    let (updates, mut shown) = mpsc::channel(64);
+    tokio::spawn(watched_notes::run(
+        endpoint.clone(),
+        grant.workspace.clone(),
+        tab.clone(),
+        received,
+        updates,
+        |update| update,
+    ));
+    let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
+    let click = |x: f64| {
+        let input = DriveInput::Click {
+            x,
+            y: 18.0,
+            count: 1,
+        };
+        commands.send(NotesCommand::Input(input)).ok().unwrap();
+    };
+    let mut see = async |ready: &dyn Fn(&watched_notes::Update) -> bool| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = shown.recv().await.expect("the notes still run");
+                if ready(&update) {
+                    // Without a wait: what is asserted next held then.
+                    return (update, commands.is_closed());
+                }
+            }
+        })
+        .await
+        .expect("the notes changed in time")
+    };
+
+    act(NotesAction::Annotate(tab.clone()));
+    click(40.0);
+    let picked = |update: &watched_notes::Update| {
+        let picker = update.frame.notes().picker(&tab);
+        matches!(picker, Some(PickerState::Picked { .. }))
+    };
+    see(&picked).await;
+    click(190.0);
+    act(NotesAction::Queue {
+        tab: tab.clone(),
+        text: "Not this one".into(),
+    });
+    let (added, _) = see(&|update| update.done == Done::Add).await;
+    assert_eq!(added.error, None);
+    let note = &added.frame.notes().items()[0];
+    assert!(note.element.text.contains("Remove target"), "{note:?}");
+
+    let grants = owner.browser().grants(Some(&grant.workspace)).await;
+    let notes = grants.unwrap().remove(0);
+    let revoked = owner
+        .browser()
+        .revoke_grant(Some(&grant.workspace), &notes.grant);
+    revoked.await.unwrap();
+    let (_, closed) = see(&|update| update.done == Done::Ended).await;
+    assert!(closed, "a command sent now would go unanswered");
+}
+
+/// #541: a click on a disabled button picks nothing and nobody hears so. An
+/// Add says it once, and no later click passes for that one.
+#[tokio::test]
+async fn an_add_after_a_click_without_a_pick_is_refused_once() {
+    let url = format!("{}/disabled", fixtures(Arc::new(SlowPage::default())).await);
+    let (_daemon, endpoint) = daemon::start().await;
+    let mut owner = endpoint.driver().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let (commands, received) = mpsc::unbounded_channel();
+    let (updates, mut shown) = mpsc::channel(64);
+    tokio::spawn(watched_notes::run(
+        endpoint.clone(),
+        grant.workspace.clone(),
+        tab.clone(),
+        received,
+        updates,
+        |update| update,
+    ));
+    let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
+    let click = |x: f64| {
+        let input = DriveInput::Click {
+            x,
+            y: 18.0,
+            count: 1,
+        };
+        commands.send(NotesCommand::Input(input)).ok().unwrap();
+    };
+    let add = || {
+        act(NotesAction::Queue {
+            tab: tab.clone(),
+            text: "Make it green".into(),
+        });
+    };
+    let mut see = async |ready: &dyn Fn(&watched_notes::Update) -> bool| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = shown.recv().await.expect("the notes still run");
+                if ready(&update) {
+                    return update;
+                }
+            }
+        })
+        .await
+        .expect("the notes changed in time")
+    };
+    act(NotesAction::Annotate(tab.clone()));
+    click(50.0);
+    see(&|update| {
+        let picker = update.frame.notes().picker(&tab);
+        matches!(picker, Some(PickerState::Picked { .. }))
+    })
+    .await;
+    click(150.0);
+    add();
+    let refused = see(&|update| update.done == Done::Add).await;
+    assert!(refused.error.is_some());
+    assert!(refused.frame.notes().items().is_empty());
+    click(250.0);
+    add();
+    let added = see(&|update| update.done == Done::Add).await;
+    assert_eq!(added.error, None);
+    let note = &added.frame.notes().items()[0];
+    assert!(note.element.text.contains("First"), "{note:?}");
 }
 
 #[tokio::test]

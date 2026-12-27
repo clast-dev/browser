@@ -7,7 +7,7 @@ use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
 use gpui::{
     AnyView, App, AppContext as _, Bounds, Context, Div, Entity, EventEmitter, FocusHandle,
     Focusable as _, Image, ImageFormat, ObjectFit, Pixels, Point, ScrollHandle, SharedString,
-    Stateful, StyledImage as _, Subscription, Window, div, img, prelude::*,
+    Stateful, StyledImage as _, Subscription, Window, div, img, point, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -19,7 +19,7 @@ use gpui_kit_assets::IconName;
 
 use super::theme;
 use crate::notes::RoundCapture;
-use crate::{Frame, NotesAction};
+use crate::{Frame, NotesAction, TabRow};
 
 /// Builds the hint a window wants to show beside the page.
 pub(crate) type NotesHint = fn(&str, &mut Window, &mut App) -> AnyView;
@@ -36,6 +36,10 @@ pub(crate) struct NotesFacts {
     pub stays_on_tab: bool,
     /// A window can keep one scroll position while it swaps between Notes views.
     pub scroll: Option<ScrollHandle>,
+    /// The window opens a menu for [`NotesEvent::SendMenu`].
+    pub send_menu: bool,
+    /// The panel fills what the window gives it instead of sizing itself.
+    pub fills: bool,
 }
 
 #[derive(Clone)]
@@ -73,8 +77,12 @@ pub(crate) struct NotesView {
     frame: Frame,
     facts: NotesFacts,
     hint: NotesHint,
+    /// The window's keys that pick an element for a reply.
+    pick_keys: Option<&'static str>,
     /// The Other tabs group is expanded; it starts collapsed.
     others: bool,
+    /// Scrolls the field of the edit into view the next time it is drawn.
+    reveal: Rc<Cell<bool>>,
     // An answer may be replaced while its capture is open.
     capture_focus: HashMap<String, [FocusHandle; 2]>,
     edit: Option<NoteEdit>,
@@ -245,13 +253,15 @@ impl AnswerImage {
 }
 
 impl NotesView {
-    pub(crate) fn new(hint: Option<NotesHint>) -> Self {
+    pub(crate) fn new(hint: Option<NotesHint>, pick_keys: Option<&'static str>) -> Self {
         Self {
             frame: Frame::default(),
             facts: NotesFacts::default(),
             hint: hint
                 .unwrap_or(|text, window, cx| Tooltip::new(text.to_owned()).build(window, cx)),
+            pick_keys,
             others: false,
+            reveal: Rc::default(),
             capture_focus: HashMap::new(),
             edit: None,
             images: HashMap::new(),
@@ -271,14 +281,14 @@ impl NotesView {
     fn hinted(
         &self,
         id: &'static str,
-        text: &'static str,
+        text: impl Into<SharedString>,
         child: impl IntoElement,
     ) -> Stateful<Div> {
-        let hint = self.hint;
+        let (hint, text) = (self.hint, text.into());
         div()
             .id(id)
             .flex_shrink_0()
-            .tooltip(move |window, cx| hint(text, window, cx))
+            .tooltip(move |window, cx| hint(&text, window, cx))
             .child(child)
     }
 
@@ -341,12 +351,67 @@ impl NotesView {
         );
     }
 
+    /// Nobody will answer the edit that was dispatched: it can be sent again.
+    pub(crate) fn release_edit(&mut self, error: String, cx: &mut Context<Self>) {
+        if self.edit.as_ref().is_some_and(|edit| edit.pending) {
+            self.finish_edit(Some(error), cx);
+        }
+    }
+
+    /// What the person wrote in the panel and has not sent or saved.
+    pub(crate) fn unsent(&self, cx: &App) -> Option<SharedString> {
+        let edit = self.edit.as_ref()?;
+        let text = edit.input.editor.read(cx).value();
+        let notes = self.frame.notes().items();
+        let saved = edit.kind == EditorKind::Edit
+            && (notes.iter()).any(|note| note.note == edit.note && note.text == *text);
+        (!text.trim().is_empty() && !saved).then_some(text)
+    }
+
     /// After a pick, give the reply's field the keys back when laying out the page.
     pub(crate) fn take_reply_focus(&mut self, cx: &App) -> Option<FocusHandle> {
-        if !std::mem::take(&mut self.refocus) {
-            return None;
-        }
+        std::mem::take(&mut self.refocus).then(|| self.edit_focus(cx))?
+    }
+
+    /// The field of the open edit or reply.
+    pub(crate) fn edit_focus(&self, cx: &App) -> Option<FocusHandle> {
         Some(self.edit.as_ref()?.input.editor.focus_handle(cx))
+    }
+
+    /// Opens the group of the other tabs if the edit is in it.
+    fn open_edit_group(&mut self, shown: Option<&Tab>) {
+        let (_, others) = self.frame.notes().split(shown);
+        let edit = self.edit.as_ref();
+        self.others |= edit.is_some_and(|edit| others.iter().any(|note| note.note == edit.note));
+    }
+
+    /// Brings the field of the edit into view.
+    pub(crate) fn reveal_edit(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown_tab().map(|entry| entry.tab.clone());
+        self.open_edit_group(shown.as_ref());
+        self.reveal.set(true);
+        cx.notify();
+    }
+
+    /// `field`, which [`Self::reveal_edit`] scrolls to.
+    fn revealed(&self, field: impl IntoElement) -> impl IntoElement {
+        let (reveal, scroll) = (self.reveal.clone(), self.facts.scroll.clone());
+        let bring = move |field: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+            let Some(scroll) = scroll.filter(|_| reveal.take()) else {
+                return;
+            };
+            let list = scroll.bounds();
+            let by = (list.bottom() - field.bottom()).min(px(0.));
+            let by = by.max(list.top() - field.top());
+            scroll.set_offset(scroll.offset() + point(px(0.), by));
+            window.defer(cx, |window, _| window.refresh());
+        };
+        let bring = gpui::canvas(bring, |_, (), _, _| {});
+        div()
+            .debug_selector(|| "note-field".into())
+            .relative()
+            .child(bring.absolute().size_full())
+            .child(field)
     }
 
     pub(crate) fn finish_edit(&mut self, error: Option<String>, cx: &mut Context<Self>) {
@@ -436,27 +501,25 @@ impl NotesView {
                 }
             }
         }
-        if let Some(active) = next.active()
-            && previous.active().is_none_or(|tab| tab.tab != active.tab)
-            && self.edit.as_ref().is_some_and(|edit| {
-                next.notes()
-                    .items()
-                    .iter()
-                    .any(|note| note.note == edit.note && note.tab != active.tab.0)
-            })
-        {
-            self.others = true;
-        }
+        let tab = |frame: &Frame| frame.active().map(|entry| entry.tab.clone());
+        let left = tab(previous) != tab(next);
         self.frame = next.clone();
+        if left {
+            self.open_edit_group(tab(next).as_ref());
+        }
         cx.notify();
+    }
+
+    /// The tab the notes are about. A watched tab that closed is not the one
+    /// they moved on to.
+    fn shown_tab(&self) -> Option<&TabRow> {
+        let active = self.frame.active();
+        active.filter(|entry| self.facts.shown.as_ref() == Some(&entry.tab))
     }
 
     fn panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let notes = self.frame.notes();
-        // A watched tab that closed is not the one the notes moved on to.
-        let active = self.frame.active();
-        let active = active.filter(|entry| self.facts.shown.as_ref() == Some(&entry.tab));
-        let active = active.map(|entry| {
+        let active = self.shown_tab().map(|entry| {
             let title = if entry.title.is_empty() {
                 entry.url.clone()
             } else {
@@ -469,9 +532,13 @@ impl NotesView {
         let theme = cx.theme().clone();
         div()
             .id("notes-panel")
-            .w(theme::ui(320.))
-            .max_w(gpui::relative(0.42))
-            .flex_shrink_0()
+            .map(|panel| match self.facts.fills {
+                true => panel.size_full(),
+                false => panel
+                    .w(theme::ui(320.))
+                    .max_w(gpui::relative(0.42))
+                    .flex_shrink_0(),
+            })
             .flex()
             .flex_col()
             .border_l_1()
@@ -571,7 +638,7 @@ impl NotesView {
                         cx.emit(NotesEvent::Handover(handover.target.clone(), main));
                     })),
             )
-            .child(
+            .children(self.facts.send_menu.then(|| {
                 div()
                     .relative()
                     .flex_shrink_0()
@@ -595,8 +662,8 @@ impl NotesView {
                                     items: HandoverWay::ALL.map(|way| menu.item(way)),
                                 });
                             })),
-                    ),
-            )
+                    )
+            }))
     }
 
     fn other_tabs_header(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -604,6 +671,7 @@ impl NotesView {
         let label = format!("Other tabs ({count})");
         div()
             .id("notes-other-tabs")
+            .debug_selector(|| "notes-other-tabs".into())
             .flex()
             .items_center()
             .gap_1()
@@ -729,14 +797,14 @@ impl NotesView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(
+            .child(self.revealed(
                 Textarea::new(&edit.input.editor)
                     .accessibility_id("note-reply-text")
                     .aria_label("Reply text")
                     .readonly(edit.pending)
                     .h(theme::ui(76.))
                     .w_full(),
-            )
+            ))
             .child(self.reply_pick(note, edit.pending, cx))
             .when(elsewhere, |editor| {
                 editor.child(
@@ -817,6 +885,7 @@ impl NotesView {
             None => "Pick again, or send the reply without it.",
         };
         let blocked = self.repick_blocked(note).filter(|_| !picking);
+        let [tooltip, advice] = pick_hints(self.pick_keys);
         let tab = Tab(note.tab.clone());
         let say = |color, text: SharedString| {
             div()
@@ -852,7 +921,7 @@ impl NotesView {
                     .child(
                         self.hinted(
                             "note-pick-again-hint",
-                            blocked.unwrap_or("Pick an element for this reply (⌥⌘P)"),
+                            blocked.map_or(tooltip, SharedString::from),
                             Button::new("note-pick-again")
                                 .accessibility_id("note-pick-again")
                                 .small()
@@ -894,11 +963,7 @@ impl NotesView {
                     theme.muted_foreground,
                     format!("Nothing was picked. {next}").into(),
                 )),
-                None if picked.is_none() => area.child(say(
-                    theme.muted_foreground,
-                    "To show an open menu or a hover, set it up on the page first, then press ⌥⌘P."
-                        .into(),
-                )),
+                None if picked.is_none() => area.child(say(theme.muted_foreground, advice)),
                 None => area,
             })
     }
@@ -945,12 +1010,14 @@ impl NotesView {
                 )
             })
             .child(
-                Textarea::new(&edit.input.editor)
-                    .accessibility_id("note-edit-text")
-                    .aria_label("Edited note text")
-                    .readonly(edit.pending)
-                    .h(theme::ui(76.))
-                    .w_full(),
+                self.revealed(
+                    Textarea::new(&edit.input.editor)
+                        .accessibility_id("note-edit-text")
+                        .aria_label("Edited note text")
+                        .readonly(edit.pending)
+                        .h(theme::ui(76.))
+                        .w_full(),
+                ),
             )
             .when_some(edit.error.clone(), |editor, error| {
                 editor.child(
@@ -1644,6 +1711,19 @@ fn show_returned_slot(carried_round: Option<u64>, available: bool, cached: bool)
     carried_round.is_none() || !available || cached
 }
 
+/// What the button that picks an element for a reply says, and when to use it,
+/// in a window that also does it with `keys`.
+fn pick_hints(keys: Option<&str>) -> [SharedString; 2] {
+    let (after, how) = match keys {
+        Some(keys) => (format!(" ({keys})"), format!("press {keys}")),
+        None => (String::new(), "choose Pick again".into()),
+    };
+    [
+        format!("Pick an element for this reply{after}").into(),
+        format!("To show an open menu or a hover, set it up on the page first, then {how}.").into(),
+    ]
+}
+
 fn note_status(status: NoteStatus) -> &'static str {
     match status {
         NoteStatus::Draft => "Private",
@@ -1699,7 +1779,7 @@ mod tests {
         let mut opened = None;
         let (_, window) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| {
-                let mut view = NotesView::new(None);
+                let mut view = NotesView::new(None, None);
                 show(&mut view, frame, cx);
                 view
             });
@@ -1732,6 +1812,7 @@ mod tests {
             agent: true,
             shareable: true,
             conn: Some(1),
+            send_menu: true,
             ..NotesFacts::default()
         });
         view.set_frame(frame, cx);
@@ -1923,6 +2004,30 @@ mod tests {
         assert_eq!(capture.comparison, Err("Returned image unavailable"));
         assert!(!capture.after);
         cx.read(|cx| assert_eq!(capture.focus, view.read(cx).pinned["n1"].focus));
+    }
+
+    #[gpui::test]
+    fn only_changed_words_are_unsent(cx: &mut TestAppContext) {
+        let (view, _, mut window) = panel(cx, &frame(NoteStatus::Draft, None), true);
+        let unsent = |window: &mut VisualTestContext| {
+            window.read(|cx| view.read(cx).unsent(cx).map(String::from))
+        };
+        assert_eq!(unsent(&mut window), None);
+        click(&mut window, "note-edit-n1");
+        assert_eq!(unsent(&mut window), None, "as it was saved");
+        window.simulate_input("New: ");
+        let words = unsent(&mut window).unwrap();
+        assert!(words.contains("New: ") && words.contains("Original text"));
+    }
+
+    #[test]
+    fn a_window_without_keys_for_a_pick_names_its_button() {
+        let [tooltip, advice] = pick_hints(Some("⌥⌘P"));
+        assert_eq!(tooltip, "Pick an element for this reply (⌥⌘P)");
+        assert!(advice.ends_with("on the page first, then press ⌥⌘P."));
+        let [tooltip, advice] = pick_hints(None);
+        assert_eq!(tooltip, "Pick an element for this reply");
+        assert!(advice.ends_with("on the page first, then choose Pick again."));
     }
 
     #[test]

@@ -349,7 +349,7 @@ impl Annotation {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl Annotation {
     pub(super) fn moves(&self) -> usize {
         self.targets.len().saturating_sub(1)
@@ -426,6 +426,53 @@ impl NotesFrame {
         }
     }
 
+    /// Answers the pinned notes with captures that line up with the first.
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(crate) fn answer_for_test(&mut self) {
+        let metadata = NoteCapture {
+            target: clast_browser_sdk::NoteCaptureTarget::Element("e1".into()),
+            geometry: Some(clast_browser_sdk::CaptureGeometry {
+                viewport: [800., 400.],
+                crop: [0., 0., 2., 1.],
+                scale: 1.,
+            }),
+        };
+        for (id, image) in &mut self.pinned {
+            image.metadata = Some(metadata.clone());
+            let answer = NoteAnswer {
+                text: "Done".into(),
+                url: "http://a.test/".into(),
+                revision: 1,
+                element_missing: false,
+                screenshot: true,
+                round: Some(1),
+            };
+            let note = self.notes.iter_mut().find(|note| note.note == *id);
+            note.unwrap().answer = Some(answer.clone());
+            let image = image.clone();
+            self.captures.insert(id.clone(), Capture { answer, image });
+        }
+    }
+
+    /// Adds a pick of the element at `bounds` on `tab`.
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(crate) fn pick_for_test(&mut self, tab: &Tab, bounds: clast_browser_sdk::Bounds) {
+        let annotation = self.annotations.entry(tab.0.clone()).or_default();
+        annotation.picks += 1;
+        let reference = format!("e{}", annotation.picks);
+        annotation.targets.push(TargetBox {
+            reference: reference.clone(),
+            revision: 1,
+            bounds,
+            scrolls: annotation.scrolls,
+        });
+        let state = PickerState::Picked {
+            reference,
+            revision: 1,
+        };
+        self.picker.insert(tab.0.clone(), state);
+    }
+
     pub fn items(&self) -> &[Note] {
         &self.notes
     }
@@ -497,7 +544,7 @@ impl NotesFrame {
     }
 
     /// The page scrolled since the tab's target was picked.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     pub(crate) fn target_moved(&self, tab: &Tab) -> bool {
         self.annotations.get(&tab.0).is_some_and(|annotation| {
             let target = annotation.targets.last();
@@ -548,9 +595,17 @@ impl NotesFrame {
         pick.as_ref().map(|pick| pick.pick)
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     pub(crate) fn target(&self, tab: &Tab) -> Option<&TargetBox> {
         self.annotations.get(&tab.0)?.targets.last()
+    }
+
+    /// The connection that picked is gone, and its picks with it.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn end_picks(&mut self) {
+        self.annotations.clear();
+        self.picker.clear();
+        self.repick = None;
     }
 
     fn arm_move(&mut self, tab: &Tab) {
