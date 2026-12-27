@@ -10,6 +10,7 @@ use clast_browser_view::personal::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::PERSONAL_CRASHED;
 use crate::macos::personal::{Reply, row};
 
 use super::{Frame, FrameSlot, Stream, StreamWindow, Update, WatchStart, WatchUpdate};
@@ -173,6 +174,9 @@ impl Frames for PersonalFrames {
     }
 }
 
+/// How often a page is asked whether it crashed: no event says so.
+const CRASH_LOOK: Duration = Duration::from_millis(200);
+
 /// The wait before a page is asked again that could not say where it is.
 const REREAD: Duration = Duration::from_millis(100);
 
@@ -190,6 +194,9 @@ async fn stream_page(
     let mut loads = context.loading();
     // The load state the window last heard.
     let mut told = None;
+    let mut crashed = false;
+    let mut look = tokio::time::interval(CRASH_LOOK);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         dismiss_dialog(context, tab, slot, updates, waiting)
             .await
@@ -240,6 +247,16 @@ async fn stream_page(
                     break;
                 }
                 // Also while the load's end may come without an event.
+                _ = look.tick() => {
+                    if context.crashed(tab).await != crashed {
+                        crashed = !crashed;
+                        let crash = Update::Personal(Reply::Crashed(slot.clone(), crashed));
+                        if updates.send(crash).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    continue;
+                }
                 () = &mut reread, if told != Some(loading) || loading != followed => break,
             };
             match event {
@@ -340,14 +357,16 @@ impl Drive for PersonalDrive {
             EngineInput::Compose { text, .. } if !text.is_empty() => self.composing = true,
             _ => {}
         }
-        let reply = self
-            .context
-            .drive_popups(&self.tab, &engine)
-            .await
-            .map_err(refused)?;
-        if matches!(engine, EngineInput::Up { .. } | EngineInput::Click { .. }) {
-            self.pressed = false;
+        let reply = self.context.drive_popups(&self.tab, &engine).await;
+        // As in the engine: a release that opens a dialog is one, and a page
+        // that crashed holds nothing.
+        let releases = matches!(engine, EngineInput::Up { .. } | EngineInput::Click { .. });
+        match &reply {
+            Ok(_) | Err(EngineError::DialogOpened(_)) if releases => self.pressed = false,
+            Err(EngineError::PageCrashed) => (self.pressed, self.composing) = (false, false),
+            _ => {}
         }
+        let reply = reply.map_err(refused)?;
         match &engine {
             EngineInput::Down { .. } | EngineInput::Click { .. } | EngineInput::Text(_) => {
                 self.composing = false;
@@ -401,7 +420,11 @@ impl Drive for PersonalDrive {
 }
 
 fn refused(error: EngineError) -> DriveError {
-    let message = format!("Your input did not reach the tab: {error}");
+    let message = match error {
+        // The engine's own words are for an agent.
+        EngineError::PageCrashed => PERSONAL_CRASHED.into(),
+        _ => format!("Your input did not reach the tab: {error}"),
+    };
     match error {
         // The page event handles dialogs, including those from timers.
         EngineError::DialogOpened(_) | EngineError::DialogOpen(_) => DriveError::Dialog(None),
@@ -540,6 +563,70 @@ mod tests {
         })
         .await
         .unwrap();
+        browser.shutdown().await;
+    }
+
+    /// On show when its page crashes, and shown again after that.
+    #[tokio::test]
+    async fn a_crashed_personal_page_says_so_until_it_loads_again() {
+        async fn until(received: &mut mpsc::Receiver<Update>, crashed: bool) {
+            let heard = async {
+                loop {
+                    match received.recv().await.unwrap() {
+                        Update::Personal(Reply::Crashed(_, now)) if now == crashed => return,
+                        Update::Watch(_, WatchUpdate::DriveFailed(message)) => {
+                            assert_eq!(message, PERSONAL_CRASHED);
+                        }
+                        Update::Watch(_, WatchUpdate::Ended(message)) => panic!("{message}"),
+                        _ => {}
+                    }
+                }
+            };
+            let heard = tokio::time::timeout(Duration::from_secs(5), heard).await;
+            heard.unwrap_or_else(|_| panic!("the window never hears crashed: {crashed}"));
+        }
+        let state = tempfile::tempdir().unwrap();
+        let mut browser = Personal::new(state.path().to_owned());
+        let tab = browser.open().await.unwrap();
+        let context = browser.context().unwrap().clone();
+        let show = || {
+            let (watch, start) =
+                super::super::Watching::personal(clast_browser_sdk::Tab(tab.0.clone()));
+            let (updates, received) = mpsc::channel(16);
+            let stream = Stream::personal(context.clone(), start, updates);
+            (watch, received, stream)
+        };
+        let (watch, mut received, stream) = show();
+        let _ = context.navigate(&tab, "chrome://crash").await;
+        until(&mut received, true).await;
+        drop((watch, received, stream));
+
+        let (watch, mut received, _stream) = show();
+        until(&mut received, true).await;
+        // The click is refused in the words of the strip, and leaves no button down: the page still
+        // takes a size once it is back.
+        let (x, y) = (5.0, 5.0);
+        for input in [
+            DriveInput::Down { x, y, count: 1 },
+            DriveInput::Up { x, y, count: 1 },
+            DriveInput::Navigate {
+                url: "about:blank".into(),
+            },
+        ] {
+            watch.drive.send(DriveCommand::Input(input)).unwrap();
+        }
+        until(&mut received, false).await;
+        let size = [640.0, 480.0];
+        let view = DriveCommand::View { size, scale: 1.0 };
+        watch.drive.send(view).unwrap();
+        let sized = async {
+            // An update comes only for the first frame that nobody took.
+            while watch.slot.take().is_none_or(|f| f.css_size != Some(size)) {
+                received.recv().await.unwrap();
+            }
+        };
+        let sized = tokio::time::timeout(Duration::from_secs(5), sized).await;
+        sized.expect("the page takes the size of its view");
         browser.shutdown().await;
     }
 
