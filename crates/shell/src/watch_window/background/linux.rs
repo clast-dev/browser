@@ -116,8 +116,8 @@ pub(super) fn offer(
     tasks.spawn(offer_item(events, sessions));
 }
 
-/// Each panel that comes gets a new item: only a start checks that a panel
-/// shows it.
+/// Each panel that comes gets a new item: the last one ended when its panel
+/// went.
 async fn offer_item(
     events: mpsc::UnboundedSender<Event>,
     mut sessions: watch::Receiver<Option<Vec<SessionInfo>>>,
