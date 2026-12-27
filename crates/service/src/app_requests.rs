@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::{AppDecision, AppRequests, AppState, Moment, TabId, download_name};
-use clast_browser_protocol::{AppAnswer, AppRequestEnd, AppWant, FileActivity, FileOutcome};
+use clast_browser_protocol::{
+    AppAnswer, AppRequestEnd, AppWant, Download, DownloadState, FileActivity, FileOutcome,
+};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio::time::Instant;
@@ -37,6 +39,18 @@ struct State {
     /// How often an agent put files in an input of the page, by tab.
     uploads: HashMap<String, u64>,
     notices: VecDeque<(String, FileActivity, FileOutcome)>,
+    /// The latest downloads, oldest first.
+    downloads: VecDeque<Listed>,
+    /// The id of the last download.
+    last_download: u64,
+}
+
+/// A download for the workspace's agents.
+struct Listed {
+    /// The question about it, if an app was asked.
+    request: Option<u64>,
+    /// Its path is where the app wants it, until it is there.
+    download: Download,
 }
 
 // Unique across workspaces, including when two apps answer on the same host.
@@ -50,6 +64,8 @@ struct Pending {
     deadline: Instant,
     answer: oneshot::Sender<AppAnswer>,
     timer: tokio::task::AbortHandle,
+    /// Before the engine withdraws it.
+    page_went: bool,
 }
 
 impl Pending {
@@ -80,6 +96,8 @@ impl Default for Broker {
                 saving: HashSet::new(),
                 uploads: HashMap::new(),
                 notices: VecDeque::new(),
+                downloads: VecDeque::new(),
+                last_download: 0,
             }),
         }
     }
@@ -107,8 +125,36 @@ impl State {
                 request: *request,
                 reason: AppRequestEnd::Cancelled,
             });
+            self.becomes(*request, DownloadState::Cancelled);
         }
         cancelled.into_iter().map(|(_, p)| p).collect()
+    }
+
+    fn list(&mut self, request: Option<u64>, tab: &str, state: DownloadState) {
+        if self.downloads.len() == EVENT_BUFFER {
+            self.downloads.pop_front();
+        }
+        self.last_download += 1;
+        let download = Download {
+            id: self.last_download,
+            tab: tab.to_owned(),
+            state,
+            path: None,
+        };
+        self.downloads.push_back(Listed { request, download });
+    }
+
+    /// The download that `request` was about, if the list still has it.
+    fn listed(&mut self, request: u64) -> Option<&mut Download> {
+        let mut listed = self.downloads.iter_mut();
+        let listed = listed.find(|listed| listed.request == Some(request));
+        listed.map(|listed| &mut listed.download)
+    }
+
+    fn becomes(&mut self, request: u64, state: DownloadState) {
+        if let Some(download) = self.listed(request) {
+            download.state = state;
+        }
     }
 
     /// The browser context went, and its approved downloads with it.
@@ -119,6 +165,7 @@ impl State {
         for request in std::mem::take(&mut self.saving) {
             let saved = false;
             self.send(Event::AppDownloadEnded { request, saved });
+            self.becomes(request, DownloadState::Failed);
         }
     }
 }
@@ -176,13 +223,30 @@ impl Broker {
             return;
         }
         broker.attached.send_replace(AppState::Detached);
+        let open: Vec<u64> = state.pending.keys().copied().collect();
         let cancelled = state.cancel(None);
+        for request in open {
+            state.becomes(request, DownloadState::Refused);
+        }
         drop(state);
         for pending in cancelled {
             let activity = pending.want.activity();
             drop(pending.answer);
             Self::publish(events, pending.tab, activity, FileOutcome::Refused);
         }
+    }
+
+    /// `to_agent` says whether the reader may see the paths that apps share.
+    pub(super) fn downloads(&self, to_agent: bool) -> Vec<Download> {
+        let state = lock(&self.state);
+        let downloads = state.downloads.iter().map(|listed| {
+            let mut download = listed.download.clone();
+            if !to_agent || download.state != DownloadState::Finished {
+                download.path = None;
+            }
+            download
+        });
+        downloads.collect()
     }
 
     pub(super) fn notice(&self, tab: &str) -> Option<Notice> {
@@ -323,6 +387,9 @@ impl AppRequests for Sink {
             None
         };
         if let Some(outcome) = refused {
+            if activity == FileActivity::Download {
+                state.list(None, &tab, ended_as(outcome));
+            }
             drop(state);
             Broker::publish(&self.events, tab, activity, outcome);
             return None;
@@ -356,8 +423,12 @@ impl AppRequests for Sink {
             deadline,
             answer,
             timer,
+            page_went: false,
         };
         state.send(pending.event(request));
+        if activity == FileActivity::Download {
+            state.list(Some(request), &pending.tab, DownloadState::Asked);
+        }
         state.pending.insert(request, pending);
         Some(AppDecision::new(request, receiver, move || {
             let Some(events) = events.upgrade() else {
@@ -372,8 +443,21 @@ impl AppRequests for Sink {
                 request,
                 reason: AppRequestEnd::Cancelled,
             });
+            state.becomes(
+                request,
+                match pending.page_went {
+                    true => DownloadState::Cancelled,
+                    false => DownloadState::Failed,
+                },
+            );
             true
         }))
+    }
+
+    fn page_went(&self, request: u64) {
+        if let Some(pending) = lock(&self.events.apps.state).pending.get_mut(&request) {
+            pending.page_went = true;
+        }
     }
 
     fn cancel(&self, tab: Option<&TabId>) {
@@ -403,9 +487,26 @@ impl AppRequests for Sink {
             let saved = outcome == FileOutcome::Finished;
             state.send(Event::AppDownloadEnded { request, saved });
         }
-        drop(state);
         let tab = client_tab(tab.0.clone(), self.epoch);
+        if activity == FileActivity::Download {
+            match request {
+                Some(request) => state.becomes(request, ended_as(outcome)),
+                None => state.list(None, &tab, ended_as(outcome)),
+            }
+        }
+        drop(state);
         Broker::publish(&self.events, tab, activity, outcome);
+    }
+}
+
+fn ended_as(outcome: FileOutcome) -> DownloadState {
+    match outcome {
+        FileOutcome::NoApp => DownloadState::NoApp,
+        FileOutcome::Refused => DownloadState::Refused,
+        FileOutcome::Timeout => DownloadState::Timeout,
+        FileOutcome::Finished => DownloadState::Finished,
+        FileOutcome::Failed => DownloadState::Failed,
+        FileOutcome::Unknown => DownloadState::Unknown,
     }
 }
 
@@ -418,6 +519,7 @@ fn expire(events: &Stream, request: u64) {
         request,
         reason: AppRequestEnd::Timeout,
     });
+    state.becomes(request, DownloadState::Timeout);
     drop(state);
     let activity = pending.want.activity();
     drop(pending.answer);
@@ -463,7 +565,11 @@ impl Registration {
 
     pub(super) async fn answer(&self, op: Op) -> Outcome {
         let answered = match op {
-            Op::AnswerAppRequest { request, answer } => self.resolve(request, answer).await,
+            Op::AnswerAppRequest {
+                request,
+                answer,
+                share_path,
+            } => self.resolve(request, answer, share_path).await,
             Op::DetachApp => {
                 self.detach();
                 Ok(())
@@ -475,7 +581,12 @@ impl Registration {
         answered.map_or_else(Outcome::Err, |()| Outcome::Ok(Reply::Done))
     }
 
-    async fn resolve(&self, request: u64, answer: AppAnswer) -> Result<(), ErrorBody> {
+    async fn resolve(
+        &self,
+        request: u64,
+        answer: AppAnswer,
+        share_path: bool,
+    ) -> Result<(), ErrorBody> {
         let broker = &self.events.apps;
         let unknown = || {
             err(
@@ -498,6 +609,13 @@ impl Registration {
         let valid = tokio::time::timeout_at(deadline, validate(&want, &answer))
             .await
             .map_err(|_| unknown())?;
+        let valid = match (&answer, share_path) {
+            (AppAnswer::Save { .. }, _) | (_, false) => valid,
+            _ => Err(err(
+                ErrorCode::BadRequest,
+                "only a saved download has a path to share",
+            )),
+        };
         let mut state = lock(&broker.state);
         if !state.apps.contains_key(&self.conn)
             || !state
@@ -514,10 +632,21 @@ impl Registration {
             .expect("still open under the lock");
         pending.timer.abort();
         let refused = answer == AppAnswer::Refuse;
-        let saves = matches!(answer, AppAnswer::Save { .. });
+        let path = match &answer {
+            AppAnswer::Save { path, .. } => Some(path.0.clone()),
+            _ => None,
+        };
         let delivered = pending.answer.send(answer).is_ok();
-        if delivered && saves {
+        if delivered && path.is_some() {
             state.saving.insert(request);
+        }
+        if let Some(download) = state.listed(request) {
+            download.state = match (delivered, refused) {
+                (false, _) => DownloadState::Cancelled,
+                (true, true) => DownloadState::Refused,
+                (true, false) => DownloadState::Saving,
+            };
+            download.path = path.filter(|_| share_path);
         }
         let reason = match (delivered, refused) {
             (false, _) => AppRequestEnd::Cancelled,
@@ -749,13 +878,13 @@ mod tests {
         Broker::revoke(&events, "first");
         let error = first
             .registration
-            .resolve(request, AppAnswer::Refuse)
+            .resolve(request, AppAnswer::Refuse, false)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::UnknownRequest);
         second
             .registration
-            .resolve(request, AppAnswer::Refuse)
+            .resolve(request, AppAnswer::Refuse, false)
             .await
             .unwrap();
         assert_eq!(answer.wait().await, Some(AppAnswer::Refuse));
@@ -820,7 +949,10 @@ mod tests {
             let mut app = Broker::attach(&events, 1, None).unwrap();
             let answer = sink.request(&tab, "null".into(), download(), &[]).unwrap();
             let request = answer.request();
-            app.registration.resolve(request, save()).await.unwrap();
+            app.registration
+                .resolve(request, save(), false)
+                .await
+                .unwrap();
             let done = || {
                 let (kind, outcome) = (FileActivity::Download, FileOutcome::Finished);
                 sink.report(&tab, kind, outcome, Some(request));
@@ -850,6 +982,83 @@ mod tests {
             );
             lock(&events.apps.state).stream = Some(broadcast::channel(EVENT_BUFFER).0);
         }
+    }
+
+    /// The path is shown only of a file that is there, and only when its app
+    /// shares it.
+    #[tokio::test]
+    async fn the_downloads_of_a_workspace_say_what_became_of_each() {
+        let events = Stream::new();
+        let sink = Broker::bind(&events, &Default::default(), 0);
+        let app = Broker::attach(&events, 1, None).unwrap();
+        let tab = TabId("t1".into());
+        let ask = || sink.request(&tab, "null".into(), download(), &[]).unwrap();
+        let last = || {
+            let last = events.apps.downloads(true).pop().unwrap();
+            (last.state, last.path)
+        };
+        let report = |outcome, request| {
+            sink.report(&tab, FileActivity::Download, outcome, request);
+        };
+        let AppAnswer::Save { path, .. } = save() else {
+            unreachable!()
+        };
+        for shares in [true, false] {
+            let answer = ask();
+            let request = answer.request();
+            assert_eq!(last(), (DownloadState::Asked, None));
+            let resolved = app.registration.resolve(request, save(), shares).await;
+            resolved.unwrap();
+            assert_eq!(last(), (DownloadState::Saving, None));
+            report(FileOutcome::Finished, Some(request));
+            let shown = shares.then(|| path.0.clone());
+            assert_eq!(last(), (DownloadState::Finished, shown));
+        }
+        // It can end with its browser.
+        let answer = ask();
+        let resolved = app.registration.resolve(answer.request(), save(), true);
+        resolved.await.unwrap();
+        events.apps.context_ended();
+        assert_eq!(last(), (DownloadState::Failed, None));
+
+        let sink = Broker::bind(&events, &Default::default(), 0);
+        let ask = || sink.request(&tab, "null".into(), download(), &[]).unwrap();
+        // Only a save has a path.
+        let refuses = ask();
+        let refuse = |shares| {
+            let request = refuses.request();
+            app.registration.resolve(request, AppAnswer::Refuse, shares)
+        };
+        let bad = refuse(true).await.unwrap_err();
+        assert_eq!(bad.code, ErrorCode::BadRequest);
+        refuse(false).await.unwrap();
+        assert_eq!(last(), (DownloadState::Refused, None));
+        let expires = ask();
+        expire(&events, expires.request());
+        assert_eq!(last(), (DownloadState::Timeout, None));
+        // The first word on one that ends by itself is the last.
+        let mut broken = ask();
+        assert!(broken.withdraw());
+        assert_eq!(last(), (DownloadState::Failed, None));
+        let mut left = ask();
+        sink.page_went(left.request());
+        assert!(left.withdraw());
+        assert_eq!(last(), (DownloadState::Cancelled, None));
+        let _open = ask();
+        drop(app);
+        assert_eq!(last(), (DownloadState::Refused, None));
+        let refused = sink.request(&tab, "null".into(), download(), &[]);
+        assert!(refused.is_none());
+        assert_eq!(last(), (DownloadState::NoApp, None));
+
+        // The latest stay.
+        for _ in 0..EVENT_BUFFER {
+            sink.request(&tab, "null".into(), download(), &[]);
+        }
+        let ids: Vec<u64> = events.apps.downloads(true).iter().map(|d| d.id).collect();
+        let first = 10;
+        let latest: Vec<u64> = (first..first + EVENT_BUFFER as u64).collect();
+        assert_eq!(ids, latest);
     }
 
     #[tokio::test]
@@ -893,17 +1102,27 @@ mod tests {
         let tab = TabId("t1".into());
         let saving = sink.request(&tab, "null".into(), download(), &[]).unwrap();
         let request = saving.request();
-        first.registration.resolve(request, save()).await.unwrap();
+        first
+            .registration
+            .resolve(request, save(), false)
+            .await
+            .unwrap();
         let mut waits = sink.request(&tab, "null".into(), download(), &[]).unwrap();
 
         assert!(matches!(
             first.registration.answer(Op::DetachApp).await,
             Outcome::Ok(Reply::Done)
         ));
-        let late = first.registration.resolve(waits.request(), save()).await;
+        let late = first
+            .registration
+            .resolve(waits.request(), save(), false)
+            .await;
         assert_eq!(late.unwrap_err().code, ErrorCode::UnknownRequest);
         let refuse = AppAnswer::Refuse;
-        let answered = second.registration.resolve(waits.request(), refuse).await;
+        let answered = second
+            .registration
+            .resolve(waits.request(), refuse, false)
+            .await;
         answered.unwrap();
         assert_eq!(waits.wait().await, Some(AppAnswer::Refuse));
 
@@ -978,7 +1197,7 @@ mod tests {
         assert!(decisions.remove(0).wait().await.is_none());
         let late = attached
             .registration
-            .resolve(request, AppAnswer::Refuse)
+            .resolve(request, AppAnswer::Refuse, false)
             .await
             .unwrap_err();
         assert_eq!(late.code, ErrorCode::UnknownRequest);
@@ -1010,7 +1229,7 @@ mod tests {
             panic!("missing app request");
         };
         app.registration
-            .resolve(request, AppAnswer::Refuse)
+            .resolve(request, AppAnswer::Refuse, false)
             .await
             .unwrap();
         assert_eq!(answer.wait().await, Some(AppAnswer::Refuse));

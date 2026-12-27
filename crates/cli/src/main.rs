@@ -64,6 +64,8 @@
 //! clast-browser run-page-script TAB SOURCE [--timeout-ms N]  # or - for stdin; private test Chromium only
 //! clast-browser site-brief TAB [--json FILE]
 //! clast-browser tabs
+//! clast-browser downloads             # what became of each, and its path if
+//!     # the app that saved it shares that
 //! clast-browser close TAB
 //! clast-browser request-human TAB login|captcha|confirm|other [DETAIL]  # prints the request id
 //! clast-browser request-human TAB --resolved  # ends the tab's request
@@ -189,8 +191,8 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{
     Level, MISSED_EVENTS, MessageFilter, NetworkFilter, REQUEST_RULE_FORM, RequestRule,
-    describe_accessibility, describe_certificate_hosts, describe_inspected, describe_messages,
-    describe_network, describe_request, describe_request_rules,
+    describe_accessibility, describe_certificate_hosts, describe_downloads, describe_inspected,
+    describe_messages, describe_network, describe_request, describe_request_rules,
 };
 use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
@@ -240,6 +242,7 @@ const USAGE: &str = concat!(
     "run-page-script TAB SOURCE|- [--timeout-ms N] | ",
     "site-brief TAB [--json FILE] | ",
     "tabs | ",
+    "downloads | ",
     "select TAB | ",
     "viewport TAB PRESET|WxH[@SCALE]|reset | ",
     "viewport-presets | ",
@@ -542,6 +545,7 @@ fn valid(args: &[&str]) -> bool {
             | ["workflow", "--file", _, "--tab", _]
             | ["workflow", "-", "--tab", _]
             | ["tabs"]
+            | ["downloads"]
             | ["close", _]
             | ["request-human", _, "--resolved"]
             | ["request-site-signin", _]
@@ -1409,6 +1413,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                     println!("{tab}\t{incarnation}\t{url}\t{title}{crashed}");
                 }
             }
+            ["downloads"] => println!("{}", describe_downloads(&c.list_downloads().await?)),
             ["viewport", t, choice] => {
                 let viewport =
                     clast_browser_sdk::parse_viewport(choice).map_err(Error::Protocol)?;

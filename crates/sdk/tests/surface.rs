@@ -45,6 +45,7 @@ const CORE: &[&str] = &[
     "open_tab",
     "close_tab",
     "list_tabs",
+    "list_downloads",
     "tab_info",
     "select_tab",
     "navigate",

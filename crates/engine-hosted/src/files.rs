@@ -13,6 +13,8 @@ use crate::{HostSession, Shared, Waiter};
 
 enum Open {
     Asked {
+        /// The broker's request.
+        asked: u64,
         /// None once the page that asked went.
         withdraw: Option<Withdraw>,
         /// What became of the download just as an app answered.
@@ -128,11 +130,14 @@ impl Files {
                 }
             }
             wire::HostEvent::AppRequestWithdrawn { request } => {
-                let withdraw = match lock(&self.open).get_mut(&request) {
-                    Some(Open::Asked { withdraw, .. }) => withdraw.take(),
+                let asked = match lock(&self.open).get_mut(&request) {
+                    Some(Open::Asked {
+                        asked, withdraw, ..
+                    }) => withdraw.take().map(|withdraw| (*asked, withdraw)),
                     _ => None,
                 };
-                if let Some(withdraw) = withdraw {
+                if let Some((asked, withdraw)) = asked {
+                    self.requests.page_went(asked);
                     withdraw();
                 }
             }
@@ -143,9 +148,13 @@ impl Files {
             } => {
                 let open = lock(&self.open).remove(&request);
                 match open {
-                    Some(Open::Asked { withdraw, ended }) => {
+                    Some(Open::Asked {
+                        asked,
+                        withdraw,
+                        ended,
+                    }) => {
                         if withdraw.is_some_and(|withdraw| withdraw()) {
-                            self.requests.report(&tab, activity, outcome, None);
+                            self.requests.report(&tab, activity, outcome, Some(asked));
                         } else {
                             let _ = ended.send((activity, outcome));
                         }
@@ -168,11 +177,16 @@ impl Files {
     fn wait(&self, request: u64, tab: TabId, mut decision: AppDecision) {
         let (ended, end) = oneshot::channel();
         let withdraw = decision.take_withdraw();
-        lock(&self.open).insert(request, Open::Asked { withdraw, ended });
+        let asked = decision.request();
+        let open = Open::Asked {
+            asked,
+            withdraw,
+            ended,
+        };
+        lock(&self.open).insert(request, open);
         let (open, host) = (self.open.clone(), self.host.clone());
         let requests = self.requests.clone();
         tokio::spawn(async move {
-            let asked = decision.request();
             let answer = decision.wait().await.unwrap_or(wire::AppAnswer::Refuse);
             let saves = matches!(answer, wire::AppAnswer::Save { .. });
             let waits = {
