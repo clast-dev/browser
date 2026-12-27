@@ -1624,7 +1624,7 @@ mod tests {
         ask(&view, cx);
         cx.simulate_keystrokes("escape");
         assert!(matches!(sent.act(), Some(NotesAction::Discard(_))));
-        update(&view, &answered(false), None, Done::Other, cx);
+        update(&view, &answered(false), None, Done::Annotate, cx);
         assert!(
             cx.debug_bounds("note-field").is_none(),
             "the dialog is there"
