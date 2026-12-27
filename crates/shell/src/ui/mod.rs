@@ -42,6 +42,7 @@ gpui_kit_assets::icon_assets!(
         Server,
         SquareMousePointer,
         StickyNote,
+        User,
         Users,
         Video
     ]

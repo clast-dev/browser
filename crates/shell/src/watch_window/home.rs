@@ -22,7 +22,7 @@ use super::history::HistoryWindow;
 use super::settings::SettingsWindow;
 use super::strip::next_poll;
 use super::usage::UsageWindow;
-use super::{Link, WatchWindow, connect_driver, replace_view};
+use super::{Link, WatchWindow, connect_driver, hint, replace_view};
 use crate::sessions::{Change, POLL_EVERY, SessionKey, lost};
 use crate::ui::sessions::{Layout, SessionsEvent, SessionsView};
 use crate::ui::{RAW_KEYS, theme};
@@ -204,6 +204,7 @@ impl HomeWindow {
         let view = cx.new(|_| {
             let mut view = SessionsView::new(Layout::Page);
             view.selected = left;
+            view.hint = Rc::new(|text, _, window, cx| hint(text.to_owned().into(), window, cx));
             view
         });
         let events = cx.subscribe_in(&view, window, |home, _, event, window, cx| match event {
@@ -414,7 +415,7 @@ impl Render for HomeWindow {
 mod tests {
     use std::path::Path;
 
-    use gpui::{Keystroke, TestAppContext, VisualTestContext};
+    use gpui::{Keystroke, TestAppContext, VisualTestContext, point, px, size};
     use gpui_component::Root;
 
     use super::super::shown;
@@ -458,8 +459,11 @@ mod tests {
         assert_eq!(failure(&missing, &endpoint), NOT_RUNNING);
     }
 
-    #[gpui::test]
-    fn the_keys_end_a_session_take_it_back_and_watch_it(cx: &mut TestAppContext) {
+    /// The start screen as the person comes back from watching `w1`, and
+    /// what the service lists: `w1` alone.
+    fn open(
+        cx: &mut TestAppContext,
+    ) -> (Entity<HomeWindow>, Vec<SessionInfo>, &mut VisualTestContext) {
         cx.update(crate::ui::init);
         let state = tempfile::tempdir().unwrap();
         // Nothing drives the runtime, so the service never answers.
@@ -469,9 +473,8 @@ mod tests {
         let endpoint = endpoint(state.path());
         let svg = cx.update(|cx| cx.svg_renderer());
         let mut home = None;
-        let window = cx.add_window(|window, cx| {
+        let (_, window) = cx.add_window_view(|window, cx| {
             let tasks = runtime.handle().clone();
-            // Back from watching `w1`.
             let left = Some(SessionKey {
                 id: "w1".into(),
                 created_ms: 0,
@@ -480,13 +483,19 @@ mod tests {
             home = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let home = home.unwrap();
-        let cx = &mut VisualTestContext::from_window(window.into(), cx);
-        let sessions: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([{
+        // Dropping it here would end tasks of the window still open.
+        std::mem::forget(runtime);
+        let sessions = serde_json::from_value(serde_json::json!([{
             "id": "w1", "created_ms": 0, "agents": 1, "tabs": 1, "provenance": "explicit",
             "state": "active", "engine": "chromium", "mode": "headless", "open_tabs": ["t1"],
         }]))
         .unwrap();
+        (home.unwrap(), sessions, window)
+    }
+
+    #[gpui::test]
+    fn the_keys_end_a_session_take_it_back_and_watch_it(cx: &mut TestAppContext) {
+        let (home, sessions, cx) = open(cx);
         let (asks, mut asked) = mpsc::unbounded_channel();
         home.update(cx, |home, cx| {
             home.asks = asks;
@@ -541,7 +550,51 @@ mod tests {
             let root = window.root::<Root>().flatten().unwrap();
             assert!(shown::<WatchWindow>(root.into(), cx).is_some());
         });
-        // Dropping it here would end tasks of the window still open.
-        std::mem::forget(runtime);
+    }
+
+    #[gpui::test]
+    fn a_tooltip_stays_inside_the_smallest_window(cx: &mut TestAppContext) {
+        let (home, sessions, window) = open(cx);
+        home.update(window, |home, cx| {
+            home.take(Update::Listed(1, Ok(sessions)), cx);
+        });
+        let view = home.read_with(window, |home, _| home.view.clone());
+        // The most lines a card of many tabs could have.
+        let hint = view.read_with(window, |view, _| view.hint.clone());
+        let lines = "A line of the card that is wider than the window is\n".repeat(40);
+        view.update(window, |view, cx| {
+            view.hint = Rc::new(move |_, _, window, cx| hint(&lines, None, window, cx));
+            cx.notify();
+        });
+        let states = [
+            (150, 260., 1.),
+            (90, 432., 1.),
+            (90, 432., 1.25),
+            (80, 260., 2.),
+        ];
+        for (percent, height, scale) in states {
+            window.update(|_, cx| theme::set_interface_size(percent, cx));
+            window.simulate_scale_factor_change(scale);
+            window.simulate_resize(size(px(420.), px(height)));
+            window.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::none());
+            window.run_until_parked();
+            let row = window.debug_bounds("session-w1").unwrap();
+            window.simulate_mouse_move(row.center(), None, Modifiers::none());
+            window.executor().advance_clock(Duration::from_secs(1));
+            window.run_until_parked();
+            let text = window.debug_bounds("hint").unwrap();
+            // The tooltip has a margin, a padding and a border around it,
+            // less what rounding takes.
+            let around = theme::ui(13.) * 0.875;
+            let bottom = px(height) - around;
+            assert!(
+                text.left() > px(0.) && text.right() < px(420.) - around,
+                "{text:?}"
+            );
+            assert!(
+                text.top() >= around && text.bottom() <= bottom,
+                "{percent}: {text:?}"
+            );
+        }
     }
 }
