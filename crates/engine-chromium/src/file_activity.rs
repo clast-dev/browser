@@ -9,13 +9,13 @@ use std::time::Duration;
 use clast_browser_engine::{
     AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, TabId,
 };
+use clast_browser_os::downloads::{self, Saves, Staging};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::cdp::{Cdp, Event};
-use crate::download_target::{self, Saves, Staging};
 
 const RECENT_DOWNLOADS: usize = 256;
 /// How long a new tab that shows a page may take to become a tab here.
@@ -932,7 +932,7 @@ impl Transfer {
         self.running = !complete;
         let saved = complete
             && tokio::task::spawn_blocking(move || {
-                download_target::save(
+                downloads::save(
                     &self.staging,
                     &self.guid,
                     Path::new(&path.0),

@@ -15,7 +15,12 @@ publish = true
 [lib]
 doctest = false
 
+[features]
+# The browser engines' own: no client of the service needs it.
+downloads = ["dep:tempfile"]
+
 [dependencies]
+tempfile = { workspace = true, optional = true }
 tokio.workspace = true
 
 [target.'cfg(unix)'.dependencies]

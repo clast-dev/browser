@@ -454,7 +454,7 @@ pub(crate) fn fill_bound(
 }
 
 /// `protocol://host:port`; WebKit gives port 0 for the scheme's default.
-fn origin_text(protocol: &str, host: &str, port: isize) -> String {
+pub(crate) fn origin_text(protocol: &str, host: &str, port: isize) -> String {
     if port == 0 {
         format!("{protocol}://{host}")
     } else {

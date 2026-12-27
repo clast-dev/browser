@@ -5,16 +5,16 @@ use std::collections::{
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, HeldKey, InspectOptions,
-    InspectTarget, LoginField as EngineField, MarkerPlacement, NetworkRequest as Request, SameSite,
-    TabEvent, TabEventKind, TabId, TabInfo, Viewport,
+    Capability, ConsoleMessage, Context, Cookie, CookieKey, DOWNLOAD_STARTED, EngineError, HeldKey,
+    InspectOptions, InspectTarget, LoginField as EngineField, MarkerPlacement,
+    NetworkRequest as Request, SameSite, TabEvent, TabEventKind, TabId, TabInfo, Viewport,
 };
 use clast_browser_engine_webkit::{
     LoadPhase, LoadStatus, Mouse, RECORDS_KEPT, StoreId, TabMetadata, UploadMeta, WebKitContext,
@@ -33,6 +33,7 @@ use tokio::task::JoinSet;
 
 use crate::actions::ActionLog;
 use crate::cursor::{AgentCursor, Pointer};
+use crate::personal::files::Desk;
 use crate::wire::{
     self, console_message, engine_markers, engine_traffic_point, error_body, host_dialog,
     network_request, publish, request_details, traffic_point,
@@ -118,6 +119,9 @@ pub(super) struct HostedViews {
     own_store: Option<StoreId>,
     /// Random per host, in the ids of the tabs its pages open.
     popup_prefix: u32,
+    /// Asks the app about downloads and file pickers, under the context's
+    /// number there. Its tabs are the engine's pages.
+    files: OnceLock<(Arc<Desk>, u64)>,
 }
 
 /// How long `select_tab` waits for the app to mount the tab's view.
@@ -288,7 +292,40 @@ impl HostedViews {
             state_dir,
             own_store,
             popup_prefix: RandomState::new().hash_one(0) as u32,
+            files: OnceLock::new(),
         }
+    }
+
+    pub(super) fn ask_about_files(&self, desk: &Arc<Desk>) {
+        let (sink, number) = desk.sink();
+        if self.files.set((desk.clone(), number)).is_ok() {
+            self.context.set_app_requests(sink);
+        }
+    }
+
+    fn page_closed(&self, page: &TabId) {
+        if let Some((desk, number)) = self.files.get() {
+            desk.closed(*number, page);
+        }
+    }
+
+    /// The tab of `page` closed without the service asking for it.
+    async fn page_gone(
+        &self,
+        tab: String,
+        page: &TabId,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        self.page_closed(page);
+        self.forget(&tab);
+        sender.event(&tab, HostEvent::Closed).await
+    }
+
+    fn forget(&self, tab: &str) {
+        self.tabs.lock().unwrap().remove(tab);
+        self.dialogs.lock().unwrap().remove(tab);
+        self.cursor.clear(tab);
+        self.actions.forget(tab);
     }
 
     /// Asks the app to show the tab and waits until its view is in a
@@ -570,7 +607,11 @@ impl HostedViews {
                     ViewNavigation::Forward => self.context.forward(&page).await,
                     ViewNavigation::Reload => self.context.reload(&page).await,
                 }
-                .map_err(engine_error)
+                .or_else(|error| match error {
+                    // The page stays, and the app asks about the file.
+                    EngineError::NavigationFailed(why) if why == DOWNLOAD_STARTED => Ok(()),
+                    error => Err(engine_error(error)),
+                })
             };
             let mut navigation = std::pin::pin!(navigation);
             // The first poll queues the load on AppKit, ahead of any Stop
@@ -685,6 +726,7 @@ impl HostedViews {
                 }
                 HostEvent::DialogClosed
             }
+            TabEventKind::Closed => return self.page_gone(tab, &event.tab, sender).await,
             _ => return Ok(()),
         };
         sender.event(&tab, event).await
@@ -759,10 +801,7 @@ impl HostedViews {
                         tab.viewport = viewport;
                     }
                 } else {
-                    self.tabs.lock().unwrap().remove(&call.tab);
-                    self.dialogs.lock().unwrap().remove(&call.tab);
-                    self.cursor.clear(&call.tab);
-                    self.actions.forget(&call.tab);
+                    self.forget(&call.tab);
                 }
                 (revision, Ok(answer.outcome))
             }
@@ -813,7 +852,11 @@ impl HostedViews {
                     // WebKit reports a document's commit before any dialog
                     // it opens: send the commit first, or the service drops
                     // the dialog as belonging to the document before.
-                    if matches!(event.kind, TabEventKind::DialogOpened(_)) {
+                    // A tab that closes itself was opened the same way.
+                    if matches!(
+                        event.kind,
+                        TabEventKind::DialogOpened(_) | TabEventKind::Closed
+                    ) {
                         self.drain_updates(&mut delivery.updates, sender).await?;
                     }
                     self.relay_picker_event(event, sender).await?
@@ -977,6 +1020,7 @@ impl HostedViews {
         if matches!(&call.call, HostOp::CloseTab) {
             if let Some(page) = &tab.page {
                 ctx.close_tab(page).await?;
+                self.page_closed(page);
             }
             return Ok(Answer {
                 state: None,
@@ -1111,6 +1155,9 @@ impl HostedViews {
                 "the call expired before it ran".into(),
             ));
         }
+        let files = self.files.get();
+        let files = files.filter(|_| crate::actions::acts(&call.call));
+        let _acting = files.map(|(desk, number)| desk.acting(*number, page));
         // Agents also act in tabs the app does not show. Those leave the
         // cursor, which the window has one of, to the tab on screen.
         let cursor = matches!(
@@ -1232,6 +1279,10 @@ impl HostedViews {
                     })
                     .collect();
                 ctx.upload_commit(page, r#ref, *upload, files).await?;
+                // The files answer what the agent's own click asked.
+                if let Some((desk, number)) = self.files.get() {
+                    desk.uploaded(*number, page);
+                }
                 HostResult::Done
             }
             HostOp::UploadDiscard { upload } => {

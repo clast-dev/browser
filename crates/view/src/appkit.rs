@@ -2,7 +2,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use clast_browser_engine::{Capability, Engine, SearchLink, TabId};
+use clast_browser_engine::{AppAnswer, Capability, Engine, SearchLink, TabId};
 use clast_browser_engine_webkit::{
     Backstage, LoginEvent, LoginForm, SavedLogins, SignIn, StoreId, WebKitEngine, fill_login,
     inspector, off_screen, persistent_stores, search_link, set_automatic_frame,
@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::actions::AgentAction;
 use crate::cursor::{AgentCursorState, Overlay};
 use crate::hosted::{HostedViews, NavigateRequest, SleepGuard, SleepRequest, ViewWork};
+use crate::personal::files::{Desk, FileAnswers, FileEvent};
 use crate::{Bounds, Error, Result, ViewHost, engine_error};
 
 /// Notifications for an app presenting service tabs.
@@ -195,6 +196,24 @@ impl AppKitHost {
     ) -> impl Future<Output = Result<()>> + Send + 'static {
         let engine = WebKitEngine::new(mtm);
         async move { engine.remove_store(store).await.map_err(engine_error) }
+    }
+
+    /// Has the caller answer the downloads and file pickers of the tabs. Call
+    /// it once, inside the Tokio runtime. Until then WebKit cancels both.
+    pub fn answer_files(&self) -> (FileAnswers, mpsc::UnboundedReceiver<FileEvent>) {
+        let (desk, asked) = Desk::new();
+        if let Some(views) = self.views.upgrade() {
+            views.ask_about_files(&desk);
+        }
+        let answers = FileAnswers(desk);
+        let (events, received) = mpsc::unbounded_channel();
+        tokio::spawn(name_files(
+            asked,
+            events,
+            answers.clone(),
+            self.views.clone(),
+        ));
+        (answers, received)
     }
 
     /// The id of the workspace this hosts, which is its session's id.
@@ -536,6 +555,49 @@ async fn relay_logins(
             LoginEvent::SignedIn(sign_in) => ViewEvent::SignedIn(tab, sign_in),
             LoginEvent::Form(form) => ViewEvent::LoginForm(tab, form),
         });
+    }
+}
+
+/// How long a page that asks for a file may take to become a service tab: a
+/// new one can ask as soon as it has loaded.
+const EARLY_FILE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Hands on what the pages ask under the ids of their service tabs.
+async fn name_files(
+    mut asked: mpsc::UnboundedReceiver<FileEvent>,
+    events: mpsc::UnboundedSender<FileEvent>,
+    answers: FileAnswers,
+    views: Weak<HostedViews>,
+) {
+    loop {
+        let event = tokio::select! {
+            event = asked.recv() => event,
+            () = events.closed() => return answers.0.detach(),
+        };
+        let Some(mut event) = event else { return };
+        if let FileEvent::Asked(request) = &mut event {
+            let named = async {
+                loop {
+                    let tab = views.upgrade()?.service_tab(&request.tab);
+                    if tab.is_some() {
+                        return tab;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            let named = tokio::select! {
+                named = tokio::time::timeout(EARLY_FILE_WAIT, named) => named,
+                () = events.closed() => return answers.0.detach(),
+            };
+            let Ok(Some(tab)) = named else {
+                answers.answer(request.id, AppAnswer::Refuse);
+                continue;
+            };
+            request.tab = TabId(tab);
+        }
+        if events.send(event).is_err() {
+            return answers.0.detach();
+        }
     }
 }
 

@@ -1,17 +1,20 @@
+//! Where a browser's download waits until it is whole, and how it then gets
+//! its place without replacing another file.
+
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use clast_browser_os::files::{Private, create_private_dir, hard_link_unavailable};
+use crate::files::{Private, create_private_dir, hard_link_unavailable};
 use tempfile::TempDir;
 use tokio::sync::watch;
 
 /// Staging directories start with this, then the owning process's id.
 const PREFIX: &str = "context-";
 
-pub(super) struct Staging(TempDir);
+pub struct Staging(TempDir);
 
 /// Removes the staging directories in `base` whose process is gone.
 fn sweep(base: &Path) {
@@ -21,14 +24,14 @@ fn sweep(base: &Path) {
             .to_str()
             .and_then(|name| name.strip_prefix(PREFIX)?.split_once('-'))
             .and_then(|(pid, _)| u32::try_from(pid.parse::<i32>().ok()?).ok());
-        if owner.is_some_and(|pid| pid > 0 && !clast_browser_os::process::exists(pid)) {
+        if owner.is_some_and(|pid| pid > 0 && !crate::process::exists(pid)) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
 
 impl Staging {
-    pub(super) fn new(profile: &Path) -> io::Result<Self> {
+    pub fn new(profile: &Path) -> io::Result<Self> {
         let base = profile.join("download-staging");
         create_private_dir(&base)?;
         // A kept profile still has what a process left that was killed.
@@ -44,24 +47,24 @@ impl Staging {
         builder.tempdir_in(base).map(Self)
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         self.0.path()
     }
 
     /// Removes what is at the final name. The part is Chromium's to remove
     /// when it cancels: on Unix it first puts an empty file at the final name
     /// and then moves the part there, so without the part that file stays.
-    pub(super) fn discard(&self, guid: &str) {
+    pub fn discard(&self, guid: &str) {
         let _ = fs::remove_file(self.path().join(guid));
     }
 
     /// Chromium can still put a file at the final name after this.
-    pub(super) fn discard_part(&self, guid: &str) {
+    pub fn discard_part(&self, guid: &str) {
         let _ = fs::remove_file(self.path().join(format!("{guid}.crdownload")));
     }
 
     /// The downloads that have a file here.
-    pub(super) fn guids(&self) -> Vec<String> {
+    pub fn guids(&self) -> Vec<String> {
         let files = fs::read_dir(self.path()).into_iter().flatten().flatten();
         files
             .filter_map(|file| file.file_name().into_string().ok())
@@ -69,7 +72,7 @@ impl Staging {
             .collect()
     }
 
-    pub(super) fn in_progress(&self, guid: &str) -> bool {
+    pub fn in_progress(&self, guid: &str) -> bool {
         self.path().join(format!("{guid}.crdownload")).is_file()
     }
 }
@@ -77,7 +80,7 @@ impl Staging {
 /// The saves of one browser process. The service ends without waiting for
 /// blocking work, so a stop first lets each copy remove its partial file.
 #[derive(Default)]
-pub(super) struct Saves(watch::Sender<(bool, usize)>);
+pub struct Saves(watch::Sender<(bool, usize)>);
 
 impl Saves {
     fn begin(&self) -> Option<Saving<'_>> {
@@ -94,7 +97,7 @@ impl Saves {
     }
 
     /// Refuses new saves and waits for the running ones to clean up.
-    pub(super) async fn stop(&self) {
+    pub async fn stop(&self) {
         self.0.send_modify(|(stopped, _)| *stopped = true);
         let mut state = self.0.subscribe();
         let ended = state.wait_for(|(_, running)| *running == 0);
@@ -116,7 +119,7 @@ fn ended() -> io::Error {
 
 /// Publish a complete file. Another volume gets it under a temporary name
 /// first, so the target never holds a part of it.
-pub(super) fn save(
+pub fn save(
     staging: &Staging,
     guid: &str,
     target: &Path,
@@ -146,7 +149,7 @@ fn save_using(
         return Err(io::Error::other("download is not a regular file"));
     }
     #[cfg(target_os = "macos")]
-    clast_browser_os::files::quarantine_download(&file)?;
+    crate::files::quarantine_download(&file)?;
 
     let going = || {
         if open.load(Ordering::Acquire) && !saves.stopped() {
@@ -224,7 +227,7 @@ fn copy_download(
     going: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     #[cfg(target_os = "macos")]
-    if let Err(error) = clast_browser_os::files::quarantine_download(output)
+    if let Err(error) = crate::files::quarantine_download(output)
         && error.kind() != ErrorKind::Unsupported
     {
         return Err(error);

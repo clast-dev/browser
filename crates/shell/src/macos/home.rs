@@ -1,4 +1,4 @@
-use super::{Command, DevServers, Shell, theme};
+use super::{Command, DevServers, Shell, load_error, theme};
 use gpui::{App, Context, Window, div, prelude::*};
 use gpui_component::{
     Selectable as _, Sizable as _,
@@ -103,7 +103,7 @@ impl Shell {
                     .iter()
                     .find(|tab| {
                         !tab.loading
-                            && tab.navigation_error.is_none()
+                            && load_error(tab).is_none()
                             && tab.url.trim_end_matches('/') == server.url.trim_end_matches('/')
                             && !tab.title.trim().is_empty()
                     })

@@ -1,6 +1,6 @@
 //! Asks the window about the downloads and file pickers of the person's own
-//! Chromium tabs (#533). The service has no part in it, also for a tab that
-//! an agent has: only the person says where a file goes.
+//! tabs (#533). The service has no part in it, also for a tab that an agent
+//! has: only the person says where a file goes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,8 +12,8 @@ use clast_browser_engine::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// How many questions of one tab may be open. A download runs while its
-/// question waits, so a page could otherwise fill the disk.
+/// How many questions of one tab may be open. A Chromium download runs while
+/// its question waits, so a page could otherwise fill the disk.
 const MAX_OPEN: usize = 4;
 
 /// One question of a page, open until [`FileAnswers::answer`] or
@@ -41,7 +41,7 @@ pub enum FileEvent {
 
 /// The window's end of the open questions.
 #[derive(Clone)]
-pub struct FileAnswers(pub(super) Arc<Desk>);
+pub struct FileAnswers(pub(crate) Arc<Desk>);
 
 impl FileAnswers {
     /// False if the request is over.
@@ -58,10 +58,12 @@ impl FileAnswers {
     }
 }
 
-pub(super) struct Desk {
+/// Tells the requests of every window's desks apart.
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct Desk {
     events: mpsc::UnboundedSender<FileEvent>,
     state: Mutex<State>,
-    next: AtomicU64,
 }
 
 /// Events go out under its lock, so they come in the order things happened.
@@ -72,6 +74,11 @@ struct State {
     closed: HashSet<(u64, TabId)>,
     /// The tabs in which an agent acted last.
     agents: HashSet<(u64, TabId)>,
+    /// Those in which an agent's action still runs. What a page asks for
+    /// meanwhile counts as the agent's, also after a click of the person's.
+    acting: HashSet<(u64, TabId)>,
+    /// Nobody hears the questions any more.
+    detached: bool,
 }
 
 struct Open {
@@ -87,12 +94,11 @@ struct Open {
 }
 
 impl Desk {
-    pub(super) fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<FileEvent>) {
+    pub(crate) fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<FileEvent>) {
         let (events, received) = mpsc::unbounded_channel();
         let desk = Self {
             events,
             state: Mutex::default(),
-            next: AtomicU64::new(1),
         };
         (Arc::new(desk), received)
     }
@@ -101,17 +107,13 @@ impl Desk {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn number(&self) -> u64 {
-        self.next.fetch_add(1, Ordering::Relaxed)
-    }
-
     fn tell(&self, event: FileEvent) {
         let _ = self.events.send(event);
     }
 
     /// What answers the pages of one browser context, and its number here.
-    pub(super) fn sink(self: &Arc<Self>) -> (Arc<dyn AppRequests>, u64) {
-        let context = self.number();
+    pub(crate) fn sink(self: &Arc<Self>) -> (Arc<dyn AppRequests>, u64) {
+        let context = NEXT.fetch_add(1, Ordering::Relaxed);
         let sink = Sink {
             desk: self.clone(),
             context,
@@ -145,7 +147,15 @@ impl Desk {
         }
     }
 
-    pub(super) fn closed(&self, context: u64, tab: &TabId) {
+    /// The window stopped listening: what is open ends, and nothing new asks.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn detach(&self) {
+        let mut state = self.state();
+        state.detached = true;
+        self.end(&mut state, |_| true);
+    }
+
+    pub(crate) fn closed(&self, context: u64, tab: &TabId) {
         let mut state = self.state();
         let key = (context, tab.clone());
         state.agents.remove(&key);
@@ -157,26 +167,37 @@ impl Desk {
 
     /// An agent put files in an input of `tab`, so the question that its
     /// click on it opened is over. One the person opened stays.
-    pub(super) fn uploaded(&self, context: u64, tab: &TabId) {
+    pub(crate) fn uploaded(&self, context: u64, tab: &TabId) {
         self.end(&mut self.state(), |asked| {
             let its = asked.by_agent && asked.want == FileActivity::FilePicker;
             its && asked.context == context && &asked.tab == tab
         });
     }
 
-    /// Who acts in `tab` now.
-    pub(super) fn acts(&self, context: u64, tab: &TabId, agent: bool) {
+    /// An agent acts in `tab` until the guard goes, one action at a time.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn acting(self: &Arc<Self>, context: u64, tab: &TabId) -> Acting {
         let tab = (context, tab.clone());
-        let agents = &mut self.state().agents;
+        let mut state = self.state();
+        state.agents.insert(tab.clone());
+        state.acting.insert(tab.clone());
+        drop(state);
+        Acting(self.clone(), tab)
+    }
+
+    /// Who acts in `tab` now.
+    pub(crate) fn acts(&self, context: u64, tab: &TabId, agent: bool) {
+        let tab = (context, tab.clone());
+        let mut state = self.state();
         match agent {
-            true => agents.insert(tab),
-            false => agents.remove(&tab),
+            true => state.agents.insert(tab),
+            false => !state.acting.contains(&tab) && state.agents.remove(&tab),
         };
     }
 
     /// Whether a file of `context` is still on its way to where the person
     /// wants it.
-    pub(super) fn saving(&self, context: u64) -> bool {
+    pub(crate) fn saving(&self, context: u64) -> bool {
         let state = self.state();
         (state.open.values()).any(|asked| asked.context == context && asked.wanted)
     }
@@ -195,6 +216,17 @@ impl Desk {
     }
 }
 
+/// An agent's action in a tab ([`Desk::acting`]).
+#[cfg(target_os = "macos")]
+pub(crate) struct Acting(Arc<Desk>, (u64, TabId));
+
+#[cfg(target_os = "macos")]
+impl Drop for Acting {
+    fn drop(&mut self) {
+        self.0.state().acting.remove(&self.1);
+    }
+}
+
 struct Sink {
     desk: Arc<Desk>,
     context: u64,
@@ -203,6 +235,9 @@ struct Sink {
 
 impl AppRequests for Sink {
     fn attached(&self) -> watch::Receiver<AppState> {
+        if self.desk.state().detached {
+            return watch::channel(AppState::Detached).1;
+        }
         self.attached.subscribe()
     }
 
@@ -217,12 +252,15 @@ impl AppRequests for Sink {
             *filename = download_name(filename);
         }
         let (answer, answered) = oneshot::channel();
-        let id = self.desk.number();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut state = self.desk.state();
         let key = (self.context, tab.clone());
         let of_tab =
             |asked: &&Open| (asked.context, &asked.tab) == (key.0, tab) && asked.answer.is_some();
-        if state.closed.contains(&key) || state.open.values().filter(of_tab).count() >= MAX_OPEN {
+        if state.detached
+            || state.closed.contains(&key)
+            || state.open.values().filter(of_tab).count() >= MAX_OPEN
+        {
             return None;
         }
         let by_agent = state.agents.contains(&key);
@@ -258,6 +296,10 @@ impl AppRequests for Sink {
             state.closed.retain(|(context, _)| *context != self.context);
             state.agents.retain(|(context, _)| *context != self.context);
         }
+    }
+
+    fn person_acts(&self, tab: &TabId) {
+        self.desk.acts(self.context, tab, false);
     }
 
     fn report(&self, _: &TabId, want: FileActivity, outcome: FileOutcome, request: Option<u64>) {
@@ -417,6 +459,31 @@ mod tests {
         entries
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_click_during_an_agents_action_leaves_the_question_to_the_agent() {
+        let (desk, mut events) = Desk::new();
+        let (sink, context) = desk.sink();
+        let tab = TabId("t1".into());
+        let mut by_agent = || {
+            let want = AppWant::Files { multiple: false };
+            let asked = sink.request(&tab, "https://a.example".into(), want, &[]);
+            drop(asked.expect("the desk takes it"));
+            let Ok(FileEvent::Asked(request)) = events.try_recv() else {
+                panic!("a question");
+            };
+            assert_eq!(events.try_recv(), Ok(FileEvent::Ended(request.id)));
+            request.by_agent
+        };
+        assert!(!by_agent());
+        let acting = desk.acting(context, &tab);
+        sink.person_acts(&tab);
+        assert!(by_agent(), "the action still runs");
+        drop(acting);
+        assert!(by_agent(), "the page may be slow to ask");
+        sink.person_acts(&tab);
+        assert!(!by_agent());
     }
 
     #[tokio::test]
