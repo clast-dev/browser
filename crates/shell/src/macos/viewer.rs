@@ -13,6 +13,7 @@ use gpui_component::{
 };
 
 use super::{Shell, focus_chrome, theme};
+use crate::ui::notes::dimensions;
 
 const BAR: f32 = 52.;
 const OPTIONS: f32 = 44.;
@@ -74,27 +75,6 @@ enum Mode {
     Single,
     SideBySide,
     Divider,
-}
-
-/// GPUI uploads the entire decoded BGRA frame even at Fit. Check the
-/// PNG header before either the thumbnail or the viewer requests it.
-pub(super) fn dimensions(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
-    let Some(header) = bytes.get(..24) else {
-        return Err("Capture unavailable");
-    };
-    if !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
-        return Err("Capture unavailable");
-    }
-    let w = u32::from_be_bytes(header[16..20].try_into().unwrap());
-    let h = u32::from_be_bytes(header[20..24].try_into().unwrap());
-    if w == 0 || h == 0 {
-        return Err("Capture unavailable");
-    }
-    // At most 128 MiB per frame and within Metal's 2D texture limit.
-    if w.max(h) > 16384 || u64::from(w) * u64::from(h) > 32 * 1024 * 1024 {
-        return Err("Capture too large to display");
-    }
-    Ok((w, h))
 }
 
 #[derive(Default)]

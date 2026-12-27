@@ -216,7 +216,7 @@ impl Shell {
             return;
         };
         sharing.unclaimed = sharing.unclaimed.filter(|_| notice);
-        let wanted = self.notes.visible || sharing.unclaimed.is_some();
+        let wanted = self.notes_visible || sharing.unclaimed.is_some();
         if *sharing.watching.borrow() != wanted {
             sharing.agents = None;
             sharing.watching.send_replace(wanted);

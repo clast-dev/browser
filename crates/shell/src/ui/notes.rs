@@ -1,0 +1,1970 @@
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
+use gpui::{
+    AnyView, App, AppContext as _, Bounds, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable as _, Image, ImageFormat, ObjectFit, Pixels, Point, ScrollHandle, SharedString,
+    Stateful, StyledImage as _, Subscription, Window, div, img, prelude::*,
+};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    input::{InputEvent, Textarea, TextareaState},
+    tooltip::Tooltip,
+};
+use gpui_kit_assets::IconName;
+
+use super::theme;
+use crate::notes::RoundCapture;
+use crate::{Frame, NotesAction};
+
+/// Builds the hint a window wants to show beside the page.
+pub(crate) type NotesHint = fn(&str, &mut Window, &mut App) -> AnyView;
+
+/// Facts about the window and the tab on show.
+#[derive(Default)]
+pub(crate) struct NotesFacts {
+    pub shown: Option<Tab>,
+    pub can_act: bool,
+    pub repick_blocked: Option<&'static str>,
+    pub agent: bool,
+    pub shareable: bool,
+    pub conn: Option<u64>,
+    pub stays_on_tab: bool,
+    /// A window can keep one scroll position while it swaps between Notes views.
+    pub scroll: Option<ScrollHandle>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HandoverTarget {
+    pub tab: Option<Tab>,
+    pub conn: Option<u64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct OpenCapture {
+    pub text: String,
+    pub images: [Option<Arc<Image>>; 2],
+    pub comparison: Result<(), &'static str>,
+    pub after: bool,
+    pub focus: FocusHandle,
+}
+
+#[derive(Clone)]
+pub(crate) enum NotesEvent {
+    Act(NotesAction),
+    SelectTab(Tab),
+    Handover(HandoverTarget, HandoverWay),
+    SendMenu {
+        target: HandoverTarget,
+        at: Point<Pixels>,
+        items: [(String, bool); 2],
+    },
+    OpenCapture(OpenCapture),
+    FocusField(FocusHandle),
+}
+
+impl EventEmitter<NotesEvent> for NotesView {}
+
+pub(crate) struct NotesView {
+    frame: Frame,
+    facts: NotesFacts,
+    hint: NotesHint,
+    /// The Other tabs group is expanded; it starts collapsed.
+    others: bool,
+    // An answer may be replaced while its capture is open.
+    capture_focus: HashMap<String, [FocusHandle; 2]>,
+    edit: Option<NoteEdit>,
+    images: HashMap<String, AnswerImage>,
+    /// Originals stay cached across answer changes.
+    pinned: HashMap<String, AnswerImage>,
+    history_open: HashSet<String>,
+    round_images: HashMap<(String, u64), AnswerImage>,
+    /// What was picked again for a request, by note and pick.
+    picked: HashMap<(String, u64), AnswerImage>,
+    /// The reply's pick is over: its field gets the keys back.
+    refocus: bool,
+}
+
+struct Composer {
+    editor: Entity<TextareaState>,
+    _events: Subscription,
+}
+
+struct NoteEdit {
+    note: String,
+    revision: u64,
+    kind: EditorKind,
+    input: Composer,
+    pending: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorKind {
+    Edit,
+    Reply,
+}
+
+impl EditorKind {
+    fn revision(self, note: &Note) -> Option<u64> {
+        match self {
+            Self::Edit => editable_revision(note),
+            Self::Reply
+                if note.round.is_some()
+                    && matches!(note.status, NoteStatus::Answered | NoteStatus::Resolved) =>
+            {
+                note.request_revision
+            }
+            Self::Reply => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CaptureTarget {
+    Pinned,
+    Answer,
+    Round(u64),
+    /// Picked again for the request of an earlier round, else the current one.
+    Pick {
+        pick: u64,
+        round: Option<u64>,
+    },
+}
+
+fn editable_revision(note: &Note) -> Option<u64> {
+    if note.legacy_locked || !matches!(note.status, NoteStatus::Draft | NoteStatus::Open) {
+        return None;
+    }
+    note.request_revision
+}
+
+fn edit_lock_reason(note: &Note) -> Option<&'static str> {
+    if note.legacy_locked {
+        Some("Read-only because an older agent received this note.")
+    } else if note.request_revision.is_none() {
+        Some("Update the browser service to edit this note.")
+    } else {
+        None
+    }
+}
+
+/// How the person hands a tab's notes to an agent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HandoverWay {
+    /// To the agents that work here.
+    Send,
+    /// With a code for a new agent, which gets the notes when it claims the
+    /// tab.
+    Copy,
+}
+
+impl HandoverWay {
+    pub(crate) const ALL: [Self; 2] = [Self::Send, Self::Copy];
+}
+
+/// The notes of the tab the Notes panel shows, as its Send buttons see them.
+#[derive(Clone)]
+struct Handover {
+    target: HandoverTarget,
+    /// An agent would get a sent note.
+    agent: bool,
+    /// A code can hand the tab to a new agent: not an agent's own tab.
+    shareable: bool,
+    drafts: usize,
+    /// Sent, and no agent took them on yet.
+    waiting: usize,
+    /// The window can act, and no draft of the tab is being edited.
+    ready: bool,
+}
+
+impl Handover {
+    fn of(view: &NotesView, tab: Option<&Tab>, notes: &[&Note]) -> Self {
+        let count = |status| notes.iter().filter(|note| note.status == status).count();
+        let editing = view.edit.as_ref().is_some_and(|edit| {
+            notes
+                .iter()
+                .any(|note| note.note == edit.note && note.status == NoteStatus::Draft)
+        });
+        Self {
+            target: HandoverTarget {
+                tab: tab.cloned(),
+                conn: view.facts.conn,
+            },
+            agent: view.facts.agent,
+            shareable: view.facts.shareable,
+            drafts: count(NoteStatus::Draft),
+            waiting: count(NoteStatus::Open),
+            ready: view.facts.can_act && !editing,
+        }
+    }
+
+    /// What the button itself does: nobody receives a Send without an agent.
+    fn main(&self) -> HandoverWay {
+        if self.agent {
+            HandoverWay::Send
+        } else {
+            HandoverWay::Copy
+        }
+    }
+
+    /// The label of `way`, and whether it can be used now.
+    fn item(&self, way: HandoverWay) -> (String, bool) {
+        match way {
+            HandoverWay::Send if self.drafts == 0 => ("Send".to_owned(), false),
+            HandoverWay::Send => (format!("Send {} from this tab", self.drafts), self.ready),
+            HandoverWay::Copy => {
+                let notes = self.drafts + self.waiting > 0;
+                (
+                    "Copy for Agent".to_owned(),
+                    self.ready && self.shareable && self.target.conn.is_some() && notes,
+                )
+            }
+        }
+    }
+}
+
+struct AnswerImage {
+    png: Arc<Vec<u8>>,
+    image: Arc<Image>,
+    focus: FocusHandle,
+}
+
+impl AnswerImage {
+    fn new(png: &Arc<Vec<u8>>, focus: &FocusHandle) -> Self {
+        Self {
+            focus: focus.clone(),
+            png: png.clone(),
+            image: Arc::new(Image::from_bytes(ImageFormat::Png, png.as_ref().clone())),
+        }
+    }
+}
+
+impl NotesView {
+    pub(crate) fn new(hint: Option<NotesHint>) -> Self {
+        Self {
+            frame: Frame::default(),
+            facts: NotesFacts::default(),
+            hint: hint
+                .unwrap_or(|text, window, cx| Tooltip::new(text.to_owned()).build(window, cx)),
+            others: false,
+            capture_focus: HashMap::new(),
+            edit: None,
+            images: HashMap::new(),
+            pinned: HashMap::new(),
+            history_open: HashSet::new(),
+            round_images: HashMap::new(),
+            picked: HashMap::new(),
+            refocus: false,
+        }
+    }
+
+    /// The window supplies these when laying out the panel and toolbar.
+    pub(crate) fn set_facts(&mut self, facts: NotesFacts) {
+        self.facts = facts;
+    }
+
+    fn hinted(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        child: impl IntoElement,
+    ) -> Stateful<Div> {
+        let hint = self.hint;
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .tooltip(move |window, cx| hint(text, window, cx))
+            .child(child)
+    }
+
+    fn act(&self, action: NotesAction, cx: &mut Context<Self>) {
+        cx.emit(NotesEvent::Act(action));
+    }
+
+    /// Only a dispatched action makes the editor wait for the service.
+    pub(crate) fn edit_dispatched(&mut self, sent: bool, cx: &mut Context<Self>) {
+        if sent && let Some(edit) = &mut self.edit {
+            edit.pending = true;
+            edit.error = None;
+            edit.input
+                .editor
+                .update(cx, |input, cx| input.set_readonly(true, cx));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn replying_to(&self) -> Option<&Note> {
+        let edit = self
+            .edit
+            .as_ref()
+            .filter(|edit| edit.kind == EditorKind::Reply)?;
+        self.frame
+            .notes()
+            .items()
+            .iter()
+            .find(|note| note.note == edit.note)
+    }
+
+    fn repick_blocked(&self, note: &Note) -> Option<&'static str> {
+        let Some(tab) = self.facts.shown.as_ref().filter(|tab| tab.0 == note.tab) else {
+            return Some("Show the note's tab to pick again");
+        };
+        self.facts.repick_blocked.or_else(|| {
+            self.frame
+                .notes()
+                .picker(tab)
+                .is_some()
+                .then_some("Finish what you are doing on the page first")
+        })
+    }
+
+    pub(crate) fn pick_again(&self, cx: &mut Context<Self>) {
+        let Some(note) = self.replying_to().filter(|_| self.facts.can_act) else {
+            return;
+        };
+        if self.edit.as_ref().is_some_and(|edit| edit.pending)
+            || self.repick_blocked(note).is_some()
+        {
+            return;
+        }
+        self.act(
+            NotesAction::PickAgain {
+                note: note.note.clone(),
+                tab: Tab(note.tab.clone()),
+            },
+            cx,
+        );
+    }
+
+    /// After a pick, give the reply's field the keys back when laying out the page.
+    pub(crate) fn take_reply_focus(&mut self, cx: &App) -> Option<FocusHandle> {
+        if !std::mem::take(&mut self.refocus) {
+            return None;
+        }
+        Some(self.edit.as_ref()?.input.editor.focus_handle(cx))
+    }
+
+    pub(crate) fn finish_edit(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        if let Some(error) = error {
+            if let Some(edit) = &mut self.edit {
+                edit.pending = false;
+                edit.error = Some(error);
+                edit.input
+                    .editor
+                    .update(cx, |input, cx| input.set_readonly(false, cx));
+            }
+        } else {
+            self.edit = None;
+        }
+        cx.notify();
+    }
+
+    /// Keep the editor and cached captures in step with the service's frame.
+    pub(crate) fn set_frame(&mut self, next: &Frame, cx: &mut Context<Self>) {
+        let previous = &self.frame;
+        // A replaced browser context retires its notes. An invisible editor
+        // must not prevent starting a new edit in the replacement context.
+        if self.edit.as_ref().is_some_and(|edit| {
+            !next
+                .notes()
+                .items()
+                .iter()
+                .any(|note| note.note == edit.note)
+        }) {
+            self.edit = None;
+        }
+        self.images.retain(|id, image| {
+            next.notes()
+                .capture(id)
+                .is_some_and(|current| Arc::ptr_eq(&image.png, current))
+        });
+        self.pinned.retain(|id, image| {
+            next.notes()
+                .pinned_capture(id)
+                .is_some_and(|current| Arc::ptr_eq(&image.png, current))
+        });
+        self.round_images.retain(|(id, round), image| {
+            next.notes()
+                .archived_capture(id, *round)
+                .is_some_and(|png| Arc::ptr_eq(&image.png, png))
+        });
+        let picks: Vec<_> = next.notes().picks().collect();
+        self.picked
+            .retain(|(id, pick), _| picks.contains(&(id, *pick)));
+        for (id, pick) in picks {
+            if let Some(png) = next.notes().picked_capture(id, pick) {
+                self.picked
+                    .entry((id.clone(), pick))
+                    .or_insert_with(|| AnswerImage::new(png, &cx.focus_handle().tab_stop(true)));
+            }
+        }
+        let picking = |frame: &Frame| {
+            let edit = self.edit.as_ref()?;
+            Some(frame.notes().repick(&edit.note)?.picking)
+        };
+        self.refocus |= picking(previous) == Some(true) && picking(next) == Some(false);
+        let listed = |id: &String| next.notes().items().iter().any(|note| &note.note == id);
+        self.capture_focus.retain(|id, _| listed(id));
+        self.history_open.retain(listed);
+        for note in next.notes().items() {
+            let focus = self
+                .capture_focus
+                .entry(note.note.clone())
+                .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
+            if let Some(png) = next.notes().pinned_capture(&note.note) {
+                self.pinned
+                    .entry(note.note.clone())
+                    .or_insert_with(|| AnswerImage::new(png, &focus[0]));
+            }
+            if let Some(png) = next.notes().capture(&note.note) {
+                self.images
+                    .entry(note.note.clone())
+                    .or_insert_with(|| AnswerImage::new(png, &focus[1]));
+            }
+            for round in &note.history {
+                if let Some(png) = next.notes().archived_capture(&note.note, round.round) {
+                    self.round_images
+                        .entry((note.note.clone(), round.round))
+                        .or_insert_with(|| {
+                            AnswerImage::new(png, &cx.focus_handle().tab_stop(true))
+                        });
+                }
+            }
+        }
+        if let Some(active) = next.active()
+            && previous.active().is_none_or(|tab| tab.tab != active.tab)
+            && self.edit.as_ref().is_some_and(|edit| {
+                next.notes()
+                    .items()
+                    .iter()
+                    .any(|note| note.note == edit.note && note.tab != active.tab.0)
+            })
+        {
+            self.others = true;
+        }
+        self.frame = next.clone();
+        cx.notify();
+    }
+
+    fn panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let notes = self.frame.notes();
+        // A watched tab that closed is not the one the notes moved on to.
+        let active = self.frame.active();
+        let active = active.filter(|entry| self.facts.shown.as_ref() == Some(&entry.tab));
+        let active = active.map(|entry| {
+            let title = if entry.title.is_empty() {
+                entry.url.clone()
+            } else {
+                entry.title.clone()
+            };
+            (entry.tab.clone(), title)
+        });
+        let (on_tab, others) = notes.split(active.as_ref().map(|(tab, _)| tab));
+        let handover = Handover::of(self, active.as_ref().map(|(tab, _)| tab), &on_tab);
+        let theme = cx.theme().clone();
+        div()
+            .id("notes-panel")
+            .w(theme::ui(320.))
+            .max_w(gpui::relative(0.42))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    // In a narrow window the buttons go below the title.
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .p_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().font_semibold().child("Notes"))
+                    .child(self.send_buttons(handover, cx)),
+            )
+            .when_some(notes.unavailable().map(str::to_owned), |panel, error| {
+                panel.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .id("notes-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .when_some(self.facts.scroll.as_ref(), |list, scroll| {
+                        list.track_scroll(scroll)
+                    })
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when_some(active.map(|(_, title)| title), |list, title| {
+                        list.child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(title),
+                        )
+                    })
+                    .when(on_tab.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Use Annotate to leave a note."),
+                        )
+                    })
+                    .children(on_tab.into_iter().map(|note| self.note_card(note, cx)))
+                    .when(!others.is_empty(), |list| {
+                        list.child(self.other_tabs_header(others.len(), cx)).when(
+                            self.others,
+                            |list| {
+                                list.children(
+                                    others.into_iter().map(|note| self.note_card(note, cx)),
+                                )
+                            },
+                        )
+                    }),
+            )
+    }
+
+    /// The button that hands the tab's notes to an agent, and the menu with
+    /// both ways to do it.
+    fn send_buttons(&self, handover: Handover, cx: &mut Context<Self>) -> impl IntoElement {
+        let main = handover.main();
+        let (label, enabled) = handover.item(main);
+        let menu = handover.clone();
+        let arrow = Rc::new(Cell::new(Bounds::default()));
+        let painted = arrow.clone();
+        div()
+            .flex()
+            .max_w_full()
+            .gap_1()
+            .child(
+                Button::new("send-notes")
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .accessibility_id("send-notes")
+                    .debug_selector(|| "send-notes".into())
+                    .small()
+                    .label(label)
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(NotesEvent::Handover(handover.target.clone(), main));
+                    })),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(
+                        gpui::canvas(move |bounds, _, _| painted.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .child(
+                        Button::new("send-notes-menu")
+                            .accessibility_id("send-notes-menu")
+                            .debug_selector(|| "send-notes-menu".into())
+                            .small()
+                            .icon(IconName::ChevronDown)
+                            .accessibility_label("More ways to send notes")
+                            .disabled(!HandoverWay::ALL.iter().any(|way| menu.item(*way).1))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(NotesEvent::SendMenu {
+                                    target: menu.target.clone(),
+                                    at: arrow.get().bottom_right(),
+                                    items: HandoverWay::ALL.map(|way| menu.item(way)),
+                                });
+                            })),
+                    ),
+            )
+    }
+
+    fn other_tabs_header(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.others;
+        let label = format!("Other tabs ({count})");
+        div()
+            .id("notes-other-tabs")
+            .flex()
+            .items_center()
+            .gap_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .cursor_pointer()
+            .text_xs()
+            .font_semibold()
+            .text_color(cx.theme().muted_foreground)
+            .child(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .child(label)
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.others = !view.others;
+                cx.notify();
+            }))
+    }
+
+    fn begin_note_edit(
+        &mut self,
+        id: &str,
+        kind: EditorKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edit.is_some() || !self.facts.can_act {
+            return;
+        }
+        let Some(note) = self
+            .frame
+            .notes()
+            .items()
+            .iter()
+            .find(|note| note.note == id)
+        else {
+            return;
+        };
+        let Some(revision) = kind.revision(note) else {
+            return;
+        };
+        let editor = match kind {
+            EditorKind::Edit => {
+                let text = note.text.clone();
+                cx.new(|cx| TextareaState::new(window, cx).default_value(text))
+            }
+            EditorKind::Reply => {
+                cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a reply…"))
+            }
+        };
+        let events = cx.subscribe(&editor, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let field = editor.focus_handle(cx);
+        self.edit = Some(NoteEdit {
+            note: id.to_owned(),
+            revision,
+            kind,
+            input: Composer {
+                editor,
+                _events: events,
+            },
+            pending: false,
+            error: None,
+        });
+        cx.emit(NotesEvent::FocusField(field));
+        cx.notify();
+    }
+
+    fn submit_note_edit(&mut self, follow_up: bool, cx: &mut Context<Self>) {
+        let Some(edit) = self.edit.as_ref().filter(|edit| !edit.pending) else {
+            return;
+        };
+        let text = edit.input.editor.read(cx).value().trim().to_owned();
+        let repick = self.frame.notes().repick(&edit.note);
+        if text.is_empty() || repick.is_some_and(|repick| repick.picking) {
+            return;
+        }
+        let pick = repick.and_then(|repick| Some(repick.picked.as_ref()?.pick));
+        let action = match (follow_up, edit.kind) {
+            (true, _) => NotesAction::FollowUp {
+                note: edit.note.clone(),
+                text,
+                pick,
+            },
+            (false, EditorKind::Edit) => NotesAction::Edit {
+                note: edit.note.clone(),
+                request_revision: edit.revision,
+                text,
+            },
+            (false, EditorKind::Reply) => NotesAction::Reply {
+                note: edit.note.clone(),
+                request_revision: edit.revision,
+                text,
+                pick,
+            },
+        };
+        self.act(action, cx);
+    }
+
+    fn reply_editor(
+        &self,
+        note: &Note,
+        edit: &NoteEdit,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let stale = EditorKind::Reply.revision(note) != Some(edit.revision);
+        let repick = self.frame.notes().repick(&note.note);
+        // Sent now, the reply would go without what is being picked.
+        let disabled = !self.facts.can_act
+            || edit.pending
+            || repick.is_some_and(|repick| repick.picking)
+            || edit.input.editor.read(cx).value().trim().is_empty();
+        let elsewhere = repick
+            .and_then(|repick| repick.picked.as_ref())
+            .is_some_and(|picked| !clast_browser_sdk::same_page(&picked.url, &note.url));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                Textarea::new(&edit.input.editor)
+                    .accessibility_id("note-reply-text")
+                    .aria_label("Reply text")
+                    .readonly(edit.pending)
+                    .h(theme::ui(76.))
+                    .w_full(),
+            )
+            .child(self.reply_pick(note, edit.pending, cx))
+            .when(elsewhere, |editor| {
+                editor.child(
+                    div()
+                        .text_xs()
+                        .whitespace_normal()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("This pick is on another page than the note. Save it as a new note, or pick on the note's page."),
+                )
+            })
+            .when_some(
+                edit.error
+                    .clone()
+                    .or_else(|| stale.then(|| "This note changed while you were writing.".into())),
+                |editor, error| {
+                    editor.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .when(!stale, |row| {
+                        row.child(
+                            Button::new("note-reply-send")
+                                .accessibility_id("note-reply-send")
+                                .debug_selector(|| "note-reply-send".into())
+                                .small()
+                                .primary()
+                                .label("Send")
+                                .disabled(disabled || elsewhere)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.submit_note_edit(false, cx);
+                                })),
+                        )
+                    })
+                    .child(self.hinted(
+                        "note-reply-new-hint",
+                        "Save the reply as a linked private draft",
+                        Button::new("note-reply-new")
+                            .accessibility_id("note-reply-new")
+                            .small()
+                            .outline()
+                            .label("New note")
+                            .disabled(disabled)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.submit_note_edit(true, cx);
+                            })),
+                    ))
+                    .child(
+                        Button::new("note-reply-cancel")
+                            .accessibility_id("note-reply-cancel")
+                            .small()
+                            .ghost()
+                            .label("Cancel")
+                            .disabled(edit.pending)
+                            .on_click(cx.listener(|view, _, _, cx| view.cancel_note_edit(cx))),
+                    ),
+            )
+    }
+
+    /// The element picked again for the reply, and the way to pick one.
+    fn reply_pick(
+        &self,
+        note: &Note,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let id = note.note.clone();
+        let repick = self.frame.notes().repick(&id);
+        let picking = repick.is_some_and(|repick| repick.picking);
+        let picked = repick.and_then(|repick| repick.picked.as_ref());
+        let error = repick.and_then(|repick| repick.error.clone());
+        let missed = repick.is_some_and(|repick| repick.missed);
+        let next = match picked {
+            Some(_) => "Your earlier pick stays.",
+            None => "Pick again, or send the reply without it.",
+        };
+        let blocked = self.repick_blocked(note).filter(|_| !picking);
+        let tab = Tab(note.tab.clone());
+        let say = |color, text: SharedString| {
+            div()
+                .text_xs()
+                .whitespace_normal()
+                .text_color(color)
+                .child(text)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when_some(picked, |area, picked| {
+                let image = self.picked.get(&(id.clone(), picked.pick));
+                let target = CaptureTarget::Pick {
+                    pick: picked.pick,
+                    round: None,
+                };
+                area.child(
+                    div()
+                        .flex()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(Self::thumbnail(
+                            "New pick", image, 96., false, &id, target, cx,
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        self.hinted(
+                            "note-pick-again-hint",
+                            blocked.unwrap_or("Pick an element for this reply (⌥⌘P)"),
+                            Button::new("note-pick-again")
+                                .accessibility_id("note-pick-again")
+                                .small()
+                                .outline()
+                                .icon(IconName::SquareMousePointer)
+                                .label(if picking { "Cancel pick" } else { "Pick again" })
+                                .disabled(!self.facts.can_act || pending || blocked.is_some())
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    if picking {
+                                        let stop = NotesAction::Discard(tab.clone());
+                                        view.act(stop, cx);
+                                    } else {
+                                        view.pick_again(cx);
+                                    }
+                                })),
+                        ),
+                    )
+                    .when(picked.is_some() && !picking, |row| {
+                        row.child(
+                            Button::new("note-pick-remove")
+                                .accessibility_id("note-pick-remove")
+                                .small()
+                                .ghost()
+                                .label("Remove pick")
+                                .disabled(!self.facts.can_act || pending)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.act(NotesAction::DropPick, cx);
+                                })),
+                        )
+                    }),
+            )
+            .map(|area| match error {
+                _ if picking => area.child(say(
+                    theme.muted_foreground,
+                    "Click an element on the page. Escape cancels.".into(),
+                )),
+                Some(error) => area.child(say(theme.danger, format!("{error} {next}").into())),
+                None if missed => area.child(say(
+                    theme.muted_foreground,
+                    format!("Nothing was picked. {next}").into(),
+                )),
+                None if picked.is_none() => area.child(say(
+                    theme.muted_foreground,
+                    "To show an open menu or a hover, set it up on the page first, then press ⌥⌘P."
+                        .into(),
+                )),
+                None => area,
+            })
+    }
+
+    fn cancel_note_edit(&mut self, cx: &mut Context<Self>) {
+        let edit = self.edit.as_ref().filter(|edit| !edit.pending);
+        if let Some(edit) = edit {
+            // Also for a pick this window has not heard of yet.
+            if edit.kind == EditorKind::Reply {
+                self.act(NotesAction::DropPick, cx);
+            }
+            self.edit = None;
+            cx.notify();
+        }
+    }
+
+    fn note_editor(
+        &self,
+        note: &Note,
+        edit: &NoteEdit,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let follow_up = editable_revision(note) != Some(edit.revision);
+        let explanation = edit_lock_reason(note).unwrap_or(match note.status {
+            NoteStatus::Acknowledged | NoteStatus::Answered | NoteStatus::Resolved => {
+                "An agent picked up this note. You can keep your changes in a private follow-up."
+            }
+            _ => "This note changed while you were editing. You can keep your changes in a private follow-up.",
+        });
+        let disabled = !self.facts.can_act
+            || edit.pending
+            || note.request_revision.is_none()
+            || edit.input.editor.read(cx).value().trim().is_empty();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(follow_up, |editor| {
+                editor.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(explanation),
+                )
+            })
+            .child(
+                Textarea::new(&edit.input.editor)
+                    .accessibility_id("note-edit-text")
+                    .aria_label("Edited note text")
+                    .readonly(edit.pending)
+                    .h(theme::ui(76.))
+                    .w_full(),
+            )
+            .when_some(edit.error.clone(), |editor, error| {
+                editor.child(
+                    div()
+                        .debug_selector(|| "note-edit-error".into())
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new(if follow_up {
+                            "note-follow-up"
+                        } else {
+                            "note-save"
+                        })
+                        .accessibility_id(if follow_up {
+                            "note-follow-up"
+                        } else {
+                            "note-save"
+                        })
+                        .debug_selector(|| {
+                            if follow_up {
+                                "note-follow-up"
+                            } else {
+                                "note-save"
+                            }
+                            .into()
+                        })
+                        .small()
+                        .primary()
+                        .label(if edit.pending {
+                            "Saving…"
+                        } else if follow_up {
+                            "Save as draft"
+                        } else {
+                            "Save"
+                        })
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.submit_note_edit(follow_up, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new("note-edit-cancel")
+                            .accessibility_id("note-edit-cancel")
+                            .small()
+                            .ghost()
+                            .label("Cancel")
+                            .disabled(edit.pending)
+                            .on_click(cx.listener(|view, _, _, cx| view.cancel_note_edit(cx))),
+                    ),
+            )
+    }
+
+    fn note_history(&self, note: &Note, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = note.note.clone();
+        let opened = self.history_open.contains(&id);
+        let button = SharedString::from(format!("note-history-{id}"));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                Button::new(button.clone())
+                    .accessibility_id(button)
+                    .small()
+                    .ghost()
+                    .selected(opened)
+                    .label(if opened {
+                        "Hide history"
+                    } else {
+                        "Show history"
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        cx.stop_propagation();
+                        if opened {
+                            view.history_open.remove(&id);
+                        } else {
+                            view.history_open.insert(id.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(opened, |history| {
+                history.children(
+                    note.history
+                        .iter()
+                        .map(|round| self.note_round(note, round, cx)),
+                )
+            })
+    }
+
+    fn note_round(&self, note: &Note, round: &NoteRound, cx: &mut Context<Self>) -> gpui::Div {
+        let id = note.note.clone();
+        let number = round.round;
+        let capture = self.frame.notes().round_capture(&id, number);
+        let image = self.round_images.get(&(id.clone(), number));
+        let style = cx.theme().clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_l_1()
+            .border_color(style.border)
+            .pl_2()
+            .text_sm()
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(style.muted_foreground)
+                    .child(format!("Round {number} · {}", note_status(round.status))),
+            )
+            .child(div().whitespace_normal().child(round.text.clone()))
+            .when_some(round.pick.as_ref(), |entry, pick| {
+                entry.child(self.picked_thumbnail(&id, pick.pick, Some(number), 96., cx))
+            })
+            .when_some(round.answer.as_ref(), |entry, answer| {
+                entry.child(
+                    div()
+                        .whitespace_normal()
+                        .child(format!("Agent answer · {}", answer.text)),
+                )
+            })
+            .when_some(image, |entry, image| {
+                let label = if round
+                    .answer
+                    .as_ref()
+                    .is_some_and(|answer| answer.element_missing)
+                {
+                    "Returned · viewport"
+                } else {
+                    "Returned"
+                };
+                entry.child(Self::thumbnail(
+                    label,
+                    Some(image),
+                    96.,
+                    false,
+                    &id,
+                    CaptureTarget::Round(number),
+                    cx,
+                ))
+            })
+            .when(
+                round.answer.is_some()
+                    && (!round.screenshot || matches!(capture, Some(RoundCapture::Unavailable))),
+                |entry| {
+                    entry.child(
+                        div()
+                            .text_xs()
+                            .text_color(style.muted_foreground)
+                            .child("Capture unavailable"),
+                    )
+                },
+            )
+            .when(round.screenshot && image.is_none(), |entry| {
+                let button = SharedString::from(format!("note-round-load-{id}-{number}"));
+                let loading = matches!(capture, Some(RoundCapture::Loading));
+                entry.child(
+                    Button::new(button.clone())
+                        .accessibility_id(button)
+                        .small()
+                        .outline()
+                        .label(if loading {
+                            "Loading capture…"
+                        } else {
+                            "Load capture"
+                        })
+                        .disabled(loading || !self.facts.can_act)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            let action = NotesAction::LoadRoundCapture {
+                                note: id.clone(),
+                                round: number,
+                            };
+                            view.act(action, cx);
+                        })),
+                )
+            })
+    }
+
+    /// What a sent request was about, when its writer picked again for it.
+    fn picked_thumbnail(
+        &self,
+        id: &str,
+        pick: u64,
+        round: Option<u64>,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        Self::thumbnail(
+            "Picked again",
+            self.picked.get(&(id.to_owned(), pick)),
+            height,
+            self.frame.notes().loading_images,
+            id,
+            CaptureTarget::Pick { pick, round },
+            cx,
+        )
+        .into_any_element()
+    }
+
+    fn reviewed_note_actions(&self, note: &Note, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = note.note.clone();
+        let reply_id = id.clone();
+        let resolved = note.status == NoteStatus::Resolved;
+        let status = SharedString::from(format!("note-status-{id}"));
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                Button::new(status.clone())
+                    .debug_selector(|| status.to_string())
+                    .accessibility_id(status)
+                    .small()
+                    .outline()
+                    .flex_1()
+                    .label(if resolved { "Reopen" } else { "Resolve" })
+                    .disabled(
+                        !self.facts.can_act
+                            || self
+                                .edit
+                                .as_ref()
+                                .is_some_and(|edit| edit.note == id && edit.pending),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        cx.stop_propagation();
+                        let action = if resolved {
+                            NotesAction::Reopen(id.clone())
+                        } else {
+                            NotesAction::Resolve(id.clone())
+                        };
+                        view.act(action, cx);
+                    })),
+            )
+            .when(EditorKind::Reply.revision(note).is_some(), |row| {
+                let reply = SharedString::from(format!("note-reply-{reply_id}"));
+                row.child(
+                    Button::new(reply.clone())
+                        .debug_selector(|| reply.to_string())
+                        .accessibility_id(reply)
+                        .small()
+                        .outline()
+                        .flex_1()
+                        .label("Reply")
+                        .disabled(!self.facts.can_act || self.edit.is_some())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.begin_note_edit(&reply_id, EditorKind::Reply, window, cx);
+                        })),
+                )
+            })
+    }
+
+    fn note_card(&self, note: &Note, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let status = note_status(note.status);
+        let theme = cx.theme().clone();
+        let id = note.note.clone();
+        let edit = self.edit.as_ref().filter(|edit| edit.note == id);
+        let edit_id = id.clone();
+        let request_edit = edit.filter(|edit| edit.kind == EditorKind::Edit);
+        let opened = self.frame.notes().opened() == Some(id.as_str());
+        let loading = self.frame.notes().loading_images;
+        let carried_round = note.answer.as_ref().and_then(|answer| {
+            answer
+                .round
+                .filter(|round| note.round.is_some_and(|current| *round != current))
+        });
+        let height = if opened { 180. } else { 96. };
+        // On another page the element is not missing, only elsewhere (#950).
+        let elsewhere = self.frame.note_elsewhere(note);
+        let missing = !elsewhere && self.frame.notes().missing(note);
+        let destination = self.frame.tabs().iter().find(|open| open.tab.0 == note.tab);
+        let closed = destination.is_none();
+        let title = destination.map_or("Tab closed", |entry| {
+            if entry.title.is_empty() {
+                &entry.url
+            } else {
+                &entry.title
+            }
+        });
+        let open = (!opened).then(|| id.clone());
+        let go_to = id.clone();
+        // A watch stays on its tab.
+        let reachable = !self.facts.stays_on_tab
+            || self
+                .facts
+                .shown
+                .as_ref()
+                .is_some_and(|tab| tab.0 == note.tab);
+        let tab = Tab(note.tab.clone());
+        div()
+            .id(SharedString::from(format!("note-{id}")))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .border_1()
+            .border_color(if opened {
+                theme::INFO.into()
+            } else {
+                theme.border
+            })
+            .rounded_md()
+            .when(edit.is_none(), |card| {
+                // Opening a note shows its element; opening it again closes it.
+                card.cursor_pointer()
+                    .when(!opened, |card| card.hover(|card| card.bg(theme::SURFACE)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        // A watch stays on its tab.
+                        if open.is_some()
+                            && !closed
+                            && !view.facts.stays_on_tab
+                            && view.frame.active().is_none_or(|active| active.tab != tab)
+                        {
+                            cx.emit(NotesEvent::SelectTab(tab.clone()));
+                        }
+                        view.act(NotesAction::Open(open.clone()), cx);
+                    }))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child(id.clone()),
+                    )
+                    .child(status)
+                    .when_some(note.round.filter(|round| *round > 1), |row, round| {
+                        row.child(format!("Round {round}"))
+                    })
+                    .when(missing && !closed, |row| {
+                        row.child(div().text_color(theme.danger).child("Element missing"))
+                    })
+                    .when(edit.is_none() && editable_revision(note).is_some(), |row| {
+                        let button = SharedString::from(format!("note-edit-{id}"));
+                        row.child(
+                            Button::new(button.clone())
+                                .debug_selector(|| button.to_string())
+                                .accessibility_id(button)
+                                .small()
+                                .ghost()
+                                .ml_auto()
+                                .label("Edit")
+                                .disabled(!self.facts.can_act || self.edit.is_some())
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    view.begin_note_edit(&edit_id, EditorKind::Edit, window, cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(format!("{} · {title}", note.tab)),
+            )
+            .when_some(note.linked_to.as_ref(), |card, previous| {
+                card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Follow-up to {previous}")),
+                )
+            })
+            .when(!note.history.is_empty(), |card| {
+                card.child(self.note_history(note, cx))
+            })
+            .when(
+                request_edit.is_none_or(|edit| editable_revision(note) != Some(edit.revision)),
+                |card| card.child(div().text_sm().whitespace_normal().child(note.text.clone())),
+            )
+            .when_some(request_edit, |card, edit| {
+                card.child(self.note_editor(note, edit, cx))
+            })
+            .when_some(
+                edit_lock_reason(note).filter(|_| edit.is_none()),
+                |card, reason| {
+                    card.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(reason),
+                    )
+                },
+            )
+            .when(elsewhere, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("Different page · {}", note.url)),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("note-go-{id}")))
+                                .small()
+                                .outline()
+                                .label("Go to page")
+                                .disabled(!self.facts.can_act || !reachable)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    // The card around it opens the note on click.
+                                    cx.stop_propagation();
+                                    let action = NotesAction::GoToPage(go_to.clone());
+                                    view.act(action, cx);
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .when(
+                        opened || note.answer.as_ref().is_some_and(|a| a.element_missing),
+                        |row| row.flex_col(),
+                    )
+                    .child(Self::thumbnail(
+                        "Original",
+                        self.pinned.get(&id),
+                        height,
+                        note.screenshot && loading,
+                        &id,
+                        CaptureTarget::Pinned,
+                        cx,
+                    ))
+                    .when_some(note.pick.as_ref(), |row, pick| {
+                        row.child(self.picked_thumbnail(&id, pick.pick, None, height, cx))
+                    })
+                    .when_some(
+                        note.answer.as_ref().filter(|answer| {
+                            show_returned_slot(
+                                carried_round,
+                                answer.screenshot,
+                                self.images.contains_key(&id),
+                            )
+                        }),
+                        |row, answer| {
+                            let label = if answer.element_missing {
+                                "Returned · viewport"
+                            } else {
+                                "Returned"
+                            };
+                            row.child(Self::thumbnail(
+                                label,
+                                self.images.get(&id),
+                                height,
+                                answer.screenshot && loading,
+                                &id,
+                                CaptureTarget::Answer,
+                                cx,
+                            ))
+                        },
+                    ),
+            )
+            .when_some(note.answer.as_ref(), |card, answer| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .child(carried_round.map_or_else(
+                                    || "Agent answer".to_owned(),
+                                    |round| format!("Agent answer · Round {round}"),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .whitespace_normal()
+                                .child(answer.text.clone()),
+                        )
+                        .when(answer.element_missing && answer.screenshot, |answer| {
+                            answer.child(
+                                div().text_xs().text_color(theme.muted_foreground).child(
+                                    "Capture shows the page because the element was missing.",
+                                ),
+                            )
+                        }),
+                )
+            })
+            .when(
+                matches!(note.status, NoteStatus::Answered | NoteStatus::Resolved),
+                |card| card.child(self.reviewed_note_actions(note, cx)),
+            )
+            .when_some(
+                edit.filter(|edit| edit.kind == EditorKind::Reply),
+                |card, edit| card.child(self.reply_editor(note, edit, cx)),
+            )
+    }
+
+    fn thumbnail(
+        label: &'static str,
+        image: Option<&AnswerImage>,
+        height: f32,
+        loading: bool,
+        id: &str,
+        target: CaptureTarget,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let slot = div()
+            .flex()
+            .flex_col()
+            .flex_grow(1.)
+            .min_w_0()
+            .gap_1()
+            .child(label);
+        let Some(image) = image else {
+            return slot
+                .child(if loading {
+                    "Loading…"
+                } else {
+                    "Capture unavailable"
+                })
+                .into_any_element();
+        };
+        // The PNG's IHDR dimensions reserve space without decoding offscreen images.
+        let ratio = match dimensions(&image.png) {
+            Ok((width, height)) => width as f32 / height as f32,
+            Err(message) => return slot.child(message).into_any_element(),
+        };
+        let focus = image.focus.clone();
+        let image = image.image.clone();
+        let id = id.to_owned();
+        let key_id = id.clone();
+        let selector = match target {
+            CaptureTarget::Pinned => format!("note-before-{id}"),
+            CaptureTarget::Answer => format!("note-after-{id}"),
+            CaptureTarget::Round(round) => format!("note-round-{id}-{round}"),
+            CaptureTarget::Pick { pick, round } => {
+                format!("note-pick-{id}-{pick}-{}", round.unwrap_or_default())
+            }
+        };
+        let slot = slot
+            .id(SharedString::from(selector.clone()))
+            .role(gpui::Role::Button)
+            .accessibility_id(SharedString::from(selector.clone()))
+            .aria_label(format!("View {label} capture"))
+            .debug_selector(move || selector.clone())
+            .track_focus(&focus)
+            .cursor_pointer()
+            .rounded_sm()
+            .focus_visible(|s| s.bg(theme::SURFACE_3))
+            .hover(|s| s.text_color(theme::FG))
+            .on_key_down(cx.listener(move |view, key: &gpui::KeyDownEvent, _, cx| {
+                if matches!(key.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    view.open_capture(&key_id, target, cx);
+                }
+            }))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                cx.stop_propagation();
+                view.open_capture(&id, target, cx);
+            }));
+        // GPUI starts decoding in img's layout pass. Only lay out visible thumbnails.
+        slot.child(
+            gpui::canvas(
+                move |bounds, window, cx| {
+                    if !window.content_mask().bounds.intersects(&bounds) {
+                        return None;
+                    }
+                    let mut element = img(image)
+                        .w(bounds.size.width)
+                        .h(bounds.size.height)
+                        .aspect_ratio(bounds.size.width / bounds.size.height)
+                        .object_fit(ObjectFit::Contain)
+                        .rounded_sm()
+                        .into_any_element();
+                    element.layout_as_root(
+                        bounds.size.map(gpui::AvailableSpace::Definite),
+                        window,
+                        cx,
+                    );
+                    element.prepaint_at(bounds.origin, window, cx);
+                    Some(element)
+                },
+                |bounds, element, window, cx| {
+                    if let Some(mut element) = element {
+                        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                            element.paint(window, cx);
+                        });
+                    }
+                },
+            )
+            .w_full()
+            .aspect_ratio(ratio)
+            .max_h(theme::ui(height)),
+        )
+        .into_any_element()
+    }
+
+    fn open_capture(&self, id: &str, target: CaptureTarget, cx: &mut Context<Self>) {
+        let Some(note) = self
+            .frame
+            .notes()
+            .items()
+            .iter()
+            .find(|note| note.note == id)
+        else {
+            return;
+        };
+        let notes = self.frame.notes();
+        let round = match target {
+            CaptureTarget::Round(round) => Some(round),
+            CaptureTarget::Pick { round, .. } => round,
+            _ => None,
+        };
+        let text = match round {
+            Some(round) => {
+                let Some(entry) = note.history.iter().find(|entry| entry.round == round) else {
+                    return;
+                };
+                &entry.text
+            }
+            None => &note.text,
+        };
+        let answered = notes.answered_pick(id, round);
+        // An answer shows what its request was about: a pick, else the pin.
+        let before = match target {
+            CaptureTarget::Pinned => None,
+            CaptureTarget::Pick { pick, .. } => Some(pick),
+            CaptureTarget::Answer | CaptureTarget::Round(_) => answered,
+        };
+        let returned = match round {
+            Some(round) => self.round_images.get(&(id.to_owned(), round)),
+            None => self.images.get(id).filter(|_| before == answered),
+        };
+        let images = [
+            match before {
+                Some(pick) => self.picked.get(&(id.to_owned(), pick)),
+                None => self.pinned.get(id),
+            },
+            returned,
+        ];
+        let after = matches!(target, CaptureTarget::Answer | CaptureTarget::Round(_));
+        let Some(origin) = images[usize::from(after)] else {
+            return;
+        };
+        let comparison = match returned {
+            Some(_) => notes.comparison(id, round),
+            None => Err("Returned image unavailable"),
+        };
+        cx.emit(NotesEvent::OpenCapture(OpenCapture {
+            text: text.clone(),
+            images: images.map(|image| image.map(|i| i.image.clone())),
+            comparison,
+            after,
+            focus: origin.focus.clone(),
+        }));
+    }
+}
+
+impl Render for NotesView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.panel(cx)
+    }
+}
+
+fn show_returned_slot(carried_round: Option<u64>, available: bool, cached: bool) -> bool {
+    carried_round.is_none() || !available || cached
+}
+
+fn note_status(status: NoteStatus) -> &'static str {
+    match status {
+        NoteStatus::Draft => "Private",
+        NoteStatus::Open => "Waiting",
+        NoteStatus::Acknowledged => "Picked up",
+        NoteStatus::Answered => "Answered",
+        NoteStatus::Resolved => "Resolved",
+        _ => "Unknown",
+    }
+}
+
+/// GPUI uploads the entire decoded BGRA frame even at Fit. Check the
+/// PNG header before either the thumbnail or the viewer requests it.
+pub(crate) fn dimensions(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
+    let Some(header) = bytes.get(..24) else {
+        return Err("Capture unavailable");
+    };
+    if !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return Err("Capture unavailable");
+    }
+    let w = u32::from_be_bytes(header[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(header[20..24].try_into().unwrap());
+    if w == 0 || h == 0 {
+        return Err("Capture unavailable");
+    }
+    // At most 128 MiB per frame and within Metal's 2D texture limit.
+    if w.max(h) > 16384 || u64::from(w) * u64::from(h) > 32 * 1024 * 1024 {
+        return Err("Capture too large to display");
+    }
+    Ok((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+
+    use super::*;
+    use crate::NotesFrame;
+
+    type Events = Rc<RefCell<Vec<NotesEvent>>>;
+
+    fn panel(
+        cx: &mut TestAppContext,
+        frame: &Frame,
+        dispatch: bool,
+    ) -> (Entity<NotesView>, Events, VisualTestContext) {
+        cx.update(crate::ui::init);
+        let events = Events::default();
+        let heard = events.clone();
+        let mut opened = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = NotesView::new(None);
+                show(&mut view, frame, cx);
+                view
+            });
+            cx.subscribe_in(
+                &view,
+                window,
+                move |_, view, event: &NotesEvent, window, cx| {
+                    match event {
+                        NotesEvent::FocusField(field) => field.focus(window, cx),
+                        NotesEvent::Act(NotesAction::Edit { .. } | NotesAction::Reply { .. }) => {
+                            view.update(cx, |view, cx| view.edit_dispatched(dispatch, cx));
+                        }
+                        _ => {}
+                    }
+                    heard.borrow_mut().push(event.clone());
+                },
+            )
+            .detach();
+            opened = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        window.run_until_parked();
+        (opened.unwrap(), events, window.clone())
+    }
+
+    fn show(view: &mut NotesView, frame: &Frame, cx: &mut Context<NotesView>) {
+        view.set_facts(NotesFacts {
+            shown: frame.active().map(|row| row.tab.clone()),
+            can_act: true,
+            agent: true,
+            shareable: true,
+            conn: Some(1),
+            ..NotesFacts::default()
+        });
+        view.set_frame(frame, cx);
+    }
+
+    fn frame(status: NoteStatus, pin: Option<Vec<u8>>) -> Frame {
+        let mut frame = Frame::default();
+        frame.opened(Tab("t1".into()));
+        frame.opened(Tab("t2".into()));
+        let note = Note {
+            note: "n1".into(),
+            tab: "t1".into(),
+            url: "about:blank".into(),
+            revision: 1,
+            r#ref: "e1".into(),
+            element: clast_browser_sdk::Untrusted {
+                origin: "about:blank".into(),
+                nonce: "fixture".into(),
+                text: "button".into(),
+            },
+            text: "Original text".into(),
+            request_revision: Some(1),
+            round: Some(1),
+            history: Vec::new(),
+            linked_to: None,
+            pick: None,
+            legacy_locked: false,
+            status,
+            screenshot: pin.is_some(),
+            answer: None,
+        };
+        frame.notes = NotesFrame::for_panel_test(vec![note], pin.map(|png| ("n1".into(), png)));
+        frame
+    }
+
+    fn click(window: &mut VisualTestContext, selector: &'static str) {
+        let at = window.debug_bounds(selector).expect(selector).center();
+        window.simulate_click(at, Modifiers::none());
+        window.run_until_parked();
+    }
+
+    fn submit_edit(window: &mut VisualTestContext) {
+        click(window, "note-edit-n1");
+        window.simulate_keystrokes("ctrl-a cmd-a");
+        window.simulate_input("Changed text");
+        click(window, "note-save");
+    }
+
+    #[gpui::test]
+    fn a_refused_edit_keeps_its_text_and_shows_the_error(cx: &mut TestAppContext) {
+        let (view, events, mut window) = panel(cx, &frame(NoteStatus::Draft, None), true);
+        submit_edit(&mut window);
+        assert!(matches!(
+            events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::Edit { note, request_revision: 1, text }))
+                if note == "n1" && text == "Changed text"
+        ));
+        cx.read(|cx| assert!(view.read(cx).edit.as_ref().unwrap().pending));
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.finish_edit(Some("This note changed.".into()), cx);
+            })
+        });
+        window.run_until_parked();
+        cx.read(|cx| {
+            let edit = view.read(cx).edit.as_ref().unwrap();
+            assert!(!edit.pending);
+            assert_eq!(edit.error.as_deref(), Some("This note changed."));
+            assert_eq!(edit.input.editor.read(cx).value(), "Changed text");
+        });
+        assert!(window.debug_bounds("note-edit-error").is_some());
+    }
+
+    #[gpui::test]
+    fn an_edit_the_window_cannot_send_does_not_wait_for_the_service(cx: &mut TestAppContext) {
+        let (view, events, mut window) = panel(cx, &frame(NoteStatus::Draft, None), false);
+        submit_edit(&mut window);
+        assert!(matches!(
+            events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::Edit { note, .. })) if note == "n1"
+        ));
+        cx.read(|cx| {
+            let edit = view.read(cx).edit.as_ref().unwrap();
+            assert!(!edit.pending);
+            assert_eq!(edit.input.editor.read(cx).value(), "Changed text");
+        });
+        assert!(window.debug_bounds("note-save").is_some());
+    }
+
+    #[gpui::test]
+    fn a_disappearing_note_drops_its_edit(cx: &mut TestAppContext) {
+        let mut frame = frame(NoteStatus::Draft, None);
+        let (view, _, mut window) = panel(cx, &frame, true);
+        click(&mut window, "note-edit-n1");
+        assert!(window.debug_bounds("note-save").is_some());
+        frame.notes = NotesFrame::default();
+        cx.update(|cx| view.update(cx, |view, cx| view.set_frame(&frame, cx)));
+        window.run_until_parked();
+        cx.read(|cx| assert!(view.read(cx).edit.is_none()));
+        assert!(window.debug_bounds("note-save").is_none());
+    }
+
+    #[gpui::test]
+    fn other_tabs_opens_to_keep_the_edit_on_show(cx: &mut TestAppContext) {
+        let mut frame = frame(NoteStatus::Draft, None);
+        let (view, _, mut window) = panel(cx, &frame, true);
+        click(&mut window, "note-edit-n1");
+        cx.read(|cx| assert!(!view.read(cx).others));
+        assert!(frame.tabs.select(&Tab("t2".into())));
+        cx.update(|cx| view.update(cx, |view, cx| show(view, &frame, cx)));
+        window.run_until_parked();
+        cx.read(|cx| assert!(view.read(cx).others));
+        assert!(window.debug_bounds("note-save").is_some());
+    }
+
+    #[gpui::test]
+    fn send_and_its_menu_ask_the_window_to_hand_over_the_tab(cx: &mut TestAppContext) {
+        let (_, events, mut window) = panel(cx, &frame(NoteStatus::Draft, None), true);
+        click(&mut window, "send-notes");
+        click(&mut window, "send-notes-menu");
+        let events = events.borrow();
+        let [
+            NotesEvent::Handover(target, HandoverWay::Send),
+            NotesEvent::SendMenu {
+                target: menu_target,
+                at,
+                items,
+            },
+        ] = events.as_slice()
+        else {
+            panic!("expected Send followed by its menu");
+        };
+        assert_eq!(target.tab, Some(Tab("t1".into())));
+        assert_eq!(target.conn, Some(1));
+        assert_eq!(menu_target.tab, target.tab);
+        assert_eq!(menu_target.conn, target.conn);
+        assert_eq!(
+            *at,
+            window
+                .debug_bounds("send-notes-menu")
+                .unwrap()
+                .bottom_right()
+        );
+        assert_eq!(
+            items,
+            &[
+                ("Send 1 from this tab".into(), true),
+                ("Copy for Agent".into(), true)
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn resolve_and_reply_ask_for_actions_on_the_answered_note(cx: &mut TestAppContext) {
+        let (_, events, mut window) = panel(cx, &frame(NoteStatus::Answered, None), true);
+        click(&mut window, "note-status-n1");
+        click(&mut window, "note-reply-n1");
+        window.simulate_input("Please try again");
+        click(&mut window, "note-reply-send");
+        let events = events.borrow();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                NotesEvent::Act(NotesAction::Resolve(resolved)),
+                NotesEvent::FocusField(_),
+                NotesEvent::Act(NotesAction::Reply { note, request_revision: 1, text, pick: None }),
+            ] if resolved == "n1" && note == "n1" && text == "Please try again"
+        ));
+    }
+
+    #[gpui::test]
+    fn a_thumbnail_asks_for_its_capture_and_returns_focus_to_it(cx: &mut TestAppContext) {
+        let mut png = Vec::new();
+        png::Encoder::new(&mut png, 1, 1)
+            .write_header()
+            .unwrap()
+            .write_image_data(&[128])
+            .unwrap();
+        let (view, events, mut window) =
+            panel(cx, &frame(NoteStatus::Draft, Some(png.clone())), true);
+        click(&mut window, "note-before-n1");
+        let events = events.borrow();
+        let [NotesEvent::OpenCapture(capture)] = events.as_slice() else {
+            panic!("expected only a request to open the capture");
+        };
+        assert_eq!(capture.text, "Original text");
+        assert_eq!(capture.images[0].as_ref().unwrap().bytes, png);
+        assert!(capture.images[1].is_none());
+        assert_eq!(capture.comparison, Err("Returned image unavailable"));
+        assert!(!capture.after);
+        cx.read(|cx| assert_eq!(capture.focus, view.read(cx).pinned["n1"].focus));
+    }
+
+    #[test]
+    fn reopened_answers_label_missing_captures_but_defer_available_ones() {
+        assert!(super::show_returned_slot(Some(2), false, false));
+        assert!(!super::show_returned_slot(Some(2), true, false));
+        assert!(super::show_returned_slot(Some(2), true, true));
+    }
+
+    #[test]
+    fn the_send_button_offers_copy_for_agent_without_an_agent() {
+        use super::{Handover, HandoverWay};
+        let notes = |agent, drafts, waiting| Handover {
+            target: super::HandoverTarget {
+                tab: Some(clast_browser_sdk::Tab("t1".into())),
+                conn: Some(1),
+            },
+            agent,
+            shareable: true,
+            drafts,
+            waiting,
+            ready: true,
+        };
+        let button = |handover: &Handover| handover.item(handover.main());
+        let copy = "Copy for Agent".to_owned();
+
+        assert_eq!(button(&notes(false, 2, 0)), (copy.clone(), true));
+        assert_eq!(
+            button(&notes(true, 2, 0)),
+            ("Send 2 from this tab".into(), true)
+        );
+        // The menu keeps the other way, also for notes nobody received.
+        assert!(notes(false, 2, 0).item(HandoverWay::Send).1);
+        assert!(notes(true, 2, 0).item(HandoverWay::Copy).1);
+        assert!(notes(false, 0, 1).item(HandoverWay::Copy).1);
+
+        assert_eq!(button(&notes(true, 0, 0)), ("Send".into(), false));
+        assert_eq!(button(&notes(false, 0, 0)), (copy.clone(), false));
+        let editing = Handover {
+            ready: false,
+            ..notes(false, 2, 0)
+        };
+        assert_eq!(button(&editing), (copy, false));
+    }
+}
