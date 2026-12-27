@@ -2056,6 +2056,9 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
         "pick",
         "anchor",
         "anchor_lookup",
+        "network",
+        "traffic",
+        "history",
         "hide_held",
     ];
     let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "webkit", &caps)
@@ -2077,6 +2080,13 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
                         title: "Hello Hunter22".into(),
                     },
                 ],
+                HostOp::Back => ["https://fixture.test/Hunter22/orders", PAGE]
+                    .map(|url| HostEvent::UrlChanged {
+                        url: url.into(),
+                        can_go_back: None,
+                        can_go_forward: None,
+                    })
+                    .to_vec(),
                 HostOp::Click { .. } => vec![HostEvent::DialogOpened {
                     dialog: HostDialog {
                         kind: DialogKind::Prompt,
@@ -2128,6 +2138,18 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
                     &format!("cannot open {url}"),
                 )),
                 HostOp::Click { .. } => Err(error(ErrorCode::DialogOpen, "a dialog is open")),
+                HostOp::BriefTraffic => Ok(HostResult::BriefTraffic {
+                    entries: Vec::new(),
+                    credential_headers: Default::default(),
+                    now: HostTrafficPoint {
+                        log: 1,
+                        documents: 1,
+                        requests: 0,
+                        messages: 0,
+                    },
+                    dropped: 0,
+                    missed_events: false,
+                }),
                 _ => Ok(HostResult::Done),
             };
             sender.reply(call.id, 1, result).await.unwrap();
@@ -2135,6 +2157,12 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
     });
     let mut agent = env.client(&grant.token).await;
     let tab = agent.open_tab(Some(PAGE)).await.unwrap();
+    // One of its pages has the password as a word that looks like a route.
+    agent.back(&tab).await.unwrap();
+    let brief = agent.inspect().site_brief(&tab).await.unwrap();
+    assert_eq!(brief.origin.as_deref(), Some("https://fixture.test"));
+    assert_eq!(brief.pages, ["/"], "{brief:?}");
+
     let info = agent.tab_info(&tab).await.unwrap();
     assert_eq!(info.url, SHOWN);
     assert_eq!(info.title.text, "Hello [secret]");
@@ -2174,9 +2202,22 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
     let mut events = env.client(&grant.token).await.subscribe().await.unwrap();
     agent.pick_start(&tab).await.unwrap();
     let picked = next_event(&mut events, |e| matches!(e, Event::Picked { .. })).await;
-    let Event::Picked { r#ref, .. } = picked else {
+    let Event::Picked {
+        r#ref, revision, ..
+    } = picked
+    else {
         unreachable!()
     };
+    let mut person = env.client(&grant.host_token).await;
+    let note = person
+        .notes()
+        .create_note(&tab, &r#ref, revision, "Look", false);
+    note.await.unwrap();
+    person.notes().send_tab_notes(&tab).await.unwrap();
+    let notes = format!("{:?}", agent.notes().list_notes(true).await.unwrap());
+    assert!(notes.contains(SHOWN), "{notes}");
+    assert!(!notes.contains("Hunter"), "{notes}");
+
     let anchor = agent.anchors().picked(&tab, &r#ref).await.unwrap();
     let anchor = serde_json::to_string(&anchor).unwrap();
     assert!(anchor.contains("Key [secret]"), "{anchor}");

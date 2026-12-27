@@ -374,13 +374,12 @@ impl HostedViews {
         let HostOp::HideHeld { texts } = &call.call else {
             unreachable!("only calls that hide come here");
         };
-        let texts: Vec<_> = texts.iter().map(wire::shown_text).collect();
         // A tab that is still opening has held nothing. The call must not say
         // that it is unknown, which would close it.
         let tab = self.tab(&call.tab);
         let page = tab.as_ref().and_then(|tab| tab.page.as_ref());
         let awake = match page {
-            Some(page) => self.context.hidden_by_app(page, &texts).await,
+            Some(page) => self.context.hidden_by_app(page, texts).await,
             None => Ok(None),
         };
         let gone = |_| EngineError::HostUnavailable("the view closed meanwhile".into());

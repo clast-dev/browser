@@ -537,7 +537,6 @@ impl Tab {
         }
     }
 
-    /// Takes in the host's revision; revisions only go forward.
     /// `texts` as an app last left them, or as `other` has them.
     fn as_hidden(&self, texts: &[ShownText], other: fn(&ShownText) -> String) -> Vec<String> {
         let shown = |text| self.was_hidden(text).unwrap_or_else(|| other(text));
@@ -584,6 +583,7 @@ impl Tab {
         left
     }
 
+    /// Takes in the host's revision; revisions only go forward.
     fn adopt(&mut self, host_revision: u64) {
         if host_revision > 0 {
             self.host_revision = self.host_revision.max(host_revision);
@@ -2989,14 +2989,8 @@ impl Context for HostedContext {
                 return Ok(Some(tab.as_hidden(texts, other)));
             }
         }
-        let wire = |text: &ShownText| match text.clone() {
-            ShownText::Address(text) => wire::HostText::Address(text),
-            ShownText::Title(text) => wire::HostText::Title(text),
-            ShownText::Error(text) => wire::HostText::Error(text),
-            ShownText::Page(text) => wire::HostText::Page(text),
-        };
         let op = wire::HostOp::HideHeld {
-            texts: texts.iter().map(wire).collect(),
+            texts: texts.to_vec(),
         };
         let answer = tokio::time::timeout(HIDE_WITHIN, self.call(tab, op)).await;
         let mut st = self.shared.lock();

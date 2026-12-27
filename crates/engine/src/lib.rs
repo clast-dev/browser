@@ -29,10 +29,10 @@ pub mod test_setup;
 pub use clast_browser_protocol::{
     AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
     AccessibilitySkipReason, AnchorMatch, AppAnswer, AppWant, Capability, CertificateHosts,
-    ColorScheme, CookieSameSite, FileActivity, FileOutcome, MAX_ACCESSIBILITY_ITEMS,
-    MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest, OverlayItem, OverlayPlacement,
-    ReducedMotion, RequestAction, RequestRule, RequestRules, SecretValue, SetupCookie, SetupItem,
-    SetupScript, SetupStorage, TestSetup, Viewport,
+    ColorScheme, CookieSameSite, FileActivity, FileOutcome, HostText as ShownText,
+    MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest, OverlayItem,
+    OverlayPlacement, ReducedMotion, RequestAction, RequestRule, RequestRules, SecretValue,
+    SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -889,27 +889,6 @@ impl PageSnapshot {
     /// The page's address without the passwords that its app keeps.
     pub fn shown_url(&self) -> &str {
         self.held.as_ref().map_or(&self.url, |held| &held.url)
-    }
-}
-
-/// A text about a tab that a client is to see ([`Context::hidden_by_app`]). The
-/// kind says how the passwords in it are told from other text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShownText {
-    /// The address of a page, or its host.
-    Address(String),
-    Title(String),
-    /// Why a call failed, in which an address can be.
-    Error(String),
-    /// What a page says, as in a dialog or of the element a note is about.
-    Page(String),
-}
-
-impl ShownText {
-    pub fn text(&self) -> &str {
-        match self {
-            Self::Address(text) | Self::Title(text) | Self::Error(text) | Self::Page(text) => text,
-        }
     }
 }
 

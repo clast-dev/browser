@@ -776,6 +776,9 @@ mod tests {
         {
             assert!(declared_capability(name).is_some(), "{name}");
         }
-        assert!(declared.contains(&"select_option"), "{declared:?}");
+        // Without it the service shows what the page copied of a password.
+        for name in ["select_option", "hide_held"] {
+            assert!(declared.contains(&name), "{declared:?}");
+        }
     }
 }

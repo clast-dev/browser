@@ -3,12 +3,12 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::{
     BodyContent, BriefTraffic, ConsoleMessage, EngineError, NetworkRequest as Request, Refusal,
-    RequestDetails, ResponseBody, ShownText, TabInfo, TrafficPoint,
+    RequestDetails, ResponseBody, TabInfo, TrafficPoint,
 };
 use clast_browser_sdk::host::{
     DialogKind, HostBriefRequest, HostConsoleMessage, HostDialog, HostEvent, HostRequestDetails,
-    HostRequestStep, HostResponseBody, HostResult, HostSender, HostSentBody, HostText,
-    HostTrafficPoint, MarkerTarget,
+    HostRequestStep, HostResponseBody, HostResult, HostSender, HostSentBody, HostTrafficPoint,
+    MarkerTarget,
 };
 use clast_browser_sdk::{ErrorBody, ErrorCode, Initiator, Level, NetworkRequest, SecretValue};
 
@@ -23,15 +23,6 @@ pub(crate) fn network_request(request: Request) -> NetworkRequest {
         failure: request.failure,
         script: None,
         messages: None,
-    }
-}
-
-pub(crate) fn shown_text(text: &HostText) -> ShownText {
-    match text.clone() {
-        HostText::Address(text) => ShownText::Address(text),
-        HostText::Title(text) => ShownText::Title(text),
-        HostText::Error(text) => ShownText::Error(text),
-        HostText::Page(text) => ShownText::Page(text),
     }
 }
 

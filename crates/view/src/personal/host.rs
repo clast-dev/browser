@@ -31,7 +31,7 @@ use tokio::task::JoinSet;
 use super::PersonalContext;
 use crate::wire::{
     brief_traffic, console_message, engine_markers, engine_traffic_point, error_body, host_dialog,
-    network_request, publish, request_details, response_body, shown_text, traffic_point,
+    network_request, publish, request_details, response_body, traffic_point,
 };
 
 /// What a shared tab can do. Not in it: the viewport, which is the window's.
@@ -751,6 +751,11 @@ impl Shared {
             let late = "Chromium did not finish within the call's time";
             Err(EngineError::Timeout(late.into()))
         });
+        // It changed nothing, so it waits for no other tab's news.
+        if matches!(call.call, HostOp::HideHeld { .. }) {
+            let hidden = result.map(|(hidden, _)| hidden).map_err(error_body);
+            return self.sender.reply(call.id, 0, hidden).await;
+        }
         let mut events = self.delivery.lock().await;
         self.drain(&mut events).await?;
         let mut revision = 0;
@@ -1100,9 +1105,9 @@ impl Shared {
             }
             HostOp::HideHeld { texts } => {
                 let passwords = ctx.typed_passwords(page).await?;
-                let texts = texts.iter().map(shown_text);
+                let texts = texts.iter().map(|text| hide_shown(text, &passwords));
                 HostResult::Hidden {
-                    texts: texts.map(|text| hide_shown(&text, &passwords)).collect(),
+                    texts: texts.collect(),
                 }
             }
             HostOp::Wake => HostResult::Done,

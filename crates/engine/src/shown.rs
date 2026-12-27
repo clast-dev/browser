@@ -2,6 +2,7 @@
 //! rules of the service for a tab of its own Chromium. The app keeps the values,
 //! so it hides them itself ([`crate::Context::hidden_by_app`]).
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::hidden::{Hidden, MIN_COPIED};
@@ -19,6 +20,10 @@ const MAX_HOST_BYTES: usize = 1 << 10;
 const UNNAMED: [char; 9] = ['"', '*', '/', ':', '<', '>', '?', '\\', '|'];
 /// How often text is decoded: a URL in a parameter of a URL is encoded twice.
 const DECODED: usize = 3;
+/// How many characters of the passwords one of a text may be compared with, on
+/// average. A text that takes more, as one that repeats the start of a long
+/// password does, shows nothing.
+const COMPARED: usize = 32;
 
 /// A character of decoded text, and the bytes it was written as.
 type Written = (char, Range<usize>);
@@ -50,9 +55,10 @@ fn ends(next: Option<&Written>) -> bool {
     next.is_none_or(|(c, _)| c.is_whitespace() || "&#/?;=\"'".contains(*c))
 }
 
-/// How many characters at the start of `text` to hide for `password`: all of
-/// it, or with `part` the start of it a page sent while it was being typed.
-fn found(text: &[Written], starts: bool, password: &[char], part: bool) -> Option<usize> {
+/// How many characters at the start of `text` are those of `password`, and
+/// whether to hide them: all of it, or with `part` the start of it a page sent
+/// while it was being typed.
+fn found(text: &[Written], starts: bool, password: &[char], part: bool) -> (usize, bool) {
     let same = |(t, p): &(&Written, &char)| t.0 == **p || (t.0 == '+' && **p == ' ');
     let n = text.iter().zip(password).take_while(same).count();
     let whole = n == password.len();
@@ -60,7 +66,7 @@ fn found(text: &[Written], starts: bool, password: &[char], part: bool) -> Optio
     let why = text.get(n).is_some_and(|(c, _)| *c == ':') && ends(text.get(n + 1));
     let ended = why || ends(text.get(n));
     let hidden = (n >= MIN && (whole || (part && ended))) || (whole && n > 0 && starts && ended);
-    hidden.then_some(n)
+    (n, hidden)
 }
 
 /// `text` without `passwords`, also where it has them percent- or
@@ -209,27 +215,41 @@ fn hide_written(text: &str, passwords: &[String], part: bool) -> String {
             wanted.push(json.chars().collect());
         }
     }
-    if wanted.is_empty() {
+    // Most characters start none of them.
+    let mut starting: HashMap<char, Vec<&[char]>> = HashMap::new();
+    for password in &wanted {
+        if let Some(first) = password.first() {
+            starting.entry(*first).or_default().push(password);
+            if *first == ' ' {
+                starting.entry('+').or_default().push(password);
+            }
+        }
+    }
+    if starting.is_empty() {
         return text.to_owned();
     }
+    // A page chooses the text and the passwords, and could have a thread compare
+    // the one with the other for minutes.
+    let mut left = (text.len() * COMPARED + (64 << 10)).min(64 << 20);
     let mut hidden: Vec<Range<usize>> = Vec::new();
     let mut read: Vec<Written> = text
         .char_indices()
         .map(|(at, c)| (c, at..at + c.len_utf8()))
         .collect();
     for _ in 0..=DECODED {
-        let mut at = 0;
-        while at < read.len() {
+        // Also inside one that was found: another can start there and end later.
+        for at in 0..read.len() {
             let starts = at == 0 || ends(read.get(at - 1));
-            let longest = wanted
-                .iter()
-                .filter_map(|password| found(&read[at..], starts, password, part))
-                .max();
-            if let Some(n) = longest {
-                hidden.push(read[at].1.start..read[at + n - 1].1.end);
+            for password in starting.get(&read[at].0).into_iter().flatten() {
+                let (n, hides) = found(&read[at..], starts, password, part);
+                let Some(rest) = left.checked_sub(n + 1) else {
+                    return MARK.to_owned();
+                };
+                left = rest;
+                if hides {
+                    hidden.push(read[at].1.start..read[at + n - 1].1.end);
+                }
             }
-            // Another can start inside it, and end later.
-            at += 1;
         }
         let next = decode(&read);
         if next.len() == read.len() {
@@ -305,6 +325,22 @@ pub fn collapsed(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page chooses both. The app does this while it answers WebKit.
+    #[test]
+    fn a_text_that_repeats_a_long_password_takes_no_time() {
+        let started = std::time::Instant::now();
+        let text = "ab".repeat(1 << 19);
+        for password in ["ab".repeat(1 << 18), format!("{}!", "ab".repeat(1 << 18))] {
+            assert_eq!(hide(&text, &[password]), MARK);
+        }
+        // Many that start alike do not hide an ordinary text.
+        let held: Vec<_> = (0..16).map(|n| format!("e{n:04}")).collect();
+        let text = "These sentences are the ones people see. ".repeat(1 << 12);
+        assert_eq!(hide(&text, &held), text);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
 
     #[test]
     fn a_reply_about_a_tab_shows_no_password() {

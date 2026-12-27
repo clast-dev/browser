@@ -1108,6 +1108,14 @@ pub enum HostText {
     Page(String),
 }
 
+impl HostText {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Address(text) | Self::Title(text) | Self::Error(text) | Self::Page(text) => text,
+        }
+    }
+}
+
 /// Page text is plain here; the service marks it untrusted for clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
