@@ -751,12 +751,13 @@ async fn a_view_size_set_during_an_elements_screenshot_stays() {
     let button = context.snapshot(&tab).await.unwrap().text;
     let button = button.split("[ref=").nth(1).unwrap();
     let button = button.split(']').next().unwrap().to_owned();
-    for round in 0..12_u32 {
+    for round in 0..24_u32 {
         let size = [700.0, 500.0 + f64::from(round)];
+        let scale = f64::from(round / 12 + 1);
         let area = clast_browser_engine::Area::Element(button.clone());
         let resize = async {
-            tokio::time::sleep(Duration::from_millis(u64::from(round) * 3)).await;
-            context.set_view(&tab, size, 2.0).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(u64::from(round % 12) * 3)).await;
+            context.set_view(&tab, size, scale).await.unwrap();
         };
         // The resize can make the capture ask for another try.
         let (_, ()) = tokio::join!(context.screenshot(&tab, &area), resize);

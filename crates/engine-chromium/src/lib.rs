@@ -5275,7 +5275,12 @@ impl ChromiumContext {
         }
         let was = *tab.scaled.lock().unwrap_or_else(|e| e.into_inner());
         match (was, scaled) {
-            (None, None) => self.size_window(&tab, css).await?,
+            // As in `set_density`: Chromium puts back the size it had when a
+            // screenshot started.
+            (None, None) => {
+                let _capture = tab.capture.lock().await;
+                self.size_window(&tab, css).await?;
+            }
             _ if was == scaled => return Ok(()),
             _ => self.set_density(&tab, scaled, true).await?,
         }

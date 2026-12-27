@@ -120,6 +120,11 @@ impl PersonalContext {
         self.0.opening(tab).await.unwrap_or(false)
     }
 
+    /// Whether `tab` has no page because its page crashed.
+    pub async fn crashed(&self, tab: &TabId) -> bool {
+        self.0.crashed(tab).await.unwrap_or(false)
+    }
+
     /// Whether a download goes on that the person wants.
     fn saving(&self) -> bool {
         let asking = self.2.as_ref();

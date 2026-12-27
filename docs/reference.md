@@ -1881,8 +1881,8 @@ a server that waits too long can end it. It leaves nothing to look for when
 its page went first. And the app that hosts the tabs saves the file, so an
 approved download fails when that app quits.
 
-Firefox leaves nothing to look for either: a download that has not begun ends
-with its page or frame. [Its own page](firefox.md#downloads-and-file-pickers)
+Firefox leaves nothing to look for either: it reports a download that begins
+after its page went, and the service ends it then. [Its own page](firefox.md#downloads-and-file-pickers)
 names what a file input's page can notice there.
 
 A host that declares `downloads` or `file_picker` first gets `apps_attached
