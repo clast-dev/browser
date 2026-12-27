@@ -50,13 +50,13 @@ pub(in crate::macos) enum ShareReply {
 pub(in crate::macos) struct Shared {
     /// An agent claimed the code.
     pub(in crate::macos) claimed: bool,
+    pub(in crate::macos) agent: Option<TabAgent>,
     /// The shared tab and those its pages opened since.
     pub(in crate::macos) pages: HashMap<Tab, Access>,
 }
 
 #[derive(Clone, Default, PartialEq)]
 pub(in crate::macos) struct Access {
-    pub(in crate::macos) agent: Option<TabAgent>,
     pub(in crate::macos) held: bool,
 }
 
@@ -195,7 +195,6 @@ impl Relay {
             pages: pages.clone(),
             client: connect().await?,
             shares: HashMap::new(),
-            agents: HashMap::new(),
             held: HashSet::new(),
         };
         let events = connect().await?.subscribe().await?;
@@ -218,6 +217,8 @@ struct Share {
     /// When the code nobody claimed yet stops working, in Unix milliseconds.
     expires_at: Option<u64>,
     claimed: bool,
+    /// Who claimed it.
+    agent: Option<TabAgent>,
 }
 
 /// The person's side of the workspace.
@@ -228,8 +229,6 @@ struct Control<'a> {
     client: Client,
     /// By the tab the person shared.
     shares: HashMap<TabId, Share>,
-    /// The agent that opened each page or last acted in it.
-    agents: HashMap<TabId, Option<TabAgent>>,
     /// The pages the person took over.
     held: HashSet<TabId>,
 }
@@ -357,7 +356,7 @@ impl Control<'_> {
         settled.copied(page);
         let share = Share {
             expires_at: Some(made.expires_at),
-            claimed: false,
+            ..Share::default()
         };
         self.shares.insert(page.clone(), share);
         let copied = ShareReply::Copied {
@@ -406,22 +405,16 @@ impl Control<'_> {
 
     async fn hear(&mut self, event: Event) -> Result<(), Error> {
         match event {
-            Event::TabAgent { tab, agent } => {
-                let Some(page) = self.pages.page(&Tab(tab)) else {
+            // The first comes with a claim, also from an older service.
+            Event::TabAgent { tab, .. } => {
+                let page = self.pages.page(&Tab(tab));
+                if page.is_none_or(|page| !self.shares.contains_key(&page)) {
                     return Ok(());
-                };
-                let shared = self.shares.contains_key(&page);
-                self.agents.insert(page, agent);
-                if shared {
-                    self.claims().await?;
                 }
+                self.claims().await?;
             }
+            Event::SharesChanged => self.claims().await?,
             Event::Lagged { .. } => {
-                for tab in self.client.list_tabs().await? {
-                    if let Some(page) = self.pages.page(&tab.tab) {
-                        self.agents.insert(page, tab.agent);
-                    }
-                }
                 self.claims().await?;
                 self.lost_holds().await;
             }
@@ -468,7 +461,17 @@ impl Control<'_> {
         let mut left = Vec::new();
         for (page, share) in &mut self.shares {
             let had = share.claimed;
-            share.claimed = shares_tab(&grants, &service_tab(page));
+            let tab = service_tab(page);
+            share.claimed = shares_tab(&grants, &tab);
+            let mut grants = grants.iter();
+            let grant = grants.find(|grant| grant.tab.as_ref() == Some(&tab.0));
+            share.agent = grant.and_then(|grant| {
+                Some(TabAgent {
+                    grant: grant.grant.clone(),
+                    name: grant.name.clone(),
+                    mark: grant.mark.clone()?,
+                })
+            });
             if share.claimed {
                 share.expires_at = None;
             } else if had {
@@ -502,16 +505,14 @@ impl Control<'_> {
         }
         self.pages.forget_unused().await;
         for (shared, share) in &self.shares {
-            // Its agent has a tab from the start, also before it acts there.
-            let known = |page: &TabId| self.agents.get(page).cloned().flatten();
             let access = |page: TabId| {
-                let agent = known(&page).or_else(|| known(shared));
                 let held = self.held.contains(&page);
-                (Tab(page.0), Access { agent, held })
+                (Tab(page.0), Access { held })
             };
             let pages = self.pages.reached(shared).into_iter().map(access);
             let state = ShareReply::State(Shared {
                 claimed: share.claimed,
+                agent: share.agent.clone(),
                 pages: pages.collect(),
             });
             self.relay.send(shared, state).await;

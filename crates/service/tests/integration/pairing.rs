@@ -2139,6 +2139,59 @@ async fn a_tab_the_shared_one_opened_shows_the_agent_once_it_acts_there() {
     );
 }
 
+/// #782: a tab lists every agent that has it from a code, whoever acted last,
+/// and only to the person.
+#[tokio::test]
+async fn a_tab_lists_each_agent_that_has_it_from_a_code() {
+    let env = start().await;
+    let (grant, mut host, _calls, send, tab) = hosted_tab(&env).await;
+    let window = env.client(&grant.host_token).await;
+    let mut window = window.subscribe().await.unwrap();
+    let opens = env.client(&grant.host_token).await;
+    let mut opens = opens.subscribe().await.unwrap();
+    let mut claim = async |host: &mut Client, tab: &Tab| {
+        let share = host.browser().share_tab(tab).await.unwrap();
+        let agent = Client::claim_tab(&env.socket, &share.code).await.unwrap();
+        while next(&mut window).await != Event::SharesChanged {}
+        agent
+    };
+    let mut first = claim(&mut host, &tab).await;
+    let child = Tab("fixture-child".into());
+    let opened = HostEvent::Opened {
+        opener: Some(tab.0.clone()),
+    };
+    send.event(&child.0, opened).await.unwrap();
+    while !matches!(next(&mut opens).await, Event::TabOpened { tab, .. } if tab == child.0) {}
+    let _second = claim(&mut host, &child).await;
+
+    let grants = host.browser().grants(None).await.unwrap();
+    let of = |tab: &Tab| {
+        let grant = grants.iter().find(|g| g.tab.as_ref() == Some(&tab.0));
+        grant.unwrap().grant.clone()
+    };
+    let (one, two) = (of(&tab), of(&child));
+    let listed = shared_with(&mut host).await;
+    assert_eq!(listed[&tab.0], std::slice::from_ref(&one));
+    assert_eq!(listed[&child.0], [one, two.clone()]);
+    let told = shared_with(&mut first).await;
+    assert!(told.len() == 2 && told.values().all(Vec::is_empty));
+
+    host.browser().stop_sharing(&tab).await.unwrap();
+    let listed = shared_with(&mut host).await;
+    assert_eq!(listed[&tab.0], [""; 0]);
+    assert_eq!(listed[&child.0], [two]);
+}
+
+/// The grants each tab is shared with, by its id.
+async fn shared_with(client: &mut Client) -> std::collections::HashMap<String, Vec<String>> {
+    let tabs = client.list_tabs().await.unwrap().into_iter();
+    tabs.map(|tab| {
+        let grants = tab.shared_with.into_iter().map(|agent| agent.grant);
+        (tab.tab.0, grants.collect())
+    })
+    .collect()
+}
+
 /// A refused claim on another tab tells nothing of it, not even its
 /// incarnation.
 #[tokio::test]

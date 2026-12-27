@@ -342,6 +342,9 @@ impl TabSession {
                 });
                 return Ok(Some(listing));
             }
+            // A tab that a shared one's page opened comes with its agents.
+            Event::SharesChanged => self.refresh_shares().await?,
+            Event::TabOpened { .. } if self.shares_tabs() => self.refresh_shares().await?,
             Event::TabClosed { tab } => {
                 self.cancel_load(tab);
             }
@@ -365,6 +368,21 @@ impl TabSession {
             _ => {}
         }
         Ok(None)
+    }
+
+    fn shares_tabs(&self) -> bool {
+        let mut tabs = self.tabs.tabs().iter();
+        tabs.any(|tab| !tab.shared_with.is_empty())
+    }
+
+    async fn refresh_shares(&mut self) -> Result<()> {
+        match self.requests.list_tabs().await {
+            Ok(listing) => self.tabs.share(listing),
+            // The tabs are as they were, and so is the connection.
+            Err(Error::Service(_)) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     /// Reads the service's list again, for a tab the app heard of before its
