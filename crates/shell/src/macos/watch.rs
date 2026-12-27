@@ -92,7 +92,7 @@ pub(super) struct WatchStart {
     pub(super) stop: oneshot::Receiver<()>,
     /// The person's input in the view, sent from AppKit's event monitor.
     pub(super) drive: mpsc::UnboundedReceiver<DriveCommand>,
-    /// Answers the session's downloads and file pickers, unless that runs.
+    /// Answers the session's downloads and file pickers, unless a task does.
     pub(super) files: Option<FilesStart>,
 }
 
@@ -877,15 +877,9 @@ impl Shell {
         let (stop, stopped) = oneshot::channel();
         let (drive, inputs) = mpsc::unbounded_channel();
         // Another tab of the same session leaves its open questions alone.
-        let watched = self.watching.as_ref().and_then(|w| w.files.as_ref());
-        let same = watched.is_some() && self.watched().is_some_and(|(of, _)| of == session);
-        let (files, start_files) = match same {
-            true => (None, None),
-            false => {
-                let (files, start) = self.personal.watch_files(&session);
-                (Some(files), start)
-            }
-        };
+        let before = self.watching.as_ref().filter(|w| w.session == session);
+        let runs = before.is_some_and(|w| w.files.as_ref().is_some_and(WatchedFiles::runs));
+        let (files, start_files) = (!runs).then(|| FilesStart::new(session.clone())).unzip();
         let start = WatchStart {
             session: session.clone(),
             tab: tab.clone(),

@@ -3,15 +3,21 @@
 //! session's app. A download they said yes to is followed to its end, also
 //! after they stopped watching.
 
+use std::time::Duration;
+
 use clast_browser_sdk::{AppAnswer, AppHost, AppWant, Event};
 use clast_browser_view::personal::{FileEvent, FileRequest, next_file_request};
 
 use super::*;
 
+/// The wait before the task attaches again after the service hung up on it,
+/// as it does on an app that falls behind.
+const ATTACH_AGAIN: Duration = Duration::from_secs(1);
+
 /// From the window to the task that answers for a session.
 pub(in crate::macos) enum Said {
-    /// Whether the person watches the session.
-    Watched(bool),
+    /// The person stopped watching the session.
+    Stop,
     /// The person wants this download; its place follows.
     Want(u64),
     Answer(u64, AppAnswer),
@@ -23,16 +29,15 @@ pub(in crate::macos) type ToSession = mpsc::UnboundedSender<Said>;
 pub(in crate::macos) struct WatchedFiles(ToSession);
 
 impl WatchedFiles {
-    /// Watches the session of `task`, if that still runs.
-    pub(in crate::macos) fn again(task: &ToSession) -> Option<Self> {
-        let sent = task.send(Said::Watched(true));
-        sent.is_ok().then(|| Self(task.clone()))
+    /// Whether the task still answers.
+    pub(super) fn runs(&self) -> bool {
+        !self.0.is_closed()
     }
 }
 
 impl Drop for WatchedFiles {
     fn drop(&mut self) {
-        let _ = self.0.send(Said::Watched(false));
+        let _ = self.0.send(Said::Stop);
     }
 }
 
@@ -44,34 +49,46 @@ pub(in crate::macos) struct FilesStart {
 }
 
 impl FilesStart {
-    pub(in crate::macos) fn new(session: String) -> (WatchedFiles, ToSession, Self) {
+    pub(super) fn new(session: String) -> (WatchedFiles, Self) {
         let (task, said) = mpsc::unbounded_channel();
+        let watched = WatchedFiles(task.clone());
         let start = Self {
             session,
-            task: task.clone(),
+            task,
             said,
         };
-        (WatchedFiles(task.clone()), task, start)
+        (watched, start)
     }
 
     /// Until nobody watches and no download runs, or the session ended. An
     /// engine that asks no app has nothing to answer.
-    pub(in crate::macos) async fn run(self, endpoint: Endpoint, updates: mpsc::Sender<Update>) {
-        let Ok(owner) = endpoint.for_person().await else {
-            return;
-        };
-        let Ok(app) = AppHost::attach(owner, Some(&self.session)).await else {
-            return;
-        };
-        let answering = Answering {
-            app,
-            session: self.session,
-            task: self.task,
-            updates,
-            open: Vec::new(),
-            watched: true,
-        };
-        answering.run(self.said).await;
+    pub(super) async fn run(mut self, endpoint: Endpoint, updates: mpsc::Sender<Update>) {
+        loop {
+            let Ok(owner) = endpoint.for_person().await else {
+                return;
+            };
+            let Ok(app) = AppHost::attach(owner, Some(&self.session)).await else {
+                return;
+            };
+            let answering = Answering {
+                app,
+                session: &self.session,
+                task: &self.task,
+                updates: &updates,
+                open: Vec::new(),
+                watched: true,
+                left: false,
+            };
+            if answering.run(&mut self.said).await {
+                return;
+            }
+            tokio::time::sleep(ATTACH_AGAIN).await;
+            while let Ok(said) = self.said.try_recv() {
+                if matches!(said, Said::Stop) {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -91,44 +108,60 @@ struct Asked {
     stage: Stage,
 }
 
-struct Answering {
+struct Answering<'a> {
     app: AppHost,
-    session: String,
-    task: ToSession,
-    updates: mpsc::Sender<Update>,
+    session: &'a str,
+    task: &'a ToSession,
+    updates: &'a mpsc::Sender<Update>,
     open: Vec<Asked>,
     watched: bool,
+    /// The service asks this connection nothing more.
+    left: bool,
 }
 
-impl Answering {
-    async fn run(mut self, mut said: mpsc::UnboundedReceiver<Said>) {
-        while self.watched || !self.open.is_empty() || !said.is_empty() {
+impl Answering<'_> {
+    /// False if the service hung up.
+    async fn run(mut self, said: &mut mpsc::UnboundedReceiver<Said>) -> bool {
+        while self.watched || !self.open.is_empty() {
             tokio::select! {
                 // What the person said before they stopped watching counts.
                 biased;
-                Some(said) = said.recv() => self.hear(said).await,
+                Some(said) = said.recv() => {
+                    self.hear(said).await;
+                    self.leave().await;
+                }
                 event = self.app.next() => match event {
                     Ok(Some(event)) => self.on_event(event).await,
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(_) => {
+                        for asked in std::mem::take(&mut self.open) {
+                            self.over(asked).await;
+                        }
+                        return false;
+                    }
                 },
             }
         }
-        for asked in std::mem::take(&mut self.open) {
-            self.over(asked).await;
+        true
+    }
+
+    /// Leaves new questions to others once nobody watches, but not before a
+    /// wanted download has its answer.
+    async fn leave(&mut self) {
+        let wanted = self.open.iter().any(|asked| asked.stage == Stage::Wanted);
+        if !self.watched && !self.left && !wanted && !self.open.is_empty() {
+            self.left = true;
+            // Without a connection its end follows.
+            let _ = self.app.stop_answering().await;
         }
     }
 
     async fn hear(&mut self, said: Said) {
         match said {
-            Said::Watched(watched) => {
-                self.watched = watched;
-                if watched {
-                    return;
-                }
+            Said::Stop => {
+                self.watched = false;
                 let asked = |asked: &mut Asked| asked.stage == Stage::Asked;
                 for asked in self.open.extract_if(.., asked).collect::<Vec<_>>() {
-                    self.refuse(asked.request).await;
-                    self.tell(FileEvent::Ended(asked.id)).await;
+                    self.over(asked).await;
                 }
             }
             Said::Want(id) => {
@@ -150,7 +183,7 @@ impl Answering {
                 self.open.remove(at);
                 if !taken {
                     // An answer the service cannot use leaves the page waiting.
-                    self.refuse(request).await;
+                    let _ = self.app.answer(request, AppAnswer::Refuse).await;
                 }
                 if saves {
                     self.tell(FileEvent::Saved(id, false)).await;
@@ -162,14 +195,21 @@ impl Answering {
     async fn on_event(&mut self, event: Event) {
         match event {
             Event::AppRequested {
+                by_person: None, ..
+            } => {
+                // This service is too old to say how a download went, so it
+                // refuses all, as it does without an app.
+                self.watched = false;
+            }
+            Event::AppRequested {
                 request,
                 tab,
                 origin,
                 want,
+                by_person: Some(by_person),
                 ..
             } => {
                 if !self.watched || want == AppWant::Unknown {
-                    self.refuse(request).await;
                     return;
                 }
                 let id = next_file_request();
@@ -183,8 +223,7 @@ impl Answering {
                     tab: TabId(tab),
                     origin,
                     want,
-                    // The window knows who has the tab.
-                    by_agent: true,
+                    by_agent: !by_person,
                 }))
                 .await;
             }
@@ -216,13 +255,8 @@ impl Answering {
         .await;
     }
 
-    /// One that is over already needs no answer.
-    async fn refuse(&mut self, request: u64) {
-        let _ = self.app.answer(request, AppAnswer::Refuse).await;
-    }
-
     async fn tell(&self, event: FileEvent) {
-        let update = Update::AgentFile(self.session.clone(), event, self.task.clone());
+        let update = Update::AgentFile(self.session.to_owned(), event, self.task.clone());
         let _ = self.updates.send(update).await;
     }
 }
@@ -230,11 +264,11 @@ impl Answering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clast_browser_sdk::{Client, SecretValue};
-    use std::time::Duration;
+    use clast_browser_sdk::{Client, FileOutcome, Notice, SecretValue};
 
     const PICKER: &str = "http://fixture.test/file-picker";
     const DOWNLOAD: &str = "http://fixture.test/download";
+    const WAIT: Duration = Duration::from_secs(5);
 
     struct Session {
         endpoint: Endpoint,
@@ -246,15 +280,53 @@ mod tests {
     }
 
     impl Session {
-        fn watch(&self) -> (WatchedFiles, ToSession, tokio::task::JoinHandle<()>) {
-            let (watched, task, start) = FilesStart::new(self.id.clone());
+        /// Watches the session and waits until the window answers for it.
+        async fn watch(&mut self) -> (WatchedFiles, tokio::task::JoinHandle<()>) {
+            let (watched, start) = FilesStart::new(self.id.clone());
             let runs = tokio::spawn(start.run(self.endpoint.clone(), self.updates.clone()));
-            (watched, task, runs)
+            let tab = self.agent.open_tab(None).await.unwrap();
+            while let Some(FileOutcome::NoApp) = self.load(&tab, PICKER).await {}
+            // Another tab's open question can come first.
+            let first = loop {
+                match self.event().await {
+                    FileEvent::Asked(first) if first.tab.0 == tab.0 => break first,
+                    FileEvent::Asked(_) => {}
+                    other => panic!("expected a question, got {other:?}"),
+                }
+            };
+            self.agent
+                .navigate(&tab, "http://fixture.test/")
+                .await
+                .unwrap();
+            assert_eq!(self.event().await, FileEvent::Ended(first.id));
+            (watched, runs)
+        }
+
+        /// Loads `page`, and what the agent hears of its question.
+        async fn load(&mut self, tab: &Tab, page: &str) -> Option<FileOutcome> {
+            self.agent.navigate(tab, page).await.unwrap();
+            match self.heard() {
+                None => self.notice(tab).await,
+                outcome => outcome,
+            }
+        }
+
+        async fn notice(&mut self, tab: &Tab) -> Option<FileOutcome> {
+            self.agent.snapshot(tab).await.unwrap();
+            self.heard()
+        }
+
+        /// What the agent's last call told it of its files.
+        fn heard(&mut self) -> Option<FileOutcome> {
+            match self.agent.take_notice() {
+                Some(Notice::FileActivity { outcome, .. }) => Some(outcome),
+                _ => None,
+            }
         }
 
         async fn event(&mut self) -> FileEvent {
-            let update = tokio::time::timeout(Duration::from_secs(5), self.events.recv());
-            match update.await.expect("no event").unwrap() {
+            let update = tokio::time::timeout(WAIT, self.events.recv()).await;
+            match update.expect("no event").unwrap() {
                 Update::AgentFile(session, event, _) => {
                     assert_eq!(session, self.id);
                     event
@@ -263,20 +335,12 @@ mod tests {
             }
         }
 
-        /// Loads `page` until an app is there to be asked.
         async fn asks(&mut self, page: &str) -> FileRequest {
-            // An attempt before the task has attached is refused, so a short
-            // pause saves the long wait for it.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            for _ in 0..5 {
-                self.agent.navigate(&self.tab, page).await.unwrap();
-                if let Ok(Some(Update::AgentFile(_, FileEvent::Asked(request), _))) =
-                    tokio::time::timeout(Duration::from_secs(2), self.events.recv()).await
-                {
-                    return request;
-                }
+            self.agent.navigate(&self.tab, page).await.unwrap();
+            match self.event().await {
+                FileEvent::Asked(request) => request,
+                other => panic!("expected a question, got {other:?}"),
             }
-            panic!("{page} asked nobody");
         }
     }
 
@@ -298,10 +362,9 @@ mod tests {
                 .unwrap();
             let tab = agent.open_tab(None).await.unwrap();
             let (updates, events) = mpsc::channel(16);
-            let id = workspace.workspace;
             test(Session {
                 endpoint,
-                id,
+                id: workspace.workspace,
                 agent,
                 tab,
                 updates,
@@ -314,54 +377,74 @@ mod tests {
     #[test]
     fn the_window_answers_for_a_session_until_it_stops_watching() {
         with_session(async |mut session| {
-            let (watched, task, runs) = session.watch();
+            let (watched, runs) = session.watch().await;
+            let task = watched.0.clone();
             let request = session.asks(DOWNLOAD).await;
             assert_eq!(request.tab.0, session.tab.0);
             assert_eq!(request.origin, "http://fixture.test");
+            assert!(request.by_agent, "nobody took the tab");
             assert!(matches!(&request.want, AppWant::Download { filename, .. }
                 if filename.ends_with("example.txt")));
             let _ = task.send(Said::Answer(request.id, save("/tmp/example.txt")));
             assert_eq!(session.event().await, FileEvent::Saved(request.id, true));
+            let tab = session.tab.clone();
+            assert_eq!(session.notice(&tab).await, Some(FileOutcome::Finished));
 
             // A place the service cannot use fails the download at once.
             let request = session.asks(DOWNLOAD).await;
             let _ = task.send(Said::Answer(request.id, save("example.txt")));
             assert_eq!(session.event().await, FileEvent::Saved(request.id, false));
+            assert_eq!(session.notice(&tab).await, Some(FileOutcome::Refused));
 
-            // A page that goes ends its question, and so does the person.
+            // A page that goes ends its question, and so does the person,
+            // who leaves the page a no.
             let request = session.asks(PICKER).await;
             let next = "http://fixture.test/next";
-            session.agent.navigate(&session.tab, next).await.unwrap();
+            assert_eq!(session.load(&tab, next).await, None);
             assert_eq!(session.event().await, FileEvent::Ended(request.id));
             let request = session.asks(PICKER).await;
             drop(watched);
             assert_eq!(session.event().await, FileEvent::Ended(request.id));
             runs.await.unwrap();
-            assert!(WatchedFiles::again(&task).is_none(), "the task is over");
+            tokio::time::timeout(WAIT, async {
+                while session.notice(&tab).await != Some(FileOutcome::Refused) {}
+            })
+            .await
+            .expect("the page still waits");
         });
     }
 
     #[test]
-    fn a_wanted_download_goes_on_after_the_person_stopped_watching() {
+    fn a_wanted_download_goes_on_and_leaves_new_questions_to_the_next_watch() {
         with_session(async |mut session| {
-            let (watched, task, runs) = session.watch();
+            let (watched, runs) = session.watch().await;
+            let task = watched.0.clone();
             let request = session.asks(DOWNLOAD).await;
             let _ = task.send(Said::Want(request.id));
             drop(watched);
-            // Nobody sees a new question, so it gets a no.
             session.tab = session.agent.open_tab(None).await.unwrap();
-            session.agent.navigate(&session.tab, PICKER).await.unwrap();
-            let quiet = tokio::time::timeout(Duration::from_millis(200), session.events.recv());
-            assert!(quiet.await.is_err(), "nothing ended and nothing asks");
 
-            // The person comes back while it still runs.
-            let watched = WatchedFiles::again(&task).expect("the download keeps it");
-            let picker = session.asks(PICKER).await;
-            let _ = task.send(Said::Answer(picker.id, AppAnswer::Refuse));
-            drop(watched);
+            // The person comes back before the download has its place. The
+            // first task leaves the questions to the one of this watch.
+            let (again, _runs) = session.watch().await;
             let _ = task.send(Said::Answer(request.id, save("/tmp/example.txt")));
-            assert_eq!(session.event().await, FileEvent::Saved(request.id, true));
+            // The second task had the question too, and now not any more.
+            let ends = [session.event().await, session.event().await];
+            assert!(
+                ends.contains(&FileEvent::Saved(request.id, true)),
+                "{ends:?}"
+            );
+            assert!(ends.iter().any(|end| matches!(end, FileEvent::Ended(_))));
             runs.await.unwrap();
+            let picker = session.asks(PICKER).await;
+            let tab = session.tab.clone();
+            assert_eq!(session.notice(&tab).await, None, "it still waits");
+            let _ = again.0.send(Said::Answer(picker.id, AppAnswer::Refuse));
+            tokio::time::timeout(WAIT, async {
+                while session.notice(&tab).await != Some(FileOutcome::Refused) {}
+            })
+            .await
+            .expect("the answer did not arrive");
         });
     }
 }

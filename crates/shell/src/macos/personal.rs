@@ -409,15 +409,6 @@ impl Ui {
         owner.map(|(owner, _)| owner.clone())
     }
 
-    /// The window answers for the agent's session `session` until the first
-    /// is dropped. The second starts the task for it, unless one still runs.
-    pub(super) fn watch_files(
-        &mut self,
-        session: &str,
-    ) -> (watch::WatchedFiles, Option<watch::FilesStart>) {
-        self.files.watch(session)
-    }
-
     /// Whether the page of a tab waits for the person's answer.
     pub(super) fn asks(&self, kind: &Kind, tab: &Tab) -> bool {
         self.files.asks(kind, tab)

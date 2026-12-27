@@ -1875,7 +1875,8 @@ impl Shell {
                 return;
             }
             Update::AgentFile(session, event, task) => {
-                self.agent_file(session, event, task, window, cx);
+                let answers = personal::Answers::Session(task);
+                self.page_file(Kind::Agent(session), event, answers, window, cx);
                 return;
             }
             Update::Sessions(list) => {

@@ -213,7 +213,7 @@ impl<'a> Connection<'a> {
             .values()
             .any(|a| matches!(a.kind, Kind::App | Kind::AppOpening))
         {
-            if !matches!(op, Op::AnswerAppRequest { .. }) || action.is_some() {
+            if !matches!(op, Op::AnswerAppRequest { .. } | Op::DetachApp) || action.is_some() {
                 return self.refuse(
                     id,
                     forbidden("an attached app connection only answers app requests"),

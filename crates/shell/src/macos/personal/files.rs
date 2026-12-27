@@ -4,7 +4,6 @@
 //! anyway: a bar of their own would make Chromium lay the page out again. The
 //! window's own WebKit tabs have no such line and get a bar.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,7 +15,7 @@ use objc2_foundation::NSArray;
 
 use super::super::file_panel::{self, Ask, Chosen};
 use super::super::page_slot::chrome_view;
-use super::super::watch::{FilesStart, Said, ToSession, WatchedFiles};
+use super::super::watch::{Said, ToSession};
 use super::*;
 
 /// How long the window says that a file was saved.
@@ -50,13 +49,9 @@ impl Answers {
     }
 }
 
+/// Downloads and file pickers, oldest first.
 #[derive(Default)]
-pub(super) struct Files {
-    /// Downloads and file pickers, oldest first.
-    items: Vec<Item>,
-    /// The tasks that answer for agents' sessions, some of which may be over.
-    sessions: HashMap<String, ToSession>,
-}
+pub(super) struct Files(Vec<Item>);
 
 struct Item {
     /// Whose tab it is: a tab's id is only unique among those.
@@ -144,16 +139,16 @@ impl Item {
 
 impl Files {
     fn item(&mut self, id: u64) -> Option<&mut Item> {
-        self.items.iter_mut().find(|item| item.request.id == id)
+        self.0.iter_mut().find(|item| item.request.id == id)
     }
 
     fn remove(&mut self, id: u64) {
-        self.items.retain(|item| item.request.id != id);
+        self.0.retain(|item| item.request.id != id);
     }
 
     /// Where downloads go, or went after another began to look for a name.
     fn taken(&self) -> Vec<PathBuf> {
-        let taken = self.items.iter().filter_map(|item| match &item.state {
+        let taken = self.0.iter().filter_map(|item| match &item.state {
             State::Saving(path) => path.clone(),
             State::Saved(path) => Some(path.clone()),
             _ => None,
@@ -169,19 +164,8 @@ impl Files {
 
     /// Whether a tab has a question that waits for the person.
     pub(super) fn asks(&self, kind: &Kind, tab: &Tab) -> bool {
-        let mut items = self.items.iter();
+        let mut items = self.0.iter();
         items.any(|item| item.of(kind, tab) && item.open())
-    }
-
-    /// As [`PersonalUi::watch_files`].
-    pub(super) fn watch(&mut self, session: &str) -> (WatchedFiles, Option<FilesStart>) {
-        if let Some(again) = self.sessions.get(session).and_then(WatchedFiles::again) {
-            return (again, None);
-        }
-        self.sessions.retain(|_, task| !task.is_closed());
-        let (watched, task, start) = FilesStart::new(session.into());
-        self.sessions.insert(session.into(), task);
-        (watched, Some(start))
     }
 }
 
@@ -239,32 +223,12 @@ impl Shell {
     /// next workspace gives the ids to other tabs.
     pub(in crate::macos) fn own_pages_gone(&mut self) {
         let own = |item: &Item| item.kind == Kind::Window;
-        let files = &mut self.personal.files.items;
+        let files = &mut self.personal.files.0;
         files.retain(|item| !own(item) || matches!(item.state, State::Saving(_)));
         for item in files.iter_mut().filter(|item| own(item)) {
             item.state = State::Failed;
             item.request.tab.0.clear();
         }
-    }
-
-    /// As [`Self::page_file`], for a tab of an agent's session the person
-    /// watches, or watched when they said yes to a download.
-    pub(in crate::macos) fn agent_file(
-        &mut self,
-        session: String,
-        mut event: FileEvent,
-        task: ToSession,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let kind = Kind::Agent(session);
-        if let FileEvent::Asked(request) = &mut event {
-            // The person's first click takes the tab, and what the page asks
-            // for then can come before word of that.
-            let person = self.driving() || self.watch_view.page_has_keys();
-            request.by_agent = !(person && self.on_show(&kind, request));
-        }
-        self.page_file(kind, event, Answers::Session(task), window, cx);
     }
 
     pub(in crate::macos) fn page_file(
@@ -288,7 +252,7 @@ impl Shell {
                     self.restore_address(window, cx);
                 }
                 let state = State::Asking;
-                self.personal.files.items.push(Item {
+                self.personal.files.0.push(Item {
                     kind,
                     request,
                     answers,
@@ -298,7 +262,11 @@ impl Shell {
                     self.ask_with_panel(id, window, cx);
                 }
             }
-            FileEvent::Ended(id) => self.personal.files.remove(id),
+            FileEvent::Ended(id) => match self.personal.files.item(id) {
+                // It ended just as the person said yes.
+                Some(item) if matches!(item.state, State::Saving(_)) => item.state = State::Failed,
+                _ => self.personal.files.remove(id),
+            },
             FileEvent::Saved(id, saved) => {
                 let Some(item) = self.personal.files.item(id) else {
                     return;
@@ -310,7 +278,7 @@ impl Shell {
                 // The last word of a kind is enough to read and to dismiss.
                 let end = std::mem::discriminant(&item.state);
                 let tab = item.request.tab.clone();
-                self.personal.files.items.retain(|item| {
+                self.personal.files.0.retain(|item| {
                     let same = std::mem::discriminant(&item.state) == end;
                     !same || item.request.id == id || item.kind != kind || item.request.tab != tab
                 });
@@ -355,7 +323,7 @@ impl Shell {
     /// its own: nothing else in the window shows that they wait.
     fn shown_file(&self) -> Option<(&Item, usize)> {
         let (kind, tab) = self.file_place()?;
-        let items = &self.personal.files.items;
+        let items = &self.personal.files.0;
         let own = |item: &Item| item.of(&kind, tab);
         let here = |item: &&Item| self.tells_here(item);
         let asks = |item: &&Item| item.open() && (own(item) || item.in_session(&kind));
@@ -387,7 +355,7 @@ impl Shell {
             loop {
                 cx.background_executor().timer(SAVED_FOR).await;
                 let waits = shell.update(cx, |shell, cx| {
-                    let items = &shell.personal.files.items;
+                    let items = &shell.personal.files.0;
                     let item = items.iter().find(|item| item.request.id == id)?;
                     if !shell.tells_here(item) {
                         return Some(());
@@ -484,7 +452,7 @@ impl Shell {
     /// Asks with the system's panel, unless one is up already.
     fn ask_with_panel(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let sheet = |item: &Item| matches!(item.state, State::Panel { .. });
-        if self.personal.files.items.iter().any(sheet) {
+        if self.personal.files.0.iter().any(sheet) {
             return;
         }
         let Some(on) = chrome_view(window).and_then(|view| view.window()) else {
@@ -940,28 +908,31 @@ mod tests {
                 };
             }
             let files = || AppWant::Files { multiple: false };
-            let panels = |shell: &Shell| {
-                let up = |item: &&Item| matches!(item.state, State::Panel { .. });
-                shell.personal.files.items.iter().filter(up).count()
-            };
+            let kind = Kind::Agent("w1".into());
+            // Only the person's own click in the tab they see opens the panel.
+            for (tab, by_agent, panel) in [
+                ("t1", false, true),
+                ("t1", true, false),
+                ("t2", false, false),
+            ] {
+                let FileEvent::Asked(mut request) = asked(9, tab, files()) else {
+                    unreachable!()
+                };
+                request.by_agent = by_agent;
+                assert_eq!(
+                    shell.wants_panel(&kind, &request),
+                    panel,
+                    "{tab} {by_agent}"
+                );
+                assert!(!shell.wants_panel(&Kind::Agent("w2".into()), &request));
+            }
 
-            // The agent clicked: its question waits, below the tab's own.
+            // The question of a hidden tab waits below the tab's own.
             event!("w1", asked(1, "t2", files()));
             assert_eq!(says(shell), "shop.example asks for a file.");
             event!("w1", download(2, "t1", "a.pdf"));
             assert_eq!(says(shell), "Save “a.pdf” from shop.example? (1 of 2)");
-            assert_eq!(panels(shell), 0);
-            // The person took the tab: their click opens the panel, and a
-            // page they do not see still opens none.
             shell.answer_file(2, Choice::No, window, cx);
-            shell.watching.as_mut().unwrap().driving = true;
-            let kind = Kind::Agent("w1".into());
-            for (id, tab, person) in [(3, "t1", true), (4, "t2", false)] {
-                event!("w1", asked(id, tab, files()));
-                let by_agent = shell.personal.files.item(id).unwrap().request.by_agent;
-                assert_eq!(by_agent, !person, "{id}");
-                shell.personal.files.remove(id);
-            }
             assert!(shell.personal.asks(&kind, &Tab("t2".into())));
             assert!(!shell.personal.asks(&Kind::Personal, &Tab("t2".into())));
 

@@ -756,7 +756,7 @@ struct WorkspaceEntry<C> {
     events: Arc<Stream>,
     tabs: Arc<std::sync::Mutex<tab_lifecycle::Tabs>>,
     /// Tabs a person took over, and the connection holding each.
-    leases: lease::Leases,
+    leases: Arc<lease::Leases>,
     /// Tabs where a connection holds keys down.
     holds: holds::Holds,
     /// Held by a `select_tab` from its lease and picker checks until the
@@ -1762,7 +1762,7 @@ impl Service {
         if self.capabilities.contains(&Capability::Downloads)
             || self.capabilities.contains(&Capability::FilePicker)
         {
-            context.set_app_requests(app_requests::Broker::bind(&ws.events, b.epoch));
+            context.set_app_requests(app_requests::Broker::bind(&ws.events, &ws.leases, b.epoch));
         }
         tab_lifecycle::Tabs::observe(&ws.tabs, context.as_ref(), browser.generation, b.epoch);
         b.forwarder = self.forward(&context, &ws.events, feed);
@@ -3466,7 +3466,10 @@ impl Service {
         op: Op,
         dispatched: &Dispatch,
     ) -> (Result<Reply, ErrorBody>, Option<Notice>) {
-        if matches!(op, Op::AttachApp { .. } | Op::AnswerAppRequest { .. }) {
+        if matches!(
+            op,
+            Op::AttachApp { .. } | Op::AnswerAppRequest { .. } | Op::DetachApp
+        ) {
             return (
                 Err(forbidden(
                     "an app answer needs a connection registered with attach_app",
@@ -4947,6 +4950,7 @@ impl Service {
             | Op::AttachProfile
             | Op::AttachApp { .. }
             | Op::AnswerAppRequest { .. }
+            | Op::DetachApp
             | Op::JournalList
             | Op::JournalShow { .. }
             | Op::JournalSave { .. }
@@ -7636,7 +7640,7 @@ impl Service {
             overlays: overlays::Overlays::default(),
             events,
             tabs,
-            leases: lease::Leases::default(),
+            leases: Arc::default(),
             holds: holds::Holds::default(),
             selecting: Arc::default(),
             taking_over: Arc::default(),
@@ -11375,6 +11379,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::AttachProfile
         | Op::AttachApp { .. }
         | Op::AnswerAppRequest { .. }
+        | Op::DetachApp
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
@@ -11508,6 +11513,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::AttachProfile
         | Op::AttachApp { .. }
         | Op::AnswerAppRequest { .. }
+        | Op::DetachApp
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }
@@ -11626,6 +11632,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::AttachProfile
         | Op::AttachApp { .. }
         | Op::AnswerAppRequest { .. }
+        | Op::DetachApp
         | Op::JournalList
         | Op::JournalShow { .. }
         | Op::JournalSave { .. }

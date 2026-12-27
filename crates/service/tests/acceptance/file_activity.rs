@@ -1,7 +1,7 @@
 use super::*;
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, hold_chrome};
 use clast_browser_sdk::{
-    AppAnswer, AppHost, AppRequestEnd, AppWant, FileActivity, FileOutcome, SecretValue,
+    AppAnswer, AppHost, AppRequestEnd, AppWant, DriveInput, FileActivity, FileOutcome, SecretValue,
 };
 use std::sync::Arc;
 use tokio::sync::{Notify, oneshot};
@@ -621,6 +621,49 @@ async fn chromium_stops_asking_for_files_once_the_agent_uploads_them() {
     let text = snapshot_with(&mut agent, &tab, "Text from the agent").await;
     assert!(!text.contains("Picker cancelled"), "{text}");
     app.answer(download, AppAnswer::Refuse).await.unwrap();
+}
+
+#[tokio::test]
+async fn chromium_says_whether_a_person_had_the_tab_that_asks() {
+    let (service, (base, _, _)) = (Service::start().await, fixture().await);
+    let owner = service.owner_token();
+    let Workspace {
+        mut agent, mut app, ..
+    } = workspace(&service.socket, &owner).await;
+    let page = format!("{base}/file-activity.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let Role::Workspace { workspace } = agent.role().clone() else {
+        panic!("expected an agent")
+    };
+    let mut person = Client::connect(&service.socket, &owner).await.unwrap();
+    // The first click takes the tab, and what it opens is the person's.
+    let first_input = DriveInput::Click {
+        x: 30.0,
+        y: 18.0,
+        count: 1,
+    };
+    for by_person in [false, true] {
+        match by_person {
+            true => (person
+                .browser()
+                .drive(&workspace, &tab, first_input.clone()))
+            .await
+            .unwrap(),
+            false => click(&mut agent, &tab, "Pick a file").await,
+        }
+        let Event::AppRequested {
+            request,
+            by_person: said,
+            ..
+        } = next(&mut app).await
+        else {
+            panic!("expected a request")
+        };
+        assert_eq!(said, Some(by_person));
+        app.answer(request, AppAnswer::Refuse).await.unwrap();
+        let ended = next(&mut app).await;
+        assert!(matches!(ended, Event::AppRequestEnded { .. }), "{ended:?}");
+    }
 }
 
 #[tokio::test]

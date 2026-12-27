@@ -9945,6 +9945,85 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_before_the_app_is_asked_answers_the_picker() {
+        use clast_browser_engine::{
+            AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome,
+            UploadFile,
+        };
+
+        /// Has the agent upload its file before it takes the request.
+        struct App {
+            context: std::sync::Weak<ChromiumContext>,
+            state: tokio::sync::watch::Sender<AppState>,
+            input: std::sync::OnceLock<String>,
+            asked: std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<AppAnswer>>>,
+            over: Arc<tokio::sync::Notify>,
+        }
+
+        impl AppRequests for App {
+            fn attached(&self) -> tokio::sync::watch::Receiver<AppState> {
+                self.state.subscribe()
+            }
+
+            fn request(
+                &self,
+                tab: &TabId,
+                _: String,
+                _: AppWant,
+                _: &[String],
+            ) -> Option<AppDecision> {
+                let context = self.context.upgrade().unwrap();
+                let file = UploadFile {
+                    name: "agent.txt".into(),
+                    mime: "text/plain".into(),
+                    bytes: b"agent".to_vec().into(),
+                };
+                let upload = async {
+                    context
+                        .upload(tab, self.input.get().unwrap(), &[file])
+                        .await
+                };
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(upload).unwrap();
+                });
+                let (send, receive) = tokio::sync::oneshot::channel();
+                self.asked.lock().unwrap().push(send);
+                let over = self.over.clone();
+                Some(AppDecision::new(1, receive, move || {
+                    over.notify_one();
+                    true
+                }))
+            }
+
+            fn cancel(&self, _: Option<&TabId>) {}
+
+            fn report(&self, _: &TabId, _: FileActivity, _: FileOutcome, _: Option<u64>) {}
+        }
+
+        let (_chromium, context) = launched().await;
+        let context = Arc::new(context);
+        let over = Arc::new(tokio::sync::Notify::new());
+        let app = Arc::new(App {
+            context: Arc::downgrade(&context),
+            state: tokio::sync::watch::channel(AppState::Attached).0,
+            input: Default::default(),
+            asked: Default::default(),
+            over: over.clone(),
+        });
+        context.set_app_requests(app.clone());
+        let page = "data:text/html,<input type=file \
+             onchange='document.title = files[0].name' oncancel='document.title = \"cancelled\"'>";
+        let tab = context.open_tab(Some(page)).await.unwrap();
+        let input = context.locate(&tab, "input").await.unwrap().unwrap().r#ref;
+        app.input.set(input.clone()).unwrap();
+        context.click(&tab, &input).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), over.notified())
+            .await
+            .expect("the question outlived the upload");
+        assert_eq!(context.tab_info(&tab).await.unwrap().title, "agent.txt");
+    }
+
     #[tokio::test]
     async fn resetting_viewport_restores_the_latest_automatic_view() {
         let (_chromium, context) = launched().await;

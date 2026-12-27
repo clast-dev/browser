@@ -1,6 +1,6 @@
 //! A workspace's pending downloads and file pickers, independent of its engine.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use super::{
     Access, BufReader, Capability, ErrorBody, ErrorCode, Event, Grant, Granted, Notice, Op,
     Outcome, ReadHalf, Reply, ServerMessage, Service, Stream, WriteHalf, client_tab, err,
-    forbidden, lock, read_message, redact,
+    forbidden, lease::Leases, lock, read_message, redact,
 };
 
 const ANSWER_WITHIN: Duration = Duration::from_secs(120);
@@ -32,6 +32,8 @@ struct State {
     apps: HashMap<u64, Option<String>>,
     context: Option<Arc<()>>,
     pending: HashMap<u64, Pending>,
+    /// Downloads with a yes whose end no app has heard of.
+    saving: HashSet<u64>,
     notices: VecDeque<(String, FileActivity, FileOutcome)>,
 }
 
@@ -42,6 +44,7 @@ struct Pending {
     tab: String,
     origin: String,
     want: AppWant,
+    by_person: bool,
     deadline: Instant,
     answer: oneshot::Sender<AppAnswer>,
     timer: tokio::task::AbortHandle,
@@ -58,6 +61,7 @@ impl Pending {
                 .deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64,
+            by_person: Some(self.by_person),
         }
     }
 }
@@ -71,6 +75,7 @@ impl Default for Broker {
                 apps: HashMap::new(),
                 context: None,
                 pending: HashMap::new(),
+                saving: HashSet::new(),
                 notices: VecDeque::new(),
             }),
         }
@@ -102,25 +107,38 @@ impl State {
         }
         cancelled.into_iter().map(|(_, p)| p).collect()
     }
+
+    /// The browser context went, and its approved downloads with it.
+    fn end_context(&mut self) {
+        self.context = None;
+        self.cancel(None);
+        for request in std::mem::take(&mut self.saving) {
+            let saved = false;
+            self.send(Event::AppDownloadEnded { request, saved });
+        }
+    }
 }
 
 impl Broker {
-    pub(super) fn bind(events: &Arc<Stream>, epoch: u32) -> Arc<dyn AppRequests> {
+    pub(super) fn bind(
+        events: &Arc<Stream>,
+        leases: &Arc<Leases>,
+        epoch: u32,
+    ) -> Arc<dyn AppRequests> {
         let mut state = lock(&events.apps.state);
-        state.cancel(None);
+        state.end_context();
         let context = Arc::new(());
         state.context = Some(context.clone());
         Arc::new(Sink {
             events: events.clone(),
+            leases: leases.clone(),
             epoch,
             context,
         })
     }
 
     pub(super) fn context_ended(&self) {
-        let mut state = lock(&self.state);
-        state.context = None;
-        state.cancel(None);
+        lock(&self.state).end_context();
     }
 
     /// An agent put files in an input of `tab`: its file pickers need no
@@ -133,8 +151,7 @@ impl Broker {
 
     pub(super) fn close(&self) {
         let mut state = lock(&self.state);
-        state.cancel(None);
-        state.context = None;
+        state.end_context();
         state.apps.clear();
         state.stream = None;
         self.attached.send_replace(AppState::Closed);
@@ -208,10 +225,12 @@ impl Broker {
             .as_ref()
             .ok_or_else(|| err(ErrorCode::UnknownSession, "unknown session"))?;
         let receiver = stream.subscribe();
-        let replay = state
-            .pending
-            .iter()
+        let mut open: Vec<_> = (state.pending.iter())
             .filter(|(_, pending)| pending.deadline > Instant::now())
+            .collect();
+        // Oldest first, as they came.
+        open.sort_unstable_by_key(|(id, _)| **id);
+        let replay = (open.into_iter())
             .map(|(id, pending)| pending.event(*id))
             .collect();
         state.apps.insert(conn, grant);
@@ -232,6 +251,7 @@ impl Broker {
 
 struct Sink {
     events: Arc<Stream>,
+    leases: Arc<Leases>,
     epoch: u32,
     context: Arc<()>,
 }
@@ -258,6 +278,8 @@ impl AppRequests for Sink {
         passwords: &[String],
     ) -> Option<AppDecision> {
         let tab = client_tab(tab.0.clone(), self.epoch);
+        // A person takes the tab only after an agent's call in it is over.
+        let by_person = self.leases.holder(&tab).is_some();
         let activity = want.activity();
         let broker = &self.events.apps;
         let mut state = lock(&broker.state);
@@ -310,6 +332,7 @@ impl AppRequests for Sink {
             tab,
             origin,
             want,
+            by_person,
             deadline,
             answer,
             timer,
@@ -348,15 +371,13 @@ impl AppRequests for Sink {
         outcome: FileOutcome,
         request: Option<u64>,
     ) {
-        let state = lock(&self.events.apps.state);
+        let mut state = lock(&self.events.apps.state);
         if !self.current(&state) {
             return;
         }
-        if let Some(request) = request.filter(|_| activity == FileActivity::Download) {
-            state.send(Event::AppDownloadEnded {
-                request,
-                saved: outcome == FileOutcome::Finished,
-            });
+        if let Some(request) = request.filter(|request| state.saving.remove(request)) {
+            let saved = outcome == FileOutcome::Finished;
+            state.send(Event::AppDownloadEnded { request, saved });
         }
         drop(state);
         let tab = client_tab(tab.0.clone(), self.epoch);
@@ -417,14 +438,17 @@ impl Registration {
     }
 
     pub(super) async fn answer(&self, op: Op) -> Outcome {
-        let Op::AnswerAppRequest { request, answer } = op else {
-            return Outcome::Err(forbidden(
+        let answered = match op {
+            Op::AnswerAppRequest { request, answer } => self.resolve(request, answer).await,
+            Op::DetachApp => {
+                self.detach();
+                Ok(())
+            }
+            _ => Err(forbidden(
                 "an attached app connection only answers app requests",
-            ));
+            )),
         };
-        self.resolve(request, answer)
-            .await
-            .map_or_else(Outcome::Err, |()| Outcome::Ok(Reply::Done))
+        answered.map_or_else(Outcome::Err, |()| Outcome::Ok(Reply::Done))
     }
 
     async fn resolve(&self, request: u64, answer: AppAnswer) -> Result<(), ErrorBody> {
@@ -466,7 +490,11 @@ impl Registration {
             .expect("still open under the lock");
         pending.timer.abort();
         let refused = answer == AppAnswer::Refuse;
+        let saves = matches!(answer, AppAnswer::Save { .. });
         let delivered = pending.answer.send(answer).is_ok();
+        if delivered && saves {
+            state.saving.insert(request);
+        }
         let reason = match (delivered, refused) {
             (false, _) => AppRequestEnd::Cancelled,
             (true, true) => AppRequestEnd::Refused,
@@ -667,7 +695,7 @@ mod tests {
     #[tokio::test]
     async fn revoking_an_app_leaves_requests_for_others_and_the_last_revocation_reports_refused() {
         let events = Stream::new();
-        let sink = Broker::bind(&events, 0);
+        let sink = Broker::bind(&events, &Default::default(), 0);
         let first = Broker::attach(&events, 1, Some("first".into())).unwrap();
         let mut second = Broker::attach(&events, 2, Some("second".into())).unwrap();
         let tab = TabId("t1".into());
@@ -728,10 +756,104 @@ mod tests {
         assert!(events.apps.notice("t1").is_none());
     }
 
+    fn download() -> AppWant {
+        AppWant::Download {
+            url: "https://one.test/a".into(),
+            filename: "a".into(),
+        }
+    }
+
+    fn save() -> AppAnswer {
+        AppAnswer::Save {
+            path: clast_browser_protocol::SecretValue("/tmp/a".into()),
+            replace: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approved_download_ends_once_also_with_its_browser() {
+        let events = Stream::new();
+        let tab = TabId("t1".into());
+        for finishes in [true, false] {
+            let sink = Broker::bind(&events, &Default::default(), 0);
+            let mut app = Broker::attach(&events, 1, None).unwrap();
+            let answer = sink.request(&tab, "null".into(), download(), &[]).unwrap();
+            let request = answer.request();
+            app.registration.resolve(request, save()).await.unwrap();
+            let done = || {
+                let (kind, outcome) = (FileActivity::Download, FileOutcome::Finished);
+                sink.report(&tab, kind, outcome, Some(request));
+            };
+            if finishes {
+                done();
+            }
+            events.apps.context_ended();
+            // Too late, and no second word.
+            done();
+            lock(&events.apps.state).stream = None;
+            let mut heard = Vec::new();
+            while let Some(event) = app.next().await.unwrap() {
+                heard.push(event);
+            }
+            let reason = AppRequestEnd::Answered;
+            assert!(matches!(heard.remove(0), Event::AppRequested { .. }));
+            assert_eq!(
+                heard,
+                [
+                    Event::AppRequestEnded { request, reason },
+                    Event::AppDownloadEnded {
+                        request,
+                        saved: finishes
+                    },
+                ]
+            );
+            lock(&events.apps.state).stream = Some(broadcast::channel(EVENT_BUFFER).0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_that_stopped_answering_leaves_requests_to_another_and_hears_of_its_download() {
+        let events = Stream::new();
+        let sink = Broker::bind(&events, &Default::default(), 0);
+        let mut first = Broker::attach(&events, 1, None).unwrap();
+        let second = Broker::attach(&events, 2, None).unwrap();
+        let tab = TabId("t1".into());
+        let saving = sink.request(&tab, "null".into(), download(), &[]).unwrap();
+        let request = saving.request();
+        first.registration.resolve(request, save()).await.unwrap();
+        let mut waits = sink.request(&tab, "null".into(), download(), &[]).unwrap();
+
+        assert!(matches!(
+            first.registration.answer(Op::DetachApp).await,
+            Outcome::Ok(Reply::Done)
+        ));
+        let late = first.registration.resolve(waits.request(), save()).await;
+        assert_eq!(late.unwrap_err().code, ErrorCode::UnknownRequest);
+        let refuse = AppAnswer::Refuse;
+        let answered = second.registration.resolve(waits.request(), refuse).await;
+        answered.unwrap();
+        assert_eq!(waits.wait().await, Some(AppAnswer::Refuse));
+
+        // The last one leaves: what is open now gets a no.
+        let mut open = sink.request(&tab, "null".into(), download(), &[]).unwrap();
+        second.registration.answer(Op::DetachApp).await;
+        assert!(open.wait().await.is_none());
+        assert!(sink.request(&tab, "null".into(), download(), &[]).is_none());
+        let (kind, outcome) = (FileActivity::Download, FileOutcome::Finished);
+        sink.report(&tab, kind, outcome, Some(request));
+        loop {
+            let event = first.next().await.unwrap().expect("the stream goes on");
+            if let Event::AppDownloadEnded { request: of, saved } = event {
+                assert_eq!((of, saved), (request, true));
+                break;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_page_that_keeps_trying_leaves_the_agent_one_notice() {
         let events = Stream::new();
-        let sink = Broker::bind(&events, 0);
+        let sink = Broker::bind(&events, &Default::default(), 0);
         let tab = TabId("t1".into());
         for _ in 0..3 {
             let want = AppWant::Files { multiple: false };
@@ -749,7 +871,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn capacity_and_deadline_refuse_without_blocking_the_engine() {
         let events = Stream::new();
-        let sink = Broker::bind(&events, 0);
+        let sink = Broker::bind(&events, &Default::default(), 0);
         let mut attached = Broker::attach(&events, 1, None).unwrap();
         let tab = TabId("t1".into());
         let mut decisions = Vec::new();
@@ -803,8 +925,8 @@ mod tests {
     #[tokio::test]
     async fn a_replaced_context_cannot_cancel_its_successors_requests() {
         let events = Stream::new();
-        let old = Broker::bind(&events, 0);
-        let sink = Broker::bind(&events, 0);
+        let old = Broker::bind(&events, &Default::default(), 0);
+        let sink = Broker::bind(&events, &Default::default(), 0);
         let mut app = Broker::attach(&events, 1, None).unwrap();
         let tab = TabId("t1".into());
         let mut answer = sink

@@ -1010,6 +1010,10 @@ async fn choose(
             refuse(None);
             None
         };
+        // An upload that came before the app was asked is the answer.
+        if pending.is_some() && input.has_new_files().await {
+            return;
+        }
         let answer = match &mut pending {
             Some(pending) => pending.wait().await,
             None => None,
@@ -1084,15 +1088,22 @@ impl<'a> Input<'a> {
         Some(input)
     }
 
-    async fn run(&self, function: &str) {
+    async fn run(&self, function: &str) -> Option<Value> {
         let call = json!({
             "objectId": self.id,
             "functionDeclaration": function,
             "returnByValue": true,
         });
-        let _ = (self.cdp)
+        let done = (self.cdp)
             .call(Some(self.session), "Runtime.callFunctionOn", call)
             .await;
+        done.ok().map(|done| done["result"]["value"].clone())
+    }
+
+    /// Whether it got files another way since this began.
+    async fn has_new_files(&self) -> bool {
+        let changed = self.run("function () { return this.files !== this.clastFilesBefore; }");
+        changed.await == Some(Value::Bool(true))
     }
 
     async fn cancel(&self) {

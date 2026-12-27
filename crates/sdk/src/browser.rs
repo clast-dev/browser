@@ -59,6 +59,14 @@ impl AppHost {
             .await
     }
 
+    /// Leave open and new requests to other apps, or without one to a refusal,
+    /// and go on hearing how approved downloads end.
+    pub async fn stop_answering(&mut self) -> Result<()> {
+        self.transport
+            .exchange(Op::DetachApp, &mut self.events)
+            .await
+    }
+
     /// Unregister. On v4, wait for the service to end the stream.
     pub async fn close(self) -> Result<()> {
         self.transport.close().await
