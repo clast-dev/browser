@@ -2852,7 +2852,7 @@ Chromium and hosted WebKit, a screenshot of an element does not scroll the page.
 If a scrolling part of the page cuts the element off, that part moves for the
 capture and then back. On WebKit the person can see that for a moment, and a
 part in a closed shadow root does not move, so the picture lacks what it cuts
-off. Content that loads or appears only once it is scrolled into view can be
+off. An element larger than the part shows only as far as the part does. Content that loads or appears only once it is scrolled into view can be
 missing: scroll the element into view first with `pointer`'s
 `scroll_into_view`. A bar fixed over the element shows in the picture. Use
 `clast-browser compare-screenshots BEFORE AFTER [--diff FILE]` to compare two

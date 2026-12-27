@@ -148,8 +148,10 @@ pub const PUT_BACK: &str =
     "for (const shown of globalThis.__clastRevealed?.shown ?? []) shown.cancel();
 for (const { n, style, bare, set, text, during } of globalThis.__clastRevealed?.styled ?? []) {
     const edited = Element.prototype.getAttribute.call(n, 'style') !== during;
-    for (const { name } of set) style.removeProperty(name);
-    for (const { was } of set) if (was[1]) style.setProperty(...was);
+    // What the page set meanwhile stays.
+    const ours = set.filter(({ name, value }) => style.getPropertyValue(name) === value);
+    for (const { name } of ours) style.removeProperty(name);
+    for (const { was } of ours) if (was[1]) style.setProperty(...was);
     // Last: a page's policy can refuse a style given as text.
     if (text !== null && !edited) Element.prototype.setAttribute.call(n, 'style', text);
     // Chromium removes only an attribute it has written, which reading it does.

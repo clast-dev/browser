@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use block2::RcBlock;
 use clast_browser_engine::geometry::Frame;
@@ -275,6 +276,9 @@ const ELEMENT_BOX: &str = "(node, reveals) => {
     return { status: 'ok', frame, content, scroll: [scrollX, scrollY] };
 }";
 
+/// Tells the captures of a page apart.
+static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(1);
+
 fn element_screenshot(
     view: &WKWebView,
     reference: String,
@@ -296,15 +300,27 @@ fn element_screenshot(
         (sample(true), sample(false))
     } else {
         let node = format!("globalThis.__clastPage?.nodes.get({number})");
-        // First what a capture that a dialog cut short may have left.
+        // A capture that timed out or that a dialog cut short can still be
+        // under way: the next one puts its changes back first, and it leaves
+        // the next one's alone. A page that is left can come back as it was.
+        let capture = NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed);
         let before = format!(
-            "(() => {{ {PUT_BACK} let box; try {{ box = ({measure})({node}, true); }} \
-             finally {{ if (box?.status !== 'ok') {{ {PUT_BACK} }} }} \
+            "(() => {{ \
+             if (!globalThis.__clastPutBack) {{ \
+               globalThis.__clastPutBack = () => {{ {PUT_BACK} }}; \
+               addEventListener('pagehide', globalThis.__clastPutBack); \
+             }} \
+             globalThis.__clastPutBack(); \
+             let box; \
+             try {{ box = ({measure})({node}, true); }} \
+             finally {{ if (box?.status !== 'ok') globalThis.__clastPutBack(); }} \
+             if (globalThis.__clastRevealed) globalThis.__clastRevealed.capture = {capture}; \
              return JSON.stringify(box); }})()"
         );
         let after = format!(
             "(() => {{ try {{ return JSON.stringify(({measure})({node}, false)); }} \
-             finally {{ {PUT_BACK} }} }})()"
+             finally {{ if (globalThis.__clastRevealed?.capture === {capture}) \
+             globalThis.__clastPutBack(); }} }})()"
         );
         (before, after)
     };

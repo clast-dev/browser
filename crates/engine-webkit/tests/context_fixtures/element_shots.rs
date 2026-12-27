@@ -13,6 +13,7 @@ use objc2_web_kit::WKWebView;
 use tokio::runtime::Runtime;
 
 use super::element_page::{PAGE, SCROLL, SCROLLED, assert_whole, decode};
+use super::support::eval_in_world;
 use super::{eval, ref_of, run_on_worker};
 
 const AT: &str = "[100,4304,0,0,7,11,3,5]";
@@ -35,7 +36,7 @@ pub(super) fn exercise_element_shots(
         shared.navigate(&id, PAGE).await.unwrap();
         shared.snapshot(&id).await.unwrap().text
     });
-    let page = Page {
+    let mut page = Page {
         context,
         tab,
         view,
@@ -54,6 +55,8 @@ pub(super) fn exercise_element_shots(
     page.keeps_what_the_person_scrolls_meanwhile();
     page.puts_a_part_back_after_a_refused_capture();
     page.draws_a_canvas_in_its_own_colors();
+    page.puts_back_only_its_own_changes();
+    page.shows_no_fixed_bar_over_an_element_out_of_view();
 }
 
 struct Page<'a> {
@@ -72,6 +75,13 @@ impl Page<'_> {
 
     fn scrolled(&self) -> String {
         self.eval(&format!("JSON.stringify({SCROLLED})"))
+    }
+
+    fn read_again(&mut self) {
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        self.snapshot = run_on_worker(self.runtime, self.run_loop, async move {
+            context.snapshot(&tab).await.unwrap().text
+        });
     }
 
     fn shoot(&self, name: &str, css: bool) -> Result<CapturedShot> {
@@ -183,17 +193,14 @@ impl Page<'_> {
     }
 
     /// A drawing holds a canvas as an image, unlike a plain background.
-    fn draws_a_canvas_in_its_own_colors(mut self) {
+    fn draws_a_canvas_in_its_own_colors(&mut self) {
         self.eval(
             "document.body.insertAdjacentHTML('beforeend', '<canvas role=button \
-             aria-label=canvas width=80 height=60 style=\"position:absolute;top:20px\">'); \
+             aria-label=canvas width=80 height=60 style=\"position:absolute;top:2000px\">'); \
              const drawing = document.querySelector('canvas').getContext('2d'); \
              drawing.fillStyle = 'rgb(255,0,0)'; drawing.fillRect(0, 0, 80, 60); ''",
         );
-        let (context, tab) = (self.context.clone(), self.tab.clone());
-        self.snapshot = run_on_worker(self.runtime, self.run_loop, async move {
-            context.snapshot(&tab).await.unwrap().text
-        });
+        self.read_again();
         let (.., pixels) = decode(&self.shoot("canvas", true).unwrap().png);
         assert!(
             pixels.iter().all(|pixel| *pixel == [255, 0, 0]),
@@ -201,5 +208,53 @@ impl Page<'_> {
             pixels[0]
         );
         println!("a_drawn_canvas_keeps_its_colors passed");
+    }
+
+    fn puts_back_only_its_own_changes(&self) {
+        // The page hides the section as soon as it is shown for the capture.
+        self.eval(
+            "const hidden = document.querySelector('[aria-label=section]'); \
+             const hide = new MutationObserver(() => { hide.disconnect(); \
+               hidden.style.contentVisibility = 'hidden' }); \
+             hide.observe(hidden, {attributes: true}); ''",
+        );
+        let _ = self.shoot("section", true);
+        assert_eq!(self.eval("hidden.style.contentVisibility"), "hidden");
+
+        // An earlier capture's changes go first, and when the page is left.
+        let left_behind = || {
+            let script = "list.scrollTo({top: 50, behavior: 'instant'}); \
+                          globalThis.__clastRevealed = { capture: 0, shown: [], styled: [], \
+                            moved: [{ part: list, left: 0, top: -50 }] }; ''";
+            let script = script.replace("list", "document.getElementById('list')");
+            eval_in_world(self.run_loop, &self.view, &script, true);
+            assert_eq!(self.eval("String(list.scrollTop)"), "50");
+        };
+        left_behind();
+        assert_whole(&self.shoot("top", true).unwrap().png, "top");
+        assert_eq!(self.eval("String(list.scrollTop)"), "0");
+        left_behind();
+        self.eval("dispatchEvent(new PageTransitionEvent('pagehide')); ''");
+        assert_eq!(self.eval("String(list.scrollTop)"), "0");
+        println!("an_element_screenshot_puts_back_only_its_own_changes passed");
+    }
+
+    /// Bars at the top and the bottom of the view, and an element fixed in it
+    /// that its edge cuts.
+    fn shows_no_fixed_bar_over_an_element_out_of_view(&mut self) {
+        let bar = "position:fixed;left:0;right:0;height:64px;background:rgb(0,200,0);z-index:9";
+        self.eval(&format!(
+            "document.body.innerHTML = `<div style='top:0;{bar}'></div>\
+             <div style='bottom:0;{bar}'></div>\
+             <button aria-label=above style='top:1000px;left:300px'></button>\
+             <button aria-label=below style='top:6000px;left:300px'></button>\
+             <button aria-label=cut style='position:fixed;top:690px;z-index:10'></button>`; ''"
+        ));
+        self.read_again();
+        for name in ["above", "below", "cut"] {
+            assert_whole(&self.shoot(name, true).unwrap().png, name);
+            assert_eq!(self.eval("String([scrollX, scrollY])"), "100,4304");
+        }
+        println!("a_fixed_bar_stays_off_an_element_out_of_view passed");
     }
 }
