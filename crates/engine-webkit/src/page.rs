@@ -8,7 +8,8 @@ use std::ops::Range;
 use std::ptr;
 
 use block2::RcBlock;
-use clast_browser_engine::geometry::{Frame, script};
+use clast_browser_engine::geometry::Frame;
+use clast_browser_engine::reveal::{self, PUT_BACK};
 use clast_browser_engine::{
     ALT, AnchorMatch, Area, CONTROL, CaptureGeometry, Described, EngineError, InspectOptions,
     InspectTarget, Inspected, Located, LoginField, META, Result, SHIFT, SearchLink, SelectedOption,
@@ -169,8 +170,8 @@ pub struct CapturedShot {
 /// A capture as it leaves the AppKit thread.
 pub(crate) enum Image {
     Png(Vec<u8>),
-    /// A full page still to be drawn ([`full_page::png`]).
-    Pdf(Vec<u8>),
+    /// A drawing still to be turned into pixels ([`full_page::png`]).
+    Pdf(Vec<u8>, Option<full_page::Part>),
 }
 
 pub(crate) struct Shot {
@@ -184,6 +185,9 @@ pub(crate) struct CapturedPng {
     pub(crate) png: Vec<u8>,
     geometry: Option<CaptureGeometry>,
 }
+
+/// An image, what it shows of an element, and where on the page it is.
+type Capture = (Image, Option<CapturedElement>, Option<CaptureGeometry>);
 
 pub struct CapturedElement {
     pub frame: Frame,
@@ -206,7 +210,6 @@ pub(crate) fn screenshot(
         _ => None,
     };
     let recording_area = recording.is_some();
-    type Capture = (Image, Option<CapturedElement>, Option<CaptureGeometry>);
     let finish = move |result: Result<Capture>| {
         let result = if delegate.revision() != revision {
             match recording {
@@ -230,15 +233,9 @@ pub(crate) fn screenshot(
         Area::FullPage => full_page::screenshot(view, move |result| {
             finish(result.map(|image| (image, None, None)))
         }),
-        Area::Element(reference) | Area::Recording(reference) => element_screenshot(
-            view,
-            reference,
-            css_element,
-            recording_area,
-            move |result| {
-                finish(result.map(|(png, element)| (Image::Png(png.png), element, png.geometry)))
-            },
-        ),
+        Area::Element(reference) | Area::Recording(reference) => {
+            element_screenshot(view, reference, css_element, recording_area, finish)
+        }
     }
 }
 
@@ -263,11 +260,11 @@ enum ElementBox {
 }
 
 // Use the same frame and content box as pointer placement.
-const ELEMENT_BOX: &str = "(node, scroll) => {
+const ELEMENT_BOX: &str = "(node, reveals) => {
     HELPERS;
     if (!node?.isConnected) return { status: 'stale' };
     if (visualViewport?.scale !== 1) return { status: 'unsupported' };
-    if (scroll) node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    if (reveals) reveal(node, new Map(), true);
     const frame = frameOf(node);
     if (!frame.rect[2] || !frame.rect[3] || getComputedStyle(node).visibility !== 'visible') {
         return { status: 'hidden' };
@@ -283,7 +280,7 @@ fn element_screenshot(
     reference: String,
     css: bool,
     recording: bool,
-    finish: impl FnOnce(Result<(CapturedPng, Option<CapturedElement>)>) + 'static,
+    finish: impl FnOnce(Result<Capture>) + 'static,
 ) {
     let css = css || recording;
     let Some(number) = ref_number(&reference) else {
@@ -292,18 +289,25 @@ fn element_screenshot(
     };
     let previously_issued = was_issued(view, number);
     let weak_view = Weak::new(view);
-    let measure = script(ELEMENT_BOX);
-    let measurement = |first: bool| {
-        if recording {
-            dom_call("recording_box", &format!("[{number}, {measure}, {first}]"))
-        } else {
-            format!(
-                "JSON.stringify(({measure})(globalThis.__clastPage?.nodes.get({number}), {first}))"
-            )
-        }
+    let measure = reveal::script(ELEMENT_BOX);
+    let (before, after) = if recording {
+        let sample =
+            |first: bool| dom_call("recording_box", &format!("[{number}, {measure}, {first}]"));
+        (sample(true), sample(false))
+    } else {
+        let node = format!("globalThis.__clastPage?.nodes.get({number})");
+        // First what a capture that a dialog cut short may have left.
+        let before = format!(
+            "(() => {{ {PUT_BACK} let box; try {{ box = ({measure})({node}, true); }} \
+             finally {{ if (box?.status !== 'ok') {{ {PUT_BACK} }} }} \
+             return JSON.stringify(box); }})()"
+        );
+        let after = format!(
+            "(() => {{ try {{ return JSON.stringify(({measure})({node}, false)); }} \
+             finally {{ {PUT_BACK} }} }})()"
+        );
+        (before, after)
     };
-    let before = measurement(true);
-    let after = measurement(false);
     evaluate_script(view, &before, move |result| {
         let document_box = result.and_then(|json| parse(&json));
         let (frame, content, pointer, scroll) = match document_box {
@@ -337,72 +341,80 @@ fn element_screenshot(
         let Some(view) = weak_view.load() else {
             return finish(Err(engine("web view closed")));
         };
-        // CSS viewport coordinates match WebKit snapshot coordinates at unit page zoom.
-        // SAFETY: This view is owned by the AppKit main thread.
-        if unsafe { view.pageZoom() } != 1.0 {
-            return finish(Err(zoomed()));
-        }
         let [x, y, width, height] = frame.rect;
         let crop = if recording {
-            match recording_crop(frame.rect) {
-                Ok(crop) => crop,
-                Err(error) => return finish(Err(error)),
-            }
+            recording_crop(frame.rect)
         } else {
-            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+            Ok(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)))
         };
-        let pointer = pointer.and_then(|[px, py, feedback]| {
-            let (x, y) = (px - crop.origin.x, py - crop.origin.y);
-            (x >= 0.0 && y >= 0.0 && x < crop.size.width && y < crop.size.height)
-                .then_some([x, y, feedback])
-        });
-        capture(&view, Some(crop), css, move |result| {
-            let mut png = match result {
-                Ok(png) => png,
-                Err(error) => return finish(Err(error)),
-            };
+        // CSS viewport coordinates match WebKit snapshot coordinates at unit page zoom.
+        // SAFETY: This view is owned by the AppKit main thread.
+        let crop = match unsafe { view.pageZoom() } {
+            1.0 => crop,
+            _ => Err(zoomed()),
+        };
+        // The page may have moved for the capture, so `after` runs also when
+        // that failed.
+        let area = crop.as_ref().map_or(NSRect::ZERO, |crop| *crop);
+        let drawn = !recording && !contains(view.bounds(), enclosing(area));
+        let scroll = scroll.unwrap_or_default();
+        let captured = move |result: Result<(Image, Option<CaptureGeometry>)>| {
             let Some(view) = weak_view.load() else {
                 return finish(Err(engine("web view closed")));
             };
             let bounds = view.bounds();
             // The DOM lookup and native capture are separate async operations.
             // Check that neither navigation nor layout changed the target.
-            evaluate_script(&view, &after, move |result| {
-                finish(result.and_then(|json| match parse(&json)? {
+            evaluate_script(&view, &after, move |measured| {
+                let captured = result.and_then(|(image, mut geometry)| match parse(&measured?)? {
                     ElementBox::Ok {
                         frame: after,
                         content: after_content,
+                        scroll: after_scroll,
                         ..
-                    } if after.rect == frame.rect
-                        && (!css || (after.style == frame.style && after_content == content)) =>
+                    } if (match drawn {
+                        // A drawing shows a place in the document, whatever
+                        // the person scrolls to meanwhile.
+                        true => same_place(
+                            (frame.rect, scroll),
+                            (after.rect, after_scroll.unwrap_or_default()),
+                        ),
+                        false => after.rect == frame.rect,
+                    }) && (!css
+                        || (after.style == frame.style && after_content == content)) =>
                     {
                         // A transformed element's bounding box has no known
                         // mapping onto the original element's frame.
                         if recording
                             || content.is_none()
-                            || png.geometry.is_some_and(|geometry| {
+                            || geometry.is_some_and(|geometry| {
                                 geometry.viewport != [bounds.size.width, bounds.size.height]
                             })
                         {
-                            png.geometry = None;
+                            geometry = None;
                         }
                         // Record the crop in document coordinates, so a
                         // scroll between two captures keeps them comparable.
-                        if let (Some(geometry), Some([sx, sy])) = (&mut png.geometry, scroll) {
-                            geometry.crop[0] += sx;
-                            geometry.crop[1] += sy;
+                        if let Some(geometry) = &mut geometry {
+                            geometry.crop[0] += scroll[0];
+                            geometry.crop[1] += scroll[1];
                         }
                         let content = if recording {
-                            Some([0.0, 0.0, crop.size.width, crop.size.height])
+                            Some([0.0, 0.0, area.size.width, area.size.height])
                         } else {
                             content.filter(|_| css)
                         };
+                        let pointer = pointer.and_then(|[px, py, feedback]| {
+                            let (x, y) = (px - area.origin.x, py - area.origin.y);
+                            (x >= 0.0 && y >= 0.0 && x < area.size.width && y < area.size.height)
+                                .then_some([x, y, feedback])
+                        });
                         let element = content.map(|content| CapturedElement {
                             frame,
                             content,
                             pointer,
                         });
-                        Ok((png, element))
+                        Ok((image, element, geometry))
                     }
                     ElementBox::Stale => Err(EngineError::StaleRef(reference)),
                     ElementBox::Offscreen | ElementBox::Hidden if recording => {
@@ -415,9 +427,69 @@ fn element_screenshot(
                         Err(reason.map_or_else(zoomed, EngineError::CannotCapture))
                     }
                     _ => Err(engine("element moved during screenshot; retry")),
-                }));
+                });
+                finish(captured);
             });
-        });
+        };
+        match crop {
+            Err(error) => captured(Err(error)),
+            Ok(crop) if drawn => draw_element(&view, crop, scroll, css, captured),
+            Ok(crop) => capture(&view, Some(crop), css, move |shot| {
+                captured(shot.map(|shot| (Image::Png(shot.png), shot.geometry)));
+            }),
+        }
+    });
+}
+
+/// Whether two readings of `(rect in the view, scroll offset)` are the same
+/// place in the document. Their sum can differ in its last bits.
+fn same_place(
+    (before, [sx, sy]): ([f64; 4], [f64; 2]),
+    (after, [tx, ty]): ([f64; 4], [f64; 2]),
+) -> bool {
+    let before = [before[0] + sx, before[1] + sy, before[2], before[3]];
+    let after = [after[0] + tx, after[1] + ty, after[2], after[3]];
+    before.iter().zip(after).all(|(a, b)| (a - b).abs() < 0.01)
+}
+
+/// Draws the element at `crop` in the view, which is not all in view, from
+/// the document. The image has one pixel per CSS pixel.
+fn draw_element(
+    view: &WKWebView,
+    crop: NSRect,
+    [sx, sy]: [f64; 2],
+    css: bool,
+    finish: impl FnOnce(Result<(Image, Option<CaptureGeometry>)>) + 'static,
+) {
+    // WebKit draws whole pixels of the document.
+    let shift = |rect: NSRect, [x, y]: [f64; 2]| {
+        let origin = NSPoint::new(rect.origin.x + x, rect.origin.y + y);
+        NSRect::new(origin, rect.size)
+    };
+    let whole = enclosing(shift(crop, [sx, sy]));
+    if let Err(error) = check_size(whole.size) {
+        return finish(Err(error));
+    }
+    let place = shift(whole, [-sx, -sy]);
+    let shown = if css { crop } else { place };
+    let size = NSSize::new(shown.size.width.ceil(), shown.size.height.ceil());
+    let at = NSPoint::new(
+        place.origin.x - shown.origin.x,
+        place.origin.y - shown.origin.y,
+    );
+    let viewport = view.bounds().size;
+    let geometry = CaptureGeometry {
+        viewport: [viewport.width, viewport.height],
+        crop: [
+            shown.origin.x,
+            shown.origin.y,
+            shown.size.width,
+            shown.size.height,
+        ],
+        scale: 1.0,
+    };
+    full_page::draw(view, Some(whole), move |pdf| {
+        finish(pdf.map(|pdf| (Image::Pdf(pdf, Some((size, at))), Some(geometry))));
     });
 }
 
@@ -802,6 +874,34 @@ pub(super) fn script_callback(
 const MAX_SIDE: f64 = 4096.0;
 const MAX_AREA: f64 = 8_388_608.0;
 
+fn check_size(NSSize { width, height }: NSSize) -> Result<()> {
+    if width.max(height) > MAX_SIDE || width * height > MAX_AREA {
+        return Err(EngineError::CannotCapture(format!(
+            "the area is too large; the limit is {MAX_SIDE} points a side and {MAX_AREA} in all"
+        )));
+    }
+    Ok(())
+}
+
+/// The whole points `rect` lies on.
+fn enclosing(rect: NSRect) -> NSRect {
+    let (x, y) = (rect.origin.x.floor(), rect.origin.y.floor());
+    NSRect::new(
+        NSPoint::new(x, y),
+        NSSize::new(
+            (rect.origin.x + rect.size.width).ceil() - x,
+            (rect.origin.y + rect.size.height).ceil() - y,
+        ),
+    )
+}
+
+fn contains(outer: NSRect, inner: NSRect) -> bool {
+    inner.origin.x >= outer.origin.x
+        && inner.origin.y >= outer.origin.y
+        && inner.origin.x + inner.size.width <= outer.origin.x + outer.size.width
+        && inner.origin.y + inner.size.height <= outer.origin.y + outer.size.height
+}
+
 pub(crate) fn capture(
     view: &WKWebView,
     crop: Option<NSRect>,
@@ -809,31 +909,15 @@ pub(crate) fn capture(
     finish: impl FnOnce(Result<CapturedPng>) + 'static,
 ) {
     let bounds = view.bounds();
-    let rect = crop.map_or(bounds, |crop| {
-        let (x, y) = (crop.origin.x.floor(), crop.origin.y.floor());
-        NSRect::new(
-            NSPoint::new(x, y),
-            NSSize::new(
-                (crop.origin.x + crop.size.width).ceil() - x,
-                (crop.origin.y + crop.size.height).ceil() - y,
-            ),
-        )
-    });
-    let (width, height) = (rect.size.width, rect.size.height);
-    let inside = rect.origin.x >= bounds.origin.x
-        && rect.origin.y >= bounds.origin.y
-        && rect.origin.x + width <= bounds.origin.x + bounds.size.width
-        && rect.origin.y + height <= bounds.origin.y + bounds.size.height;
-    if !(width > 0.0 && height > 0.0 && inside) {
+    let rect = crop.map_or(bounds, enclosing);
+    if rect.size.width <= 0.0 || rect.size.height <= 0.0 || !contains(bounds, rect) {
         return finish(Err(EngineError::CannotCapture(match crop {
             Some(_) => "the element does not fit inside the view".into(),
             None => "the view has no size".into(),
         })));
     }
-    if width.max(height) > MAX_SIDE || width * height > MAX_AREA {
-        return finish(Err(EngineError::CannotCapture(format!(
-            "the area is too large; the limit is {MAX_SIDE} points a side and {MAX_AREA} in all"
-        ))));
+    if let Err(error) = check_size(rect.size) {
+        return finish(Err(error));
     }
 
     let css_crop = crop.filter(|_| css);
