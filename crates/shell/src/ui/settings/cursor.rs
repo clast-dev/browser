@@ -784,20 +784,28 @@ mod tests {
         assert_eq!(shown_size(&view, cx), default);
     }
 
-    /// What the service answers leaves a slider that is being moved alone.
+    /// Neither the service's answer nor an edit of `settings.toml` moves a
+    /// slider that the person holds.
     #[gpui::test]
-    fn an_answer_of_the_service_moves_no_slider(cx: &mut TestAppContext) {
+    fn only_the_cursors_files_move_a_held_slider(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (view, cx) = open(OFFER, dir.path(), cx);
         show_cursor(&view, cx);
-        let held = view.update_in(cx, |view, window, cx| {
-            let (knob, slider) = &view.cursor.as_ref().unwrap().sliders[0];
-            slider.update(cx, |slider, cx| slider.set_value(knob.max, window, cx));
+        let knob = CursorSettings::knobs().find(|k| k.name == "size_px");
+        let largest = knob.unwrap().max;
+        view.update_in(cx, |view, window, cx| {
+            let sliders = &view.cursor.as_ref().unwrap().sliders;
+            let (_, slider) = sliders.iter().find(|(k, _)| k.name == "size_px").unwrap();
+            slider.update(cx, |slider, cx| slider.set_value(largest, window, cx));
             view.show_running(None, window, cx);
-            let (knob, slider) = &view.cursor.as_ref().unwrap().sliders[0];
-            (slider.read(cx).value().start(), knob.max)
         });
-        assert_eq!(held.0, held.1);
+        assert_eq!(shown_size(&view, cx), largest, "an answer");
+        service::set(dir.path(), Key::MaxLoaded.name(), "6").unwrap();
+        cx.executor().advance_clock(POLL * 2);
+        cx.run_until_parked();
+        let read = view.read_with(cx, |view, _| view.value(Key::MaxLoaded) == Some("6"));
+        assert!(read, "the edit was read");
+        assert_eq!(shown_size(&view, cx), largest, "an edit");
     }
 
     #[gpui::test]
@@ -813,11 +821,18 @@ mod tests {
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
+        assert!(view.read_with(cx, |view, _| view.error(TINT).is_some()));
+        assert!(!model::cursor_path(dir.path()).exists());
+
+        // An edit of the file by hand shows, but not over the refused text.
+        let knob = CursorSettings::knobs().find(|k| k.name == "size_px");
+        let largest = knob.unwrap().max;
+        model::set_knob(dir.path(), knob.unwrap(), Some(largest)).unwrap();
         cx.executor().advance_clock(POLL * 2);
         cx.run_until_parked();
+        assert_eq!(shown_size(&view, cx), largest);
         assert!(view.read_with(cx, |view, _| view.error(TINT).is_some()));
         assert_eq!(tint.read_with(cx, |input, _| input.value()), "blue-ish");
-        assert!(!model::cursor_path(dir.path()).exists());
     }
 
     /// A search that leads to a setting under Advanced opens it.
