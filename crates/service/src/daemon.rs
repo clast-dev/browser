@@ -113,13 +113,14 @@ use clast_browser_protocol::settings::{self, Key, Parsed, Setting};
 /// people; the host token arrives on stdin.
 pub fn firefox_host(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let usage = "usage: clast-browser firefox-host --socket PATH --cache-dir DIR \
-                 [--freeze-after MILLISECONDS]";
-    let (mut socket, mut cache_dir, mut freeze_after) = (None, None, None);
+                 [--profile-tag TAG] [--freeze-after MILLISECONDS]";
+    let (mut socket, mut cache_dir, mut tag, mut freeze_after) = (None, None, None, None);
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
             Some("--socket") => &mut socket,
             Some("--cache-dir") => &mut cache_dir,
+            Some("--profile-tag") => &mut tag,
             Some("--freeze-after") => &mut freeze_after,
             _ => {
                 eprintln!("unknown argument {flag:?}\n{usage}");
@@ -132,6 +133,8 @@ pub fn firefox_host(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         eprintln!("{usage}");
         return ExitCode::from(2);
     };
+    // A service that ran on while its program was replaced gives none.
+    let tag = tag.as_deref().and_then(|tag| tag.to_str());
     let freeze_after = freeze_after
         .and_then(|ms| ms.to_str()?.parse().ok())
         .map(Duration::from_millis);
@@ -145,7 +148,12 @@ pub fn firefox_host(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(crate::firefox_host::run(&socket, cache_dir, freeze_after));
+    let result = runtime.block_on(crate::firefox_host::run(
+        &socket,
+        cache_dir,
+        tag.unwrap_or_default(),
+        freeze_after,
+    ));
     runtime.shutdown_background();
     match result {
         Ok(()) => ExitCode::SUCCESS,

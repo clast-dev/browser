@@ -51,6 +51,11 @@ impl Service {
     }
 
     async fn with(args: &[&str]) -> Self {
+        Self::in_temp(&std::env::temp_dir(), args).await
+    }
+
+    /// A service whose temporary folder is `temp`.
+    async fn in_temp(temp: &Path, args: &[&str]) -> Self {
         let slot = SLOTS.acquire().await.unwrap();
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
@@ -60,6 +65,7 @@ impl Service {
             .arg("--state-dir")
             .arg(state.path().join("state"))
             .args(args)
+            .env("TMPDIR", temp)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -1732,21 +1738,28 @@ async fn killing_the_host_takes_firefox_with_it() {
     assert_eq!(kept.code(), Some(clast_browser_sdk::ErrorCode::BadRequest));
 }
 
-/// The `--profile` directory the Firefox below `host` runs with.
-fn profile_of(host: u32) -> PathBuf {
+/// The Firefox below `host`.
+fn firefox_of(host: u32) -> u32 {
     let firefox = processes()
         .into_iter()
-        .find(|p| p.ppid == host && p.comm.contains("firefox"))
-        .expect("the host's Firefox");
-    let cmdline = std::fs::read(format!("/proc/{}/cmdline", firefox.pid)).unwrap();
+        .find(|p| p.ppid == host && p.comm.contains("firefox"));
+    firefox.expect("the host's Firefox").pid
+}
+
+/// The `--profile` directory the Firefox below `host` runs with.
+fn profile_of(host: u32) -> PathBuf {
+    let cmdline = std::fs::read(format!("/proc/{}/cmdline", firefox_of(host))).unwrap();
     let mut args = cmdline.split(|b| *b == 0);
     args.find(|a| *a == b"--profile").expect("a --profile flag");
     PathBuf::from(String::from_utf8(args.next().unwrap().to_vec()).unwrap())
 }
 
 #[tokio::test]
-async fn a_killed_host_leaves_no_profile_after_the_next_start() {
-    let (service, base) = (Service::start().await, fixtures().await);
+async fn a_killed_host_leaves_no_profile() {
+    // Its own folder: no other test's Firefox removes the profile.
+    let temp = tempfile::tempdir().unwrap();
+    let service = Service::in_temp(temp.path(), &[]).await;
+    let base = fixtures().await;
     let mut ws = service.firefox_workspace().await;
     let tab = ws
         .open_tab(Some(&format!("{base}/counter.html")))
@@ -1764,8 +1777,104 @@ async fn a_killed_host_leaves_no_profile_after_the_next_start() {
     until_host_lost(&mut ws, &tab).await;
     gone(&everything, "the host and its Firefox").await;
 
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while profile.exists() {
+        assert!(Instant::now() < deadline, "{profile:?} outlived its host");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// What `dir` holds.
+fn names_in(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// Waits until `service` exited after `signal`.
+async fn exits_after(service: &mut Service, signal: &str) {
+    kill(signal, service.child.id());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while service.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the service did not exit");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_service_leaves_nothing_of_firefox_in_the_temporary_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = Service::in_temp(temp.path(), &[]).await;
+    let base = fixtures().await;
+    let mut ws = service.firefox_workspace().await;
+    ws.open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    let host = service.hosts()[0];
+    let profile = profile_of(host);
+    assert_eq!(
+        names_in(temp.path()),
+        [profile.file_name().unwrap().to_str().unwrap()],
+        "Firefox writes only to its profile"
+    );
+    // Firefox's own temporary files, such as an add-on it downloads, which it
+    // may leave when it ends.
+    let environ = std::fs::read(format!("/proc/{}/environ", firefox_of(host))).unwrap();
+    let own = environ
+        .split(|b| *b == 0)
+        .find_map(|var| var.strip_prefix(b"TMPDIR="))
+        .expect("Firefox has a TMPDIR");
+    let own = Path::new(std::str::from_utf8(own).unwrap());
+    assert!(own.starts_with(&profile) && own.is_dir(), "{own:?}");
+
+    exits_after(&mut service, "-TERM").await;
+    assert_eq!(names_in(temp.path()), [""; 0]);
+}
+
+/// Neither the service nor the host of a workspace that is still starting
+/// skips the cleanup.
+#[tokio::test]
+async fn a_service_stopped_while_firefox_starts_leaves_no_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = Service::in_temp(temp.path(), &[]).await;
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let starting = tokio::spawn(async move {
+        let options = WorkspaceOptions::new(WorkspaceEngine::Firefox);
+        owner.create_workspace_on(options).await.map(|_| ())
+    });
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while names_in(temp.path()).is_empty() {
+        assert!(Instant::now() < deadline, "Firefox did not start");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    exits_after(&mut service, "-TERM").await;
+    assert_eq!(names_in(temp.path()), [""; 0]);
+    // It may have started just before the signal.
+    let _ = starting.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_killed_service_leaves_no_profile_after_the_next_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = Service::in_temp(temp.path(), &[]).await;
     service.firefox_workspace().await;
-    assert!(!profile.exists(), "{profile:?} outlived its host");
+    let host = service.hosts()[0];
+    let profile = profile_of(host);
+    let everything = tree(host);
+    // Neither gets to clean up after the other.
+    kill("-STOP", service.child.id());
+    kill("-KILL", host);
+    exits_after(&mut service, "-KILL").await;
+    gone(&everything, "the host and its Firefox").await;
+    assert!(profile.exists(), "nobody was left to remove {profile:?}");
+    drop(service);
+
+    let service = Service::in_temp(temp.path(), &[]).await;
+    service.firefox_workspace().await;
+    assert!(!profile.exists(), "{profile:?} outlived its service");
 }
 
 #[tokio::test]
