@@ -259,7 +259,14 @@ impl Shell {
 
     /// Why the person cannot annotate the tab on show, if so.
     pub(in crate::macos) fn annotate_blocked(&self) -> Option<&'static str> {
-        let watch = self.watching.as_ref()?;
+        let Some(watch) = &self.watching else {
+            // A pick would go to the window's own tab, out of sight behind it.
+            if self.showing.is_some() {
+                return Some("Annotate does not work in an agent's WebKit tab yet");
+            }
+            let covered = self.home.is_some() || self.settings_open() || self.history_open();
+            return covered.then_some("Show the page to annotate it");
+        };
         let held = if watch.personal {
             let access = self.personal.access(&watch.tab);
             access.is_some_and(|access| access.held)
