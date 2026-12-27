@@ -92,34 +92,39 @@ pub async fn run<T: Send>(
     };
     let served = async {
         let mut notes = Annotator::connect(&app, &workspace, tab).await?;
-        let mut here = send(notes.session.frame(), None, Done::Other).await;
-        while here {
-            let work = tokio::select! {
-                command = commands.recv() => match command {
-                    Some(command) => coalesce(command, &mut commands),
-                    None => break,
-                },
-                event = notes.session.recv() => vec![Work::Event(event?)],
-            };
-            for work in work {
-                let done = Done::of(&work);
-                let input = matches!(work, Work::Command(Command::Input(_)));
-                let error = notes.work(work).await?;
-                // A pointer move alone changes nothing the window draws.
-                let moved = std::mem::take(&mut notes.moved);
-                if input && error.is_none() && !moved {
-                    continue;
-                }
-                here = send(notes.session.frame(), error, done).await;
-                if !here {
-                    break;
+        let served = async {
+            if !send(notes.session.frame(), None, Done::Other).await {
+                return Ok(());
+            }
+            loop {
+                let work = tokio::select! {
+                    command = commands.recv() => match command {
+                        Some(command) => coalesce(command, &mut commands),
+                        // The window is done with the tab.
+                        None => return Ok(()),
+                    },
+                    event = notes.session.recv() => vec![Work::Event(event?)],
+                };
+                for work in work {
+                    let done = Done::of(&work);
+                    let input = matches!(work, Work::Command(Command::Input(_)));
+                    let error = notes.work(work).await?;
+                    // A pointer move alone changes nothing the window draws.
+                    let moved = std::mem::take(&mut notes.moved);
+                    if input && error.is_none() && !moved {
+                        continue;
+                    }
+                    if !send(notes.session.frame(), error, done).await {
+                        return Ok(());
+                    }
                 }
             }
         }
-        // The window is done with the tab, which stays held until this ends.
+        .await;
+        // The tab stays held until this ends.
         let cleared = notes.session.clear_outline(&notes.tab);
         let _ = tokio::time::timeout(CLEAR_WAIT, cleared).await;
-        Ok(())
+        served
     }
     .await;
     let served: Result<()> = served;

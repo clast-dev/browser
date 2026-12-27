@@ -152,7 +152,7 @@ impl crate::Shared {
             // all the same): commands of a session run in order, so this
             // one removes it, and one that a dialog holds up goes after it.
             let cancel = json!({ "expression": cancel_src(pick), "contextId": context });
-            if let Err(EngineError::DialogOpen(_)) =
+            if let Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) =
                 self.call(&tab, "Runtime.evaluate", cancel.clone()).await
             {
                 self.after_dialog(&tab, "Runtime.evaluate", cancel);
@@ -401,8 +401,10 @@ fn finish(
 ) -> Option<Picking> {
     let mut slot = lock(tab);
     let ended = slot.take_if(|p| p.id == pick)?;
-    // As the tab's watcher does: nothing follows the tab's close.
-    if *tab.open.lock().unwrap_or_else(|e| e.into_inner()) {
+    // As the tab's watcher does: nothing follows the tab's close, which waits
+    // for this lock.
+    let open = tab.open.lock().unwrap_or_else(|e| e.into_inner());
+    if *open {
         let _ = out.send(TabEvent { tab: id, kind });
     }
     Some(ended)

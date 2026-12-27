@@ -273,7 +273,7 @@ impl WatchWindow {
 
     /// The pick is over: the reply it was for gets the keys back, unless a
     /// dialog of the page has the panel's place.
-    pub(super) fn focus_reply(&mut self, window: &mut Window, cx: &mut App) {
+    fn focus_reply(&mut self, window: &mut Window, cx: &mut App) {
         let field = self.notes.view.read(cx).edit_focus(cx);
         if field.is_some() && !self.panel_is_drawn(window) {
             return;
@@ -282,6 +282,19 @@ impl WatchWindow {
         let back = std::mem::take(&mut self.notes.back_to_reply);
         if let Some(field) = field.filter(|_| back) {
             self.focus_field(field, window, cx);
+        }
+    }
+
+    /// A reply whose pick ended under a dialog waited for its place. It gets
+    /// the keys unless the person has gone on elsewhere.
+    pub(super) fn reply_after_dialog(&mut self, window: &mut Window, cx: &mut App) {
+        if self.annotating() {
+            return;
+        }
+        if self.focus.is_focused(window) {
+            self.focus_reply(window, cx);
+        } else {
+            self.notes.back_to_reply = false;
         }
     }
 

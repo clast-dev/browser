@@ -1289,10 +1289,10 @@ impl WatchWindow {
     }
 
     fn control_changed(&mut self, control: Control, window: &mut Window, cx: &mut App) {
+        let closed = self.control.dialog.is_some() && control.dialog.is_none();
         self.update_control(control, window);
-        // A reply whose pick ended under a dialog waited for its place.
-        if !self.annotating() {
-            self.focus_reply(window, cx);
+        if closed {
+            self.reply_after_dialog(window, cx);
         }
     }
 
