@@ -184,7 +184,6 @@ impl Shell {
     }
 
     pub(super) fn picker_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let blocked = self.annotate_blocked();
         // A pick waiting in the window's own tab is not one of the agent's tab
         // over it.
         let active = self.notes_tab().filter(|_| self.showing.is_none());
@@ -192,6 +191,8 @@ impl Shell {
             .as_ref()
             .and_then(|tab| self.notes_frame().notes().picker(tab));
         let picking = picker.is_some();
+        // A pick under way can always be cancelled.
+        let blocked = self.annotate_blocked().filter(|_| !picking);
         let (picker_label, tooltip) = if picking {
             ("Cancel pick", "Cancel pick (Escape)")
         } else if let Some(why) = blocked {
@@ -381,6 +382,7 @@ mod tests {
             .update(cx, |shell, window, cx| {
                 shell.connected = true;
                 shell.frame.opened(own.clone());
+                shell.frame.tabs.tabs_mut()[0].url = "https://example.com/".into();
                 let mut picks = |shell: &mut Shell, window: &mut Window, cx: &mut _| {
                     while commands.try_recv().is_ok() {}
                     shell.start_pick(NotesAction::Annotate(own.clone()), window, cx);
@@ -399,6 +401,9 @@ mod tests {
                 shell.toggle_history(window, cx);
 
                 assert!(picks(shell, window, cx), "on screen");
+
+                shell.frame.tabs.tabs_mut()[0].url = "about:blank".into();
+                assert!(!picks(shell, window, cx), "behind the new-tab page");
             })
             .unwrap();
     }
