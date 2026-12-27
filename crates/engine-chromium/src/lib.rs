@@ -9495,6 +9495,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn note_badges_follow_a_swap_and_survive_a_page_that_takes_them_out() {
+        use clast_browser_engine::MarkerTarget;
+
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<style>b{position:absolute;left:40px;top:90px}</style>\
+                 <b id='one'>Same</b><b id='two' style='visibility:hidden'>Same</b>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let revision = context.tab_info(&tab).await.unwrap().revision;
+        let mut markers = Vec::new();
+        for selector in ["#one", "#two"] {
+            markers.push(MarkerTarget {
+                note: selector.into(),
+                r#ref: context.locate(&tab, selector).await.unwrap().unwrap().r#ref,
+                ..MarkerTarget::default()
+            });
+        }
+        let placed = context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        assert_eq!((placed.drawn.len(), placed.hidden.len()), (1, 1));
+        let bottom = "Array.from(__clastOverlay.root.children) \
+             .find((box) => !box.hidden).firstChild.getBoundingClientRect().bottom";
+        assert_eq!(context.in_world(&page, bottom).await.unwrap(), 90);
+        // Until the overlay's own timer has had its turn.
+        let later = "new Promise((done) => setTimeout(done, 700))";
+        let swap = "one.style.visibility = 'hidden'; two.style.visibility = 'visible';";
+        let wait = async |change: &str| {
+            let params = json!({
+                "expression": format!("{change} {later}"),
+                "awaitPromise": true,
+            });
+            let ran = context.call(&page, "Runtime.evaluate", params);
+            let ran = tokio::time::timeout(Duration::from_secs(10), ran).await;
+            ran.expect("the page still runs").unwrap();
+        };
+        wait(swap).await;
+        let shown =
+            format!("[{bottom}, Array.from(__clastOverlay.root.children, (b) => b.hidden)]");
+        assert_eq!(
+            context.in_world(&page, &shown).await.unwrap(),
+            json!([90, [true, false]])
+        );
+
+        let host = "document.querySelector('[popover]')";
+        let back = "one.style.visibility = 'visible'; one.style.top = '120px';";
+        wait(&format!(
+            "{host}.style.setProperty('display', 'none', 'important'); {back}"
+        ))
+        .await;
+        wait(&format!("{host}.remove(); one.style.top = '150px';")).await;
+        let placed = context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        assert_eq!(placed.drawn.len(), 2);
+    }
+
+    #[tokio::test]
     async fn note_markers_keep_their_own_layer_and_stay_out_of_captures() {
         use clast_browser_engine::{MarkerPlacement, MarkerTarget};
 

@@ -60,6 +60,8 @@
 		}
 		function follow() {
 			frame = undefined;
+			// The page can take the host out; the next set draws a new one.
+			if (!host.isConnected) return;
 			if (ancestorsChanged) watchTargets();
 			if (raisePending) {
 				raisePending = false;
@@ -231,10 +233,16 @@
 		const floor = ceiling + (viewport?.height ?? innerHeight);
 		const shown = marks.filter(({ box, label }) => label && !box.hidden);
 		// Marks that stay where they are cost nothing while the page animates.
-		const layout = [start, ceiling, end, floor, ...shown.flatMap(({ area }) => area)].join();
+		const areas = shown.flatMap((mark) => [marks.indexOf(mark), ...mark.area]);
+		const layout = [start, ceiling, end, floor, ...areas].join();
 		if (marks.layout === layout) return;
-		marks.layout = layout;
 		for (const mark of shown) mark.size ??= mark.label.getBoundingClientRect();
+		// Without a box, as when the page hides the host, there is no row to try.
+		if (shown.some(({ size }) => !size.width || !size.height)) {
+			for (const mark of shown) mark.size = undefined;
+			return;
+		}
+		marks.layout = layout;
 		const placed = [];
 		for (const { box, label, area, size } of shown) {
 			const { width, height } = size;
