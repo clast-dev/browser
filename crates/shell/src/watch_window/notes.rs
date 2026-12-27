@@ -273,7 +273,7 @@ impl WatchWindow {
 
     /// The pick is over: the reply it was for gets the keys back, unless a
     /// dialog of the page has the panel's place.
-    fn focus_reply(&mut self, window: &mut Window, cx: &mut App) {
+    pub(super) fn focus_reply(&mut self, window: &mut Window, cx: &mut App) {
         let field = self.notes.view.read(cx).edit_focus(cx);
         if field.is_some() && !self.panel_is_drawn(window) {
             return;
@@ -1606,6 +1606,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_reply_whose_pick_ended_under_a_dialog_gets_the_keys_after_it(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = picking_for_a_reply(420., 400., cx);
+        ask(&view, cx);
+        cx.simulate_keystrokes("escape");
+        assert!(matches!(sent.act(), Some(NotesAction::Discard(_))));
+        update(&view, &answered(false), None, Done::Other, cx);
+        assert!(
+            cx.debug_bounds("note-field").is_none(),
+            "the dialog is there"
+        );
+        view.update_in(cx, |view, window, cx| {
+            view.control_changed(super::super::Control::default(), window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_input("er");
+        assert_eq!(reply(&view, cx), "Darker");
+    }
+
+    #[gpui::test]
     fn the_last_answers_of_an_ended_worker_count(cx: &mut TestAppContext) {
         let (view, mut sent, cx) = noted(960., 650., 100, cx);
         let (updates, updated) = mpsc::channel(2);
@@ -1737,7 +1757,7 @@ mod tests {
             }
             click(cx, "cancel-note");
             assert!(matches!(sent.act(), Some(NotesAction::Discard(_))));
-            update(&view, &blank(), None, Done::Annotate, cx);
+            update(&view, &blank(), None, Done::Other, cx);
             view.read_with(cx, |view, cx| {
                 assert!(!view.annotating() && view.notes.unsent(cx).is_none());
                 assert_eq!(view.dialog_advice(cx), "Take control to answer.");

@@ -2959,6 +2959,9 @@ at once, and the result is one event on the `subscribe` stream:
   navigation, an element that could not be named, or a hosted WebKit view
   sleeping or losing its host.
 
+`pick_cancel` also ends a pick while the page has a dialog open. The overlay
+then goes with the dialog, before any later input.
+
 One pick per tab: another start answers `busy`. The overlay is one
 engine-neutral script (`crates/engine/src/picker.js`) in a closed shadow root,
 removed with all its listeners when the pick ends: nothing stays in the page's

@@ -22,6 +22,9 @@ const GRANT_NAME: &str = "Clast Browser notes";
 /// How long an Add waits for the pick of the click before it.
 pub(crate) const PICK_WAIT: Duration = Duration::from_secs(2);
 
+/// How long a window that left holds the tab for its outline to go.
+const CLEAR_WAIT: Duration = Duration::from_secs(1);
+
 pub enum Command {
     Act(NotesAction),
     /// The person's pointer over the page while they annotate.
@@ -89,18 +92,12 @@ pub async fn run<T: Send>(
     };
     let served = async {
         let mut notes = Annotator::connect(&app, &workspace, tab).await?;
-        if !send(notes.session.frame(), None, Done::Other).await {
-            return Ok(());
-        }
-        loop {
+        let mut here = send(notes.session.frame(), None, Done::Other).await;
+        while here {
             let work = tokio::select! {
                 command = commands.recv() => match command {
                     Some(command) => coalesce(command, &mut commands),
-                    // The window is done with the tab.
-                    None => {
-                        notes.session.clear_outline(&notes.tab).await;
-                        return Ok(());
-                    }
+                    None => break,
                 },
                 event = notes.session.recv() => vec![Work::Event(event?)],
             };
@@ -113,11 +110,16 @@ pub async fn run<T: Send>(
                 if input && error.is_none() && !moved {
                     continue;
                 }
-                if !send(notes.session.frame(), error, done).await {
-                    return Ok(());
+                here = send(notes.session.frame(), error, done).await;
+                if !here {
+                    break;
                 }
             }
         }
+        // The window is done with the tab, which stays held until this ends.
+        let cleared = notes.session.clear_outline(&notes.tab);
+        let _ = tokio::time::timeout(CLEAR_WAIT, cleared).await;
+        Ok(())
     }
     .await;
     let served: Result<()> = served;

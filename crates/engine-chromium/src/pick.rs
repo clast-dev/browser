@@ -150,14 +150,13 @@ impl crate::Shared {
             }
             // The install may still run, late (a timed-out call is sent
             // all the same): commands of a session run in order, so this
-            // one removes it.
-            let _ = self
-                .call(
-                    &tab,
-                    "Runtime.evaluate",
-                    json!({ "expression": cancel_src(pick), "contextId": context }),
-                )
-                .await;
+            // one removes it, and one that a dialog holds up goes after it.
+            let cancel = json!({ "expression": cancel_src(pick), "contextId": context });
+            if let Err(EngineError::DialogOpen(_)) =
+                self.call(&tab, "Runtime.evaluate", cancel.clone()).await
+            {
+                self.after_dialog(&tab, "Runtime.evaluate", cancel);
+            }
         }
         started
     }
@@ -178,11 +177,18 @@ impl crate::Shared {
         let cancel = json!({ "expression": cancel_src(pick), "contextId": context });
         match self.call(&tab, "Runtime.evaluate", cancel.clone()).await {
             Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {
-                self.after_dialog(&tab, "Runtime.evaluate", cancel);
-                let ended = lock(&tab).take_if(|p| p.id == pick);
-                if let Some(ended) = ended {
+                // The task may stop before it lets go of the element.
+                let release = json!({ "objectGroup": GROUP });
+                self.after_dialog_all(
+                    &tab,
+                    vec![
+                        ("Runtime.evaluate", cancel),
+                        ("Runtime.releaseObjectGroup", release),
+                    ],
+                );
+                let kind = TabEventKind::PickCancelled;
+                if let Some(ended) = finish(&tab, id.clone(), pick, kind, &self.events) {
                     ended.task.abort();
-                    self.send_cancelled(&tab, id);
                 }
                 return Ok(());
             }
@@ -291,11 +297,6 @@ impl crate::Shared {
         let _ = self
             .unless_dialog(tab, async { cancel.await.map_err(crate::engine) })
             .await;
-        self.send_cancelled(tab, id);
-    }
-
-    /// Says that a pick is over which its own task no longer reports.
-    fn send_cancelled(&self, tab: &Tab, id: &TabId) {
         let open = tab.open.lock().unwrap_or_else(|e| e.into_inner());
         if *open {
             let kind = TabEventKind::PickCancelled;
@@ -379,14 +380,32 @@ async fn wait(
             None
         }
     };
-    // Free for the next pick before the event says this one is over.
-    lock(&tab).take();
+    finish(
+        &tab,
+        id,
+        pick,
+        kind.unwrap_or(TabEventKind::PickCancelled),
+        &out,
+    );
+}
+
+/// Ends pick `pick` with `kind`, unless something else ended it before: a pick
+/// has one result. The next one waits for the lock, so it cannot start before
+/// this result is sent.
+fn finish(
+    tab: &Tab,
+    id: TabId,
+    pick: u64,
+    kind: TabEventKind,
+    out: &broadcast::Sender<TabEvent>,
+) -> Option<Picking> {
+    let mut slot = lock(tab);
+    let ended = slot.take_if(|p| p.id == pick)?;
     // As the tab's watcher does: nothing follows the tab's close.
-    let open = tab.open.lock().unwrap_or_else(|e| e.into_inner());
-    if *open {
-        let kind = kind.unwrap_or(TabEventKind::PickCancelled);
+    if *tab.open.lock().unwrap_or_else(|e| e.into_inner()) {
         let _ = out.send(TabEvent { tab: id, kind });
     }
+    Some(ended)
 }
 
 /// The picked element as a ref of the page it was picked on; `None` when

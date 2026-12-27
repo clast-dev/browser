@@ -1532,13 +1532,17 @@ impl Session {
     }
 
     /// Takes the outline of an unfinished note off the page when the window
-    /// leaves the tab, and the badges with it: with none left to place, that
-    /// also works under a dialog.
+    /// leaves the tab. The badges can be another window's too, and stay, but
+    /// under a dialog only an empty set gets through.
     pub(super) async fn clear_outline(&mut self, tab: &Tab) {
         self.markers.jobs.shutdown().await;
-        if self.markers.outlined.contains(&tab.0) {
-            let notes = self.tabs.requests().notes();
-            let _ = notes.set_note_markers(tab, &[]).await;
+        if !self.markers.outlined.contains(&tab.0) {
+            return;
+        }
+        let ids = self.notes.marker_ids(tab);
+        let requests = self.tabs.requests();
+        if requests.notes().set_note_markers(tab, &ids).await.is_err() {
+            let _ = requests.notes().set_note_markers(tab, &[]).await;
         }
     }
 

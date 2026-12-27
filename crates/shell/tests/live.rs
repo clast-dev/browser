@@ -1280,6 +1280,17 @@ async fn a_disabled_button_is_picked_and_the_next_click_counts() {
     }
 }
 
+/// Whether a frame has the color of the picker and of its outline.
+fn has_outline(png: &[u8]) -> bool {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png));
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    pixels[..info.buffer_size()]
+        .chunks_exact(info.color_type.samples())
+        .any(|pixel| pixel.starts_with(&[0x1a, 0x73, 0xe8]))
+}
+
 /// #904: a dialog that a timer opens during a pick keeps neither the person in
 /// the pick nor the agent out of the tab.
 #[tokio::test]
@@ -1324,10 +1335,20 @@ async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
             let answer = agent.notes().answer_note_at(&note, request, "Done").await;
             answer.unwrap();
         }
-        let view = async || {
-            let watcher = endpoint.driver().await.unwrap();
-            let mut watch = Watch::open(watcher, &grant.workspace, &tab).await.unwrap();
-            watch.next().await.unwrap().unwrap().image
+        // The picker's outline as the person sees it.
+        let outlined = async |wanted: bool| {
+            let seen = timeout(Duration::from_secs(10), async {
+                loop {
+                    let watcher = endpoint.driver().await.unwrap();
+                    let watch = Watch::open(watcher, &grant.workspace, &tab);
+                    let frame = watch.await.unwrap().next().await.unwrap().unwrap();
+                    if has_outline(&frame.image) == wanted {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+            assert!(seen.await.is_ok(), "{end:?}: outlined is not {wanted}");
         };
 
         let (commands, received) = mpsc::unbounded_channel();
@@ -1362,10 +1383,8 @@ async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
             _ => act(NotesAction::Annotate(tab.clone())),
         };
         let input = |input| commands.send(NotesCommand::Input(input)).ok().unwrap();
-        // The note's badge is there before the pick.
         see(&|frame| frame.notes().items().len() == usize::from(end == End::Reply)).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let clean = view().await;
+        outlined(false).await;
 
         pick();
         let picking = |frame: &Frame| frame.notes().picker(&tab) == Some(&PickerState::Picking);
@@ -1386,6 +1405,11 @@ async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
             pick();
             see(&picking).await;
         }
+        if matches!(end, End::Cancel | End::Reply) {
+            let (x, y, pressed) = (50.0, 18.0, false);
+            input(DriveInput::Move { x, y, pressed });
+        }
+        outlined(true).await;
         let (x, y, pressed) = (50.0, 400.0, false);
         input(DriveInput::Move { x, y, pressed });
         timeout(Duration::from_secs(10), async {
@@ -1423,18 +1447,12 @@ async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
         .await
         .unwrap_or_else(|_| panic!("{end:?}: the agent answers the dialog"));
 
-        // Neither an outline nor a picker is left.
-        timeout(Duration::from_secs(10), async {
-            while view().await != clean {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{end:?}: the page looks as before the pick"));
+        // Neither a picker nor an outline is left.
         let (first, _) = button(&mut agent).await;
         agent.click(&tab, &first).await.unwrap();
         let page = agent.snapshot(&tab).await.unwrap().content.text;
         assert!(page.contains("Clicks: 1"), "{end:?}: {page}");
+        outlined(false).await;
     }
 }
 

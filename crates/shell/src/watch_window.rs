@@ -796,7 +796,7 @@ impl WatchWindow {
                                 view.pending = None;
                                 view.clear_strip_notice();
                             }
-                            view.update_control(control, window);
+                            view.control_changed(control, window, cx);
                             if settled {
                                 view.finish_pick(cx);
                             }
@@ -1285,6 +1285,14 @@ impl WatchWindow {
         if offset != scroll.offset().y {
             scroll.set_offset(point(px(0.), offset));
             cx.notify();
+        }
+    }
+
+    fn control_changed(&mut self, control: Control, window: &mut Window, cx: &mut App) {
+        self.update_control(control, window);
+        // A reply whose pick ended under a dialog waited for its place.
+        if !self.annotating() {
+            self.focus_reply(window, cx);
         }
     }
 

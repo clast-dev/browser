@@ -194,18 +194,6 @@ impl Picker {
         });
     }
 
-    pub(super) fn cancel(&self, view: &WKWebView, reply: oneshot::Sender<Result<()>>) {
-        let Some(active) = self.ivars().active.get() else {
-            let _ = reply.send(Ok(()));
-            return;
-        };
-        let picker = self.retain();
-        page::evaluate_script(view, &cancel_script(active.id), move |result| {
-            picker.cancel_id(active.id);
-            let _ = reply.send(result.map(|_| ()));
-        });
-    }
-
     /// Takes a button the person presses while a pick runs: neither the page
     /// nor a page in one of its frames hears of the press. With `again`, it
     /// belongs to the click before, which may have ended the pick.
@@ -247,12 +235,15 @@ impl Picker {
         self.end(view);
     }
 
-    /// Ends the pick now. The page takes its overlay away when it can.
-    pub(super) fn end(&self, view: &WKWebView) {
-        if let Some(active) = self.ivars().active.get() {
-            self.cancel_id(active.id);
-            self.clear_overlay(view, active.id);
-        }
+    /// Ends the pick now, if one runs. The page takes its overlay away when it
+    /// can.
+    pub(super) fn end(&self, view: &WKWebView) -> bool {
+        let Some(active) = self.ivars().active.get() else {
+            return false;
+        };
+        self.cancel_id(active.id);
+        self.clear_overlay(view, active.id);
+        true
     }
 
     pub(super) fn has_picked_ref(&self, reference: &str, revision: u64) -> bool {
@@ -269,6 +260,14 @@ impl Picker {
 
     pub(super) fn clear_markers(&self) {
         self.ivars().markers.clear();
+    }
+
+    /// Takes the badges away now, and has the page stop following their
+    /// elements when it can.
+    pub(super) fn remove_markers(&self, view: &WKWebView) {
+        let markers = &self.ivars().markers;
+        markers.clear();
+        markers.replace(view, &[], |_, _, _| {});
     }
 
     pub(super) fn set_markers(

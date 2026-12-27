@@ -516,18 +516,6 @@ pub(super) fn on_view(id: u64, tab: &TabId, work: impl FnOnce(&WKWebView) + Send
     });
 }
 
-/// Ends the tab's pick without its page.
-pub(super) fn end_pick(id: u64, tab: &TabId) {
-    let tab = tab.clone();
-    dispatch(move |mtm| {
-        if let Ok(context) = context(id, mtm)
-            && let Ok(tab) = context.tab(&tab, false)
-        {
-            tab.delegate.picker().end(&tab.view);
-        }
-    });
-}
-
 pub(super) fn observe_outline(
     id: u64,
     mtm: MainThreadMarker,
