@@ -1034,7 +1034,8 @@ async fn choose(
             }
             refuse(pending.as_ref().map(AppDecision::request));
         }
-        input.cancel(apps.moment(&source.tab).uploads > 0).await;
+        let uploaded = apps.moment(&source.tab).uploads != moment.uploads;
+        input.cancel(uploaded).await;
     };
     let interrupted = tokio::select! {
         biased;
@@ -1103,8 +1104,7 @@ impl<'a> Input<'a> {
     async fn cancel(&self, uploaded: bool) {
         // Files that came another way meanwhile, by an agent's upload, are
         // the page's answer: a cancel after them could make it drop them.
-        // They can have come before `clastFilesBefore` was taken, so an input
-        // with files in a page that had an upload gets none.
+        // They can have come before `clastFilesBefore` was taken.
         self.run(&format!(
             "function () {{ \
                 if (this.files !== this.clastFilesBefore) return; \

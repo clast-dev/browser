@@ -447,37 +447,56 @@ mod tests {
     }
 
     #[test]
-    fn only_a_watched_session_is_answered_again_after_the_service_hung_up() {
+    fn only_a_watched_session_is_answered_again_after_the_connection_broke() {
         for watches in [true, false] {
             with_session(async |mut session| {
-                let (watched, start) = FilesStart::new(session.id.clone());
-                let mut said = start.said;
-                let owner = session.endpoint.for_person().await.unwrap();
-                let app = AppHost::attach(owner, Some(&session.id)).await.unwrap();
-                let task = watched.0.clone();
-                let updates = session.updates.clone();
-                let answering = Answering {
-                    app,
-                    session: &start.session,
-                    task: &start.task,
-                    updates: &updates,
-                    open: Vec::new(),
-                    watched: true,
-                    left: false,
-                };
-                let hangs_up = async {
-                    let running = session.asks(SLOW).await;
-                    let _ = task.send(Said::Answer(running.id, save("/tmp/slow.txt")));
-                    if !watches {
-                        let _ = task.send(Said::Stop);
+                let service = session.endpoint.socket.clone();
+                let relay = service.with_extension("relay");
+                let listener = tokio::net::UnixListener::bind(&relay).unwrap();
+                let (cut, _) = tokio::sync::broadcast::channel::<()>(1);
+                let connections = cut.clone();
+                let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let count = accepted.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut from, _)) = listener.accept().await {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut to = tokio::net::UnixStream::connect(&service).await.unwrap();
+                        let mut cut = connections.subscribe();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = tokio::io::copy_bidirectional(&mut from, &mut to) => {}
+                                _ = cut.recv() => {}
+                            }
+                        });
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    let mut owner = session.endpoint.for_person().await.unwrap();
-                    owner.browser().end_session(&session.id).await.unwrap();
-                    assert_eq!(session.event().await, FileEvent::Saved(running.id, false));
-                };
-                let (done, ()) = tokio::join!(answering.run(&mut said), hangs_up);
-                assert_eq!(done, !watches);
+                });
+                let direct = std::mem::replace(&mut session.endpoint.socket, relay);
+                let (watched, runs) = session.watch().await;
+                session.endpoint.socket = direct;
+                let task = watched.0.clone();
+                let running = session.asks(SLOW).await;
+                let _ = task.send(Said::Answer(running.id, save("/tmp/slow.txt")));
+                let watched = watches.then_some(watched);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                let before = accepted.load(std::sync::atomic::Ordering::SeqCst);
+                cut.send(()).unwrap();
+                assert_eq!(session.event().await, FileEvent::Saved(running.id, false));
+                if watches {
+                    session.tab = session.agent.open_tab(None).await.unwrap();
+                    let tab = session.tab.clone();
+                    let started = std::time::Instant::now();
+                    while session.load(&tab, PICKER).await == Some(FileOutcome::NoApp) {
+                        assert!(started.elapsed() < WAIT, "it did not attach again");
+                    }
+                    assert!(matches!(session.event().await, FileEvent::Asked(_)));
+                } else {
+                    let over = tokio::time::timeout(WAIT, runs).await;
+                    over.expect("it attached again").unwrap();
+                    let after = accepted.load(std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(after, before, "it attached again");
+                }
+                drop(watched);
             });
         }
     }

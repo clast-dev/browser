@@ -368,7 +368,11 @@ impl Shell {
                 let waits = shell.update(cx, |shell, cx| {
                     let items = &shell.personal.files.0;
                     let item = items.iter().find(|item| item.request.id == id)?;
-                    if !shell.tells_here(item) {
+                    // Another download's word covers it, not only a question.
+                    let shown = shell.shown_file().map(|(shown, _)| shown);
+                    let covered =
+                        shown.is_some_and(|shown| !shown.open() && shown.request.id != id);
+                    if covered || !shell.tells_here(item) {
                         return Some(());
                     }
                     shell.personal.files.remove(id);
@@ -910,6 +914,50 @@ mod tests {
             assert_eq!(says(shell), "“b.pdf” could not be saved.");
         });
         done.unwrap();
+    }
+
+    #[gpui::test]
+    fn a_saved_file_is_told_after_the_download_that_covered_it(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let (task, _said) = mpsc::unbounded_channel();
+        let step = |cx: &mut gpui::TestAppContext, event: Option<FileEvent>, save: Option<u64>| {
+            let line = window.update(cx, |shell, window, cx| {
+                if let Some(event) = event {
+                    let answers = Answers::Session(task.clone());
+                    shell.page_file(Kind::Agent("w1".into()), event, answers, window, cx);
+                }
+                if let Some(id) = save {
+                    shell.save_file(id, format!("/tmp/elsewhere/{id}").into(), false, cx);
+                }
+                shell.file_line().unwrap_or_default()
+            });
+            line.unwrap()
+        };
+        let watched = window.update(cx, |shell, _, cx| {
+            shell.connected = true;
+            shell.watch_tab("w1".into(), Tab("t1".into()), "Watching".into(), cx);
+        });
+        watched.unwrap();
+        step(cx, Some(download(1, "t2", "b.pdf")), Some(1));
+        step(cx, Some(download(2, "t1", "a.pdf")), None);
+        let asks = step(cx, Some(FileEvent::Saved(1, true)), None);
+        assert_eq!(asks, "Save “a.pdf” from shop.example?");
+        assert_eq!(step(cx, None, Some(2)), "Downloading “a.pdf”…");
+        cx.executor().advance_clock(SAVED_FOR * 3);
+        cx.run_until_parked();
+        let failed = step(cx, Some(FileEvent::Saved(2, false)), None);
+        assert_eq!(failed, "“a.pdf” could not be saved.");
+        let dismissed = window.update(cx, |shell, _, _| shell.personal.files.remove(2));
+        dismissed.unwrap();
+        assert_eq!(step(cx, None, None), "“1” was saved.", "it was never shown");
+        cx.executor().advance_clock(SAVED_FOR);
+        cx.run_until_parked();
+        assert_eq!(step(cx, None, None), "");
     }
 
     #[gpui::test]
