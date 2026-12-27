@@ -100,7 +100,14 @@ const REVEAL: &str = "
             EventTarget.prototype.dispatchEvent.call(n, event);
             return at;
         };
-        for (let part = above(node); part; part = above(part)) {
+        // WebKit names no slot of a closed shadow root, but its timelines, from
+        // Safari 26 on, name the part that scrolls a node wherever that is.
+        const partAbove = (n) => {
+            const part = inline && 'ViewTimeline' in window
+                ? new ViewTimeline({ subject: n }).source : null;
+            return part === document.documentElement ? null : part ?? above(n);
+        };
+        for (let part = partAbove(node); part; part = partAbove(part)) {
             if (part === document.scrollingElement || !(part instanceof HTMLElement)) continue;
             const [width, height] = [read(part, 'clientWidth'), read(part, 'clientHeight')];
             if (read(part, 'scrollWidth') <= width && read(part, 'scrollHeight') <= height) continue;
@@ -149,17 +156,18 @@ pub const PUT_BACK: &str =
 for (const { n, style, bare, set, text, during } of globalThis.__clastRevealed?.styled ?? []) {
     const edited = Element.prototype.getAttribute.call(n, 'style') !== during;
     // What the page set meanwhile stays.
-    const again = [];
-    const theirs = set.filter(({ name, value }) => style.getPropertyValue(name) !== value
-        || style.getPropertyPriority(name) !== 'important');
-    for (const { name, was } of set) {
-        if (theirs.some((other) => other.name === name)) continue;
-        style.removeProperty(name);
-        // `overflow` would also set the axis the page has changed.
-        const whole = theirs.every((other) => other.was[0] !== was[0]);
-        if (was[1] && whole) again.push(was);
+    const now = set.map(({ name, value, was }) => {
+        const is = [name, style.getPropertyValue(name), style.getPropertyPriority(name)];
+        return { name, was, is, ours: is[1] === value && is[2] === 'important' };
+    });
+    const [ours, theirs] = [now.filter((one) => one.ours), now.filter((one) => !one.ours)];
+    for (const { name } of ours) style.removeProperty(name);
+    for (const { was } of ours) if (was[1]) style.setProperty(...was);
+    // Then: putting `overflow` back also sets an axis that the page has changed.
+    for (const { name, is } of theirs) {
+        if (is[1]) style.setProperty(...is);
+        else style.removeProperty(name);
     }
-    for (const was of again) style.setProperty(...was);
     // Last: a page's policy can refuse a style given as text.
     if (text !== null && !edited) Element.prototype.setAttribute.call(n, 'style', text);
     // Chromium removes only an attribute it has written, which reading it does.

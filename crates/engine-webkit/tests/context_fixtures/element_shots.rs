@@ -121,6 +121,7 @@ impl Page<'_> {
             "path",
             "tight",
             "zoomed",
+            "slotted",
         ] {
             // Twice: a section is skipped only once WebKit has drawn the page.
             for css in [true, false] {
@@ -136,13 +137,6 @@ impl Page<'_> {
         let (.., pixels) = decode(&self.shoot("turned", true).unwrap().png);
         let green = pixels.iter().filter(|p| p[1] > 150 && p[0] < 100).count();
         assert!((330..=420).contains(&green), "{green} of 400 pixels");
-        assert_eq!(self.scrolled(), AT);
-
-        // Only the part in the closed shadow root stays moved (#1002).
-        assert_whole(&self.shoot("slotted", true).unwrap().png, "slotted");
-        let at = self.scrolled();
-        assert!(at.starts_with("[100,4304,0,0,7,11,") && at != AT, "{at}");
-        self.eval("panel.scrollTo(3, 5); ''");
         assert_eq!(self.scrolled(), AT);
         println!("an_elements_screenshot_leaves_the_page_where_it_was_scrolled passed");
     }
@@ -229,19 +223,23 @@ impl Page<'_> {
         assert_eq!(self.eval("hidden.style.contentVisibility"), "hidden");
         // The same value without `!important`, and one axis of `overflow`.
         self.eval(
-            "const mixed = document.querySelector('.mixed'); \
+            "document.head.insertAdjacentHTML('beforeend', \
+               '<style>.unfiltered{overflow-y:scroll}</style>'); \
+             const edited = document.querySelector('.unfiltered'); \
              const edit = new MutationObserver(() => { edit.disconnect(); \
-               mixed.style.setProperty('content-visibility', 'visible'); \
-               mixed.style.setProperty('overflow-x', 'hidden') }); \
-             edit.observe(mixed, {attributes: true}); ''",
+               edited.style.setProperty('content-visibility', 'visible'); \
+               edited.style.setProperty('overflow-x', 'hidden') }); \
+             edit.observe(edited, {attributes: true}); ''",
         );
-        let _ = self.shoot("mixed", true);
+        let _ = self.shoot("unfiltered", true);
         assert_eq!(
             self.eval(
-                "String(['content-visibility', 'overflow-x'].map((name) => \
-                 mixed.style.getPropertyValue(name) + mixed.style.getPropertyPriority(name)))"
+                "String([...['content-visibility', 'overflow-x'].map((name) => \
+                 edited.style.getPropertyValue(name) + edited.style.getPropertyPriority(name)), \
+                 getComputedStyle(edited).overflowY])"
             ),
-            "visible,hidden"
+            "visible,hidden,auto",
+            "the other axis is the page's `var(--shown)` again"
         );
 
         // An earlier capture's changes go first, and when the page is left.
