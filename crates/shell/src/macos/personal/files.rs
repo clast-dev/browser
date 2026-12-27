@@ -213,6 +213,13 @@ impl Shell {
             FileEvent::Asked(request) => {
                 let id = request.id;
                 let panel = self.wants_panel(own, &request);
+                // The page stays, and so does its address.
+                if let AppWant::Download { url, .. } = &request.want
+                    && own
+                    && self.address.read(cx).value().as_ref() == url
+                {
+                    self.restore_address(window, cx);
+                }
                 let state = State::Asking;
                 self.personal.files.0.push(Item {
                     own,
@@ -779,6 +786,25 @@ mod tests {
             shell.answer_file(1, Choice::No, window, cx);
             shell.save_file(2, "/tmp/elsewhere/b.pdf".into(), false, cx);
             event!(download(3, &own.0, "c.pdf"));
+
+            // A typed address that is a download is no failed load.
+            let mut row = shell.own_page().unwrap().clone();
+            row.navigation_error = Some(format!("navigation failed: {DOWNLOAD_STARTED}"));
+            assert_eq!(load_error(&row), None);
+            row.navigation_error = Some("navigation failed: no route".into());
+            assert!(load_error(&row).is_some());
+            let typed =
+                |shell: &mut Shell, text: &str, window: &mut Window, cx: &mut Context<Shell>| {
+                    let address = shell.address.clone();
+                    address.update(cx, |field, cx| field.set_value(text.to_owned(), window, cx));
+                };
+            typed(shell, "https://shop.example/file", window, cx);
+            event!(download(4, &own.0, "d.pdf"));
+            assert_eq!(shell.address.read(cx).value().as_ref(), "");
+            typed(shell, "words the person still writes", window, cx);
+            event!(download(5, &own.0, "e.pdf"));
+            let kept = shell.address.read(cx).value();
+            assert_eq!(kept.as_ref(), "words the person still writes");
 
             // The next workspace has other tabs under these ids.
             shell.own_pages_gone();

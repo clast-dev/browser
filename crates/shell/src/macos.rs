@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use clast_browser_sdk::{
     Client, Endpoint, Error, ErrorCode, Event, Role, SigninEntry, SigninScope, Tab,
 };
-use clast_browser_view::personal::{FileAnswers, FileEvent};
+use clast_browser_view::personal::{DOWNLOAD_STARTED, FileAnswers, FileEvent};
 use clast_browser_view::{
     AgentCursorState, AppKitHost, Error as ViewError, LoginForm, SavedLogins, SignIn, StoreId,
     ViewEvent,
@@ -213,6 +213,13 @@ enum Update {
     ShareReady(share::Sharing),
     /// A Copy for Agent reply, from the worker of connection `.0`.
     Share(u64, share::ShareReply),
+}
+
+/// Why the page of `tab` did not load. An address that is a download did not
+/// fail: the window asks where to save it.
+fn load_error(tab: &TabRow) -> Option<&String> {
+    let error = tab.navigation_error.as_ref();
+    error.filter(|why| !why.ends_with(DOWNLOAD_STARTED))
 }
 
 /// A stats read in flight; dropping it cancels the read, so no figure from
@@ -1291,7 +1298,7 @@ impl Shell {
         let page = page.filter(|tab| tab.url != "about:blank")?;
         Some(match page {
             tab if tab.loading => "Loading",
-            tab if tab.navigation_error.is_some() => "Failed",
+            tab if load_error(tab).is_some() => "Failed",
             _ => "Loaded",
         })
     }
@@ -2654,7 +2661,7 @@ impl Render for Shell {
         let error = self
             .error
             .clone()
-            .or_else(|| active.and_then(|tab| tab.navigation_error.clone()));
+            .or_else(|| active.and_then(load_error).cloned());
         let theme = cx.theme().clone();
         let shell = cx.entity().downgrade();
         let page_keys = self.watching.is_some().then(|| self.page_keys.clone());
