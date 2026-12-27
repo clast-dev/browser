@@ -118,7 +118,7 @@ impl Drop for AppDecision {
 pub struct Moment {
     /// A person had the tab.
     pub by_person: bool,
-    /// How many of an agent's uploads the tab has had.
+    /// How many of an agent's uploads the tab's page has had.
     pub uploads: u64,
 }
 

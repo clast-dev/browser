@@ -34,7 +34,7 @@ struct State {
     pending: HashMap<u64, Pending>,
     /// Downloads with a yes whose end no app has heard of.
     saving: HashSet<u64>,
-    /// How often an agent put files in an input, by tab.
+    /// How often an agent put files in an input of the page, by tab.
     uploads: HashMap<String, u64>,
     notices: VecDeque<(String, FileActivity, FileOutcome)>,
 }
@@ -389,6 +389,10 @@ impl AppRequests for Sink {
         let mut state = lock(&self.events.apps.state);
         if self.current(&state) {
             let tab = tab.map(|tab| client_tab(tab.0.clone(), self.epoch));
+            if let Some(tab) = &tab {
+                // Its next page has inputs of its own.
+                state.uploads.remove(tab);
+            }
             state.cancel(tab.as_deref());
         }
     }

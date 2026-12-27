@@ -49,7 +49,8 @@ impl Answers {
     }
 }
 
-/// Downloads and file pickers, oldest first.
+/// Downloads and file pickers: questions oldest first, and among the others
+/// the one last that changed last.
 #[derive(Default)]
 pub(super) struct Files(Vec<Item>);
 
@@ -144,6 +145,14 @@ impl Files {
 
     fn remove(&mut self, id: u64) {
         self.0.retain(|item| item.request.id != id);
+    }
+
+    /// The line tells of `id` before the others that need no answer.
+    fn newest(&mut self, id: u64) {
+        if let Some(at) = self.0.iter().position(|item| item.request.id == id) {
+            let item = self.0.remove(at);
+            self.0.push(item);
+        }
     }
 
     /// Where downloads go, or went after another began to look for a name.
@@ -264,7 +273,10 @@ impl Shell {
             }
             FileEvent::Ended(id) => match self.personal.files.item(id) {
                 // It ended just as the person said yes.
-                Some(item) if matches!(item.state, State::Saving(_)) => item.state = State::Failed,
+                Some(item) if matches!(item.state, State::Saving(_)) => {
+                    item.state = State::Failed;
+                    self.personal.files.newest(id);
+                }
                 _ => self.personal.files.remove(id),
             },
             FileEvent::Saved(id, saved) => {
@@ -282,6 +294,7 @@ impl Shell {
                     let same = std::mem::discriminant(&item.state) == end;
                     !same || item.request.id == id || item.kind != kind || item.request.tab != tab
                 });
+                self.personal.files.newest(id);
                 if saved {
                     self.drop_saved_later(id, cx);
                 }
@@ -331,10 +344,8 @@ impl Shell {
         if let Some(first) = (open.iter().find(|item| own(item))).or(open.first()) {
             return Some((first, open.len()));
         }
-        let done = |item: &&Item| !matches!(item.state, State::Saving(_));
         let over = |item: &&Item| here(item) && !item.open();
-        let last = items.iter().rev().filter(over).find(done);
-        Some((last.or_else(|| items.iter().rev().find(over))?, 0))
+        Some((items.iter().rev().find(over)?, 0))
     }
 
     /// Whether the line above the page on show is the place for `item`.
@@ -446,15 +457,7 @@ impl Shell {
         // If it ended just now, its event is on the way.
         item.answers.answer(id, save);
         item.state = State::Saving(Some(path));
-        // The word of an earlier one would stand in place of this one's.
-        let over = |item: &&Item| matches!(item.state, State::Saved(_) | State::Failed);
-        let told = self.personal.files.0.iter().filter(over);
-        let told: Vec<_> = (told.filter(|item| self.tells_here(item)))
-            .map(|item| item.request.id)
-            .collect();
-        for id in told {
-            self.personal.files.remove(id);
-        }
+        self.personal.files.newest(id);
         cx.notify();
     }
 
@@ -752,7 +755,12 @@ mod tests {
             event!(download(7, "t1", "g.pdf"));
             shell.save_file(7, "/tmp/elsewhere/g.pdf".into(), false, cx);
             assert_eq!(says(shell), "Downloading “g.pdf”…");
+            event!(FileEvent::Saved(7, true));
+            assert_eq!(says(shell), "“g.pdf” was saved.");
+            // Its time over, what else happened is told.
             shell.personal.files.remove(7);
+            assert_eq!(says(shell), "“f.pdf” could not be saved.");
+            shell.personal.files.remove(6);
             assert_eq!(shell.file_line(), None);
             // A question comes before what is done.
             event!(download(4, "t1", "d.pdf"));

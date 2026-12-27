@@ -124,7 +124,7 @@ struct Answering<'a> {
 }
 
 impl Answering<'_> {
-    /// False if the service hung up.
+    /// False if the service hung up while the person watches.
     async fn run(mut self, said: &mut mpsc::UnboundedReceiver<Said>) -> bool {
         while self.watched || !self.open.is_empty() {
             tokio::select! {
@@ -137,7 +137,7 @@ impl Answering<'_> {
                         for asked in std::mem::take(&mut self.open) {
                             self.over(asked).await;
                         }
-                        return false;
+                        return !self.watched;
                     }
                 },
             }
@@ -357,7 +357,8 @@ mod tests {
 
     fn with_session(test: impl AsyncFnOnce(Session)) {
         let dir = tempfile::tempdir().unwrap();
-        let (runtime, _service, endpoint) = super::super::super::start_test_service(dir.path());
+        let (runtime, service, endpoint) = super::super::super::start_test_service(dir.path());
+        service.set_end_grace(Duration::ZERO);
         runtime.block_on(async {
             let mut owner = endpoint.for_person().await.unwrap();
             let workspace = owner.create_workspace().await.unwrap();
@@ -443,6 +444,42 @@ mod tests {
             assert_eq!(session.event().await, FileEvent::Saved(running.id, true));
             runs.await.unwrap();
         });
+    }
+
+    #[test]
+    fn only_a_watched_session_is_answered_again_after_the_service_hung_up() {
+        for watches in [true, false] {
+            with_session(async |mut session| {
+                let (watched, start) = FilesStart::new(session.id.clone());
+                let mut said = start.said;
+                let owner = session.endpoint.for_person().await.unwrap();
+                let app = AppHost::attach(owner, Some(&session.id)).await.unwrap();
+                let task = watched.0.clone();
+                let updates = session.updates.clone();
+                let answering = Answering {
+                    app,
+                    session: &start.session,
+                    task: &start.task,
+                    updates: &updates,
+                    open: Vec::new(),
+                    watched: true,
+                    left: false,
+                };
+                let hangs_up = async {
+                    let running = session.asks(SLOW).await;
+                    let _ = task.send(Said::Answer(running.id, save("/tmp/slow.txt")));
+                    if !watches {
+                        let _ = task.send(Said::Stop);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let mut owner = session.endpoint.for_person().await.unwrap();
+                    owner.browser().end_session(&session.id).await.unwrap();
+                    assert_eq!(session.event().await, FileEvent::Saved(running.id, false));
+                };
+                let (done, ()) = tokio::join!(answering.run(&mut said), hangs_up);
+                assert_eq!(done, !watches);
+            });
+        }
     }
 
     #[test]
