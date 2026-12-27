@@ -457,7 +457,7 @@ impl NotesFrame {
     }
 
     /// Adds a pick of the element at `bounds` on `tab`.
-    #[cfg(all(test, any(target_os = "linux", windows)))]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
     pub(crate) fn pick_for_test(&mut self, tab: &Tab, bounds: clast_browser_sdk::Bounds) {
         let annotation = self.annotations.entry(tab.0.clone()).or_default();
         annotation.picks += 1;
@@ -1026,8 +1026,8 @@ impl Session {
         let requests = self.tabs.requests();
         if repick.picking {
             if let Err(error) = requests.pick_cancel(&repick.tab).await {
-                // It still runs, as under a dialog: the person can cancel it
-                // again, and what they pick has a place to go.
+                // It still runs: the person can cancel it again, and what they
+                // pick has a place to go.
                 self.notes.repick = Some(repick);
                 return Err(error);
             }
@@ -1534,6 +1534,23 @@ impl Session {
     pub(super) fn schedule_markers(&mut self) {
         self.markers.changed();
         self.start_markers();
+    }
+
+    /// Takes the outline of an unfinished note off the page when the window
+    /// leaves the tab. The badges can be another window's too, and stay, but
+    /// under a dialog only an empty set gets through.
+    pub(super) async fn clear_outline(&mut self, tab: &Tab) {
+        self.markers.jobs.shutdown().await;
+        if !self.markers.outlined.contains(&tab.0) {
+            return;
+        }
+        let ids = self.notes.marker_ids(tab);
+        let requests = self.tabs.requests();
+        if let Err(error) = requests.notes().set_note_markers(tab, &ids).await
+            && error.code() == Some(ErrorCode::DialogOpen)
+        {
+            let _ = requests.notes().set_note_markers(tab, &[]).await;
+        }
     }
 
     pub(super) fn start_markers(&mut self) {

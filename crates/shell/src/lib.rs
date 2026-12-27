@@ -385,10 +385,12 @@ impl Session {
             }
             Event::TabOpened { .. } => self.schedule_markers(),
             // Markers follow the active page's document, and an element
-            // they point at leaving it. A pick outlines its element.
+            // they point at leaving it. A pick outlines its element. Under a
+            // dialog a window that leaves takes all of them away.
             Event::NavigationCommitted { tab, .. }
             | Event::UrlChanged { tab, .. }
             | Event::NoteAnchorLost { tab }
+            | Event::DialogClosed { tab }
             | Event::Picked { tab, .. }
             | Event::PickCancelled { tab }
             | Event::LoadState {
