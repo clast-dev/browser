@@ -5,7 +5,6 @@ mod accessibility;
 mod cdp;
 mod certificates;
 mod download;
-mod download_target;
 mod element_box;
 mod events;
 mod evidence;
@@ -805,7 +804,7 @@ mod shared {
         #[cfg(test)]
         pub(crate) closes_fail: AtomicBool,
         pub(crate) profile: PathBuf,
-        pub(super) saves: Arc<download_target::Saves>,
+        pub(super) saves: Arc<clast_browser_os::downloads::Saves>,
         pub(super) files: std::sync::OnceLock<file_activity::Files>,
     }
 

@@ -53,7 +53,7 @@ const CHUNK: &str = "(ref, upload, count, file, data) => {
     return JSON.stringify({ status: 'ok' });
 }";
 
-const COMMIT: &str = "(ref, upload, files) => {
+const COMMIT: &str = "(ref, upload, files, asked) => {
     const staged = globalThis.__clastUpload;
     delete globalThis.__clastUpload;
     const node = globalThis.__clastPage?.nodes.get(ref);
@@ -67,6 +67,20 @@ const COMMIT: &str = "(ref, upload, files) => {
         transfer.items.add(file);
     });
     node.files = transfer.files;
+    // The app closes the panel that a click opened. The files are the page's
+    // answer: a cancel after them could make it drop them.
+    if (asked) {
+        // Ahead of the page's own; the event does not leave a shadow root.
+        const tree = node.getRootNode();
+        const root = tree === document ? window : tree;
+        const quiet = (e) => {
+            if (e.target !== node) return;
+            e.stopImmediatePropagation();
+            root.removeEventListener('cancel', quiet, true);
+        };
+        root.addEventListener('cancel', quiet, true);
+        setTimeout(() => root.removeEventListener('cancel', quiet, true), 2000);
+    }
     node.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     node.dispatchEvent(new Event('change', { bubbles: true }));
     return JSON.stringify({ status: 'ok' });
@@ -130,7 +144,8 @@ pub(crate) fn commit(
     let files = serde_json::to_string(files).expect("file names serialize");
     // Not an async call: a `change` handler that navigates would end one
     // before it answers, and the commit that ran would count as failed.
-    let script = format!("({function})({number}, {upload}, {files})");
+    let asked = crate::navigation::asks_for_files(view);
+    let script = format!("({function})({number}, {upload}, {files}, {asked})");
     evaluate_script(view, &script, move |r| {
         finish(r.and_then(|json| input_result(&json, reference, issued)));
     });

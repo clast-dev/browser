@@ -9,6 +9,7 @@ mod console;
 mod cookies;
 mod dialog;
 mod drag;
+mod files;
 mod full_page;
 pub mod inspector;
 mod kept;
@@ -30,11 +31,11 @@ mod upload;
 use base64::Engine as _;
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    AnchorMatch, Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context, Described, Dialog,
-    Engine, EngineError, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
-    LoginField, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot, Recorded,
-    RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, StartCheck, TabEvent, TabId,
-    TabInfo, Traffic, TrafficPoint, UploadFile, Viewport,
+    AnchorMatch, AppRequests, Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context,
+    Described, Dialog, Engine, EngineError, HeldKey, InspectOptions, InspectTarget, Inspected,
+    Located, LoginBinding, LoginField, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot,
+    Recorded, RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, StartCheck,
+    TabEvent, TabId, TabInfo, Traffic, TrafficPoint, UploadFile, Viewport,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -761,6 +762,12 @@ impl Drop for WebKitContext {
 }
 
 impl Context for WebKitContext {
+    /// Call it inside the Tokio runtime. A tab that a page opened only to
+    /// download then closes, with [`TabEventKind::Closed`].
+    fn set_app_requests(&self, apps: Arc<dyn AppRequests>) {
+        lifecycle::set_apps(self.id, files::Apps::new(apps));
+    }
+
     async fn open_tab(&self, url: Option<&str>) -> Result<TabId> {
         lifecycle::open_tab(self.id, url.unwrap_or("about:blank")).await
     }
