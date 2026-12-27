@@ -2448,6 +2448,53 @@ async fn a_reload_after_unloading_is_reported_before_the_result() {
     assert!(!again.contains("notice:"), "{again}");
 }
 
+// #984: the notice often came with the state lookup after the click.
+#[tokio::test]
+async fn a_refused_download_is_reported_once_for_every_click() {
+    let (browser, base) = (browser().await, fixtures().await);
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let socket = browser.state.path().join("browser.sock");
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let options = WorkspaceOptions::new(WorkspaceEngine::Chromium).private_test();
+    let grant = owner.create_workspace_on(options).await.unwrap();
+    let watcher = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut events = watcher.subscribe().await.unwrap();
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_SOCKET", &socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    mcp.ok("open", json!({ "url": format!("{base}/counter.html") }))
+        .await;
+    let link = "document.body.innerHTML = '<a href=\"data:,report\" download=\"r.txt\">Report</a>'";
+    mcp.ok("run_page_script", json!({ "tab": "t1", "source": link }))
+        .await;
+    let page = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
+    let link = ref_of(&page, "Report");
+
+    for click in 1..=20 {
+        // Chromium ignores a page's downloads past ten in a second.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let clicked = mcp.ok("click", json!({ "tab": "t1", "ref": link })).await;
+        tokio::time::timeout(REPLY_TIMEOUT, async {
+            while !matches!(
+                events
+                    .next()
+                    .await
+                    .unwrap()
+                    .expect("the event stream ended"),
+                Event::FileActivity { .. }
+            ) {}
+        })
+        .await
+        .unwrap_or_else(|_| panic!("click {click}: the download was not refused"));
+        let next = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
+        let heard = [&clicked, &next].map(|reply| reply.matches("download was refused").count());
+        assert_eq!(heard[0] + heard[1], 1, "click {click}: {clicked}\n{next}");
+    }
+}
+
 // #615: the evidence tools. Their behavior is tested through the SDK in
 // `service/tests/acceptance.rs`; these check what the adapter makes of it.
 
