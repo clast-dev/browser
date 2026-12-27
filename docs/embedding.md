@@ -172,7 +172,7 @@ URL. If the last app disconnects or its grant is revoked, the workspace sees
 outstanding requests as refused.
 
 The app must be attached to receive prompts. Check the workspace's
-capabilities before offering to handle them: Chromium has them, and so do the
-WebKit workspaces of agents. An app that hosts such a workspace with its own
+capabilities before offering to handle them: Chromium and Firefox have them, and
+so do the WebKit workspaces of agents. An app that hosts such a workspace with its own
 views passes on what its pages ask. `AppKitHost::connect_for_agents` does it. See
 [Downloads and file pickers](reference.md#downloads-and-file-pickers).

@@ -1,0 +1,804 @@
+//! Downloads and file pickers, which the context's app answers
+//! ([`AppRequests`]). Firefox writes a download into the profile while the
+//! question is open, and a yes moves the whole file to its place. BiDi has no
+//! command that ends a download, so an add-on does ([`Downloads::stop`]).
+//! Firefox dismisses every file picker at once and tells the page of a cancel,
+//! which [`HUSH`] keeps from it until the app answered.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use clast_browser_engine::passwords;
+use clast_browser_engine::{
+    AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, Moment,
+    Result, TabId, from_page_json,
+};
+use clast_browser_os::downloads::{self, Saves, Staging};
+use futures_util::future::join_all;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+
+use crate::bidi::Bidi;
+use crate::{CALL, Opened, SANDBOX, Tabs, adopt, dom_function, lock, run_script};
+
+/// How long the documents of a tab get to say what their password fields hold.
+const TELLS_WITHIN: Duration = Duration::from_millis(500);
+/// How long Firefox gets to end a download.
+const STOPS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Run in the page's own world as a document starts, where alone it reaches an
+/// input that is in no document: its events pass no window.
+const HUSH: &str = "() => {
+    const { apply } = Reflect;
+    const { addEventListener: listen } = EventTarget.prototype;
+    const { stopImmediatePropagation: stop, composedPath: path } = Event.prototype;
+    const { get: type } = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type');
+    const hush = (event) => {
+        if (event.isTrusted) apply(stop, event, []);
+    };
+    const quiet = (node) => {
+        try {
+            if (apply(type, node, []) === 'file') apply(listen, node, ['cancel', hush, true]);
+        } catch {}
+    };
+    apply(listen, window, ['click', (event) => quiet(apply(path, event, [])[0]), true]);
+    for (const [of, name] of [[HTMLElement, 'click'], [HTMLInputElement, 'showPicker']]) {
+        const own = Object.getOwnPropertyDescriptor(of.prototype, name);
+        own.value = new Proxy(own.value, {
+            apply(method, node, given) {
+                quiet(node);
+                return apply(method, node, given);
+            },
+        });
+        Object.defineProperty(of.prototype, name, own);
+    }
+}";
+
+const CANCEL: &str = "(input) => { input.dispatchEvent(new Event('cancel', { bubbles: true })); }";
+/// Only this sandbox sees the property.
+const BEFORE_CHOICE: &str = "(input) => { input.clastFileBefore = input.files[0]; }";
+/// Firefox answers a choice of the files an input has already with a cancel.
+const AFTER_CHOICE: &str = "(input) => {
+    if (input.files[0] !== input.clastFileBefore) return;
+    input.dispatchEvent(new Event('cancel', { bubbles: true }));
+}";
+
+/// What Firefox reports of files, in its order.
+#[derive(Clone)]
+pub(crate) enum FileEvent {
+    Begins {
+        id: String,
+        /// Its name in the staging directory.
+        name: String,
+        url: String,
+        asker: Asker,
+    },
+    Ends {
+        id: String,
+        complete: bool,
+    },
+    Picker {
+        input: String,
+        multiple: bool,
+        folders: bool,
+        asker: Asker,
+    },
+    /// The document of a browsing context went.
+    Left {
+        context: String,
+    },
+}
+
+/// The document that asks.
+#[derive(Clone)]
+pub(crate) struct Asker {
+    context: String,
+    url: String,
+    /// The tab's top-level context, and its document.
+    top: String,
+    revision: u64,
+}
+
+impl FileEvent {
+    /// What `method` says, with the tabs as they were before it.
+    pub(crate) fn of(tabs: &Tabs, method: &str, p: &Value) -> Option<Self> {
+        let context = p["context"].as_str()?;
+        let asker = || {
+            let top = tabs.top(context)?;
+            let page = tabs.0.get(&top)?;
+            let frame = tabs.1.get(context).map(|frame| &frame.url);
+            Some(Asker {
+                context: context.to_owned(),
+                url: frame.unwrap_or(&page.url).clone(),
+                revision: page.revision,
+                top,
+            })
+        };
+        let id = || Some(p["download"].as_str()?.to_owned());
+        Some(match method {
+            "browsingContext.downloadWillBegin" => Self::Begins {
+                id: id()?,
+                name: p["suggestedFilename"].as_str()?.to_owned(),
+                url: p["url"].as_str().unwrap_or_default().to_owned(),
+                asker: asker()?,
+            },
+            "browsingContext.downloadEnd" => Self::Ends {
+                id: id()?,
+                complete: p["status"] == "complete",
+            },
+            "input.fileDialogOpened" => Self::Picker {
+                input: p["element"]["sharedId"].as_str()?.to_owned(),
+                multiple: p["multiple"] == true,
+                folders: p["element"]["value"]["attributes"]["webkitdirectory"].is_string(),
+                asker: asker()?,
+            },
+            "browsingContext.navigationCommitted" | "browsingContext.contextDestroyed" => {
+                Self::Left {
+                    context: context.to_owned(),
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// The downloads of one Firefox: each in the staging directory until it is
+/// whole, also one that nobody was asked about.
+pub(crate) struct Downloads {
+    pub(crate) saves: Saves,
+    staging: Staging,
+    addon: PathBuf,
+    /// The downloads to end next.
+    unwanted: Mutex<Vec<Running>>,
+    /// Held while the add-on is installed.
+    stopping: tokio::sync::Mutex<()>,
+}
+
+impl Downloads {
+    pub(crate) fn new(profile: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            saves: Saves::default(),
+            staging: Staging::new(profile)?,
+            addon: profile.join("clast-stop-downloads"),
+            unwanted: Mutex::default(),
+            stopping: tokio::sync::Mutex::default(),
+        })
+    }
+
+    /// Where Firefox puts downloads, whether or not somebody decides on them.
+    pub(crate) fn preferences(&self) -> String {
+        let folder = json!(self.staging.path().to_string_lossy());
+        format!(
+            "user_pref(\"browser.download.folderList\", 2);\n\
+             user_pref(\"browser.download.dir\", {folder});\n"
+        )
+    }
+
+    /// Ends a download and removes its files. The add-on does its work as it is
+    /// installed, and goes again. It knows a download by its file, so the file of
+    /// one that completes meanwhile keeps its name until then.
+    async fn stop(self: &Arc<Self>, bidi: &Arc<Bidi>, download: Running) {
+        let name = download.name.clone();
+        lock(&self.unwanted).push(download);
+        let (this, bidi) = (self.clone(), bidi.clone());
+        // In a task, which removes the add-on also when this call is dropped.
+        let stopping = tokio::spawn(async move {
+            let _turn = this.stopping.lock().await;
+            let mut downloads = std::mem::take(&mut *lock(&this.unwanted));
+            downloads.retain(Running::runs);
+            // The turn before took this one too, or it is over.
+            if downloads.is_empty() || this.write_addon(&downloads).is_err() {
+                return;
+            }
+            let addon = json!({ "extensionData": { "type": "path", "path": this.addon } });
+            let Ok(installed) = bidi.call("webExtension.install", addon, CALL).await else {
+                return;
+            };
+            let until = Instant::now() + STOPS_WITHIN;
+            let goes_on =
+                |download: &Running| download.runs() && this.path(&download.name).exists();
+            while downloads.iter().any(goes_on) && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let installed = json!({ "extension": installed["extension"] });
+            let _ = bidi.call("webExtension.uninstall", installed, CALL).await;
+        });
+        let _ = stopping.await;
+        self.staging.discard(&name);
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.staging.path().join(name)
+    }
+
+    fn write_addon(&self, downloads: &[Running]) -> std::io::Result<()> {
+        let paths: Vec<_> = downloads.iter().map(|d| self.path(&d.name)).collect();
+        let manifest = json!({
+            "manifest_version": 2,
+            "name": "Stop downloads",
+            "version": "1.0",
+            "browser_specific_settings": { "gecko": { "id": "stop-downloads@clast.invalid" } },
+            "permissions": ["downloads"],
+            "background": { "scripts": ["stop.js"] },
+        });
+        let stop = format!(
+            "browser.downloads.search({{ state: 'in_progress' }}).then((all) => {{
+                const unwanted = {};
+                for (const {{ id, filename }} of all) {{
+                    if (unwanted.includes(filename)) browser.downloads.cancel(id);
+                }}
+            }});",
+            json!(paths)
+        );
+        std::fs::create_dir_all(&self.addon)?;
+        std::fs::write(self.addon.join("manifest.json"), manifest.to_string())?;
+        std::fs::write(self.addon.join("stop.js"), stop)
+    }
+}
+
+/// Who gets [`FileEvent`]s: one for each context with an app to ask.
+pub(crate) type Feeds = Arc<Mutex<Vec<mpsc::UnboundedSender<FileEvent>>>>;
+
+/// What a context's requests need of it.
+#[derive(Clone)]
+pub(crate) struct Source {
+    pub(crate) bidi: Arc<Bidi>,
+    pub(crate) tabs: Arc<Mutex<Tabs>>,
+    pub(crate) opened: Arc<Mutex<Opened>>,
+    pub(crate) user_context: String,
+    pub(crate) downloads: Arc<Downloads>,
+}
+
+/// A context's requests. Dropping it ends them.
+pub(crate) struct Files {
+    apps: Arc<dyn AppRequests>,
+    _lifetime: oneshot::Sender<()>,
+}
+
+impl Files {
+    /// Call it inside the runtime, before the context opens a tab.
+    pub(crate) fn start(source: Source, feeds: &Feeds, apps: Arc<dyn AppRequests>) -> Self {
+        let (feed, events) = mpsc::unbounded_channel();
+        lock(feeds).push(feed);
+        let hush = json!({
+            "functionDeclaration": HUSH,
+            "userContexts": [source.user_context],
+        });
+        source.bidi.tell("script.addPreloadScript", hush);
+        let watch = json!({
+            "functionDeclaration": format!("({}) => {{ {}; }}", passwords::BINDING, passwords::WATCH),
+            "arguments": [{ "type": "channel", "value": { "channel": passwords::BINDING } }],
+            "userContexts": [source.user_context],
+            "sandbox": SANDBOX,
+        });
+        source.bidi.tell("script.addPreloadScript", watch);
+        source
+            .bidi
+            .tell("browser.setDownloadBehavior", source.behavior(false));
+        let (lifetime, ending) = oneshot::channel();
+        let actor = Actor {
+            ask: Ask {
+                source,
+                apps: apps.clone(),
+                open: Arc::new(AtomicBool::new(true)),
+            },
+            downloads: HashMap::new(),
+            unwanted: HashSet::new(),
+            pickers: HashMap::new(),
+            work: JoinSet::new(),
+        };
+        tokio::spawn(actor.run(events, ending));
+        Self {
+            apps,
+            _lifetime: lifetime,
+        }
+    }
+
+    pub(crate) fn close_tab(&self, tab: &TabId) {
+        self.apps.cancel(Some(tab));
+    }
+}
+
+impl Source {
+    fn behavior(&self, allowed: bool) -> Value {
+        let behavior = match allowed {
+            true => json!({
+                "type": "allowed",
+                "destinationFolder": self.downloads.staging.path().to_string_lossy(),
+            }),
+            false => json!({ "type": "denied" }),
+        };
+        json!({ "downloadBehavior": behavior, "userContexts": [self.user_context] })
+    }
+
+    fn tab(&self, top: &str) -> Option<TabId> {
+        adopt(&self.tabs, &self.opened, &self.user_context);
+        let opened = lock(&self.opened);
+        let mut tabs = opened.0.iter();
+        tabs.find(|(_, context)| context == top)
+            .map(|(tab, _)| tab.clone())
+    }
+
+    /// Whether the tab still shows the page `asker` is in.
+    fn shows(&self, asker: &Asker) -> bool {
+        let tabs = lock(&self.tabs);
+        let page = tabs.0.get(&asker.top);
+        page.is_some_and(|page| page.revision == asker.revision)
+    }
+
+    /// The origin of the document that asks, and what the password fields of its
+    /// tab held; `None` when a document did not say what they hold now.
+    async fn told(&self, asker: &Asker) -> (String, Option<Vec<String>>) {
+        #[derive(Deserialize)]
+        struct Told {
+            url: String,
+            origin: String,
+            held: Vec<String>,
+        }
+        let mut contexts = vec![asker.top.clone()];
+        {
+            let tabs = lock(&self.tabs);
+            let frames = tabs.1.iter().filter(|(_, frame)| frame.top == asker.top);
+            contexts.extend(frames.map(|(context, _)| context.clone()));
+        }
+        let script = format!(
+            "JSON.stringify({{ url: location.href, origin: self.origin, held: ({})('held') }})",
+            dom_function()
+        );
+        let read = contexts.iter().map(|context| {
+            tokio::time::timeout(
+                TELLS_WITHIN,
+                run_script(&self.bidi, context, script.clone(), false),
+            )
+        });
+        let url = url::Url::parse(&asker.url);
+        let mut origin = url.map_or_else(
+            |_| "null".to_owned(),
+            |url| url.origin().ascii_serialization(),
+        );
+        let mut held = Some(Vec::new());
+        for (context, told) in contexts.iter().zip(join_all(read).await) {
+            let Ok(told) = told else {
+                held = None;
+                continue;
+            };
+            // A frame that went, or a page of Firefox's own, holds nothing.
+            let Some(told) = told.ok().and_then(|t| from_page_json::<Told>(&t).ok()) else {
+                continue;
+            };
+            // Another document can be there by now.
+            if *context == asker.context && told.url == asker.url {
+                origin = told.origin;
+            }
+            if let Some(held) = &mut held {
+                held.extend(told.held);
+            }
+        }
+        // Read last: a report of an edit comes before the answers.
+        if let (Some(held), Some(page)) = (&mut held, lock(&self.tabs).0.get(&asker.top)) {
+            held.extend(page.passwords.values());
+        }
+        (origin, held)
+    }
+
+    async fn on_input(&self, context: &str, input: &str, function: &str) -> Result<Value> {
+        let call = json!({
+            "functionDeclaration": function,
+            "arguments": [{ "sharedId": input }],
+            "target": { "context": context, "sandbox": SANDBOX },
+            "awaitPromise": false,
+        });
+        self.bidi.call("script.callFunction", call, CALL).await
+    }
+
+    async fn choose(&self, context: &str, input: &str, paths: Vec<String>) -> Result<()> {
+        self.on_input(context, input, BEFORE_CHOICE).await?;
+        let files = json!({
+            "context": context,
+            "element": { "sharedId": input },
+            "files": paths,
+        });
+        self.bidi.call("input.setFiles", files, CALL).await?;
+        self.on_input(context, input, AFTER_CHOICE).await?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Running,
+    Complete,
+    Failed,
+}
+
+/// What Firefox does with a download that begins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// It loads it.
+    Allows,
+    /// It ends it on its own.
+    Denies,
+    /// One of the two.
+    Changing,
+}
+
+#[derive(Clone)]
+struct Running {
+    /// Its file in the staging directory.
+    name: String,
+    progress: watch::Sender<Progress>,
+}
+
+impl Running {
+    fn runs(&self) -> bool {
+        *self.progress.borrow() == Progress::Running
+    }
+}
+
+enum Done {
+    Download(String),
+    Picker((String, String)),
+}
+
+struct Actor {
+    ask: Ask,
+    downloads: HashMap<String, Running>,
+    /// Downloads that nobody wants, by id, with their names. They have not
+    /// ended yet.
+    unwanted: HashSet<(String, String)>,
+    /// The open pickers: context and input. The first of each is the tab's
+    /// context; dropping the second ends it.
+    pickers: HashMap<(String, String), (String, oneshot::Sender<()>)>,
+    work: JoinSet<Done>,
+}
+
+impl Actor {
+    async fn run(
+        mut self,
+        mut events: mpsc::UnboundedReceiver<FileEvent>,
+        mut ending: oneshot::Receiver<()>,
+    ) {
+        let mut attached = self.ask.apps.attached();
+        attached.mark_changed();
+        let mut mode = Mode::Denies;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut ending => break,
+                changed = attached.changed() => {
+                    let state = *attached.borrow_and_update();
+                    if changed.is_err() || state == AppState::Closed {
+                        break;
+                    }
+                    mode = self.set_mode(state == AppState::Attached).await;
+                    // These may have begun before the change.
+                    for _ in 0..events.len() {
+                        let Ok(event) = events.try_recv() else { break };
+                        self.event(event, Mode::Changing);
+                    }
+                }
+                Some(done) = self.work.join_next(), if !self.work.is_empty() => match done {
+                    Ok(Done::Download(id)) => self.finished(id),
+                    Ok(Done::Picker(key)) => drop(self.pickers.remove(&key)),
+                    Err(_) => break,
+                },
+                event = events.recv() => match event {
+                    Some(event) => self.event(event, mode),
+                    None => break,
+                },
+            }
+        }
+        self.ask.open.store(false, Ordering::Release);
+        self.ask.apps.cancel(None);
+        self.work.shutdown().await;
+        let source = &self.ask.source;
+        let downloads = std::mem::take(&mut self.downloads).into_values();
+        join_all(downloads.map(|download| source.downloads.stop(&source.bidi, download))).await;
+    }
+
+    async fn set_mode(&self, attached: bool) -> Mode {
+        let source = &self.ask.source;
+        let behavior = source.behavior(attached);
+        let set = source
+            .bidi
+            .call("browser.setDownloadBehavior", behavior, CALL);
+        match set.await {
+            Ok(_) if attached => Mode::Allows,
+            Ok(_) => Mode::Denies,
+            Err(_) => Mode::Changing,
+        }
+    }
+
+    fn event(&mut self, event: FileEvent, mode: Mode) {
+        match event {
+            FileEvent::Begins {
+                id,
+                name,
+                url,
+                asker,
+            } => {
+                if let Some(tab) = self.ask.source.tab(&asker.top) {
+                    self.begins(id, name, url, (tab, asker), mode);
+                }
+            }
+            FileEvent::Ends { id, complete } => {
+                let progress = match complete {
+                    true => Progress::Complete,
+                    false => Progress::Failed,
+                };
+                if let Some(running) = self.downloads.get(&id) {
+                    running.progress.send_replace(progress);
+                }
+                for (_, name) in self.unwanted.extract_if(|(unwanted, _)| *unwanted == id) {
+                    self.ask.source.downloads.staging.discard(&name);
+                }
+            }
+            FileEvent::Picker {
+                input,
+                multiple,
+                folders,
+                asker,
+            } => {
+                let key = (asker.context.clone(), input);
+                if self.pickers.contains_key(&key) {
+                    return;
+                }
+                let Some(tab) = self.ask.source.tab(&asker.top) else {
+                    return;
+                };
+                let (alive, gone) = oneshot::channel();
+                self.pickers.insert(key.clone(), (asker.top.clone(), alive));
+                let (ask, moment) = (self.ask.clone(), self.ask.apps.moment(&tab));
+                self.work.spawn(async move {
+                    let of = (&tab, &asker, key.1.as_str());
+                    ask.files(of, moment, multiple, folders, gone).await;
+                    Done::Picker(key)
+                });
+            }
+            FileEvent::Left { context } => {
+                self.pickers
+                    .retain(|(in_frame, _), (top, _)| *in_frame != context && *top != context);
+                if let Some(tab) = self.ask.source.tab(&context) {
+                    self.ask.apps.cancel(Some(&tab));
+                }
+            }
+        }
+    }
+
+    fn begins(
+        &mut self,
+        id: String,
+        name: String,
+        url: String,
+        (tab, asker): (TabId, Asker),
+        mode: Mode,
+    ) {
+        let ask = self.ask.clone();
+        if mode != Mode::Allows {
+            let outcome = match *ask.apps.attached().borrow() {
+                AppState::Attached => FileOutcome::Refused,
+                _ => FileOutcome::NoApp,
+            };
+            ask.report(&tab, FileActivity::Download, outcome, None);
+            if mode == Mode::Denies {
+                return;
+            }
+        }
+        let shown = without_number(&name, |name| {
+            self.downloads.values().any(|running| running.name == name)
+        });
+        let moment = ask.apps.moment(&tab);
+        let download = Running {
+            name,
+            progress: watch::Sender::new(Progress::Running),
+        };
+        self.downloads.insert(id.clone(), download.clone());
+        self.work.spawn(async move {
+            let want = AppWant::Download {
+                url,
+                filename: shown,
+            };
+            let asked = match mode {
+                Mode::Allows => ask.for_download(&tab, &asker, moment, want).await,
+                _ => None,
+            };
+            ask.download(&tab, asked, download).await;
+            Done::Download(id)
+        });
+    }
+
+    /// The download's job ended, and with it the last use of its file.
+    fn finished(&mut self, id: String) {
+        if let Some(download) = self.downloads.remove(&id).filter(Running::runs) {
+            self.unwanted.insert((id, download.name));
+        }
+    }
+}
+
+/// Puts one question to the app and carries out the answer.
+#[derive(Clone)]
+struct Ask {
+    source: Source,
+    apps: Arc<dyn AppRequests>,
+    open: Arc<AtomicBool>,
+}
+
+impl Ask {
+    fn report(
+        &self,
+        tab: &TabId,
+        activity: FileActivity,
+        outcome: FileOutcome,
+        asked: Option<&AppDecision>,
+    ) {
+        let request = asked.map(AppDecision::request);
+        self.apps.report(tab, activity, outcome, request);
+    }
+
+    async fn for_download(
+        &self,
+        tab: &TabId,
+        asker: &Asker,
+        moment: Moment,
+        mut want: AppWant,
+    ) -> Option<AppDecision> {
+        let (origin, held) = self.source.told(asker).await;
+        if !self.source.shows(asker) {
+            let refused = FileOutcome::Refused;
+            self.report(tab, FileActivity::Download, refused, None);
+            return None;
+        }
+        // Either text can hold a password that a busy page did not name.
+        if held.is_none()
+            && let AppWant::Download { url, filename } = &mut want
+        {
+            url.clone_from(&origin);
+            "download".clone_into(filename);
+        }
+        let held = held.unwrap_or_default();
+        self.apps.request_since(moment, tab, origin, want, &held)
+    }
+
+    async fn download(&self, tab: &TabId, mut asked: Option<AppDecision>, download: Running) {
+        let downloads = &self.source.downloads;
+        let outcome = match &mut asked {
+            Some(asked) => self.outcome(asked, &download).await,
+            None => None,
+        };
+        let Some(outcome) = outcome else {
+            return downloads.stop(&self.source.bidi, download).await;
+        };
+        downloads.staging.discard(&download.name);
+        self.report(tab, FileActivity::Download, outcome, asked.as_ref());
+    }
+
+    /// `None` for a download that nobody wants, of which the workspace knows.
+    async fn outcome(&self, asked: &mut AppDecision, download: &Running) -> Option<FileOutcome> {
+        let mut progress = download.progress.subscribe();
+        let answer = tokio::select! {
+            biased;
+            answer = asked.wait() => Some(answer),
+            _ = progress.wait_for(|progress| *progress == Progress::Failed) => None,
+        };
+        let Some(answer) = answer else {
+            // A yes may have come just before, and waits for the end.
+            let failed =
+                asked.withdraw() || matches!(asked.wait().await, Some(AppAnswer::Save { .. }));
+            return failed.then_some(FileOutcome::Failed);
+        };
+        let Some(AppAnswer::Save { path, replace }) = answer else {
+            return None;
+        };
+        let complete = progress
+            .wait_for(|progress| *progress != Progress::Running)
+            .await
+            .is_ok_and(|progress| *progress == Progress::Complete);
+        let (downloads, open) = (self.source.downloads.clone(), self.open.clone());
+        let name = download.name.clone();
+        let saved = complete
+            && tokio::task::spawn_blocking(move || {
+                let Downloads { staging, saves, .. } = &*downloads;
+                downloads::save(staging, &name, Path::new(&path.0), replace, &open, saves)
+            })
+            .await
+            .is_ok_and(|saved| saved.is_ok());
+        Some(match saved {
+            true => FileOutcome::Finished,
+            false => FileOutcome::Failed,
+        })
+    }
+
+    /// Asks for the files of an input, until its document goes.
+    async fn files(
+        &self,
+        (tab, asker, input): (&TabId, &Asker, &str),
+        moment: Moment,
+        multiple: bool,
+        folders: bool,
+        gone: oneshot::Receiver<()>,
+    ) {
+        let mut told = folders;
+        let refuse = |asked: Option<&AppDecision>| {
+            self.report(tab, FileActivity::FilePicker, FileOutcome::Refused, asked);
+        };
+        let work = async {
+            let mut asked = None;
+            if folders {
+                refuse(None);
+            } else {
+                let (origin, held) = self.source.told(asker).await;
+                let want = AppWant::Files { multiple };
+                let held = held.unwrap_or_default();
+                told = true;
+                asked = (self.apps).request_since(moment, tab, origin, want, &held);
+            }
+            let answer = match &mut asked {
+                Some(asked) => asked.wait().await,
+                None => None,
+            };
+            if let Some(AppAnswer::Files { paths }) = answer {
+                let paths = paths.into_iter().map(|path| path.0).collect();
+                let chosen = self.source.choose(&asker.context, input, paths);
+                if chosen.await.is_ok() {
+                    return;
+                }
+                refuse(asked.as_ref());
+            }
+            let _ = self.source.on_input(&asker.context, input, CANCEL).await;
+        };
+        let went = tokio::select! {
+            biased;
+            _ = gone => true,
+            () = work => false,
+        };
+        if went && !told {
+            refuse(None);
+        }
+    }
+}
+
+/// The name a download has without the number that Firefox gives it while
+/// another one has the name: `a(1).txt`, or `a-1.txt`.
+fn without_number(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    for (at, mark) in name.match_indices(['(', '-']) {
+        let rest = &name[at + 1..];
+        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let end = match mark {
+            "(" => after.strip_prefix(')'),
+            _ => Some(after),
+        };
+        if let Some(end) = end.filter(|_| after.len() < rest.len()) {
+            let plain = format!("{}{end}", &name[..at]);
+            if taken(&plain) {
+                return plain;
+            }
+        }
+    }
+    name.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_number_that_firefox_added_leaves_the_name() {
+        let taken = |name: &str| ["a.txt", "b-2.tar.gz"].contains(&name);
+        for (name, shown) in [
+            ("a-1.txt", "a.txt"),
+            ("a(12).txt", "a.txt"),
+            ("a(1.txt", "a(1.txt"),
+            ("b-2-13.tar.gz", "b-2.tar.gz"),
+            ("c-1.txt", "c-1.txt"),
+            ("a-x.txt", "a-x.txt"),
+            ("a-.txt", "a-.txt"),
+        ] {
+            assert_eq!(without_number(name, taken), shown);
+        }
+    }
+}

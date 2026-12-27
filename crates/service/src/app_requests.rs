@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use super::{
     Access, BufReader, Capability, ErrorBody, ErrorCode, Event, Grant, Granted, Notice, Op,
     Outcome, ReadHalf, Reply, ServerMessage, Service, Stream, WriteHalf, client_tab, err,
-    forbidden, lease::Leases, lock, read_message, redact,
+    forbidden, lease::Leases, lock, read_message, redact, secrets::Redactor,
 };
 
 const ANSWER_WITHIN: Duration = Duration::from_secs(120);
@@ -328,17 +328,8 @@ impl AppRequests for Sink {
             return None;
         }
         let known = self.events.tab_secrets.known(&tab, passwords);
-        if let Some(redactor) = &known {
-            redactor.str(&mut origin);
-        }
+        hide(known, &mut origin, &mut want);
         if let AppWant::Download { url, filename } = &mut want {
-            *url = download_url(url);
-            if let Some(redactor) = &known {
-                redactor.str(url);
-            }
-            if let Some(redactor) = known.and_then(|known| known.and_file_names()) {
-                redactor.str(filename);
-            }
             redact::text(url);
             limit(url, 2048);
             *filename = download_name(filename);
@@ -586,6 +577,22 @@ fn limit(s: &mut String, length: usize) {
         end -= 1;
     }
     s.truncate(end);
+}
+
+/// Hides what is `known` of a tab in the texts of a question from its page.
+pub(super) fn hide(known: Option<Arc<Redactor>>, origin: &mut String, want: &mut AppWant) {
+    if let Some(redactor) = &known {
+        redactor.str(origin);
+    }
+    if let AppWant::Download { url, filename } = want {
+        *url = download_url(url);
+        if let Some(redactor) = &known {
+            redactor.str(url);
+        }
+        if let Some(redactor) = known.and_then(|known| known.and_file_names()) {
+            redactor.str(filename);
+        }
+    }
 }
 
 fn download_url(raw: &str) -> String {

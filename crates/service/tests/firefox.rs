@@ -18,6 +18,8 @@ use clast_browser_sdk::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit, watch};
 
+#[path = "firefox/files.rs"]
+mod files;
 mod viewport;
 
 #[tokio::test]
