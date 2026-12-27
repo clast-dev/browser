@@ -70,7 +70,9 @@ const COMMIT: &str = "(ref, upload, files, asked) => {
     // The app closes the panel that a click opened. The files are the page's
     // answer: a cancel after them could make it drop them.
     if (asked) {
-        const root = node.getRootNode();
+        // Ahead of the page's own; the event does not leave a shadow root.
+        const tree = node.getRootNode();
+        const root = tree === document ? window : tree;
         const quiet = (e) => {
             if (e.target !== node) return;
             e.stopImmediatePropagation();

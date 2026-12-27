@@ -33,6 +33,7 @@ const PAGE: &str = "<title>Files</title>\
     <a href='${location.origin}/other' download='named.txt'>Written name</a>`); page.close()\">Write</button>\
     <p id=out></p><script>host.attachShadow({mode: 'open'}).innerHTML = \
     '<input type=file aria-label=Shadow>'; const inner = host.shadowRoot.firstChild; \
+    document.addEventListener('cancel', () => told('no one'), true); \
     inner.onchange = () => told('shadow', inner); inner.oncancel = () => told('no shadow');async function told(what, input) {\
     const files = [...(input?.files ?? [])].map(async f => f.name + '=' + await f.text());\
     out.textContent = what + ' ' + (await Promise.all(files)).join() }</script>";
