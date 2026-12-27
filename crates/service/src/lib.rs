@@ -4298,11 +4298,15 @@ impl Service {
             return (Err(error(EngineError::UnknownTab(tab))), restarted);
         }
         let mutates = lease::mutates(&op) || matches!(op, Op::RunPageScript { .. });
-        // A dialog refuses every change but its answer, and a tab's close.
+        // A dialog refuses every change but its answer, a tab's close and the
+        // end of a pick, whose holder keeps the others from answering.
         // A workflow is refused whole: it would stop at its first step.
         let refused_by_dialog = (mutates
             || matches!(op, Op::Workflow { .. } | Op::RunSaved { .. }))
-            && !matches!(op, Op::AnswerDialog { .. } | Op::CloseTab { .. })
+            && !matches!(
+                op,
+                Op::AnswerDialog { .. } | Op::CloseTab { .. } | Op::PickCancel { .. }
+            )
             && caps.contains(&Capability::Dialogs);
         let closes = matches!(op, Op::CloseTab { .. });
         let mut person_closes = None;

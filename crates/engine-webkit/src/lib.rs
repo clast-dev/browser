@@ -1341,10 +1341,23 @@ impl Context for WebKitContext {
     }
 
     async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
-        self.on_page(tab, "cancel pick", |view, delegate, reply| {
-            delegate.picker().cancel(view, reply);
-        })
-        .await
+        let ended = lifecycle::with_tab(self.id, tab, "cancel pick", |view, delegate, reply| {
+            let _ = reply.send(Ok(delegate.picker().end(view)));
+        });
+        if !ended.await? {
+            return Ok(());
+        }
+        // Scripts run in order: this one ends once the overlay is gone. Behind
+        // a dialog both wait for its answer, and the caller does not.
+        let removed = self.on_page(tab, "cancel pick", |view, _, reply| {
+            page::evaluate_script(view, "'ok'", move |result| {
+                let _ = reply.send(result.map(drop));
+            });
+        });
+        match removed.await {
+            Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => Ok(()),
+            removed => removed,
+        }
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
@@ -1616,10 +1629,28 @@ impl Context for WebKitContext {
         revision: Option<u64>,
         markers: &[MarkerTarget],
     ) -> Result<MarkerPlacement> {
+        let stale = || EngineError::StaleRevision("the page changed".into());
+        if markers.is_empty() {
+            // Also under a dialog: the badges are the view's, not the page's.
+            return lifecycle::with_tab(
+                self.id,
+                tab,
+                "clear markers",
+                move |view, delegate, reply| {
+                    let current = revision.is_none_or(|r| r == delegate.revision());
+                    if current {
+                        delegate.picker().remove_markers(view);
+                    }
+                    let cleared = current.then(MarkerPlacement::default);
+                    let _ = reply.send(cleared.ok_or_else(stale));
+                },
+            )
+            .await;
+        }
         let markers = markers.to_vec();
         self.on_page(tab, "set markers", move |view, delegate, reply| {
             if revision.is_some_and(|r| r != delegate.revision()) {
-                let _ = reply.send(Err(EngineError::StaleRevision("the page changed".into())));
+                let _ = reply.send(Err(stale()));
                 return;
             }
             delegate.picker().set_markers(view, &markers, reply);

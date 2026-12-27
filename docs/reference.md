@@ -1768,7 +1768,8 @@ While a dialog is open on a tab, every other change to it, from any
 connection, answers `dialog_open` before anything runs: `navigate`, `back`,
 `forward`, `reload`, `stop`, `click`, `type`, `press`, `fill`,
 `select_option`, `paste`, `pointer` (every gesture), `key_down`, `key_up`,
-`pick_start`, `pick_cancel` and workflows. Only `answer_dialog` and closing the tab pass. On Chromium
+`pick_start` and workflows. Only `answer_dialog`, `pick_cancel` and closing the
+tab pass. On Chromium
 the page is blocked, so reads that need it (`snapshot`, `screenshot`,
 `response_body`, `scripts`, a workflow's `wait` and `assert`) fail at once with
 `dialog_open` instead of hanging; tab info, the tab list, console and
@@ -2966,7 +2967,8 @@ A tab that closes itself (`window.close`) sends no `tab_closed`; the next
 ## Element picker
 
 `pick_start` (SDK: `Client::pick_start`) lets a person point at an element in
-a tab. The page shows a hover highlight; a click picks the element under the
+a tab. The page shows a hover highlight, which an agent's screenshots and the
+captures of notes leave out on Chromium; a click picks the element under the
 pointer and Escape cancels. A disabled control is picked like any element, and
 a click in a frame picks the frame. The call returns
 at once, and the result is one event on the `subscribe` stream:
@@ -2978,6 +2980,9 @@ at once, and the result is one event on the `subscribe` stream:
 - `pick_cancelled`: Escape, `pick_cancel` (a no-op when no pick runs), a
   navigation, an element that could not be named, or a hosted WebKit view
   sleeping or losing its host.
+
+`pick_cancel` also ends a pick while the page has a dialog open. The overlay
+then goes with the dialog, before any later input.
 
 One pick per tab: another start answers `busy`. The overlay is one
 engine-neutral script (`crates/engine/src/picker.js`) in a closed shadow root,
@@ -3044,6 +3049,10 @@ takes a `ref` from the supplied tab revision, an optional `badge`
 string capped at 32 characters, and an `outline` flag. The reply lists refs
 under `drawn`, `hidden` (connected, with no mark in the viewport), and
 `missing` (no live element). A stale tab revision answers `stale_revision`.
+A badge sits above its element, or below one at the top of the viewport, or
+inside one that fills it. The
+badges of a layer go side by side, 2 pixels apart, and overlap only when the
+viewport has no room left for that.
 
 Setting items replaces only that grant's layer on the tab. An empty set
 or `clear_overlay` removes it. Connections sharing a grant share its layer.

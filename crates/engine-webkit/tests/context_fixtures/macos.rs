@@ -87,6 +87,7 @@ pub(super) fn run() {
             upload::exercise_upload(&engine).await;
             files::exercise_files(&engine).await;
             dialogs::dialogs_block_the_page_until_answered(&engine).await;
+            dialogs::a_pick_ends_under_a_dialog(&engine).await;
             console::the_console_is_recorded_as_on_chromium(&engine).await;
             passwords::a_page_that_copies_a_password_shows_it_nowhere(&engine).await;
             network::requests_are_recorded_as_on_chromium(&engine).await;

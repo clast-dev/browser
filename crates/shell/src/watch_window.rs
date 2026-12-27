@@ -796,7 +796,7 @@ impl WatchWindow {
                                 view.pending = None;
                                 view.clear_strip_notice();
                             }
-                            view.update_control(control, window);
+                            view.control_changed(control, window, cx);
                             if settled {
                                 view.finish_pick(cx);
                             }
@@ -1285,6 +1285,14 @@ impl WatchWindow {
         if offset != scroll.offset().y {
             scroll.set_offset(point(px(0.), offset));
             cx.notify();
+        }
+    }
+
+    fn control_changed(&mut self, control: Control, window: &mut Window, cx: &mut App) {
+        let closed = self.control.dialog.is_some() && control.dialog.is_none();
+        self.update_control(control, window);
+        if closed {
+            self.reply_after_dialog(window, cx);
         }
     }
 

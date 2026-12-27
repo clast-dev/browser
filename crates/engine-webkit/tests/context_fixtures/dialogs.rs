@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use clast_browser_engine::{Capability, Context, DialogKind, Engine, EngineError, TabEventKind};
-use clast_browser_engine_webkit::WebKitEngine;
+use clast_browser_engine_webkit::{Mouse, WebKitEngine};
 use objc2::MainThreadMarker;
 use objc2_foundation::NSRunLoop;
 use tokio::runtime::Runtime;
@@ -172,6 +172,41 @@ pub(super) async fn dialogs_block_the_page_until_answered(engine: &WebKitEngine)
     );
     assert!(engine.capabilities().contains(&Capability::Dialogs));
     println!("dialogs_block_the_page_until_answered passed");
+}
+
+/// The blocked page cannot run the picker's cancel, so the pick ends without it.
+pub(super) async fn a_pick_ends_under_a_dialog(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let url = fixture_url("dialogs.html");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let mut events = context.events().unwrap();
+    let page = context.snapshot(&tab).await.unwrap().text;
+    let button = |name: &str| ref_of(page.lines().find(|l| l.contains(name)).unwrap()).to_owned();
+    context.click(&tab, &button("Slow")).await.unwrap();
+    context.pick_start(&tab).await.unwrap();
+    assert!(matches!(
+        next_dialog_event(&mut events).await,
+        TabEventKind::DialogOpened(_)
+    ));
+    let cancelled = async {
+        context.pick_cancel(&tab).await.unwrap();
+        while events.recv().await.unwrap().kind != TabEventKind::PickCancelled {}
+    };
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), cancelled).await;
+    assert!(cancelled.is_ok(), "the pick goes on behind the dialog");
+    assert!(context.dialog(&tab).await.unwrap().is_some());
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    // The picker would keep a trusted click from the page.
+    let placed = context
+        .place(&tab, &button("Count"), vec![[0.5, 0.5]], false, true, true)
+        .await
+        .unwrap();
+    for event in [Mouse::Down(placed.points[0]), Mouse::Up(placed.points[0])] {
+        context.mouse(&tab, event).await.unwrap();
+    }
+    let after = context.snapshot(&tab).await.unwrap().text;
+    assert!(after.contains("count 1"), "{after}");
+    println!("a_pick_ends_under_a_dialog passed");
 }
 
 /// The content process ending with a dialog open: the dialog closes, and
