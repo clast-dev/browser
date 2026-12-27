@@ -770,7 +770,6 @@ impl SettingsView {
                     // A long title takes a second line.
                     .h_auto()
                     .min_h_6()
-                    .py_0p5()
                     .accessibility_label(format!("{}, {}", entry.title, entry.section.label()))
                     // The button centres its content, so one child fills it.
                     .child(
@@ -780,6 +779,8 @@ impl SettingsView {
                             .flex()
                             .flex_wrap()
                             .gap_x_2()
+                            // The button cuts its content off at the line box.
+                            .py_0p5()
                             .child(
                                 div()
                                     .debug_selector(move || format!("settings-result-{index}"))
