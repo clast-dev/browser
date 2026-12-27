@@ -10,8 +10,8 @@ use clast_browser_view::personal::{FileEvent, FileRequest, next_file_request};
 
 use super::*;
 
-/// The wait before the task attaches again after the service hung up on it,
-/// as it does on an app that falls behind.
+/// The wait before the task attaches again after it lost the service, which
+/// hangs up on an app that falls behind.
 const ATTACH_AGAIN: Duration = Duration::from_secs(1);
 
 /// From the window to the task that answers for a session.
@@ -60,27 +60,31 @@ impl FilesStart {
         (watched, start)
     }
 
-    /// Until nobody watches and no download runs, or the session ended. An
-    /// engine that asks no app has nothing to answer.
+    /// Until nobody watches and no download runs, or the service says that it
+    /// has nothing to ask: the session ended, or its engine asks no app.
     pub(super) async fn run(mut self, endpoint: Endpoint, updates: mpsc::Sender<Update>) {
         loop {
-            let Ok(owner) = endpoint.for_person().await else {
-                return;
+            let attached = async {
+                let owner = endpoint.for_person().await?;
+                AppHost::attach(owner, Some(&self.session)).await
             };
-            let Ok(app) = AppHost::attach(owner, Some(&self.session)).await else {
-                return;
-            };
-            let answering = Answering {
-                app,
-                session: &self.session,
-                task: &self.task,
-                updates: &updates,
-                open: Vec::new(),
-                watched: true,
-                left: false,
-            };
-            if answering.run(&mut self.said).await {
-                return;
+            match attached.await {
+                Ok(app) => {
+                    let answering = Answering {
+                        app,
+                        session: &self.session,
+                        task: &self.task,
+                        updates: &updates,
+                        open: Vec::new(),
+                        watched: true,
+                        left: false,
+                    };
+                    if answering.run(&mut self.said).await {
+                        return;
+                    }
+                }
+                Err(error) if error.code().is_some() => return,
+                Err(_) => {}
             }
             tokio::time::sleep(ATTACH_AGAIN).await;
             while let Ok(said) = self.said.try_recv() {
@@ -126,10 +130,7 @@ impl Answering<'_> {
             tokio::select! {
                 // What the person said before they stopped watching counts.
                 biased;
-                Some(said) = said.recv() => {
-                    self.hear(said).await;
-                    self.leave().await;
-                }
+                Some(said) = said.recv() => self.hear(said).await,
                 event = self.app.next() => match event {
                     Ok(Some(event)) => self.on_event(event).await,
                     Ok(None) | Err(_) => {
@@ -140,6 +141,7 @@ impl Answering<'_> {
                     }
                 },
             }
+            self.leave().await;
         }
         true
     }
@@ -268,6 +270,8 @@ mod tests {
 
     const PICKER: &str = "http://fixture.test/file-picker";
     const DOWNLOAD: &str = "http://fixture.test/download";
+    /// Runs for half a second after the answer.
+    const SLOW: &str = "http://fixture.test/slow-download";
     const WAIT: Duration = Duration::from_secs(5);
 
     struct Session {
@@ -411,6 +415,33 @@ mod tests {
             })
             .await
             .expect("the page still waits");
+        });
+    }
+
+    #[test]
+    fn a_running_download_does_not_keep_the_window_answering() {
+        with_session(async |mut session| {
+            let (watched, runs) = session.watch().await;
+            let task = watched.0.clone();
+            let running = session.asks(SLOW).await;
+            session.tab = session.agent.open_tab(None).await.unwrap();
+            // Its place is still open when the person stops, and it ends
+            // without one: that must not hold up the end of the answers.
+            let unplaced = session.asks(DOWNLOAD).await;
+            let _ = task.send(Said::Answer(running.id, save("/tmp/slow.txt")));
+            let _ = task.send(Said::Want(unplaced.id));
+            drop(watched);
+            let tab = session.tab.clone();
+            session.load(&tab, "http://fixture.test/").await;
+            assert_eq!(session.event().await, FileEvent::Saved(unplaced.id, false));
+
+            let started = std::time::Instant::now();
+            while session.load(&tab, PICKER).await != Some(FileOutcome::NoApp) {
+                assert!(started.elapsed() < WAIT, "the window still answers");
+            }
+            assert!(!runs.is_finished(), "the download still runs");
+            assert_eq!(session.event().await, FileEvent::Saved(running.id, true));
+            runs.await.unwrap();
         });
     }
 

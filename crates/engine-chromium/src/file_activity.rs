@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::{
-    AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, TabId,
+    AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, Moment,
+    TabId,
 };
 use clast_browser_os::downloads::{self, Saves, Staging};
 use serde_json::{Value, json};
@@ -663,8 +664,9 @@ impl Actor {
                 frame.to_owned(),
                 p["mode"] == "selectMultiple",
             );
+            let moment = apps.moment(&source.tab);
             self.work.spawn(async move {
-                choose(cdp, apps, source, document, &key, &frame, multiple).await;
+                choose(cdp, apps, moment, source, document, &key, &frame, multiple).await;
                 Job::Picker(key)
             });
         }
@@ -963,9 +965,11 @@ impl Drop for Transfer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn choose(
     cdp: Arc<Cdp>,
     apps: Arc<dyn AppRequests>,
+    moment: Moment,
     source: Source,
     mut document: watch::Receiver<()>,
     (session, node): &(String, u64),
@@ -1000,7 +1004,8 @@ async fn choose(
         });
         notified = true;
         let mut pending = if supported {
-            apps.request(
+            apps.request_since(
+                moment,
                 &source.tab,
                 source.origin,
                 AppWant::Files { multiple },
@@ -1010,10 +1015,6 @@ async fn choose(
             refuse(None);
             None
         };
-        // An upload that came before the app was asked is the answer.
-        if pending.is_some() && input.has_new_files().await {
-            return;
-        }
         let answer = match &mut pending {
             Some(pending) => pending.wait().await,
             None => None,
@@ -1033,7 +1034,8 @@ async fn choose(
             }
             refuse(pending.as_ref().map(AppDecision::request));
         }
-        input.cancel().await;
+        let uploads = apps.moment(&source.tab).uploads;
+        input.cancel(uploads != moment.uploads).await;
     };
     let interrupted = tokio::select! {
         biased;
@@ -1088,33 +1090,28 @@ impl<'a> Input<'a> {
         Some(input)
     }
 
-    async fn run(&self, function: &str) -> Option<Value> {
+    async fn run(&self, function: &str) {
         let call = json!({
             "objectId": self.id,
             "functionDeclaration": function,
             "returnByValue": true,
         });
-        let done = (self.cdp)
+        let _ = (self.cdp)
             .call(Some(self.session), "Runtime.callFunctionOn", call)
             .await;
-        done.ok().map(|done| done["result"]["value"].clone())
     }
 
-    /// Whether it got files another way since this began.
-    async fn has_new_files(&self) -> bool {
-        let changed = self.run("function () { return this.files !== this.clastFilesBefore; }");
-        changed.await == Some(Value::Bool(true))
-    }
-
-    async fn cancel(&self) {
+    async fn cancel(&self, uploaded: bool) {
         // Files that came another way meanwhile, by an agent's upload, are
         // the page's answer: a cancel after them could make it drop them.
-        self.run(
-            "function () { \
+        // They can have come before `clastFilesBefore` was taken.
+        self.run(&format!(
+            "function () {{ \
                 if (this.files !== this.clastFilesBefore) return; \
-                this.dispatchEvent(new Event('cancel', { bubbles: true })); \
-            }",
-        )
+                if ({uploaded} && this.files.length) return; \
+                this.dispatchEvent(new Event('cancel', {{ bubbles: true }})); \
+            }}",
+        ))
         .await;
     }
 }

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clast_browser_engine::{AppDecision, AppRequests, AppState, TabId, download_name};
+use clast_browser_engine::{AppDecision, AppRequests, AppState, Moment, TabId, download_name};
 use clast_browser_protocol::{AppAnswer, AppRequestEnd, AppWant, FileActivity, FileOutcome};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, oneshot, watch};
@@ -34,6 +34,8 @@ struct State {
     pending: HashMap<u64, Pending>,
     /// Downloads with a yes whose end no app has heard of.
     saving: HashSet<u64>,
+    /// How often an agent put files in an input, by tab.
+    uploads: HashMap<String, u64>,
     notices: VecDeque<(String, FileActivity, FileOutcome)>,
 }
 
@@ -76,6 +78,7 @@ impl Default for Broker {
                 context: None,
                 pending: HashMap::new(),
                 saving: HashSet::new(),
+                uploads: HashMap::new(),
                 notices: VecDeque::new(),
             }),
         }
@@ -111,6 +114,7 @@ impl State {
     /// The browser context went, and its approved downloads with it.
     fn end_context(&mut self) {
         self.context = None;
+        self.uploads.clear();
         self.cancel(None);
         for request in std::mem::take(&mut self.saving) {
             let saved = false;
@@ -144,7 +148,9 @@ impl Broker {
     /// An agent put files in an input of `tab`: its file pickers need no
     /// answer any more.
     pub(super) fn uploaded(&self, tab: &str) {
-        lock(&self.state).cancel_matching(|pending| {
+        let mut state = lock(&self.state);
+        *state.uploads.entry(tab.to_owned()).or_default() += 1;
+        state.cancel_matching(|pending| {
             pending.tab == tab && pending.want.activity() == FileActivity::FilePicker
         });
     }
@@ -273,17 +279,40 @@ impl AppRequests for Sink {
     fn request(
         &self,
         tab: &TabId,
+        origin: String,
+        want: AppWant,
+        passwords: &[String],
+    ) -> Option<AppDecision> {
+        self.request_since(self.moment(tab), tab, origin, want, passwords)
+    }
+
+    fn moment(&self, tab: &TabId) -> Moment {
+        let tab = client_tab(tab.0.clone(), self.epoch);
+        // A person takes the tab only after an agent's call in it is over.
+        let by_person = self.leases.holder(&tab).is_some();
+        let state = lock(&self.events.apps.state);
+        let uploads = state.uploads.get(&tab).copied().unwrap_or_default();
+        Moment { by_person, uploads }
+    }
+
+    fn request_since(
+        &self,
+        moment: Moment,
+        tab: &TabId,
         mut origin: String,
         mut want: AppWant,
         passwords: &[String],
     ) -> Option<AppDecision> {
         let tab = client_tab(tab.0.clone(), self.epoch);
-        // A person takes the tab only after an agent's call in it is over.
-        let by_person = self.leases.holder(&tab).is_some();
         let activity = want.activity();
         let broker = &self.events.apps;
         let mut state = lock(&broker.state);
         if !self.current(&state) {
+            return None;
+        }
+        // The agent answered the picker itself meanwhile.
+        let uploads = state.uploads.get(&tab).copied().unwrap_or_default();
+        if activity == FileActivity::FilePicker && uploads != moment.uploads {
             return None;
         }
         let refused = if state.apps.is_empty() {
@@ -332,7 +361,7 @@ impl AppRequests for Sink {
             tab,
             origin,
             want,
-            by_person,
+            by_person: moment.by_person,
             deadline,
             answer,
             timer,
@@ -809,6 +838,38 @@ mod tests {
             );
             lock(&events.apps.state).stream = Some(broadcast::channel(EVENT_BUFFER).0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_stands_as_the_tab_did_when_its_page_asked() {
+        let events = Stream::new();
+        let leases = Arc::<Leases>::default();
+        let sink = Broker::bind(&events, &leases, 0);
+        let mut app = Broker::attach(&events, 1, None).unwrap();
+        let tab = TabId("t1".into());
+        let ask = |moment| {
+            let want = AppWant::Files { multiple: false };
+            sink.request_since(moment, &tab, "null".into(), want, &[])
+        };
+        // An agent's click, and the person takes the tab right after it.
+        let agents = sink.moment(&tab);
+        leases.take(7, "t1", || ()).unwrap();
+        let persons = sink.moment(&tab);
+        for (moment, expected) in [(agents, false), (persons, true)] {
+            let _open = ask(moment).unwrap();
+            let event = app.next().await.unwrap().unwrap();
+            assert!(
+                matches!(event, Event::AppRequested { by_person: Some(said), .. }
+                    if said == expected)
+            );
+            drop(_open);
+            app.next().await.unwrap();
+        }
+        // The agent's upload came first: nobody is asked or told.
+        events.apps.uploaded("t1");
+        assert!(ask(persons).is_none());
+        assert!(events.apps.notice("t1").is_none());
+        assert!(ask(sink.moment(&tab)).is_some());
     }
 
     #[tokio::test]

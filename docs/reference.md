@@ -1830,7 +1830,8 @@ stream ID.
   cancels the tab's open pickers, and the workspace sees no refusal.
 - `app_download_ended { request, saved }` comes once for each download that an
   app approved: it is at the path of the answer, or it failed, also because
-  the browser or the workspace ended. Every connection opened with `attach_app`
+  the browser or the workspace ended. In the moment between the file's arrival
+  and a crash of the browser, a saved file can count as failed. Every connection opened with `attach_app`
   gets it. A service that leaves `by_person` out of `app_requested` does not
   send it.
 - `detach_app` ends the connection's part as an app and keeps it open for

@@ -446,6 +446,15 @@ impl Shell {
         // If it ended just now, its event is on the way.
         item.answers.answer(id, save);
         item.state = State::Saving(Some(path));
+        // The word of an earlier one would stand in place of this one's.
+        let over = |item: &&Item| matches!(item.state, State::Saved(_) | State::Failed);
+        let told = self.personal.files.0.iter().filter(over);
+        let told: Vec<_> = (told.filter(|item| self.tells_here(item)))
+            .map(|item| item.request.id)
+            .collect();
+        for id in told {
+            self.personal.files.remove(id);
+        }
         cx.notify();
     }
 
@@ -505,7 +514,18 @@ impl Shell {
     /// What the line above the page says of files, for native checks.
     #[doc(hidden)]
     pub fn file_line(&self) -> Option<String> {
-        self.shown_file().map(|(item, waiting)| item.says(waiting))
+        let (item, waiting) = self.shown_file()?;
+        Some(self.names_tab(item, item.says(waiting)))
+    }
+
+    /// `says`, and that a tab which is not on show asks it.
+    fn names_tab(&self, item: &Item, says: String) -> String {
+        let place = self.file_place();
+        let here = place.is_some_and(|(kind, tab)| item.of(&kind, tab));
+        match here || !item.open() {
+            true => says,
+            false => format!("Another tab: {says}"),
+        }
     }
 
     /// The bar above one of the window's own pages, about its files.
@@ -527,7 +547,7 @@ impl Shell {
     pub(in crate::macos) fn file_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (item, waiting) = self.shown_file()?;
         let theme = cx.theme();
-        let (id, says) = (item.request.id, item.says(waiting));
+        let (id, says) = (item.request.id, self.names_tab(item, item.says(waiting)));
         let choices: &[(&str, &str, Choice)] = match (&item.state, item.name().is_some()) {
             (State::Asking, true) => &[
                 ("file-save", "Save", Choice::Save),
@@ -550,7 +570,7 @@ impl Shell {
             _ => theme.foreground,
         };
         // Only for what the line leaves out: a hint covers the buttons.
-        let full = item.says_within(waiting, usize::MAX, usize::MAX);
+        let full = self.names_tab(item, item.says_within(waiting, usize::MAX, usize::MAX));
         let full = Some(full).filter(|full| *full != says);
         // Another line is another element, or the old one's hint would stay.
         let line = gpui::SharedString::from(format!("file-line-{id}-{says}"));
@@ -724,7 +744,15 @@ mod tests {
             shell.save_file(5, "/tmp/elsewhere/e.pdf".into(), false, cx);
             event!(FileEvent::Saved(5, true));
             assert_eq!(says(shell), "“e.pdf” was saved.");
-            shell.personal.files.remove(5);
+            // One that starts is not hidden by it.
+            event!(download(6, "t1", "f.pdf"));
+            shell.save_file(6, "/tmp/elsewhere/f.pdf".into(), false, cx);
+            assert_eq!(says(shell), "Downloading “f.pdf”…");
+            event!(FileEvent::Saved(6, false));
+            event!(download(7, "t1", "g.pdf"));
+            shell.save_file(7, "/tmp/elsewhere/g.pdf".into(), false, cx);
+            assert_eq!(says(shell), "Downloading “g.pdf”…");
+            shell.personal.files.remove(7);
             assert_eq!(shell.file_line(), None);
             // A question comes before what is done.
             event!(download(4, "t1", "d.pdf"));
@@ -929,7 +957,7 @@ mod tests {
 
             // The question of a hidden tab waits below the tab's own.
             event!("w1", asked(1, "t2", files()));
-            assert_eq!(says(shell), "shop.example asks for a file.");
+            assert_eq!(says(shell), "Another tab: shop.example asks for a file.");
             event!("w1", download(2, "t1", "a.pdf"));
             assert_eq!(says(shell), "Save “a.pdf” from shop.example? (1 of 2)");
             shell.answer_file(2, Choice::No, window, cx);

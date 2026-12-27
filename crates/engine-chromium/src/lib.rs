@@ -9946,19 +9946,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_upload_before_the_app_is_asked_answers_the_picker() {
+    async fn an_upload_as_the_picker_opens_is_not_followed_by_a_cancel() {
         use clast_browser_engine::{
-            AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome,
+            AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, Moment,
             UploadFile,
         };
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        /// Has the agent upload its file before it takes the request.
+        /// Has the agent upload its file as the page asks, before the engine
+        /// has looked at the input.
         struct App {
             context: std::sync::Weak<ChromiumContext>,
             state: tokio::sync::watch::Sender<AppState>,
             input: std::sync::OnceLock<String>,
-            asked: std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<AppAnswer>>>,
-            over: Arc<tokio::sync::Notify>,
+            moments: AtomicU64,
+            asked: tokio::sync::Notify,
         }
 
         impl AppRequests for App {
@@ -9966,34 +9968,34 @@ mod tests {
                 self.state.subscribe()
             }
 
+            fn moment(&self, tab: &TabId) -> Moment {
+                let uploads = self.moments.fetch_add(1, Ordering::SeqCst).min(1);
+                if uploads == 0 {
+                    let context = self.context.upgrade().unwrap();
+                    let file = [UploadFile {
+                        name: "agent.txt".into(),
+                        mime: "text/plain".into(),
+                        bytes: b"agent".to_vec().into(),
+                    }];
+                    let upload = context.upload(tab, self.input.get().unwrap(), &file);
+                    let runtime = tokio::runtime::Handle::current();
+                    tokio::task::block_in_place(|| runtime.block_on(upload).unwrap());
+                }
+                Moment {
+                    by_person: false,
+                    uploads,
+                }
+            }
+
             fn request(
                 &self,
-                tab: &TabId,
+                _: &TabId,
                 _: String,
                 _: AppWant,
                 _: &[String],
             ) -> Option<AppDecision> {
-                let context = self.context.upgrade().unwrap();
-                let file = UploadFile {
-                    name: "agent.txt".into(),
-                    mime: "text/plain".into(),
-                    bytes: b"agent".to_vec().into(),
-                };
-                let upload = async {
-                    context
-                        .upload(tab, self.input.get().unwrap(), &[file])
-                        .await
-                };
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(upload).unwrap();
-                });
-                let (send, receive) = tokio::sync::oneshot::channel();
-                self.asked.lock().unwrap().push(send);
-                let over = self.over.clone();
-                Some(AppDecision::new(1, receive, move || {
-                    over.notify_one();
-                    true
-                }))
+                self.asked.notify_one();
+                None
             }
 
             fn cancel(&self, _: Option<&TabId>) {}
@@ -10003,13 +10005,12 @@ mod tests {
 
         let (_chromium, context) = launched().await;
         let context = Arc::new(context);
-        let over = Arc::new(tokio::sync::Notify::new());
         let app = Arc::new(App {
             context: Arc::downgrade(&context),
             state: tokio::sync::watch::channel(AppState::Attached).0,
             input: Default::default(),
+            moments: Default::default(),
             asked: Default::default(),
-            over: over.clone(),
         });
         context.set_app_requests(app.clone());
         let page = "data:text/html,<input type=file \
@@ -10018,9 +10019,11 @@ mod tests {
         let input = context.locate(&tab, "input").await.unwrap().unwrap().r#ref;
         app.input.set(input.clone()).unwrap();
         context.click(&tab, &input).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(8), over.notified())
+        tokio::time::timeout(Duration::from_secs(8), app.asked.notified())
             .await
-            .expect("the question outlived the upload");
+            .expect("the picker did not ask");
+        // A cancel would come right after.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(context.tab_info(&tab).await.unwrap().title, "agent.txt");
     }
 
