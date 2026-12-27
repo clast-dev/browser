@@ -265,7 +265,26 @@ const ELEMENT_BOX: &str = "(node, reveals) => {
     HELPERS;
     if (!node?.isConnected) return { status: 'stale' };
     if (visualViewport?.scale !== 1) return { status: 'unsupported' };
-    if (reveals) reveal(node, new Map(), true);
+    // A script cannot see the slot of a closed shadow root, only WebKit's own
+    // scrolling reaches a part in one. That part stays where it is then
+    // (#1002); all others go back before anything is drawn.
+    const reachClosed = () => {
+        const [leftOf, topOf] = [getter(Element, 'scrollLeft'), getter(Element, 'scrollTop')];
+        const seen = [];
+        for (let n = node; n; n = up(n)) seen.push([n, leftOf(n), topOf(n)]);
+        const shadowOf = getter(Element, 'shadowRoot');
+        if (!seen.slice(1).some(([n]) => n.localName.includes('-') && !shadowOf(n))) return;
+        Element.prototype.scrollIntoView.call(node,
+            { block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        for (const [n, left, top] of seen) {
+            if (leftOf(n) === left && topOf(n) === top) continue;
+            Element.prototype.scrollTo.call(n, { left, top, behavior: 'instant' });
+        }
+    };
+    if (reveals) {
+        reachClosed();
+        reveal(node, new Map(), true);
+    }
     const frame = frameOf(node);
     if (!frame.rect[2] || !frame.rect[3] || getComputedStyle(node).visibility !== 'visible') {
         return { status: 'hidden' };
@@ -307,8 +326,8 @@ fn element_screenshot(
         let before = format!(
             "(() => {{ \
              if (!globalThis.__clastPutBack) {{ \
-               globalThis.__clastPutBack = () => {{ {PUT_BACK} }}; \
-               addEventListener('pagehide', globalThis.__clastPutBack); \
+               const putBack = globalThis.__clastPutBack = () => {{ {PUT_BACK} }}; \
+               addEventListener('pagehide', (event) => {{ if (event.isTrusted) putBack(); }}); \
              }} \
              globalThis.__clastPutBack(); \
              let box; \

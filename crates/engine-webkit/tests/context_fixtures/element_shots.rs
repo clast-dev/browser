@@ -14,7 +14,7 @@ use tokio::runtime::Runtime;
 
 use super::element_page::{PAGE, SCROLL, SCROLLED, assert_whole, decode};
 use super::support::eval_in_world;
-use super::{eval, ref_of, run_on_worker};
+use super::{eval, fixture_url, ref_of, run_on_worker};
 
 const AT: &str = "[100,4304,0,0,7,11,3,5]";
 
@@ -137,6 +137,13 @@ impl Page<'_> {
         let green = pixels.iter().filter(|p| p[1] > 150 && p[0] < 100).count();
         assert!((330..=420).contains(&green), "{green} of 400 pixels");
         assert_eq!(self.scrolled(), AT);
+
+        // Only the part in the closed shadow root stays moved (#1002).
+        assert_whole(&self.shoot("slotted", true).unwrap().png, "slotted");
+        let at = self.scrolled();
+        assert!(at.starts_with("[100,4304,0,0,7,11,") && at != AT, "{at}");
+        self.eval("panel.scrollTo(3, 5); ''");
+        assert_eq!(self.scrolled(), AT);
         println!("an_elements_screenshot_leaves_the_page_where_it_was_scrolled passed");
     }
 
@@ -220,6 +227,22 @@ impl Page<'_> {
         );
         let _ = self.shoot("section", true);
         assert_eq!(self.eval("hidden.style.contentVisibility"), "hidden");
+        // The same value without `!important`, and one axis of `overflow`.
+        self.eval(
+            "const mixed = document.querySelector('.mixed'); \
+             const edit = new MutationObserver(() => { edit.disconnect(); \
+               mixed.style.setProperty('content-visibility', 'visible'); \
+               mixed.style.setProperty('overflow-x', 'hidden') }); \
+             edit.observe(mixed, {attributes: true}); ''",
+        );
+        let _ = self.shoot("mixed", true);
+        assert_eq!(
+            self.eval(
+                "String(['content-visibility', 'overflow-x'].map((name) => \
+                 mixed.style.getPropertyValue(name) + mixed.style.getPropertyPriority(name)))"
+            ),
+            "visible,hidden"
+        );
 
         // An earlier capture's changes go first, and when the page is left.
         let left_behind = || {
@@ -235,7 +258,19 @@ impl Page<'_> {
         assert_eq!(self.eval("String(list.scrollTop)"), "0");
         left_behind();
         self.eval("dispatchEvent(new PageTransitionEvent('pagehide')); ''");
-        assert_eq!(self.eval("String(list.scrollTop)"), "0");
+        assert_eq!(
+            self.eval("String(list.scrollTop)"),
+            "50",
+            "a page's own event"
+        );
+        self.eval("window.kept = true; ''");
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            let other = fixture_url("counter.html");
+            context.navigate(&tab, &other).await.unwrap();
+            context.back(&tab).await.unwrap();
+        });
+        assert_eq!(self.eval("String([window.kept, list.scrollTop])"), "true,0");
         println!("an_element_screenshot_puts_back_only_its_own_changes passed");
     }
 

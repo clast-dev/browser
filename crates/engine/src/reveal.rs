@@ -149,9 +149,17 @@ pub const PUT_BACK: &str =
 for (const { n, style, bare, set, text, during } of globalThis.__clastRevealed?.styled ?? []) {
     const edited = Element.prototype.getAttribute.call(n, 'style') !== during;
     // What the page set meanwhile stays.
-    const ours = set.filter(({ name, value }) => style.getPropertyValue(name) === value);
-    for (const { name } of ours) style.removeProperty(name);
-    for (const { was } of ours) if (was[1]) style.setProperty(...was);
+    const again = [];
+    const theirs = set.filter(({ name, value }) => style.getPropertyValue(name) !== value
+        || style.getPropertyPriority(name) !== 'important');
+    for (const { name, was } of set) {
+        if (theirs.some((other) => other.name === name)) continue;
+        style.removeProperty(name);
+        // `overflow` would also set the axis the page has changed.
+        const whole = theirs.every((other) => other.was[0] !== was[0]);
+        if (was[1] && whole) again.push(was);
+    }
+    for (const was of again) style.setProperty(...was);
     // Last: a page's policy can refuse a style given as text.
     if (text !== null && !edited) Element.prototype.setAttribute.call(n, 'style', text);
     // Chromium removes only an attribute it has written, which reading it does.
