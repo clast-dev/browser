@@ -47,7 +47,7 @@ impl NotesPanel {
         frame: &Frame,
         cx: &mut Context<Shell>,
     ) -> (bool, Option<Unsent>) {
-        let unsent = self.view.read(cx).unsent(cx);
+        let unsent = self.view.read(cx).unsent_edit(cx);
         self.view.update(cx, |view, cx| view.set_frame(frame, cx));
         let kept = self.view.read(cx).edit_focus(cx).is_some();
         let drafted = frame.active().is_some_and(|active| {

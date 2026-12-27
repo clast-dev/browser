@@ -70,6 +70,8 @@ struct Words {
     /// The address of the page they were written on.
     page: String,
     text: String,
+    /// They were sent off, and nobody said what became of them.
+    unanswered: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,11 +84,16 @@ enum Writing {
 impl Words {
     fn notice(&self) -> String {
         let Self { page, text, .. } = self;
-        match self.of {
-            Writing::Note => format!("Your note on {page} was not added: {text}"),
-            Writing::Edit => format!("Your edit of a note on {page} was not saved: {text}"),
-            Writing::Reply => format!("Your reply to a note on {page} was not sent: {text}"),
-        }
+        let (what, done) = match self.of {
+            Writing::Note => ("note on", "added"),
+            Writing::Edit => ("edit of a note on", "saved"),
+            Writing::Reply => ("reply to a note on", "sent"),
+        };
+        let was = match self.unanswered {
+            true => "may not have been",
+            false => "was not",
+        };
+        format!("Your {what} {page} {was} {done}: {text}")
     }
 }
 
@@ -99,6 +106,7 @@ impl From<Unsent> for Words {
             },
             page: unsent.page,
             text: unsent.text.into(),
+            unanswered: unsent.pending,
         }
     }
 }
@@ -129,7 +137,13 @@ impl Unfinished {
         };
         let words: Vec<_> = self.adding.extract_if(.., ours).collect();
         if !taken {
-            words.into_iter().for_each(|(_, words)| self.lose(words));
+            for (_, words) in words {
+                let unanswered = done == Done::Ended;
+                self.lose(Words {
+                    unanswered,
+                    ..words
+                });
+            }
         }
     }
 }
@@ -431,11 +445,14 @@ impl Shell {
         if let Some(words) = words.filter(|_| gone) {
             self.unfinished.lose(words);
         }
-        let answered = matches!(done, Done::Add | Done::Ended);
-        let adding = notes.adding.take_if(|_| answered);
-        if let Some(words) = adding.filter(|_| done == Done::Ended || error.is_some()) {
+        let unanswered = done == Done::Ended;
+        let adding = notes.adding.take_if(|_| unanswered || done == Done::Add);
+        if let Some(words) = adding.filter(|_| unanswered || error.is_some()) {
             if gone {
-                self.unfinished.lose(words);
+                self.unfinished.lose(Words {
+                    unanswered,
+                    ..words
+                });
             } else if let Some(editor) = notes.editors.get_mut(id) {
                 editor.settled = false;
             }
@@ -448,8 +465,15 @@ impl Shell {
         let panel = notes.ui.get_or_insert_with(|| NotesPanel::new(cx));
         let (drafted, lost) = panel.sync(&notes.frame, &frame, cx);
         self.notes_visible |= drafted && connected;
-        let saved = done == Done::Edit && error.is_none();
-        self.unfinished.lose_edit(lost.filter(|_| !saved));
+        let lost = match done {
+            Done::Edit if error.is_none() => None,
+            Done::Edit => lost.map(|unsent| Unsent {
+                pending: false,
+                ..unsent
+            }),
+            _ => lost,
+        };
+        self.unfinished.lose_edit(lost);
         notes.frame = frame;
         if done == Done::Edit {
             panel
@@ -468,6 +492,7 @@ impl Shell {
         let editor = notes.editors.get(&notes.tab.as_ref()?.0)?;
         Some(Words {
             of: Writing::Note,
+            unanswered: false,
             page: self
                 .personal_url()
                 .or_else(|| self.watched_url())
@@ -491,7 +516,7 @@ impl Shell {
             self.unfinished.lose(words);
         }
         let panel = watch.notes.ui.as_ref();
-        let Some(unsent) = panel.and_then(|panel| panel.view.read(cx).unsent(cx)) else {
+        let Some(unsent) = panel.and_then(|panel| panel.view.read(cx).unsent_edit(cx)) else {
             return;
         };
         if unsent.pending {
@@ -701,28 +726,50 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_edit_being_saved_is_lost_only_if_the_service_refuses_it(cx: &mut TestAppContext) {
-        for (error, done, left) in [
-            (None, Done::Edit, vec![]),
-            (Some("refused"), Done::Edit, unsaved().to_vec()),
-            (None, Done::Ended, unsaved().to_vec()),
-        ] {
-            let (window, _ends) = shell(cx);
-            let slot = edit_personal(window, cx);
-            window
-                .update(cx, |shell, _, cx| {
-                    let view = shell.notes_view().unwrap().clone();
-                    view.update(cx, |view, cx| view.edit_dispatched(true, cx));
-                    shell.stop_watching(cx);
-                    // The answer to an Add says nothing of the edit.
-                    let added = update(Notes::default(), None, Done::Add);
-                    shell.watched_notes_update(&slot, added, cx);
-                    assert_eq!(lost(shell), [""; 0]);
-                    shell.watched_notes_update(&slot, update(Notes::default(), error, done), cx);
-                    assert_eq!(lost(shell), left);
-                    assert!(shell.unfinished.adding.is_empty());
-                })
-                .unwrap();
+    fn a_watch_that_cannot_start_leaves_the_edit_open(cx: &mut TestAppContext) {
+        let (window, _ends) = shell(cx);
+        edit_personal(window, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                while shell.send(crate::macos::Command::Discover, cx) {}
+                shell.watch_tab("w9".into(), Tab("t9".into()), "Agent".into(), cx);
+                assert!(shell.personal_tab().is_some());
+                assert_eq!(lost(shell), [""; 0]);
+                let panel = shell.notes_view().unwrap().read(cx);
+                assert_eq!(panel.unsent(cx).as_deref(), Some("Darker, please"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_edit_being_saved_is_lost_only_if_the_service_does_not_take_it(cx: &mut TestAppContext) {
+        let unsure = unsaved()[0].replace("was not saved", "may not have been saved");
+        for leaves in [true, false] {
+            for (error, done, left) in [
+                (None, Done::Edit, vec![]),
+                (Some("refused"), Done::Edit, unsaved().to_vec()),
+                (None, Done::Ended, vec![unsure.clone()]),
+            ] {
+                let (window, _ends) = shell(cx);
+                let slot = edit_personal(window, cx);
+                window
+                    .update(cx, |shell, _, cx| {
+                        let view = shell.notes_view().unwrap().clone();
+                        view.update(cx, |view, cx| view.edit_dispatched(true, cx));
+                        if leaves {
+                            shell.stop_watching(cx);
+                            // The answer to an Add says nothing of the edit.
+                            let added = update(Notes::default(), None, Done::Add);
+                            shell.watched_notes_update(&slot, added, cx);
+                        }
+                        assert_eq!(lost(shell), [""; 0]);
+                        let answer = update(Notes::default(), error, done);
+                        shell.watched_notes_update(&slot, answer, cx);
+                        assert_eq!(lost(shell), left);
+                        assert!(shell.unfinished.adding.is_empty());
+                    })
+                    .unwrap();
+            }
         }
     }
 }

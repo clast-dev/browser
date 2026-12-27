@@ -1414,7 +1414,7 @@ impl Shell {
         // A later connection is a new workspace, whose tab ids name other
         // pages: inspection allowed here must not follow an id there.
         self.page.retain_inspectable(|_| false);
-        let unsent = self.notes.view.read(cx).unsent(cx);
+        let unsent = self.notes.view.read(cx).unsent_edit(cx);
         self.unfinished.lose_edit(unsent);
         self.notes = NotesPanel::new(cx);
         // The window keeps the last frame, and the panel lists its notes.

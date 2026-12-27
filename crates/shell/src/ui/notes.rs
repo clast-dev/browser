@@ -369,7 +369,12 @@ impl NotesView {
     }
 
     /// What the person wrote in the panel and has not sent or saved.
-    pub(crate) fn unsent(&self, cx: &App) -> Option<Unsent> {
+    pub(crate) fn unsent(&self, cx: &App) -> Option<SharedString> {
+        self.unsent_edit(cx).map(|unsent| unsent.text)
+    }
+
+    /// The same, with what it was for.
+    pub(crate) fn unsent_edit(&self, cx: &App) -> Option<Unsent> {
         let (edit, note) = (self.edit.as_ref()?, self.edited_note()?);
         let text = edit.input.editor.read(cx).value();
         let reply = edit.kind == EditorKind::Reply;
@@ -791,12 +796,12 @@ impl NotesView {
             return;
         };
         let changed = edit.kind.revision(note) != Some(edit.revision);
-        let (ready, follow_up) = match edit.kind {
-            EditorKind::Edit => (note.request_revision.is_some(), changed),
-            EditorKind::Reply => (!changed && !self.picked_elsewhere(note), false),
+        let ready = match edit.kind {
+            EditorKind::Edit => note.request_revision.is_some(),
+            EditorKind::Reply => changed || !self.picked_elsewhere(note),
         };
         if ready && self.can_submit(edit, cx) {
-            self.submit_note_edit(follow_up, cx);
+            self.submit_note_edit(changed, cx);
         }
     }
 
@@ -2054,7 +2059,7 @@ mod tests {
     fn only_changed_words_are_unsent(cx: &mut TestAppContext) {
         let (view, _, mut window) = panel(cx, &frame(NoteStatus::Draft, None), true);
         let unsent = |window: &mut VisualTestContext| {
-            window.read(|cx| view.read(cx).unsent(cx).map(|unsent| unsent.text))
+            window.read(|cx| view.read(cx).unsent(cx).map(String::from))
         };
         assert_eq!(unsent(&mut window), None);
         click(&mut window, "note-edit-n1");
@@ -2095,7 +2100,7 @@ mod tests {
         ));
 
         note.status = NoteStatus::Answered;
-        frame.notes = NotesFrame::for_panel_test(vec![note], None);
+        frame.notes = NotesFrame::for_panel_test(vec![note.clone()], None);
         cx.update(|cx| {
             view.update(cx, |view, cx| {
                 view.finish_edit(None, cx);
@@ -2109,8 +2114,17 @@ mod tests {
         assert_eq!(events.borrow().len(), heard, "nothing to send");
         press(&mut window, "Darker");
         assert!(matches!(
-            events.borrow().last(),
-            Some(NotesEvent::Act(NotesAction::Reply { text, .. })) if text == "Darker"
+            &events.borrow()[heard..],
+            [NotesEvent::Act(NotesAction::Reply { text, .. })] if text == "Darker"
+        ));
+
+        note.request_revision = Some(3);
+        frame.notes = NotesFrame::for_panel_test(vec![note], None);
+        cx.update(|cx| view.update(cx, |view, cx| view.set_frame(&frame, cx)));
+        press(&mut window, "!");
+        assert!(matches!(
+            &events.borrow()[heard + 1..],
+            [NotesEvent::Act(NotesAction::FollowUp { text, .. })] if text == "Darker!"
         ));
     }
 
