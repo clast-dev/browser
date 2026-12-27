@@ -195,7 +195,7 @@ impl Shell {
         if *kind == Kind::Window && !self.can_act() {
             return false;
         }
-        self.error = None;
+        self.go_on();
         let tab = command.tab().cloned();
         let result = self
             .tabs_of(kind, tab.as_ref(), window, cx)

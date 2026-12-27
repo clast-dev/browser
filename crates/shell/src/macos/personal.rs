@@ -43,6 +43,8 @@ pub(super) enum Reply {
     Unlent(String),
     /// What to say of a dialog the shown tab's agent has yet to answer.
     DialogWaits(Arc<FrameSlot>, Option<String>),
+    /// Whether the shown tab's page crashed and no other has loaded yet.
+    Crashed(Arc<FrameSlot>, bool),
 }
 
 pub(super) fn start(
@@ -433,6 +435,7 @@ impl Shell {
     }
 
     pub(super) fn send_personal(&mut self, request: Request, cx: &mut Context<Self>) -> bool {
+        self.go_on();
         self.error = self.personal.send(request).err();
         cx.notify();
         self.error.is_none()
@@ -628,12 +631,13 @@ impl Shell {
                 }
             }
             Reply::DialogWaits(slot, message) => {
-                let shown = self
-                    .watching
-                    .as_mut()
-                    .filter(|w| Arc::ptr_eq(&w.slot, &slot));
-                if let Some(watch) = shown {
+                if let Some(watch) = self.watching_in(&slot) {
                     watch.waiting = message;
+                }
+            }
+            Reply::Crashed(slot, crashed) => {
+                if let Some(watch) = self.watching_in(&slot) {
+                    watch.crashed = crashed;
                 }
             }
             Reply::Exited => {
@@ -648,6 +652,13 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+
+    /// The watch whose stream fills `slot`, unless a later one replaced it.
+    fn watching_in(&mut self, slot: &Arc<FrameSlot>) -> Option<&mut Watching> {
+        self.watching
+            .as_mut()
+            .filter(|w| Arc::ptr_eq(&w.slot, slot))
     }
 
     /// Follows a change of the personal tabs, of either engine.
@@ -668,7 +679,7 @@ impl Shell {
             TabChange::Closed(tab) => self.personal_closed(&tab, window, cx),
             TabChange::Failed(Some(tab), error) => {
                 if self.personal_tab() == Some(&tab) {
-                    self.error = Some(error);
+                    self.page_trouble(error);
                 }
             }
             TabChange::Failed(None, error) => {
@@ -730,6 +741,9 @@ impl Shell {
                 if claimed && self.personal.share_notice.as_ref() == Some(&tab) {
                     self.drop_share_notice(None);
                 }
+            }
+            ShareReply::Failed(message) if self.personal_tab() == Some(&tab) => {
+                self.page_trouble(message);
             }
             ShareReply::Failed(message) => self.error = Some(message),
             ShareReply::Ended => {
@@ -1425,6 +1439,81 @@ mod tests {
             shell.personal_reply(ended, window, cx);
             assert_eq!(shell.strip(), Some(banner));
             assert_eq!(shell.notice_bar(), None);
+        });
+        shown.unwrap();
+    }
+
+    /// A bar would take its height from the page.
+    #[gpui::test]
+    fn what_goes_wrong_on_a_personal_page_is_said_in_its_strip(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let shown = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(8);
+            shell.personal.requests = Some(requests);
+            let tab = Tab("t1".into());
+            shell.personal.tabs.push(Page::new(tab.clone()));
+            shell.select_personal(tab.clone(), window, cx);
+            let banner = shell.strip();
+            let slot = shell.watching.as_ref().unwrap().slot.clone();
+            let says = |shell: &Shell, said: &str| {
+                assert_eq!(shell.strip().as_deref(), Some(said));
+                assert!(shell.page_wrong().is_some());
+                assert_eq!(shell.error, None);
+            };
+
+            shell.watch_update(&slot, WatchUpdate::Dialog(false, "dismissed".into()), cx);
+            says(shell, "dismissed");
+            shell.watch_update(&slot, WatchUpdate::Clicked, cx);
+            assert_eq!(shell.strip(), banner);
+            assert!(shell.page_wrong().is_none());
+
+            let failed = TabChange::Failed(Some(tab.clone()), "no such host".into());
+            shell.personal_changed(failed, window, cx);
+            says(shell, "no such host");
+            shell.watch_update(&slot, WatchUpdate::DriveFailed("lost".into()), cx);
+            says(shell, "lost");
+            let crash = |crashed| Reply::Crashed(slot.clone(), crashed);
+            shell.personal_reply(crash(true), window, cx);
+            says(shell, crate::PERSONAL_CRASHED);
+            let reload = TabCommand::Load(tab.clone(), Load::Reload);
+            assert!(shell.control(&Kind::Personal, reload, window, cx));
+            shell.personal_reply(crash(false), window, cx);
+            assert_eq!(shell.strip(), banner);
+            // An input refused between two looks at the page, which is back.
+            let refused = WatchUpdate::DriveFailed(crate::PERSONAL_CRASHED.into());
+            shell.watch_update(&slot, refused, cx);
+            assert_eq!(shell.strip(), banner);
+
+            let failed = |tab| Reply::Share(tab, ShareReply::Failed("no code".into()));
+            shell.personal_reply(failed(tab.clone()), window, cx);
+            says(shell, "no code");
+            // Who has the tab shows beside it.
+            let state = |held| {
+                let access = Access { held, agent: None };
+                let shared = Shared {
+                    claimed: true,
+                    pages: [(tab.clone(), access)].into(),
+                };
+                Reply::Share(tab.clone(), ShareReply::State(shared))
+            };
+            shell.personal_reply(state(false), window, cx);
+            says(shell, "An agent has this tab. no code");
+            shell.personal_reply(state(true), window, cx);
+            says(shell, "You have control. no code");
+            shell.personal_reply(state(false), window, cx);
+            shell.watch_update(&slot, WatchUpdate::Clicked, cx);
+            assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_SHARED));
+
+            // Another tab's stays out of this one's strip.
+            shell.personal_reply(failed(Tab("t2".into())), window, cx);
+            assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_SHARED));
+            assert_eq!(shell.error.as_deref(), Some("no code"));
         });
         shown.unwrap();
     }

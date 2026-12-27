@@ -1123,14 +1123,28 @@ impl Shell {
         let personal = self.personal_tab();
         let access = personal.and_then(|tab| self.personal.access(tab));
         let has = access.map(|access| match access.held {
-            true => crate::PERSONAL_HELD,
-            false if self.annotating_watched() => crate::PERSONAL_ANNOTATED,
-            false => crate::PERSONAL_SHARED,
+            true => (crate::PERSONAL_HELD, "You have control."),
+            false if self.annotating_watched() => (crate::PERSONAL_ANNOTATED, "The agent waits."),
+            false => (crate::PERSONAL_SHARED, "An agent has this tab."),
         });
+        if let Some(wrong) = self.page_wrong() {
+            // Who has the tab stays in view, and leaves room for the rest.
+            return Some(match has {
+                Some((_, brief)) => format!("{brief} {wrong}"),
+                None => wrong.to_owned(),
+            });
+        }
         let said = (watch.waiting.as_deref())
             .or(self.personal_notice())
-            .or(has);
+            .or(has.map(|(full, _)| full));
         Some(said.unwrap_or(&watch.banner).to_owned())
+    }
+
+    /// What the strip says went wrong on the personal page below it.
+    fn page_wrong(&self) -> Option<&str> {
+        let watch = self.watching.as_ref()?;
+        let trouble = watch.trouble.as_deref().filter(|_| watch.waiting.is_none());
+        watch.crashed.then_some(crate::PERSONAL_CRASHED).or(trouble)
     }
 
     /// The line above the page, for native checks.
@@ -2958,7 +2972,10 @@ impl Render for Shell {
                                 .px_4()
                                 .py_1()
                                 .text_sm()
-                                .text_color(theme.muted_foreground)
+                                .text_color(match self.page_wrong() {
+                                    Some(_) => theme.danger,
+                                    None => theme.muted_foreground,
+                                })
                                 // Its text alone has the hint, not the room beside it.
                                 .child(
                                     div().flex().flex_1().min_w_0().child(
