@@ -798,7 +798,7 @@ pub struct Shell {
     address_suggestions: AddressSuggestions,
     search_links: search_link::Asked,
     focus: FocusHandle,
-    tab_scroll: ScrollHandle,
+    tabs_ui: sidebar::TabsUi,
     /// The settings view, while it is open.
     settings: Option<settings::SettingsUi>,
     cookie_import: settings::ImportProgress,
@@ -1033,7 +1033,7 @@ impl Shell {
             address_suggestions: AddressSuggestions::default(),
             search_links: search_link::Asked::default(),
             focus: cx.focus_handle(),
-            tab_scroll: ScrollHandle::new(),
+            tabs_ui: sidebar::TabsUi::new(window, cx),
             settings: None,
             cookie_import: settings::ImportProgress::default(),
             password_import: settings::ImportProgress::default(),
@@ -2043,7 +2043,7 @@ impl Shell {
             && let Some(active) = frame.active()
             && let Some(index) = frame.tabs().iter().position(|tab| tab.tab == active.tab)
         {
-            self.tab_scroll.scroll_to_item(index);
+            self.tabs_ui.view.read(cx).scroll_to_item(index);
         }
         if selected {
             self.recording.stop_local(cx);
@@ -5134,7 +5134,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(marks, [("g1", 6, "CC"), ("g2", 7, "CL")]);
-            let tooltip = |tab| sidebar::tab_tooltip(tab, None, &"Page".into(), false);
+            let tooltip = |tab| crate::ui::tabs::tab_tooltip(tab, None, &"Page".into(), false);
             tabs.iter().map(tooltip).collect::<Vec<_>>()
         });
         assert_eq!(

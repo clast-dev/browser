@@ -7,7 +7,7 @@
 // viewport CSS pixels; no `cx`/`cy` for a keyboard click) or `{"kind":"cancel"}`, and
 // is called at most once. The controller has `pick(x, y)`, which picks what is
 // at that viewport point, `cancel()`, which ends the pick like Escape does,
-// and `take()`, which returns the picked element once (the engine turns it
+// `show(visible)`, which hides the highlight for a capture, and `take()`, which returns the picked element once (the engine turns it
 // into its own handle) and then forgets it.
 //
 // The engine keeps a person's presses from the page and calls `pick` instead:
@@ -223,6 +223,8 @@
 			else finish({ kind: 'cancel' });
 		},
 		cancel: () => finish({ kind: 'cancel' }),
+		show: (visible) =>
+			box.style.setProperty('visibility', visible ? 'visible' : 'hidden', 'important'),
 		take: () => {
 			const el = picked;
 			picked = null;

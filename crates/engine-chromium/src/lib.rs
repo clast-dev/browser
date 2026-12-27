@@ -6166,7 +6166,27 @@ impl ChromiumContext {
                 capturing
             }
         };
-        let settled = self.settle_notes(&tab, notes).await?;
+        let gone = || match area {
+            Area::Element(r) => EngineError::StaleRef(r.clone()),
+            _ => EngineError::Engine("page navigated during screenshot; retry".into()),
+        };
+        let settle = async {
+            // The element the person's pointer is on keeps its color for an
+            // agent and in a note's picture.
+            let highlight = match notes {
+                true => None,
+                false => self.hide_highlight(&tab).await?,
+            };
+            Ok((self.settle_notes(&tab, notes).await?, highlight))
+        };
+        let (settled, highlight) = match unless_left(left, settle).await {
+            _ if left() => return Err(gone()),
+            None => return Err(gone()),
+            Some(Err(EngineError::Engine(_))) if self.found_crashed(&tab).await => {
+                return Err(EngineError::PageCrashed);
+            }
+            Some(settled) => settled?,
+        };
         let (engine, captured) = (self.0.clone(), Arc::clone(&tab.0));
         let (done, shot) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -6191,7 +6211,8 @@ impl ChromiumContext {
             // puts the view back.
             let cut = matches!(shot, Some(Err(EngineError::DialogOpened(_))));
             let clipping = capturing.clipping.take_if(|_| cut);
-            let _ = done.send((shot, capturing));
+            // Not before the picture is taken, also when the caller has gone.
+            let _ = done.send((shot, capturing, highlight));
             // The workspace can end before the dialog does.
             drop(engine);
             if clipping.is_some() {
@@ -6205,15 +6226,12 @@ impl ChromiumContext {
                 }
             }
         });
-        let (shot, _capturing) = shot
+        let (shot, _capturing, highlight) = shot
             .await
             .map_err(|error| EngineError::Engine(error.to_string()))?;
-        drop(settled);
+        drop((settled, highlight));
         if left() {
-            return Err(match area {
-                Area::Element(r) => EngineError::StaleRef(r.clone()),
-                _ => EngineError::Engine("page navigated during screenshot; retry".into()),
-            });
+            return Err(gone());
         }
         let shot = match shot.expect("the page is still the one captured") {
             // A capture can fail just before Chromium reports the crash that
@@ -9393,6 +9411,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn note_badges_leave_the_text_they_mark_readable_and_never_meet() {
+        use clast_browser_engine::MarkerTarget;
+
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<style>body{margin:0}a,input{position:absolute}</style>\
+                 <a href='/top' style='left:0;top:0'>At the top</a>\
+                 <a href='/in' style='left:40px;top:200px'>Sign in</a>\
+                 <input id='edge' style='right:0;top:300px;width:20px'>\
+                 <input id='corner' style='right:0;top:21px;width:20px'>\
+                 <div id='tall' style='height:100vh'></div>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let revision = context.tab_info(&tab).await.unwrap().revision;
+        let selectors = [
+            "a[href='/top']",
+            "a[href='/in']",
+            "#edge",
+            "#corner",
+            "#tall",
+        ];
+        let mut markers = Vec::new();
+        for (selector, notes) in selectors.into_iter().zip([2, 3, 2, 3, 2]) {
+            let r#ref = context.locate(&tab, selector).await.unwrap().unwrap().r#ref;
+            for _ in 0..notes {
+                markers.push(MarkerTarget {
+                    note: format!("n{}", markers.len() + 1),
+                    r#ref: r#ref.clone(),
+                    ..MarkerTarget::default()
+                });
+            }
+        }
+        let placed = context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        assert_eq!(placed.drawn.len(), markers.len(), "{placed:?}");
+        let rects = context
+            .in_world(
+                &page,
+                &format!(
+                    "(() => {{ const rect = (el) => {{ \
+                         const r = el.getBoundingClientRect(); \
+                         return [r.left, r.top, r.right, r.bottom]; }}; \
+                     return [ \
+                         Array.from(__clastOverlay.root.children, (box) => rect(box.firstChild)), \
+                         {}.map((selector) => rect(document.querySelector(selector))), \
+                         [0, 0, innerWidth, innerHeight], \
+                     ]; }})()",
+                    json!(selectors)
+                ),
+            )
+            .await
+            .unwrap();
+        let (badges, elements, view): (Vec<[f64; 4]>, Vec<[f64; 4]>, [f64; 4]) =
+            serde_json::from_value(rects).unwrap();
+        let meet =
+            |a: &[f64; 4], b: &[f64; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        for (n, badge) in badges.iter().enumerate() {
+            let inside = badge[0] >= view[0] && badge[1] >= view[1];
+            assert!(
+                inside && badge[2] <= view[2] && badge[3] <= view[3],
+                "n{} {badge:?} is outside {view:?}",
+                n + 1
+            );
+            // The last element fills the view: only its own room is left.
+            for element in &elements[..4] {
+                let covers = n + 2 < badges.len() && meet(badge, element);
+                assert!(!covers, "n{} {badge:?} covers {element:?}", n + 1);
+            }
+            for other in &badges[n + 1..] {
+                assert!(!meet(badge, other), "n{} {badge:?} meets {other:?}", n + 1);
+            }
+        }
+        assert_eq!(
+            badges[0][1], elements[0][3],
+            "below, at the top of the page"
+        );
+        assert_eq!(badges[2][3], elements[1][1], "above, elsewhere");
+    }
+
+    #[tokio::test]
+    async fn note_badges_follow_a_swap_and_survive_a_page_that_takes_them_out() {
+        use clast_browser_engine::MarkerTarget;
+
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<style>b{position:absolute;left:40px;top:90px}</style>\
+                 <b id='one'>Same</b><b id='two' style='visibility:hidden'>Same</b>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let revision = context.tab_info(&tab).await.unwrap().revision;
+        let mut markers = Vec::new();
+        for selector in ["#one", "#two"] {
+            markers.push(MarkerTarget {
+                note: selector.into(),
+                r#ref: context.locate(&tab, selector).await.unwrap().unwrap().r#ref,
+                ..MarkerTarget::default()
+            });
+        }
+        let placed = context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        assert_eq!((placed.drawn.len(), placed.hidden.len()), (1, 1));
+        let bottom = "Array.from(__clastOverlay.root.children) \
+             .find((box) => !box.hidden).firstChild.getBoundingClientRect().bottom";
+        assert_eq!(context.in_world(&page, bottom).await.unwrap(), 90);
+        let settles = async |expression: &str, wanted: Value| {
+            let settled = tokio::time::timeout(Duration::from_secs(10), async {
+                while context.in_world(&page, expression).await.unwrap() != wanted {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            assert!(settled.await.is_ok(), "{expression} is not {wanted}");
+        };
+        // Until the overlay's own timer has had its turn.
+        let later = "new Promise((done) => setTimeout(done, 700))";
+        let swap = "one.style.visibility = 'hidden'; two.style.visibility = 'visible';";
+        let wait = async |change: &str| {
+            let params = json!({
+                "expression": format!("{change} {later}"),
+                "awaitPromise": true,
+            });
+            let ran = context.call(&page, "Runtime.evaluate", params);
+            let ran = tokio::time::timeout(Duration::from_secs(10), ran).await;
+            ran.expect("the page still runs").unwrap();
+        };
+        wait(swap).await;
+        let shown =
+            format!("[{bottom}, Array.from(__clastOverlay.root.children, (b) => b.hidden)]");
+        settles(&shown, json!([90, [true, false]])).await;
+
+        // Badges set while the page hides the host have no size to place yet.
+        let host = "document.querySelector('[popover]')";
+        wait(&format!(
+            "{host}.style.setProperty('display', 'none', 'important');"
+        ))
+        .await;
+        let set = context.set_markers(&tab, Some(revision), &markers);
+        let set = tokio::time::timeout(Duration::from_secs(10), set).await;
+        set.expect("the page still runs").unwrap();
+        wait(&format!("{host}.style.removeProperty('display');")).await;
+        settles(&shown, json!([90, [true, false]])).await;
+        wait(&format!("{host}.remove(); two.style.top = '150px';")).await;
+        wait("one.style.visibility = 'visible';").await;
+        let placed = context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        assert_eq!(placed.drawn.len(), 2);
+    }
+
+    #[tokio::test]
     async fn note_markers_keep_their_own_layer_and_stay_out_of_captures() {
         use clast_browser_engine::{MarkerPlacement, MarkerTarget};
 
@@ -9662,6 +9840,68 @@ mod tests {
         }
     }
 
+    /// An anchor from before `shown` counts the text of scripts and styles, and
+    /// is compared with it, or it could name another element.
+    #[tokio::test]
+    async fn an_anchor_compares_texts_the_way_it_was_saved() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<h2><style>/*Cart*/</style>Items</h2>\
+                 <div id=coded><style>/*Old*/ </style>Delete</div>\
+                 <div id=plain>/*Old*/ Delete</div><p id=save>Save</p>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let eval = async |expression: String| {
+            let params = json!({ "expression": expression, "returnByValue": true });
+            let reply = context.call(&page, "Runtime.evaluate", params).await;
+            reply.unwrap()["result"]["value"].clone()
+        };
+        let describe = async |id: &str| {
+            let anchor = eval(format!(
+                "({})('describe', document.getElementById('{id}'))",
+                anchor_expression()
+            ));
+            serde_json::from_str::<Value>(anchor.await.as_str().unwrap()).unwrap()
+        };
+        let named = async |anchor: &Value| {
+            let anchor = anchor.to_string();
+            let found = context.find_anchor(&tab, &anchor).await.unwrap();
+            let AnchorMatch::Found { r#ref } = context.lookup_anchor(&tab, &anchor).await.unwrap()
+            else {
+                return (found, None);
+            };
+            (found, Some(r#ref))
+        };
+        let at = async |selector: &str| {
+            let found = context.locate(&tab, selector).await.unwrap().unwrap();
+            (Some(found.r#ref.clone()), Some(found.r#ref))
+        };
+
+        let coded = describe("coded").await;
+        assert_eq!(
+            [&coded["text"], &coded["context"]["text"]],
+            ["Delete", "Items"]
+        );
+        assert_eq!(named(&coded).await, at("#coded").await);
+        let mut old = coded.clone();
+        old.as_object_mut().unwrap().remove("shown");
+        old["text"] = json!("/*Old*/ Delete");
+        old["context"]["text"] = json!("/*Cart*/Items");
+        // The plain one reads the same to an old anchor, which the path tells
+        // apart and a strict lookup does not.
+        old["lookalikes"] = json!(2);
+        old["strict"]["count"] = json!(2);
+        assert_eq!(named(&old).await, (at("#coded").await.0, None));
+
+        let save = describe("save").await;
+        assert_eq!(named(&save).await, at("#save").await);
+        eval("save.innerHTML = '<script type=x>Save</script>'".into()).await;
+        assert_eq!(named(&save).await, (None, None));
+    }
+
     #[tokio::test]
     async fn an_anchor_names_an_element_as_the_snapshot_does() {
         let (_chromium, context) = launched().await;
@@ -9676,7 +9916,8 @@ mod tests {
                  <section id=part aria-labelledby=t>Text</section><section id=bare>Text</section>\
                  <ul id=list aria-label=Todo><li id=item aria-label=First>One</li></ul>\
                  <ul id=unlisted role=none><li>One</li></ul><img id=logo alt=Logo>\
-                 <form id=form name=role aria-label=Search><input name=getAttribute></form>",
+                 <form id=form name=role aria-label=Search><input name=getAttribute></form>\
+                 <div id=coded><style>b{color:red} </style><b>Seen </b><script>let shown;</script></div>",
             ))
             .await
             .unwrap();
@@ -9725,6 +9966,9 @@ mod tests {
                 "{anchor}"
             );
         }
+
+        let coded = describe("coded").await;
+        assert_eq!(coded["text"], "Seen");
 
         // An anchor from before it had them.
         let mut old = describe("menu").await;
