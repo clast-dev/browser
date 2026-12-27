@@ -1756,7 +1756,10 @@ fn profile_of(host: u32) -> PathBuf {
 
 #[tokio::test]
 async fn a_killed_host_leaves_no_profile() {
-    let (service, base) = (Service::start().await, fixtures().await);
+    // Its own folder: no other test's Firefox removes the profile.
+    let temp = tempfile::tempdir().unwrap();
+    let service = Service::in_temp(temp.path(), &[]).await;
+    let base = fixtures().await;
     let mut ws = service.firefox_workspace().await;
     let tab = ws
         .open_tab(Some(&format!("{base}/counter.html")))
@@ -1861,7 +1864,8 @@ async fn a_killed_service_leaves_no_profile_after_the_next_start() {
     let host = service.hosts()[0];
     let profile = profile_of(host);
     let everything = tree(host);
-    // The host could still clean up after the service.
+    // Neither gets to clean up after the other.
+    kill("-STOP", service.child.id());
     kill("-KILL", host);
     exits_after(&mut service, "-KILL").await;
     gone(&everything, "the host and its Firefox").await;

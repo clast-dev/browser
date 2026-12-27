@@ -265,19 +265,24 @@ impl Firefox {
 
     /// Starts `exe` headless with a fresh profile and opens a BiDi session.
     pub async fn launch(exe: &Path) -> Result<Self> {
-        Self::launch_unless(exe, std::future::pending()).await
+        Self::launch_unless(exe, "", std::future::pending()).await
     }
 
     /// [`Firefox::launch`], given up once `stopped` resolves. A start that
     /// fails or is given up returns once the process and its profile are gone.
-    pub async fn launch_unless(exe: &Path, stopped: impl Future<Output = ()>) -> Result<Self> {
+    /// The profile's name ends with `tag`, for [`remove_profile`].
+    pub async fn launch_unless(
+        exe: &Path,
+        tag: &str,
+        stopped: impl Future<Output = ()>,
+    ) -> Result<Self> {
         let (removed, mut gone) = watch::channel(());
         let started = tokio::select! {
             // First, so that a signal `stopped` waits for is handled before
             // there is a profile.
             biased;
             () = stopped => Err(engine("stopped while Firefox started")),
-            started = Self::start(exe, removed, gone.clone()) => started,
+            started = Self::start(exe, tag, removed, gone.clone()) => started,
         };
         if started.is_err() {
             let _ = gone.changed().await;
@@ -288,10 +293,11 @@ impl Firefox {
     /// `removed` is dropped once the process and its profile are gone.
     async fn start(
         exe: &Path,
+        tag: &str,
         removed: watch::Sender<()>,
         gone: watch::Receiver<()>,
     ) -> Result<Self> {
-        let profile = new_profile(&std::env::temp_dir())?;
+        let profile = new_profile(&std::env::temp_dir(), tag)?;
         // Firefox leaves files in its temporary folder, such as an add-on it
         // downloaded. This one goes with the profile.
         let temp = profile.path().join("tmp");
@@ -436,10 +442,11 @@ const PROFILE_PREFIX: &str = "clast-firefox-";
 /// its [`Firefox`] ends, but a process that exits first (an early return, a
 /// SIGKILL) cannot remove it, so this first removes the profiles in `dir`
 /// whose process is gone.
-fn new_profile(dir: &Path) -> Result<tempfile::TempDir> {
+fn new_profile(dir: &Path, tag: &str) -> Result<tempfile::TempDir> {
     sweep_profiles(dir);
     tempfile::Builder::new()
         .prefix(&format!("{PROFILE_PREFIX}{}-", std::process::id()))
+        .suffix(tag)
         .tempdir_in(dir)
         .map_err(|e| engine(format!("profile: {e}")))
 }
@@ -476,13 +483,18 @@ fn profiles(dir: &Path) -> Vec<(u32, PathBuf)> {
 /// profile.
 const WRITERS_GONE: Duration = Duration::from_secs(2);
 
-/// Removes the profiles that process `owner`, now gone, left behind. Blocks.
-pub fn remove_profiles_of(owner: u32) -> std::io::Result<()> {
+/// Removes the profile named with `tag`, if its process, now gone, left it
+/// behind. Blocks.
+pub fn remove_profile(tag: &str) -> std::io::Result<()> {
     let deadline = Instant::now() + WRITERS_GONE;
     loop {
         let mut removed = Ok(());
-        for (of, profile) in profiles(&std::env::temp_dir()) {
-            if of == owner {
+        for (_, profile) in profiles(&std::env::temp_dir()) {
+            if profile
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(tag.as_bytes())
+            {
                 removed = removed.and(std::fs::remove_dir_all(profile));
             }
         }
@@ -2101,9 +2113,9 @@ mod tests {
             std::fs::create_dir(path).unwrap();
             std::fs::write(path.join("user.js"), PREFS).unwrap();
         }
-        let earlier = new_profile(dir.path()).unwrap();
+        let earlier = new_profile(dir.path(), "").unwrap();
 
-        let current = new_profile(dir.path()).unwrap();
+        let current = new_profile(dir.path(), "").unwrap();
 
         assert!(!leaked.exists(), "an ended process's profile is removed");
         assert!(other.exists(), "other directories stay");

@@ -239,7 +239,7 @@ pub struct Service {
     session_browsers: std::sync::OnceLock<SessionBrowsers>,
     /// Set by [`Service::close_browsers`]: no browser starts after it.
     browsers_closed: AtomicBool,
-    /// Read-locked by each Firefox host until its process is gone.
+    /// Read-locked by each Firefox host until it and its profile are gone.
     firefox_hosts_run: Arc<tokio::sync::RwLock<()>>,
     relaunch: Option<Relaunch>,
     /// [`Engine::forget_cookies`] of this service's engine, known from its
@@ -7698,14 +7698,17 @@ impl Service {
         // to serve, and its calls answer `host_unavailable` meanwhile.
         let (service, weak, flag) = (self.me.clone(), Arc::downgrade(ws), exited.clone());
         let (process, output) = launcher
-            .spawn(host_token, move || {
-                flag.store(true, Ordering::SeqCst);
-                if let (Some(service), Some(ws)) = (service.upgrade(), weak.upgrade()) {
-                    ws.host_lost.store(true, Ordering::SeqCst);
-                    service.begin_end(&ws);
-                }
-                drop(runs);
-            })
+            .spawn(
+                host_token,
+                move || {
+                    flag.store(true, Ordering::SeqCst);
+                    if let (Some(service), Some(ws)) = (service.upgrade(), weak.upgrade()) {
+                        ws.host_lost.store(true, Ordering::SeqCst);
+                        service.begin_end(&ws);
+                    }
+                },
+                runs,
+            )
             .await
             .map_err(|e| err(ErrorCode::Engine, &format!("start the Firefox host: {e}")))?;
         {

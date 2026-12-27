@@ -22,7 +22,7 @@ use clast_browser_engine::{
     TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_firefox::{
-    CAPABILITIES, Firefox, FirefoxContext, Status, ensure_firefox, remove_profiles_of,
+    CAPABILITIES, Firefox, FirefoxContext, Status, ensure_firefox, remove_profile,
 };
 use clast_browser_engine_hosted::{HostedContext, holds_its_tab};
 use clast_browser_protocol::{
@@ -77,12 +77,15 @@ impl HostProcess {
 impl Launcher {
     /// Starts the host for the workspace whose host token is `token`.
     /// Returns its process handle and the pipe carrying its install status.
-    /// `exited` runs once the process is gone, however it ended.
+    /// `exited` runs once the process is gone, however it ended; `runs` is
+    /// held until its profile is gone too.
     pub(crate) async fn spawn(
         &self,
         token: &str,
         exited: impl FnOnce() + Send + 'static,
+        runs: tokio::sync::OwnedRwLockReadGuard<()>,
     ) -> std::io::Result<(HostProcess, ChildStdout)> {
+        let tag = format!("-{}", &crate::random_hex()[..16]);
         let freeze_after = self.freeze_after.map(|idle| idle.as_millis().to_string());
         let mut child = Command::new(&self.exe)
             .arg("firefox-host")
@@ -90,6 +93,8 @@ impl Launcher {
             .arg(&self.socket)
             .arg("--cache-dir")
             .arg(&self.cache_dir)
+            .arg("--profile-tag")
+            .arg(&tag)
             .args(freeze_after.iter().flat_map(|ms| ["--freeze-after", ms]))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -113,13 +118,14 @@ impl Launcher {
                 _ = child.wait() => {}
                 _ = killed => terminate(&mut child).await,
             }
+            exited();
+            drop(reaped);
             // A host that was killed could not.
-            let removed = tokio::task::spawn_blocking(move || remove_profiles_of(pid)).await;
+            let removed = tokio::task::spawn_blocking(move || remove_profile(&tag)).await;
             if let Ok(Err(e)) = removed {
                 eprintln!("clast-browserd: a Firefox profile stays in the temporary folder: {e}");
             }
-            exited();
-            drop(reaped);
+            drop(runs);
         });
         Ok((
             HostProcess {
@@ -206,6 +212,7 @@ async fn terminate(child: &mut Child) {
 pub(crate) async fn run(
     socket: &Path,
     cache_dir: PathBuf,
+    profile_tag: &str,
     freeze_after: Option<Duration>,
 ) -> Result<(), String> {
     let mut token = String::new();
@@ -236,7 +243,7 @@ pub(crate) async fn run(
         }
     });
     let start = std::time::Instant::now();
-    let firefox = Firefox::launch_unless(&exe, stopped.as_mut())
+    let firefox = Firefox::launch_unless(&exe, profile_tag, stopped.as_mut())
         .await
         .map_err(|e| format!("start firefox: {e}"))?;
     let ended = {
