@@ -18,6 +18,8 @@ mod console;
 mod dialogs;
 #[path = "engine.rs"]
 mod engine;
+#[path = "files.rs"]
+mod files;
 #[path = "full_page.rs"]
 mod full_page;
 #[path = "../../../../tests/support/inspect.rs"]
@@ -78,6 +80,7 @@ pub(super) fn run() {
             tabs::exercise_tabs(&engine).await;
             select::select_option_chooses_by_value_or_label_with_change_events(&engine).await;
             upload::exercise_upload(&engine).await;
+            files::exercise_files(&engine).await;
             dialogs::dialogs_block_the_page_until_answered(&engine).await;
             console::the_console_is_recorded_as_on_chromium(&engine).await;
             passwords::a_page_that_copies_a_password_shows_it_nowhere(&engine).await;

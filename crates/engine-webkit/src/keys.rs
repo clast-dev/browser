@@ -454,6 +454,11 @@ fn drop_resends() {
     });
 }
 
+/// Whether this module made `event`, whose press is still running.
+pub(crate) fn is_ours(event: &NSEvent) -> bool {
+    SENT.with_borrow(|sent| sent.iter().any(|e| ptr::eq(&**e, event)))
+}
+
 /// Ends a press: its events are no longer in flight, and the cursor WebKit
 /// hid for a handled keydown shows again.
 fn finish(events: &[Retained<NSEvent>]) {
