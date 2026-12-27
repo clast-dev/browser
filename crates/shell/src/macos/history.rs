@@ -49,6 +49,11 @@ impl Shell {
         self.history.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn history_view(&self) -> Option<&Entity<HistoryView>> {
+        self.history.as_ref().map(|ui| &ui.view)
+    }
+
     /// Opens the History view, or closes it when it is open.
     pub fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.history.take().is_some() {
@@ -77,6 +82,14 @@ impl Shell {
         });
         self.refresh_history(cx);
         cx.notify();
+    }
+
+    /// Closes the History view, if it is open, and keeps the shortcuts.
+    pub(super) fn leave_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_open() {
+            self.take_keys(window, cx);
+            self.toggle_history(window, cx);
+        }
     }
 
     /// Reads the list again for the current search; nothing while closed.
