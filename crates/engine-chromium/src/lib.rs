@@ -6166,13 +6166,27 @@ impl ChromiumContext {
                 capturing
             }
         };
-        // The element the person's pointer is on keeps its color for an agent
-        // and in a note's picture.
-        let highlight = match notes {
-            true => None,
-            false => self.hide_highlight(&tab).await?,
+        let gone = || match area {
+            Area::Element(r) => EngineError::StaleRef(r.clone()),
+            _ => EngineError::Engine("page navigated during screenshot; retry".into()),
         };
-        let settled = self.settle_notes(&tab, notes).await?;
+        let settle = async {
+            // The element the person's pointer is on keeps its color for an
+            // agent and in a note's picture.
+            let highlight = match notes {
+                true => None,
+                false => self.hide_highlight(&tab).await?,
+            };
+            Ok((self.settle_notes(&tab, notes).await?, highlight))
+        };
+        let settled = match unless_left(left, settle).await {
+            _ if left() => return Err(gone()),
+            None => return Err(gone()),
+            Some(Err(EngineError::Engine(_))) if self.found_crashed(&tab).await => {
+                return Err(EngineError::PageCrashed);
+            }
+            Some(settled) => settled?,
+        };
         let (engine, captured) = (self.0.clone(), Arc::clone(&tab.0));
         let (done, shot) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -6214,12 +6228,9 @@ impl ChromiumContext {
         let (shot, _capturing) = shot
             .await
             .map_err(|error| EngineError::Engine(error.to_string()))?;
-        drop((settled, highlight));
+        drop(settled);
         if left() {
-            return Err(match area {
-                Area::Element(r) => EngineError::StaleRef(r.clone()),
-                _ => EngineError::Engine("page navigated during screenshot; retry".into()),
-            });
+            return Err(gone());
         }
         let shot = match shot.expect("the page is still the one captured") {
             // A capture can fail just before Chromium reports the crash that
@@ -9409,15 +9420,22 @@ mod tests {
                  <a href='/top' style='left:0;top:0'>At the top</a>\
                  <a href='/in' style='left:40px;top:200px'>Sign in</a>\
                  <input id='edge' style='right:0;top:300px;width:20px'>\
+                 <input id='corner' style='right:0;top:21px;width:20px'>\
                  <div id='tall' style='height:100vh'></div>",
             ))
             .await
             .unwrap();
         let page = context.tab(&tab).await.unwrap();
         let revision = context.tab_info(&tab).await.unwrap().revision;
-        let selectors = ["a[href='/top']", "a[href='/in']", "#edge", "#tall"];
+        let selectors = [
+            "a[href='/top']",
+            "a[href='/in']",
+            "#edge",
+            "#corner",
+            "#tall",
+        ];
         let mut markers = Vec::new();
-        for (selector, notes) in selectors.into_iter().zip([2, 3, 2, 1]) {
+        for (selector, notes) in selectors.into_iter().zip([2, 3, 2, 3, 2]) {
             let r#ref = context.locate(&tab, selector).await.unwrap().unwrap().r#ref;
             for _ in 0..notes {
                 markers.push(MarkerTarget {
@@ -9460,9 +9478,9 @@ mod tests {
                 "n{} {badge:?} is outside {view:?}",
                 n + 1
             );
-            // The last one's element fills the view: its corner is what is left.
-            for element in &elements[..3] {
-                let covers = n + 1 < badges.len() && meet(badge, element);
+            // The last element fills the view: only its own room is left.
+            for element in &elements[..4] {
+                let covers = n + 2 < badges.len() && meet(badge, element);
                 assert!(!covers, "n{} {badge:?} covers {element:?}", n + 1);
             }
             for other in &badges[n + 1..] {
@@ -9746,6 +9764,68 @@ mod tests {
         }
     }
 
+    /// An anchor from before `shown` counts the text of scripts and styles, and
+    /// is compared with it, or it could name another element.
+    #[tokio::test]
+    async fn an_anchor_compares_texts_the_way_it_was_saved() {
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<h2><style>/*Cart*/</style>Items</h2>\
+                 <div id=coded><style>/*Old*/ </style>Delete</div>\
+                 <div id=plain>/*Old*/ Delete</div><p id=save>Save</p>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let eval = async |expression: String| {
+            let params = json!({ "expression": expression, "returnByValue": true });
+            let reply = context.call(&page, "Runtime.evaluate", params).await;
+            reply.unwrap()["result"]["value"].clone()
+        };
+        let describe = async |id: &str| {
+            let anchor = eval(format!(
+                "({})('describe', document.getElementById('{id}'))",
+                anchor_expression()
+            ));
+            serde_json::from_str::<Value>(anchor.await.as_str().unwrap()).unwrap()
+        };
+        let named = async |anchor: &Value| {
+            let anchor = anchor.to_string();
+            let found = context.find_anchor(&tab, &anchor).await.unwrap();
+            let AnchorMatch::Found { r#ref } = context.lookup_anchor(&tab, &anchor).await.unwrap()
+            else {
+                return (found, None);
+            };
+            (found, Some(r#ref))
+        };
+        let at = async |selector: &str| {
+            let found = context.locate(&tab, selector).await.unwrap().unwrap();
+            (Some(found.r#ref.clone()), Some(found.r#ref))
+        };
+
+        let coded = describe("coded").await;
+        assert_eq!(
+            [&coded["text"], &coded["context"]["text"]],
+            ["Delete", "Items"]
+        );
+        assert_eq!(named(&coded).await, at("#coded").await);
+        let mut old = coded.clone();
+        old.as_object_mut().unwrap().remove("shown");
+        old["text"] = json!("/*Old*/ Delete");
+        old["context"]["text"] = json!("/*Cart*/Items");
+        // The plain one reads the same to an old anchor, which the path tells
+        // apart and a strict lookup does not.
+        old["lookalikes"] = json!(2);
+        old["strict"]["count"] = json!(2);
+        assert_eq!(named(&old).await, (at("#coded").await.0, None));
+
+        let save = describe("save").await;
+        assert_eq!(named(&save).await, at("#save").await);
+        eval("save.innerHTML = '<script type=x>Save</script>'".into()).await;
+        assert_eq!(named(&save).await, (None, None));
+    }
+
     #[tokio::test]
     async fn an_anchor_names_an_element_as_the_snapshot_does() {
         let (_chromium, context) = launched().await;
@@ -9813,13 +9893,6 @@ mod tests {
 
         let coded = describe("coded").await;
         assert_eq!(coded["text"], "Seen");
-        // An anchor from before it left out the text of scripts and styles.
-        let mut old = coded.clone();
-        old["text"] = json!("b{color:red} Seen let shown;");
-        for anchor in [&coded, &old] {
-            let found = context.find_anchor(&tab, &anchor.to_string()).await;
-            assert!(found.unwrap().is_some(), "{anchor}");
-        }
 
         // An anchor from before it had them.
         let mut old = describe("menu").await;

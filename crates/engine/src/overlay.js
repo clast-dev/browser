@@ -215,43 +215,55 @@
 			box.style.top = `${top}px`;
 			box.style.width = `${right - left}px`;
 			box.style.height = `${bottom - top}px`;
-			mark.area = { left, top, bottom };
+			mark.area = [left, top, bottom];
 		}
 		return visible;
 	}
 
-	// Above its element, or below one at the top of the viewport, so that the
-	// element's text stays readable. Badges of a layer that would meet go side
-	// by side; those of another layer may be hidden for a capture.
+	// Above its element, or else below it, so that its text stays readable, and
+	// in the first free place there: the badges of a layer never meet while the
+	// viewport has room. Those of another layer may be hidden for a capture.
 	function placeBadges(marks) {
 		const viewport = visualViewport;
 		const start = viewport?.offsetLeft ?? 0;
 		const ceiling = viewport?.offsetTop ?? 0;
 		const end = start + (viewport?.width ?? innerWidth);
 		const floor = ceiling + (viewport?.height ?? innerHeight);
+		const shown = marks.filter(({ box, label }) => label && !box.hidden);
+		// Marks that stay where they are cost nothing while the page animates.
+		const layout = [start, ceiling, end, floor, ...shown.flatMap(({ area }) => area)].join();
+		if (marks.layout === layout) return;
+		marks.layout = layout;
+		for (const mark of shown) mark.size ??= mark.label.getBoundingClientRect();
 		const placed = [];
-		for (const { box, label, area } of marks) {
-			if (!label || box.hidden) continue;
-			const { width, height } = label.getBoundingClientRect();
-			const above = area.top - height >= ceiling;
-			const first = Math.max(start, Math.min(area.left, end - width));
+		for (const { box, label, area, size } of shown) {
+			const { width, height } = size;
+			const [areaLeft, areaTop, areaBottom] = area;
+			const first = Math.max(start, Math.min(areaLeft, end - width));
+			const rows = [];
+			for (let y = areaTop - height; y >= ceiling; y -= height) rows.push(y);
+			for (let y = areaBottom; y + height <= floor; y += height) rows.push(y);
+			// An element as tall as the viewport leaves only its own room.
+			for (let y = areaTop; y + height <= floor; y += height) rows.push(y);
 			let left = first;
-			let top = area.top - height;
-			// An element as tall as the viewport leaves no room on either side.
-			if (!above) top = area.bottom + height <= floor ? area.bottom : area.top;
-			const meets = (other) =>
-				left < other.left + other.width && other.left < left + width &&
-				top < other.top + other.height && other.top < top + height;
-			for (let other; (other = placed.find(meets)); ) {
-				left = other.left + other.width + 2;
-				if (left + width > end) {
-					left = first;
-					top += above ? -height : height;
+			let top = areaTop;
+			search: for (const y of rows) {
+				const row = placed.filter((other) => y < other.top + other.height && other.top < y + height);
+				for (const forward of [true, false]) {
+					let x = first;
+					const meets = (other) => x < other.left + other.width && other.left < x + width;
+					for (let other; (other = row.find(meets)); ) {
+						x = forward ? other.left + other.width + 2 : other.left - width - 2;
+					}
+					if (x >= start && x + width <= end) {
+						[left, top] = [x, y];
+						break search;
+					}
 				}
 			}
 			placed.push({ left, top, width, height });
-			label.style.left = `${left - area.left - box.clientLeft}px`;
-			label.style.top = `${top - area.top - box.clientTop}px`;
+			label.style.left = `${left - areaLeft - box.clientLeft}px`;
+			label.style.top = `${top - areaTop - box.clientTop}px`;
 		}
 	}
 

@@ -105,6 +105,9 @@ impl crate::Shared {
                 "a pick is already running on this tab".into(),
             ));
         }
+        // A capture under way has no highlight to hide yet.
+        let free = async { Ok(tab.capture.lock().await) };
+        let _capture = self.unless_dialog(&tab, free).await?;
         let pick = NEXT.fetch_add(1, Ordering::Relaxed);
         let revision = tab.revision.get();
         let frame = self.main_frame(&tab).await?;
@@ -764,13 +767,23 @@ mod tests {
         context.pick_start(&tab).await.unwrap();
         let moved = json!({ "type": "mouseMoved", "x": 21, "y": 18 });
         input(&context, &tab, "Input.dispatchMouseEvent", moved).await;
+        let viewport = clean[1].clone();
         for (area, clean) in areas.iter().zip(&clean) {
             assert!(shoot(area).await == *clean, "{area:?}");
             let watched = context.watch_frame(&tab).await.unwrap().png;
-            assert!(watched != clean[..], "{area:?}: the highlight is back");
+            assert!(watched != viewport, "{area:?}: the highlight is back");
         }
         context.pick_cancel(&tab).await.unwrap();
-        assert!(shoot(&Area::Viewport).await == clean[1]);
+        assert!(shoot(&Area::Viewport).await == viewport);
+
+        // A pick waits for the capture under way, which would show it.
+        let state = context.tab(&tab).await.unwrap();
+        let capture = state.capture.lock().await;
+        let mut start = std::pin::pin!(context.pick_start(&tab));
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut start).await;
+        assert!(early.is_err() && lock(&state).is_none());
+        drop(capture);
+        start.await.unwrap();
     }
 
     /// A form answers `form.parentNode` with its control of that name (#844).

@@ -107,37 +107,44 @@ define_class!(
 
 const BADGE_HEIGHT: f64 = 20.0;
 
-/// Where the badge of an element goes, by the rules of `overlay.js`: above it,
-/// or below one at the top of the view, and beside the badges `placed` there.
+/// Where the badge of an element goes, by the rules of `overlay.js`: above it
+/// or else below it, in the first place none of `placed` takes.
 fn badge_origin(
     [x, top, bottom]: [f64; 3],
     width: f64,
     view: NSSize,
     placed: &[NSRect],
 ) -> NSPoint {
-    let above = top >= BADGE_HEIGHT;
     let first = x.clamp(0.0, (view.width - width).max(0.0));
-    let y = if above {
-        top - BADGE_HEIGHT
-    } else if bottom + BADGE_HEIGHT <= view.height {
-        bottom
-    } else {
-        top
+    let down = |from: f64| {
+        std::iter::successors(Some(from), |y| Some(y + BADGE_HEIGHT))
+            .take_while(|y| y + BADGE_HEIGHT <= view.height)
     };
-    let mut at = NSPoint::new(first, y);
-    let meets = |at: NSPoint, other: &&NSRect| {
-        at.x < other.origin.x + other.size.width
-            && other.origin.x < at.x + width
-            && (at.y - other.origin.y).abs() < BADGE_HEIGHT
-    };
-    while let Some(other) = placed.iter().find(|other| meets(at, other)) {
-        at.x = other.origin.x + other.size.width + 2.0;
-        if at.x + width > view.width {
-            at.x = first;
-            at.y += if above { -BADGE_HEIGHT } else { BADGE_HEIGHT };
+    let up = std::iter::successors(Some(top - BADGE_HEIGHT), |y| Some(y - BADGE_HEIGHT))
+        .take_while(|y| *y >= 0.0);
+    // An element as tall as the view leaves only its own room.
+    for y in up.chain(down(bottom)).chain(down(top)) {
+        let row = placed
+            .iter()
+            .filter(|other| (y - other.origin.y).abs() < BADGE_HEIGHT);
+        for forward in [true, false] {
+            let mut x = first;
+            while let Some(other) = row
+                .clone()
+                .find(|other| x < other.origin.x + other.size.width && other.origin.x < x + width)
+            {
+                x = if forward {
+                    other.origin.x + other.size.width + 2.0
+                } else {
+                    other.origin.x - width - 2.0
+                };
+            }
+            if x >= 0.0 && x + width <= view.width {
+                return NSPoint::new(x, y);
+            }
         }
     }
-    at
+    NSPoint::new(first, top)
 }
 
 impl Markers {
@@ -277,22 +284,33 @@ mod tests {
     }
 
     #[test]
-    fn badges_that_would_meet_go_side_by_side_then_to_another_row() {
-        let element = [100.0, 50.0, 70.0];
+    fn badges_that_would_meet_take_the_first_free_place() {
+        let element = [100.0, 40.0, 60.0];
         assert_eq!(
-            place(&[element; 5]),
+            place(&[element; 8]),
             [
-                (100.0, 30.0),
-                (132.0, 30.0),
-                (164.0, 30.0),
-                (100.0, 10.0),
-                (132.0, 10.0)
-            ]
+                (100.0, 20.0),
+                (132.0, 20.0),
+                (164.0, 20.0),
+                (68.0, 20.0),
+                (36.0, 20.0),
+                (4.0, 20.0),
+                (100.0, 0.0),
+                (132.0, 0.0)
+            ],
+            "to the right, to the left, then in the row above"
         );
         assert_eq!(
-            place(&[[170.0, 5.0, 25.0]; 2]),
-            [(170.0, 25.0), (170.0, 45.0)],
+            place(&[[170.0, 21.0, 40.0]; 2]),
+            [(170.0, 1.0), (138.0, 1.0)],
+            "in the corner, where a row above would be out of view"
+        );
+        assert_eq!(
+            place(&[[0.0, 5.0, 25.0]; 7])[6],
+            (0.0, 45.0),
             "below the element, away from it"
         );
+        let crowded = place(&[[0.0, 21.0, 100.0]; 7]);
+        assert_eq!(crowded[6], (0.0, 21.0), "over the element at last");
     }
 }
