@@ -240,7 +240,9 @@ pub struct Firefox {
     pid: Option<u32>,
     /// The BiDi server's loopback port.
     ports: [u16; 1],
-    _kill: oneshot::Sender<()>,
+    kill: oneshot::Sender<()>,
+    /// Closes once the process and its profile are gone.
+    gone: watch::Receiver<()>,
 }
 
 impl Firefox {
@@ -255,9 +257,42 @@ impl Firefox {
         self.downloads.saves.stop().await;
     }
 
+    /// Ends the process and waits until it and its profile are gone.
+    pub async fn close(mut self) {
+        drop(self.kill);
+        let _ = self.gone.changed().await;
+    }
+
     /// Starts `exe` headless with a fresh profile and opens a BiDi session.
     pub async fn launch(exe: &Path) -> Result<Self> {
+        Self::launch_unless(exe, std::future::pending()).await
+    }
+
+    /// [`Firefox::launch`], given up once `stopped` resolves. A start that
+    /// fails or is given up returns once the process and its profile are gone.
+    pub async fn launch_unless(exe: &Path, stopped: impl Future<Output = ()>) -> Result<Self> {
+        let (removed, mut gone) = watch::channel(());
+        let started = tokio::select! {
+            started = Self::start(exe, removed, gone.clone()) => started,
+            () = stopped => Err(engine("stopped while Firefox started")),
+        };
+        if started.is_err() {
+            let _ = gone.changed().await;
+        }
+        started
+    }
+
+    /// `removed` is dropped once the process and its profile are gone.
+    async fn start(
+        exe: &Path,
+        removed: watch::Sender<()>,
+        gone: watch::Receiver<()>,
+    ) -> Result<Self> {
         let profile = new_profile(&std::env::temp_dir())?;
+        // Firefox leaves files in its temporary folder, such as an add-on it
+        // downloaded. This one goes with the profile.
+        let temp = profile.path().join("tmp");
+        std::fs::create_dir(&temp).map_err(|e| engine(format!("profile: {e}")))?;
         let downloads = files::Downloads::new(profile.path())
             .map_err(|e| engine(format!("download directory: {e}")))?;
         let prefs = format!("{PREFS}{}", downloads.preferences());
@@ -272,6 +307,7 @@ impl Firefox {
             .arg(profile.path())
             .arg("about:blank")
             .env("MOZ_CRASHREPORTER_DISABLE", "1")
+            .env("TMPDIR", &temp)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -311,6 +347,7 @@ impl Firefox {
             }
             child_exited.store(true, Ordering::SeqCst);
             drop(profile);
+            drop(removed);
         });
 
         let ws = tokio::time::timeout(START, async {
@@ -383,7 +420,8 @@ impl Firefox {
             exited,
             pid,
             ports: [port],
-            _kill: kill,
+            kill,
+            gone,
         })
     }
 }

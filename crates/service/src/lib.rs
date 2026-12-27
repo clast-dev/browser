@@ -239,6 +239,8 @@ pub struct Service {
     session_browsers: std::sync::OnceLock<SessionBrowsers>,
     /// Set by [`Service::close_browsers`]: no browser starts after it.
     browsers_closed: AtomicBool,
+    /// Read-locked by each Firefox host until its process is gone.
+    firefox_hosts_run: Arc<tokio::sync::RwLock<()>>,
     relaunch: Option<Relaunch>,
     /// [`Engine::forget_cookies`] of this service's engine, known from its
     /// first browser on: site data is only ever carried out of one.
@@ -1237,6 +1239,7 @@ impl Service {
             next_generation: (generation + 1).into(),
             session_browsers: std::sync::OnceLock::new(),
             browsers_closed: AtomicBool::new(false),
+            firefox_hosts_run: Arc::default(),
             relaunch: config.relaunch,
             forget_cookies,
             crashed: std::sync::Mutex::default(),
@@ -1407,7 +1410,8 @@ impl Service {
 
     /// Ends every browser and starts none after, waiting for each process
     /// to go: for a daemon about to delete their profiles. A session ending
-    /// meanwhile holds its slot's lock until its browser is gone.
+    /// meanwhile holds its slot's lock until its browser is gone. A Firefox
+    /// host deletes its own profile, which the end of this process cuts off.
     pub async fn close_browsers(&self) {
         self.admission.close();
         let slots = {
@@ -1415,11 +1419,15 @@ impl Service {
             self.browsers_closed.store(true, Ordering::SeqCst);
             browsers.values().cloned().collect::<Vec<_>>()
         };
+        for ws in workspaces(&*self.grants.read().await) {
+            self.end_host(&ws, None);
+        }
         for slot in slots {
             if let Some(r) = slot.lock().await.running.take() {
                 r.engine.close().await;
             }
         }
+        drop(self.firefox_hosts_run.write().await);
     }
 
     async fn session_ids(&self) -> Vec<String> {
@@ -7680,6 +7688,11 @@ impl Service {
                 "this service starts no Firefox",
             ));
         };
+        let stopping = || err(ErrorCode::Engine, "the service is stopping");
+        let runs = self.firefox_hosts_run.clone().read_owned().await;
+        if self.browsers_closed.load(Ordering::SeqCst) {
+            return Err(stopping());
+        }
         let exited = Arc::new(AtomicBool::new(false));
         // The host's end is the workspace's: a gone Firefox leaves nothing
         // to serve, and its calls answer `host_unavailable` meanwhile.
@@ -7691,11 +7704,16 @@ impl Service {
                     ws.host_lost.store(true, Ordering::SeqCst);
                     service.begin_end(&ws);
                 }
+                drop(runs);
             })
             .await
             .map_err(|e| err(ErrorCode::Engine, &format!("start the Firefox host: {e}")))?;
         {
             let mut slot = lock(&ws.host_process);
+            // Set before `close_browsers` looks into this slot.
+            if self.browsers_closed.load(Ordering::SeqCst) {
+                return Err(stopping());
+            }
             // Closing the session takes the process from this same slot. If
             // that was before now, the failed start does ([`Self::end_host`]).
             *slot = Some(process);

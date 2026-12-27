@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -218,10 +219,42 @@ pub(crate) async fn run(
             .map_err(|e| format!("send Firefox install status: {e}"))?;
     }
     let exe = installed?;
+    // Handled before there is a profile, which the signal would leave behind.
+    let terminated = crate::daemon::terminated().map_err(|e| format!("signal handler: {e}"))?;
+    let mut stopped = pin!(async {
+        tokio::select! {
+            () = terminated => {}
+            // A terminal sends it to the service and to its hosts.
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    });
     let start = std::time::Instant::now();
-    let firefox = Firefox::launch(&exe)
+    let firefox = Firefox::launch_unless(&exe, stopped.as_mut())
         .await
         .map_err(|e| format!("start firefox: {e}"))?;
+    let ended = {
+        let mut hosting = pin!(host(&firefox, socket, token, freeze_after, start));
+        let ended = tokio::select! {
+            ended = &mut hosting => ended,
+            () = exit(&firefox) => Err("firefox exited".to_owned()),
+            () = stopped => Ok(()),
+        };
+        firefox.stop_saves().await;
+        ended
+    };
+    firefox.close().await;
+    ended
+}
+
+/// Attaches `firefox` as the host of the workspace `token` is for and serves
+/// it until the service hangs up.
+async fn host(
+    firefox: &Firefox,
+    socket: &Path,
+    token: &str,
+    freeze_after: Option<Duration>,
+    start: std::time::Instant,
+) -> Result<(), String> {
     let context = firefox
         .create_context()
         .await
@@ -257,24 +290,14 @@ pub(crate) async fn run(
         closes: Default::default(),
         driven: Default::default(),
     };
-    let terminated = crate::daemon::terminated().map_err(|e| format!("signal handler: {e}"))?;
     // Side by side: none of them waits for a page another one reads.
-    let ended = tokio::select! {
+    tokio::select! {
         ended = session.serve(calls) => ended.map_err(|e| e.to_string()),
         ended = session.look_for_tabs() => ended.map_err(|e| e.to_string()),
         ended = session.tell_changes() => ended.map_err(|e| e.to_string()),
         ended = session.tell_files(asked) => ended.map_err(|e| e.to_string()),
         () = session.freeze_idle(freeze_after) => unreachable!("runs until dropped"),
-        () = exit(&firefox) => Err("firefox exited".to_owned()),
-        () = terminated => Ok(()),
-    };
-    firefox.stop_saves().await;
-    // Stops Firefox: its process ends with the engine, whose kill task needs
-    // the runtime a moment longer.
-    drop(session);
-    drop(firefox);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    ended
+    }
 }
 
 async fn exit(firefox: &Firefox) {
