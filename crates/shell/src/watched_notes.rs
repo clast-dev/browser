@@ -22,6 +22,10 @@ const GRANT_NAME: &str = "Clast Browser notes";
 /// How long an Add waits for the pick of the click before it.
 pub(crate) const PICK_WAIT: Duration = Duration::from_secs(2);
 
+/// What a click that a dialog of the page refuses tells the person.
+const DIALOG_OPEN: &str =
+    "The page opened a dialog. Cancel the pick, so that the agent can answer it.";
+
 /// How long a window that left holds the tab for its outline to go.
 const CLEAR_WAIT: Duration = Duration::from_secs(1);
 
@@ -219,12 +223,21 @@ impl Annotator {
     async fn work(&mut self, work: Work) -> Result<Option<String>> {
         let done = match work {
             Work::Command(Command::Act(action)) => self.act(action).await,
-            // The window shows the dialog itself. That it refuses the person's
-            // pointer is nothing to tell them at each move.
-            Work::Command(Command::Input(input)) => match self.input(input).await {
-                Err(error) if error.code() == Some(ErrorCode::DialogOpen) => Ok(()),
-                driven => driven,
-            },
+            Work::Command(Command::Input(input)) => {
+                let click = matches!(input, DriveInput::Click { .. });
+                match self.input(input).await {
+                    // The refusal is written for an agent. A click that does
+                    // nothing says why, and a move or a scroll does not.
+                    Err(error) if error.code() == Some(ErrorCode::DialogOpen) => match click {
+                        true => Err(Error::Service(ErrorBody {
+                            code: ErrorCode::DialogOpen,
+                            message: DIALOG_OPEN.into(),
+                        })),
+                        false => Ok(()),
+                    },
+                    driven => driven,
+                }
+            }
             Work::Event(SessionEvent::Browser(event)) => self.apply(&event).await,
             Work::Event(_) => Ok(()),
         };

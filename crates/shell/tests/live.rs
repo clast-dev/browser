@@ -1362,11 +1362,12 @@ async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
             |update| update,
         ));
         let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
+        let said = std::cell::RefCell::new(Vec::new());
         let mut see = async |ready: &dyn Fn(&Frame) -> bool| {
             timeout(Duration::from_secs(10), async {
                 loop {
                     let update = shown.recv().await.expect("the notes still run");
-                    assert_eq!(update.error, None, "{end:?}");
+                    said.borrow_mut().extend(update.error);
                     if ready(&update.frame) {
                         return update.frame;
                     }
@@ -1425,7 +1426,8 @@ async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
         .await
         .expect("the page opened its dialog");
 
-        // The person's pointer goes on over the page, and says nothing of it.
+        // The person's pointer goes on over the page, and only the click is
+        // told of the dialog.
         input(DriveInput::Move { x, y, pressed });
         input(DriveInput::Click { x, y, count: 1 });
         let (delta_x, delta_y) = (0.0, 10.0);
@@ -1448,6 +1450,9 @@ async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
                 end != End::Reply || picked(&frame),
                 "the earlier pick stays"
             );
+            let told =
+                "The page opened a dialog. Cancel the pick, so that the agent can answer it.";
+            assert_eq!(said.take(), [told], "{end:?}");
         }
         timeout(Duration::from_secs(5), async {
             while agent.answer_dialog(&tab, true, None).await.is_err() {
