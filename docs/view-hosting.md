@@ -317,7 +317,8 @@ that closing the tab removed the view from the host.
 
 The native picker fixture delivers AppKit mouse events to the owned view and
 checks the resulting `Context::events` stream. It uses the same counter,
-pointer-events and modal fixtures as Chromium. The page-world probe in
+pointer-events and modal fixtures as Chromium. `PageView` takes a person's
+buttons while a pick runs, so WebKit gets none of them. The page-world probe in
 `context_fixtures` checks that both the controller and its message handler
 are absent and that synthetic DOM input leaves the pick active.
 

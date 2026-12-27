@@ -2544,6 +2544,64 @@ async fn a_person_picks_an_element_and_the_page_gets_no_click() {
     assert!(matches!(gone, EngineError::StaleRef(_)), "{gone}");
 }
 
+/// A disabled button and a frame are picked like any element, and neither the
+/// page, whose own listener is older than the pick, nor a page in a frame hears
+/// of the press (#981, #751).
+#[tokio::test]
+async fn no_page_sees_the_click_that_picks() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "data:text/html,<title>none</title><style>* { margin: 0 }\
+        body > * { position: absolute; left: 0; width: 200px; height: 40px; border: 0 }</style>\
+        <script>hear = (what) => document.title += ' ' + what;\
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click',\
+        'auxclick', 'contextmenu']) addEventListener(type, () => hear(type), true);\
+        onmessage = (e) => hear(e.data);</script>\
+        <button id=off disabled style='top: 0'>off</button>\
+        <iframe id=same style='top: 50px' srcdoc=\"<style>* { margin: 0 }</style>\
+        <button style='width: 200px; height: 40px' onmousedown='parent.hear(1)'>in</button>\">\
+        </iframe><iframe id=other style='top: 100px' src=\"data:text/html,<body\
+        onmousedown='parent.postMessage(2, `*`)'>in\"></iframe>\
+        <video id=film controls style='top: 150px'></video>\
+        <button id=on style='top: 200px'>on</button>";
+    let tab = context.open_tab(Some(page)).await.unwrap();
+    for (id, y) in [
+        ("off", 20.0),
+        ("same", 70.0),
+        ("other", 120.0),
+        ("film", 170.0),
+        ("on", 220.0),
+    ] {
+        let at = [20.0, y];
+        let click = vec![DriveInput::Click { at, count: 1 }];
+        let press = vec![
+            DriveInput::Down { at, count: 1 },
+            DriveInput::Up { at, count: 1 },
+        ];
+        for inputs in [click, press] {
+            context.pick_start(&tab).await.unwrap();
+            send(&context, &tab, DriveInput::RightClick { at }).await;
+            for input in inputs {
+                send(&context, &tab, input).await;
+            }
+            let end = pick_end(&context, &tab).await;
+            let TabEventKind::Picked {
+                anchor: Some(anchor),
+                ..
+            } = end
+            else {
+                panic!("{id}: {end:?}");
+            };
+            assert!(anchor.contains(&format!("\"{id}\"")), "{id}: {anchor}");
+        }
+    }
+    titles(&context, [&tab], ["none"]).await;
+    // The page has its clicks again.
+    let at = [20.0, 70.0];
+    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+    titles(&context, [&tab], ["none 1"]).await;
+}
+
 #[tokio::test]
 async fn an_anchor_finds_its_element_in_a_later_document() {
     let firefox = firefox().await;

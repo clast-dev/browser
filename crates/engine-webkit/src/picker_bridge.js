@@ -19,6 +19,10 @@
 			});
 			return 'ok';
 		},
+		pick(id, x, y) {
+			if (active?.id === id) active.controller.pick(x, y);
+			return 'ok';
+		},
 		cancel(id) {
 			if (active?.id === id) active.controller.cancel();
 			return 'ok';

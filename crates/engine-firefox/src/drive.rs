@@ -695,6 +695,9 @@ impl FirefoxContext {
                 _ => Driven::Done,
             });
         }
+        if self.pick_takes(context, input).await? {
+            return Ok(Driven::Done);
+        }
         self.settle_popups(context).await;
         let sent = self.page(context, |page| page.sent)?;
         let _disarm = popups.then(|| Disarm(self, context));

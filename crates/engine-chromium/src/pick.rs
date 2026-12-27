@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use clast_browser_engine::{
-    Bounds, EngineError, MAX_ANCHOR, Result, TabEvent, TabEventKind, TabId, anchor_expression,
-    from_page_json, picker_expression, report_reload, reporting_reload,
+    Bounds, DriveInput, EngineError, MAX_ANCHOR, Result, TabEvent, TabEventKind, TabId,
+    anchor_expression, from_page_json, picker_expression, report_reload, reporting_reload,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -52,6 +52,11 @@ fn key(id: u64) -> String {
 fn cancel_src(id: u64) -> String {
     let k = key(id);
     format!("(() => {{ const p = {k}; delete {k}; if (p) p.cancel(); }})()")
+}
+
+/// Has pick `id` pick what is at the point, unless it is over.
+fn pick_src(id: u64, [x, y]: [f64; 2]) -> String {
+    format!("{}?.pick({x}, {y})", key(id))
 }
 
 /// Pick `id`'s picked element, once, as an object.
@@ -186,6 +191,38 @@ impl crate::Shared {
         };
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), over).await;
         Ok(())
+    }
+
+    /// Takes a person's click while a pick runs: the picker names what is
+    /// there, and the page gets no press. `false` leaves the input to the
+    /// page. The caller has the tab's turn, so no pick starts meanwhile.
+    pub(crate) async fn pick_takes(&self, tab: &Tab, input: &DriveInput) -> Result<bool> {
+        let pick = lock(tab).as_ref().map(|p| (p.id, p.context));
+        let at = match input {
+            DriveInput::Click { at, .. } if pick.is_some() => Some(*at),
+            DriveInput::RightClick { .. } if pick.is_some() => None,
+            DriveInput::Down { .. } => {
+                tab.pick_pressed.store(pick.is_some(), Ordering::Relaxed);
+                if pick.is_none() {
+                    return Ok(false);
+                }
+                None
+            }
+            // The page has no button down.
+            DriveInput::Move { pressed: true, .. } if tab.pick_pressed.load(Ordering::Relaxed) => {
+                None
+            }
+            // Outside the page, the service lets go of the button.
+            DriveInput::Up { at, .. } if tab.pick_pressed.swap(false, Ordering::Relaxed) => {
+                Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0)
+            }
+            _ => return Ok(false),
+        };
+        if let (Some((id, context)), Some(at)) = (pick, at) {
+            let pick = json!({ "expression": pick_src(id, at), "contextId": context });
+            self.call(tab, "Runtime.evaluate", pick).await?;
+        }
+        Ok(true)
     }
 
     /// A tab about to be unloaded ends its pick first, so the subscriber
@@ -916,5 +953,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(described.pointer("/node/nodeName"), Some(&json!("BUTTON")));
+    }
+
+    /// A person's click while a pick runs picks what is there, and neither
+    /// the page nor a page in one of its frames hears of a press (#981, #751).
+    #[tokio::test]
+    async fn no_page_sees_the_click_that_picks() {
+        let page = "data:text/html,<style>* { margin: 0 } body > * { position: absolute; left: 0;\
+            width: 200px; height: 40px; border: 0 }</style>\
+            <script>heard = []; for (const type of ['pointerdown', 'mousedown', 'pointerup',\
+            'mouseup', 'click', 'auxclick', 'contextmenu'])\
+            addEventListener(type, (e) => heard.push(type), true);\
+            addEventListener('message', (e) => heard.push(e.data));</script>\
+            <button id=off disabled style='top: 0'>off</button>\
+            <iframe id=same style='top: 50px' srcdoc=\"<style>* { margin: 0 }</style>\
+            <button style='width: 200px; height: 40px'\
+            onmousedown='parent.heard.push(1)'>in</button>\"></iframe>\
+            <iframe id=other style='top: 100px' src=\"data:text/html,<body\
+            onmousedown='parent.postMessage(2, `*`)'>in\"></iframe>\
+            <video id=film controls style='top: 150px'></video>\
+            <button id=on style='top: 200px'>on</button>";
+        let (_chromium, context, tab) = setup_at(page).await;
+        let mut events = context.events().unwrap();
+        let state = context.tab(&tab).await.unwrap();
+        for (id, y) in [
+            ("off", 20.0),
+            ("same", 70.0),
+            ("other", 120.0),
+            ("film", 170.0),
+            ("on", 220.0),
+        ] {
+            let at = [20.0, y];
+            let click = vec![DriveInput::Click { at, count: 1 }];
+            let press = vec![
+                DriveInput::Down { at, count: 1 },
+                DriveInput::Up { at, count: 1 },
+            ];
+            for inputs in [click, press] {
+                context.pick_start(&tab).await.unwrap();
+                let menu = DriveInput::RightClick { at };
+                for input in std::iter::once(&menu).chain(&inputs) {
+                    context.drive(&tab, input).await.unwrap();
+                }
+                let TabEventKind::Picked { r#ref, .. } = next(&mut events).await else {
+                    panic!("the click on {id} did not pick");
+                };
+                let node = state.refs.lock().await.resolve(&r#ref).unwrap().node;
+                let params = json!({ "backendNodeId": node });
+                let described = context
+                    .cdp
+                    .call(Some(&state.session), "DOM.describeNode", params)
+                    .await
+                    .unwrap();
+                let attributes = described.pointer("/node/attributes").unwrap();
+                assert_eq!(attributes[1], id, "{described}");
+            }
+        }
+        assert_eq!(eval(&context, &tab, "heard").await, json!([]));
+        // The page has its clicks again.
+        let at = [20.0, 70.0];
+        let click = DriveInput::Click { at, count: 1 };
+        context.drive(&tab, &click).await.unwrap();
+        assert_eq!(eval(&context, &tab, "heard").await, json!([1]));
+    }
+
+    /// The highlight follows the pointer onto a frame, whose page alone gets
+    /// the pointer's moves.
+    #[tokio::test]
+    async fn the_highlight_reaches_a_frame() {
+        let page = "data:text/html,<style>* { margin: 0 }</style><h1>head</h1>\
+            <iframe style='width: 200px; height: 90px; border: 0; display: block'></iframe>";
+        let (_chromium, context, tab) = setup_at(page).await;
+        context.pick_start(&tab).await.unwrap();
+        for y in [10.0, 80.0] {
+            let at = [20.0, y];
+            let moved = DriveInput::Move { at, pressed: false };
+            context.drive(&tab, &moved).await.unwrap();
+        }
+        let state = context.tab(&tab).await.unwrap();
+        let whole = json!({ "depth": -1, "pierce": true });
+        let document = context
+            .cdp
+            .call(Some(&state.session), "DOM.getDocument", whole)
+            .await
+            .unwrap();
+        let framed = "width: 200px !important; height: 90px !important";
+        assert!(document.to_string().contains(framed), "{document}");
     }
 }

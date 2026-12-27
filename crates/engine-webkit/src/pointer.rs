@@ -18,6 +18,7 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{NSPoint, NSProcessInfo};
 use objc2_web_kit::WKWebView;
 
+use crate::navigation::with_picker;
 use crate::page::{
     engine as page_error, evaluate_async_script, evaluate_script, ref_number, was_issued,
 };
@@ -210,6 +211,61 @@ pub(crate) fn note_press(view: &WKWebView, event: &NSEvent) {
         CONTROL_PRESSED.with_borrow_mut(|c| c.remove(&address(view)));
     }
     crate::navigation::note_use(view, person);
+}
+
+/// Whether a person's press goes to the pick that runs in `view` and not to
+/// the page. A press of this module is an agent's, which waits for the page to
+/// report it.
+pub(crate) fn picks(view: &WKWebView, event: &NSEvent) -> bool {
+    let (button, again) = (event.buttonNumber(), event.clickCount() > 1);
+    event.eventNumber() != EVENT_NUMBER
+        && with_picker(view, |picker| picker.takes_press(button, again)) == Some(true)
+}
+
+/// Whether the button that moves went down for a pick.
+pub(crate) fn drags_pick(view: &WKWebView, event: &NSEvent) -> bool {
+    let button = event.buttonNumber();
+    event.eventNumber() != EVENT_NUMBER
+        && with_picker(view, |picker| picker.has_press(button)) == Some(true)
+}
+
+/// Whether a person's release ends a press that [`picks`] took. The left
+/// button's picks what is under it, without Control, which makes it a right
+/// click.
+pub(crate) fn releases_pick(view: &WKWebView, event: &NSEvent) -> bool {
+    if event.eventNumber() == EVENT_NUMBER {
+        return false;
+    }
+    let taken = with_picker(view, |picker| {
+        let taken = picker.takes_release(event.buttonNumber());
+        let left = event.r#type() == NSEventType::LeftMouseUp
+            && !event
+                .modifierFlags()
+                .contains(NSEventModifierFlags::Control);
+        if taken
+            && left
+            && let Some(at) = page_point(view, event)
+        {
+            picker.pick(view, at);
+        }
+        taken
+    });
+    taken == Some(true)
+}
+
+/// Where in the viewport `event` is, in CSS pixels.
+fn page_point(view: &WKWebView, event: &NSEvent) -> Option<[f64; 2]> {
+    let at = view.convertPoint_fromView(event.locationInWindow(), None);
+    let size = view.bounds().size;
+    let y = if view.isFlipped() {
+        at.y
+    } else {
+        size.height - at.y
+    };
+    // SAFETY: on the AppKit main thread, which owns the view.
+    let zoom = unsafe { view.pageZoom() };
+    let inside = (0.0..size.width).contains(&at.x) && (0.0..size.height).contains(&y);
+    inside.then(|| [at.x / zoom, y / zoom])
 }
 
 /// Whether the context menu `view` is about to open came from the agent.

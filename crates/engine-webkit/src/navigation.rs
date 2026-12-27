@@ -587,6 +587,10 @@ pub(crate) fn asks_for_files(view: &WKWebView) -> bool {
     asks.unwrap_or(false)
 }
 
+pub(crate) fn with_picker<R>(view: &WKWebView, f: impl FnOnce(&Picker) -> R) -> Option<R> {
+    with_delegate(view, |delegate| f(delegate.picker()))
+}
+
 fn with_delegate<R>(view: &WKWebView, f: impl FnOnce(&NavigationDelegate) -> R) -> Option<R> {
     // SAFETY: called on AppKit with a live view; the tab keeps its delegate.
     let delegate = unsafe { view.navigationDelegate() }?;

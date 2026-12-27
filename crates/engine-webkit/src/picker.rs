@@ -34,6 +34,10 @@ pub(super) struct PickerState {
     tab: TabId,
     events: broadcast::WeakSender<TabEvent>,
     active: Cell<Option<Active>>,
+    /// The person's buttons, a bit each, that went down for a pick.
+    pressed: Cell<u64>,
+    /// The newest press was such a one.
+    took: Cell<bool>,
     picked: RefCell<PickedRefs>,
     markers: Markers,
     passwords: Retained<PasswordHandler>,
@@ -108,6 +112,8 @@ impl Picker {
             tab,
             events,
             active: Cell::new(None),
+            pressed: Cell::default(),
+            took: Cell::default(),
             picked: RefCell::default(),
             markers: Markers::default(),
             passwords,
@@ -197,6 +203,40 @@ impl Picker {
             picker.cancel_id(active.id);
             let _ = reply.send(result.map(|_| ()));
         });
+    }
+
+    /// Takes a button the person presses while a pick runs: neither the page
+    /// nor a page in one of its frames hears of the press. With `again`, it
+    /// belongs to the click before, which may have ended the pick.
+    pub(super) fn takes_press(&self, button: isize, again: bool) -> bool {
+        let state = self.ivars();
+        let taken = state.active.get().is_some() || again && state.took.get();
+        state.took.set(taken);
+        let others = state.pressed.get() & !button_bit(button);
+        let bit = if taken { button_bit(button) } else { 0 };
+        state.pressed.set(others | bit);
+        taken
+    }
+
+    pub(super) fn has_press(&self, button: isize) -> bool {
+        self.ivars().pressed.get() & button_bit(button) != 0
+    }
+
+    /// Takes the release of such a press.
+    pub(super) fn takes_release(&self, button: isize) -> bool {
+        let taken = self.has_press(button);
+        let pressed = &self.ivars().pressed;
+        pressed.set(pressed.get() & !button_bit(button));
+        taken
+    }
+
+    /// Picks what is at the viewport point, if a pick still runs.
+    pub(super) fn pick(&self, view: &WKWebView, [x, y]: [f64; 2]) {
+        let Some(Active { id, .. }) = self.ivars().active.get() else {
+            return;
+        };
+        let script = format!("globalThis.__clastPicker?.pick({id}, {x}, {y}) ?? 'ok'");
+        page::evaluate_script(view, &script, |_| {});
     }
 
     pub(super) fn invalidate(&self, view: &WKWebView) {
@@ -337,6 +377,10 @@ impl Picker {
             });
         }
     }
+}
+
+fn button_bit(button: isize) -> u64 {
+    u32::try_from(button).map_or(0, |b| 1_u64.checked_shl(b).unwrap_or(0))
 }
 
 fn cancel_script(id: u64) -> String {

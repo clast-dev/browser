@@ -5,9 +5,15 @@
 // `{"kind":"pick","x":..,"y":..,"width":..,"height":..,"cx":..,"cy":..}`
 // (the picked element's border box, and where a pointer click was, in
 // viewport CSS pixels; no `cx`/`cy` for a keyboard click) or `{"kind":"cancel"}`, and
-// is called at most once. The controller has `cancel()`, which ends the pick
-// like Escape does, and `take()`, which returns the picked element once (the
-// engine turns it into its own handle) and then forgets it.
+// is called at most once. The controller has `pick(x, y)`, which picks what is
+// at that viewport point, `cancel()`, which ends the pick like Escape does,
+// and `take()`, which returns the picked element once (the engine turns it
+// into its own handle) and then forgets it.
+//
+// The engine keeps a person's presses from the page and calls `pick` instead:
+// this script hears of none on a disabled control or in a frame, and a
+// listener the page added on `window` before it would run first. Its own
+// `click` handler is for the keyboard, and for a press that was under way.
 //
 // The overlay is one fixed-position host with a closed shadow root and no
 // pointer events, added when the pick starts and removed, with every
@@ -21,6 +27,9 @@
 	const doc = document;
 	const win = window;
 	const events = [
+		// Entering a frame is the last the page hears of the pointer.
+		'pointerover',
+		'mouseover',
 		'pointermove',
 		'mousemove',
 		'pointerdown',
@@ -121,6 +130,28 @@
 		return e.target instanceof Element ? e.target : null;
 	};
 
+	// What a click at the point hits, as `under` names it.
+	const at = (x, y) => {
+		let el = doc.elementFromPoint(x, y);
+		for (;;) {
+			const root = el && el.shadowRoot;
+			const inner = root && root.elementFromPoint(x, y);
+			if (!inner || inner.getRootNode() !== root) return el;
+			el = inner;
+		}
+	};
+
+	// `point` is where a pointer click was, so an engine can name what is
+	// there when this script cannot see it (closed shadow roots show only
+	// their host). A keyboard click has none.
+	const choose = (el, point) => {
+		picked = el;
+		const { x, y, width, height } = el.getBoundingClientRect();
+		const message = { kind: 'pick', x, y, width, height };
+		if (point) [message.cx, message.cy] = point;
+		finish(message);
+	};
+
 	const handle = (e) => {
 		// A page script that removed the host ended the highlight; end the
 		// pick too, rather than keep taking its clicks unseen.
@@ -140,6 +171,8 @@
 			case 'resize':
 				show();
 				return;
+			case 'pointerover':
+			case 'mouseover':
 			case 'pointermove':
 			case 'mousemove':
 				{
@@ -161,24 +194,7 @@
 			case 'click': {
 				swallow(e);
 				const el = under(e) || hovered;
-				if (!el) return;
-				picked = el;
-				const r = el.getBoundingClientRect();
-				const message = {
-					kind: 'pick',
-					x: r.x,
-					y: r.y,
-					width: r.width,
-					height: r.height
-				};
-				// Where a pointer click was, so an engine can name what is
-				// there when this script cannot see it (closed shadow roots
-				// show only their host). A keyboard click has no point.
-				if (e.detail > 0) {
-					message.cx = e.clientX;
-					message.cy = e.clientY;
-				}
-				finish(message);
+				if (el) choose(el, e.detail > 0 && [e.clientX, e.clientY]);
 				return;
 			}
 			default:
@@ -193,6 +209,13 @@
 	raise();
 
 	return {
+		// Always ends the pick: a click no element is under picks the page.
+		pick: (x, y) => {
+			if (finished) return;
+			const el = at(x, y) || doc.documentElement;
+			if (host.isConnected && el) choose(el, [x, y]);
+			else finish({ kind: 'cancel' });
+		},
 		cancel: () => finish({ kind: 'cancel' }),
 		take: () => {
 			const el = picked;

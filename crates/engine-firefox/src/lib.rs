@@ -156,6 +156,8 @@ struct Page {
     picking: Option<pick::Picking>,
     /// The id of the pick whose overlay is being installed.
     starting_pick: Option<u64>,
+    /// The left button went down for a pick, so its release is no page's.
+    pick_pressed: bool,
     /// How the tab's picks ended, each with its id, until
     /// [`FirefoxContext::pick_ends`].
     pick_ends: Vec<(u64, TabEventKind)>,
