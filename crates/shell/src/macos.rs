@@ -2754,17 +2754,11 @@ impl Render for Shell {
                     .on_action(cx.listener(|shell, _: &OpenInOtherEngine, window, cx| {
                         shell.confirm_other_engine(window, cx);
                     }))
-                    .on_action(cx.listener(|shell, _: &CloseTab, window, cx| {
-                        if shell.home_visible() {
-                            shell.leave_home(window, cx);
-                        } else if let Some(tab) = shell.personal_tab() {
-                            let close = TabCommand::Close(tab.clone());
-                            shell.control(&Kind::Personal, close, window, cx);
-                        } else if let Some(page) = shell.frame.active() {
-                            let close = TabCommand::Close(page.tab.clone());
-                            shell.control(&Kind::Window, close, window, cx);
-                        }
-                    }))
+                    .on_action(
+                        cx.listener(|shell, _: &CloseTab, window, cx| {
+                            shell.close_shown(window, cx)
+                        }),
+                    )
                     .when(chromium.is_none(), |frame| {
                         frame.on_action(cx.listener(|shell, _: &ImportSiteSignIn, _, cx| {
                             shell.import_site_sign_in(cx);

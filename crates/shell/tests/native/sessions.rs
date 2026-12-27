@@ -477,11 +477,18 @@ async fn show_a_backstage_tab(
 
     let agent = files_of_a_shown_backstage_tab(cx, env, native, agent).await;
 
-    env.act(cx, |shell, cx| shell.stop_watching(cx));
+    // #912: Close Tab parks the agent's tab and closes none of the window's.
+    // The click beside the banner's text gives the shell its keys, as the
+    // click on the tab in the section does for a person.
+    let tabs = own_tabs(cx, env);
+    assert!(!tabs.is_empty(), "the window has a tab behind the agent's");
+    click_at(native, 600., 56.);
+    file_action(cx, env, "Close Tab");
     wait_for(cx, "the view back in the backstage", |_| {
         (web_views(native) == own_views).then_some(())
     })
     .await;
+    assert_eq!(own_tabs(cx, env), tabs);
     cx.background_executor()
         .timer(Duration::from_millis(500))
         .await;
@@ -708,7 +715,16 @@ async fn take_a_shown_backstage_tab(
     .await;
     let (agent, value) = field_value(env, agent, tab, "BDUxyz").await;
     value.unwrap_or_else(|text| panic!("the buffered keys did not reach the field:\n{text}"));
-    env.act(cx, |shell, cx| shell.stop_watching(cx));
+    // #912: ⌘W while the person types in the page. The own tab stays open.
+    let tabs = own_tabs(cx, env);
+    send_chord(native, "w", 13, NSEventModifierFlags::Command);
+    wait_for(cx, "⌘W to stop watching", |cx| {
+        cx.read_entity(&env.shell, |shell, _| {
+            shell.watched().is_none().then_some(())
+        })
+    })
+    .await;
+    assert_eq!(own_tabs(cx, env), tabs);
     check_agent(agent, false).await.unwrap();
     println!("ok take_a_shown_backstage_tab_and_hand_it_back");
 }
@@ -1060,6 +1076,13 @@ async fn check_usage(cx: &mut AsyncApp, env: &Env<'_>, native: &NSWindow, engine
         .timer(Duration::from_millis(300))
         .await;
     capture(native, &format!("usage-{engine}-closed"));
+}
+
+fn own_tabs(cx: &mut AsyncApp, env: &Env<'_>) -> Vec<Tab> {
+    cx.read_entity(&env.shell, |shell, _| {
+        let tabs = shell.frame().tabs();
+        tabs.iter().map(|tab| tab.tab.clone()).collect()
+    })
 }
 
 fn file_action(cx: &mut AsyncApp, env: &Env<'_>, title: &str) {

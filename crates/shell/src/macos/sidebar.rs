@@ -416,6 +416,7 @@ impl Shell {
         let select = tab.tab.clone();
         let close = tab.tab.clone();
         let target = tab.tab.clone();
+        let cross = format!("close-{}", tab.tab.0);
         let asleep = self.tab_is_asleep(&tab.tab);
         let held = tab.held_by_you;
         let claimant = self.frame.notes().holder(&tab.tab);
@@ -440,11 +441,11 @@ impl Shell {
             .when(active, |row| row.bg(theme::SURFACE_2))
             .when(!active, |row| row.hover(|row| row.bg(theme::SURFACE)))
             // A sleeping tab shows its last screenshot until selected (#671).
-            .when(asleep, |row| row.opacity(0.55))
-            .on_click(cx.listener(move |shell, _, window, cx| {
-                let select = TabCommand::Select(select.clone());
-                shell.control(&Kind::Window, select, window, cx);
-            }));
+            .when(asleep, |row| row.opacity(0.55));
+        let select = cx.listener(move |shell, _: &gpui::ClickEvent, window, cx| {
+            let select = TabCommand::Select(select.clone());
+            shell.control(&Kind::Window, select, window, cx);
+        });
         let place = Place::Sidebar(self.sidebar_width());
         let title = move |window: &mut gpui::Window, cx: &mut gpui::App| {
             sidebar_hint::build(&tooltip, None, place, window, cx)
@@ -452,6 +453,7 @@ impl Shell {
         let row = if self.sidebar_collapsed {
             row.justify_center()
                 .tooltip(title)
+                .on_click(select)
                 .child(favicon(tab, &label))
                 // Into the list's padding: further right, the chip or a badge
                 // covers the favicon's letter.
@@ -484,11 +486,15 @@ impl Shell {
                     row.child(claim_marker().absolute().bottom_0().left(-theme::ui(4.)))
                 })
         } else {
-            row.pl(theme::ui(8.))
+            row.gap_0()
                 .pr(theme::ui(3.))
                 .child(
+                    // Not the row, or the × would select its tab too.
                     div()
                         .id("title")
+                        .on_click(select)
+                        .pl(theme::ui(8.))
+                        .pr_2()
                         .flex_1()
                         .min_w_0()
                         .h_full()
@@ -514,6 +520,7 @@ impl Shell {
                 .child(
                     div()
                         .id("close-hint")
+                        .debug_selector(|| cross.clone())
                         .when(self.can_act(), |slot| {
                             slot.tooltip(move |window, cx| {
                                 sidebar_hint::build("Close tab (⌘W)", None, place, window, cx)
@@ -526,7 +533,7 @@ impl Shell {
                                 .group_hover("tab-row", |slot| slot.visible())
                         })
                         .child(
-                            Button::new(SharedString::from(format!("close-{}", tab.tab.0)))
+                            Button::new(SharedString::from(cross.clone()))
                                 .ghost()
                                 .small()
                                 .size(theme::ui(22.))
