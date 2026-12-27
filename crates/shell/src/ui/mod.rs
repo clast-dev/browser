@@ -17,11 +17,9 @@ pub(crate) mod theme;
 pub(crate) mod usage;
 
 use gpui::{
-    AnyView, App, Bounds, InteractiveElement as _, IntoElement, KeyBinding, NoAction,
-    ParentElement as _, ScrollHandle, SharedString, Styled as _, Window, canvas, div, fill, point,
-    px, rgb, size,
+    App, Bounds, IntoElement, KeyBinding, NoAction, ScrollHandle, SharedString, Styled as _,
+    canvas, fill, point, px, rgb, size,
 };
-use gpui_component::tooltip::Tooltip;
 
 // The default asset source embeds only the component library's own icons.
 gpui_kit_assets::icon_assets!(
@@ -97,27 +95,6 @@ pub(crate) fn scrollbar(scroll: ScrollHandle) -> impl IntoElement {
     .right(px(2.))
     .h_full()
     .w(px(4.))
-}
-
-/// A tooltip that stays inside the window. Text the window is too low for
-/// ends in an ellipsis.
-pub(crate) fn hint(text: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
-    /// What the library's tooltip adds around its text, in rem.
-    const AROUND: gpui::Size<f32> = size(2.6, 1.9);
-    let hint = move |window: &mut Window, _: &mut App| {
-        let (size, rem) = (window.viewport_size(), window.rem_size());
-        // As GPUI draws it: many lines would add up what it rounds.
-        let line = window.pixel_snap(rem * 1.25);
-        let lines = (size.height - rem * AROUND.height) / line;
-        div()
-            .debug_selector(|| "hint".to_owned())
-            .max_w(theme::ui(360.).min(size.width - rem * AROUND.width))
-            .line_height(line)
-            .line_clamp((lines as usize).max(1))
-            .text_ellipsis()
-            .child(text.clone())
-    };
-    Tooltip::element(hint).build(window, cx)
 }
 
 /// Sets the component library up in the shell's colors. Call it once, before

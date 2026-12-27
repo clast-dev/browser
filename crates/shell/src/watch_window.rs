@@ -25,6 +25,7 @@ use gpui::{
 use gpui_component::{
     Disableable as _, Icon, Root, Sizable as _,
     button::{Button, ButtonVariants as _},
+    tooltip::Tooltip,
     window_paddings,
 };
 use gpui_kit_assets::IconName;
@@ -1844,7 +1845,7 @@ impl Render for WatchWindow {
                 .flex_none()
                 .role(gpui::Role::Image)
                 .aria_label(text.clone())
-                .tooltip(move |window, cx| ui::hint(text.clone(), window, cx))
+                .tooltip(move |window, cx| hint(text.clone(), window, cx))
                 .child(Icon::new(icon).size(theme::ui(18.)));
             div()
                 .flex_1()
@@ -2257,6 +2258,27 @@ impl Render for WatchWindow {
                     .children(self.dialog_panel(window, cx)),
             )
     }
+}
+
+/// A tooltip that stays inside the window. Text the window is too low for
+/// ends in an ellipsis.
+fn hint(text: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
+    /// What the library's tooltip adds around its text, in rem.
+    const AROUND: gpui::Size<f32> = size(2.6, 1.9);
+    let hint = move |window: &mut Window, _: &mut App| {
+        let (size, rem) = (window.viewport_size(), window.rem_size());
+        // As GPUI draws it: many lines would add up what it rounds.
+        let line = window.pixel_snap(rem * 1.25);
+        let lines = (size.height - rem * AROUND.height) / line;
+        div()
+            .debug_selector(|| "hint".to_owned())
+            .max_w(theme::ui(360.).min(size.width - rem * AROUND.width))
+            .line_height(line)
+            .line_clamp((lines as usize).max(1))
+            .text_ellipsis()
+            .child(text.clone())
+    };
+    Tooltip::element(hint).build(window, cx)
 }
 
 /// Who has control of the tab.

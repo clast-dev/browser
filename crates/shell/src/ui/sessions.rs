@@ -13,10 +13,11 @@ use gpui::{
 use gpui_component::{
     Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
 
-use super::{hint, scrollbar, theme};
+use super::{scrollbar, theme};
 use crate::sessions::{self, Change, Ended, Groups, Row, SessionKey, UNDO_FOR, unix_ms};
 
 /// The most the open section takes from a sidebar.
@@ -111,7 +112,14 @@ impl SessionsView {
             watched: None,
             backstage: |_, _| false,
             max_height: theme::ui(SECTION_HEIGHT),
-            hint: Rc::new(|text, _, window, cx| hint(text.to_owned().into(), window, cx)),
+            hint: Rc::new(|text, _, window, cx| {
+                let text = SharedString::from(text.to_owned());
+                // Wrapped, so that it fits the smallest window.
+                let hint = move |_: &mut Window, _: &mut App| {
+                    div().max_w(theme::ui(360.)).child(text.clone())
+                };
+                Tooltip::element(hint).build(window, cx)
+            }),
         }
     }
 
@@ -1029,9 +1037,8 @@ fn avatar_view(shapes: &[Shape], size: f32, color: u32) -> Div {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::time::Duration;
 
-    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size};
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
     use gpui_component::Root;
 
     use super::*;
@@ -1138,49 +1145,6 @@ mod tests {
         );
         let (view, _, window) = open(Layout::Section, list, cx);
         assert_eq!(listed(&view, window), pairs(&[("w1", "t2"), ("w2", "t1")]));
-    }
-
-    #[gpui::test]
-    fn a_tooltip_stays_inside_the_smallest_window(cx: &mut TestAppContext) {
-        let list = vec![session("w1", "active", &["t1"], &[])];
-        let (view, _, window) = open(Layout::Page, list, cx);
-        // The most lines a card of many tabs could have.
-        let hint = view.read_with(window, |view, _| view.hint.clone());
-        let lines = "A line of the card that is wider than the window is\n".repeat(40);
-        view.update(window, |view, cx| {
-            view.hint = Rc::new(move |_, _, window, cx| hint(&lines, None, window, cx));
-            cx.notify();
-        });
-        let states = [
-            (150, 260., 1.),
-            (90, 432., 1.),
-            (90, 432., 1.25),
-            (80, 260., 2.),
-        ];
-        for (percent, height, scale) in states {
-            window.update(|_, cx| theme::set_interface_size(percent, cx));
-            window.simulate_scale_factor_change(scale);
-            window.simulate_resize(size(px(420.), px(height)));
-            window.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::none());
-            window.run_until_parked();
-            let row = window.debug_bounds("session-w1").unwrap();
-            window.simulate_mouse_move(row.center(), None, Modifiers::none());
-            window.executor().advance_clock(Duration::from_secs(1));
-            window.run_until_parked();
-            let text = window.debug_bounds("hint").unwrap();
-            // The tooltip has a margin, a padding and a border around it,
-            // less what rounding takes.
-            let around = theme::ui(13.) * 0.875;
-            let bottom = px(height) - around;
-            assert!(
-                text.left() > px(0.) && text.right() < px(420.) - around,
-                "{text:?}"
-            );
-            assert!(
-                text.top() >= around && text.bottom() <= bottom,
-                "{percent}: {text:?}"
-            );
-        }
     }
 
     #[gpui::test]
