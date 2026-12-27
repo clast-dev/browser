@@ -55,6 +55,8 @@ pub enum NotesAction {
     },
     Resolve(String),
     Reopen(String),
+    /// A sent note that no agent has goes to those the tab has now.
+    SendAgain(String),
     /// Show a note's element: scroll to it and outline it while the note
     /// stays open. `None` closes the open note.
     Open(Option<String>),
@@ -1278,6 +1280,9 @@ impl Session {
             NotesAction::Reopen(id) => {
                 self.tabs.requests().notes().reopen_note(&id).await?;
             }
+            NotesAction::SendAgain(id) => {
+                self.tabs.requests().notes().send_note_again(&id).await?;
+            }
         }
         self.refresh_notes().await;
         Ok(())
@@ -1712,6 +1717,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status: NoteStatus::Draft,
             screenshot: false,
             answer: None,
@@ -1811,6 +1817,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status: NoteStatus::Resolved,
             screenshot: true,
             answer: None,
@@ -2099,6 +2106,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status: NoteStatus::Answered,
             screenshot: false,
             answer: Some(answer.clone()),
@@ -2172,6 +2180,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status,
             screenshot: false,
             answer: None,

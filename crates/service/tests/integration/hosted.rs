@@ -17,8 +17,8 @@ use clast_browser_sdk::host::{
 use clast_browser_sdk::{
     AnchorLookup, Area, BrowserMode, Client, CloseReason, Compared, Condition, DialogKind,
     DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline,
-    NetworkFilter, NoteImage, NoteStatus, Notice, OverlayItem, ProfileHost, ScriptsQuery,
-    SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Watch, WholeReason,
+    NetworkFilter, NoteClaims, NoteImage, NoteStatus, Notice, OverlayItem, ProfileHost,
+    ScriptsQuery, SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Watch, WholeReason,
     WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
@@ -1336,6 +1336,99 @@ async fn a_plain_share_leaves_earlier_notes_out() {
     let listed = agent.notes().list_notes(false).await.unwrap();
     let ids: Vec<_> = listed.into_iter().map(|n| n.note).collect();
     assert_eq!(ids, [old, new]);
+}
+
+/// #782: the person learns which sent note no tab agent has, and can send it
+/// to the one that came later.
+#[tokio::test]
+async fn a_note_whose_agent_is_gone_is_unreached_until_it_is_sent_again() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut host = env.client(&env.host_token(&token)).await;
+    let mut window = env.client(&token).await;
+    let url = Some("http://fixture.test/a");
+    let tab = window.open_tab(url).await.unwrap();
+    let events = env.client(&env.host_token(&token)).await;
+    let mut events = events.subscribe().await.unwrap();
+    let mut others = env.client(&token).await.subscribe().await.unwrap();
+    let reach = |e: &Event| *e == Event::SharesChanged;
+
+    let share = host.browser().share_tab(&tab).await.unwrap();
+    let mut first = Client::claim_tab(&env.socket, &share.code).await.unwrap();
+    next_event(&mut events, reach).await;
+    let note = draft(&mut host, &tab, "make it blue").await;
+    assert_eq!(
+        unreached(&mut host).await,
+        [""; 0],
+        "a draft waits for nobody"
+    );
+    host.notes().send_tab_notes(&tab).await.unwrap();
+    assert_eq!(unreached(&mut host).await, [""; 0]);
+
+    host.browser().stop_sharing(&tab).await.unwrap();
+    next_event(&mut events, reach).await;
+    assert!(first.list_tabs().await.is_err());
+    assert_eq!(unreached(&mut host).await, [&*note]);
+
+    let share = host.browser().share_tab(&tab).await.unwrap();
+    let mut pairing = Client::pair(&env.socket).await.unwrap();
+    let grant = pairing.claim_tab_grant(&share.code).await.unwrap();
+    let mut second = env.client(&grant.token).await;
+    next_event(&mut events, reach).await;
+    assert_eq!(second.notes().list_notes(false).await.unwrap(), []);
+    assert_eq!(unreached(&mut host).await, [&*note]);
+    // Watching the tab's notes gives the later agent none it had not got; an
+    // agent of the whole workspace has them all.
+    for (token, left) in [(&grant.token, vec![&*note]), (&token, vec![])] {
+        let watcher = env.client(token).await;
+        let mut claims = NoteClaims::open(watcher, "agent").await.unwrap();
+        claims.claim(&tab).await.unwrap();
+        assert_eq!(unreached(&mut host).await, left);
+        claims.release(&tab).await.unwrap();
+    }
+    // The window's own agent reads it, and only the person is told.
+    let read = window.notes().list_notes(false).await.unwrap();
+    assert!(read[0].note == note && !read[0].unreached);
+    for agent in [&mut window, &mut second] {
+        let refused = agent.notes().send_note_again(&note).await.unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::Forbidden));
+    }
+
+    let before = read[0].request_revision.unwrap();
+    let sent = host.notes().send_note_again(&note).await.unwrap();
+    assert_eq!(sent.request_revision, Some(before + 1));
+    let got = second.notes().list_notes(false).await.unwrap();
+    assert_eq!(got[0].text, "make it blue");
+    assert_eq!(unreached(&mut host).await, [""; 0]);
+    second
+        .notes()
+        .acknowledge_note_at(&note, before + 1)
+        .await
+        .unwrap();
+    let refused = host.notes().send_note_again(&note).await.unwrap_err();
+    assert_eq!(
+        refused.code(),
+        Some(ErrorCode::NoteState),
+        "it was taken on"
+    );
+    let window = host.browser();
+    window.revoke_grant(None, &grant.grant).await.unwrap();
+    next_event(&mut events, reach).await;
+
+    let taken = |e: &Event| {
+        assert_ne!(*e, Event::SharesChanged, "agents learn nothing of shares");
+        let status = NoteStatus::Acknowledged;
+        matches!(e, Event::NoteChanged { status: s, .. } if *s == status)
+    };
+    next_event(&mut others, taken).await;
+}
+
+/// The notes the person is told no tab agent has.
+async fn unreached(host: &mut Client) -> Vec<String> {
+    let notes = host.notes().list_notes(true).await.unwrap();
+    let unreached = notes.into_iter().filter(|n| n.unreached);
+    unreached.map(|n| n.note).collect()
 }
 
 /// #567: a note sent while nobody was there goes with the code too.

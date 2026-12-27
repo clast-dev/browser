@@ -227,6 +227,13 @@ impl Notes<'_> {
         self.note(Op::NoteReopen { note }).await
     }
 
+    /// Sends an open note to the agents that have its tab now, as when none
+    /// of them can read it ([`Note::unreached`]).
+    pub async fn send_note_again(self, note: &str) -> Result<Note> {
+        let note = note.to_owned();
+        self.note(Op::NoteSendAgain { note }).await
+    }
+
     /// Publish a reply only if the answered request is still current.
     pub async fn reply_note(self, note: &str, request_revision: u64, text: &str) -> Result<Note> {
         self.reply_note_on(note, request_revision, text, None).await

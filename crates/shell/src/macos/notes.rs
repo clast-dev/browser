@@ -94,6 +94,8 @@ impl Shell {
                 Some(tab) => self.personal.access(tab).is_some(),
                 None => !own || active.is_none_or(|row| self.has_note_agent(&row.tab)),
             },
+            // A watched tab is its agent's own, and nobody joins the person's.
+            joined: personal.is_none() && (!own || self.has_joined_agent()),
             shareable: own || personal.is_some(),
             conn: self.share_conn(),
             stays_on_tab: !own,
@@ -329,7 +331,8 @@ impl Shell {
 mod tests {
     use std::time::Duration;
 
-    use super::super::{Command, Shell, Update, sidebar, start_test_service};
+    use super::super::{Command, Shell, Update, start_test_service};
+    use crate::ui::tabs::tab_tooltip;
     use crate::{Action, Frame, NotesAction, NotesFrame};
     use clast_browser_sdk::{Client, Event, Tab};
     use gpui::{TestAppContext, VisualTestContext, Window};
@@ -484,7 +487,7 @@ mod tests {
                     let notes = shell.frame().notes();
                     assert_eq!(notes.holder(&first), holder);
                     assert_eq!(
-                        sidebar::tab_tooltip(claimed, notes.holder(&first), &"Page".into(), false),
+                        tab_tooltip(claimed, notes.holder(&first), &"Page".into(), false),
                         tooltip
                     );
                     assert!(tabs.iter().any(|row| row.tab == second));
