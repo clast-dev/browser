@@ -2602,6 +2602,46 @@ async fn no_page_sees_the_click_that_picks() {
     titles(&context, [&tab], ["none 1"]).await;
 }
 
+/// A press belongs to the pick it was made for: not to the page, not to the
+/// next pick, and not to the page while another one is on its way.
+#[tokio::test]
+async fn a_press_stays_with_its_pick() {
+    let base = slow_server().await;
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = format!("{base}/page");
+    let tab = context.open_tab(Some(&page)).await.unwrap();
+    loads(&context, &tab, false, false).await;
+    let at = [10.0, 100.0];
+    let down = || DriveInput::Down { at, count: 1 };
+    let up = || DriveInput::Up { at, count: 1 };
+    context.pick_start(&tab).await.unwrap();
+    send(&context, &tab, down()).await;
+    context.pick_cancel(&tab).await.unwrap();
+    let end = pick_end(&context, &tab).await;
+    assert_eq!(end, TabEventKind::PickCancelled);
+    context.pick_start(&tab).await.unwrap();
+    send(&context, &tab, up()).await;
+    assert!(context.picking(&tab).await.unwrap(), "no pick gets it");
+
+    // The page stays while the server says nothing.
+    send(&context, &tab, down()).await;
+    let never = DriveInput::Navigate(format!("{base}/never"));
+    send(&context, &tab, never).await;
+    loads(&context, &tab, true, true).await;
+    send(&context, &tab, up()).await;
+    let end = pick_end(&context, &tab).await;
+    assert!(matches!(end, TabEventKind::Picked { .. }), "{end:?}");
+    context.pick_start(&tab).await.unwrap();
+    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+    let end = pick_end(&context, &tab).await;
+    assert!(matches!(end, TabEventKind::Picked { .. }), "{end:?}");
+    send(&context, &tab, DriveInput::Stop).await;
+    loads(&context, &tab, false, false).await;
+    let page = context.snapshot(&tab).await.unwrap().text;
+    assert!(page.contains("\"Count\""), "{page}");
+}
+
 #[tokio::test]
 async fn an_anchor_finds_its_element_in_a_later_document() {
     let firefox = firefox().await;

@@ -329,8 +329,12 @@ impl Annotator {
                 self.waited = false;
                 self.session.notes.clicked(&self.tab);
                 let driven = self.drive(input).await;
-                // Refused, as behind a dialog, it picks nothing.
-                self.clicked &= !matches!(driven, Err(Error::Service(_)));
+                // It never ran, so nothing is picked. After any other
+                // failure it may still be.
+                let refused = driven.as_ref().err().and_then(Error::code);
+                let refused =
+                    matches!(refused, Some(ErrorCode::DialogOpen | ErrorCode::BadRequest));
+                self.clicked &= !refused;
                 driven
             }
             DriveInput::Wheel { .. } => {

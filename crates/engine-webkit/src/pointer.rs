@@ -236,19 +236,17 @@ pub(crate) fn releases_pick(view: &WKWebView, event: &NSEvent) -> bool {
     if event.eventNumber() == EVENT_NUMBER {
         return false;
     }
+    let control = NSEventModifierFlags::Control;
+    let picks =
+        event.r#type() == NSEventType::LeftMouseUp && !event.modifierFlags().contains(control);
     let taken = with_picker(view, |picker| {
-        let taken = picker.takes_release(event.buttonNumber());
-        let left = event.r#type() == NSEventType::LeftMouseUp
-            && !event
-                .modifierFlags()
-                .contains(NSEventModifierFlags::Control);
-        if taken
-            && left
-            && let Some(at) = page_point(view, event)
-        {
-            picker.pick(view, at);
+        let Some(pick) = picker.takes_release(event.buttonNumber()) else {
+            return false;
+        };
+        if picks && let (Some(id), Some(at)) = (pick, page_point(view, event)) {
+            picker.pick(view, id, at);
         }
-        taken
+        true
     });
     taken == Some(true)
 }

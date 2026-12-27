@@ -46,6 +46,12 @@
 		'pagehide'
 	];
 
+	// Through the prototypes: a form answers `form.shadowRoot` with its
+	// control of that name.
+	const { get: shadowOf } = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot');
+	const rootOf = (el) => Node.prototype.getRootNode.call(el);
+	const rectOf = (el) => Element.prototype.getBoundingClientRect.call(el);
+
 	const host = doc.createElement('div');
 	const shadow = host.attachShadow({ mode: 'closed' });
 	const box = doc.createElement('div');
@@ -99,7 +105,7 @@
 			box.style.setProperty('display', 'none', 'important');
 			return;
 		}
-		const r = hovered.getBoundingClientRect();
+		const r = rectOf(hovered);
 		style(box, {
 			display: 'block',
 			left: r.left + 'px',
@@ -132,11 +138,11 @@
 
 	// What a click at the point hits, as `under` names it.
 	const at = (x, y) => {
-		let el = doc.elementFromPoint(x, y);
+		let el = Document.prototype.elementFromPoint.call(doc, x, y);
 		for (;;) {
-			const root = el && el.shadowRoot;
+			const root = el && shadowOf.call(el);
 			const inner = root && root.elementFromPoint(x, y);
-			if (!inner || inner.getRootNode() !== root) return el;
+			if (!inner || rootOf(inner) !== root) return el;
 			el = inner;
 		}
 	};
@@ -146,7 +152,7 @@
 	// their host). A keyboard click has none.
 	const choose = (el, point) => {
 		picked = el;
-		const { x, y, width, height } = el.getBoundingClientRect();
+		const { x, y, width, height } = rectOf(el);
 		const message = { kind: 'pick', x, y, width, height };
 		if (point) [message.cx, message.cy] = point;
 		finish(message);

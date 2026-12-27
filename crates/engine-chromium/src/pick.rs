@@ -195,32 +195,54 @@ impl crate::Shared {
 
     /// Takes a person's click while a pick runs: the picker names what is
     /// there, and the page gets no press. `false` leaves the input to the
-    /// page. The caller has the tab's turn, so no pick starts meanwhile.
+    /// page. Also while the page is about to be replaced, as it may stay.
     pub(crate) async fn pick_takes(&self, tab: &Tab, input: &DriveInput) -> Result<bool> {
+        let presses = matches!(
+            input,
+            DriveInput::Click { .. }
+                | DriveInput::RightClick { .. }
+                | DriveInput::Down { .. }
+                | DriveInput::Move { pressed: true, .. }
+                | DriveInput::Up { .. }
+        );
+        let pressed = &tab.pick_pressed;
+        if !presses || lock(tab).is_none() && pressed.load(Ordering::Relaxed) == 0 {
+            return Ok(false);
+        }
+        // No pick starts meanwhile.
+        let _busy = tab.turn_on_any_page().await?;
         let pick = lock(tab).as_ref().map(|p| (p.id, p.context));
         let at = match input {
-            DriveInput::Click { at, .. } if pick.is_some() => Some(*at),
-            DriveInput::RightClick { .. } if pick.is_some() => None,
             DriveInput::Down { .. } => {
-                tab.pick_pressed.store(pick.is_some(), Ordering::Relaxed);
-                if pick.is_none() {
-                    return Ok(false);
-                }
+                pressed.store(pick.map_or(0, |(id, _)| id), Ordering::Relaxed);
                 None
             }
             // The page has no button down.
-            DriveInput::Move { pressed: true, .. } if tab.pick_pressed.load(Ordering::Relaxed) => {
-                None
-            }
-            // Outside the page, the service lets go of the button.
-            DriveInput::Up { at, .. } if tab.pick_pressed.swap(false, Ordering::Relaxed) => {
-                Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0)
-            }
+            DriveInput::Move { .. } if pressed.load(Ordering::Relaxed) != 0 => return Ok(true),
+            DriveInput::Up { at, .. } => match pressed.swap(0, Ordering::Relaxed) {
+                0 => return Ok(false),
+                // Outside the page, the service lets go of the button.
+                owner if pick.is_some_and(|(id, _)| id == owner) => {
+                    Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0)
+                }
+                // Its pick is over, and no other one gets it.
+                _ => return Ok(true),
+            },
+            DriveInput::Click { at, .. } => Some(*at),
+            DriveInput::RightClick { .. } => None,
             _ => return Ok(false),
         };
-        if let (Some((id, context)), Some(at)) = (pick, at) {
+        let Some((id, context)) = pick else {
+            return Ok(false);
+        };
+        if let Some(at) = at {
             let pick = json!({ "expression": pick_src(id, at), "contextId": context });
-            self.call(tab, "Runtime.evaluate", pick).await?;
+            tokio::select! {
+                picked = self.call(tab, "Runtime.evaluate", pick.clone()) => drop(picked?),
+                // Chromium holds the call back until the server answers. If
+                // the page stays, the picker gets it then, and once.
+                () = tab.revision.opened() => self.after_dialog(tab, "Runtime.evaluate", pick),
+            }
         }
         Ok(true)
     }
@@ -1015,6 +1037,90 @@ mod tests {
         let click = DriveInput::Click { at, count: 1 };
         context.drive(&tab, &click).await.unwrap();
         assert_eq!(eval(&context, &tab, "heard").await, json!([1]));
+    }
+
+    /// Serves a page that notes what it hears, and `/held`, whose empty answer
+    /// comes once `release` is told.
+    async fn stays(release: Arc<tokio::sync::Notify>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let release = release.clone();
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).await.unwrap_or(0);
+                    let body = "<style>* { margin: 0 } body > * { display: block; width: 200px;\
+                        height: 40px }</style><button>on</button><form><input name=shadowRoot\
+                        hidden></form><script>heard = []; for (const type of ['mousedown',\
+                        'mouseup', 'click']) addEventListener(type, () => heard.push(type), true)\
+                        </script>";
+                    let answer = if request[..read].starts_with(b"GET /held ") {
+                        release.notified().await;
+                        "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_owned()
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// A press belongs to the pick it was made for: not to the page, not to
+    /// the next pick, and not to the page while another one is on its way.
+    #[tokio::test]
+    async fn a_press_stays_with_its_pick() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let base = stays(release.clone()).await;
+        let (_chromium, context, tab) = setup_at(&base).await;
+        let mut events = context.events().unwrap();
+        let at = [20.0, 20.0];
+        let down = DriveInput::Down { at, count: 1 };
+        let up = DriveInput::Up { at, count: 1 };
+        let click = DriveInput::Click { at, count: 1 };
+        context.pick_start(&tab).await.unwrap();
+        context.drive(&tab, &down).await.unwrap();
+        context.pick_cancel(&tab).await.unwrap();
+        assert_eq!(next(&mut events).await, TabEventKind::PickCancelled);
+        context.pick_start(&tab).await.unwrap();
+        context.drive(&tab, &up).await.unwrap();
+        assert!(context.picking(&tab).await.unwrap(), "no pick gets it");
+
+        // The page stays, as the server has no other for it.
+        context.drive(&tab, &down).await.unwrap();
+        let held = DriveInput::Navigate(format!("{base}/held"));
+        context.drive(&tab, &held).await.unwrap();
+        let state = context.tab(&tab).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !state.revision.opening() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the page is being replaced");
+        context.drive(&tab, &up).await.unwrap();
+        release.notify_one();
+        let picked = next(&mut events).await;
+        assert!(matches!(picked, TabEventKind::Picked { .. }), "{picked:?}");
+        assert!(!state.revision.opening(), "the page stays");
+        assert_eq!(eval(&context, &tab, "heard").await, json!([]));
+
+        // A form whose control hides its shadow root is picked like another.
+        context.pick_start(&tab).await.unwrap();
+        let at = [20.0, 60.0];
+        let form = DriveInput::Click { at, count: 1 };
+        context.drive(&tab, &form).await.unwrap();
+        let picked = next(&mut events).await;
+        assert!(matches!(picked, TabEventKind::Picked { .. }), "{picked:?}");
+        context.drive(&tab, &click).await.unwrap();
+        let heard = json!(["mousedown", "mouseup", "click"]);
+        assert_eq!(eval(&context, &tab, "heard").await, heard);
     }
 
     /// The highlight follows the pointer onto a frame, whose page alone gets

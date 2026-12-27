@@ -1262,8 +1262,8 @@ struct Tab {
     picking: std::sync::Mutex<Option<pick::Picking>>,
     /// Starts and cancels of a pick take turns ([`pick`]).
     pick_gate: Mutex<()>,
-    /// The left button went down for a pick, so its release is no page's.
-    pick_pressed: AtomicBool,
+    /// The pick the left button went down for, or 0: its release is no page's.
+    pick_pressed: AtomicU64,
     /// What reads of the page's scripts found; they take turns ([`scripts`]).
     scripts: Mutex<scripts::Seen>,
     /// Keeps the next evaluation behind cancellation of its predecessor. Held
@@ -3134,7 +3134,7 @@ impl Shared {
             composing: AtomicBool::default(),
             picking: Default::default(),
             pick_gate: Mutex::default(),
-            pick_pressed: AtomicBool::default(),
+            pick_pressed: AtomicU64::default(),
             scripts: Mutex::default(),
             held: Default::default(),
             button: Default::default(),
@@ -5636,6 +5636,9 @@ impl ChromiumContext {
             return self.send_input(tab, input, popups).await;
         }
         let live = self.tab(tab).await?;
+        if self.pick_takes(&live, input).await? {
+            return Ok(Driven::Done);
+        }
         // Without waiting, a hover answers the plain arrow.
         let unanswered = || match input {
             D::Move { pressed: false, .. } => Driven::Text("default".into()),
@@ -5801,9 +5804,6 @@ impl ChromiumContext {
         };
         if !any_page && tab.is_returning() {
             return Err(loads_again());
-        }
-        if self.pick_takes(&tab, input).await? {
-            return Ok(Driven::Done);
         }
         let loads = match input {
             DriveInput::Click { .. }

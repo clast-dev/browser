@@ -783,6 +783,22 @@ impl PickerFixture<'_> {
             press_times(self.view, self.window, at, LEFT, 2);
         }
         assert_eq!(self.eval("JSON.stringify(heard)"), "[]");
+        // A press belongs to the pick it was made for, not to the next.
+        let [down, up] = LEFT;
+        self.start();
+        press_at(self.view, self.window, [20.0, 220.0], [down]);
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            context.pick_cancel(&tab).await.unwrap();
+        });
+        self.cancelled();
+        self.start();
+        press_at(self.view, self.window, [20.0, 220.0], [up]);
+        assert_eq!(self.eval("JSON.stringify(heard)"), "[]");
+        press_at(self.view, self.window, [20.0, 20.0], LEFT);
+        let (.., anchor) = picked(self.run_loop, self.tab, &mut self.events);
+        let anchor = anchor.expect("an anchor");
+        assert!(anchor.contains("\"off\""), "{anchor}");
         // The page has its clicks again, also in a frame.
         press_at(self.view, self.window, [20.0, 70.0], LEFT);
         wait(self.run_loop, || {
@@ -944,15 +960,20 @@ fn click_at(view: &WKWebView, window: &NSWindow, point: &str) {
 const LEFT: [NSEventType; 2] = [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp];
 const RIGHT: [NSEventType; 2] = [NSEventType::RightMouseDown, NSEventType::RightMouseUp];
 
-fn press_at(view: &WKWebView, window: &NSWindow, at: [f64; 2], button: [NSEventType; 2]) {
+fn press_at<const N: usize>(
+    view: &WKWebView,
+    window: &NSWindow,
+    at: [f64; 2],
+    button: [NSEventType; N],
+) {
     press_times(view, window, at, button, 1);
 }
 
-fn press_times(
+fn press_times<const N: usize>(
     view: &WKWebView,
     window: &NSWindow,
     [x, y]: [f64; 2],
-    button: [NSEventType; 2],
+    button: [NSEventType; N],
     clicks: isize,
 ) {
     let local_y = if view.isFlipped() {

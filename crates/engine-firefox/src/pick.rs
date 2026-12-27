@@ -359,7 +359,9 @@ impl FirefoxContext {
     }
 
     /// Takes a person's click while a pick runs: the picker names what is
-    /// there, and the page gets no press. `false` leaves the input to the page.
+    /// there, and the page gets no press. `false` leaves the input to the
+    /// page. Also while the page is about to be replaced: it may stay, and
+    /// its picker answers until then.
     pub(crate) async fn pick_takes(&self, context: &str, input: &DriveInput) -> Result<bool> {
         let (pick, at) = {
             let mut tabs = lock(&self.tabs);
@@ -368,29 +370,34 @@ impl FirefoxContext {
             };
             let pick = page.picking.as_ref().map(|pick| pick.id);
             let at = match input {
-                DriveInput::Click { at, .. } if pick.is_some() => Some(*at),
-                DriveInput::RightClick { .. } if pick.is_some() => None,
                 DriveInput::Down { .. } => {
-                    page.pick_pressed = pick.is_some();
-                    if pick.is_none() {
-                        return Ok(false);
-                    }
+                    page.pick_pressed = pick;
                     None
                 }
                 // The page has no button down.
-                DriveInput::Move { pressed: true, .. } if page.pick_pressed => None,
-                // Outside the page, the service lets go of the button.
-                DriveInput::Up { at, .. } if std::mem::take(&mut page.pick_pressed) => {
-                    Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0)
+                DriveInput::Move { pressed: true, .. } if page.pick_pressed.is_some() => {
+                    return Ok(true);
                 }
+                DriveInput::Up { at, .. } => match page.pick_pressed.take() {
+                    None => return Ok(false),
+                    // Outside the page, the service lets go of the button.
+                    owner if owner == pick => Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0),
+                    // Its pick is over, and no other one gets it.
+                    _ => return Ok(true),
+                },
+                DriveInput::Click { at, .. } => Some(*at),
+                DriveInput::RightClick { .. } => None,
                 _ => return Ok(false),
+            };
+            let Some(pick) = pick else {
+                return Ok(false);
             };
             (pick, at)
         };
-        if let (Some(id), Some([x, y])) = (pick, at) {
+        if let Some([x, y]) = at {
             let pick = format!(
                 "(() => {{
-                    if (globalThis.clastPick?.id === {id}) clastPick.pick({x}, {y});
+                    if (globalThis.clastPick?.id === {pick}) clastPick.pick({x}, {y});
                     return '';
                 }})()"
             );
