@@ -216,6 +216,7 @@ impl Shell {
                 // The page stays, and so does its address.
                 if let AppWant::Download { url, .. } = &request.want
                     && own
+                    && self.on_show(own, &request)
                     && self.address.read(cx).value().as_ref() == url
                 {
                     self.restore_address(window, cx);
@@ -258,11 +259,15 @@ impl Shell {
     /// Whether the system's panel opens for `request` by itself: only for the
     /// person's own click in the page they see. An agent brings its files.
     fn wants_panel(&self, own: bool, request: &FileRequest) -> bool {
-        let shown = self
-            .file_place()
-            .is_some_and(|(place, tab)| place == own && tab.0 == request.tab.0);
+        let shown = self.on_show(own, request);
         let covered = self.settings_open() || self.history_open() || self.viewer.is_some();
         shown && !covered && !request.by_agent && matches!(request.want, AppWant::Files { .. })
+    }
+
+    /// Whether the tab of `request` is the one on show.
+    fn on_show(&self, own: bool, request: &FileRequest) -> bool {
+        self.file_place()
+            .is_some_and(|(place, tab)| place == own && tab.0 == request.tab.0)
     }
 
     /// The tab on show, if it is the person's.
@@ -801,6 +806,15 @@ mod tests {
             typed(shell, "https://shop.example/file", window, cx);
             event!(download(4, &own.0, "d.pdf"));
             assert_eq!(shell.address.read(cx).value().as_ref(), "");
+            typed(shell, "https://shop.example/file", window, cx);
+            let hidden = if own.0 == "t1" { "t2" } else { "t1" };
+            event!(download(6, hidden, "f.pdf"));
+            let kept = shell.address.read(cx).value();
+            assert_eq!(
+                kept.as_ref(),
+                "https://shop.example/file",
+                "another tab asks"
+            );
             typed(shell, "words the person still writes", window, cx);
             event!(download(5, &own.0, "e.pdf"));
             let kept = shell.address.read(cx).value();
