@@ -8,7 +8,6 @@ use std::time::Instant;
 
 use clast_browser_cursor::{Backdrop, Renderer, Scene, Settings};
 use gpui::{Bounds, MouseButton, Pixels, RenderImage, canvas};
-use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 
 use super::*;
 use crate::cursor_preview::{Moment, PAGE, PAGES, Page, parked};
@@ -162,14 +161,6 @@ impl Painter {
     }
 }
 
-pub(in crate::macos) fn reduced() -> bool {
-    // SAFETY: Read the same AppKit preference as the live overlay on the UI thread.
-    unsafe {
-        let workspace: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
-        msg_send![&*workspace, accessibilityDisplayShouldReduceMotion]
-    }
-}
-
 #[derive(Default)]
 struct Tile {
     painter: Option<Painter>,
@@ -191,12 +182,13 @@ struct Tile {
     probed: bool,
 }
 
-#[derive(Default)]
 pub(super) struct Preview {
     tiles: [Tile; PAGES.len()],
     error: Option<String>,
     paused: bool,
     dragging: Option<usize>,
+    /// Whether the person asked the system for less motion.
+    reduced: fn() -> bool,
     reduce_motion: bool,
 }
 
@@ -210,7 +202,7 @@ impl Preview {
         Some((frame.settings, at, frame.moving.then_some(tile.clock)))
     }
 
-    pub(super) fn new(window: &Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(reduced: fn() -> bool, window: &Window, cx: &mut Context<Self>) -> Self {
         cx.on_release_in(window, |preview, window, cx| {
             for tile in &mut preview.tiles {
                 if let Some(texture) = tile.image.take() {
@@ -219,14 +211,23 @@ impl Preview {
             }
         })
         .detach();
+        let error: Option<String> = None;
+        // Unit tests run side by side, and some Vulkan loaders crash when two
+        // threads start a renderer (#830). The native test `settings_view` draws.
+        #[cfg(test)]
+        let error = error.or(Some("unit tests draw no pages".to_owned()));
         Self {
+            tiles: Default::default(),
+            error,
+            paused: false,
+            dragging: None,
+            reduced,
             reduce_motion: reduced(),
-            ..Self::default()
         }
     }
 
     pub(super) fn refresh_motion(&mut self) -> bool {
-        let current = reduced();
+        let current = (self.reduced)();
         let changed = self.reduce_motion != current;
         self.reduce_motion = current;
         changed
@@ -380,7 +381,7 @@ impl Preview {
 }
 
 /// The settings the controls show, saved or not yet.
-pub(super) fn shown(ui: &SettingsUi, mut settings: Settings, cx: &gpui::App) -> Settings {
+pub(super) fn shown(ui: &CursorUi, mut settings: Settings, cx: &gpui::App) -> Settings {
     for (knob, slider) in &ui.sliders {
         settings.set(knob, slider.read(cx).value().start());
     }
@@ -394,7 +395,7 @@ pub(super) fn shown(ui: &SettingsUi, mut settings: Settings, cx: &gpui::App) -> 
 }
 
 /// Stops all motion, or lets every cursor go on with its script.
-pub(super) fn play_button(ui: &SettingsUi, cx: &mut Context<Shell>) -> Button {
+pub(super) fn play_button(ui: &CursorUi, cx: &mut Context<SettingsView>) -> Button {
     let preview = ui.preview.clone();
     let state = preview.read(cx);
     Button::new("cursor-play")
@@ -410,7 +411,7 @@ pub(super) fn play_button(ui: &SettingsUi, cx: &mut Context<Shell>) -> Button {
 }
 
 /// What a click on a page does, and why nothing moves.
-pub(super) fn hint(ui: &SettingsUi, cx: &Context<Shell>) -> AnyElement {
+pub(super) fn hint(ui: &CursorUi, cx: &Context<SettingsView>) -> AnyElement {
     let state = ui.preview.read(cx);
     let text = if state.tiles.iter().any(|tile| tile.parked.is_some()) {
         "Play lets the placed cursor go on."
@@ -428,7 +429,11 @@ pub(super) fn hint(ui: &SettingsUi, cx: &Context<Shell>) -> AnyElement {
         .into_any_element()
 }
 
-pub(super) fn panel(ui: &SettingsUi, settings: Settings, cx: &mut Context<Shell>) -> AnyElement {
+pub(super) fn panel(
+    ui: &CursorUi,
+    settings: Settings,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
     if let Some(error) = &ui.preview.read(cx).error {
         return problem(format!("Preview unavailable: {error}"));
     }
@@ -445,7 +450,12 @@ pub(super) fn panel(ui: &SettingsUi, settings: Settings, cx: &mut Context<Shell>
     rows.into_any_element()
 }
 
-fn tile(ui: &SettingsUi, index: usize, settings: Settings, cx: &mut Context<Shell>) -> AnyElement {
+fn tile(
+    ui: &CursorUi,
+    index: usize,
+    settings: Settings,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
     let preview = ui.preview.clone();
     let image = preview.read(cx).tiles[index].image.clone();
     let loading = image.is_none();
