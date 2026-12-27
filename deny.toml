@@ -26,7 +26,11 @@ all-features = true
 unsound = "all"
 unmaintained = "workspace"
 yanked = "deny"
-ignore = []
+ignore = [
+  # zbus 5.x has no patched release, and the libraries that draw the Linux
+  # window need it. zbus 6.x is patched in Cargo.lock.
+  { id = "RUSTSEC-2026-0724", reason = "a program on the same D-Bus can cut the Linux window off from the bus; no patched zbus 5.x exists (#1009)" },
+]
 
 [licenses]
 allow = [
