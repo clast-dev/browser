@@ -211,9 +211,14 @@ impl Preview {
             }
         })
         .detach();
+        let error: Option<String> = None;
+        // Unit tests run side by side, and some Vulkan loaders crash when two
+        // threads start a renderer (#830). The native test `settings_view` draws.
+        #[cfg(test)]
+        let error = error.or(Some("unit tests draw no pages".to_owned()));
         Self {
             tiles: Default::default(),
-            error: None,
+            error,
             paused: false,
             dragging: None,
             reduced,

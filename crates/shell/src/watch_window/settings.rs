@@ -75,7 +75,9 @@ const OFFER: Offer = Offer {
     },
     size_hint: None,
     restarts: false,
-    // Only the cursor preview moves, and the section is not here yet.
+    // Only the cursor preview moves, and the section is not here yet. Before it
+    // comes, its four pages must share one renderer: some Vulkan loaders crash
+    // when several start at once (#830).
     reduce_motion: || false,
 };
 
