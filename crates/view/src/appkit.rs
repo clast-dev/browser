@@ -572,7 +572,7 @@ async fn name_files(
     loop {
         let event = tokio::select! {
             event = asked.recv() => event,
-            () = events.closed() => return,
+            () = events.closed() => return answers.0.detach(),
         };
         let Some(mut event) = event else { return };
         if let FileEvent::Asked(request) = &mut event {
@@ -592,7 +592,7 @@ async fn name_files(
             request.tab = TabId(tab);
         }
         if events.send(event).is_err() {
-            return;
+            return answers.0.detach();
         }
     }
 }

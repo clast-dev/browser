@@ -77,6 +77,8 @@ struct State {
     /// Those in which an agent's action still runs. What a page asks for
     /// meanwhile counts as the agent's, also after a click of the person's.
     acting: HashSet<(u64, TabId)>,
+    /// Nobody hears the questions any more.
+    detached: bool,
 }
 
 struct Open {
@@ -145,6 +147,14 @@ impl Desk {
         }
     }
 
+    /// The window stopped listening: what is open ends, and nothing new asks.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn detach(&self) {
+        let mut state = self.state();
+        state.detached = true;
+        self.end(&mut state, |_| true);
+    }
+
     pub(crate) fn closed(&self, context: u64, tab: &TabId) {
         let mut state = self.state();
         let key = (context, tab.clone());
@@ -167,9 +177,11 @@ impl Desk {
     /// An agent acts in `tab` until the guard goes, one action at a time.
     #[cfg(target_os = "macos")]
     pub(crate) fn acting(self: &Arc<Self>, context: u64, tab: &TabId) -> Acting {
-        self.acts(context, tab, true);
         let tab = (context, tab.clone());
-        self.state().acting.insert(tab.clone());
+        let mut state = self.state();
+        state.agents.insert(tab.clone());
+        state.acting.insert(tab.clone());
+        drop(state);
         Acting(self.clone(), tab)
     }
 
@@ -242,7 +254,10 @@ impl AppRequests for Sink {
         let key = (self.context, tab.clone());
         let of_tab =
             |asked: &&Open| (asked.context, &asked.tab) == (key.0, tab) && asked.answer.is_some();
-        if state.closed.contains(&key) || state.open.values().filter(of_tab).count() >= MAX_OPEN {
+        if state.detached
+            || state.closed.contains(&key)
+            || state.open.values().filter(of_tab).count() >= MAX_OPEN
+        {
             return None;
         }
         let by_agent = state.agents.contains(&key);
