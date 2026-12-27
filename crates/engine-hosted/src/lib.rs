@@ -559,7 +559,20 @@ impl Tab {
             .position(|(read, ..)| read == text.text());
         let (left, generation) = match at.and_then(|at| self.hidden.remove(at)) {
             Some((_, earlier, of)) if left == text.text() || left == earlier => (earlier, of),
-            Some((.., of)) if of != generation => (unread(text), of),
+            // Each knows of what the other left, also in the site.
+            Some((_, earlier, of)) if of != generation => {
+                let site = |left: &str| match text {
+                    ShownText::Address(_) => unread(&ShownText::Address(left.to_owned())),
+                    _ => SECRET_MARK.to_owned(),
+                };
+                let (one, other) = (site(&earlier), site(&left));
+                let shown = if one == other {
+                    one
+                } else {
+                    SECRET_MARK.to_owned()
+                };
+                (shown, of)
+            }
             _ => (left, generation),
         };
         let kept = matches!(text, ShownText::Address(_) | ShownText::Title(_));
@@ -1637,7 +1650,16 @@ fn unread(text: &ShownText) -> String {
     let ShownText::Address(url) = text else {
         return SECRET_MARK.to_owned();
     };
-    let start = url.find("://").map_or(0, |at| at + 3);
+    if url == "about:blank" {
+        return url.clone();
+    }
+    // Only a scheme goes before it: a `data:` address can have one inside.
+    let scheme = |at: &usize| {
+        url[..*at]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let start = url.find("://").filter(scheme).map_or(0, |at| at + 3);
     let end = url[start..].find(['/', '?', '#']);
     let end = end.map_or(url.len(), |at| start + at);
     let login = url[start..end]
@@ -1646,12 +1668,7 @@ fn unread(text: &ShownText) -> String {
     // One such as `data:` has no site, only a port can follow a `:`.
     let port = |(_, port): (&str, &str)| port.bytes().all(|b| b.is_ascii_digit());
     if start == 0 && !url[..end].split_once(':').is_none_or(port) {
-        let blank = url.starts_with("about:") && url.len() < 16;
-        return if blank {
-            url.clone()
-        } else {
-            SECRET_MARK.to_owned()
-        };
+        return SECRET_MARK.to_owned();
     }
     let site = format!("{}{}", &url[..start], &url[login..end]);
     match &url[end..] {
@@ -3412,6 +3429,8 @@ mod tests {
             ("a.test/#Hunter22", "a.test/[secret]"),
             ("a.test:8080/x", "a.test:8080/[secret]"),
             ("about:blank", "about:blank"),
+            ("about:blank#pin", "[secret]"),
+            ("data:text/plain,https://Hunter22.test/", "[secret]"),
             ("data:text/html,Hunter22", "[secret]"),
             ("data:,Hunter.22", "[secret]"),
         ] {
@@ -3509,6 +3528,21 @@ mod tests {
             let answer = wire::HostOutcome::Result(wire::HostResult::Hidden { texts });
             host.reply(call.id, 0, answer);
             assert_eq!(asking.await.unwrap().unwrap().unwrap(), shown);
+        }
+        {
+            let mut st = ctx.shared.lock();
+            let kept = st.tab(&tab).unwrap();
+            let site = ShownText::Address("https://alpha.test/#Bravo".into());
+            for (left, by, shown) in [
+                (
+                    "https://[secret].test/#Bravo",
+                    1,
+                    "https://[secret].test/#Bravo",
+                ),
+                ("https://alpha.test/#[secret]", 2, "[secret]"),
+            ] {
+                assert_eq!(kept.join_hidden(&site, left.into(), by), shown);
+            }
         }
         let gone = ctx.hidden_by_app(&TabId("t9".into()), &texts).await;
         assert!(matches!(gone, Err(EngineError::UnknownTab(_))), "{gone:?}");

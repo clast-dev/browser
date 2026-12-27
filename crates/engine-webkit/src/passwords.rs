@@ -201,6 +201,7 @@ fn hosts(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 /// what the tab's password fields held: by the rules of the service, which
 /// knows them for a tab of its own Chromium.
 pub fn hide_shown(text: &ShownText, passwords: &[String]) -> String {
+    let passwords = &with_collapsed(passwords);
     let in_hosts = |text: &str| hide_hosts(text, hosts(text), passwords);
     match text {
         ShownText::Address(url) => hide_address(url, passwords),
@@ -223,6 +224,7 @@ pub fn hide_inspected(mut found: Inspected, passwords: &[String]) -> Inspected {
     if passwords.is_empty() {
         return found;
     }
+    let passwords = &with_collapsed(passwords);
     let show = |text: &str| hide(&hide_hosts(text, hosts(text), passwords), passwords);
     let shows = |css: &str| {
         [css.to_owned(), unescaped_selector(css)]
@@ -246,7 +248,9 @@ fn hide_node(node: &mut InspectedNode, show: &impl Fn(&str) -> String) {
     node.tag = show(&node.tag);
     let names: Vec<_> = node.attributes.iter().map(|(name, _)| show(name)).collect();
     // The service tells a credential by the name of its attribute.
-    let told = (names.iter().zip(&node.attributes)).all(|(shown, (name, _))| shown == name);
+    // The page's script can have hidden a part of one already.
+    let told = (names.iter().zip(&node.attributes))
+        .all(|(shown, (name, _))| shown == name && !name.contains(MARK));
     for ((name, value), shown) in node.attributes.iter_mut().zip(names) {
         *name = shown;
         *value = if told { show(value) } else { MARK.to_owned() };
@@ -446,6 +450,16 @@ fn in_quotes(line: &str, show: impl Fn(usize, &str) -> Option<String>) -> String
     out
 }
 
+/// `passwords`, also as a browser shows them in a title and most other text.
+fn with_collapsed(passwords: &[String]) -> Vec<String> {
+    let mut all: Vec<_> = passwords.iter().map(|p| collapsed(p)).collect();
+    all.retain(|p| !p.is_empty());
+    all.extend_from_slice(passwords);
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
 /// `value` with white space as the page's scripts write it: what `\s` matches
 /// in JavaScript.
 pub(super) fn collapsed(value: &str) -> String {
@@ -491,7 +505,8 @@ mod tests {
 
     #[test]
     fn a_reply_about_a_tab_shows_no_password() {
-        let held = ["Hunter22", "Password1", "ab", "22Bravo"].map(str::to_owned);
+        let held = ["Hunter22", "Password1", "ab", "22Bravo", "Aqua  River"];
+        let held = held.map(str::to_owned);
         for (text, shown) in [
             (
                 ShownText::Address("https://hunter22.a.test/Password?q=Hunter%322&k=ab".into()),
@@ -504,6 +519,7 @@ mod tests {
             ),
             (ShownText::Title("Hunter22: ab c".into()), "[secret]: ab c"),
             (ShownText::Title("ab".into()), "[secret]"),
+            (ShownText::Title("At Aqua River".into()), "At [secret]"),
             (ShownText::Title("Hunter22Bravo!".into()), "[secret]!"),
             // A label is also the start of a password.
             (ShownText::Title("Password".into()), "Password"),
@@ -563,8 +579,13 @@ mod tests {
             children: vec![],
             omitted: 0,
         };
+        let mut hidden_before = meta.clone();
+        hidden_before.attributes[0].0 = MARK.into();
         hide_node(&mut meta, &|text| hide(text, &["name".to_owned()]));
-        assert!(meta.attributes.iter().all(|(_, value)| value == MARK));
+        hide_node(&mut hidden_before, &str::to_owned);
+        for node in [meta, hidden_before] {
+            assert!(node.attributes.iter().all(|(_, value)| value == MARK));
+        }
     }
 
     #[test]
