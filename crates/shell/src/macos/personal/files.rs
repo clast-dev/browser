@@ -1,7 +1,8 @@
-//! What the pages of the person's tabs want to save and to read (#533). For
-//! a personal Chromium tab the questions stand in the line above the page,
-//! which is there anyway: a bar of their own would make Chromium lay the page
-//! out again. The window's own WebKit tabs have no such line and get a bar.
+//! What the pages of the person's tabs, and of an agent's session they watch,
+//! want to save and to read (#533). For a personal Chromium tab and an
+//! agent's the questions stand in the line above the page, which is there
+//! anyway: a bar of their own would make Chromium lay the page out again. The
+//! window's own WebKit tabs have no such line and get a bar.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +15,7 @@ use objc2_foundation::NSArray;
 
 use super::super::file_panel::{self, Ask, Chosen};
 use super::super::page_slot::chrome_view;
+use super::super::watch::{Said, ToSession};
 use super::*;
 
 /// How long the window says that a file was saved.
@@ -23,18 +25,40 @@ const SAVED_FOR: Duration = Duration::from_secs(10);
 const MAX_NAME: usize = 24;
 const MAX_SITE: usize = 30;
 
-/// A tab, and whether it is one of the window's own.
-type Place<'a> = (bool, &'a Tab);
+/// Where the person's answers to a page go.
+pub(in crate::macos) enum Answers {
+    /// To a page that this process runs.
+    Page(FileAnswers),
+    /// To the task that answers for an agent's session.
+    Session(ToSession),
+}
 
-/// Downloads and file pickers, oldest first.
+impl Answers {
+    fn want(&self, id: u64) {
+        match self {
+            Self::Page(answers) => answers.want(id),
+            Self::Session(task) => drop(task.send(Said::Want(id))),
+        }
+    }
+
+    fn answer(&self, id: u64, answer: AppAnswer) {
+        match self {
+            Self::Page(answers) => drop(answers.answer(id, answer)),
+            Self::Session(task) => drop(task.send(Said::Answer(id, answer))),
+        }
+    }
+}
+
+/// Downloads and file pickers: questions oldest first, and among the others
+/// the one last that changed last.
 #[derive(Default)]
 pub(super) struct Files(Vec<Item>);
 
 struct Item {
-    /// Of the window's own tabs, whose ids a personal tab can have too.
-    own: bool,
+    /// Whose tab it is: a tab's id is only unique among those.
+    kind: Kind,
     request: FileRequest,
-    answers: FileAnswers,
+    answers: Answers,
     state: State,
 }
 
@@ -59,8 +83,13 @@ enum Choice {
 }
 
 impl Item {
-    fn of(&self, (own, tab): Place) -> bool {
-        self.own == own && self.request.tab.0 == tab.0
+    fn of(&self, kind: &Kind, tab: &Tab) -> bool {
+        self.kind == *kind && self.request.tab.0 == tab.0
+    }
+
+    /// Whether it asks for a tab of the agent's session `kind`.
+    fn in_session(&self, kind: &Kind) -> bool {
+        matches!(kind, Kind::Agent(_)) && self.kind == *kind
     }
 
     /// The name of the download, `None` for a file picker.
@@ -118,6 +147,14 @@ impl Files {
         self.0.retain(|item| item.request.id != id);
     }
 
+    /// The line tells of `id` before the others that need no answer.
+    fn newest(&mut self, id: u64) {
+        if let Some(at) = self.0.iter().position(|item| item.request.id == id) {
+            let item = self.0.remove(at);
+            self.0.push(item);
+        }
+    }
+
     /// Where downloads go, or went after another began to look for a name.
     fn taken(&self) -> Vec<PathBuf> {
         let taken = self.0.iter().filter_map(|item| match &item.state {
@@ -135,8 +172,9 @@ impl Files {
     }
 
     /// Whether a tab has a question that waits for the person.
-    pub(super) fn asks(&self, place: Place) -> bool {
-        self.0.iter().any(|item| item.of(place) && item.open())
+    pub(super) fn asks(&self, kind: &Kind, tab: &Tab) -> bool {
+        let mut items = self.0.iter();
+        items.any(|item| item.of(kind, tab) && item.open())
     }
 }
 
@@ -193,9 +231,10 @@ impl Shell {
     /// The pages of the window's own tabs are gone, and their downloads. The
     /// next workspace gives the ids to other tabs.
     pub(in crate::macos) fn own_pages_gone(&mut self) {
+        let own = |item: &Item| item.kind == Kind::Window;
         let files = &mut self.personal.files.0;
-        files.retain(|item| !item.own || matches!(item.state, State::Saving(_)));
-        for item in files.iter_mut().filter(|item| item.own) {
+        files.retain(|item| !own(item) || matches!(item.state, State::Saving(_)));
+        for item in files.iter_mut().filter(|item| own(item)) {
             item.state = State::Failed;
             item.request.tab.0.clear();
         }
@@ -203,27 +242,27 @@ impl Shell {
 
     pub(in crate::macos) fn page_file(
         &mut self,
-        own: bool,
+        kind: Kind,
         event: FileEvent,
-        answers: FileAnswers,
+        answers: Answers,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
             FileEvent::Asked(request) => {
                 let id = request.id;
-                let panel = self.wants_panel(own, &request);
+                let panel = self.wants_panel(&kind, &request);
                 // The page stays, and so does its address.
                 if let AppWant::Download { url, .. } = &request.want
-                    && own
-                    && self.on_show(own, &request)
+                    && kind == Kind::Window
+                    && self.on_show(&kind, &request)
                     && self.address.read(cx).value().as_ref() == url
                 {
                     self.restore_address(window, cx);
                 }
                 let state = State::Asking;
                 self.personal.files.0.push(Item {
-                    own,
+                    kind,
                     request,
                     answers,
                     state,
@@ -232,7 +271,14 @@ impl Shell {
                     self.ask_with_panel(id, window, cx);
                 }
             }
-            FileEvent::Ended(id) => self.personal.files.remove(id),
+            FileEvent::Ended(id) => match self.personal.files.item(id) {
+                // It ended just as the person said yes.
+                Some(item) if matches!(item.state, State::Saving(_)) => {
+                    item.state = State::Failed;
+                    self.personal.files.newest(id);
+                }
+                _ => self.personal.files.remove(id),
+            },
             FileEvent::Saved(id, saved) => {
                 let Some(item) = self.personal.files.item(id) else {
                     return;
@@ -242,12 +288,13 @@ impl Shell {
                     _ => State::Failed,
                 };
                 // The last word of a kind is enough to read and to dismiss.
-                let kind = std::mem::discriminant(&item.state);
+                let end = std::mem::discriminant(&item.state);
                 let tab = item.request.tab.clone();
                 self.personal.files.0.retain(|item| {
-                    let same = std::mem::discriminant(&item.state) == kind;
-                    !same || item.request.id == id || item.own != own || item.request.tab != tab
+                    let same = std::mem::discriminant(&item.state) == end;
+                    !same || item.request.id == id || item.kind != kind || item.request.tab != tab
                 });
+                self.personal.files.newest(id);
                 if saved {
                     self.drop_saved_later(id, cx);
                 }
@@ -258,47 +305,58 @@ impl Shell {
 
     /// Whether the system's panel opens for `request` by itself: only for the
     /// person's own click in the page they see. An agent brings its files.
-    fn wants_panel(&self, own: bool, request: &FileRequest) -> bool {
-        let shown = self.on_show(own, request);
+    fn wants_panel(&self, kind: &Kind, request: &FileRequest) -> bool {
+        let shown = self.on_show(kind, request);
         let covered = self.settings_open() || self.history_open() || self.viewer.is_some();
         shown && !covered && !request.by_agent && matches!(request.want, AppWant::Files { .. })
     }
 
     /// Whether the tab of `request` is the one on show.
-    fn on_show(&self, own: bool, request: &FileRequest) -> bool {
+    fn on_show(&self, kind: &Kind, request: &FileRequest) -> bool {
         self.file_place()
-            .is_some_and(|(place, tab)| place == own && tab.0 == request.tab.0)
+            .is_some_and(|(place, tab)| place == *kind && tab.0 == request.tab.0)
     }
 
-    /// The tab on show, if it is the person's.
-    fn file_place(&self) -> Option<Place<'_>> {
-        let own = || self.own_page().map(|page| (true, &page.tab));
-        self.personal_tab().map(|tab| (false, tab)).or_else(own)
+    /// The tab on show, unless it is an agent's WebKit tab that the app hosts,
+    /// which cannot ask yet.
+    fn file_place(&self) -> Option<(Kind, &Tab)> {
+        if let Some(watch) = &self.watching {
+            let kind = match watch.personal {
+                true => Kind::Personal,
+                false => Kind::Agent(watch.session.clone()),
+            };
+            return Some((kind, &watch.tab));
+        }
+        self.own_page().map(|page| (Kind::Window, &page.tab))
     }
 
     /// The item the line above the page is about, and how many of its tab
     /// wait. A tab that closed has no line, so any other tells of its files.
+    /// An agent's tab also speaks for the hidden ones of its session, after
+    /// its own: nothing else in the window shows that they wait.
     fn shown_file(&self) -> Option<(&Item, usize)> {
-        let shown = self.file_place()?;
+        let (kind, tab) = self.file_place()?;
         let items = &self.personal.files.0;
-        let own = |item: &&Item| item.of(shown);
+        let own = |item: &Item| item.of(&kind, tab);
         let here = |item: &&Item| self.tells_here(item);
-        let mut open = items.iter().filter(own).filter(|item| item.open());
-        if let Some(first) = open.next() {
-            return Some((first, open.count() + 1));
+        let asks = |item: &&Item| item.open() && (own(item) || item.in_session(&kind));
+        let open: Vec<_> = items.iter().filter(asks).collect();
+        if let Some(first) = (open.iter().find(|item| own(item))).or(open.first()) {
+            return Some((first, open.len()));
         }
-        let done = |item: &&Item| !matches!(item.state, State::Saving(_));
         let over = |item: &&Item| here(item) && !item.open();
-        let last = items.iter().rev().filter(over).find(done);
-        Some((last.or_else(|| items.iter().rev().find(over))?, 0))
+        Some((items.iter().rev().find(over)?, 0))
     }
 
     /// Whether the line above the page on show is the place for `item`.
     fn tells_here(&self, item: &Item) -> bool {
-        let personal = self.personal.tabs.iter().map(|page| (false, &page.tab));
-        let own = self.frame.tabs().iter().map(|row| (true, &row.tab));
-        self.file_place()
-            .is_some_and(|shown| item.of(shown) || !personal.chain(own).any(|tab| item.of(tab)))
+        let mut personal = self.personal.tabs.iter();
+        let mut own = self.frame.tabs().iter();
+        self.file_place().is_some_and(|(kind, tab)| {
+            item.of(&kind, tab)
+                || !personal.any(|page| item.of(&Kind::Personal, &page.tab))
+                    && !own.any(|row| item.of(&Kind::Window, &row.tab))
+        })
     }
 
     /// Takes the word of a saved file down once its time in the line is over,
@@ -310,7 +368,11 @@ impl Shell {
                 let waits = shell.update(cx, |shell, cx| {
                     let items = &shell.personal.files.0;
                     let item = items.iter().find(|item| item.request.id == id)?;
-                    if !shell.tells_here(item) {
+                    // Another download's word covers it, not only a question.
+                    let shown = shell.shown_file().map(|(shown, _)| shown);
+                    let covered =
+                        shown.is_some_and(|shown| !shown.open() && shown.request.id != id);
+                    if covered || !shell.tells_here(item) {
                         return Some(());
                     }
                     shell.personal.files.remove(id);
@@ -399,6 +461,7 @@ impl Shell {
         // If it ended just now, its event is on the way.
         item.answers.answer(id, save);
         item.state = State::Saving(Some(path));
+        self.personal.files.newest(id);
         cx.notify();
     }
 
@@ -458,7 +521,18 @@ impl Shell {
     /// What the line above the page says of files, for native checks.
     #[doc(hidden)]
     pub fn file_line(&self) -> Option<String> {
-        self.shown_file().map(|(item, waiting)| item.says(waiting))
+        let (item, waiting) = self.shown_file()?;
+        Some(self.names_tab(item, item.says(waiting)))
+    }
+
+    /// `says`, and that a tab which is not on show asks it.
+    fn names_tab(&self, item: &Item, says: String) -> String {
+        let place = self.file_place();
+        let here = place.is_some_and(|(kind, tab)| item.of(&kind, tab));
+        match here || !item.open() {
+            true => says,
+            false => format!("Another tab: {says}"),
+        }
     }
 
     /// The bar above one of the window's own pages, about its files.
@@ -480,7 +554,7 @@ impl Shell {
     pub(in crate::macos) fn file_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (item, waiting) = self.shown_file()?;
         let theme = cx.theme();
-        let (id, says) = (item.request.id, item.says(waiting));
+        let (id, says) = (item.request.id, self.names_tab(item, item.says(waiting)));
         let choices: &[(&str, &str, Choice)] = match (&item.state, item.name().is_some()) {
             (State::Asking, true) => &[
                 ("file-save", "Save", Choice::Save),
@@ -503,7 +577,7 @@ impl Shell {
             _ => theme.foreground,
         };
         // Only for what the line leaves out: a hint covers the buttons.
-        let full = item.says_within(waiting, usize::MAX, usize::MAX);
+        let full = self.names_tab(item, item.says_within(waiting, usize::MAX, usize::MAX));
         let full = Some(full).filter(|full| *full != says);
         // Another line is another element, or the old one's hint would stay.
         let line = gpui::SharedString::from(format!("file-line-{id}-{says}"));
@@ -664,7 +738,7 @@ mod tests {
             assert_eq!(says(shell), "Save “a.pdf” from shop.example? (1 of 2)");
             assert_eq!(shell.strip(), banner, "who has the tab stays readable");
             assert_eq!(shell.notice_bar(), None, "no bar takes the page's height");
-            assert!(shell.personal.asks((false, &other)));
+            assert!(shell.personal.asks(&Kind::Personal, &other));
 
             shell.answer_file(1, Choice::No, window, cx);
             assert_eq!(says(shell), "Save “b.pdf” from shop.example?");
@@ -677,7 +751,20 @@ mod tests {
             shell.save_file(5, "/tmp/elsewhere/e.pdf".into(), false, cx);
             event!(FileEvent::Saved(5, true));
             assert_eq!(says(shell), "“e.pdf” was saved.");
-            shell.personal.files.remove(5);
+            // One that starts is not hidden by it.
+            event!(download(6, "t1", "f.pdf"));
+            shell.save_file(6, "/tmp/elsewhere/f.pdf".into(), false, cx);
+            assert_eq!(says(shell), "Downloading “f.pdf”…");
+            event!(FileEvent::Saved(6, false));
+            event!(download(7, "t1", "g.pdf"));
+            shell.save_file(7, "/tmp/elsewhere/g.pdf".into(), false, cx);
+            assert_eq!(says(shell), "Downloading “g.pdf”…");
+            event!(FileEvent::Saved(7, true));
+            assert_eq!(says(shell), "“g.pdf” was saved.");
+            // Its time over, what else happened is told.
+            shell.personal.files.remove(7);
+            assert_eq!(says(shell), "“f.pdf” could not be saved.");
+            shell.personal.files.remove(6);
             assert_eq!(shell.file_line(), None);
             // A question comes before what is done.
             event!(download(4, "t1", "d.pdf"));
@@ -687,7 +774,7 @@ mod tests {
 
             shell.select_personal(other.clone(), window, cx);
             assert_eq!(says(shell), "Save “c.pdf” from shop.example?");
-            assert!(!shell.personal.asks((false, &tab)));
+            assert!(!shell.personal.asks(&Kind::Personal, &tab));
             event!(FileEvent::Ended(3));
             assert_eq!(shell.file_line(), None);
             // What a closed tab leaves is told where the person is.
@@ -726,7 +813,8 @@ mod tests {
                     unreachable!()
                 };
                 request.by_agent = by_agent;
-                assert_eq!(shell.wants_panel(false, &request), panel, "{id}");
+                let wants = shell.wants_panel(&Kind::Personal, &request);
+                assert_eq!(wants, panel, "{id}");
                 let event = FileEvent::Asked(request);
                 shell.personal_reply(Reply::File(event, answers.clone()), window, cx);
             }
@@ -773,14 +861,14 @@ mod tests {
             else {
                 unreachable!()
             };
-            assert!(shell.wants_panel(true, &request));
-            assert!(!shell.wants_panel(false, &request));
+            assert!(shell.wants_panel(&Kind::Window, &request));
+            assert!(!shell.wants_panel(&Kind::Personal, &request));
             event!(download(1, &own.0, "a.pdf"));
             event!(download(2, &own.0, "b.pdf"));
             assert_eq!(says(shell), "Save “a.pdf” from shop.example? (1 of 2)");
             assert!(shell.file_bar(cx).is_some());
-            assert!(shell.personal.asks((true, &own)));
-            assert!(!shell.personal.asks((false, &own)));
+            assert!(shell.personal.asks(&Kind::Window, &own));
+            assert!(!shell.personal.asks(&Kind::Personal, &own));
             shell.select_personal(own.clone(), window, cx);
             assert_eq!(
                 shell.file_line(),
@@ -822,10 +910,133 @@ mod tests {
 
             // The next workspace has other tabs under these ids.
             shell.own_pages_gone();
-            assert!(!shell.personal.asks((true, &own)));
+            assert!(!shell.personal.asks(&Kind::Window, &own));
             assert_eq!(says(shell), "“b.pdf” could not be saved.");
         });
         done.unwrap();
+    }
+
+    #[gpui::test]
+    fn a_saved_file_is_told_after_the_download_that_covered_it(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let (task, _said) = mpsc::unbounded_channel();
+        let step = |cx: &mut gpui::TestAppContext, event: Option<FileEvent>, save: Option<u64>| {
+            let line = window.update(cx, |shell, window, cx| {
+                if let Some(event) = event {
+                    let answers = Answers::Session(task.clone());
+                    shell.page_file(Kind::Agent("w1".into()), event, answers, window, cx);
+                }
+                if let Some(id) = save {
+                    shell.save_file(id, format!("/tmp/elsewhere/{id}").into(), false, cx);
+                }
+                shell.file_line().unwrap_or_default()
+            });
+            line.unwrap()
+        };
+        let watched = window.update(cx, |shell, _, cx| {
+            shell.connected = true;
+            shell.watch_tab("w1".into(), Tab("t1".into()), "Watching".into(), cx);
+        });
+        watched.unwrap();
+        step(cx, Some(download(1, "t2", "b.pdf")), Some(1));
+        step(cx, Some(download(2, "t1", "a.pdf")), None);
+        let asks = step(cx, Some(FileEvent::Saved(1, true)), None);
+        assert_eq!(asks, "Save “a.pdf” from shop.example?");
+        assert_eq!(step(cx, None, Some(2)), "Downloading “a.pdf”…");
+        cx.executor().advance_clock(SAVED_FOR * 3);
+        cx.run_until_parked();
+        let failed = step(cx, Some(FileEvent::Saved(2, false)), None);
+        assert_eq!(failed, "“a.pdf” could not be saved.");
+        let dismissed = window.update(cx, |shell, _, _| shell.personal.files.remove(2));
+        dismissed.unwrap();
+        assert_eq!(step(cx, None, None), "“1” was saved.", "it was never shown");
+        cx.executor().advance_clock(SAVED_FOR);
+        cx.run_until_parked();
+        assert_eq!(step(cx, None, None), "");
+    }
+
+    #[gpui::test]
+    fn the_line_above_an_agents_tab_asks_for_its_session(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let (task, mut said) = mpsc::unbounded_channel();
+        let done = window.update(cx, |shell, window, cx| {
+            let says = |shell: &Shell| shell.file_line().unwrap_or_default();
+            shell.connected = true;
+            let mut watch =
+                |shell: &mut Shell, session: &str, tab: &str, cx: &mut Context<Shell>| {
+                    shell.watch_tab(session.into(), Tab(tab.into()), "Watching".into(), cx);
+                    let Ok(Command::Watch(start)) = commands.try_recv() else {
+                        panic!("expected a watch");
+                    };
+                    start
+                };
+            let first = watch(shell, "w1", "t1", cx);
+            assert!(first.files.is_some(), "the window answers for the session");
+            macro_rules! event {
+                ($session:expr, $event:expr) => {
+                    shell.update(
+                        Update::AgentFile($session.into(), $event, task.clone()),
+                        window,
+                        cx,
+                    )
+                };
+            }
+            let files = || AppWant::Files { multiple: false };
+            let kind = Kind::Agent("w1".into());
+            // Only the person's own click in the tab they see opens the panel.
+            for (tab, by_agent, panel) in [
+                ("t1", false, true),
+                ("t1", true, false),
+                ("t2", false, false),
+            ] {
+                let FileEvent::Asked(mut request) = asked(9, tab, files()) else {
+                    unreachable!()
+                };
+                request.by_agent = by_agent;
+                assert_eq!(
+                    shell.wants_panel(&kind, &request),
+                    panel,
+                    "{tab} {by_agent}"
+                );
+                assert!(!shell.wants_panel(&Kind::Agent("w2".into()), &request));
+            }
+
+            // The question of a hidden tab waits below the tab's own.
+            event!("w1", asked(1, "t2", files()));
+            assert_eq!(says(shell), "Another tab: shop.example asks for a file.");
+            event!("w1", download(2, "t1", "a.pdf"));
+            assert_eq!(says(shell), "Save “a.pdf” from shop.example? (1 of 2)");
+            shell.answer_file(2, Choice::No, window, cx);
+            assert!(shell.personal.asks(&kind, &Tab("t2".into())));
+            assert!(!shell.personal.asks(&Kind::Personal, &Tab("t2".into())));
+
+            // Another tab of the session goes on with the same task, another
+            // session gets its own, which does not ask for the first.
+            assert!(watch(shell, "w1", "t2", cx).files.is_none());
+            shell.save_file(1, "/tmp/elsewhere/none".into(), false, cx);
+            event!("w1", download(5, "t1", "b.pdf"));
+            shell.save_file(5, "/tmp/elsewhere/b.pdf".into(), false, cx);
+            assert!(watch(shell, "w2", "t1", cx).files.is_some());
+            event!("w1", download(6, "t9", "c.pdf"));
+            // A download the person wanted is told where they are.
+            event!("w1", FileEvent::Saved(5, true));
+            assert_eq!(says(shell), "“b.pdf” was saved.");
+        });
+        done.unwrap();
+        assert!(matches!(
+            said.try_recv(),
+            Ok(Said::Answer(2, AppAnswer::Refuse))
+        ));
     }
 
     #[gpui::test]
@@ -849,20 +1060,9 @@ mod tests {
             }
             // One is there before the others have their names, one fails.
             shell.save_file(1, folder.join("a.pdf"), false, cx);
-            shell.page_file(
-                false,
-                FileEvent::Saved(1, true),
-                answers.clone(),
-                window,
-                cx,
-            );
-            shell.page_file(
-                false,
-                FileEvent::Saved(4, false),
-                answers.clone(),
-                window,
-                cx,
-            );
+            for event in [FileEvent::Saved(1, true), FileEvent::Saved(4, false)] {
+                shell.personal_reply(Reply::File(event, answers.clone()), window, cx);
+            }
         });
         saving.unwrap();
         cx.run_until_parked();
@@ -906,29 +1106,14 @@ mod tests {
             }
             shell.select_personal(tab, window, cx);
             for (id, tab) in [(1, "t1"), (2, "t2")] {
-                shell.page_file(
-                    false,
-                    download(id, tab, "a.pdf"),
-                    answers.clone(),
-                    window,
-                    cx,
-                );
+                let asks = Reply::File(download(id, tab, "a.pdf"), answers.clone());
+                shell.personal_reply(asks, window, cx);
                 shell.save_file(id, "/tmp/elsewhere/a.pdf".into(), false, cx);
-                shell.page_file(
-                    false,
-                    FileEvent::Saved(id, true),
-                    answers.clone(),
-                    window,
-                    cx,
-                );
+                let saved = Reply::File(FileEvent::Saved(id, true), answers.clone());
+                shell.personal_reply(saved, window, cx);
             }
-            shell.page_file(
-                false,
-                download(3, "t1", "b.pdf"),
-                answers.clone(),
-                window,
-                cx,
-            );
+            let asks = Reply::File(download(3, "t1", "b.pdf"), answers.clone());
+            shell.personal_reply(asks, window, cx);
         });
         shown.unwrap();
         cx.executor().advance_clock(SAVED_FOR);

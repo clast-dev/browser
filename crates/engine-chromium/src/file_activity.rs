@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::{
-    AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, TabId,
+    AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, Moment,
+    TabId,
 };
 use clast_browser_os::downloads::{self, Saves, Staging};
 use serde_json::{Value, json};
@@ -663,8 +664,9 @@ impl Actor {
                 frame.to_owned(),
                 p["mode"] == "selectMultiple",
             );
+            let moment = apps.moment(&source.tab);
             self.work.spawn(async move {
-                choose(cdp, apps, source, document, &key, &frame, multiple).await;
+                choose(cdp, apps, moment, source, document, &key, &frame, multiple).await;
                 Job::Picker(key)
             });
         }
@@ -963,9 +965,11 @@ impl Drop for Transfer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn choose(
     cdp: Arc<Cdp>,
     apps: Arc<dyn AppRequests>,
+    moment: Moment,
     source: Source,
     mut document: watch::Receiver<()>,
     (session, node): &(String, u64),
@@ -1000,7 +1004,8 @@ async fn choose(
         });
         notified = true;
         let mut pending = if supported {
-            apps.request(
+            apps.request_since(
+                moment,
                 &source.tab,
                 source.origin,
                 AppWant::Files { multiple },
@@ -1029,7 +1034,8 @@ async fn choose(
             }
             refuse(pending.as_ref().map(AppDecision::request));
         }
-        input.cancel().await;
+        let uploaded = apps.moment(&source.tab).uploads != moment.uploads;
+        input.cancel(uploaded).await;
     };
     let interrupted = tokio::select! {
         biased;
@@ -1095,15 +1101,17 @@ impl<'a> Input<'a> {
             .await;
     }
 
-    async fn cancel(&self) {
+    async fn cancel(&self, uploaded: bool) {
         // Files that came another way meanwhile, by an agent's upload, are
         // the page's answer: a cancel after them could make it drop them.
-        self.run(
-            "function () { \
+        // They can have come before `clastFilesBefore` was taken.
+        self.run(&format!(
+            "function () {{ \
                 if (this.files !== this.clastFilesBefore) return; \
-                this.dispatchEvent(new Event('cancel', { bubbles: true })); \
-            }",
-        )
+                if ({uploaded} && this.files.length) return; \
+                this.dispatchEvent(new Event('cancel', {{ bubbles: true }})); \
+            }}",
+        ))
         .await;
     }
 }

@@ -1649,11 +1649,22 @@ pub enum Event {
         origin: String,
         want: AppWant,
         expires_in_ms: u64,
+        /// Whether a person had the tab when its page asked. A service that
+        /// leaves it out sends no [`Event::AppDownloadEnded`] either.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_person: Option<bool>,
     },
     /// Only on a connection registered with [`Op::AttachApp`].
     AppRequestEnded {
         request: u64,
         reason: AppRequestEnd,
+    },
+    /// A download that an app approved is over: it is where the answer put
+    /// it, or it failed. Comes once for each. Only on a connection registered
+    /// with [`Op::AttachApp`]. Older clients read this as [`Event::Unknown`].
+    AppDownloadEnded {
+        request: u64,
+        saved: bool,
     },
     /// A download or picker was refused, or an approved download finished.
     FileActivity {
@@ -2603,7 +2614,8 @@ pub enum Op {
     /// and nothing else.
     AttachProfile,
     /// Registers this connection to answer downloads and file pickers in
-    /// one workspace. After `Done` it takes only [`Op::AnswerAppRequest`].
+    /// one workspace. After `Done` it takes only [`Op::AnswerAppRequest`] and
+    /// [`Op::DetachApp`].
     AttachApp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
@@ -2614,6 +2626,10 @@ pub enum Op {
         request: u64,
         answer: AppAnswer,
     },
+    /// This connection answers no more requests. It stays open and hears how
+    /// approved downloads end ([`Event::AppDownloadEnded`]). Without another
+    /// app the workspace's open requests are refused.
+    DetachApp,
     /// Pins a draft note on a ref from the tab's snapshot or picker at its
     /// current `revision`. With `screenshot`, keeps a PNG of the element.
     /// Drafts stay with the person until [`Op::NoteSend`].

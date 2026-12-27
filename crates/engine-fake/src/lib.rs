@@ -1017,7 +1017,11 @@ impl Context for FakeContext {
                         });
                     }
                 }
-                "http://fixture.test/download" => {
+                "http://fixture.test/download" | "http://fixture.test/slow-download" => {
+                    let takes = std::time::Duration::from_millis(match url.contains("slow") {
+                        true => 500,
+                        false => 0,
+                    });
                     let want = AppWant::Download {
                         url: format!("{url}?token=example-secret"),
                         filename: "../\u{202e}example.txt".into(),
@@ -1026,6 +1030,7 @@ impl Context for FakeContext {
                         let (apps, tab) = (apps.clone(), tab.clone());
                         tokio::spawn(async move {
                             if matches!(answer.wait().await, Some(AppAnswer::Save { .. })) {
+                                tokio::time::sleep(takes).await;
                                 let (saved, request) = (FileOutcome::Finished, answer.request());
                                 apps.report(&tab, FileActivity::Download, saved, Some(request));
                             }

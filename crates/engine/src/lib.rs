@@ -113,6 +113,15 @@ impl Drop for AppDecision {
     }
 }
 
+/// How a tab stood as its page asked for a file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Moment {
+    /// A person had the tab.
+    pub by_person: bool,
+    /// How many of an agent's uploads the tab's page has had.
+    pub uploads: u64,
+}
+
 /// The service's decision maker for this engine context. Calls never wait
 /// for an app or for I/O. Engines must refuse requests without a decision.
 pub trait AppRequests: Send + Sync + 'static {
@@ -125,6 +134,22 @@ pub trait AppRequests: Send + Sync + 'static {
         want: AppWant,
         passwords: &[String],
     ) -> Option<AppDecision>;
+    /// An engine that looks further into what a page asks for takes this
+    /// first, for [`Self::request_since`].
+    fn moment(&self, _tab: &TabId) -> Moment {
+        Moment::default()
+    }
+    /// As [`Self::request`], for a page that asked at `moment`.
+    fn request_since(
+        &self,
+        _moment: Moment,
+        tab: &TabId,
+        origin: String,
+        want: AppWant,
+        passwords: &[String],
+    ) -> Option<AppDecision> {
+        self.request(tab, origin, want, passwords)
+    }
     /// A tab left its document or closed. `None` ends the whole context.
     fn cancel(&self, tab: Option<&TabId>);
     /// The person clicked or typed in the tab, whose view the engine hosts.

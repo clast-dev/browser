@@ -61,6 +61,12 @@ impl FileAnswers {
 /// Tells the requests of every window's desks apart.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// An id for a [`FileRequest`] that comes from elsewhere, such as an agent's
+/// session, which no request of a desk has.
+pub fn next_file_request() -> u64 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) struct Desk {
     events: mpsc::UnboundedSender<FileEvent>,
     state: Mutex<State>,
@@ -330,7 +336,10 @@ mod tests {
 
     const REPORT: &[u8] = &[7; 8192];
 
-    const PAGE: &str = "<a href='/report' style='position:fixed;inset:0 0 50% 0'>Report</a>\
+    /// Each click on the link goes to an address of its own. Chromium ignores a
+    /// second click that soon follows one to the same address (#849).
+    const PAGE: &str = "<a href='/report' onclick='this.search+=1' \
+        style='position:fixed;inset:0 0 50% 0'>Report</a>\
         <input type=file multiple style='position:fixed;inset:50% 0 0 0;width:100%' \
         onchange=\"document.title=[...this.files].map(f=>f.name).join()\" \
         oncancel=\"document.title='cancelled'\">";
@@ -352,8 +361,8 @@ mod tests {
                     let mut request = [0; 4096];
                     let read = stream.read(&mut request).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&request[..read]).into_owned();
-                    let late = request.starts_with("GET /late ");
-                    if !late && !request.starts_with("GET /report ") {
+                    let late = request.starts_with("GET /late");
+                    if !late && !request.starts_with("GET /report") {
                         let head =
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
                         let mut body = PAGE.to_owned();
