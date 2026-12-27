@@ -450,6 +450,7 @@ impl NotesView {
         self.frame = next.clone();
         cx.notify();
     }
+
     fn panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let notes = self.frame.notes();
         // A watched tab that closed is not the one the notes moved on to.
@@ -1471,6 +1472,7 @@ impl NotesView {
                 |card, edit| card.child(self.reply_editor(note, edit, cx)),
             )
     }
+
     fn thumbnail(
         label: &'static str,
         image: Option<&AnswerImage>,

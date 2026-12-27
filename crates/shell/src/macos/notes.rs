@@ -321,11 +321,20 @@ mod tests {
             "note": "n1", "tab": "t1", "url": "about:blank", "revision": 1, "ref": "e1",
             "element": {"origin": "about:blank", "nonce": "fixture", "text": "button"},
             "text": "Original text", "request_revision": 1, "round": 1,
-            "status": "draft", "screenshot": false,
+            "status": "draft", "screenshot": true,
         });
+        let mut png = Vec::new();
+        png::Encoder::new(&mut png, 1, 1)
+            .write_header()
+            .unwrap()
+            .write_image_data(&[128])
+            .unwrap();
         let mut frame = Frame::default();
         frame.opened(Tab("t1".into()));
-        frame.notes = NotesFrame::for_panel_test(vec![serde_json::from_value(note).unwrap()], None);
+        frame.notes = NotesFrame::for_panel_test(
+            vec![serde_json::from_value(note).unwrap()],
+            Some(("n1".into(), png)),
+        );
         window
             .update(cx, |shell, window, cx| {
                 shell.update(Update::Changed(frame), window, cx);
@@ -337,6 +346,10 @@ mod tests {
         let mut window = VisualTestContext::from_window(window.into(), cx);
         window.run_until_parked();
         assert!(window.debug_bounds("note-edit-n1").is_some());
+        assert!(
+            window.debug_bounds("note-before-n1").is_some(),
+            "its capture"
+        );
     }
 
     #[gpui::test]
