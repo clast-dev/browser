@@ -249,12 +249,13 @@ impl Shell {
     }
 
     /// Whether the system's panel opens for `request` by itself: only for the
-    /// person's own click in the tab they see. An agent brings its files.
+    /// person's own click in the page they see. An agent brings its files.
     fn wants_panel(&self, own: bool, request: &FileRequest) -> bool {
         let shown = self
             .file_place()
             .is_some_and(|(place, tab)| place == own && tab.0 == request.tab.0);
-        shown && !request.by_agent && matches!(request.want, AppWant::Files { .. })
+        let covered = self.settings_open() || self.history_open() || self.viewer.is_some();
+        shown && !covered && !request.by_agent && matches!(request.want, AppWant::Files { .. })
     }
 
     /// The tab on show, if it is the person's.

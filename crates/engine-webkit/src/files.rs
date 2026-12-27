@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use block2::{DynBlock, RcBlock};
 use clast_browser_engine::{
@@ -21,15 +22,20 @@ use objc2_foundation::{
     NSArray, NSData, NSError, NSHTTPURLResponse, NSString, NSURL, NSURLResponse,
 };
 use objc2_web_kit::{
-    WKDownload, WKDownloadDelegate, WKFrameInfo, WKNavigationResponse, WKNavigationResponsePolicy,
+    WKContentWorld, WKDownload, WKDownloadDelegate, WKFrameInfo, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKWebView,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 
 use crate::lifecycle::{self, dispatch};
+use crate::page::script_callback;
 
 type Place = RcBlock<dyn Fn(*mut NSURL)>;
 type Chosen = RcBlock<dyn Fn(*mut NSArray<NSURL>)>;
+
+/// The pauses between the looks at a frame that waits for a file.
+const FRAME_LOOKS: Duration = Duration::from_millis(500);
 
 /// Who answers for a context's pages, and where its downloads wait until
 /// they are whole.
@@ -103,6 +109,8 @@ enum Waiting {
     },
     Picker {
         chosen: Option<Chosen>,
+        /// The one that asked, unless it is the page itself.
+        frame: Option<(Retained<WKWebView>, Retained<WKFrameInfo>)>,
         /// Dropped with the picker, which ends the wait for the answer.
         _gone: oneshot::Sender<()>,
     },
@@ -408,7 +416,11 @@ fn set_place(key: u64, path: Option<&str>) {
     });
     let Some(place) = place else { return };
     let url = path.map(|path| NSURL::fileURLWithPath(&NSString::from_str(path)));
-    place.call((url.map_or(null_mut(), |url| Retained::as_ptr(&url).cast_mut()),));
+    // Borrowed: WebKit reads the address during the call.
+    let place_at = url
+        .as_ref()
+        .map_or(null_mut(), |url| Retained::as_ptr(url).cast_mut());
+    place.call((place_at,));
     if path.is_none() {
         REQUESTS.with_borrow_mut(|requests| requests.remove(&key));
     }
@@ -416,13 +428,14 @@ fn set_place(key: u64, path: Option<&str>) {
 
 /// Asks for the files of a file input in `frame` of the tab.
 pub(super) fn pick(
-    mtm: MainThreadMarker,
+    view: &WKWebView,
     context: u64,
     tab: &TabId,
     frame: &WKFrameInfo,
     (multiple, folders): (bool, bool),
     chosen: Chosen,
 ) {
+    let mtm = view.mtm();
     // WebKit keeps one per page.
     end_picker(context, tab);
     let asker = lifecycle::asker(context, mtm, tab);
@@ -440,21 +453,32 @@ pub(super) fn pick(
         return;
     };
     let key = next();
-    let (_gone, gone) = oneshot::channel::<()>();
+    let (_gone, mut gone) = oneshot::channel::<()>();
+    // SAFETY: as above.
+    let inner = !unsafe { frame.isMainFrame() };
     let request = Request {
         context,
         tab: tab.clone(),
         waiting: Waiting::Picker {
             chosen: Some(chosen),
+            frame: inner.then(|| (view.retain(), frame.retain())),
             _gone,
         },
     };
     REQUESTS.with_borrow_mut(|requests| requests.insert(key, request));
+    if inner {
+        look_at_frame(key, true);
+    }
     asker.apps.runtime.spawn(async move {
-        let answer = tokio::select! {
-            biased;
-            answer = decision.wait() => answer,
-            _ = gone => return,
+        let answer = loop {
+            tokio::select! {
+                biased;
+                answer = decision.wait() => break answer,
+                _ = &mut gone => return,
+                () = tokio::time::sleep(FRAME_LOOKS), if inner => {
+                    dispatch(move |_| look_at_frame(key, false));
+                }
+            }
         };
         let paths = match answer {
             Some(AppAnswer::Files { paths }) => paths,
@@ -477,6 +501,50 @@ pub(super) fn pick(
             }
         });
     });
+}
+
+/// Ends picker `key` if the document that asked has left its frame, which no
+/// delegate hears of. The first look marks the document.
+fn look_at_frame(key: u64, first: bool) {
+    let frame =
+        REQUESTS.with_borrow(
+            |requests| match requests.get(&key).map(|request| &request.waiting) {
+                Some(Waiting::Picker { frame, .. }) => frame.clone(),
+                _ => None,
+            },
+        );
+    let Some((view, frame)) = frame else { return };
+    let script = match first {
+        true => format!("globalThis.__clastPicker = '{key}'"),
+        false => "String(globalThis.__clastPicker)".into(),
+    };
+    let looked = script_callback(move |mark| {
+        if mark.ok().is_some_and(|mark| mark == key.to_string()) {
+            return;
+        }
+        let ended = REQUESTS.with_borrow_mut(|requests| {
+            // A frame that takes no script cannot be followed.
+            if first && let Some(request) = requests.get_mut(&key) {
+                if let Waiting::Picker { frame, .. } = &mut request.waiting {
+                    *frame = None;
+                }
+                return None;
+            }
+            requests.remove(&key)
+        });
+        drop(ended);
+    });
+    // SAFETY: main-thread objects and a block WebKit copies, in the frame's
+    // isolated world.
+    unsafe {
+        let world = WKContentWorld::defaultClientWorld(view.mtm());
+        view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &NSString::from_str(&script),
+            Some(&frame),
+            &world,
+            Some(&looked),
+        );
+    }
 }
 
 /// The origin of the frame that began `download`, where WebKit says so.

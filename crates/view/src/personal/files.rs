@@ -74,6 +74,9 @@ struct State {
     closed: HashSet<(u64, TabId)>,
     /// The tabs in which an agent acted last.
     agents: HashSet<(u64, TabId)>,
+    /// Those in which an agent's action still runs. What a page asks for
+    /// meanwhile counts as the agent's, also after a click of the person's.
+    acting: HashSet<(u64, TabId)>,
 }
 
 struct Open {
@@ -161,13 +164,22 @@ impl Desk {
         });
     }
 
+    /// An agent acts in `tab` until the guard goes, one action at a time.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn acting(self: &Arc<Self>, context: u64, tab: &TabId) -> Acting {
+        self.acts(context, tab, true);
+        let tab = (context, tab.clone());
+        self.state().acting.insert(tab.clone());
+        Acting(self.clone(), tab)
+    }
+
     /// Who acts in `tab` now.
     pub(crate) fn acts(&self, context: u64, tab: &TabId, agent: bool) {
         let tab = (context, tab.clone());
-        let agents = &mut self.state().agents;
+        let mut state = self.state();
         match agent {
-            true => agents.insert(tab),
-            false => agents.remove(&tab),
+            true => state.agents.insert(tab),
+            false => !state.acting.contains(&tab) && state.agents.remove(&tab),
         };
     }
 
@@ -189,6 +201,17 @@ impl Desk {
             _ => FileEvent::Ended(request),
         });
         asked.answer.is_some()
+    }
+}
+
+/// An agent's action in a tab ([`Desk::acting`]).
+#[cfg(target_os = "macos")]
+pub(crate) struct Acting(Arc<Desk>, (u64, TabId));
+
+#[cfg(target_os = "macos")]
+impl Drop for Acting {
+    fn drop(&mut self) {
+        self.0.state().acting.remove(&self.1);
     }
 }
 
@@ -418,6 +441,31 @@ mod tests {
         entries
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_click_during_an_agents_action_leaves_the_question_to_the_agent() {
+        let (desk, mut events) = Desk::new();
+        let (sink, context) = desk.sink();
+        let tab = TabId("t1".into());
+        let mut by_agent = || {
+            let want = AppWant::Files { multiple: false };
+            let asked = sink.request(&tab, "https://a.example".into(), want, &[]);
+            drop(asked.expect("the desk takes it"));
+            let Ok(FileEvent::Asked(request)) = events.try_recv() else {
+                panic!("a question");
+            };
+            assert_eq!(events.try_recv(), Ok(FileEvent::Ended(request.id)));
+            request.by_agent
+        };
+        assert!(!by_agent());
+        let acting = desk.acting(context, &tab);
+        sink.person_acts(&tab);
+        assert!(by_agent(), "the action still runs");
+        drop(acting);
+        assert!(by_agent(), "the page may be slow to ask");
+        sink.person_acts(&tab);
+        assert!(!by_agent());
     }
 
     #[tokio::test]
