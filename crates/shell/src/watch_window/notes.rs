@@ -229,7 +229,10 @@ impl WatchWindow {
         let unsent = self.notes.unsent(cx)?;
         let panel = self.notes.view.read(cx);
         let mut field = panel.edit_focus(cx).filter(|_| panel.unsent(cx).is_some());
-        self.notes.shown |= field.is_some();
+        if field.is_some() {
+            self.notes.shown = true;
+            (self.notes.view).update(cx, |view, cx| view.reveal_edit(cx));
+        }
         if let Some(editor) = &self.notes.editor {
             field = Some(editor.input.focus_handle(cx));
         }
@@ -978,7 +981,7 @@ fn beside([x, y, width, height]: [f32; 4], size: [f32; 2], area: [f32; 2]) -> Op
 #[cfg(test)]
 mod tests {
     use clast_browser_sdk::{Note, NoteStatus, Tab, Untrusted};
-    use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point};
+    use gpui::{Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, point};
 
     use super::super::tests::{asked, empty_page, watching};
     use super::super::{Command as PageCommand, Frame as Shot};
@@ -1097,6 +1100,7 @@ mod tests {
             ("n1".into(), png)
         });
         frame.notes = NotesFrame::for_panel_test(vec![note], pin);
+        frame.notes.answer_for_test();
         frame
     }
 
@@ -1262,6 +1266,38 @@ mod tests {
         // A list without the note leaves only the words.
         update(&view, &blank(), None, Done::Other, cx);
         view.read_with(cx, |view, _| assert_eq!(view.notes.lost, ["Darker"]));
+    }
+
+    #[gpui::test]
+    fn a_reply_stays_in_view_when_the_only_tab_closes(cx: &mut TestAppContext) {
+        let (view, _sent, cx) = noted(960., 650., 100, cx);
+        click(cx, "toggle-notes");
+        update(&view, &answered(false), None, Done::Other, cx);
+        click(cx, "note-reply-n1");
+        cx.simulate_input("Dark");
+        let mut left = answered(false);
+        left.tabs = Frame::default().tabs;
+        update(&view, &left, None, Done::Other, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.end("The tab was closed.".into(), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("note-field").is_some());
+        cx.simulate_input("er");
+        let unsent = view.read_with(cx, |view, cx| view.notes.view.read(cx).unsent(cx));
+        assert_eq!(unsent.as_deref(), Some("Darker"));
+        // The person folds the group with the field.
+        click(cx, "notes-other-tabs");
+        assert!(cx.debug_bounds("note-field").is_none());
+        assert!(!leaves(&view, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("note-field").is_some(),
+            "nothing says what to finish"
+        );
+        cx.simulate_input("!");
+        let unsent = view.read_with(cx, |view, cx| view.notes.view.read(cx).unsent(cx));
+        assert_eq!(unsent.as_deref(), Some("Darker!"));
     }
 
     fn leaves_untouched(view: &Entity<WatchWindow>, cx: &VisualTestContext) -> bool {
@@ -1581,13 +1617,38 @@ mod tests {
         };
         scrolled_to(cx, "note-reply-n1");
         cx.simulate_input("Darker");
+        // Leaving is refused, and the words are in view.
+        view.update(cx, |view, cx| {
+            view.notes.scroll.set_offset(Point::default());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!leaves(&view, cx));
+        cx.run_until_parked();
+        let list = view.read_with(cx, |view, _| view.notes.scroll.bounds());
+        let field = cx.debug_bounds("note-field").unwrap();
+        let seen = field.intersect(&list).size.height;
+        let whole = field.size.height.min(list.size.height);
+        assert!(seen > whole - px(1.), "{field:?} in {list:?}, {case}");
+        click(cx, "close-notice");
         scrolled_to(cx, "note-reply-send");
         assert!(
             matches!(sent.act(), Some(NotesAction::Reply { .. })),
             "{case}"
         );
         scrolled_to(cx, "note-before-n1");
-        inside(cx, "close-capture");
+        for mode in [
+            "capture-before",
+            "capture-after",
+            "compare-side",
+            "compare-divider",
+        ] {
+            inside(cx, mode);
+            click(cx, mode);
+            for button in ["zoom-out", "zoom-in", "close-capture"] {
+                inside(cx, button);
+            }
+        }
         click(cx, "close-capture");
         view.read_with(cx, |view, _| assert!(view.notes.viewer.is_none(), "{case}"));
     }

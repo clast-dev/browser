@@ -654,17 +654,20 @@ impl Render for CaptureViewer {
                         .cursor_col_resize(),
                 );
         }
+        // A small window leaves out what the keys and the wheel do as well.
+        let roomy = viewport.width >= viewer.bar_inset + theme::ui(450.);
         let button = |id: &'static str, text: &'static str, key: &'static str| {
             Button::new(id)
                 .debug_selector(move || id.into())
-                .small()
+                .map(|button| match roomy {
+                    true => button.small(),
+                    false => button.xsmall(),
+                })
                 .ghost()
                 .label(text)
                 .on_click(cx.listener(move |viewer, _, _, cx| viewer.command(key, cx)))
         };
         let paired = viewer.images.iter().all(Option::is_some);
-        // A small window leaves out what the keys and the wheel do as well.
-        let roomy = viewport.width >= viewer.bar_inset + theme::ui(450.);
         let options = div()
             .h(px(OPTIONS))
             .flex_shrink_0()
@@ -744,7 +747,7 @@ impl Render for CaptureViewer {
                                 .disabled(viewer.current == 0),
                         )
                     })
-                    .child(div().font_semibold().child(label))
+                    .child(div().min_w_0().truncate().font_semibold().child(label))
                     .when(paired && viewer.mode == Mode::Single, |bar| {
                         bar.child(
                             button("next", "›", "right")

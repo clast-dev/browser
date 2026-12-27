@@ -7,7 +7,7 @@ use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
 use gpui::{
     AnyView, App, AppContext as _, Bounds, Context, Div, Entity, EventEmitter, FocusHandle,
     Focusable as _, Image, ImageFormat, ObjectFit, Pixels, Point, ScrollHandle, SharedString,
-    Stateful, StyledImage as _, Subscription, Window, div, img, prelude::*,
+    Stateful, StyledImage as _, Subscription, Window, div, img, point, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -19,7 +19,7 @@ use gpui_kit_assets::IconName;
 
 use super::theme;
 use crate::notes::RoundCapture;
-use crate::{Frame, NotesAction};
+use crate::{Frame, NotesAction, TabRow};
 
 /// Builds the hint a window wants to show beside the page.
 pub(crate) type NotesHint = fn(&str, &mut Window, &mut App) -> AnyView;
@@ -81,6 +81,8 @@ pub(crate) struct NotesView {
     pick_keys: Option<&'static str>,
     /// The Other tabs group is expanded; it starts collapsed.
     others: bool,
+    /// Scrolls the field of the edit into view the next time it is drawn.
+    reveal: Rc<Cell<bool>>,
     // An answer may be replaced while its capture is open.
     capture_focus: HashMap<String, [FocusHandle; 2]>,
     edit: Option<NoteEdit>,
@@ -259,6 +261,7 @@ impl NotesView {
                 .unwrap_or(|text, window, cx| Tooltip::new(text.to_owned()).build(window, cx)),
             pick_keys,
             others: false,
+            reveal: Rc::default(),
             capture_focus: HashMap::new(),
             edit: None,
             images: HashMap::new(),
@@ -375,6 +378,43 @@ impl NotesView {
         Some(self.edit.as_ref()?.input.editor.focus_handle(cx))
     }
 
+    /// Opens the group of the other tabs if the edit is in it.
+    fn open_edit_group(&mut self, shown: Option<&Tab>) {
+        let (_, others) = self.frame.notes().split(shown);
+        let edit = self.edit.as_ref();
+        self.others |= edit.is_some_and(|edit| others.iter().any(|note| note.note == edit.note));
+    }
+
+    /// Brings the field of the edit into view.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn reveal_edit(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown_tab().map(|entry| entry.tab.clone());
+        self.open_edit_group(shown.as_ref());
+        self.reveal.set(true);
+        cx.notify();
+    }
+
+    /// `field`, which [`Self::reveal_edit`] scrolls to.
+    fn revealed(&self, field: impl IntoElement) -> impl IntoElement {
+        let (reveal, scroll) = (self.reveal.clone(), self.facts.scroll.clone());
+        let bring = move |field: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+            let Some(scroll) = scroll.filter(|_| reveal.take()) else {
+                return;
+            };
+            let list = scroll.bounds();
+            let by = (list.bottom() - field.bottom()).min(px(0.));
+            let by = by.max(list.top() - field.top());
+            scroll.set_offset(scroll.offset() + point(px(0.), by));
+            window.defer(cx, |window, _| window.refresh());
+        };
+        let bring = gpui::canvas(bring, |_, (), _, _| {});
+        div()
+            .debug_selector(|| "note-field".into())
+            .relative()
+            .child(bring.absolute().size_full())
+            .child(field)
+    }
+
     pub(crate) fn finish_edit(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         if let Some(error) = error {
             if let Some(edit) = &mut self.edit {
@@ -462,27 +502,25 @@ impl NotesView {
                 }
             }
         }
-        if let Some(active) = next.active()
-            && previous.active().is_none_or(|tab| tab.tab != active.tab)
-            && self.edit.as_ref().is_some_and(|edit| {
-                next.notes()
-                    .items()
-                    .iter()
-                    .any(|note| note.note == edit.note && note.tab != active.tab.0)
-            })
-        {
-            self.others = true;
-        }
+        let tab = |frame: &Frame| frame.active().map(|entry| entry.tab.clone());
+        let left = tab(previous) != tab(next);
         self.frame = next.clone();
+        if left {
+            self.open_edit_group(tab(next).as_ref());
+        }
         cx.notify();
+    }
+
+    /// The tab the notes are about. A watched tab that closed is not the one
+    /// they moved on to.
+    fn shown_tab(&self) -> Option<&TabRow> {
+        let active = self.frame.active();
+        active.filter(|entry| self.facts.shown.as_ref() == Some(&entry.tab))
     }
 
     fn panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let notes = self.frame.notes();
-        // A watched tab that closed is not the one the notes moved on to.
-        let active = self.frame.active();
-        let active = active.filter(|entry| self.facts.shown.as_ref() == Some(&entry.tab));
-        let active = active.map(|entry| {
+        let active = self.shown_tab().map(|entry| {
             let title = if entry.title.is_empty() {
                 entry.url.clone()
             } else {
@@ -634,6 +672,7 @@ impl NotesView {
         let label = format!("Other tabs ({count})");
         div()
             .id("notes-other-tabs")
+            .debug_selector(|| "notes-other-tabs".into())
             .flex()
             .items_center()
             .gap_1()
@@ -759,14 +798,14 @@ impl NotesView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(
+            .child(self.revealed(
                 Textarea::new(&edit.input.editor)
                     .accessibility_id("note-reply-text")
                     .aria_label("Reply text")
                     .readonly(edit.pending)
                     .h(theme::ui(76.))
                     .w_full(),
-            )
+            ))
             .child(self.reply_pick(note, edit.pending, cx))
             .when(elsewhere, |editor| {
                 editor.child(
@@ -972,12 +1011,14 @@ impl NotesView {
                 )
             })
             .child(
-                Textarea::new(&edit.input.editor)
-                    .accessibility_id("note-edit-text")
-                    .aria_label("Edited note text")
-                    .readonly(edit.pending)
-                    .h(theme::ui(76.))
-                    .w_full(),
+                self.revealed(
+                    Textarea::new(&edit.input.editor)
+                        .accessibility_id("note-edit-text")
+                        .aria_label("Edited note text")
+                        .readonly(edit.pending)
+                        .h(theme::ui(76.))
+                        .w_full(),
+                ),
             )
             .when_some(edit.error.clone(), |editor, error| {
                 editor.child(
