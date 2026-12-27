@@ -591,7 +591,7 @@ impl SettingsView {
                 return false;
             }
         }
-        true
+        self.save_typed_tint(window, cx)
     }
 
     /// Adds what the ports' field holds to the list. An emptied field only
@@ -651,6 +651,11 @@ impl SettingsView {
                         view.open(section, cx);
                     }))
             }))
+    }
+
+    #[cfg(test)]
+    pub fn field(&self, key: Key) -> Entity<InputState> {
+        self.inputs[key.name()].clone()
     }
 
     /// The search field, for the window's top strip.

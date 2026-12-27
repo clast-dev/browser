@@ -210,22 +210,37 @@ impl Shell {
         }
     }
 
-    /// Close Tab: closes the tab on screen, or stops watching an agent's.
+    /// Close Tab: leaves Settings or History, closes the tab on screen, or
+    /// stops watching an agent's.
     pub(super) fn close_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.home_visible() {
+        if let Some(ui) = &self.settings {
+            // Settings stay once for a value they refuse, and say why.
+            let view = ui.view.clone();
+            if view.update(cx, |view, cx| view.save_typed(window, cx)) {
+                self.take_keys(window, cx);
+                self.toggle_settings(window, cx);
+            }
+        } else if self.history_open() {
+            self.leave_history(window, cx);
+        } else if self.home_visible() {
             self.leave_home(window, cx);
         } else if let Some(tab) = self.personal_tab().cloned() {
             self.control(&Kind::Personal, TabCommand::Close(tab), window, cx);
         } else if self.watched().is_some() {
-            // Its agent closes it. A field that goes with it, as a note's,
-            // must not take the window's shortcuts along.
-            focus_chrome(window);
-            self.focus.focus(window, cx);
+            // Its agent closes it.
+            self.take_keys(window, cx);
             self.stop_watching(cx);
         } else if let Some(page) = self.frame.active() {
             let close = TabCommand::Close(page.tab.clone());
             self.control(&Kind::Window, close, window, cx);
         }
+    }
+
+    /// Gives the window the keys before a view goes: a field that goes with
+    /// it, as a note's, would take the window's shortcuts along.
+    pub(super) fn take_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
+        focus_chrome(window);
+        self.focus.focus(window, cx);
     }
 
     pub(super) fn on_screen(&self) -> Option<OnScreen> {
@@ -251,11 +266,16 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use clast_browser_kit::tabs::{Abilities, TabChange};
+    use clast_browser_sdk::settings::{self as service, Key};
     use clast_browser_sdk::{Capability, WorkspaceCapabilities};
+    use gpui::Focusable as _;
     use tokio::sync::mpsc;
 
     use super::super::Command;
     use super::*;
+    use crate::sessions::SessionKey;
+
+    use crate::ui::sessions::SessionsEvent;
 
     fn row(tab: &Tab, loading: bool) -> TabRow {
         let mut row = TabRow::new(tab.clone());
@@ -421,6 +441,151 @@ mod tests {
             commands.try_recv(),
             Ok(Command::Browser(Action::Tab(TabCommand::Close(closed)))) if closed == tab
         ));
+    }
+
+    /// #994: ⌘W leaves Settings and History, whose fields have the keys, and
+    /// a second one acts on what then shows.
+    #[gpui::test]
+    fn close_tab_leaves_settings_and_history_first(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            super::super::bind_keys(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let preferences = Some(dir.path().to_owned());
+        let (actions, mut commands) = mpsc::channel(32);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        let tab = Tab("t1".into());
+        shell.update(cx, |shell, _| {
+            shell.connected = true;
+            shell.frame.opened(tab.clone());
+        });
+        let mut closed = || {
+            let mut closed = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                if let Command::Browser(Action::Tab(TabCommand::Close(tab))) = command {
+                    closed.push(tab);
+                }
+            }
+            closed
+        };
+        let covers = |shell: &Shell| (shell.settings_open(), shell.history_open());
+
+        let max_loaded = |shell: &Shell, cx: &gpui::App| {
+            let view = &shell.settings.as_ref().unwrap().view;
+            view.read(cx).field(Key::MaxLoaded)
+        };
+        let press = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.simulate_keystrokes("cmd-w");
+            cx.run_until_parked();
+        };
+        // Opened from the address bar, and with the keys in a field or not.
+        let ways = [true, false].map(|settings| [true, false].map(|field| (settings, field)));
+        for home in [false, true] {
+            for (settings, field) in ways.concat() {
+                shell.update_in(cx, |shell, window, cx| {
+                    if home && shell.home.is_none() {
+                        shell.show_home(window, cx);
+                    }
+                    shell.focus_address(window, cx);
+                    if settings {
+                        assert!(shell.show_settings(window, cx));
+                    } else {
+                        shell.toggle_history(window, cx);
+                    }
+                });
+                cx.run_until_parked();
+                shell.update_in(cx, |shell, window, cx| {
+                    let handle = match shell.history_view() {
+                        Some(view) => view.focus_handle(cx),
+                        None => max_loaded(shell, cx).focus_handle(cx),
+                    };
+                    if field {
+                        handle.focus(window, cx);
+                    }
+                });
+                press(cx);
+                shell.read_with(cx, |shell, _| {
+                    assert_eq!(covers(shell), (false, false));
+                    assert_eq!(shell.home_visible(), home, "what was behind shows");
+                });
+                assert_eq!(closed(), []);
+            }
+        }
+        press(cx);
+        assert!(!shell.read_with(cx, |shell, _| shell.home_visible()));
+        assert_eq!(closed(), []);
+
+        // What was typed and not saved yet is saved, or says why not, once.
+        let saved = || {
+            let file = service::File::read(dir.path()).unwrap();
+            file.get(Key::MaxLoaded).map(str::to_owned)
+        };
+        for (text, tries) in [("4", 1), ("many", 2)] {
+            shell.update_in(cx, |shell, window, cx| {
+                assert!(shell.show_settings(window, cx));
+                max_loaded(shell, cx).update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.set_value("", window, cx);
+                    input.insert(text.to_owned(), window, cx);
+                });
+            });
+            for left in 1..=tries {
+                press(cx);
+                let open = shell.read_with(cx, |shell, _| shell.settings_open());
+                assert_eq!(open, left < tries, "{text}, {left}");
+            }
+            assert_eq!(saved().as_deref(), Some("4"));
+        }
+        assert_eq!(closed(), []);
+        press(cx);
+        assert_eq!(closed(), [tab]);
+    }
+
+    /// An agent's tab picked in the sessions section shows, not History.
+    #[gpui::test]
+    fn picking_an_agents_tab_leaves_history(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            super::super::bind_keys(cx);
+        });
+        let (actions, _commands) = mpsc::channel(32);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let tab = Tab("t1".into());
+        shell.update_in(cx, |shell, window, cx| {
+            shell.connected = true;
+            shell.toggle_history(window, cx);
+            shell
+                .history_view()
+                .unwrap()
+                .focus_handle(cx)
+                .focus(window, cx);
+            let session = SessionKey {
+                id: "w1".into(),
+                created_ms: 1,
+            };
+            shell.sessions.view.update(cx, |_, cx| {
+                cx.emit(SessionsEvent::Watch {
+                    session,
+                    tab: tab.clone(),
+                    banner: "Watching".into(),
+                });
+            });
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(!shell.history_open());
+            assert_eq!(shell.watched(), Some(("w1", &tab)));
+        });
+        cx.simulate_keystrokes("cmd-w");
+        assert!(shell.read_with(cx, |shell, _| shell.watched().is_none()));
     }
 
     /// #914: the × is on the row, where a click selects the tab.
