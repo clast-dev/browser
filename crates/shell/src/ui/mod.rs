@@ -16,6 +16,7 @@ pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod theme;
 pub(crate) mod usage;
+pub(crate) mod viewer;
 
 use gpui::{
     App, Bounds, IntoElement, KeyBinding, NoAction, ScrollHandle, SharedString, Styled as _,
