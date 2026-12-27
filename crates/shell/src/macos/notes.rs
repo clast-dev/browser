@@ -13,6 +13,7 @@ use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, focus_chrome, sidebar, theme};
 use crate::ui::notes::{HandoverTarget, HandoverWay, NotesEvent, NotesFacts, NotesView};
+use crate::ui::viewer::Captures;
 use crate::{Action, Frame, NotesAction, PickerState, TabCommand};
 
 pub(super) struct NotesPanel {
@@ -144,7 +145,7 @@ impl Shell {
             }
             NotesEvent::OpenCapture(capture) => self.open_viewer(
                 capture.text.clone(),
-                super::viewer::Captures::new(capture.images.clone(), capture.comparison),
+                Captures::new(capture.images.clone(), capture.comparison),
                 capture.after,
                 capture.focus.clone(),
                 window,

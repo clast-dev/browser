@@ -55,7 +55,11 @@ struct Workspace {
 }
 
 async fn workspace(socket: &Path, owner: &str) -> Workspace {
-    let mut owner = Client::connect(socket, owner).await.unwrap();
+    workspace_for(socket, Client::connect(socket, owner).await.unwrap()).await
+}
+
+/// A workspace whose app uses `owner`'s connection.
+async fn workspace_for(socket: &Path, mut owner: Client) -> Workspace {
     let grant = owner
         .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
         .await
@@ -532,11 +536,17 @@ async fn chromium_reports_a_direct_download_and_saves_an_approved_blank_target_a
 #[tokio::test]
 async fn chromium_saves_an_approved_download_and_refuses_new_ones_after_the_app_left() {
     let (service, (base, _, release)) = (Service::start().await, fixture().await);
+    // Over v4, `close` returns once the service has let the app go. Over v3
+    // the next download can come first, and is then `Refused` instead (#968).
+    let owner = Client::connect_negotiated(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    assert!(owner.multiplex().is_some());
     let Workspace {
         mut agent,
         mut app,
         mut events,
-    } = workspace(&service.socket, &service.owner_token()).await;
+    } = workspace_for(&service.socket, owner).await;
     let tab = agent.open_tab(Some(&base)).await.unwrap();
     let slow = format!("{base}/slow-attachment");
     agent.navigate(&tab, &slow).await.unwrap_err();

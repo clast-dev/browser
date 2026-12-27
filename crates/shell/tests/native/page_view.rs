@@ -1528,9 +1528,9 @@ async fn notes_follow_the_active_tab(
         cx,
         "viewport fallback opens both captures without a divider",
         |cx| {
-            cx.read_entity(shell, |shell, _| {
-                (shell.note_viewer_label() == Some("Side by side")
-                    && shell.note_viewer_zoom().is_some())
+            cx.read_entity(shell, |shell, cx| {
+                (shell.note_viewer_label(cx) == Some("Side by side")
+                    && shell.note_viewer_zoom(cx).is_some())
                 .then_some(())
             })
         },
@@ -1539,14 +1539,14 @@ async fn notes_follow_the_active_tab(
     key(&native, "d", 2, NSEventModifierFlags::empty());
     wait_for_next_frame(cx, window).await;
     assert_eq!(
-        cx.read_entity(shell, |shell, _| shell.note_viewer_label()),
+        cx.read_entity(shell, |shell, cx| shell.note_viewer_label(cx)),
         Some("Side by side")
     );
     capture_note_state(cx, &native, "note-viewer-fallback").await;
     key(&native, "\u{1b}", 53, NSEventModifierFlags::empty());
     wait_for(cx, "close the viewport comparison", |cx| {
-        cx.read_entity(shell, |shell, _| {
-            shell.note_viewer_label().is_none().then_some(())
+        cx.read_entity(shell, |shell, cx| {
+            shell.note_viewer_label(cx).is_none().then_some(())
         })
     })
     .await;
@@ -1831,8 +1831,8 @@ async fn note_captures_open_in_the_viewer(
     let thumbnails_y = 230.;
     let before = (width - PAGE_INSET - 0.75 * notes_width, thumbnails_y);
     let after = (width - PAGE_INSET - 0.25 * notes_width, thumbnails_y);
-    let label = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.note_viewer_label());
-    let zoom = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.note_viewer_zoom());
+    let label = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, cx| shell.note_viewer_label(cx));
+    let zoom = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, cx| shell.note_viewer_zoom(cx));
     let plain = NSEventModifierFlags::empty();
     let arrow = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
     let page = mounted(cx, window).unwrap();
@@ -1894,7 +1894,7 @@ async fn note_captures_open_in_the_viewer(
     })
     .await;
     capture_note_state(cx, native, "note-viewer-side").await;
-    let split = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.note_viewer_split());
+    let split = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, cx| shell.note_viewer_split(cx));
     key(native, "d", 2, plain);
     wait_for(cx, "aligned captures open at the midpoint", |cx| {
         (split(cx) == Some(0.5)).then_some(())
@@ -1912,7 +1912,7 @@ async fn note_captures_open_in_the_viewer(
     // The grip follows the pointer's height along the line, grows as the
     // pointer approaches and grows again while pressed.
     let line = width * 0.35;
-    let grip = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.note_viewer_grip());
+    let grip = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, cx| shell.note_viewer_grip(cx));
     let settle = async |cx: &mut AsyncApp, what: &str, y: f64, scale: f32| {
         // The stage starts below the viewer's 52-point title bar.
         let y = (y - 52.) as f32;
@@ -2258,9 +2258,10 @@ async fn note_round_history(
         // heading but has a different viewport, even when its PNG fits.
         let initial = if round == 1 { "After" } else { "Side by side" };
         wait_for(cx, "the archived pair uses its own framing", |cx| {
-            cx.read_entity(shell, |shell, _| {
-                (shell.note_viewer_label() == Some(initial) && shell.note_viewer_zoom().is_some())
-                    .then_some(())
+            cx.read_entity(shell, |shell, cx| {
+                (shell.note_viewer_label(cx) == Some(initial)
+                    && shell.note_viewer_zoom(cx).is_some())
+                .then_some(())
             })
         })
         .await;
@@ -2272,9 +2273,9 @@ async fn note_round_history(
             "Side by side"
         };
         wait_for(cx, "only the aligned archive enables Divider", |cx| {
-            cx.read_entity(shell, |shell, _| {
-                (shell.note_viewer_label() == Some(comparison)
-                    && shell.note_viewer_zoom().is_some())
+            cx.read_entity(shell, |shell, cx| {
+                (shell.note_viewer_label(cx) == Some(comparison)
+                    && shell.note_viewer_zoom(cx).is_some())
                 .then_some(())
             })
         })
@@ -2287,17 +2288,18 @@ async fn note_round_history(
         .await;
         key(&native, "a", 0, NSEventModifierFlags::empty());
         wait_for(cx, "the archived image opens in the viewer", |cx| {
-            cx.read_entity(shell, |shell, _| {
-                (shell.note_viewer_label() == Some("After") && shell.note_viewer_zoom().is_some())
-                    .then_some(())
+            cx.read_entity(shell, |shell, cx| {
+                (shell.note_viewer_label(cx) == Some("After")
+                    && shell.note_viewer_zoom(cx).is_some())
+                .then_some(())
             })
         })
         .await;
         capture_note_state(cx, &native, &format!("note-history-round-{round}-image")).await;
         key(&native, "\u{1b}", 53, NSEventModifierFlags::empty());
         wait_for(cx, "Escape closes the archived image", |cx| {
-            cx.read_entity(shell, |shell, _| {
-                shell.note_viewer_label().is_none().then_some(())
+            cx.read_entity(shell, |shell, cx| {
+                shell.note_viewer_label(cx).is_none().then_some(())
             })
         })
         .await;
