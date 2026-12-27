@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use clast_browser_engine::{
     Context, EngineError, InspectOptions, InspectTarget, Inspected as Found, InspectedCandidate,
-    InspectedChild, InspectedKind, InspectedNode, InspectedPlace, TabId,
+    InspectedChild, InspectedKind, InspectedNode, InspectedPlace, TabId, unescaped_selector,
 };
 use clast_browser_protocol::{
     ElementPlace, FindBy, Inspected, SECRET_MARK, SelectorCandidate, SelectorMatches,
@@ -133,32 +133,6 @@ fn plain_role(node: &InspectedNode) -> &'static [&'static str] {
     }
 }
 
-/// `selector` with its CSS escapes decoded, as the page spells its names.
-fn unescaped(selector: &str) -> String {
-    let mut out = String::with_capacity(selector.len());
-    let mut chars = selector.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let mut hex = String::new();
-        while hex.len() < 6
-            && let Some(digit) = chars.next_if(char::is_ascii_hexdigit)
-        {
-            hex.push(digit);
-        }
-        if hex.is_empty() {
-            out.extend(chars.next());
-        } else {
-            chars.next_if_eq(&' ');
-            let code = u32::from_str_radix(&hex, 16).ok();
-            out.push(code.and_then(char::from_u32).unwrap_or('\u{fffd}'));
-        }
-    }
-    out
-}
-
 /// `found` as a client may see it. `selector` is the one it was found by and
 /// `known` the values the service knows to be secret.
 pub(crate) fn reply(
@@ -180,7 +154,7 @@ pub(crate) fn reply(
     let shown = |s: &str| {
         let mut attributes = s.split('[').skip(1).filter_map(|a| a.split_once('='));
         !attributes.any(|(name, _)| redact::is_secret(name))
-            && [s.to_owned(), unescaped(s)].into_iter().all(|s| {
+            && [s.to_owned(), unescaped_selector(s)].into_iter().all(|s| {
                 let mut hidden = s.clone();
                 hide(&mut hidden);
                 hidden == s
@@ -217,7 +191,7 @@ pub(crate) fn reply(
     };
     let mut path = found.path;
     for name in path.iter_mut().filter(|name| !shown(name)) {
-        *name = unescaped(name);
+        *name = unescaped_selector(name);
         hide(name);
     }
     // A frame's host is the page's choice, and always lowercase.
@@ -389,7 +363,7 @@ mod tests {
         let secret = "9hunt.er:2";
         let tree = element("b", &[("id", secret), (secret, "1")], "");
         let escaped = r"#\39 hunt\.er\:2";
-        assert_eq!(unescaped(escaped), format!("#{secret}"));
+        assert_eq!(unescaped_selector(escaped), format!("#{secret}"));
         let mut found = found(tree, &[(InspectedKind::Id, escaped, 1, false)]);
         found.path = vec![format!("b{escaped}")];
         let known = Redactor::from_values([secret].into_iter());

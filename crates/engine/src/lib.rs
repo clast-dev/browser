@@ -505,6 +505,32 @@ pub struct InspectedMatches {
     pub first: Vec<InspectedNode>,
 }
 
+/// `selector` with its CSS escapes decoded, as the page spells its names.
+pub fn unescaped_selector(selector: &str) -> String {
+    let mut out = String::with_capacity(selector.len());
+    let mut chars = selector.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6
+            && let Some(digit) = chars.next_if(char::is_ascii_hexdigit)
+        {
+            hex.push(digit);
+        }
+        if hex.is_empty() {
+            out.extend(chars.next());
+        } else {
+            chars.next_if_eq(&' ');
+            let code = u32::from_str_radix(&hex, 16).ok();
+            out.push(code.and_then(char::from_u32).unwrap_or('\u{fffd}'));
+        }
+    }
+    out
+}
+
 /// Longest anchor an engine keeps; a longer one (a page with a very deep
 /// tree) is dropped, and its note falls back to its pinned ref.
 pub const MAX_ANCHOR: usize = 4 << 10;
@@ -862,6 +888,27 @@ impl PageSnapshot {
     /// The page's address without the passwords that its app keeps.
     pub fn shown_url(&self) -> &str {
         self.held.as_ref().map_or(&self.url, |held| &held.url)
+    }
+}
+
+/// A text about a tab that a client is to see ([`Context::hidden_by_app`]). The
+/// kind says how the passwords in it are told from other text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShownText {
+    /// The address of a page, or its host.
+    Address(String),
+    Title(String),
+    /// Why a call failed, in which an address can be.
+    Error(String),
+    /// What a page says, as in a dialog or of the element a note is about.
+    Page(String),
+}
+
+impl ShownText {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Address(text) | Self::Title(text) | Self::Error(text) | Self::Page(text) => text,
+        }
     }
 }
 
@@ -2615,6 +2662,19 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Messages>> + Send {
         let _ = (tab, request, since);
         async { Err(EngineError::Unsupported(Capability::Traffic)) }
+    }
+
+    /// `texts` about the tab as clients may see them, in order, from an app
+    /// that keeps what the tab's password fields held: [`Context::typed_passwords`]
+    /// does not tell those. `None` from every other engine. Waits for no page
+    /// and never loads a tab.
+    fn hidden_by_app(
+        &self,
+        tab: &TabId,
+        texts: &[ShownText],
+    ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send {
+        let _ = (tab, texts);
+        async { Ok(None) }
     }
 
     /// The values the tab's password fields held since it opened, for the

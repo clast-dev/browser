@@ -666,7 +666,7 @@ fn without_fragment(url: &str) -> Cow<'_, str> {
 /// Whether `title` is what a browser shows for the page at `url` when it has
 /// none: its address, mostly without the scheme, never with a login, and with
 /// the host's encoded letters readable.
-fn is_address(title: &str, url: &str) -> bool {
+pub(crate) fn is_address(title: &str, url: &str) -> bool {
     let Some(host) = hosts(url).next() else {
         return false;
     };

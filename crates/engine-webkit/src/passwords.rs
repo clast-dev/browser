@@ -8,7 +8,10 @@ use std::ops::Range;
 
 use clast_browser_engine::hidden::{Hidden, MIN_COPIED};
 use clast_browser_engine::passwords::{self, BINDING, Passwords, WATCH, WORLD};
-use clast_browser_engine::{AppWant, Described, HeldByApp, PageSnapshot, from_page_json};
+use clast_browser_engine::{
+    AppWant, Described, HeldByApp, Inspected, InspectedChild, InspectedNode, PageSnapshot,
+    ShownText, from_page_json, unescaped_selector,
+};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
@@ -151,17 +154,103 @@ pub(super) fn hide(text: &str, passwords: &[String]) -> String {
 
 /// The address of a page without `passwords`, also as its host has them. Only
 /// whole ones: a path can be the start of one.
-fn hide_address(url: &str, passwords: &[String]) -> String {
-    let mut in_host = Hidden::default();
-    let short = passwords.iter().filter(|p| p.len() <= MAX_HOST_BYTES);
-    short.for_each(|p| in_host.add(p, MIN_COPIED));
+pub fn hide_address(url: &str, passwords: &[String]) -> String {
     let host = url.find("://").map_or(0, |at| at + 3);
     let end = url[host..]
         .find(['/', '?', '#'])
         .map_or(url.len(), |at| host + at);
-    let shown = in_host.in_host().redact(&url[host..end]);
-    let host = shown.map(|shown| format!("{}{shown}{}", &url[..host], &url[end..]));
-    hide_written(host.as_deref().unwrap_or(url), passwords, false)
+    let url = hide_hosts(url, std::iter::once(host..end), passwords);
+    hide_written(&url, passwords, false)
+}
+
+/// `text` without `passwords` in its `hosts`, which have them in lowercase.
+fn hide_hosts(
+    text: &str,
+    hosts: impl Iterator<Item = Range<usize>>,
+    passwords: &[String],
+) -> String {
+    let mut hidden = Hidden::default();
+    let short = passwords.iter().filter(|p| p.len() <= MAX_HOST_BYTES);
+    short.for_each(|p| hidden.add(p, MIN_COPIED));
+    let hidden = hidden.in_host();
+    let (mut out, mut from) = (String::with_capacity(text.len()), 0);
+    for host in hosts {
+        if let Some(shown) = hidden.redact(&text[host.clone()]) {
+            out.push_str(&text[from..host.start]);
+            out.push_str(&shown);
+            from = host.end;
+        }
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// Where the hosts of the addresses in `text` are.
+fn hosts(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    text.match_indices("://").filter_map(|(at, mark)| {
+        let start = at + mark.len();
+        let ends = |c: char| c.is_whitespace() || "/?#\\\"`<>".contains(c);
+        let end = text[start..].find(ends).map_or(text.len(), |n| start + n);
+        (start < end).then_some(start..end)
+    })
+}
+
+/// `text` about a tab as a client may see it, without `passwords`, which are
+/// what the tab's password fields held: by the rules of the service, which
+/// knows them for a tab of its own Chromium.
+pub fn hide_shown(text: &ShownText, passwords: &[String]) -> String {
+    let in_hosts = |text: &str| hide_hosts(text, hosts(text), passwords);
+    match text {
+        ShownText::Address(url) => hide_address(url, passwords),
+        ShownText::Title(title) if passwords.iter().any(|p| p == title.trim()) => MARK.into(),
+        // A short one is a word of many titles.
+        ShownText::Title(title) => {
+            let long = |p: &&String| p.chars().nth(MIN - 1).is_some();
+            let long: Vec<_> = passwords.iter().filter(long).cloned().collect();
+            hide_written(&in_hosts(title), &long, false)
+        }
+        ShownText::Error(why) => hide_written(&in_hosts(why), passwords, false),
+        // It can be cut off inside one.
+        ShownText::Page(said) => hide_written(&in_hosts(said), passwords, true),
+    }
+}
+
+/// An element as a client may see it: `found` without `passwords`, and
+/// without the selectors that have one, which would find nothing.
+pub fn hide_inspected(mut found: Inspected, passwords: &[String]) -> Inspected {
+    if passwords.is_empty() {
+        return found;
+    }
+    let show = |text: &str| hide(&hide_hosts(text, hosts(text), passwords), passwords);
+    let shows = |css: &str| {
+        [css.to_owned(), unescaped_selector(css)]
+            .iter()
+            .all(|s| show(s) == *s)
+    };
+    found.url = hide_address(&found.url, passwords);
+    found.candidates.retain(|c| shows(&c.selector));
+    found.similar.take_if(|s| !shows(&s.selector));
+    for name in found.path.iter_mut().filter(|name| !shows(name)) {
+        *name = show(&unescaped_selector(name));
+    }
+    let matched = found.matched.iter_mut().flat_map(|m| &mut m.first);
+    for node in matched.chain([&mut found.tree]) {
+        hide_node(node, &show);
+    }
+    found
+}
+
+fn hide_node(node: &mut InspectedNode, show: &impl Fn(&str) -> String) {
+    node.tag = show(&node.tag);
+    for (name, value) in &mut node.attributes {
+        (*name, *value) = (show(name), show(value));
+    }
+    for child in &mut node.children {
+        match child {
+            InspectedChild::Text(text) => *text = show(text),
+            InspectedChild::Element(node) => hide_node(node, show),
+        }
+    }
 }
 
 /// What a page wants of an app, and the origin it asks from, without what the
@@ -391,6 +480,68 @@ mod tests {
         assert!(shown.text.contains("\"[secret] c\""), "{}", shown.text);
         let shown = projected(page, &[], &[]).without(vec![]);
         assert_eq!(shown.text, page);
+    }
+
+    #[test]
+    fn a_reply_about_a_tab_shows_no_password() {
+        let held = ["Hunter22", "Password1", "ab"].map(str::to_owned);
+        for (text, shown) in [
+            (
+                ShownText::Address("https://hunter22.a.test/Password?q=Hunter%322&k=ab".into()),
+                "https://[secret].a.test/Password?q=[secret]&k=[secret]",
+            ),
+            // What a browser calls a page without a title.
+            (
+                ShownText::Address("hunter22.a.test/#Hunter22".into()),
+                "[secret].a.test/#[secret]",
+            ),
+            (ShownText::Title("Hunter22: ab c".into()), "[secret]: ab c"),
+            (ShownText::Title("ab".into()), "[secret]"),
+            // A label is also the start of a password.
+            (ShownText::Title("Password".into()), "Password"),
+            (
+                ShownText::Error("cannot open \"http://hunter22.test/#Hunter22\"".into()),
+                "cannot open \"http://[secret].test/#[secret]\"",
+            ),
+            (
+                ShownText::Error("no element is named hunter22".into()),
+                "no element is named hunter22",
+            ),
+            (
+                ShownText::Page("Hunter22 at https://hunter22.test".into()),
+                "[secret] at https://[secret].test",
+            ),
+        ] {
+            assert_eq!(hide_shown(&text, &held), shown, "{text:?}");
+            assert_eq!(hide_shown(&text, &[]), text.text());
+        }
+    }
+
+    #[test]
+    fn an_inspected_element_shows_no_password_and_no_selector_with_one() {
+        let element = r##"{"status": "ok", "inspected": {
+            "url": "https://a.test/#Hunter22", "place": "document",
+            "path": ["main", "button#k-Hunter22"],
+            "tree": {"tag": "button", "attributes": [["data-k", "k-Hunter22"]], "omitted": 0,
+                "children": ["Use Hunter22", {"tag": "b", "attributes": [], "omitted": 0,
+                    "children": ["Hunter22"]}]},
+            "candidates": [
+                {"kind": "id", "selector": "#k-Hunter22", "matches": 1, "unique": true, "generated": false},
+                {"kind": "attribute", "selector": "[k=\\48 unter22]", "matches": 1, "unique": true, "generated": false},
+                {"kind": "structure", "selector": "main > button", "matches": 1, "unique": true, "generated": false}
+            ],
+            "hides_name": false, "similar": {"selector": ".Hunter22", "matches": 2}, "matched": null
+        }}"##;
+        let target = clast_browser_engine::InspectTarget::Selector("button".into());
+        let found = clast_browser_engine::parse_inspected(element, &target);
+        let shown = hide_inspected(found.unwrap().unwrap(), &["Hunter22".to_owned()]);
+        assert!(shown.similar.is_none());
+        let selectors: Vec<_> = shown.candidates.iter().map(|c| &*c.selector).collect();
+        assert_eq!(selectors, ["main > button"]);
+        assert_eq!(shown.path, ["main", "button#k-[secret]"]);
+        let shown = shown.to_json();
+        assert!(!shown.contains("unter"), "{shown}");
+        assert_eq!(shown.matches("[secret]").count(), 5, "{shown}");
     }
 
     #[test]

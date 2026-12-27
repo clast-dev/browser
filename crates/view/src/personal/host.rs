@@ -10,14 +10,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use clast_browser_engine::passwords::token;
 use clast_browser_engine::{
     Area as EngineArea, Capability, Context, DriveInput, Driven, EngineError, HeldKey,
     InspectOptions, InspectTarget, LoadState as EngineLoad, PointFrame, Result as EngineResult,
     TabEvent, TabEventKind, TabId, TabInfo, UploadFile, checking_start,
 };
 use clast_browser_engine_chromium::Mouse;
+use clast_browser_engine_webkit::{hide_address, hide_inspected, hide_shown};
 use clast_browser_sdk::host::{
-    Host, HostCall, HostCalls, HostElementShot, HostEvent, HostFile, HostOp, HostResult,
+    Host, HostCall, HostCalls, HostElementShot, HostEvent, HostFile, HostHeld, HostOp, HostResult,
     HostSender, MouseEvent,
 };
 use clast_browser_sdk::{
@@ -29,7 +31,7 @@ use tokio::task::JoinSet;
 use super::PersonalContext;
 use crate::wire::{
     brief_traffic, console_message, engine_markers, engine_traffic_point, error_body, host_dialog,
-    network_request, publish, request_details, response_body, traffic_point,
+    network_request, publish, request_details, response_body, shown_text, traffic_point,
 };
 
 /// What a shared tab can do. Not in it: the viewport, which is the window's.
@@ -181,7 +183,7 @@ impl TabHost {
         let capabilities: Vec<&str> = CAPABILITIES
             .iter()
             .map(|c| c.name())
-            .chain(["pointer_hold"])
+            .chain(["pointer_hold", "hide_held"])
             .collect();
         let (calls, sender) = Host::connect(socket, token, "chromium", &capabilities).await?;
         let shared = Arc::new(Shared {
@@ -224,8 +226,13 @@ impl TabHost {
                     let lost = page.and_then(|page| shared.with(&page, |known| known.lost));
                     let lost = lost.unwrap_or_default();
                     // A stop, and the traffic read that goes with it, must
-                    // not wait for the load they are about.
-                    if matches!(call.call, HostOp::Stop | HostOp::TrafficPoint) {
+                    // not wait for the load they are about. What to hide in a
+                    // reply asks no page.
+                    let waits_for_none = matches!(
+                        call.call,
+                        HostOp::Stop | HostOp::TrafficPoint | HostOp::HideHeld { .. }
+                    );
+                    if waits_for_none {
                         start(&mut running, (call, lost), false);
                     } else if let Some(queue) = queues.get_mut(&call.tab) {
                         queue.push_back((call, lost));
@@ -828,8 +835,18 @@ impl Shared {
                     (false, None) => ctx.snapshot(page).await?,
                 };
                 captured = Some(snapshot.revision);
+                let held = match revealed {
+                    true => None,
+                    false => {
+                        let passwords = ctx.typed_passwords(page).await?;
+                        Some(HostHeld {
+                            token: token(&passwords),
+                            url: hide_address(&snapshot.url, &passwords),
+                        })
+                    }
+                };
                 HostResult::Snapshot {
-                    held: None,
+                    held,
                     url: snapshot.url,
                     content: snapshot.text,
                 }
@@ -1010,6 +1027,8 @@ impl Shared {
                     name: name.clone(),
                 };
                 let inspected = ctx.inspect(page, &target, &options).await?;
+                let passwords = ctx.typed_passwords(page).await?;
+                let inspected = inspected.map(|found| hide_inspected(found, &passwords));
                 HostResult::Inspected {
                     inspected: inspected.map(|i| i.to_json()),
                 }
@@ -1076,6 +1095,13 @@ impl Shared {
             HostOp::Viewport => {
                 let [width, height] = ctx.viewport(page).await?;
                 HostResult::Viewport { width, height }
+            }
+            HostOp::HideHeld { texts } => {
+                let passwords = ctx.typed_passwords(page).await?;
+                let texts = texts.iter().map(shown_text);
+                HostResult::Hidden {
+                    texts: texts.map(|text| hide_shown(&text, &passwords)).collect(),
+                }
             }
             HostOp::Wake => HostResult::Done,
             other => return Err(EngineError::Unsupported(missing(other))),

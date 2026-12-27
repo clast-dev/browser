@@ -25,10 +25,10 @@ use clast_browser_engine::{
     HeldKey, InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding,
     LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
     RequestDetails, RequestStep, ResponseBody, Result, Screenshot, SelectedOption, SentBody,
-    StartCheck, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    ShownText, StartCheck, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
     TabObserver, TabStats, Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
 };
-use clast_browser_protocol as wire;
+use clast_browser_protocol::{self as wire, SECRET_MARK};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 mod cookies;
@@ -128,6 +128,10 @@ const DECLARABLE: &[Capability] = &[
 /// Bytes of a file per [`wire::HostOp::UploadChunk`], before base64: well
 /// inside the host connection's 64 MiB message.
 const UPLOAD_CHUNK: usize = 1 << 20;
+
+/// How long a host gets to hide passwords in what a reply says. It asks no
+/// page, so only one that hangs takes longer, and a list of tabs waits for it.
+const HIDE_WITHIN: Duration = Duration::from_secs(2);
 
 /// How long a host gets to answer a call, and how long a host that missed
 /// a deadline may stay silent before it counts as gone.
@@ -475,6 +479,8 @@ struct Tab {
     key_press: Option<u64>,
     /// The tab whose page opened this one, as the host named it (#534).
     opener: Option<TabId>,
+    /// A host hid something in a text about the tab ([`wire::HostOp::HideHeld`]).
+    held: bool,
 }
 
 impl Tab {
@@ -507,6 +513,7 @@ impl Tab {
             pointer_press: None,
             key_press: None,
             opener: None,
+            held: false,
         }
     }
 
@@ -593,6 +600,8 @@ struct Host {
 #[derive(Default)]
 struct State {
     tabs: Vec<(TabId, Tab)>,
+    /// The last host declared `hide_held`: it keeps what password fields held.
+    hides_held: bool,
     /// A tab a new host cannot load stays, to be tried again.
     keeps_tabs: bool,
     next_tab: u64,
@@ -830,6 +839,7 @@ impl HostedContext {
         let pointer_hold = declared.iter().any(|n| n == "pointer_hold");
         let freeze = declared.iter().any(|n| n == "freeze");
         let tab_order = declared.iter().any(|n| n == "tab_order");
+        st.hides_held = declared.iter().any(|n| n == "hide_held");
         let gone = Arc::new(Notify::new());
         let answered = Arc::new(Notify::new());
         st.host = Some(Host {
@@ -1574,6 +1584,20 @@ async fn silent_host(shared: Arc<Shared>, generation: u64) {
     }
 }
 
+/// `text` where the app cannot say what of it to hide.
+fn unread(text: &ShownText) -> String {
+    let ShownText::Address(url) = text else {
+        return SECRET_MARK.to_owned();
+    };
+    let host = url.find("://").map_or(0, |at| at + 3);
+    match url[host..].find(['/', '?', '#']) {
+        Some(end) if host > 0 && url[host + end..] != *"/" => {
+            format!("{}/{SECRET_MARK}", &url[..host + end])
+        }
+        _ => url.clone(),
+    }
+}
+
 /// The dialog the host reported, opened in the document at `url`.
 fn dialog_of(d: wire::HostDialog, url: &str) -> Dialog {
     Dialog {
@@ -1598,7 +1622,7 @@ fn unavailable(why: &str) -> EngineError {
 fn needed(op: &wire::HostOp) -> Capability {
     use wire::HostOp as O;
     match op {
-        O::OpenTab { .. } | O::CloseTab | O::Wake => Capability::Open,
+        O::OpenTab { .. } | O::CloseTab | O::Wake | O::HideHeld { .. } => Capability::Open,
         O::Navigate { .. } => Capability::Navigate,
         O::SetViewport { .. } => Capability::SetViewport,
         O::Back | O::Forward | O::Reload | O::Stop => Capability::History,
@@ -2869,6 +2893,48 @@ impl Context for HostedContext {
         }
     }
 
+    async fn hidden_by_app(&self, tab: &TabId, texts: &[ShownText]) -> Result<Option<Vec<String>>> {
+        let (gone, held) = {
+            let mut st = self.shared.lock();
+            if !st.hides_held {
+                return Ok(None);
+            }
+            let gone = st.host.is_none();
+            let tab = st.tab(tab)?;
+            (gone || tab.unopened, tab.held)
+        };
+        let without = |held: bool| match held {
+            true => texts.iter().map(unread).collect(),
+            false => texts.iter().map(|text| text.text().to_owned()).collect(),
+        };
+        // The host that knew is gone, and the tab is listed all the same.
+        if gone {
+            return Ok(Some(without(held)));
+        }
+        let wire = |text: &ShownText| match text.clone() {
+            ShownText::Address(text) => wire::HostText::Address(text),
+            ShownText::Title(text) => wire::HostText::Title(text),
+            ShownText::Error(text) => wire::HostText::Error(text),
+            ShownText::Page(text) => wire::HostText::Page(text),
+        };
+        let op = wire::HostOp::HideHeld {
+            texts: texts.iter().map(wire).collect(),
+        };
+        let answer = tokio::time::timeout(HIDE_WITHIN, self.call(tab, op)).await;
+        let mut st = self.shared.lock();
+        let tab = st.tab(tab)?;
+        match answer {
+            Ok(Ok(answer)) => match answer.result {
+                wire::HostResult::Hidden { texts: hidden } if hidden.len() == texts.len() => {
+                    tab.held |= texts.iter().zip(&hidden).any(|(t, h)| t.text() != h);
+                    Ok(Some(hidden))
+                }
+                other => Err(unexpected(&other)),
+            },
+            _ => Ok(Some(without(true))),
+        }
+    }
+
     async fn traffic_point(&self, tab: &TabId) -> Result<TrafficPoint> {
         match self.call(tab, wire::HostOp::TrafficPoint).await?.result {
             wire::HostResult::TrafficPoint { point } => Ok(point_from_wire(point)),
@@ -3287,6 +3353,51 @@ mod tests {
         session.reply(call.id, 1, done());
         let tab = opening.await.unwrap().unwrap();
         (ctx, session, tab)
+    }
+
+    /// #919: the app is asked, without a page of its own to wait for. Without it a
+    /// tab stays listed, and tells no more than while the app was there.
+    #[tokio::test]
+    async fn an_app_that_keeps_passwords_hides_them_in_each_text() {
+        let (ctx, first, tab) = with_tab(Timing::default()).await;
+        let texts = [
+            ShownText::Address("https://a.test/#Hunter22".into()),
+            ShownText::Title("Hunter22".into()),
+        ];
+        assert_eq!(ctx.hidden_by_app(&tab, &texts).await.unwrap(), None);
+        drop(first);
+
+        let names = ["open", "hide_held"].map(String::from);
+        let mut host = ctx.attach("webkit", &names).unwrap();
+        let asked = |ctx: &Arc<HostedContext>| {
+            let (ctx, tab, texts) = (ctx.clone(), tab.clone(), texts.clone());
+            tokio::spawn(async move { ctx.hidden_by_app(&tab, &texts).await })
+        };
+        let open = host.next_call().await.unwrap();
+        host.reply(open.id, 1, done());
+
+        let asking = asked(&ctx);
+        let call = host.next_call().await.unwrap();
+        let wire::HostOp::HideHeld { texts: sent } = &call.call else {
+            panic!("{:?}", call.call)
+        };
+        assert_eq!(sent[1], wire::HostText::Title("Hunter22".into()));
+        let hidden = vec!["https://a.test/#[secret]".to_owned(), "[secret]".into()];
+        let answer = wire::HostResult::Hidden {
+            texts: hidden.clone(),
+        };
+        host.reply(call.id, 0, wire::HostOutcome::Result(answer));
+        assert_eq!(asking.await.unwrap().unwrap(), Some(hidden));
+
+        // One that hangs holds a list of tabs up only for a moment.
+        let asking = asked(&ctx);
+        let _call = host.next_call().await.unwrap();
+        let unread = Some(vec!["https://a.test/[secret]".into(), "[secret]".into()]);
+        assert_eq!(asking.await.unwrap().unwrap(), unread);
+        drop(host);
+        assert_eq!(ctx.hidden_by_app(&tab, &texts).await.unwrap(), unread);
+        let gone = ctx.hidden_by_app(&TabId("t9".into()), &texts).await;
+        assert!(matches!(gone, Err(EngineError::UnknownTab(_))), "{gone:?}");
     }
 
     #[tokio::test]

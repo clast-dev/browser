@@ -17,8 +17,8 @@ use clast_browser_engine::{
     MarkerPlacement, MarkerTarget, MediaFeatures, Messages, NetworkRequest, OverlayItem,
     OverlayPlacement, PageScriptValue, PageScripts, PageSnapshot, PointFrame, Pointer, Recorded,
     Recording, RequestDetails, RequestRules, ResponseBody, Result, Screenshot, ScriptQuery,
-    SelectedOption, SignInState, TabEvent, TabId, TabInfo, TabObserver, TabStats, TestSetup,
-    TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
+    SelectedOption, ShownText, SignInState, TabEvent, TabId, TabInfo, TabObserver, TabStats,
+    TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -159,6 +159,7 @@ impl<C: Context> Context for Ctx<C> {
         brief_traffic(tab: &TabId, credential_header: fn(&str) -> bool) -> clast_browser_engine::BriefTraffic;
         network_messages(tab: &TabId, request: &str, since: Option<TrafficPoint>) -> Messages;
         scripts(tab: &TabId, query: &ScriptQuery, until: Instant) -> PageScripts;
+        hidden_by_app(tab: &TabId, texts: &[ShownText]) -> Option<Vec<String>>;
         typed_passwords(tab: &TabId) -> Vec<String>;
         trace_start(tab: &TabId) -> ();
         trace_stop(tab: &TabId, out: &Path) -> TraceSummary;
