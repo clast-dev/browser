@@ -854,6 +854,7 @@ impl SettingsView {
         } else {
             div()
                 .w(theme::ui(CONTROL_WIDTH))
+                .debug_selector(|| format!("field-{}", key.name()))
                 .child(text_field(&self.inputs[key.name()]))
                 .into_any_element()
         };
@@ -1076,7 +1077,8 @@ pub(crate) fn setting_row(
                 .children(pending.map(|pending| note(pending, theme::INFO)))
                 .children(error.map(|error| note(error, theme::NEGATIVE))),
         )
-        .child(div().flex_shrink_0().max_w_full().child(control))
+        // A flex box, so that a control wider than the row shrinks with it.
+        .child(div().flex().flex_shrink_0().max_w_full().child(control))
         .into_any_element()
 }
 
@@ -1443,6 +1445,39 @@ mod tests {
             view.read_with(cx, |view, _| view.error(SIZE).cloned()),
             None
         );
+    }
+
+    #[gpui::test]
+    fn a_field_stays_inside_its_card(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(OFFER, dir.path(), cx);
+        cx.update(|_, cx| theme::set_interface_size(150, cx));
+        for section in Section::ALL {
+            view.update(cx, |view, cx| view.open(section, cx));
+            let fields: Vec<_> = view.read_with(cx, |view, _| {
+                let keys = OFFER.keys(section);
+                keys.filter(|key| view.inputs.contains_key(key.name()))
+                    .collect()
+            });
+            for key in fields {
+                let selector: &'static str = format!("field-{}", key.name()).leak();
+                cx.simulate_resize(gpui::size(px(1000.), px(900.)));
+                cx.run_until_parked();
+                let wide = cx.debug_bounds(selector).expect(selector);
+                assert_eq!(wide.size.width, theme::ui(CONTROL_WIDTH), "{selector}");
+
+                // The room the page has in the smallest window of Linux and
+                // Windows, beside this window's list of 200 points.
+                let width = px(200. + 330.);
+                cx.simulate_resize(gpui::size(width, px(900.)));
+                cx.run_until_parked();
+                let narrow = cx.debug_bounds(selector).expect(selector);
+                let edge = width - theme::ui(28. + 14.);
+                assert!(narrow.right() <= edge, "{selector}: {narrow:?}, {edge:?}");
+                assert!(narrow.size.width > px(150.), "{selector}: {narrow:?}");
+            }
+        }
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
     }
 
     /// Only a window that offers the agent apps reads the agents.
