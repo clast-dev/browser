@@ -6166,6 +6166,12 @@ impl ChromiumContext {
                 capturing
             }
         };
+        // The element the person's pointer is on keeps its color for an agent
+        // and in a note's picture.
+        let highlight = match notes {
+            true => None,
+            false => self.hide_highlight(&tab).await?,
+        };
         let settled = self.settle_notes(&tab, notes).await?;
         let (engine, captured) = (self.0.clone(), Arc::clone(&tab.0));
         let (done, shot) = tokio::sync::oneshot::channel();
@@ -6208,7 +6214,7 @@ impl ChromiumContext {
         let (shot, _capturing) = shot
             .await
             .map_err(|error| EngineError::Engine(error.to_string()))?;
-        drop(settled);
+        drop((settled, highlight));
         if left() {
             return Err(match area {
                 Area::Element(r) => EngineError::StaleRef(r.clone()),
@@ -9393,6 +9399,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn note_badges_leave_the_text_they_mark_readable_and_never_meet() {
+        use clast_browser_engine::MarkerTarget;
+
+        let (_chromium, context) = launched().await;
+        let tab = context
+            .open_tab(Some(
+                "data:text/html,<style>body{margin:0}a,input{position:absolute}</style>\
+                 <a href='/top' style='left:0;top:0'>At the top</a>\
+                 <a href='/in' style='left:40px;top:200px'>Sign in</a>\
+                 <input id='edge' style='right:0;top:300px;width:20px'>\
+                 <div id='tall' style='height:100vh'></div>",
+            ))
+            .await
+            .unwrap();
+        let page = context.tab(&tab).await.unwrap();
+        let revision = context.tab_info(&tab).await.unwrap().revision;
+        let selectors = ["a[href='/top']", "a[href='/in']", "#edge", "#tall"];
+        let mut markers = Vec::new();
+        for (selector, notes) in selectors.into_iter().zip([2, 3, 2, 1]) {
+            let r#ref = context.locate(&tab, selector).await.unwrap().unwrap().r#ref;
+            for _ in 0..notes {
+                markers.push(MarkerTarget {
+                    note: format!("n{}", markers.len() + 1),
+                    r#ref: r#ref.clone(),
+                    ..MarkerTarget::default()
+                });
+            }
+        }
+        let placed = context
+            .set_markers(&tab, Some(revision), &markers)
+            .await
+            .unwrap();
+        assert_eq!(placed.drawn.len(), markers.len(), "{placed:?}");
+        let rects = context
+            .in_world(
+                &page,
+                &format!(
+                    "(() => {{ const rect = (el) => {{ \
+                         const r = el.getBoundingClientRect(); \
+                         return [r.left, r.top, r.right, r.bottom]; }}; \
+                     return [ \
+                         Array.from(__clastOverlay.root.children, (box) => rect(box.firstChild)), \
+                         {}.map((selector) => rect(document.querySelector(selector))), \
+                         [0, 0, innerWidth, innerHeight], \
+                     ]; }})()",
+                    json!(selectors)
+                ),
+            )
+            .await
+            .unwrap();
+        let (badges, elements, view): (Vec<[f64; 4]>, Vec<[f64; 4]>, [f64; 4]) =
+            serde_json::from_value(rects).unwrap();
+        let meet =
+            |a: &[f64; 4], b: &[f64; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        for (n, badge) in badges.iter().enumerate() {
+            let inside = badge[0] >= view[0] && badge[1] >= view[1];
+            assert!(
+                inside && badge[2] <= view[2] && badge[3] <= view[3],
+                "n{} {badge:?} is outside {view:?}",
+                n + 1
+            );
+            // The last one's element fills the view: its corner is what is left.
+            for element in &elements[..3] {
+                let covers = n + 1 < badges.len() && meet(badge, element);
+                assert!(!covers, "n{} {badge:?} covers {element:?}", n + 1);
+            }
+            for other in &badges[n + 1..] {
+                assert!(!meet(badge, other), "n{} {badge:?} meets {other:?}", n + 1);
+            }
+        }
+        assert_eq!(
+            badges[0][1], elements[0][3],
+            "below, at the top of the page"
+        );
+        assert_eq!(badges[2][3], elements[1][1], "above, elsewhere");
+    }
+
+    #[tokio::test]
     async fn note_markers_keep_their_own_layer_and_stay_out_of_captures() {
         use clast_browser_engine::{MarkerPlacement, MarkerTarget};
 
@@ -9676,7 +9760,8 @@ mod tests {
                  <section id=part aria-labelledby=t>Text</section><section id=bare>Text</section>\
                  <ul id=list aria-label=Todo><li id=item aria-label=First>One</li></ul>\
                  <ul id=unlisted role=none><li>One</li></ul><img id=logo alt=Logo>\
-                 <form id=form name=role aria-label=Search><input name=getAttribute></form>",
+                 <form id=form name=role aria-label=Search><input name=getAttribute></form>\
+                 <div id=coded><style>b{color:red} </style><b>Seen </b><script>let shown;</script></div>",
             ))
             .await
             .unwrap();
@@ -9724,6 +9809,16 @@ mod tests {
                 anchor["role"].is_null() && anchor["name"].is_null(),
                 "{anchor}"
             );
+        }
+
+        let coded = describe("coded").await;
+        assert_eq!(coded["text"], "Seen");
+        // An anchor from before it left out the text of scripts and styles.
+        let mut old = coded.clone();
+        old["text"] = json!("b{color:red} Seen let shown;");
+        for anchor in [&coded, &old] {
+            let found = context.find_anchor(&tab, &anchor.to_string()).await;
+            assert!(found.unwrap().is_some(), "{anchor}");
         }
 
         // An anchor from before it had them.

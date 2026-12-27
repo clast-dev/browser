@@ -119,6 +119,8 @@ service uses the anchor only on the note's own origin.
 
 WebKit draws the badges in a click-through AppKit `NSView` above the
 `WKWebView`'s page content. Only the geometry comes from the isolated world.
+A badge sits above its element, or below one at the top of the view, and
+badges that would overlap go side by side.
 Badges sit above page modals and the picker label, ignore overflow clipping
 in inner scrollers and do not account for `pageZoom` or element fullscreen.
 The host clears them on document replacement, including back or forward

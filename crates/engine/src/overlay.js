@@ -67,6 +67,7 @@
 			}
 			for (const marks of layers.values()) {
 				marks.forEach(position);
+				placeBadges(marks);
 			}
 			if (document.getAnimations().some((animation) => animation.playState === 'running')) {
 				schedule();
@@ -214,8 +215,44 @@
 			box.style.top = `${top}px`;
 			box.style.width = `${right - left}px`;
 			box.style.height = `${bottom - top}px`;
+			mark.area = { left, top, bottom };
 		}
 		return visible;
+	}
+
+	// Above its element, or below one at the top of the viewport, so that the
+	// element's text stays readable. Badges of a layer that would meet go side
+	// by side; those of another layer may be hidden for a capture.
+	function placeBadges(marks) {
+		const viewport = visualViewport;
+		const start = viewport?.offsetLeft ?? 0;
+		const ceiling = viewport?.offsetTop ?? 0;
+		const end = start + (viewport?.width ?? innerWidth);
+		const floor = ceiling + (viewport?.height ?? innerHeight);
+		const placed = [];
+		for (const { box, label, area } of marks) {
+			if (!label || box.hidden) continue;
+			const { width, height } = label.getBoundingClientRect();
+			const above = area.top - height >= ceiling;
+			const first = Math.max(start, Math.min(area.left, end - width));
+			let left = first;
+			let top = area.top - height;
+			// An element as tall as the viewport leaves no room on either side.
+			if (!above) top = area.bottom + height <= floor ? area.bottom : area.top;
+			const meets = (other) =>
+				left < other.left + other.width && other.left < left + width &&
+				top < other.top + other.height && other.top < top + height;
+			for (let other; (other = placed.find(meets)); ) {
+				left = other.left + other.width + 2;
+				if (left + width > end) {
+					left = first;
+					top += above ? -height : height;
+				}
+			}
+			placed.push({ left, top, width, height });
+			label.style.left = `${left - area.left - box.clientLeft}px`;
+			label.style.top = `${top - area.top - box.clientTop}px`;
+		}
 	}
 
 	for (const { box } of state.layers.get(layer) ?? []) box.remove();
@@ -234,19 +271,21 @@
 		const box = document.createElement('div');
 		box.style.cssText = 'position: absolute; box-sizing: border-box; pointer-events: none;';
 		if (outline) box.style.border = '2px solid #1a73e8';
+		let label;
 		if (badge) {
-			const label = document.createElement('span');
+			label = document.createElement('span');
 			label.style.cssText =
-				'position: absolute; top: 0; left: 0; padding: 2px 6px; border-radius: 3px;' +
+				'position: absolute; padding: 2px 6px; border-radius: 3px;' +
 				'background: #ffa500; color: #141414; font: 600 12px system-ui; white-space: pre;';
 			label.textContent = badge;
 			box.append(label);
 		}
 		state.root.append(box);
-		const mark = { node, box };
+		const mark = { node, box, label };
 		marks.push(mark);
 		placement[position(mark) ? 'drawn' : 'hidden'].push(ref);
 	});
+	placeBadges(marks);
 	if (marks.length) state.layers.set(layer, marks);
 	if (!state.layers.size) {
 		state.stop();

@@ -55,11 +55,14 @@
 			.replace(/\s+/g, ' ')
 			.trim()
 			.slice(0, MAX_TEXT);
-	// The element's first text, reading only as much as the slice needs.
-	const textOf = (el) => {
+	// The element's first text, reading only as much as the slice needs. No one
+	// sees the text of a script or a style: `code` adds it, for older anchors.
+	const textOf = (el, code = false) => {
 		const walk = Document.prototype.createTreeWalker.call(doc, el, NodeFilter.SHOW_TEXT);
 		let text = '';
 		for (let seen = 0; text.length < 4 * MAX_TEXT && seen < 256 && walk.nextNode(); seen++) {
+			const parent = parentOf(walk.currentNode);
+			if (!code && parent && /^(script|style|noscript)$/.test(tagOf(parent))) continue;
 			text += walk.currentNode.data.slice(0, 4 * MAX_TEXT);
 		}
 		return cut(text);
@@ -144,14 +147,21 @@
 
 	const same = (a, b) =>
 		(a?.kind ?? null) === (b?.kind ?? null) && (a?.text ?? null) === (b?.text ?? null);
-	const isLookalike = (anchor, el) =>
-		tagOf(el) === anchor.tag && textOf(el) === anchor.text && same(contextOf(el), anchor.context);
+	const isLookalike = (anchor, el, code) =>
+		tagOf(el) === anchor.tag &&
+		textOf(el, code) === anchor.text &&
+		same(contextOf(el), anchor.context);
 	// The elements with the anchor's tag, text and context; null when the
 	// page has too many of that tag to read.
-	const lookalikes = (anchor) => {
+	const lookalikes = (anchor, code = false) => {
 		const all = byTag(anchor.tag);
 		if (all.length > MAX_ELEMENTS) return null;
-		return [...all].filter((el) => isLookalike(anchor, el));
+		return [...all].filter((el) => isLookalike(anchor, el, code));
+	};
+	// Those of a saved anchor, whose text can still hold a script's or style's.
+	const savedLookalikes = (anchor) => {
+		const alike = lookalikes(anchor);
+		return alike?.length === 0 ? lookalikes(anchor, true) : alike;
 	};
 
 	const identityAttributes = ['aria-label', 'name', 'type', 'placeholder', 'alt', 'role'];
@@ -221,7 +231,7 @@
 
 	const find = (json) => {
 		const anchor = JSON.parse(json);
-		const alike = lookalikes(anchor);
+		const alike = savedLookalikes(anchor);
 		if (!alike?.length) return null;
 		let node = anchor.root === null ? top : root(anchor.root);
 		for (const [tag, nth] of anchor.path.slice(0, MAX_DEPTH)) {
@@ -267,7 +277,7 @@
 		) {
 			return { status: 'invalid' };
 		}
-		const alike = lookalikes(anchor);
+		const alike = savedLookalikes(anchor);
 		if (!alike) return { status: 'unreadable' };
 		const matches = strictMatches(alike, { identity, scope });
 		if (!matches.length) return { status: 'missing' };

@@ -17,7 +17,8 @@ use serde::Deserialize;
 
 use crate::page;
 
-type Badge = (String, f64, f64);
+/// The note, and its element's left, top and bottom edge in the view.
+type Badge = (String, f64, f64, f64);
 /// The visible part of the outlined element: x, y, width, height.
 type Outline = [f64; 4];
 
@@ -81,15 +82,20 @@ define_class!(
                 blue.setFill();
                 NSFrameRectWithWidth(rect, 2.0);
             }
-            for (note, x, y) in &drawing.badges {
+            let mut placed = Vec::new();
+            for (note, x, top, bottom) in &drawing.badges {
                 let text = NSString::from_str(note);
                 // SAFETY: Measures with the same default attributes the draw uses.
                 let text_width = unsafe { text.sizeWithAttributes(None) }.width;
-                let size = NSSize::new(14.0 + text_width, 20.0);
-                let x = (*x - 4.0).clamp(0.0, (bounds.size.width - size.width).max(0.0));
-                let y = (*y - size.height).max(0.0);
+                let size = NSSize::new(14.0 + text_width, BADGE_HEIGHT);
+                let badge = NSRect::new(
+                    badge_origin([*x - 4.0, *top, *bottom], size.width, bounds.size, &placed),
+                    size,
+                );
+                placed.push(badge);
                 NSColor::systemOrangeColor().setFill();
-                NSRectFill(NSRect::new(NSPoint::new(x, y), size));
+                NSRectFill(badge);
+                let NSPoint { x, y } = badge.origin;
                 // SAFETY: AppKit has installed the drawing context for drawRect.
                 unsafe {
                     text.drawAtPoint_withAttributes(NSPoint::new(x + 7.0, y + 2.0), None);
@@ -98,6 +104,41 @@ define_class!(
         }
     }
 );
+
+const BADGE_HEIGHT: f64 = 20.0;
+
+/// Where the badge of an element goes, by the rules of `overlay.js`: above it,
+/// or below one at the top of the view, and beside the badges `placed` there.
+fn badge_origin(
+    [x, top, bottom]: [f64; 3],
+    width: f64,
+    view: NSSize,
+    placed: &[NSRect],
+) -> NSPoint {
+    let above = top >= BADGE_HEIGHT;
+    let first = x.clamp(0.0, (view.width - width).max(0.0));
+    let y = if above {
+        top - BADGE_HEIGHT
+    } else if bottom + BADGE_HEIGHT <= view.height {
+        bottom
+    } else {
+        top
+    };
+    let mut at = NSPoint::new(first, y);
+    let meets = |at: NSPoint, other: &&NSRect| {
+        at.x < other.origin.x + other.size.width
+            && other.origin.x < at.x + width
+            && (at.y - other.origin.y).abs() < BADGE_HEIGHT
+    };
+    while let Some(other) = placed.iter().find(|other| meets(at, other)) {
+        at.x = other.origin.x + other.size.width + 2.0;
+        if at.x + width > view.width {
+            at.x = first;
+            at.y += if above { -BADGE_HEIGHT } else { BADGE_HEIGHT };
+        }
+    }
+    at
+}
 
 impl Markers {
     pub(super) fn clear(&self) {
@@ -206,5 +247,52 @@ impl Markers {
             drawn,
             hidden: report.hidden,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIEW: NSSize = NSSize {
+        width: 200.0,
+        height: 100.0,
+    };
+
+    fn place(elements: &[[f64; 3]]) -> Vec<(f64, f64)> {
+        let mut placed: Vec<NSRect> = Vec::new();
+        for element in elements {
+            let at = badge_origin(*element, 30.0, VIEW, &placed);
+            placed.push(NSRect::new(at, NSSize::new(30.0, BADGE_HEIGHT)));
+        }
+        placed.iter().map(|r| (r.origin.x, r.origin.y)).collect()
+    }
+
+    #[test]
+    fn a_badge_leaves_its_elements_text_free() {
+        assert_eq!(place(&[[10.0, 50.0, 70.0]]), [(10.0, 30.0)], "above");
+        assert_eq!(place(&[[10.0, 5.0, 25.0]]), [(10.0, 25.0)], "below");
+        assert_eq!(place(&[[190.0, 50.0, 70.0]]), [(170.0, 30.0)], "in view");
+        assert_eq!(place(&[[-4.0, 0.0, 100.0]]), [(0.0, 0.0)], "no room");
+    }
+
+    #[test]
+    fn badges_that_would_meet_go_side_by_side_then_to_another_row() {
+        let element = [100.0, 50.0, 70.0];
+        assert_eq!(
+            place(&[element; 5]),
+            [
+                (100.0, 30.0),
+                (132.0, 30.0),
+                (164.0, 30.0),
+                (100.0, 10.0),
+                (132.0, 10.0)
+            ]
+        );
+        assert_eq!(
+            place(&[[170.0, 5.0, 25.0]; 2]),
+            [(170.0, 25.0), (170.0, 45.0)],
+            "below the element, away from it"
+        );
     }
 }
