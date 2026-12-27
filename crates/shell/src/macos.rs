@@ -882,6 +882,7 @@ pub struct Shell {
     _focus_monitor: Option<FocusMonitor>,
     _history_buttons: Option<InputMonitor>,
     _window_activation: Subscription,
+    _focus_lost: Subscription,
     _window_closed: Subscription,
     _backstage_hosts: Subscription,
     _updates_changed: Subscription,
@@ -956,6 +957,13 @@ impl Shell {
                 shell.reset_address_edit(cx);
             }
             shell.report_focus(window, cx);
+        });
+        // A focused field that goes, such as the editor of a saved note, takes
+        // the focus along: no shortcut or menu entry of the window works then.
+        let focus_lost = cx.on_focus_lost(window, |shell, window, cx| {
+            if shell.viewer.is_none() {
+                shell.focus.focus(window, cx);
+            }
         });
         let window_id = window.window_handle().window_id();
         let shell = cx.weak_entity();
@@ -1099,6 +1107,7 @@ impl Shell {
             _focus_monitor: focus_monitor,
             _history_buttons: history_buttons,
             _window_activation: window_activation,
+            _focus_lost: focus_lost,
             _window_closed: window_closed,
             _backstage_hosts: backstage_hosts,
             _updates_changed: updates_changed,
