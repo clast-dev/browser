@@ -1879,7 +1879,8 @@ The CLI and MCP print it.
 `list_downloads` returns `downloads { downloads }`, the workspace's latest 64,
 oldest first, and starts no browser. Each has an `id` that grows, the `tab`
 whose page began it, and a `state`: `asked`, `saving`, `finished`, `no_app`,
-`refused`, `timeout`, `cancelled` (its page went first) or `failed`. The list
+`refused`, `timeout`, `cancelled` (its page went first) or `failed`. A download
+is listed once the browser reports it, a moment after the click. The list
 goes with the workspace, and a shared-tab grant cannot read it. Use
 `clast-browser downloads`, MCP's `downloads` or the SDK's
 `Client::list_downloads`.

@@ -2207,7 +2207,7 @@ pub fn describe_downloads(downloads: &[Download]) -> String {
         let (id, tab) = (download.id, one_line(&download.tab));
         let state = match (download.state, &download.path) {
             (DownloadState::Finished, Some(path)) => format!("saved at {}", one_line(path)),
-            (DownloadState::Finished, None) => "saved; the app did not share where".to_owned(),
+            (DownloadState::Finished, None) => "saved; its path is not shared with you".to_owned(),
             (state, _) => match state {
                 DownloadState::Asked => "waits for an app's answer",
                 DownloadState::Saving => "approved, not complete yet",
