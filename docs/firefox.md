@@ -192,8 +192,9 @@ What differs from Chromium:
   temporary folder. That includes Firefox's own temporary files, such as an
   add-on it downloads. The profile goes with the workspace and when the service
   stops. After a `SIGKILL`, the next Firefox start removes it. A lock on the
-  folder tells which profiles are in use, so services in separate containers can
-  share a temporary folder.
+  folder tells which profiles are in use, so containers on one machine can share
+  a temporary folder. The lock does not reach another machine, or a second mount
+  of a network folder.
 - A page that cannot load shows Firefox's own error page.
 
 ## Downloads and file pickers
