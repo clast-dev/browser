@@ -183,12 +183,13 @@ impl Loads {
         }
     }
 
-    /// Whether the page that began the download of `url` in `context` went.
-    fn left(&self, context: &str, url: &str) -> bool {
-        let mut loads = self.0.iter().rev();
-        let load = loads.find(|load| {
+    /// Whether the page went that asked for the download of `url` in `context`,
+    /// which begins.
+    fn left(&mut self, context: &str, url: &str) -> bool {
+        let load = self.0.iter().rposition(|load| {
             load.context == context && load.answered.as_deref() == Some(without_fragment(url))
         });
+        let load = load.and_then(|at| self.0.remove(at));
         load.is_some_and(|load| load.left)
     }
 }
@@ -199,7 +200,7 @@ fn without_fragment(url: &str) -> &str {
 
 impl FileEvent {
     /// What `method` says, with the tabs as they were before it.
-    pub(crate) fn of(tabs: &Tabs, loads: &Loads, method: &str, p: &Value) -> Option<Self> {
+    pub(crate) fn of(tabs: &Tabs, loads: &mut Loads, method: &str, p: &Value) -> Option<Self> {
         let context = p["context"].as_str()?;
         let asker = || {
             let top = tabs.top(context)?;
@@ -904,30 +905,27 @@ mod tests {
     #[test]
     fn a_download_belongs_to_the_document_that_asked_for_it() {
         let mut loads = Loads::default();
-        let mut note = |method: &str, request: &str, navigation: &str, url: &str| {
+        let note = |loads: &mut Loads, method: &str, request: &str, navigation: &str, url: &str| {
             let request = json!({ "request": request, "url": url });
             let p = json!({ "context": "c", "navigation": navigation, "request": request });
             loads.note(method, &p);
-            let left = |url: &str| loads.left("c", url);
-            (left("https://a.test/late"), left("https://a.test/now"))
         };
         let (sent, answered) = ("network.beforeRequestSent", "network.responseStarted");
+        let late = "https://a.test/late";
+        note(&mut loads, sent, "1", "first", "https://a.test/go");
+        note(&mut loads, sent, "2", "page", "https://a.test/");
+        note(&mut loads, answered, "2", "page", "https://a.test/");
         let committed = "browsingContext.navigationCommitted";
-        note(sent, "1", "first", "https://a.test/go");
-        note(sent, "2", "page", "https://a.test/");
-        note(answered, "2", "page", "https://a.test/");
-        note(committed, "", "page", "");
+        note(&mut loads, committed, "", "page", "");
+        // The next page asks for the same address, and is answered first.
+        note(&mut loads, sent, "3", "second", late);
+        note(&mut loads, answered, "3", "second", late);
+        assert!(!loads.left("another", late));
+        assert!(!loads.left("c", late));
         // Redirected, under the same id.
-        note(sent, "1", "first", "https://a.test/late");
-        let first = note(answered, "1", "first", "https://a.test/late#part");
-        assert_eq!(first, (true, false));
-        note(sent, "3", "second", "https://a.test/now");
-        let second = note(answered, "3", "second", "https://a.test/now");
-        assert_eq!(second, (true, false));
-        // Asked for once more, by the page that is there.
-        note(sent, "4", "third", "https://a.test/late");
-        let third = note(answered, "4", "third", "https://a.test/late");
-        assert_eq!(third, (false, false));
-        assert!(!loads.left("another", "https://a.test/late"));
+        note(&mut loads, sent, "1", "first", late);
+        note(&mut loads, answered, "1", "first", &format!("{late}#part"));
+        assert!(loads.left("c", late));
+        assert!(!loads.left("c", late));
     }
 }

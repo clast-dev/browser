@@ -346,7 +346,7 @@ impl Firefox {
                 let mut tabs = lock(&events);
                 let mut loads = lock(&loads);
                 loads.note(method, params);
-                if let Some(event) = FileEvent::of(&tabs, &loads, method, params) {
+                if let Some(event) = FileEvent::of(&tabs, &mut loads, method, params) {
                     lock(&told).retain(|feed| feed.send(event.clone()).is_ok());
                 }
                 if record(&mut tabs, method, params) {
