@@ -220,40 +220,46 @@ impl crate::Shared {
             }
             // The page has no button down.
             DriveInput::Move { .. } if pressed.load(Ordering::Relaxed) != 0 => return Ok(true),
-            DriveInput::Up { at, .. } => match pressed.swap(0, Ordering::Relaxed) {
+            DriveInput::Up { at, .. } => match pressed.load(Ordering::Relaxed) {
                 0 => return Ok(false),
                 // Outside the page, the service lets go of the button.
                 owner if pick.is_some_and(|(id, _)| id == owner) => {
                     Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0)
                 }
                 // Its pick is over, and no other one gets it.
-                _ => return Ok(true),
+                _ => None,
             },
             DriveInput::Click { at, .. } => Some(*at),
             DriveInput::RightClick { .. } => None,
             _ => return Ok(false),
         };
-        let Some((id, context)) = pick else {
+        let up = matches!(input, DriveInput::Up { .. });
+        if pick.is_none() && !up {
             return Ok(false);
-        };
-        if let Some(at) = at {
+        }
+        if let (Some((id, context)), Some(at)) = (pick, at) {
             let pick = json!({ "expression": pick_src(id, at), "contextId": context });
             tokio::select! {
                 picked = self.call(tab, "Runtime.evaluate", pick.clone()) => {
-                    // Refused, the release comes again, also at a hand back.
-                    let gone = matches!(
-                        picked,
-                        Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed)
-                    );
-                    if matches!(input, DriveInput::Up { .. }) && !gone {
-                        pressed.store(id, Ordering::Relaxed);
+                    if let Err(e) = picked {
+                        // The service counts these as a release.
+                        if up
+                            && matches!(e, EngineError::DialogOpened(_) | EngineError::PageCrashed)
+                        {
+                            pressed.store(0, Ordering::Relaxed);
+                        }
+                        return Err(e);
                     }
-                    picked?;
                 }
                 // Chromium holds the call back until the server answers. If
                 // the page stays, the picker gets it then, and once.
                 () = tab.revision.opened() => self.after_dialog(tab, "Runtime.evaluate", pick),
             }
+        }
+        // Not before: a release that failed, or that nobody waited for, comes
+        // again, also at a hand back.
+        if up {
+            pressed.store(0, Ordering::Relaxed);
         }
         Ok(true)
     }
@@ -1162,6 +1168,24 @@ mod tests {
         };
         context.drive(&tab, &out).await.unwrap();
         assert!(crate::unused_but(&state.0, Duration::ZERO, 1));
+        assert_eq!(eval(&context, &tab, "heard").await, json!([]));
+
+        // So does one that the caller gave up on, as the page was busy.
+        context.pick_start(&tab).await.unwrap();
+        context.drive(&tab, &down).await.unwrap();
+        let busy = "setTimeout(() => { const end = Date.now() + 500; while (Date.now() < end); })";
+        input(
+            &context,
+            &tab,
+            "Runtime.evaluate",
+            json!({ "expression": busy }),
+        )
+        .await;
+        let up = tokio::time::timeout(Duration::from_millis(50), context.drive(&tab, &up));
+        assert!(up.await.is_err(), "the page is busy");
+        context.drive(&tab, &out).await.unwrap();
+        let picked = next(&mut events).await;
+        assert!(matches!(picked, TabEventKind::Picked { .. }), "{picked:?}");
         assert_eq!(eval(&context, &tab, "heard").await, json!([]));
 
         // A form whose control hides its shadow root is picked like another.

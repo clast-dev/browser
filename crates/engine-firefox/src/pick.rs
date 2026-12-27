@@ -363,6 +363,7 @@ impl FirefoxContext {
     /// page. Also while the page is about to be replaced: it may stay, and
     /// its picker answers until then.
     pub(crate) async fn pick_takes(&self, context: &str, input: &DriveInput) -> Result<bool> {
+        let up = matches!(input, DriveInput::Up { .. });
         let (pick, at) = {
             let mut tabs = lock(&self.tabs);
             let Some(page) = tabs.0.get_mut(context) else {
@@ -378,43 +379,44 @@ impl FirefoxContext {
                 DriveInput::Move { pressed: true, .. } if page.pick_pressed.is_some() => {
                     return Ok(true);
                 }
-                DriveInput::Up { at, .. } => match page.pick_pressed.take() {
+                DriveInput::Up { at, .. } => match page.pick_pressed {
                     None => return Ok(false),
                     // Outside the page, the service lets go of the button.
                     owner if owner == pick => Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0),
                     // Its pick is over, and no other one gets it.
-                    _ => return Ok(true),
+                    _ => None,
                 },
                 DriveInput::Click { at, .. } => Some(*at),
                 DriveInput::RightClick { .. } => None,
                 _ => return Ok(false),
             };
-            let Some(pick) = pick else {
-                return Ok(false);
-            };
             (pick, at)
         };
-        if let Some([x, y]) = at {
+        if pick.is_none() && !up {
+            return Ok(false);
+        }
+        let mut picked = Ok(String::new());
+        if let (Some(pick), Some([x, y])) = (pick, at) {
             let script = format!(
                 "(() => {{
                     if (globalThis.clastPick?.id === {pick}) clastPick.pick({x}, {y});
                     return '';
                 }})()"
             );
-            let picked = self
+            picked = self
                 .unless_dialog(context, self.evaluate(context, script))
                 .await;
-            // Refused, the release comes again, also at a hand back.
-            let gone = matches!(picked, Ok(_) | Err(EngineError::DialogOpened(_)));
-            if matches!(input, DriveInput::Up { .. })
-                && !gone
-                && let Some(page) = lock(&self.tabs).0.get_mut(context)
-            {
-                page.pick_pressed = Some(pick);
-            }
-            picked?;
         }
-        Ok(true)
+        // Not before: a release that failed, or that nobody waited for, comes
+        // again, also at a hand back. The service counts one that a dialog
+        // interrupts as a release.
+        if up
+            && matches!(picked, Ok(_) | Err(EngineError::DialogOpened(_)))
+            && let Some(page) = lock(&self.tabs).0.get_mut(context)
+        {
+            page.pick_pressed = None;
+        }
+        picked.map(|_| true)
     }
 
     /// Has the overlay removed without waiting for it.
