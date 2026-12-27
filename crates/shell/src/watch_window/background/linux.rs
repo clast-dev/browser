@@ -115,8 +115,8 @@ pub(super) fn offer(
     tasks.spawn(offer_item(events, says));
 }
 
-/// Each panel that comes gets a new item: the last one ended when its panel
-/// went.
+/// Each panel or session bus that comes gets a new item: the last one ended
+/// with its own.
 async fn offer_item(events: mpsc::UnboundedSender<Event>, mut says: watch::Receiver<Contents>) {
     let mut shown = false;
     let mut lost = Instant::now();
@@ -129,22 +129,30 @@ async fn offer_item(events: mpsc::UnboundedSender<Event>, mut says: watch::Recei
             events: events.clone(),
             gone: gone.clone(),
         };
-        if let Ok(Ok(item)) = timeout(PANEL_RESTART, item.spawn()).await {
+        let offered = timeout(PANEL_RESTART, async {
+            // `ksni` does not say when the bus itself ends, but a connection
+            // of our own does. Opened before the item's, it also ends when
+            // the bus restarts between the two.
+            let bus = zbus::Connection::session().await.ok()?;
+            Some((item.spawn().await.ok()?, bus))
+        });
+        if let Ok(Some((item, bus))) = offered.await {
             if !shown {
                 shown = true;
                 events.send(Event::Item(true)).ok();
             }
-            loop {
-                tokio::select! {
-                    () = gone.notified() => break,
-                    changed = says.changed() => {
-                        if changed.is_err() {
-                            return;
-                        }
-                        let new = says.borrow_and_update().clone();
-                        item.update(|item| (item.status, item.requests) = new).await;
-                    }
+            let filled = async {
+                while says.changed().await.is_ok() {
+                    let new = says.borrow_and_update().clone();
+                    item.update(|item| (item.status, item.requests) = new).await;
                 }
+            };
+            tokio::select! {
+                () = gone.notified() => {}
+                // Asked, not awaited: `ksni` may still wait for an answer
+                // from the bus.
+                () = bus.closed() => drop(item.shutdown()),
+                () = filled => return,
             }
             lost = Instant::now();
         } else if shown && lost.elapsed() >= PANEL_RESTART {
@@ -162,9 +170,102 @@ async fn offer_item(events: mpsc::UnboundedSender<Event>, mut says: watch::Recei
 
 #[cfg(test)]
 mod tests {
+    use std::process::Stdio;
+
     use ksni::Tray;
+    use tokio::process::{Child, Command};
 
     use super::*;
+
+    /// Tells each item's name.
+    struct Panel(mpsc::UnboundedSender<String>);
+
+    #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+    impl Panel {
+        fn register_status_notifier_item(&self, name: String) {
+            self.0.send(name).ok();
+        }
+
+        #[zbus(property)]
+        fn is_status_notifier_host_registered(&self) -> bool {
+            true
+        }
+    }
+
+    /// The private bus of the test below, which replaces what is there.
+    const TEST_BUS: &str = "CLAST_TEST_SESSION_BUS";
+    const SOON: Duration = Duration::from_secs(20);
+
+    async fn bus_with_panel(
+        address: &str,
+        items: &mpsc::UnboundedSender<String>,
+    ) -> (Child, zbus::Connection) {
+        let bus = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--address"])
+            .arg(address)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("dbus-daemon is installed");
+        let panel = timeout(SOON, async {
+            loop {
+                let panel = zbus::connection::Builder::session()
+                    .name("org.kde.StatusNotifierWatcher")
+                    .serve_at("/StatusNotifierWatcher", Panel(items.clone()));
+                if let Ok(panel) = panel.build().await {
+                    return panel;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        (bus, panel.await.expect("the bus starts"))
+    }
+
+    /// In a process of its own: `ksni` finds the bus by the environment.
+    #[test]
+    fn a_session_bus_that_comes_back_gets_the_item_again() {
+        // A socket path has at most 107 bytes.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let address = format!("unix:path={}", dir.path().join("bus").display());
+        let helper = module_path!().split_once("::").unwrap().1;
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact"])
+            .arg(format!("{helper}::restarts_the_bus"))
+            .env("DBUS_SESSION_BUS_ADDRESS", &address)
+            .env(TEST_BUS, &address)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            ran.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "the test above runs it on a private bus"]
+    async fn restarts_the_bus() {
+        // Run by hand it must not touch the person's own bus.
+        let Ok(address) = std::env::var(TEST_BUS) else {
+            return;
+        };
+        let (panel, mut items) = mpsc::unbounded_channel();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let (_listed, says) = watch::channel(Contents::default());
+        let (mut bus, _panel) = bus_with_panel(&address, &panel).await;
+        tokio::spawn(offer_item(events, says));
+        let first = timeout(SOON, items.recv()).await;
+        assert!(first.expect("the item is offered").is_some());
+        let shown = timeout(SOON, received.recv()).await;
+        assert!(matches!(shown, Ok(Some(Event::Item(true)))));
+
+        bus.kill().await.unwrap();
+        let (_bus, _panel) = bus_with_panel(&address, &panel).await;
+        let again = timeout(SOON, items.recv()).await;
+        assert!(again.expect("the item is offered again").is_some());
+    }
 
     fn item(requests: &[(&str, &str)]) -> (Item, mpsc::UnboundedReceiver<Event>) {
         let (events, received) = mpsc::unbounded_channel();
