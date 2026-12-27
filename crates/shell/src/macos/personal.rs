@@ -1477,9 +1477,9 @@ mod tests {
         shown.unwrap();
     }
 
-    /// #782: the rail has room for one agent, and the row still shows its tab.
+    /// #782: the rail has room for one agent. A click on a badge shows the tab.
     #[gpui::test]
-    fn the_rail_marks_one_agent_and_a_click_there_shows_the_tab(cx: &mut gpui::TestAppContext) {
+    fn a_click_on_an_agents_badge_shows_its_tab(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let (actions, _commands) = mpsc::channel(8);
         let window = cx.add_window(move |window, cx| {
@@ -1510,20 +1510,21 @@ mod tests {
 
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         for collapsed in [false, true] {
-            let collapse = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+            let set_up = |shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
                 shell.sidebar_collapsed = collapsed;
+                shell.select_personal(other.clone(), window, cx);
                 cx.notify();
             };
-            window.update(&mut cx, collapse).unwrap();
+            window.update(&mut cx, set_up).unwrap();
             cx.run_until_parked();
-            assert!(cx.debug_bounds("chromium-agent-t1-g1").is_some());
             let second = cx.debug_bounds("chromium-agent-t1-g2");
             assert_eq!(second.is_some(), !collapsed);
+            let first = cx.debug_bounds("chromium-agent-t1-g1").unwrap();
+            let badge = second.unwrap_or(first).center();
+            cx.simulate_click(badge, gpui::Modifiers::none());
+            let shown = window.update(&mut cx, |shell, _, _| shell.personal_tab().cloned());
+            assert_eq!(shown.unwrap().as_ref(), Some(&tab));
         }
-        let chip = cx.debug_bounds("chromium-agent-t1-g1").unwrap();
-        cx.simulate_click(chip.center(), gpui::Modifiers::none());
-        let shown = window.update(&mut cx, |shell, _, _| shell.personal_tab().cloned());
-        assert_eq!(shown.unwrap(), Some(tab));
     }
 
     fn agent(grant: &str) -> Option<TabAgent> {

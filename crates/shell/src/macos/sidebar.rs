@@ -265,20 +265,12 @@ impl Shell {
                             let select = TabCommand::Select(tab.clone());
                             shell.control(&Kind::Personal, select, window, cx);
                         });
-                        // In the rail the badges leave the title no room, so
-                        // the row takes the click. Beside the title it would
-                        // take that of the × too.
-                        let (on_row, on_title) = match self.sidebar_collapsed {
-                            true => (Some(select), None),
-                            false => (None, Some(select)),
-                        };
                         div()
                             .id(row.clone())
                             .debug_selector(|| row.to_string())
                             .tooltip(move |window, cx| {
                                 sidebar_hint::build(&tooltip, None, place, window, cx)
                             })
-                            .when_some(on_row, |row, select| row.cursor_pointer().on_click(select))
                             .flex()
                             .items_center()
                             .gap(theme::ui(4.))
@@ -297,25 +289,38 @@ impl Shell {
                                 ),
                             )
                             .child(
+                                // With the badges, which cover most of the
+                                // rail. Not the row, or the × would select
+                                // its tab too.
                                 div()
                                     .id(SharedString::from(format!("chromium-{}", page.tab.0)))
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(theme::ui(theme::TEXT_SM))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::ui(4.))
                                     .cursor_pointer()
-                                    .child(if self.sidebar_collapsed {
-                                        if page.webkit.is_some() { "Wk" } else { "Cr" }.to_owned()
-                                    } else if page.webkit.is_some() {
-                                        format!("WebKit · {title}")
-                                    } else {
-                                        format!("Chromium · {title}")
-                                    })
-                                    .when_some(on_title, |title, select| title.on_click(select)),
+                                    .on_click(select)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(theme::ui(theme::TEXT_SM))
+                                            .child(if self.sidebar_collapsed {
+                                                if page.webkit.is_some() { "Wk" } else { "Cr" }
+                                                    .to_owned()
+                                            } else if page.webkit.is_some() {
+                                                format!("WebKit · {title}")
+                                            } else {
+                                                format!("Chromium · {title}")
+                                            }),
+                                    )
+                                    .children(chips)
+                                    .when(held, |row| row.child(held_marker()))
+                                    .when(asks, |row| row.child(asks_marker(&page.tab))),
                             )
-                            .children(chips)
-                            .when(held, |row| row.child(held_marker()))
-                            .when(asks, |row| row.child(asks_marker(&page.tab)))
                             .when(!self.sidebar_collapsed, |row| {
                                 row.child(
                                     Button::new(SharedString::from(format!(
