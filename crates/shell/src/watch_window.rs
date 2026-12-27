@@ -23,8 +23,9 @@ use gpui::{
     point, prelude::*, px, rgb, size,
 };
 use gpui_component::{
-    Disableable as _, Root, Sizable as _,
+    Disableable as _, Icon, Root, Sizable as _,
     button::{Button, ButtonVariants as _},
+    tooltip::Tooltip,
     window_paddings,
 };
 use gpui_kit_assets::IconName;
@@ -72,6 +73,11 @@ const SHORTENED_ROOM: f32 = 24.;
 /// The rem this window's own views are laid out for. The component library's
 /// root sets the smaller one of the shared screens before each frame.
 const REM: f32 = 16.;
+
+/// A toolbar narrower than this moves together and leaves out the tab's id.
+const COMPACT_BELOW: f32 = 480.;
+/// And one narrower than this shows who has control as an icon.
+const ICON_BELOW: f32 = 380.;
 
 /// Leaving the watched tab drops its window view, and the clip with it.
 const UNSAVED_CLIP: &str = "Save or discard the recording before you leave this tab.";
@@ -279,6 +285,19 @@ struct Link {
     created_ms: Option<u64>,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
+}
+
+/// Where the toolbar's notice comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Notice {
+    Control,
+    Address,
+    Strip,
+    Recording,
+    RightClick,
+    Ended,
+    /// It goes by itself once the person has control.
+    Waiting,
 }
 
 /// The tasks and channels that watch and drive one tab.
@@ -589,6 +608,12 @@ struct WatchWindow {
     strip_notice: Option<&'static str>,
     /// The tab that choice was for, when handing back would let it through.
     hand_back_offer: Option<StripTab>,
+    /// The person closed the notice of `control.error`.
+    error_closed: bool,
+    /// The person closed the notice that there is no right-click.
+    right_click_closed: bool,
+    /// The person closed the notice of `ended`.
+    ended_closed: bool,
     /// The tab to watch once the hand back on its way succeeded.
     after_hand_back: Option<String>,
     strip_scroll: ScrollHandle,
@@ -665,6 +690,9 @@ impl WatchWindow {
             page_bounds: Cell::default(),
             copies_pending: 0,
             strip_notice: None,
+            error_closed: false,
+            right_click_closed: false,
+            ended_closed: false,
             hand_back_offer: None,
             after_hand_back: None,
             strip_scroll: ScrollHandle::new(),
@@ -828,11 +856,60 @@ impl WatchWindow {
         self.clear_strip_notice();
         self.after_hand_back = None;
         self.ended = Some(message);
+        self.ended_closed = false;
     }
 
     fn clear_strip_notice(&mut self) {
         self.strip_notice = None;
         self.hand_back_offer = None;
+    }
+
+    /// What the toolbar says went wrong or is happening: the most important
+    /// one of what there is.
+    fn notice(&self) -> Option<(Notice, &str)> {
+        if let Some(ended) = &self.ended {
+            let tabs = self.tabs.as_deref().unwrap_or_default();
+            // What the person just tried after the watch ended goes first.
+            return match self.strip_notice {
+                Some(text) => Some((Notice::Strip, text)),
+                None if self.ended_closed => None,
+                None => Some((Notice::Ended, strip::ended_notice(tabs, &self.tab.0, ended))),
+            };
+        }
+        let error = self.control.error.as_deref();
+        let right_click = self.control.right_click_notice
+            && !self.control.right_click
+            && !self.right_click_closed;
+        [
+            (Notice::Control, error.filter(|_| !self.error_closed)),
+            (Notice::Address, self.address_bar.error()),
+            (Notice::Strip, self.strip_notice),
+            (Notice::Recording, self.recording_error.as_deref()),
+            (
+                Notice::Waiting,
+                matches!(self.pending, Some(Pending::TakeControl))
+                    .then_some("Waiting for the agent's current action to finish."),
+            ),
+            (
+                Notice::RightClick,
+                right_click.then_some("Update the browser service to enable right-click."),
+            ),
+        ]
+        .into_iter()
+        .find_map(|(notice, text)| Some((notice, text?)))
+    }
+
+    fn close_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        match notice {
+            Notice::Control => self.error_closed = true,
+            Notice::Address => self.address_bar.clear_error(),
+            Notice::Strip => self.clear_strip_notice(),
+            Notice::Recording => self.recording_error = None,
+            Notice::RightClick => self.right_click_closed = true,
+            Notice::Ended => self.ended_closed = true,
+            Notice::Waiting => {}
+        }
+        cx.notify();
     }
 
     /// Takes control of the watched tab, or hands it back.
@@ -1196,6 +1273,9 @@ impl WatchWindow {
             self.address_bar.failed(failure);
         }
         self.track_popup(&control, window);
+        // The same words can answer something the person asked for since.
+        self.error_closed &=
+            control.error == self.control.error && control.transition == self.control.transition;
         self.control = control;
     }
 
@@ -1748,46 +1828,55 @@ impl Render for WatchWindow {
             Some(Pending::HandBack) => "Handing back…",
             Some(Pending::TakeControl) => "Taking control…",
             None if self.control.opening => "Opening the page…",
-            None if driving => "Human control",
-            None => "Agent control",
+            None => holder(driving),
         };
-        let tabs = self.tabs.as_deref().unwrap_or_default();
         let notice = self
-            // What the person just tried after the watch ended.
-            .strip_notice
-            .filter(|_| ended)
-            .or(self
-                .ended
-                .as_deref()
-                .map(|message| strip::ended_notice(tabs, &self.tab.0, message)))
-            .or(self.control.error.as_deref())
-            .or(self.address_bar.error())
-            .or(self.strip_notice)
-            .or(self.recording_error.as_deref())
-            .or(matches!(self.pending, Some(Pending::TakeControl))
-                .then_some("Waiting for the agent's current action to finish."))
-            .or(
-                (self.control.right_click_notice && !self.control.right_click)
-                    .then_some("Update the browser service to enable right-click."),
-            );
+            .notice()
+            .map(|(notice, text)| (notice, text.to_owned()));
         let offer = self
             .hand_back_offer
             .as_ref()
             .filter(|_| driving && !ended && self.pending.is_none());
         let view = cx.entity();
         let enabled = live && self.pending.is_none();
+        let width = content_width(window);
+        let compact = width < theme::ui(COMPACT_BELOW);
+        let (gap, inset) = if compact { (4., 8.) } else { (12., 12.) };
+        // The words of an ended watch have the room of the buttons it lacks.
+        let status_icon = (width < theme::ui(ICON_BELOW) && live).then(|| {
+            let (icon, text) = status_mark(driving, status);
+            let mark = div()
+                // By its text: an open tooltip goes when that changes.
+                .id(SharedString::from(format!("status-{text}")))
+                .debug_selector(|| "status".to_owned())
+                .flex_none()
+                .role(gpui::Role::Image)
+                .aria_label(text.clone())
+                .tooltip(move |window, cx| hint(text.clone(), window, cx))
+                .child(Icon::new(icon).size(theme::ui(18.)));
+            div()
+                .flex_1()
+                .flex()
+                .justify_end()
+                .child(mark)
+                .into_any_element()
+        });
         let toolbar_row = div()
             .h(theme::ui(BAR))
             .flex_none()
             .px_3()
-            .gap_3()
+            .gap(theme::ui(gap))
             .flex()
             .items_center()
             .child(
                 div()
                     .id("sessions")
-                    .flex_none()
-                    .px_3()
+                    // In a wide font it gives its room to who has control.
+                    .map(|button| match compact {
+                        true => button.min_w_0().truncate(),
+                        false => button.flex_none(),
+                    })
+                    .px(theme::ui(inset))
                     .py_1()
                     .rounded_sm()
                     .bg(rgb(0x465269))
@@ -1801,7 +1890,7 @@ impl Render for WatchWindow {
                 div()
                     .id("control")
                     .flex_none()
-                    .px_3()
+                    .px(theme::ui(inset))
                     .py_1()
                     .rounded_sm()
                     .bg(rgb(if enabled { 0x375d8c } else { 0x465269 }))
@@ -1820,30 +1909,34 @@ impl Render for WatchWindow {
                     .small()
                     .icon(IconName::Video)
                     .accessibility_label("Pick element to record")
+                    // The button wraps no tooltip, and the smallest window
+                    // has no room for this one in a line.
                     .tooltip(if driving {
                         "Hand back control before picking"
                     } else {
-                        "Pick an element to record privately for up to 60 seconds"
+                        "Pick an element to record\nprivately for up to 60 seconds"
                     })
                     .disabled(!self.can_record(cx))
                     .on_click(cx.listener(|view, _, _, cx| view.record(cx)))
             }))
-            .child(
+            .child(status_icon.unwrap_or_else(|| {
                 div()
                     .min_w_0()
                     .flex_1()
                     .truncate()
                     .text_sm()
                     .line_height(theme::ui(16.))
-                    .child(status),
-            )
-            .child(
+                    .child(status)
+                    .into_any_element()
+            }))
+            // The strip under it marks the watched tab.
+            .children((!compact).then(|| {
                 div()
                     .max_w(theme::ui(130.))
                     .truncate()
                     .text_sm()
-                    .child(format!("Tab {}", self.tab.0)),
-            );
+                    .child(format!("Tab {}", self.tab.0))
+            }));
         let toolbar = div()
             .flex()
             .flex_col()
@@ -1853,17 +1946,46 @@ impl Render for WatchWindow {
             .child(toolbar_row)
             .child(self.strip_row(cx))
             .child(self.address_row(window, cx))
-            .children(notice.map(|message| {
+            .children(notice.map(|(notice, message)| {
                 div()
-                    .id("notice")
-                    .max_h(theme::ui(54.))
-                    .overflow_y_scroll()
+                    .flex()
+                    .items_start()
+                    .gap_1()
                     .px_3()
                     .pb_2()
-                    .text_sm()
-                    .line_height(theme::ui(18.))
-                    .whitespace_normal()
-                    .child(message.to_owned())
+                    .child(
+                        div()
+                            .id("notice")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(theme::ui(54.))
+                            .overflow_y_scroll()
+                            .text_sm()
+                            .line_height(theme::ui(18.))
+                            .whitespace_normal()
+                            .child(message.clone()),
+                    )
+                    .children((notice != Notice::Waiting).then(|| {
+                        // A press closes no notice that came in place of the
+                        // one it began on.
+                        let asked = self.control.transition;
+                        let target = self.hand_back_offer.as_ref().map(|tab| &tab.id);
+                        let id = SharedString::from(format!(
+                            "close-notice-{asked}-{target:?}-{message}"
+                        ));
+                        let close = Button::new(id)
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .accessibility_label("Close message")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.close_notice(notice, cx);
+                            }));
+                        div()
+                            .debug_selector(|| "close-notice".to_owned())
+                            .flex_none()
+                            .child(close)
+                    }))
             }))
             .children(offer.map(|tab| {
                 let target = tab.id.clone();
@@ -2035,6 +2157,7 @@ impl Render for WatchWindow {
                             {
                                 view.stop_editing_address(cx);
                                 view.focus.focus(window, cx);
+                                view.right_click_closed = false;
                                 view.input(DriveInput::RightClick { x, y });
                             }
                         }),
@@ -2144,6 +2267,52 @@ impl Render for WatchWindow {
                     .children(self.popup_panel(cx))
                     .children(self.dialog_panel(window, cx)),
             )
+    }
+}
+
+/// A tooltip that stays inside the window. Text the window is too low for
+/// ends in an ellipsis.
+fn hint(text: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
+    /// What the library's tooltip adds around its text, in rem.
+    const AROUND: gpui::Size<f32> = size(2.6, 1.9);
+    let hint = move |window: &mut Window, _: &mut App| {
+        let (size, rem) = (window.viewport_size(), window.rem_size());
+        // As GPUI draws it: many lines would add up what it rounds.
+        let line = window.pixel_snap(rem * 1.25);
+        let lines = (size.height - rem * AROUND.height) / line;
+        div()
+            .debug_selector(|| "hint".to_owned())
+            .max_w(theme::ui(360.).min(size.width - rem * AROUND.width))
+            .line_height(line)
+            .line_clamp((lines as usize).max(1))
+            .text_ellipsis()
+            .child(text.clone())
+    };
+    Tooltip::element(hint).build(window, cx)
+}
+
+/// Who has control of the tab.
+fn holder(driving: bool) -> &'static str {
+    if driving {
+        "Human control"
+    } else {
+        "Agent control"
+    }
+}
+
+/// The icon for who has control and what it says, with `status` when that
+/// tells of something else.
+fn status_mark(driving: bool, status: &str) -> (IconName, SharedString) {
+    let holder = holder(driving);
+    let icon = if driving {
+        IconName::User
+    } else {
+        IconName::Bot
+    };
+    if status == holder {
+        (icon, holder.into())
+    } else {
+        (icon, format!("{holder}. {status}").into())
     }
 }
 
@@ -2258,7 +2427,219 @@ fn cursor_style(cursor: PageCursor) -> CursorStyle {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
     use super::*;
+
+    /// A watched tab in the smallest window at an interface size of 150%.
+    fn watching(cx: &mut TestAppContext) -> (Entity<WatchWindow>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            ui::init(cx);
+            theme::set_interface_size(150, cx);
+        });
+        // Nothing drives the runtime, so no service is asked.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let link = Link {
+            endpoint: Endpoint {
+                socket: "/nowhere/browser.sock".into(),
+                state_dir: None,
+                token: None,
+                host_token: None,
+            },
+            session: "w1".into(),
+            created_ms: None,
+            tasks: runtime.handle().clone(),
+            svg: cx.update(|cx| cx.svg_renderer()),
+        };
+        let mut watched = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| WatchWindow::new(link, Tab("t1".into()), window, cx));
+            watched = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        // Dropping it here would end tasks of the window still open.
+        std::mem::forget(runtime);
+        window.simulate_resize(size(px(420.), px(260.)));
+        (watched.unwrap(), window)
+    }
+
+    fn asked(driving: bool) -> Control {
+        let mut control = Control::default();
+        control.driving = driving;
+        control.dialog = Some(clast_browser_sdk::WatchedDialog {
+            id: 1,
+            dialog: serde_json::from_value(serde_json::json!({
+                "kind": "prompt",
+                "message": {
+                    "text": "What should the message say?", "origin": "http://a.test", "nonce": "0",
+                },
+            }))
+            .unwrap(),
+        });
+        control
+    }
+
+    #[gpui::test]
+    fn the_smallest_window_says_who_has_control(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        for driving in [false, true] {
+            view.update_in(cx, |view, window, cx| {
+                view.records = true;
+                view.update_control(asked(driving), window);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let status = cx.debug_bounds("status").unwrap();
+            assert!(status.size.width >= theme::ui(18.), "{status:?}");
+            assert!(status.right() <= px(420.), "{status:?}");
+        }
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("status").is_none(), "in words");
+    }
+
+    #[test]
+    fn the_icon_names_who_has_control_whatever_the_tab_does() {
+        let text = |driving, status| status_mark(driving, status).1;
+        assert_eq!(text(true, "Human control"), "Human control");
+        assert_eq!(text(false, "Agent control"), "Agent control");
+        let opening = text(true, "Opening the page…");
+        assert_eq!(opening, "Human control. Opening the page…");
+    }
+
+    #[gpui::test]
+    fn an_open_tooltip_never_names_who_had_control_before(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        let control = |cx: &mut VisualTestContext, driving| {
+            view.update_in(cx, |view, window, cx| {
+                view.update_control(asked(driving), window);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        control(cx, false);
+        let icon = cx.debug_bounds("status").unwrap().center();
+        cx.simulate_mouse_move(icon, None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("hint").is_some());
+        control(cx, true);
+        assert!(cx.debug_bounds("hint").is_none());
+    }
+
+    #[gpui::test]
+    fn a_press_closes_only_the_notice_it_began_on(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        let fail = |cx: &mut VisualTestContext, text: &str, transition| {
+            view.update(cx, |view, cx| {
+                view.control.error = Some(text.into());
+                view.control.transition = transition;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        // Another error, and the same one for something asked since.
+        for (text, transition) in [("The second.", 0), ("The first.", 1)] {
+            fail(cx, "The first.", 0);
+            let at = cx.debug_bounds("close-notice").unwrap().center();
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            fail(cx, text, transition);
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            view.update(cx, |view, _| assert!(!view.error_closed, "{text}"));
+            cx.simulate_click(at, Modifiers::none());
+            view.update(cx, |view, _| {
+                assert!(std::mem::take(&mut view.error_closed), "{text}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn closing_a_notice_makes_room_for_a_dialog(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.update_control(asked(true), window);
+            view.strip_notice = Some("Hand back control before watching another tab.");
+            view.hand_back_offer = Some(StripTab::new("t2", "Another tab", ""));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let room = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.page_bounds.get().size.height)
+        };
+        assert!(room(cx) < theme::ui(28.), "no button fits: {:?}", room(cx));
+        let close = cx.debug_bounds("close-notice").unwrap();
+        cx.simulate_click(close.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("close-notice").is_none());
+        assert!(room(cx) > theme::ui(60.), "{:?}", room(cx));
+    }
+
+    #[gpui::test]
+    fn an_ended_watch_can_give_a_clip_the_room_of_its_notices(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        view.update(cx, |view, cx| {
+            view.end("The tab was closed.".into(), cx);
+            view.strip_notice = Some(UNSAVED_CLIP);
+            let shown = |view: &WatchWindow| view.notice().map(|(notice, _)| notice);
+            assert_eq!(shown(view), Some(Notice::Strip));
+            view.close_notice(Notice::Strip, cx);
+            assert_eq!(shown(view), Some(Notice::Ended));
+            view.close_notice(Notice::Ended, cx);
+            assert_eq!(shown(view), None);
+            view.end("The browser service stopped.".into(), cx);
+            assert_eq!(shown(view), Some(Notice::Ended), "another watch ended");
+        });
+    }
+
+    #[gpui::test]
+    fn a_press_on_an_old_offer_leaves_the_new_one(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        let offer = |cx: &mut VisualTestContext, id: &str| {
+            view.update_in(cx, |view, window, cx| {
+                view.update_control(asked(true), window);
+                view.strip_notice = Some("Hand back control before watching another tab.");
+                view.hand_back_offer = Some(StripTab::new(id, "Another tab", ""));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        offer(cx, "t2");
+        let at = cx.debug_bounds("close-notice").unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        offer(cx, "t3");
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        view.update(cx, |view, _| assert!(view.hand_back_offer.is_some()));
+    }
+
+    #[gpui::test]
+    fn a_closed_error_comes_back_only_for_something_new(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        let mut control = asked(true);
+        control.error = Some("The page did not take the answer.".into());
+        let shown = |cx: &mut VisualTestContext, control: &Control| {
+            view.update_in(cx, |view, window, _| {
+                view.update_control(control.clone(), window);
+                view.notice().map(|(notice, _)| notice)
+            })
+        };
+        assert_eq!(shown(cx, &control), Some(Notice::Control));
+        view.update(cx, |view, cx| {
+            view.recording_error = Some("Nothing was recorded.".into());
+            view.close_notice(Notice::Control, cx);
+            let next = view.notice().map(|(notice, _)| notice);
+            assert_eq!(next, Some(Notice::Recording), "one closes at a time");
+            view.close_notice(Notice::Recording, cx);
+        });
+        control.loading = true;
+        assert_eq!(shown(cx, &control), None, "the same error as before");
+        control.transition += 1;
+        assert_eq!(shown(cx, &control), Some(Notice::Control), "asked again");
+        view.update(cx, |view, cx| view.close_notice(Notice::Control, cx));
+        control.error = Some("The browser service is gone.".into());
+        assert_eq!(shown(cx, &control), Some(Notice::Control), "another error");
+    }
 
     #[test]
     fn a_press_on_the_frames_resize_band_is_not_the_pages() {

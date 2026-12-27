@@ -45,7 +45,8 @@ this repository existed; its full history is in `git log`.
   agent gets a notice. macOS saves mark downloads for the first-open check
   on volumes that support quarantine.
 - The Mac app asks about the downloads and file pickers of your own Chromium
-  tabs. It does not answer those of an agent's session yet.
+  tabs and the window's own WebKit tabs. It does not answer those of an
+  agent's session yet.
 
 ### Agents (MCP, CLI, SDK)
 

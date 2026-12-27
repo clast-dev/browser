@@ -30,7 +30,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "clast-browser-os",
         ],
     ),
-    ("clast-browser-engine-webkit", &["clast-browser-engine"]),
+    (
+        "clast-browser-engine-webkit",
+        &["clast-browser-engine", "clast-browser-os"],
+    ),
     (
         "clast-browser-engine-firefox",
         &["clast-browser-engine", "clast-browser-os"],

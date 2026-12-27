@@ -8,8 +8,8 @@ use std::time::Duration;
 use block2::RcBlock;
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, Dialog, EVENT_BUFFER, EngineError, Result, StartCheck, TabEvent, TabId, TabInfo,
-    Viewport,
+    Capability, Dialog, EVENT_BUFFER, EngineError, Result, StartCheck, TabEvent, TabEventKind,
+    TabId, TabInfo, Viewport,
 };
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
@@ -29,6 +29,7 @@ use crate::{
     StoreId, TabRecords, WebKitContext,
     console::ConsoleHandler,
     dialog::{self, DialogDelegate, Shown, Start},
+    files::{self, Apps, Asker},
     metadata::{Metadata, TabMetadata},
     navigation::{Navigation, NavigationDelegate},
     network::NetworkDelegate,
@@ -49,6 +50,7 @@ thread_local! {
 }
 
 struct NativeContext {
+    id: u64,
     store: Retained<WKWebsiteDataStore>,
     next_tab: Cell<u64>,
     tabs: RefCell<Vec<Rc<Tab>>>,
@@ -60,6 +62,16 @@ struct NativeContext {
     dialogs: Dialogs,
     /// Whether a window a page opens becomes a tab, shared with that handle.
     popups: Arc<AtomicBool>,
+    /// Who answers for its pages' downloads and file pickers.
+    apps: RefCell<Option<Apps>>,
+}
+
+impl Drop for NativeContext {
+    fn drop(&mut self) {
+        if let Some(apps) = self.apps.take() {
+            files::end_context(self.id, &apps);
+        }
+    }
 }
 
 /// Each tab's open dialog, readable off the AppKit thread.
@@ -123,6 +135,13 @@ define_class!(
             crate::pointer::note_press(self, event);
             // SAFETY: forward the press to WebKit.
             unsafe { msg_send![super(self), rightMouseDown: event] }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            crate::navigation::note_use(self, !crate::keys::is_ours(event));
+            // SAFETY: forward the key to WebKit.
+            unsafe { msg_send![super(self), keyDown: event] }
         }
 
         #[unsafe(method(mouseUp:))]
@@ -316,7 +335,7 @@ impl Tab {
             SignInHandler::install(&config, id.clone(), context.logins.downgrade());
             let console = ConsoleHandler::install(&config);
             let metadata = Metadata::new(id.clone(), opener, context.metadata.downgrade());
-            let delegate = NavigationDelegate::new(mtm, picker, metadata);
+            let delegate = NavigationDelegate::new(mtm, context_id, id.clone(), picker, metadata);
             let this = PageView::alloc(mtm).set_ivars(Cell::new(None));
             let view: Retained<PageView> =
                 msg_send![super(this), initWithFrame: frame, configuration: &*config];
@@ -374,6 +393,7 @@ impl Drop for Tab {
         self.delegate.close(&self.id.0);
         // The page waits on its dialog's answer; it must have one.
         self.dialogs.close();
+        self.delegate.end_picker();
         // SAFETY: only the main-thread registry and its callbacks own tabs.
         unsafe {
             self.view.setNavigationDelegate(None);
@@ -415,7 +435,7 @@ impl NativeContext {
 
 // The queue carries Rust values only. AppKit objects are created, used and
 // dropped inside work running on the process's main thread.
-fn dispatch(work: impl FnOnce(MainThreadMarker) + Send + 'static) {
+pub(super) fn dispatch(work: impl FnOnce(MainThreadMarker) + Send + 'static) {
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("main dispatch queue runs on the AppKit thread");
         autoreleasepool(|_| work(mtm));
@@ -658,6 +678,7 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
         let dialogs = Dialogs::default();
         let popups = Arc::new(AtomicBool::new(true));
         let context = NativeContext {
+            id,
             store,
             next_tab: Cell::new(0),
             tabs: RefCell::default(),
@@ -667,6 +688,7 @@ pub(super) async fn create_context(store: Option<StoreId>) -> Result<WebKitConte
             logins: logins.clone(),
             dialogs: dialogs.clone(),
             popups: popups.clone(),
+            apps: RefCell::default(),
         };
         CONTEXTS.with(|contexts| contexts.borrow_mut().insert(id, Rc::new(context)));
         // A dropped reply owns this handle and so also cleans up the native context.
@@ -844,6 +866,60 @@ pub(crate) fn open_popup(
     Some(view)
 }
 
+pub(super) fn set_apps(id: u64, apps: Apps) {
+    dispatch(move |mtm| {
+        if let Ok(context) = context(id, mtm) {
+            context.apps.replace(Some(apps));
+        }
+    });
+}
+
+pub(super) fn has_apps(id: u64, mtm: MainThreadMarker) -> bool {
+    let context = context(id, mtm);
+    context.is_ok_and(|context| context.apps.borrow().as_ref().is_some_and(Apps::answer))
+}
+
+/// What tab `tab` of context `id` asks its app with. `None` without an app,
+/// and for a tab that is not open yet or not any more.
+pub(super) fn asker(id: u64, mtm: MainThreadMarker, tab: &TabId) -> Option<Asker> {
+    let context = context(id, mtm).ok()?;
+    let apps = context.apps.borrow().clone()?;
+    let native = context.tab(tab, false).ok()?;
+    Some(Asker {
+        apps,
+        tab: tab.clone(),
+        url: native.delegate.committed_url(),
+        passwords: native.passwords.held().values(),
+    })
+}
+
+/// The person used the page of tab `tab` of context `id`.
+pub(super) fn person_acts(id: u64, mtm: MainThreadMarker, tab: &TabId) {
+    let apps = context(id, mtm).ok().and_then(|c| c.apps.borrow().clone());
+    if let Some(apps) = apps {
+        apps.person_acts(tab);
+    }
+}
+
+/// Closes tab `tab` of context `id`, which a page opened only to download,
+/// and names the tab that opened it. The tab goes after WebKit's callback.
+pub(super) fn close_for_download(id: u64, mtm: MainThreadMarker, tab: &TabId) -> Option<TabId> {
+    let context = context(id, mtm).ok()?;
+    context.apps.borrow().as_ref()?;
+    let native = context.tab(tab, false).ok()?;
+    let opener = native.delegate.opener()?;
+    let tab = tab.clone();
+    dispatch(move |mtm| {
+        if let Ok(context) = self::context(id, mtm)
+            && context.remove_tab(&tab).is_ok()
+        {
+            let kind = TabEventKind::Closed;
+            let _ = context.events.send(TabEvent { tab, kind });
+        }
+    });
+    Some(opener)
+}
+
 pub(super) async fn list_tabs(id: u64) -> Result<Vec<(TabId, TabInfo)>> {
     with_context(id, "list tabs", |_, context, reply| {
         let tabs = context.tabs.borrow().clone();
@@ -900,6 +976,7 @@ pub(super) async fn close_idle_tab(
         let view = &native.view;
         // A page waiting on its dialog's answer is not idle.
         if native.dialogs.current().is_some()
+            || files::asks(id, &tab)
             || !view.respondsToSelector(sel!(requestMediaPlaybackStateWithCompletionHandler:))
         {
             let _ = reply.send(Ok(None));
@@ -934,6 +1011,7 @@ pub(super) async fn close_idle_tab(
                     // SAFETY: WebKit delivers this completion on the main thread.
                     if capturing
                         || native.dialogs.current().is_some()
+                        || files::asks(id, &tab)
                         || !crate::backstage::off_screen(view)
                         || unsafe { view.isLoading() }
                         || revision != metadata.info.revision

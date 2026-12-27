@@ -13,7 +13,7 @@ doctest = false
 [dependencies]
 clast-browser-engine.workspace = true
 clast-browser-movie.workspace = true
-clast-browser-os.workspace = true
+clast-browser-os = { workspace = true, features = ["downloads"] }
 base64.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true

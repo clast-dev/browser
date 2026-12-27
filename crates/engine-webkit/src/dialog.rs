@@ -7,7 +7,7 @@
 //! API, and without a delegate for it WebKit leaves the page without asking.
 //!
 //! The same delegate makes a tab of a window the page opens (a `_blank`
-//! link or `window.open`).
+//! link or `window.open`), and passes on what a file input asks for.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -22,8 +22,10 @@ use clast_browser_engine::{
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_foundation::{NSString, NSUUID};
-use objc2_web_kit::{WKFrameInfo, WKUIDelegate, WKWebView, WKWebViewConfiguration};
+use objc2_foundation::{NSArray, NSString, NSURL, NSUUID};
+use objc2_web_kit::{
+    WKFrameInfo, WKOpenPanelParameters, WKUIDelegate, WKWebView, WKWebViewConfiguration,
+};
 use tokio::sync::{broadcast, watch};
 
 /// Longest page text kept, as the Chromium engine keeps it.
@@ -168,6 +170,22 @@ define_class!(
             let default = default.map(NSString::to_string).filter(|d| !d.is_empty());
             let pending = Pending::Prompt(done.copy(), default.clone());
             self.open(DialogKind::Prompt, message, default, frame, pending);
+        }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn open_panel(
+            &self,
+            view: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            frame: &WKFrameInfo,
+            done: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            let state = self.ivars();
+            // SAFETY: WebKit hands over live parameters on the main thread.
+            let wanted = unsafe {
+                (parameters.allowsMultipleSelection(), parameters.allowsDirectories())
+            };
+            crate::files::pick(view, state.context, &state.tab, frame, wanted, done.copy());
         }
 
         /// A window the page opens becomes a tab of the same context, named
