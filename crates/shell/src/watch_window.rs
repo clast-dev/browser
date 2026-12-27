@@ -617,6 +617,10 @@ struct WatchWindow {
     /// The tab to watch once the hand back on its way succeeded.
     after_hand_back: Option<String>,
     strip_scroll: ScrollHandle,
+    /// The next drawing scrolls the strip to the watched tab.
+    reveal_watched: bool,
+    /// The window's width when it was last drawn.
+    drawn_width: Pixels,
     recording: Entity<RecordingView>,
     /// Why there is no recording.
     recording_error: Option<String>,
@@ -696,6 +700,8 @@ impl WatchWindow {
             hand_back_offer: None,
             after_hand_back: None,
             strip_scroll: ScrollHandle::new(),
+            reveal_watched: false,
+            drawn_width: px(0.),
             recording,
             recording_error: None,
             pick_at: None,
@@ -824,7 +830,7 @@ impl WatchWindow {
                 let tabs = updates.borrow_and_update().clone();
                 if this
                     .update_in(window, |view, _, cx| {
-                        view.tabs = tabs;
+                        view.show_tabs(tabs);
                         let gone = view
                             .hand_back_offer
                             .as_ref()
@@ -842,6 +848,20 @@ impl WatchWindow {
                 }
             }
         }));
+    }
+
+    fn show_tabs(&mut self, tabs: Option<Vec<StripTab>>) {
+        let first = self.tabs.is_none();
+        self.tabs = tabs;
+        // Later the strip stays where the person scrolled it.
+        self.reveal_watched |= first;
+    }
+
+    fn scroll_to_watched_tab(&self) {
+        let mut tabs = self.tabs.iter().flatten();
+        if let Some(place) = tabs.position(|tab| tab.id == self.tab.0) {
+            self.strip_scroll.scroll_to_item(place);
+        }
     }
 
     /// The watch is over: the last frame stays, dimmed.
@@ -1062,14 +1082,7 @@ impl WatchWindow {
         self.copies_pending = 0;
         self.clear_strip_notice();
         self.after_hand_back = None;
-        let place = self
-            .tabs
-            .iter()
-            .flatten()
-            .position(|other| other.id == tab.id);
-        if let Some(place) = place {
-            self.strip_scroll.scroll_to_item(place);
-        }
+        self.reveal_watched = true;
         let connection = self.link.open(&self.tab);
         self.attach(connection, window, cx);
         self.focus.focus(window, cx);
@@ -1417,6 +1430,9 @@ impl WatchWindow {
                 let target = tab.clone();
                 div()
                     .id(SharedString::from(tab.element_id()))
+                    .when(watched, |button| {
+                        button.debug_selector(|| "watched-tab".to_owned())
+                    })
                     .flex_none()
                     .px_2()
                     .py_0p5()
@@ -1807,6 +1823,17 @@ impl EntityInputHandler for WatchWindow {
 impl Render for WatchWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(theme::ui(REM));
+        let width = window.viewport_size().width;
+        if std::mem::replace(&mut self.drawn_width, width) != width {
+            // GPUI scrolls by the last layout, so ask again after this one.
+            cx.defer_in(window, |view, _, cx| {
+                view.reveal_watched = true;
+                cx.notify();
+            });
+        }
+        if std::mem::take(&mut self.reveal_watched) {
+            self.scroll_to_watched_tab();
+        }
         let driving = self.control.driving;
         let label = if driving { "Hand back" } else { "Take control" };
         let ended = self.ended.is_some();
@@ -2465,6 +2492,13 @@ mod tests {
         (watched.unwrap(), window)
     }
 
+    fn empty_page(cx: &mut TestAppContext) -> Arc<RenderImage> {
+        let page = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"/>"#;
+        let image = Image::from_bytes(ImageFormat::Svg, page.to_vec());
+        let image = image.to_image_data(cx.update(|cx| cx.svg_renderer()));
+        image.unwrap()
+    }
+
     fn asked(driving: bool) -> Control {
         let mut control = Control::default();
         control.driving = driving;
@@ -2641,6 +2675,70 @@ mod tests {
         assert_eq!(shown(cx, &control), Some(Notice::Control), "another error");
     }
 
+    #[gpui::test]
+    fn the_strip_opens_and_resizes_with_the_watched_tab_in_sight(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        let tabs = |ids: &[&str]| {
+            let tab = |id: &&str| StripTab::new(id, "A page with a title", "");
+            Some(ids.iter().map(tab).collect::<Vec<_>>())
+        };
+        let in_sight = |cx: &mut VisualTestContext, width: f32| {
+            cx.run_until_parked();
+            let label = cx.debug_bounds("watched-tab").unwrap();
+            label.left() >= px(0.) && label.right() <= px(width)
+        };
+        let start = point(px(0.), px(0.));
+        // Tabs can close before the window draws the first list.
+        view.update(cx, |view, cx| {
+            view.show_tabs(tabs(&["t2", "t3", "t4", "t5", "t1"]));
+            view.show_tabs(tabs(&["t3", "t4", "t5", "t1"]));
+            cx.notify();
+        });
+        assert!(in_sight(cx, 420.));
+        // A window can open wide and get its real size after the list.
+        for width in [1200., 420.] {
+            cx.simulate_resize(size(px(width), px(260.)));
+            assert!(in_sight(cx, width), "{width}");
+        }
+        // A later list leaves the strip where the person scrolled it.
+        view.update(cx, |view, cx| {
+            view.strip_scroll.set_offset(start);
+            view.show_tabs(tabs(&["t3", "t4", "t5", "t1", "t6"]));
+            cx.notify();
+        });
+        assert!(!in_sight(cx, 420.));
+    }
+
+    #[gpui::test]
+    fn a_right_click_shows_its_closed_notice_again_at_once(cx: &mut TestAppContext) {
+        let image = empty_page(cx);
+        let (view, cx) = watching(cx);
+        view.update_in(cx, |view, window, cx| {
+            let mut control = Control::default();
+            control.driving = true;
+            control.right_click_notice = true;
+            view.update_control(control, window);
+            view.frame = Some(Frame {
+                image,
+                css: [1280., 720.],
+                revision: 1,
+                url: String::new(),
+            });
+            view.focus.focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let close = cx.debug_bounds("close-notice").unwrap().center();
+        cx.simulate_click(close, Modifiers::none());
+        assert!(cx.debug_bounds("close-notice").is_none());
+        let page = point(px(210.), px(230.));
+        // The first click in the page takes the focus back from the button.
+        cx.simulate_click(page, Modifiers::none());
+        assert!(cx.debug_bounds("close-notice").is_none());
+        cx.simulate_mouse_down(page, MouseButton::Right, Modifiers::none());
+        assert!(cx.debug_bounds("close-notice").is_some());
+    }
+
     #[test]
     fn a_press_on_the_frames_resize_band_is_not_the_pages() {
         let window = size(px(420.), px(260.));
@@ -2711,10 +2809,7 @@ mod tests {
 
     #[gpui::test]
     fn the_page_is_drawn_where_the_pointer_looks_for_it(cx: &mut gpui::TestAppContext) {
-        let page = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"/>"#;
-        let image = Image::from_bytes(ImageFormat::Svg, page.to_vec());
-        let image = image.to_image_data(cx.update(|cx| cx.svg_renderer()));
-        let image = image.unwrap();
+        let image = empty_page(cx);
         // Wider and narrower than the page's own shape.
         for toolbar in [px(162.), px(20.)] {
             let image = image.clone();
