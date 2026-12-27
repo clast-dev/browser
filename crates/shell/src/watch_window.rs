@@ -617,6 +617,8 @@ struct WatchWindow {
     /// The tab to watch once the hand back on its way succeeded.
     after_hand_back: Option<String>,
     strip_scroll: ScrollHandle,
+    /// The next drawing scrolls the strip to the watched tab.
+    reveal_watched: bool,
     /// The window's width when it was last drawn.
     drawn_width: Pixels,
     recording: Entity<RecordingView>,
@@ -698,6 +700,7 @@ impl WatchWindow {
             hand_back_offer: None,
             after_hand_back: None,
             strip_scroll: ScrollHandle::new(),
+            reveal_watched: false,
             drawn_width: px(0.),
             recording,
             recording_error: None,
@@ -851,9 +854,7 @@ impl WatchWindow {
         let first = self.tabs.is_none();
         self.tabs = tabs;
         // Later the strip stays where the person scrolled it.
-        if first {
-            self.scroll_to_watched_tab();
-        }
+        self.reveal_watched |= first;
     }
 
     fn scroll_to_watched_tab(&self) {
@@ -1081,7 +1082,7 @@ impl WatchWindow {
         self.copies_pending = 0;
         self.clear_strip_notice();
         self.after_hand_back = None;
-        self.scroll_to_watched_tab();
+        self.reveal_watched = true;
         let connection = self.link.open(&self.tab);
         self.attach(connection, window, cx);
         self.focus.focus(window, cx);
@@ -1826,9 +1827,12 @@ impl Render for WatchWindow {
         if std::mem::replace(&mut self.drawn_width, width) != width {
             // GPUI scrolls by the last layout, so ask again after this one.
             cx.defer_in(window, |view, _, cx| {
-                view.scroll_to_watched_tab();
+                view.reveal_watched = true;
                 cx.notify();
             });
+        }
+        if std::mem::take(&mut self.reveal_watched) {
+            self.scroll_to_watched_tab();
         }
         let driving = self.control.driving;
         let label = if driving { "Hand back" } else { "Take control" };
@@ -2674,37 +2678,35 @@ mod tests {
     #[gpui::test]
     fn the_strip_opens_and_resizes_with_the_watched_tab_in_sight(cx: &mut TestAppContext) {
         let (view, cx) = watching(cx);
-        let list = |cx: &mut VisualTestContext, ids: &[&str]| {
+        let tabs = |ids: &[&str]| {
             let tab = |id: &&str| StripTab::new(id, "A page with a title", "");
-            let tabs = ids.iter().map(tab).collect();
-            view.update(cx, |view, cx| {
-                view.show_tabs(Some(tabs));
-                cx.notify();
-            });
-            cx.run_until_parked();
-            cx.debug_bounds("watched-tab").unwrap()
+            Some(ids.iter().map(tab).collect::<Vec<_>>())
         };
-        let label = list(cx, &["t2", "t3", "t4", "t1"]);
-        assert!(
-            label.left() >= px(0.) && label.right() <= px(420.),
-            "{label:?}"
-        );
+        let in_sight = |cx: &mut VisualTestContext, width: f32| {
+            cx.run_until_parked();
+            let label = cx.debug_bounds("watched-tab").unwrap();
+            label.left() >= px(0.) && label.right() <= px(width)
+        };
+        let start = point(px(0.), px(0.));
+        // Tabs can close before the window draws the first list.
+        view.update(cx, |view, cx| {
+            view.show_tabs(tabs(&["t2", "t3", "t4", "t5", "t1"]));
+            view.show_tabs(tabs(&["t3", "t4", "t5", "t1"]));
+            cx.notify();
+        });
+        assert!(in_sight(cx, 420.));
         // A window can open wide and get its real size after the list.
         for width in [1200., 420.] {
             cx.simulate_resize(size(px(width), px(260.)));
-            cx.run_until_parked();
-            let label = cx.debug_bounds("watched-tab").unwrap();
-            assert!(
-                label.left() >= px(0.) && label.right() <= px(width),
-                "{label:?}"
-            );
+            assert!(in_sight(cx, width), "{width}");
         }
         // A later list leaves the strip where the person scrolled it.
-        view.update(cx, |view, _| {
-            view.strip_scroll.set_offset(point(px(0.), px(0.)))
+        view.update(cx, |view, cx| {
+            view.strip_scroll.set_offset(start);
+            view.show_tabs(tabs(&["t3", "t4", "t5", "t1", "t6"]));
+            cx.notify();
         });
-        let label = list(cx, &["t2", "t3", "t4", "t1", "t5"]);
-        assert!(label.left() >= px(420.), "{label:?}");
+        assert!(!in_sight(cx, 420.));
     }
 
     #[gpui::test]
