@@ -6,6 +6,7 @@
 //! test pool from Chromium.
 #![cfg(target_os = "linux")]
 
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -1875,6 +1876,34 @@ async fn a_killed_service_leaves_no_profile_after_the_next_start() {
     let service = Service::in_temp(temp.path(), &[]).await;
     service.firefox_workspace().await;
     assert!(!profile.exists(), "{profile:?} outlived its service");
+}
+
+/// The lock on a profile tells that it is in use, also to a process that does
+/// not see the owner, as in another PID namespace.
+#[tokio::test]
+async fn a_starting_firefox_leaves_a_profile_that_is_in_use() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = Service::in_temp(temp.path(), &[]).await;
+    let _first = service.firefox_workspace().await;
+    let running = profile_of(service.hosts()[0]);
+    let mut ended = Command::new("true").spawn().unwrap();
+    ended.wait().unwrap();
+    let unseen = temp
+        .path()
+        .join(format!("clast-firefox-{}-abc", ended.id()));
+    let left = temp.path().join("clast-firefox-profile-abc");
+    for profile in [&unseen, &left] {
+        std::fs::create_dir(profile).unwrap();
+    }
+    let lock = File::open(&unseen).unwrap();
+    lock.try_lock().unwrap();
+
+    let _second = service.firefox_workspace().await;
+
+    assert!(!left.exists(), "nobody uses {left:?}");
+    assert!(unseen.exists(), "{unseen:?} is in use");
+    let held = File::open(&running).unwrap().try_lock();
+    assert!(matches!(held, Err(TryLockError::WouldBlock)), "{held:?}");
 }
 
 #[tokio::test]

@@ -191,7 +191,9 @@ What differs from Chromium:
 - Everything Firefox writes is in its profile, one folder in the service's
   temporary folder. That includes Firefox's own temporary files, such as an
   add-on it downloads. The profile goes with the workspace and when the service
-  stops. After a `SIGKILL`, the next Firefox start removes it.
+  stops. After a `SIGKILL`, the next Firefox start removes it. A lock on the
+  folder tells which profiles are in use, so services in separate containers can
+  share a temporary folder.
 - A page that cannot load shows Firefox's own error page.
 
 ## Downloads and file pickers
