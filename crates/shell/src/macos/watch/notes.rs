@@ -756,6 +756,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_saved_edit_leaves_the_keys_to_the_window(cx: &mut TestAppContext) {
+        let (window, _ends) = shell(cx);
+        let slot = edit_personal(window, cx);
+        let focused = |cx: &mut TestAppContext| {
+            let focused = |shell: &mut Shell, window: &mut Window, _: &mut Context<Shell>| {
+                shell.focus.is_focused(window)
+            };
+            window.update(cx, focused).unwrap()
+        };
+        assert!(!focused(cx), "the editor has them");
+        window
+            .update(cx, |shell, _, cx| {
+                let view = shell.notes_view().unwrap().clone();
+                view.update(cx, |view, cx| view.edit_dispatched(true, cx));
+                let tab = shell.notes_tab().unwrap();
+                let saved = update(noted(&tab.0), None, Done::Edit);
+                shell.watched_notes_update(&slot, saved, cx);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(focused(cx));
+    }
+
+    #[gpui::test]
     fn an_edit_being_saved_is_lost_only_if_the_service_does_not_take_it(cx: &mut TestAppContext) {
         let unsure = unsaved()[0].replace("was not saved", "may not have been saved");
         for leaves in [true, false] {
