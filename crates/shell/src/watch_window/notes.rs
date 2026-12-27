@@ -206,12 +206,16 @@ impl WatchWindow {
     }
 
     /// The panel has no room beside the page, which it covers then. The page
-    /// comes back while the person picks an element on it.
+    /// comes back while the person picks an element on it, or for its dialog.
     fn notes_cover_page(&self, window: &Window) -> bool {
         self.notes.shown
             && !self.annotating()
-            && self.control.dialog.is_none()
+            && (self.control.dialog.is_none() || self.ended.is_some())
             && self.is_narrow(window)
+    }
+
+    fn panel_is_drawn(&self, window: &Window) -> bool {
+        self.notes.shown && (!self.is_narrow(window) || self.notes_cover_page(window))
     }
 
     /// The notes need the room of the tabs and the address.
@@ -232,12 +236,16 @@ impl WatchWindow {
         if field.is_some() {
             self.notes.shown = true;
             (self.notes.view).update(cx, |view, cx| view.reveal_edit(cx));
+        }
+        if field.is_some() && !self.panel_is_drawn(window) {
+            // The page has the panel's place until its dialog is answered or
+            // the pick ends, which can be now. The reply gets the keys then.
+            field = None;
             let editor = self.notes.editor.as_ref();
-            let note = self.notes.adding.is_some()
+            let writing = self.notes.adding.is_some()
                 || editor.is_some_and(|editor| editor.unfinished(cx).is_some());
-            if self.annotating() && self.is_narrow(window) && !note {
-                // The page has the panel's place until the pick ends. The
-                // reply gets the keys back with it.
+            let cancelling = self.picker() == Some(&PickerState::Cancelling);
+            if self.annotating() && self.control.dialog.is_none() && !writing && !cancelling {
                 self.cancel_pick(window, cx);
                 return Some(unsent);
             }
@@ -256,6 +264,29 @@ impl WatchWindow {
         match &mut self.notes.viewer {
             Some(viewer) => viewer.origin = field,
             None => field.focus(window, cx),
+        }
+    }
+
+    /// The person picks, and has no editor yet: the window has the keys.
+    fn pick_has_keys(&self) -> bool {
+        self.annotating() && self.notes.editor.is_none()
+    }
+
+    /// The pick is over: a reply they were writing gets the keys back.
+    fn focus_reply(&mut self, window: &mut Window, cx: &mut App) {
+        if self.panel_is_drawn(window)
+            && let Some(field) = self.notes.view.read(cx).edit_focus(cx)
+        {
+            self.focus_field(field, window, cx);
+        }
+    }
+
+    /// `field` is gone: an open capture gives its keys to the window instead.
+    fn field_gone(&mut self, field: &FocusHandle) {
+        if let Some(viewer) = &mut self.notes.viewer
+            && viewer.origin == *field
+        {
+            viewer.origin = self.focus.clone();
         }
     }
 
@@ -311,15 +342,14 @@ impl WatchWindow {
     /// The watch or its worker is over, and any pick with it. A worker that
     /// still runs answers what it has. The notes stay on show.
     pub(super) fn stop_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picking = self.annotating() && self.notes.editor.is_none();
+        let picking = self.pick_has_keys();
         self.close_editor(window, cx);
         let notes = &mut self.notes;
         notes.commands = None;
         notes.arming = false;
         notes.frame.notes.end_picks();
-        // The pick had the keys, and they go back to a reply.
-        if picking && let Some(field) = notes.view.read(cx).edit_focus(cx) {
-            self.focus_field(field, window, cx);
+        if picking {
+            self.focus_reply(window, cx);
         }
     }
 
@@ -456,6 +486,7 @@ impl WatchWindow {
             self.notes_ended(error, window, cx);
             return;
         }
+        let picking = self.pick_has_keys();
         if done == Done::Annotate {
             self.notes.arming = false;
         }
@@ -477,24 +508,29 @@ impl WatchWindow {
         let connected = before.active().is_some();
         self.notes.shown |= connected && drafts(&frame) > drafts(before);
         let view = self.notes.view.clone();
-        let (lost, reply) = view.update(cx, |view, cx| {
-            let words = view.unsent(cx);
+        let (lost, picked, gone) = view.update(cx, |view, cx| {
+            let (words, field) = (view.unsent(cx), view.edit_focus(cx));
             view.set_frame(&frame, cx);
             let kept = view.edit_focus(cx).is_some();
             if done == Done::Edit {
                 view.finish_edit(error.clone(), cx);
             }
-            (words.filter(|_| !kept), view.take_reply_focus(cx))
+            let gone = field.filter(|_| view.edit_focus(cx).is_none());
+            let picked = view.take_reply_focus(cx).is_some();
+            (words.filter(|_| !kept), picked, gone)
         });
         self.notes.lost.extend(lost);
-        self.notes.frame = frame;
-        if let Some(field) = reply {
-            self.focus_field(field, window, cx);
+        if let Some(field) = gone {
+            self.field_gone(&field);
         }
+        self.notes.frame = frame;
         if done != Done::Edit && refused {
             self.notes.error = error;
         }
         self.show_target(window, cx);
+        if picked || picking && !self.annotating() {
+            self.focus_reply(window, cx);
+        }
         self.clear_unsent_notice(cx);
         cx.notify();
     }
@@ -525,8 +561,7 @@ impl WatchWindow {
         };
         self.notes.lost.extend(editor.unfinished(cx));
         match &self.notes.viewer {
-            // It finds that the editor is gone when it closes.
-            Some(_) => {}
+            Some(_) => self.field_gone(&editor.input.focus_handle(cx)),
             None if self.notes.focus[0].contains_focused(window, cx) => {}
             None => self.focus.focus(window, cx),
         }
@@ -655,7 +690,7 @@ impl WatchWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let covers = self.notes_cover_page(window);
-        let panel = (self.notes.shown && (covers || !self.is_narrow(window))).then(|| {
+        let panel = self.panel_is_drawn(window).then(|| {
             let facts = NotesFacts {
                 shown: Some(self.tab.clone()),
                 can_act: self.ended.is_none(),
@@ -956,7 +991,11 @@ impl WatchWindow {
     pub(super) fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Viewer { view, origin, .. }) = self.notes.viewer.take() {
             view.update(cx, |view, cx| view.release(window, cx));
-            origin.focus(window, cx);
+            // It can have gone in the meantime, as a note's thumbnails do.
+            match self.focus.contains(&origin, window) {
+                true => origin.focus(window, cx),
+                false => self.focus.focus(window, cx),
+            }
             cx.notify();
         }
     }
@@ -1434,10 +1473,34 @@ mod tests {
         (view, sent, cx)
     }
 
+    fn reply(view: &Entity<WatchWindow>, cx: &VisualTestContext) -> String {
+        view.read_with(cx, |view, cx| {
+            let unsent = view.notes.view.read(cx).unsent(cx);
+            unsent.unwrap_or_default().into()
+        })
+    }
+
+    /// The page opens a dialog.
+    fn ask(view: &Entity<WatchWindow>, cx: &mut VisualTestContext) {
+        view.update_in(cx, |view, window, cx| {
+            view.update_control(asked(false), window);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
     fn a_reply_gets_the_keys_back_when_the_watch_ends_during_its_pick(cx: &mut TestAppContext) {
-        for disconnected in [true, false] {
-            let (view, _sent, cx) = picking_for_a_reply(960., 650., cx);
+        for (width, disconnected, dialog) in [
+            (960., true, false),
+            (960., false, false),
+            (420., true, false),
+            (420., false, true),
+        ] {
+            let (view, _sent, cx) = picking_for_a_reply(width, 400., cx);
+            if dialog {
+                ask(&view, cx);
+            }
             if disconnected {
                 update(&view, &Frame::default(), Some("Lost."), Done::Ended, cx);
             }
@@ -1445,9 +1508,10 @@ mod tests {
                 view.end("The tab was closed.".into(), window, cx);
             });
             cx.run_until_parked();
+            let case = format!("{width}, {disconnected}, {dialog}");
+            assert!(cx.debug_bounds("note-field").is_some(), "hidden: {case}");
             cx.simulate_input("er");
-            let unsent = view.read_with(cx, |view, cx| view.notes.view.read(cx).unsent(cx));
-            assert_eq!(unsent.as_deref(), Some("Darker"), "{disconnected}");
+            assert_eq!(reply(&view, cx), "Darker", "{case}");
         }
     }
 
@@ -1464,14 +1528,24 @@ mod tests {
         });
         let field = cx.debug_bounds("note-field").expect("the reply is hidden");
         assert_eq!(field.intersect(&list), field, "{field:?} in {list:?}");
+        cx.simulate_input("er");
+        assert_eq!(reply(&view, cx), "Darker");
 
         // Beside the panel the pick goes on.
         let (view, mut sent, cx) = picking_for_a_reply(960., 650., cx);
         assert!(!leaves(&view, cx));
         assert!(sent.act().is_none(), "the pick ended");
-        view.update_in(cx, |view, window, cx| {
-            assert!(view.notes.has_keys(window, cx), "the words lost the keys");
-        });
+        cx.simulate_input("er");
+        assert_eq!(reply(&view, cx), "Darker");
+    }
+
+    #[gpui::test]
+    fn leaving_under_a_dialog_of_the_page_keeps_the_pick_of_a_reply(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = picking_for_a_reply(420., 400., cx);
+        ask(&view, cx);
+        assert!(!leaves(&view, cx));
+        assert!(sent.act().is_none() && !sent.notes.is_closed());
+        view.update_in(cx, |view, window, _| assert!(view.focus.is_focused(window)));
     }
 
     #[gpui::test]
@@ -1626,8 +1700,17 @@ mod tests {
         cx.simulate_input("Hi");
         cx.simulate_keystrokes("backspace alt-left f5");
         assert!(sent.page.try_recv().is_err(), "the page got a key");
-        let unsent = view.read_with(cx, |view, cx| view.notes.view.read(cx).unsent(cx));
-        assert_eq!(unsent.as_deref(), Some("H"));
+        assert_eq!(reply(&view, cx), "H");
+        // The field goes, and the words stay.
+        let mut elsewhere = answered(false);
+        elsewhere.tabs = Frame::default().tabs;
+        update(&view, &elsewhere, None, Done::Other, cx);
+        while cx.debug_bounds("note-field").is_some() {
+            click(cx, "notes-other-tabs");
+        }
+        cx.simulate_keystrokes("backspace ctrl-v");
+        assert!(sent.page.try_recv().is_err(), "the page got a key");
+        assert_eq!(reply(&view, cx), "H");
     }
 
     #[gpui::test]
