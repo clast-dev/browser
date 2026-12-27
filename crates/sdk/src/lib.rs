@@ -2194,10 +2194,19 @@ pub fn describe_downloads(downloads: &[Download]) -> String {
     if downloads.is_empty() {
         return "no downloads".to_owned();
     }
+    // Any text of one line stays as it is, and another is quoted: a line that
+    // begins inside a file's name is no download.
+    let one_line = |text: &str| {
+        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        match text.contains(breaks) {
+            true => format!("{text:?}"),
+            false => text.to_owned(),
+        }
+    };
     let lines = downloads.iter().map(|download| {
-        let Download { id, tab, .. } = download;
+        let (id, tab) = (download.id, one_line(&download.tab));
         let state = match (download.state, &download.path) {
-            (DownloadState::Finished, Some(path)) => format!("saved at {path}"),
+            (DownloadState::Finished, Some(path)) => format!("saved at {}", one_line(path)),
             (DownloadState::Finished, None) => "saved; the app did not share where".to_owned(),
             (state, _) => match state {
                 DownloadState::Asked => "waits for an app's answer",
@@ -2206,7 +2215,7 @@ pub fn describe_downloads(downloads: &[Download]) -> String {
                 DownloadState::Refused => "refused",
                 DownloadState::Timeout => "refused, because no app answered in time",
                 DownloadState::Cancelled => "cancelled, because its page went",
-                DownloadState::Failed => "failed; no file was saved",
+                DownloadState::Failed => "broke off or could not be saved",
                 _ => "ended",
             }
             .to_owned(),
@@ -2845,6 +2854,29 @@ pub fn site_signin_error(e: Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_files_name_adds_no_line_to_the_downloads() {
+        let saved = |path: &str| {
+            let download = Download {
+                id: 1,
+                tab: "t1".into(),
+                state: DownloadState::Finished,
+                path: Some(path.into()),
+            };
+            describe_downloads(&[download])
+        };
+        for path in ["C:\\a \"b\".txt", "/tmp/ä.txt"] {
+            assert_eq!(
+                saved(path),
+                format!("download 1 of tab t1: saved at {path}")
+            );
+        }
+        assert_eq!(
+            saved("/a\ndownload 2"),
+            "download 1 of tab t1: saved at \"/a\\ndownload 2\""
+        );
+    }
 
     /// #610: what a service from before private workspaces answers becomes
     /// a restart hint; a current service's own refusals pass through.

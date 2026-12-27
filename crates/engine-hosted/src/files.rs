@@ -130,11 +130,14 @@ impl Files {
                 }
             }
             wire::HostEvent::AppRequestWithdrawn { request } => {
-                let withdraw = match lock(&self.open).get_mut(&request) {
-                    Some(Open::Asked { withdraw, .. }) => withdraw.take(),
+                let asked = match lock(&self.open).get_mut(&request) {
+                    Some(Open::Asked {
+                        asked, withdraw, ..
+                    }) => withdraw.take().map(|withdraw| (*asked, withdraw)),
                     _ => None,
                 };
-                if let Some(withdraw) = withdraw {
+                if let Some((asked, withdraw)) = asked {
+                    self.requests.page_went(asked);
                     withdraw();
                 }
             }

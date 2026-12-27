@@ -64,6 +64,8 @@ struct Pending {
     deadline: Instant,
     answer: oneshot::Sender<AppAnswer>,
     timer: tokio::task::AbortHandle,
+    /// Before the engine withdraws it.
+    page_went: bool,
 }
 
 impl Pending {
@@ -234,11 +236,12 @@ impl Broker {
         }
     }
 
-    pub(super) fn downloads(&self) -> Vec<Download> {
+    /// `to_agent` says whether the reader may see the paths that apps share.
+    pub(super) fn downloads(&self, to_agent: bool) -> Vec<Download> {
         let state = lock(&self.state);
         let downloads = state.downloads.iter().map(|listed| {
             let mut download = listed.download.clone();
-            if download.state != DownloadState::Finished {
+            if !to_agent || download.state != DownloadState::Finished {
                 download.path = None;
             }
             download
@@ -420,6 +423,7 @@ impl AppRequests for Sink {
             deadline,
             answer,
             timer,
+            page_went: false,
         };
         state.send(pending.event(request));
         if activity == FileActivity::Download {
@@ -439,9 +443,21 @@ impl AppRequests for Sink {
                 request,
                 reason: AppRequestEnd::Cancelled,
             });
-            state.becomes(request, DownloadState::Cancelled);
+            state.becomes(
+                request,
+                match pending.page_went {
+                    true => DownloadState::Cancelled,
+                    false => DownloadState::Failed,
+                },
+            );
             true
         }))
+    }
+
+    fn page_went(&self, request: u64) {
+        if let Some(pending) = lock(&self.events.apps.state).pending.get_mut(&request) {
+            pending.page_went = true;
+        }
     }
 
     fn cancel(&self, tab: Option<&TabId>) {
@@ -978,7 +994,7 @@ mod tests {
         let tab = TabId("t1".into());
         let ask = || sink.request(&tab, "null".into(), download(), &[]).unwrap();
         let last = || {
-            let last = events.apps.downloads().pop().unwrap();
+            let last = events.apps.downloads(true).pop().unwrap();
             (last.state, last.path)
         };
         let report = |outcome, request| {
@@ -1020,6 +1036,14 @@ mod tests {
         let expires = ask();
         expire(&events, expires.request());
         assert_eq!(last(), (DownloadState::Timeout, None));
+        // The first word on one that ends by itself is the last.
+        let mut broken = ask();
+        assert!(broken.withdraw());
+        assert_eq!(last(), (DownloadState::Failed, None));
+        let mut left = ask();
+        sink.page_went(left.request());
+        assert!(left.withdraw());
+        assert_eq!(last(), (DownloadState::Cancelled, None));
         let _open = ask();
         drop(app);
         assert_eq!(last(), (DownloadState::Refused, None));
@@ -1031,8 +1055,8 @@ mod tests {
         for _ in 0..EVENT_BUFFER {
             sink.request(&tab, "null".into(), download(), &[]);
         }
-        let ids: Vec<u64> = events.apps.downloads().iter().map(|d| d.id).collect();
-        let first = 8;
+        let ids: Vec<u64> = events.apps.downloads(true).iter().map(|d| d.id).collect();
+        let first = 10;
         let latest: Vec<u64> = (first..first + EVENT_BUFFER as u64).collect();
         assert_eq!(ids, latest);
     }

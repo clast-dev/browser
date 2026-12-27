@@ -1887,8 +1887,9 @@ goes with the workspace, and a shared-tab grant cannot read it. Use
 The local path stays with the app unless it shares it: `answer_app_request`
 takes `share_path: true` with a `save`, and the SDK calls that
 `AppHost::save_for_agents`. A `finished` download then has its `path`, on the
-service's machine. No other state shows one. An older service ignores
-`share_path`, saves the file and has no `list_downloads`.
+service's machine. No other state shows one, and neither does the list that a
+feature or app grant reads. An older service ignores `share_path`, saves the
+file and has no `list_downloads`.
 
 An agent never answers for the app, and none of its calls wait for the answer.
 Without an app a download is refused at once, also in a private test workspace

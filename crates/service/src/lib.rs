@@ -4193,7 +4193,11 @@ impl Service {
                 return (deleted.map(|()| Reply::Done), None);
             }
             Op::ListDownloads => {
-                let downloads = ws.events.apps.downloads();
+                let to_agent = !matches!(
+                    access,
+                    Access::Feature(_) | Access::App(_) | Access::Tab { .. }
+                );
+                let downloads = ws.events.apps.downloads(to_agent);
                 return (Ok(Reply::Downloads { downloads }), None);
             }
             Op::Receipt { action } => {
