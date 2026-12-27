@@ -1,13 +1,10 @@
 //! The settings in the Mac's window: the sidebar lists the shared view's
 //! sections in place of the tabs, and the page area shows the one on show.
-//! The sections only this window has are here: the agent cursor's
-//! `agent-cursor.json`, and what macOS keeps.
+//! What only macOS keeps is here.
 
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::PathBuf;
 
-use clast_browser_cursor::presets::Library;
-use clast_browser_cursor::{Knob, Settings as CursorSettings};
+use clast_browser_cursor::Settings as CursorSettings;
 use clast_browser_sdk::settings::Setting;
 use gpui::{
     AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
@@ -15,10 +12,9 @@ use gpui::{
 use gpui_component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{InputEvent, InputState},
-    slider::{Slider, SliderEvent, SliderState},
 };
 use gpui_kit_assets::IconName;
+use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 
 use super::login::{self, LoginItem};
 use super::sidebar_hint::{Place, hinted};
@@ -26,42 +22,22 @@ use super::{Command, Shell, sidebar, theme};
 use crate::INTERFACE_SIZES;
 use crate::agents::{Action, Agent, Report};
 use crate::login::AtLogin;
-use crate::settings::{self as model, CURSOR_GROUPS, Section};
+use crate::settings::{self as model, Section};
 use crate::settings_search::{Entry, Target};
 use crate::ui::settings::{
-    CONTROL_WIDTH, Offer, Own, POLL, Restart, SIZE, SettingsEvent, SettingsView, card, modified,
-    page_width, problem, set_interface_size, setting_row, show, text_field,
+    CONTROL_WIDTH, Offer, Own, POLL, Restart, SIZE, SettingsEvent, SettingsView, card, problem,
+    set_interface_size, setting_row,
 };
 
 mod import;
 mod passwords;
-mod preview;
 mod updates;
 pub(super) use import::ImportProgress;
-pub(super) use preview::reduced as reduce_motion;
 pub(super) use updates::app_updates;
-
-/// The least window height at which the cursor preview stays in view.
-const PINNED_PREVIEW: f32 = 600.;
 
 /// The shared view and the sections only this window has.
 pub(super) struct SettingsUi {
-    state_dir: PathBuf,
     pub(super) view: Entity<SettingsView>,
-    cursor: Result<CursorSettings, String>,
-    presets: Library,
-    /// Set when the presets file was unreadable and was kept aside.
-    preset_notice: Option<String>,
-    /// The cursor values before the last preset was used or the defaults
-    /// came back; kept while this view is open.
-    undo: Option<model::Undo>,
-    preset_name: Entity<InputState>,
-    preview: Entity<preview::Preview>,
-    advanced: bool,
-    sliders: Vec<(&'static Knob, Entity<SliderState>)>,
-    tint: Entity<InputState>,
-    /// The cursor files' modification times when last read.
-    read: [Option<SystemTime>; 2],
     /// Start at login, as the system last reported it.
     login: LoginItem,
     import: Option<import::ImportUi>,
@@ -78,49 +54,8 @@ impl SettingsUi {
     fn error(&self, id: &str, cx: &gpui::App) -> Option<String> {
         self.view.read(cx).error(id).cloned()
     }
-
-    fn stamps(&self) -> [Option<SystemTime>; 2] {
-        [
-            modified(&model::cursor_path(&self.state_dir)),
-            modified(&model::presets_path(&self.state_dir)),
-        ]
-    }
-
-    /// Reads the cursor's files again and shows their values in every
-    /// control without unsaved typing.
-    fn reload(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
-        self.read = self.stamps();
-        self.cursor = model::cursor_settings(&self.state_dir);
-        let (presets, notice) = model::cursor_presets(&self.state_dir);
-        self.presets = presets;
-        self.preset_notice = notice.or(self.preset_notice.take());
-        let cursor = self.cursor.clone().unwrap_or_default();
-        if !self.view.read(cx).is_typed(TINT) {
-            show(&self.tint, &cursor.colour.tint.to_string(), window, cx);
-        }
-        let mut changed = None;
-        for (knob, slider) in &self.sliders {
-            let value = cursor.get(knob);
-            if knob.group == "motion" && slider.read(cx).value().start() != value {
-                changed.get_or_insert(knob.name);
-            }
-            slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
-        }
-        // A reset, a preset or an edited file shows on the pages as a moved
-        // slider does. `set_value` emits no `Change`.
-        if let Some(name) = changed {
-            self.preview.update(cx, |preview, _| {
-                if preview.drawn(0).is_some() {
-                    preview.show(name, &cursor);
-                }
-            });
-        }
-    }
 }
 
-const TINT: &str = "colour.tint";
-/// The presets card's error key.
-const PRESETS: &str = "presets";
 /// The Start at login setting's id and error key.
 const LOGIN: &str = "start-at-login";
 
@@ -135,10 +70,15 @@ const OFFER: Offer = Offer {
     },
     size_hint: Some(model::SIZE_HINT),
     restarts: true,
+    reduce_motion,
 };
 
-fn knob_id(knob: &Knob) -> String {
-    format!("{}.{}", knob.group, knob.name)
+pub(super) fn reduce_motion() -> bool {
+    // SAFETY: Read the same AppKit preference as the live overlay on the UI thread.
+    unsafe {
+        let workspace: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![&*workspace, accessibilityDisplayShouldReduceMotion]
+    }
 }
 
 impl Shell {
@@ -263,102 +203,30 @@ impl Shell {
         let focus = self.focus.clone();
         let agents_env = self.agents_env.clone();
         let view = cx.new(|cx| {
-            let mut view = SettingsView::new(state_dir.clone(), OFFER, focus, window, cx);
+            let mut view = SettingsView::new(state_dir, OFFER, focus, window, cx);
             view.agents_env = agents_env;
             view
         });
-        let mut subscriptions = vec![
+        let subscriptions = vec![
             cx.observe(&view, |_, _, cx| cx.notify()),
             cx.subscribe_in(&view, window, |shell, _, event, window, cx| {
                 shell.settings_event(*event, window, cx);
             }),
         ];
-        let tint = cx.new(|cx| InputState::new(window, cx).placeholder("#8ccaff"));
-        subscriptions.push(
-            cx.subscribe_in(&tint, window, |shell, input, event, window, cx| {
-                let Some(ui) = &shell.settings else {
-                    return;
-                };
-                if ui.view.update(cx, |view, _| view.saves(TINT, event)) {
-                    let text = input.read(cx).value();
-                    shell.edit_settings(TINT, window, cx, |dir| model::set_tint(dir, &text));
-                } else if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
-        );
-        let preset_name = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
-        subscriptions.push(
-            cx.subscribe_in(&preset_name, window, |shell, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    shell.save_preset(window, cx);
-                }
-            }),
-        );
-        let sliders = CursorSettings::knobs()
-            .map(|knob| {
-                let step = ((knob.max - knob.min) / 200.).max(0.001);
-                let slider = cx.new(|_| {
-                    SliderState::new()
-                        .min(knob.min)
-                        .max(knob.max)
-                        .step(step)
-                        .default_value(knob.default)
-                });
-                subscriptions.push(cx.subscribe_in(
-                    &slider,
-                    window,
-                    move |shell, _, event: &SliderEvent, window, cx| match event {
-                        SliderEvent::Release(value) => {
-                            let value = value.start();
-                            shell.edit_settings(&knob_id(knob), window, cx, |dir| {
-                                model::set_knob(dir, knob, Some(value))
-                            });
-                        }
-                        // The value label follows the thumb.
-                        SliderEvent::Change(_) => {
-                            if let Some(ui) = &shell.settings {
-                                let saved = ui.cursor.clone().unwrap_or_default();
-                                let settings = preview::shown(ui, saved, cx);
-                                ui.preview
-                                    .update(cx, |preview, _| preview.show(knob.name, &settings));
-                            }
-                            cx.notify();
-                        }
-                    },
-                ));
-                (knob, slider)
-            })
-            .collect();
-        let poll = cx.spawn_in(window, async move |shell, cx| {
+        let poll = cx.spawn(async move |shell, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
-                let open = shell.update_in(cx, |shell, window, cx| {
+                let open = shell.update(cx, |shell, cx| {
                     let Some(ui) = &mut shell.settings else {
                         return false;
                     };
                     // System Settings can turn the login item off or on.
-                    let view = ui.view.read(cx);
-                    let shows_cursor = view.shows(Section::AgentCursor, cx);
-                    if view.section() == Section::Service {
+                    if ui.view.read(cx).section() == Section::Service {
                         let login = login::status();
                         if login != ui.login {
                             ui.login = login;
                             cx.notify();
                         }
-                    }
-                    if shows_cursor
-                        && ui.preview.update(cx, |preview, _| {
-                            preview.refresh_motion() || (window.is_visible() && preview.stalled())
-                        })
-                    {
-                        cx.notify();
-                    }
-                    if ui.stamps() != ui.read {
-                        // Unsaved typing, and any refusal of it, stay: the
-                        // reload shows the file only in untouched fields.
-                        ui.reload(window, cx);
-                        cx.notify();
                     }
                     true
                 });
@@ -367,29 +235,14 @@ impl Shell {
                 }
             }
         });
-        let preview = cx.new(|cx| preview::Preview::new(window, cx));
-        subscriptions.push(cx.observe(&preview, |_, _, cx| cx.notify()));
-        let mut ui = SettingsUi {
+        SettingsUi {
             view,
-            preview,
-            advanced: false,
-            state_dir,
-            cursor: Ok(CursorSettings::default()),
-            presets: Library::default(),
-            preset_notice: None,
-            undo: None,
-            preset_name,
-            sliders,
-            tint,
-            read: [None; 2],
             login: login::status(),
             import: None,
             passwords: None,
             _subscriptions: subscriptions,
             _poll: poll,
-        };
-        ui.reload(window, cx);
-        ui
+        }
     }
 
     fn settings_event(
@@ -399,15 +252,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match event {
-            SettingsEvent::Opened(section, target) => {
+            SettingsEvent::Opened(section) => {
                 let Some(ui) = &mut self.settings else {
                     return;
                 };
-                if let Some(Target::Knob(_, name)) = target
-                    && !matches!(name, "size_px" | "glide_speed")
-                {
-                    ui.advanced = true;
-                }
                 if section != Section::Passwords {
                     // Shown passwords stay only while their section is open.
                     ui.passwords = None;
@@ -426,30 +274,6 @@ impl Shell {
         }
     }
 
-    /// Runs one write and shows its result: the files' new values, or the
-    /// refusal next to the control. Returns whether it was written.
-    fn edit_settings(
-        &mut self,
-        id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        write: impl FnOnce(&Path) -> Result<(), String>,
-    ) -> bool {
-        let Some(ui) = &mut self.settings else {
-            return false;
-        };
-        let view = ui.view.clone();
-        let saved = view.update(cx, |view, cx| view.edit(id, window, cx, write));
-        if saved {
-            if id == PRESETS {
-                ui.preset_notice = None;
-            }
-            ui.reload(window, cx);
-        }
-        cx.notify();
-        saved
-    }
-
     /// Shows the Agent cursor section and moves the open view's slider for
     /// `group.name` by `delta`, as an arrow key on the focused slider does.
     /// Returns whether the view has that slider. For the native shell
@@ -463,16 +287,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         self.select_settings_section(Section::AgentCursor, cx);
-        let Some(slider) = self.settings.as_ref().and_then(|ui| {
-            ui.sliders
-                .iter()
-                .find(|(k, _)| format!("{}.{}", k.group, k.name) == knob)
-                .map(|(_, slider)| slider.clone())
-        }) else {
-            return false;
-        };
-        slider.update(cx, |slider, cx| slider.step_thumb(false, delta, window, cx));
-        true
+        self.settings.as_ref().is_some_and(|ui| {
+            ui.view.update(cx, |view, cx| {
+                view.step_cursor_slider(knob, delta, window, cx)
+            })
+        })
     }
 
     /// What sample page `index` of the cursor preview last drew: the
@@ -483,7 +302,8 @@ impl Shell {
         index: usize,
         cx: &gpui::App,
     ) -> Option<(CursorSettings, Option<[f32; 2]>, Option<f64>)> {
-        self.settings.as_ref()?.preview.read(cx).drawn(index)
+        let view = self.settings.as_ref()?.view.read(cx);
+        view.cursor_preview_frame(index, cx)
     }
 
     pub(super) fn set_interface_size(&mut self, percent: u32, cx: &mut Context<Self>) {
@@ -661,17 +481,17 @@ impl Shell {
         let own = if ui.view.read(cx).searching(cx) {
             Own::default()
         } else {
-            self.own_settings(ui, height, cx)
+            self.own_settings(ui, cx)
         };
         let ready = self.can_act();
         ui.view.update(cx, |view, cx| {
             view.ready = ready;
-            view.page(own, cx)
+            view.page(own, height, cx)
         })
     }
 
     /// What only this window has in the section on show.
-    fn own_settings(&self, ui: &SettingsUi, height: gpui::Pixels, cx: &mut Context<Self>) -> Own {
+    fn own_settings(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> Own {
         let above = |above: AnyElement| Own {
             above: Some(above),
             ..Own::default()
@@ -684,76 +504,8 @@ impl Shell {
                 row: Some(self.login_row(ui, cx)),
                 ..Own::default()
             },
-            Section::AgentCursor => self.cursor_section(ui, height, cx),
             _ => Own::default(),
         }
-    }
-
-    fn cursor_section(&self, ui: &SettingsUi, height: gpui::Pixels, cx: &mut Context<Self>) -> Own {
-        let controls = self.cursor_controls(ui, cx);
-        let Ok(cursor) = ui.cursor else {
-            return Own {
-                above: Some(controls),
-                ..Own::default()
-            };
-        };
-        // The cursor preview stays in view above its settings when that
-        // leaves them enough room.
-        if height >= theme::ui(PINNED_PREVIEW) {
-            let pinned = div()
-                .flex_shrink_0()
-                .max_w(page_width())
-                .flex()
-                .flex_col()
-                .gap(theme::ui(10.))
-                .px(theme::ui(28.))
-                .pt(theme::ui(16.))
-                .pb(theme::ui(4.))
-                .child(Self::cursor_heading(ui, cx))
-                .child(preview::panel(ui, cursor, cx));
-            return Own {
-                above: Some(controls),
-                pinned: Some(pinned.into_any_element()),
-                ..Own::default()
-            };
-        }
-        let preview = div()
-            .flex()
-            .flex_col()
-            .gap(theme::ui(10.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(preview::play_button(ui, cx))
-                    .child(preview::hint(ui, cx)),
-            )
-            .child(preview::panel(ui, cursor, cx));
-        let section = div().flex().flex_col().gap_4();
-        Own {
-            above: Some(section.child(preview).child(controls).into_any_element()),
-            ..Own::default()
-        }
-    }
-
-    /// The section's title with the preview's button, in one row.
-    fn cursor_heading(ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
-        let heading = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .h(theme::ui(28.))
-            .child(
-                div()
-                    .flex_1()
-                    .text_lg()
-                    .text_color(theme::FG)
-                    .child(Section::AgentCursor.label()),
-            )
-            .child(preview::hint(ui, cx))
-            .child(preview::play_button(ui, cx));
-        ui.mark_row(Target::Section, heading.into_any_element(), cx)
     }
 
     fn login_row(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
@@ -790,428 +542,12 @@ impl Shell {
             cx,
         )
     }
-
-    fn cursor_controls(&self, ui: &SettingsUi, cx: &mut Context<Self>) -> AnyElement {
-        let cursor = match &ui.cursor {
-            Ok(cursor) => cursor,
-            Err(error) => return problem(error.clone()),
-        };
-        let mut primary = |name| {
-            let (knob, slider) = ui.sliders.iter().find(|(k, _)| k.name == name).unwrap();
-            self.knob_row(ui, cursor, knob, slider, cx)
-        };
-        let size = primary("size_px");
-        let motion = primary("glide_speed");
-        let tint = ui.mark_row(
-            Target::Tint,
-            setting_row(
-                model::TINT_LABEL,
-                Some(model::TINT_HINT.into()),
-                None,
-                ui.error(TINT, cx),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .w(theme::ui(CONTROL_WIDTH))
-                    .child(text_field(&ui.tint))
-                    .child(
-                        Button::new("reset-tint")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RotateCcw)
-                            .tooltip("Reset tint")
-                            .accessibility_label("Reset tint")
-                            .on_click(cx.listener(|shell, _, window, cx| {
-                                shell.edit_settings(TINT, window, cx, |dir| {
-                                    model::set_tint(dir, "")
-                                });
-                            })),
-                    )
-                    .into_any_element(),
-            ),
-            cx,
-        );
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(self.preset_card(ui, cursor, cx))
-            .child(card().child(size).child(tint).child(motion))
-            .child(
-                Button::new("advanced-cursor")
-                    .ghost()
-                    .small()
-                    .icon(if ui.advanced {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .label("Advanced")
-                    .on_click(cx.listener(|shell, _, _, cx| {
-                        if let Some(ui) = &mut shell.settings {
-                            ui.advanced = !ui.advanced;
-                            cx.notify();
-                        }
-                    })),
-            )
-            .children(
-                CURSOR_GROUPS
-                    .into_iter()
-                    .filter(|_| ui.advanced)
-                    .map(|(group, heading)| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(theme::ui(theme::TEXT_XS))
-                                    .text_color(theme::FG_3)
-                                    .child(heading.to_uppercase()),
-                            )
-                            .child(
-                                card().children(
-                                    ui.sliders
-                                        .iter()
-                                        .filter(|(knob, _)| {
-                                            knob.group == group
-                                                && !matches!(knob.name, "size_px" | "glide_speed")
-                                        })
-                                        .map(|(knob, slider)| {
-                                            self.knob_row(ui, cursor, knob, slider, cx)
-                                        }),
-                                ),
-                            )
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::FG_3)
-                    .child(format!(
-                        "Saved in {}.",
-                        model::cursor_path(&ui.state_dir).display()
-                    )),
-            )
-            .into_any_element()
-    }
-
-    /// Runs a presets-file change, and shows the notice when it set a
-    /// corrupt file aside.
-    fn edit_presets(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        write: impl FnOnce(&Path) -> Result<Option<String>, String>,
-    ) -> bool {
-        let mut notice = None;
-        let saved = self.edit_settings(PRESETS, window, cx, |dir| write(dir).map(|n| notice = n));
-        if saved && let Some(ui) = &mut self.settings {
-            // Only the change that replaces the values keeps an undo point.
-            ui.undo = None;
-            if notice.is_some() {
-                ui.preset_notice = notice;
-            }
-            cx.notify();
-        }
-        saved
-    }
-
-    /// Like [`Self::edit_presets`] for a change that replaces the cursor's
-    /// values: on success the values from before can be put back.
-    fn replace_cursor(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        write: impl FnOnce(&Path) -> Result<Option<String>, String>,
-    ) {
-        let point = self
-            .settings
-            .as_ref()
-            .and_then(|ui| model::undo_point(&ui.state_dir, &ui.presets));
-        if self.edit_presets(window, cx, write)
-            && let Some(ui) = &mut self.settings
-        {
-            ui.undo = point;
-        }
-    }
-
-    fn save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ui) = &self.settings else {
-            return;
-        };
-        let name = ui.preset_name.read(cx).value().to_string();
-        if self.edit_presets(window, cx, |dir| model::save_preset(dir, &name))
-            && let Some(ui) = &self.settings
-        {
-            show(&ui.preset_name, "", window, cx);
-        }
-    }
-
-    fn preset_card(
-        &self,
-        ui: &SettingsUi,
-        cursor: &CursorSettings,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active = ui.presets.active();
-        let edited = active
-            .as_ref()
-            .is_some_and(|e| e.settings.to_value() != cursor.to_value());
-        let rows = ui
-            .presets
-            .entries()
-            .into_iter()
-            .enumerate()
-            .map(|(i, entry)| {
-                let is_active = active.as_ref().is_some_and(|a| a.name == entry.name);
-                let name = entry.name.clone();
-                let button = |id: &'static str, label: &'static str| {
-                    Button::new(SharedString::from(format!("preset-{id}-{i}")))
-                        .ghost()
-                        .xsmall()
-                        .label(label)
-                        .accessibility_label(format!("{label} {}", entry.name))
-                };
-                let mut buttons = div().flex().items_center().gap_1().child(
-                    button("duplicate", "Duplicate").on_click(cx.listener({
-                        let name = name.clone();
-                        move |shell, _, window, cx| {
-                            shell.edit_presets(window, cx, |dir| {
-                                model::duplicate_preset(dir, &name)
-                            });
-                        }
-                    })),
-                );
-                if !entry.builtin {
-                    buttons = buttons.child(button("delete", "Delete").on_click(cx.listener({
-                        let name = name.clone();
-                        move |shell, _, window, cx| {
-                            shell.edit_presets(window, cx, |dir| model::delete_preset(dir, &name));
-                        }
-                    })));
-                }
-                let mut label = div().flex().items_center().gap_2().child(
-                    div()
-                        .when(is_active, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                        .child(entry.name.clone()),
-                );
-                for tag in [
-                    entry.builtin.then_some("Built in"),
-                    (is_active && !edited).then_some("In use"),
-                    (is_active && edited).then_some("In use, edited"),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    label = label.child(
-                        div()
-                            .text_size(theme::ui(theme::TEXT_XS))
-                            .text_color(theme::FG_3)
-                            .child(tag),
-                    );
-                }
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .px(theme::ui(14.))
-                    .py(theme::ui(6.))
-                    .border_b_1()
-                    .border_color(theme::LINE)
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("preset-use-{i}")))
-                            .role(gpui::Role::Button)
-                            .aria_label(format!("Use {}", entry.name))
-                            .tab_stop(true)
-                            .flex_1()
-                            .py(theme::ui(4.))
-                            .rounded(theme::RADIUS_SM)
-                            .cursor_pointer()
-                            .hover(|row| row.bg(theme::SURFACE_2))
-                            .focus_visible(|row| row.bg(theme::SURFACE_3))
-                            .child(label)
-                            .on_click(cx.listener(move |shell, _, window, cx| {
-                                shell.replace_cursor(window, cx, |dir| {
-                                    model::use_preset(dir, &name)
-                                });
-                            })),
-                    )
-                    .child(buttons)
-            });
-        let custom = active.clone().filter(|e| !e.builtin);
-        let can_rename = custom.is_some();
-        let rename_label = custom.as_ref().map_or_else(
-            || "Rename".to_owned(),
-            |e| format!("Rename \u{201c}{}\u{201d}", e.name),
-        );
-        let controls = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .px(theme::ui(14.))
-            .py(theme::ui(10.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(theme::ui(160.))
-                    .child(text_field(&ui.preset_name)),
-            )
-            .child(
-                Button::new("preset-save")
-                    .small()
-                    .label("Save current as new")
-                    .on_click(cx.listener(|shell, _, window, cx| shell.save_preset(window, cx))),
-            )
-            .child(
-                Button::new("preset-rename")
-                    .small()
-                    .label(rename_label)
-                    .disabled(!can_rename)
-                    .on_click(cx.listener(|shell, _, window, cx| {
-                        let Some(ui) = &shell.settings else {
-                            return;
-                        };
-                        let to = ui.preset_name.read(cx).value().to_string();
-                        let Some(from) = ui.presets.active().map(|e| e.name) else {
-                            return;
-                        };
-                        let rename = |dir: &Path| model::rename_preset(dir, &from, &to);
-                        if shell.edit_presets(window, cx, rename)
-                            && let Some(ui) = &shell.settings
-                        {
-                            show(&ui.preset_name, "", window, cx);
-                        }
-                    })),
-            )
-            .children(custom.filter(|_| edited).map(|entry| {
-                let name = entry.name.clone();
-                Button::new("preset-update")
-                    .small()
-                    .label(format!("Update \u{201c}{}\u{201d}", entry.name))
-                    .on_click(cx.listener(move |shell, _, window, cx| {
-                        shell.edit_presets(window, cx, |dir| model::update_preset(dir, &name));
-                    }))
-            }))
-            .child(
-                Button::new("preset-restore")
-                    .small()
-                    .label("Restore defaults")
-                    .on_click(cx.listener(|shell, _, window, cx| {
-                        shell.replace_cursor(window, cx, model::restore_cursor_defaults);
-                    })),
-            )
-            .children(ui.undo.clone().map(|undo| {
-                Button::new("preset-undo")
-                    .small()
-                    .label("Undo")
-                    .accessibility_label("Undo the last preset or restore")
-                    .on_click(cx.listener(move |shell, _, window, cx| {
-                        shell.edit_presets(window, cx, |dir| model::undo_cursor(dir, &undo));
-                    }))
-            }));
-        let note = |text: String, color: theme::Oklch| {
-            div()
-                .px(theme::ui(14.))
-                .pb(theme::ui(8.))
-                .text_size(theme::ui(theme::TEXT_XS))
-                .text_color(color)
-                .child(text)
-        };
-        card()
-            .child(
-                div()
-                    .px(theme::ui(14.))
-                    .pt(theme::ui(10.))
-                    .pb(theme::ui(4.))
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::FG_3)
-                    .child("PRESETS"),
-            )
-            .children(rows)
-            .child(controls)
-            .children(
-                ui.error(PRESETS, cx)
-                    .map(|error| note(error, theme::NEGATIVE)),
-            )
-            .children(ui.preset_notice.clone().map(|text| note(text, theme::FG_3)))
-            .into_any_element()
-    }
-
-    fn knob_row(
-        &self,
-        ui: &SettingsUi,
-        cursor: &CursorSettings,
-        knob: &'static Knob,
-        slider: &Entity<SliderState>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let shown = slider.read(cx).value().start();
-        let changed = cursor.get(knob) != knob.default;
-        let doc = knob.doc.trim();
-        let unit = match knob.name {
-            "size_px" => " pt",
-            "glide_speed" => " pt/s",
-            "light_angle" => "°",
-            "refraction" | "bevel" | "frost" | "spec_width" | "shadow_blur" | "shadow_offset"
-            | "drift" | "ripple_size" | "ripple_width" => " u",
-            "ripple_time" | "glide_min" | "glide_max" | "drag_step" | "dip_in" | "dip_out"
-            | "fade_in" | "fade_out" | "outline_hold" | "outline_fade" | "idle_rest"
-            | "idle_ease" => " s",
-            _ => "",
-        };
-        let control = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .w(theme::ui(CONTROL_WIDTH))
-                    .child(Slider::new(slider).accessibility_label(model::knob_label(knob))),
-            )
-            .child(
-                div()
-                    .w(theme::ui(80.))
-                    .text_right()
-                    .text_color(theme::FG_2)
-                    .child(format!("{shown:.2}{unit}")),
-            )
-            .child(div().w(theme::ui(22.)).when(changed, |slot| {
-                slot.child(
-                    Button::new(SharedString::from(format!("reset-{}", knob_id(knob))))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RotateCcw)
-                        .tooltip(format!("Reset to {}", knob.default))
-                        .accessibility_label(format!("Reset {}", model::knob_label(knob)))
-                        .on_click(cx.listener(move |shell, _, window, cx| {
-                            shell.edit_settings(&knob_id(knob), window, cx, |dir| {
-                                model::set_knob(dir, knob, None)
-                            });
-                        })),
-                )
-            }));
-        ui.mark_row(
-            Target::Knob(knob.group, knob.name),
-            setting_row(
-                model::knob_label(knob),
-                (!doc.is_empty()).then(|| doc.to_owned()),
-                None,
-                ui.error(&knob_id(knob), cx),
-                control.into_any_element(),
-            ),
-            cx,
-        )
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
 
     use clast_browser_sdk::settings as service;
     use gpui::TestAppContext;
