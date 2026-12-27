@@ -1425,6 +1425,16 @@ async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
         .await
         .expect("the page opened its dialog");
 
+        // The person's pointer goes on over the page, and says nothing of it.
+        input(DriveInput::Move { x, y, pressed });
+        input(DriveInput::Click { x, y, count: 1 });
+        let (delta_x, delta_y) = (0.0, 10.0);
+        input(DriveInput::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        });
         match end {
             End::Cancel => act(NotesAction::CancelPick(tab.clone())),
             End::Discard | End::Reply => act(NotesAction::Discard(tab.clone())),

@@ -219,7 +219,12 @@ impl Annotator {
     async fn work(&mut self, work: Work) -> Result<Option<String>> {
         let done = match work {
             Work::Command(Command::Act(action)) => self.act(action).await,
-            Work::Command(Command::Input(input)) => self.input(input).await,
+            // The window shows the dialog itself. That it refuses the person's
+            // pointer is nothing to tell them at each move.
+            Work::Command(Command::Input(input)) => match self.input(input).await {
+                Err(error) if error.code() == Some(ErrorCode::DialogOpen) => Ok(()),
+                driven => driven,
+            },
             Work::Event(SessionEvent::Browser(event)) => self.apply(&event).await,
             Work::Event(_) => Ok(()),
         };
