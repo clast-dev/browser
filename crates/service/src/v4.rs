@@ -273,6 +273,9 @@ impl<'a> Connection<'a> {
                     }
                     let scope = service.next_connection.fetch_add(1, Ordering::Relaxed);
                     w.events.claims.register(scope, holder);
+                    if !matches!(access, Access::Tab { .. }) {
+                        w.events.claims.reads_all(scope);
+                    }
                     let claims = ClaimScope {
                         events: &w.events,
                         conn: scope,
@@ -897,7 +900,11 @@ mod tests {
         let share = lock(&tabs).share_scope("shared");
         let notes = Mutex::default();
         let heard = |tab| {
-            let view = EventView { host: false, tab };
+            let view = EventView {
+                host: false,
+                person: false,
+                tab,
+            };
             claim_events(&Default::default(), 1, &view, Recorded::lagged(3))
         };
         let scope = TabScope {
@@ -918,6 +925,7 @@ mod tests {
         let notes = Mutex::default();
         let view = EventView {
             host: false,
+            person: false,
             tab: Some(TabScope {
                 share: &share,
                 tabs: &tabs,
@@ -945,6 +953,7 @@ mod tests {
         let notes = Mutex::default();
         let view = EventView {
             host: false,
+            person: false,
             tab: Some(TabScope {
                 share: &share,
                 tabs: &tabs,
