@@ -274,11 +274,13 @@ impl WatchWindow {
     /// The pick is over: the reply it was for gets the keys back, unless a
     /// dialog of the page has the panel's place.
     fn focus_reply(&mut self, window: &mut Window, cx: &mut App) {
-        if self.notes.back_to_reply
-            && self.panel_is_drawn(window)
-            && let Some(field) = self.notes.view.read(cx).edit_focus(cx)
-        {
-            self.notes.back_to_reply = false;
+        let field = self.notes.view.read(cx).edit_focus(cx);
+        if field.is_some() && !self.panel_is_drawn(window) {
+            return;
+        }
+        // Not to a later reply, if this one is gone.
+        let back = std::mem::take(&mut self.notes.back_to_reply);
+        if let Some(field) = field.filter(|_| back) {
             self.focus_field(field, window, cx);
         }
     }
@@ -1506,14 +1508,17 @@ mod tests {
             }
             if disconnected {
                 update(&view, &Frame::default(), Some("Lost."), Done::Ended, cx);
+                cx.simulate_input("e");
             }
+            let case = format!("{width}, {disconnected}, {dialog}");
+            let typed = disconnected && !dialog;
+            assert_eq!(reply(&view, cx).ends_with('e'), typed, "{case}");
             view.update_in(cx, |view, window, cx| {
                 view.end("The tab was closed.".into(), window, cx);
             });
             cx.run_until_parked();
-            let case = format!("{width}, {disconnected}, {dialog}");
             assert!(cx.debug_bounds("note-field").is_some(), "hidden: {case}");
-            cx.simulate_input("er");
+            cx.simulate_input(if typed { "r" } else { "er" });
             assert_eq!(reply(&view, cx), "Darker", "{case}");
         }
     }
@@ -1552,6 +1557,20 @@ mod tests {
         click(cx, "annotate");
         assert!(matches!(sent.act(), Some(NotesAction::Annotate(_))));
         update(&view, &answered(false), None, Done::Annotate, cx);
+        view.update_in(cx, |view, window, _| assert!(view.focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn a_later_reply_gets_no_keys_from_the_pick_of_one_that_is_gone(cx: &mut TestAppContext) {
+        let (view, _sent, cx) = picking_for_a_reply(960., 650., cx);
+        update(&view, &blank(), None, Done::Other, cx);
+        update(&view, &answered(false), None, Done::Annotate, cx);
+        click(cx, "note-reply-n1");
+        view.update_in(cx, |view, window, cx| {
+            view.focus.focus(window, cx);
+            view.end("The tab was closed.".into(), window, cx);
+        });
+        cx.run_until_parked();
         view.update_in(cx, |view, window, _| assert!(view.focus.is_focused(window)));
     }
 
