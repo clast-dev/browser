@@ -73,13 +73,17 @@ impl SessionsUi {
             view.backstage = |cx, id| engine_host::backstaged(cx, id).is_some();
             view
         });
-        let events = cx.subscribe_in(&view, window, |shell, _, event, _, cx| match event {
+        let events = cx.subscribe_in(&view, window, |shell, _, event, window, cx| match event {
             SessionsEvent::Toggle => shell.toggle_sessions(cx),
             SessionsEvent::Watch {
                 session,
                 tab,
                 banner,
-            } => shell.watch_tab(session.id.clone(), tab.clone(), banner.clone(), cx),
+            } => {
+                // It would cover the page, or lie under an agent's view.
+                shell.leave_history(window, cx);
+                shell.watch_tab(session.id.clone(), tab.clone(), banner.clone(), cx);
+            }
             SessionsEvent::Ask(change) => {
                 shell.change_session(change.clone(), cx);
             }
