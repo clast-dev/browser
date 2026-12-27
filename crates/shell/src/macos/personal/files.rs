@@ -256,7 +256,7 @@ impl Shell {
                 if let AppWant::Download { url, .. } = &request.want
                     && kind == Kind::Window
                     && self.on_show(&kind, &request)
-                    && self.address.read(cx).value().as_ref() == url
+                    && self.address_ui.view.read(cx).text(cx).as_ref() == url
                 {
                     self.restore_address(window, cx);
                 }
@@ -890,16 +890,16 @@ mod tests {
             assert!(load_error(&row).is_some());
             let typed =
                 |shell: &mut Shell, text: &str, window: &mut Window, cx: &mut Context<Shell>| {
-                    let address = shell.address.clone();
+                    let address = shell.own_address_input(cx);
                     address.update(cx, |field, cx| field.set_value(text.to_owned(), window, cx));
                 };
             typed(shell, "https://shop.example/file", window, cx);
             event!(download(4, &own.0, "d.pdf"));
-            assert_eq!(shell.address.read(cx).value().as_ref(), "");
+            assert_eq!(shell.own_address_input(cx).read(cx).value().as_ref(), "");
             typed(shell, "https://shop.example/file", window, cx);
             let hidden = if own.0 == "t1" { "t2" } else { "t1" };
             event!(download(6, hidden, "f.pdf"));
-            let kept = shell.address.read(cx).value();
+            let kept = shell.own_address_input(cx).read(cx).value();
             assert_eq!(
                 kept.as_ref(),
                 "https://shop.example/file",
@@ -907,7 +907,7 @@ mod tests {
             );
             typed(shell, "words the person still writes", window, cx);
             event!(download(5, &own.0, "e.pdf"));
-            let kept = shell.address.read(cx).value();
+            let kept = shell.own_address_input(cx).read(cx).value();
             assert_eq!(kept.as_ref(), "words the person still writes");
 
             // The next workspace has other tabs under these ids.

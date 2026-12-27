@@ -60,9 +60,9 @@ use gpui::{
     WindowOptions, actions, canvas, div, point, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Root, Sizable as _,
+    ActiveTheme as _, Disableable as _, Root, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Copy, Cut, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo},
+    input::{Copy, Cut, InputEvent, InputState, Paste, Redo, SelectAll, Undo},
 };
 use gpui_kit_assets::IconName;
 use objc2::{MainThreadMarker, MainThreadOnly as _, runtime::ProtocolObject, sel};
@@ -84,7 +84,7 @@ use self::sidebar_hint::{Place, hinted};
 pub use self::site_signin::export as export_site_cookies;
 use self::{
     activity::ActivityUi,
-    address_suggestions::AddressSuggestions,
+    address_suggestions::AddressUi,
     control::Kind,
     history::{HistoryReply, HistoryUi},
     idle::{MemoryPressure, NativePages, OpenNotes},
@@ -101,7 +101,7 @@ use self::{
 use crate::history::Change;
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
-use crate::search_engines::Engines;
+use crate::ui::address::{AddressFacts, Destination, address_input, submitted_address};
 use crate::ui::settings::agents::{AgentApps, agent_apps};
 use crate::ui::{
     self,
@@ -791,11 +791,9 @@ pub struct LoginFillPrompt {
 pub struct Shell {
     personal: personal::Ui,
     frame: Frame,
-    address: Entity<InputState>,
-    synced_address: String,
+    address_ui: AddressUi,
     home: Option<home::Home>,
     home_ui: home::HomeUi,
-    address_suggestions: AddressSuggestions,
     search_links: search_link::Asked,
     focus: FocusHandle,
     tabs_ui: sidebar::TabsUi,
@@ -875,10 +873,6 @@ pub struct Shell {
     drag_window: bool,
     /// The update check beside the settings gear.
     updates: Entity<crate::update::Updates>,
-    _address_events: Subscription,
-    _address_blur: Subscription,
-    _address_value: Subscription,
-    _address_keys: Subscription,
     _focus_monitor: Option<FocusMonitor>,
     _history_buttons: Option<InputMonitor>,
     _window_activation: Subscription,
@@ -897,36 +891,7 @@ impl Shell {
         preferences: Option<PathBuf>,
     ) -> Self {
         theme::set_interface_size(preferences.as_deref().map_or(100, interface_size), cx);
-        let address = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a URL"));
-        let address_events =
-            cx.subscribe_in(
-                &address,
-                window,
-                |shell, _, event, window, cx| match event {
-                    InputEvent::Change => shell.suggest_address(window, cx),
-                    InputEvent::PressEnter {
-                        shift: false,
-                        secondary: false,
-                    } => shell.submit_address(window, cx),
-                    _ => {}
-                },
-            );
-        let address_blur = cx.on_focus_out(
-            &address.read(cx).focus_handle(cx),
-            window,
-            |shell, _, _, cx| shell.reset_address_edit(cx),
-        );
-        // The input does not emit Change for IME preedit. Cancel the old
-        // request as soon as that preedit changes what the person sees.
-        let address_value = cx.observe_in(&address, window, |shell, address, _, cx| {
-            if shell
-                .address_suggestions
-                .has_different_text(&address.read(cx).value())
-            {
-                shell.dismiss_address_suggestions(cx);
-            }
-        });
-        let address_keys = AddressSuggestions::intercept_keys(window, cx);
+        let address_ui = AddressUi::new(window, cx);
         let entity = cx.entity().downgrade();
         let focus_monitor = FocusMonitor::new(window, cx.to_async(), move |window, cx, escape| {
             entity
@@ -1026,11 +991,9 @@ impl Shell {
         Self {
             personal: personal::Ui::new(window, cx),
             frame: Frame::default(),
-            address,
-            synced_address: String::new(),
+            address_ui,
             home: None,
             home_ui: home::HomeUi::load(preferences.as_deref(), window, cx),
-            address_suggestions: AddressSuggestions::default(),
             search_links: search_link::Asked::default(),
             focus: cx.focus_handle(),
             tabs_ui: sidebar::TabsUi::new(window, cx),
@@ -1100,10 +1063,6 @@ impl Shell {
             preferences,
             drag_window: false,
             updates,
-            _address_events: address_events,
-            _address_blur: address_blur,
-            _address_value: address_value,
-            _address_keys: address_keys,
             _focus_monitor: focus_monitor,
             _history_buttons: history_buttons,
             _window_activation: window_activation,
@@ -1325,7 +1284,7 @@ impl Shell {
         }
         match self.watched_url() {
             Some(url) => url.to_owned().into(),
-            None => self.address.read(cx).value(),
+            None => self.address_ui.view.read(cx).text(cx),
         }
     }
 
@@ -1354,7 +1313,12 @@ impl Shell {
                 .focus_handle(cx)
                 .is_focused(window);
         }
-        self.address.read(cx).focus_handle(cx).is_focused(window)
+        self.address_ui.view.read(cx).has_focus(window, cx)
+    }
+
+    #[cfg(test)]
+    fn own_address_input(&self, cx: &App) -> Entity<InputState> {
+        self.address_ui.view.read(cx).input().clone()
     }
 
     /// Whether this tab has a saved still in place of a live view.
@@ -1501,47 +1465,41 @@ impl Shell {
         if self.personal_tab().is_some() {
             return;
         }
-        let value = self
-            .address
-            .update(cx, |state, cx| submitted_address(state, window, cx));
-        let Some(value) = value else {
+        let Some(text) = self
+            .address_ui
+            .view
+            .update(cx, |view, cx| view.submitted_text(window, cx))
+        else {
             return;
         };
         if let Some(url) = self.selected_site(cx) {
             self.open_tile(&url, window, cx);
             return;
         }
-        if let Some(suggestion) = self.address_suggestions.selected(&value).cloned() {
-            self.pick_address_suggestion(&suggestion, window, cx);
-            return;
+        let destination = self.address_ui.view.update(cx, |view, cx| {
+            view.destination(text, self.preferences.as_deref(), cx)
+        });
+        if !matches!(destination, Destination::Pick(_)) {
+            self.address_ui.hide_suggestions();
+            cx.notify();
         }
-        let engines = Engines::read(self.preferences.as_deref());
-        let chip = self.address_suggestions.prefix.clone();
-        let prefixed = chip
-            .clone()
-            .map(|prefix| (prefix, value.as_ref()))
-            .or_else(|| {
-                let offered = self.address_suggestions.engines(&value);
-                address_prefix::parse(&value, offered.unwrap_or(&engines.active))
-            });
-        self.reset_address_edit(cx);
-        if let Some((prefix, text)) = prefixed {
-            if !self.submit_prefixed_address(prefix, text, window, cx) {
-                // The text stays too, so the next Enter means the same.
-                self.address_suggestions.prefix = chip;
+        match destination {
+            Destination::Prefixed { prefix, text, chip } => {
+                if !self.submit_prefixed_address(prefix, &text, window, cx) {
+                    self.address_ui
+                        .view
+                        .update(cx, |view, cx| view.refused(chip, cx));
+                }
             }
-            return;
+            Destination::Url { url, text } => self.submit_address_url(url, &text, window, cx),
+            Destination::Invalid(error) => {
+                self.error = Some(error);
+                self.address_ui
+                    .view
+                    .update(cx, |view, cx| view.focus(false, window, cx));
+            }
+            Destination::Pick(suggestion) => self.act_on_suggestion(&suggestion, false, window, cx),
         }
-        let url = match submission_url(&value, &engines.default) {
-            Ok(url) => url,
-            Err(error) => {
-                self.error = Some(error.to_string());
-                self.address.update(cx, |state, cx| state.focus(window, cx));
-                cx.notify();
-                return;
-            }
-        };
-        self.submit_address_url(url, &value, window, cx);
     }
 
     /// Returns whether the text went where the prefix points.
@@ -1639,7 +1597,9 @@ impl Shell {
                 return;
             }
             if self.open_webkit_url(url, window, cx) {
-                self.synced_address = value.to_string();
+                self.address_ui
+                    .view
+                    .update(cx, |view, _| view.submitted(value));
             }
             return;
         } else if let Some(tab) = self.frame.active() {
@@ -1648,9 +1608,9 @@ impl Shell {
             return;
         };
         if self.control(&Kind::Window, go, window, cx) {
-            // Once submitted, a navigation event may replace this value
-            // with the committed URL unless the user has started a new edit.
-            self.synced_address = value.to_string();
+            self.address_ui
+                .view
+                .update(cx, |view, _| view.submitted(value));
             self.focus_page(window, cx);
         }
     }
@@ -1671,10 +1631,9 @@ impl Shell {
             self.page_should_have_focus = false;
             self.focus_page_on_mount = false;
             focus_chrome(window);
-            self.address.update(cx, |state, cx| {
-                state.focus(window, cx);
-                state.select_all(window, cx);
-            });
+            self.address_ui
+                .view
+                .update(cx, |view, cx| view.focus(true, window, cx));
         }
     }
 
@@ -2243,22 +2202,10 @@ impl Shell {
         let address = active
             .filter(|tab| tab.url != "about:blank")
             .map_or("", |tab| &tab.url);
-        let updated = self.address.update(cx, |state, cx| {
-            let editing = chrome_has_focus(window)
-                && state.focus_handle(cx).is_focused(window)
-                && (state.value().as_ref() != self.synced_address
-                    || self.address_suggestions.prefix.is_some()
-                    || state.marked_text_range(window, cx).is_some());
-            if selected || !editing {
-                state.set_value(address, window, cx);
-                true
-            } else {
-                false
-            }
-        });
-        if updated {
-            self.reset_address_edit(cx);
-            self.synced_address = address.to_owned();
+        if self.address_ui.view.update(cx, |view, cx| {
+            view.sync(address, selected, chrome_has_focus(window), window, cx)
+        }) {
+            self.address_ui.hide_suggestions();
         }
     }
 
@@ -2348,93 +2295,28 @@ impl Shell {
         .debug_selector(|| format!("toolbar-{label}"))
     }
 
-    /// The address with a lock for HTTPS pages and the tab's load state. A
-    /// watched tab's address is only shown: the window's field keeps its own
-    /// text, and what is typed there goes to the window's tab.
-    fn address_field(&self) -> AnyElement {
+    fn address_field(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.own_page();
+        let watched = self.watched_url();
         let url = self
             .personal_tab()
             .and_then(|tab| self.personal.page(tab))
             .and_then(|page| page.row.as_ref().map(|row| row.url.as_str()))
-            .or_else(|| self.watched_url())
+            .or(watched)
             .or_else(|| active.map(|tab| tab.url.as_str()))
             .unwrap_or_default();
-        let icon = Icon::new(if url.starts_with("https://") {
-            IconName::Lock
-        } else {
-            IconName::Globe
-        })
-        .xsmall()
-        .text_color(theme::FG_3);
-        let state = self.load_state().map(|state| {
-            let color = match state {
-                "Loading" => theme::INFO,
-                "Failed" => theme::NEGATIVE,
-                _ => theme::POSITIVE,
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_size(theme::ui(theme::TEXT_XS))
-                .text_color(color)
-                .whitespace_nowrap()
-                .child(div().size(theme::ui(6.)).rounded_full().bg(color))
-                // The dot alone, where the word would leave the field.
-                .when(self.toolbar_has_room(), |label| label.child(state))
-        });
         if self.personal_tab().is_some() {
-            return Input::new(&self.personal.address)
-                .bg(theme::SURFACE)
-                .border_color(theme::LINE)
-                .rounded(theme::RADIUS_SM)
-                .prefix(icon)
-                .into_any_element();
+            return address_input(&self.personal.address, url).into_any_element();
         }
-        if self.watched_url().is_some() {
-            let address = SharedString::from(url.to_owned());
-            // The size and padding of the field it stands in for.
-            return div()
-                .id("watched-address")
-                .h_8()
-                .px(theme::ui(10.))
-                .flex()
-                .items_center()
-                .gap(theme::ui(6.))
-                .border_1()
-                .border_color(theme::LINE)
-                .rounded(theme::RADIUS_SM)
-                .text_color(theme::FG_2)
-                .child(icon)
-                .child(div().flex_1().min_w_0().truncate().child(address.clone()))
-                .children(state)
-                .when(!address.is_empty(), |field| {
-                    field.tooltip(move |window, cx| {
-                        sidebar_hint::build(&address, None, Place::Toolbar, window, cx)
-                    })
-                })
-                .into_any_element();
-        }
-        Input::new(&self.address)
-            .bg(theme::SURFACE)
-            .border_color(theme::LINE)
-            .rounded(theme::RADIUS_SM)
-            .prefix(if let Some(prefix) = &self.address_suggestions.prefix {
-                div()
-                    .rounded(theme::RADIUS_XS)
-                    .bg(theme::SURFACE_3)
-                    .px(theme::ui(5.))
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::FG)
-                    .child(prefix.chip().to_owned())
-                    .into_any_element()
-            } else {
-                icon.into_any_element()
-            })
-            .when_some(state, |field, state| field.suffix(state))
-            .disabled(!self.connected || (active.is_none() && self.home.is_none()))
-            .into_any_element()
+        let facts = AddressFacts {
+            url: url.to_owned().into(),
+            watched: watched.is_some(),
+            load_state: self.load_state(),
+            has_room: self.toolbar_has_room(),
+            enabled: self.connected && (active.is_some() || self.home.is_some()),
+        };
+        self.address_ui.view.update(cx, |view, _| view.show(facts));
+        self.address_ui.view.clone().into_any_element()
     }
 
     fn new_tab_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2535,18 +2417,6 @@ impl Shell {
             cx.notify();
         }
     }
-}
-
-fn submitted_address(
-    state: &InputState,
-    window: &mut Window,
-    cx: &mut Context<InputState>,
-) -> Option<SharedString> {
-    let value = state.value();
-    state
-        .marked_text_range(window, cx)
-        .is_none()
-        .then_some(value)
 }
 
 async fn connect_workspace(
@@ -2887,9 +2757,9 @@ impl Render for Shell {
                                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .child(self.address_field())
-                                        .when(self.address_suggestions.is_visible(), |field| {
-                                            field.child(AddressSuggestions::anchor(cx))
+                                        .child(self.address_field(cx))
+                                        .when(self.address_suggestions_visible(cx), |field| {
+                                            field.child(AddressUi::anchor(cx))
                                         }),
                                 )
                                 // Left of the others, which stay at their place from the right.
@@ -3788,7 +3658,11 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, window, cx| {
-                shell.address.read(cx).focus_handle(cx).focus(window, cx);
+                shell
+                    .own_address_input(cx)
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -5267,14 +5141,17 @@ mod tests {
                 shell.update(Update::Selected(frame.clone()), window, cx);
                 shell.show_home(window, cx);
                 shell
-                    .address
+                    .own_address_input(cx)
                     .update(cx, |state, cx| state.set_value("draft", window, cx));
                 for id in ["one", "two"] {
                     assert_eq!(frame.active().unwrap().tab.0, id);
                     frame.apply(&Event::TabClosed { tab: id.into() });
                     shell.update(Update::Changed(frame.clone()), window, cx);
                     assert!(shell.home_visible());
-                    assert_eq!(shell.address.read(cx).value().as_ref(), "draft");
+                    assert_eq!(
+                        shell.own_address_input(cx).read(cx).value().as_ref(),
+                        "draft"
+                    );
                 }
                 assert!(shell.frame.tabs().is_empty());
             })
@@ -5295,7 +5172,7 @@ mod tests {
                     shell.connected = true;
                     shell.show_home(window, cx);
                     shell
-                        .address
+                        .own_address_input(cx)
                         .update(cx, |state, cx| state.set_value("draft", window, cx));
                     let mut frame = Frame::default();
                     frame.apply(&Event::TabOpened {
@@ -5315,7 +5192,10 @@ mod tests {
                     );
                     shell.update(Update::Changed(frame.clone()), window, cx);
                     assert!(shell.home_visible());
-                    assert_eq!(shell.address.read(cx).value().as_ref(), "draft");
+                    assert_eq!(
+                        shell.own_address_input(cx).read(cx).value().as_ref(),
+                        "draft"
+                    );
                     assert_eq!(shell.frame.tabs().len(), 1);
                     shell.update(Update::Selected(frame), window, cx);
                     assert!(!shell.home_visible());
@@ -5372,7 +5252,7 @@ mod tests {
                 shell.leave_home(window, cx);
                 assert_eq!(shell.own_page().unwrap().tab, prior);
                 shell.show_home(window, cx);
-                shell.address.update(cx, |state, cx| {
+                shell.own_address_input(cx).update(cx, |state, cx| {
                     state.set_value("localhost:3000", window, cx)
                 });
                 shell.update(
@@ -5384,7 +5264,10 @@ mod tests {
                     cx,
                 );
                 assert!(shell.home_visible());
-                assert_eq!(shell.address.read(cx).value().as_ref(), "localhost:3000");
+                assert_eq!(
+                    shell.own_address_input(cx).read(cx).value().as_ref(),
+                    "localhost:3000"
+                );
                 shell.submit_address(window, cx);
                 shell.submit_address(window, cx);
                 assert_eq!(shell.frame.tabs().len(), 2);
@@ -5530,7 +5413,7 @@ mod tests {
                     }
                     shell.show_home(window, cx);
                     assert_eq!(shell.home_ui.view.read(cx).layout(), Layout::List);
-                    shell.address.update(cx, |state, cx| {
+                    shell.own_address_input(cx).update(cx, |state, cx| {
                         state.set_value("localhost:3000", window, cx)
                     });
                     shell.submit_address(window, cx);
@@ -5581,7 +5464,7 @@ mod tests {
                 shell.update(Update::Changed(frame), window, cx);
                 shell.show_home(window, cx);
                 shell
-                    .address
+                    .own_address_input(cx)
                     .update(cx, |state, cx| state.set_value("ATLAS", window, cx));
             })
             .unwrap();
@@ -5635,7 +5518,7 @@ mod tests {
             window
                 .update(cx, |shell, window, cx| {
                     shell
-                        .address
+                        .own_address_input(cx)
                         .update(cx, |state, cx| state.set_value(text, window, cx));
                     shell.submit_address(window, cx);
                     shell.error.take()
@@ -5707,7 +5590,7 @@ mod tests {
         let edit = |text: &str, cx: &mut gpui::TestAppContext| {
             window
                 .update(cx, |shell, window, cx| {
-                    shell.address.update(cx, |state, cx| {
+                    shell.own_address_input(cx).update(cx, |state, cx| {
                         state.select_all(window, cx);
                         state.replace_text_in_range(None, text, window, cx);
                     });
