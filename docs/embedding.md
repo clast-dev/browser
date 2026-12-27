@@ -161,7 +161,11 @@ choose. Send `AppAnswer::Save` or `AppAnswer::Files` with absolute paths
 on the service's machine. Send `AppAnswer::Refuse` when the person cancels.
 Set `replace` only when the person approved replacing the existing file.
 Dismiss any open prompt on `Event::AppRequestEnded`. Another app may have
-answered first.
+answered first. `Event::AppDownloadEnded` says once whether an approved
+download was saved. To stop taking prompts and still hear that, call
+`AppHost::stop_answering` and keep reading until it came. Open the system's
+file panel by itself only for a request with `by_person: Some(true)`: an
+agent brings its own files.
 
 Downloads start from an open tab. Open a tab before navigating to a download
 URL. If the last app disconnects or its grant is revoked, the workspace sees

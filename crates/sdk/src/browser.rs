@@ -42,7 +42,8 @@ impl AppHost {
         }
     }
 
-    /// The next [`Event::AppRequested`] or [`Event::AppRequestEnded`].
+    /// The next [`Event::AppRequested`], [`Event::AppRequestEnded`] or
+    /// [`Event::AppDownloadEnded`].
     /// Cancellation safe.
     pub async fn next(&mut self) -> Result<Option<Event>> {
         if let Some(event) = self.events.pop_front() {
@@ -55,6 +56,14 @@ impl AppHost {
     pub async fn answer(&mut self, request: u64, answer: AppAnswer) -> Result<()> {
         self.transport
             .exchange(Op::AnswerAppRequest { request, answer }, &mut self.events)
+            .await
+    }
+
+    /// Leave open and new requests to other apps, or without one to a refusal,
+    /// and go on hearing how approved downloads end.
+    pub async fn stop_answering(&mut self) -> Result<()> {
+        self.transport
+            .exchange(Op::DetachApp, &mut self.events)
             .await
     }
 

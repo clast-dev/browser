@@ -12,7 +12,7 @@ mod host;
 pub mod webkit;
 
 use self::files::Desk;
-pub use self::files::{FileAnswers, FileEvent, FileRequest};
+pub use self::files::{FileAnswers, FileEvent, FileRequest, next_file_request};
 pub use self::host::{Pages, TabHost, service_tab};
 pub use clast_browser_engine::{
     AppAnswer, AppWant, Bounds, DOWNLOAD_STARTED, DriveInput, Driven, EngineError, FrameStream,

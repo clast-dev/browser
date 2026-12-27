@@ -245,7 +245,7 @@ impl Shell {
                             .and_then(|access| access.agent.as_ref())
                             .map(|agent| agent_chip(&agent.mark));
                         let held = access.is_some_and(|access| access.held);
-                        let asks = !active && self.personal.asks((false, &tab));
+                        let asks = !active && self.personal.asks(&Kind::Personal, &tab);
                         let title = page
                             .row
                             .as_ref()
@@ -423,7 +423,7 @@ impl Shell {
             let selector = format!("tab-agent-{}", tab.tab.0);
             agent_chip(&agent.mark).debug_selector(|| selector)
         });
-        let asks = !active && self.personal.asks((true, &tab.tab));
+        let asks = !active && self.personal.asks(&Kind::Window, &tab.tab);
         let tooltip = tab_tooltip(tab, claimant, &label, asleep);
         let row = div()
             .id(SharedString::from(format!("tab-{}", tab.tab.0)))

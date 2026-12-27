@@ -1807,15 +1807,16 @@ answers `unsupported`. The SDK exposes `AppHost::attach` with the `browser`
 feature. On v4, the connection carries app events on the attach request's
 stream ID.
 
-- `app_requested { request, tab, origin, want, expires_in_ms }` asks the
-  app. The origin belongs to the requesting frame. An opaque origin is
+- `app_requested { request, tab, origin, want, expires_in_ms, by_person }` asks
+  the app. The origin belongs to the requesting frame. An opaque origin is
   `"null"`. The two values of `want` are `{ kind: "download", url, filename }`
   and `{ kind: "files", multiple }`. The URL, filename and origin hide
   passwords copied from the page. Treat the filename as untrusted display text.
-- `answer_app_request { request, answer }` is the only operation on an
-  attached connection. It takes `{ kind: "save", path, replace }`,
-  `{ kind: "files", paths }` or `{ kind: "refuse" }` and returns `done` for
-  the first valid answer. Paths are absolute on the service's machine.
+  `by_person` says whether a person had taken the tab over when its page asked.
+- `answer_app_request { request, answer }` and `detach_app` are the only
+  operations on an attached connection. An answer is `{ kind: "save", path, replace }`,
+  `{ kind: "files", paths }` or `{ kind: "refuse" }`. The first valid one
+  returns `done`. Paths are absolute on the service's machine.
   Picks name existing regular files. An invalid answer returns
   `bad_request` and leaves the request open. An ID that is closed, late or
   belongs to another workspace returns `unknown_request`.
@@ -1825,7 +1826,17 @@ stream ID.
   last app disconnecting cancels it. A picker also ends when its frame goes
   or loads another document. Revoking a grant cancels open requests
   only when it removes the last app. The workspace sees a refusal in
-  either case where the last app goes away.
+  either case where the last app goes away. An agent's `upload` to a tab
+  cancels the tab's open pickers, and the workspace sees no refusal.
+- `app_download_ended { request, saved }` comes once for each download that an
+  app approved: it is at the path of the answer, or it failed, also because
+  the browser or the workspace ended. In the moment between the file's arrival
+  and a crash of the browser, a saved file can count as failed. Every connection opened with `attach_app`
+  gets it. A service that leaves `by_person` out of `app_requested` does not
+  send it.
+- `detach_app` ends the connection's part as an app and keeps it open for
+  `app_download_ended`. Open and new requests are up to the other apps, and
+  without one they are refused. The SDK calls it `AppHost::stop_answering`.
 
 A download needs an open tab. Both `open_tab` and `navigate` say the address
 started a download and return `navigation_failed`. Of those two calls,
@@ -3896,7 +3907,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `note_ack`, `note_ack_at`, `note_answer`, `note_answer_at`, `note_image`, `note_round_image`, `note_pick_image`, `note_claims`, `note_claim`, `note_release` | Allowed for the notes in its reach. |
 | `note_create`, `note_send`, `note_edit`, `note_pick`, `note_pick_discard`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `set_note_markers` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
-| `attach_app`, `answer_app_request` | Forbidden. The subscription can report path-free file activity for the shared tabs. |
+| `attach_app`, `answer_app_request`, `detach_app` | Forbidden. The subscription can report path-free file activity for the shared tabs. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
 | `create_workspace`, `create_lent_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage`, `get_browser_app`, `set_browser_app` | Forbidden. |
 

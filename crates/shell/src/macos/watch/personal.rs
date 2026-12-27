@@ -567,6 +567,7 @@ mod tests {
             slot: slot.clone(),
             stop: stopped,
             drive: inputs,
+            files: None,
         };
         let _stream = Stream::personal(context.clone(), start, updates);
         tokio::time::timeout(std::time::Duration::from_secs(10), async {

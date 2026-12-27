@@ -13,6 +13,7 @@
 //! shortcuts reach the page, and copy and paste use the Mac clipboard,
 //! only while the person drives.
 
+mod files;
 mod notes;
 mod personal;
 
@@ -48,6 +49,7 @@ use crate::watched_input::Composer;
 
 // The loop that shows and drives a watched tab is the kit's (#525); the
 // shell keeps its names for what goes in and comes out of it.
+pub(super) use self::files::{FilesStart, Said, ToSession, WatchedFiles};
 use self::notes::Pointer;
 pub(super) use self::notes::{NotesStart, Unfinished, WatchedNotes};
 pub(super) use clast_browser_kit::tab_control::sdk::drive_failed;
@@ -90,6 +92,8 @@ pub(super) struct WatchStart {
     pub(super) stop: oneshot::Receiver<()>,
     /// The person's input in the view, sent from AppKit's event monitor.
     pub(super) drive: mpsc::UnboundedReceiver<DriveCommand>,
+    /// Answers the session's downloads and file pickers, unless a task does.
+    pub(super) files: Option<FilesStart>,
 }
 
 impl From<WatchStart> for Command {
@@ -151,7 +155,12 @@ impl Stream {
             slot,
             stop,
             mut drive,
+            files,
         } = start;
+        if let Some(files) = files {
+            // Not a part of the stream: a download goes on without it.
+            tokio::spawn(files.run(endpoint.clone(), updates.clone()));
+        }
         let mut frames = Watched::new(endpoint.clone(), session.clone(), tab.clone());
         // Its own owner connection: closing it hands the tab back, so
         // aborting this task mid-input needs no cleanup.
@@ -189,6 +198,8 @@ pub(super) struct Watching {
     cursor: PageCursor,
     /// Dropping it stops the stream ([`WatchStart::stop`]).
     _stop: oneshot::Sender<()>,
+    /// The window answers for the agent's session meanwhile.
+    files: Option<WatchedFiles>,
 }
 
 impl Watching {
@@ -202,6 +213,7 @@ impl Watching {
             slot: slot.clone(),
             stop: stopped,
             drive: inputs,
+            files: None,
         };
         (
             Self {
@@ -217,6 +229,7 @@ impl Watching {
                 driving: true,
                 cursor: PageCursor::Arrow,
                 _stop: stop,
+                files: None,
             },
             start,
         )
@@ -863,15 +876,22 @@ impl Shell {
         let slot = Arc::new(FrameSlot::default());
         let (stop, stopped) = oneshot::channel();
         let (drive, inputs) = mpsc::unbounded_channel();
+        // Another tab of the same session leaves its open questions alone.
+        let before = self.watching.as_ref().filter(|w| w.session == session);
+        let runs = before.is_some_and(|w| w.files.as_ref().is_some_and(WatchedFiles::runs));
+        let (files, start_files) = (!runs).then(|| FilesStart::new(session.clone())).unzip();
         let start = WatchStart {
             session: session.clone(),
             tab: tab.clone(),
             slot: slot.clone(),
             stop: stopped,
             drive: inputs,
+            files: start_files,
         };
         if self.send(start, cx) {
+            let before = self.watching.take().and_then(|watch| watch.files);
             self.watching = Some(Watching {
+                files: files.or(before),
                 notes: WatchedNotes::on(tab.clone()),
                 personal: false,
                 session,
