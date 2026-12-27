@@ -170,6 +170,13 @@ fn is_picker(request: &Request) -> bool {
     matches!(request.waiting, Waiting::Picker { .. })
 }
 
+/// Another document replaced the tab's.
+pub(super) fn document_left(context: u64, mtm: MainThreadMarker, tab: &TabId) {
+    if let Some(apps) = lifecycle::apps(context, mtm) {
+        apps.requests.cancel(Some(tab));
+    }
+}
+
 /// The tab's document or its view goes, and its file picker with it.
 pub(super) fn end_picker(context: u64, tab: &TabId) {
     drop(take(|request| {
@@ -399,13 +406,15 @@ async fn save(
     };
     let answer = tokio::select! {
         biased;
-        answer = decision.wait() => answer,
-        _ = progress.wait_for(|p| *p == Progress::Failed) => {
-            if decision.withdraw() {
-                report(&decision, FileOutcome::Failed);
-            }
-            return;
+        answer = decision.wait() => Some(answer),
+        _ = progress.wait_for(|p| *p == Progress::Failed) => None,
+    };
+    let Some(answer) = answer else {
+        // A yes may have come just before, and waits for the end.
+        if decision.withdraw() || matches!(decision.wait().await, Some(AppAnswer::Save { .. })) {
+            report(&decision, FileOutcome::Failed);
         }
+        return;
     };
     let Some(AppAnswer::Save { path, replace }) = answer else {
         dispatch(move |_| set_place(key, None));

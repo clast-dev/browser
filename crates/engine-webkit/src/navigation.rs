@@ -141,6 +141,9 @@ define_class!(
             crate::pointer::document_gone(view);
             self.picker().clear_markers();
             self.end_picker();
+            // Before anybody hears of the new one.
+            let state = self.ivars();
+            crate::files::document_left(state.context, self.mtm(), &state.tab);
             self.ivars().metadata.refresh(view, revision.get(), true);
             self.picker().invalidate(view);
         }

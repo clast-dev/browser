@@ -104,6 +104,8 @@ struct App {
     heard: mpsc::UnboundedSender<Heard>,
     attached: watch::Sender<AppState>,
     next: AtomicU64,
+    /// How often a tab left its document.
+    left: Arc<AtomicU64>,
 }
 
 impl AppRequests for App {
@@ -133,7 +135,11 @@ impl AppRequests for App {
         }))
     }
 
-    fn cancel(&self, _: Option<&TabId>) {}
+    fn cancel(&self, tab: Option<&TabId>) {
+        if tab.is_some() {
+            self.left.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     fn report(&self, _: &TabId, what: FileActivity, how: FileOutcome, _: Option<u64>) {
         let _ = self.heard.send(Heard::Reported(what, how));
@@ -143,6 +149,7 @@ impl AppRequests for App {
 struct Site {
     context: WebKitContext,
     attached: watch::Sender<AppState>,
+    left: Arc<AtomicU64>,
     heard: Mutex<mpsc::UnboundedReceiver<Heard>>,
     origin: String,
 }
@@ -152,14 +159,17 @@ impl Site {
         let context = engine.create_context().await.unwrap();
         let (sender, heard) = mpsc::unbounded_channel();
         let attached = watch::Sender::new(AppState::Attached);
+        let left = Arc::<AtomicU64>::default();
         context.set_app_requests(Arc::new(App {
             heard: sender,
             attached: attached.clone(),
             next: AtomicU64::new(1),
+            left: left.clone(),
         }));
         Self {
             context,
             attached,
+            left,
             heard: Mutex::new(heard),
             origin: site().await,
         }
@@ -535,6 +545,10 @@ async fn without_an_app_an_attachment_shows_as_before(engine: &WebKitEngine) {
 async fn an_app_hears_what_was_refused_while_nobody_answered(engine: &WebKitEngine) {
     let site = Site::new(engine).await;
     let tab = site.open().await;
+    let left = || site.left.load(Ordering::Relaxed);
+    let before = left();
+    site.context.reload(&tab).await.unwrap();
+    assert_eq!(left(), before + 1, "another document ends its questions");
     // An answer without a document is no download.
     let none = format!("{}/none", site.origin);
     let _ = site.context.navigate(&tab, &none).await;

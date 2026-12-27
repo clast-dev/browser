@@ -710,20 +710,23 @@ async fn popup_server() -> String {
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0; 4096];
-            let n = stream.read(&mut request).await.unwrap_or(0);
-            let body = if request[..n].starts_with(b"GET /popup ") {
-                "<title>Popup</title><button>Inside popup</button><p id=p>count 0</p>\
+            // WebKit also opens connections it does not use yet.
+            tokio::spawn(async move {
+                let mut request = vec![0; 4096];
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                let body = if request[..n].starts_with(b"GET /popup ") {
+                    "<title>Popup</title><button>Inside popup</button><p id=p>count 0</p>\
                  <script>let n=0;const f=()=>{p.textContent='count '+(++n);requestAnimationFrame(f)};\
                  requestAnimationFrame(f)</script>"
-            } else {
-                "<title>Links</title><a href=/popup target=_blank>Open in a new tab</a>"
-            };
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(reply.as_bytes()).await;
+                } else {
+                    "<title>Links</title><a href=/popup target=_blank>Open in a new tab</a>"
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
         }
     });
     base

@@ -126,11 +126,16 @@ impl FileHost {
     }
 
     async fn asks(&self, tab: &Tab, request: u64, want: AppWant) {
+        self.asks_for(tab, request, want, true).await;
+    }
+
+    async fn asks_for(&self, tab: &Tab, request: u64, want: AppWant, by_person: bool) {
         let origin = "http://fixture.test".into();
         let asks = HostEvent::AppRequested {
             request,
             origin,
             want,
+            by_person,
         };
         self.sender.event(&tab.0, asks).await.unwrap();
     }
@@ -223,9 +228,16 @@ async fn the_apps_of_a_workspace_answer_for_the_pages_of_its_host() {
     };
     assert_eq!(next(&mut app).await, saved);
 
-    // The person's own click, which the app may open a panel for.
+    // The person's own click, which the app may open a panel for. An agent's
+    // stays one when the person takes the tab before it arrives.
     let mut person = Client::connect(&env.socket, &env.host_token).await.unwrap();
     person.browser().take_over(&other).await.unwrap();
+    host.asks_for(&other, 9, PICKER, false).await;
+    let (request, by_person, _) = asked(&mut app).await;
+    assert!(!by_person);
+    let withdrawn = HostEvent::AppRequestWithdrawn { request: 9 };
+    host.sender.event(&other.0, withdrawn).await.unwrap();
+    ended(&mut app, request, AppRequestEnd::Cancelled).await;
     host.asks(&other, 3, PICKER).await;
     let (request, by_person, _) = asked(&mut app).await;
     assert!(by_person);
@@ -296,6 +308,71 @@ async fn a_hosts_request_ends_with_its_page_and_with_the_host() {
     assert_eq!(host.told().await, attached);
     host.asks(&tab, 1, PICKER).await;
     asked(&mut app).await;
+}
+
+/// Whether it breaks off before the yes, with it or after it, the agent hears
+/// so once, and an app that said yes hears the end.
+#[tokio::test]
+async fn a_download_that_breaks_off_is_told_once() {
+    let mut env = start().await;
+    let host = env.files_host().await;
+    let tab = env.agent.open_tab(None).await.unwrap();
+    let mut app = env.attach().await.unwrap();
+    let failed = |request| HostEvent::FileActivity {
+        activity: FileActivity::Download,
+        outcome: FileOutcome::Failed,
+        request: Some(request),
+    };
+    let mut events = Client::connect(&env.socket, &env.host_token)
+        .await
+        .unwrap()
+        .subscribe()
+        .await
+        .unwrap();
+    for round in 0..40 {
+        host.asks(&tab, round, download()).await;
+        let (request, ..) = asked(&mut app).await;
+        let approved = if round == 0 {
+            host.sender.event(&tab.0, failed(round)).await.unwrap();
+            false
+        } else {
+            let (yes, _) = tokio::join!(
+                app.answer(request, env.save()),
+                host.sender.event(&tab.0, failed(round))
+            );
+            yes.is_ok()
+        };
+        let mut reasons = Vec::new();
+        while reasons.len() < 1 + usize::from(approved) {
+            match next(&mut app).await {
+                Event::AppRequestEnded { reason, .. } => reasons.push(Some(reason)),
+                Event::AppDownloadEnded { saved, .. } => {
+                    assert!(!saved);
+                    reasons.push(None);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let told = match approved {
+            true => vec![Some(AppRequestEnd::Answered), None],
+            false => vec![Some(AppRequestEnd::Cancelled)],
+        };
+        assert_eq!(reasons, told, "round {round}");
+    }
+    env.agent.close_tab(&tab).await.unwrap();
+    let mut words = 0;
+    loop {
+        let event = tokio::time::timeout(WAIT, events.next()).await;
+        match event.unwrap().unwrap().unwrap() {
+            Event::FileActivity { outcome, .. } => {
+                assert_eq!(outcome, FileOutcome::Failed);
+                words += 1;
+            }
+            Event::TabClosed { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(words, 40);
 }
 
 #[tokio::test]

@@ -1358,19 +1358,23 @@ pub enum HostEvent {
     /// The page wants to save or to read a file, which the workspace's apps
     /// answer. `request` is a number the host never gives again. The host has
     /// hidden what the tab's password fields held in the texts.
-    /// [`HostOp::AnswerAppRequest`] ends it, or
-    /// [`HostEvent::AppRequestWithdrawn`].
+    /// `by_person` says that the person acted in the tab last, as far as the
+    /// host knows. [`HostOp::AnswerAppRequest`] ends it, or
+    /// [`HostEvent::AppRequestWithdrawn`] or [`HostEvent::FileActivity`].
     AppRequested {
         request: u64,
         origin: String,
         want: AppWant,
+        #[serde(default)]
+        by_person: bool,
     },
-    /// The page or its download went before the answer came.
+    /// The page that waits for a file went before the answer came.
     AppRequestWithdrawn {
         request: u64,
     },
-    /// What became of a download or a file picker: of `request` if an app
-    /// said yes to it, and otherwise one that nobody was asked about.
+    /// What became of a download or a file picker: of the download `request`,
+    /// also when it broke off before its answer, and otherwise of one that
+    /// nobody was asked about. The tab of `request` may have closed.
     FileActivity {
         activity: FileActivity,
         outcome: FileOutcome,

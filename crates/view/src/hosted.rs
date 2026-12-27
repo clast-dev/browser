@@ -359,6 +359,26 @@ impl HostedViews {
         if let Some((desk, number)) = self.files.get() {
             desk.closed(*number, page);
         }
+        if let Some((relay, _)) = self.relay.get() {
+            relay.closed(page);
+        }
+    }
+
+    /// Sends what a page of `tab` asks, unless it is over: after the commit of
+    /// its document, and before that of the next one.
+    pub(super) async fn send_question(
+        &self,
+        tab: &str,
+        event: HostEvent,
+        sender: &HostSender,
+        open: impl Fn() -> bool,
+    ) -> clast_browser_sdk::Result<()> {
+        let mut delivery = self.delivery.lock().await;
+        self.drain_updates(&mut delivery.updates, sender).await?;
+        match open() {
+            true => sender.event(tab, event).await,
+            false => Ok(()),
+        }
     }
 
     /// The tab of `page` closed without the service asking for it.
@@ -886,7 +906,7 @@ impl HostedViews {
         }
     }
 
-    pub(super) async fn flush_updates(&self, sender: &HostSender) -> clast_browser_sdk::Result<()> {
+    async fn flush_updates(&self, sender: &HostSender) -> clast_browser_sdk::Result<()> {
         let mut delivery = self.delivery.lock().await;
         self.drain_updates(&mut delivery.updates, sender).await
     }
@@ -1214,6 +1234,9 @@ impl HostedViews {
         let files = self.files.get();
         let files = files.filter(|_| crate::actions::acts(&call.call));
         let _acting = files.map(|(desk, number)| desk.acting(*number, page));
+        let relay = self.relay.get().map(|(relay, _)| relay);
+        let relay = relay.filter(|_| crate::actions::acts(&call.call));
+        let _relayed = relay.map(|relay| relay.acting(page));
         // Agents also act in tabs the app does not show. Those leave the
         // cursor, which the window has one of, to the tab on screen.
         let cursor = matches!(
@@ -1338,6 +1361,9 @@ impl HostedViews {
                 // The files answer what the agent's own click asked.
                 if let Some((desk, number)) = self.files.get() {
                     desk.uploaded(*number, page);
+                }
+                if let Some((relay, _)) = self.relay.get() {
+                    relay.uploaded(page);
                 }
                 HostResult::Done
             }
