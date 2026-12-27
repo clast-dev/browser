@@ -1,12 +1,10 @@
-use std::cell::Cell;
-use std::rc::Rc;
-
+use clast_browser_sdk::Tab;
 use gpui::{
-    Bounds, Context, Div, MouseButton, Pixels, Point, SharedString, Stateful, div, prelude::*, px,
-    relative,
+    Context, Div, Entity, MouseButton, Pixels, Point, Stateful, Subscription, Window, div,
+    prelude::*, px,
 };
 use gpui_component::{
-    Disableable as _, ElementExt as _, Icon, Selectable as _, Sizable as _,
+    Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit_assets::IconName;
@@ -19,9 +17,11 @@ use super::page_slot::chrome_view;
 use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, popup, theme};
-use crate::ui::sessions::agent_chip;
-use crate::{Action, TabCommand, TabRow, save_sidebar_collapsed, save_sidebar_width, usage_label};
-use clast_browser_sdk::Tab;
+use crate::ui::tabs::{
+    HintPlace, TabAction, TabItem, TabKind, TabTarget, TabsEvent, TabsFacts, TabsView,
+    section_header, tab_label, tab_tooltip,
+};
+use crate::{Action, TabCommand, save_sidebar_collapsed, save_sidebar_width, usage_label};
 
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
 const MIN_WIDTH: f32 = 160.;
@@ -38,9 +38,30 @@ pub(super) const TOOLBAR_HEIGHT: f32 = 44.;
 /// Where the traffic lights end, measured from the window's leading edge.
 pub(super) const TRAFFIC_LIGHTS_END: f32 = 76.;
 pub(super) const TOOLBAR_BUTTON: f32 = 28.;
-const ROW_HEIGHT: f32 = 30.;
-const NEW_TAB_BUTTON: f32 = 20.;
-const ENGINE_CHEVRON: f32 = 16.;
+
+pub(super) struct TabsUi {
+    pub(super) view: Entity<TabsView>,
+    _events: Subscription,
+}
+
+impl TabsUi {
+    pub(super) fn new(window: &Window, cx: &mut Context<Shell>) -> Self {
+        let view = cx.new(|_| {
+            TabsView::new(Some(|text, place, window, cx| {
+                let place = match place {
+                    HintPlace::Sidebar(width) => Place::Sidebar(width),
+                    HintPlace::Pointer => Place::Pointer,
+                };
+                sidebar_hint::build(text, None, place, window, cx)
+            }))
+        });
+        let events = cx.subscribe_in(&view, window, Shell::tabs_event);
+        Self {
+            view,
+            _events: events,
+        }
+    }
+}
 
 impl Shell {
     /// The sidebar's width on screen. The field and the saved width are for
@@ -188,7 +209,11 @@ impl Shell {
                     .child(section_header("SETTINGS", collapsed))
                     .children(self.settings_nav(cx))
             })
-            .when(!self.settings_open(), |sidebar| self.tab_list(sidebar, cx))
+            .when(!self.settings_open(), |sidebar| {
+                sidebar
+                    .child(self.home_entry(cx))
+                    .child(self.prepare_tabs(cx))
+            })
             .when(!collapsed && !self.settings_open(), |sidebar| {
                 sidebar.child(self.sessions_section(cx))
             })
@@ -197,194 +222,154 @@ impl Shell {
             .when(!collapsed, |sidebar| sidebar.child(self.resize_handle(cx)))
     }
 
-    fn tab_list(
-        &self,
-        sidebar: gpui::Stateful<gpui::Div>,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let place = Place::Sidebar(self.sidebar_width());
-        sidebar
-            .child(hinted(
-                "home-entry-hint",
-                "Home",
-                place,
-                Button::new("home-entry")
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .icon(IconName::House)
-                    .when(!self.sidebar_collapsed, |button| button.label("Home"))
-                    .selected(self.home_visible())
-                    .accessibility_label("Home")
-                    .disabled(!self.can_act())
-                    .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
-            ))
-            .child(
-                section_header("TABS", self.sidebar_collapsed)
-                    .child(self.new_tab_buttons(place, cx)),
-            )
-            .child(
-                div()
-                    .id("tabs")
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap(theme::ui(2.))
-                    .px(theme::ui(6.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.tab_scroll)
-                    .children(self.frame.tabs().iter().map(|tab| self.tab_row(tab, cx)))
-                    .children(self.personal.tabs.iter().map(|page| {
-                        let tab = page.tab.clone();
-                        let close = tab.clone();
-                        let target = tab.clone();
-                        let active = self.personal_tab() == Some(&tab);
-                        let access = self.personal.access(&tab);
-                        let chip = access
-                            .and_then(|access| access.agent.as_ref())
-                            .map(|agent| agent_chip(&agent.mark));
-                        let held = access.is_some_and(|access| access.held);
-                        let asks = !active && self.personal.asks(&Kind::Personal, &tab);
-                        let title = page
-                            .row
-                            .as_ref()
-                            .map(|i| i.title.as_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("New tab");
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(theme::ui(4.))
-                            .h(theme::ui(ROW_HEIGHT))
-                            .flex_shrink_0()
-                            .rounded(theme::RADIUS_SM)
-                            .when(active, |row| row.bg(theme::SURFACE_2))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(
-                                    move |shell, press: &gpui::MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        let tab = target.clone();
-                                        shell.show_personal_menu(tab, press.position, window, cx);
-                                    },
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("chromium-{}", tab.0)))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(theme::ui(theme::TEXT_SM))
-                                    .cursor_pointer()
-                                    .child(if self.sidebar_collapsed {
-                                        if page.webkit.is_some() { "Wk" } else { "Cr" }.to_owned()
-                                    } else if page.webkit.is_some() {
-                                        format!("WebKit · {title}")
-                                    } else {
-                                        format!("Chromium · {title}")
-                                    })
-                                    .on_click(cx.listener(move |shell, _, window, cx| {
-                                        let select = TabCommand::Select(tab.clone());
-                                        shell.control(&Kind::Personal, select, window, cx);
-                                    })),
-                            )
-                            .children(chip)
-                            .when(held, |row| row.child(held_marker()))
-                            .when(asks, |row| row.child(asks_marker(&page.tab)))
-                            .when(!self.sidebar_collapsed, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!(
-                                        "close-chromium-{}",
-                                        close.0
-                                    )))
-                                    .ghost()
-                                    .size(theme::ui(22.))
-                                    .icon(IconName::Close)
-                                    .accessibility_label(if page.webkit.is_some() {
-                                        "Close WebKit tab"
-                                    } else {
-                                        "Close Chromium tab"
-                                    })
-                                    .on_click(cx.listener(move |shell, _, window, cx| {
-                                        let close = TabCommand::Close(close.clone());
-                                        shell.control(&Kind::Personal, close, window, cx);
-                                    })),
-                                )
-                            })
-                    }))
-                    // The first start may download Chromium.
-                    .when(self.personal.opening, |tabs| {
-                        tabs.child(
-                            div()
-                                .id("chromium-starting")
-                                .h(theme::ui(ROW_HEIGHT))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px(theme::ui(8.))
-                                .text_size(theme::ui(theme::TEXT_SM))
-                                .text_color(theme::FG_3)
-                                .child(activity_dot())
-                                .when(!self.sidebar_collapsed, |row| {
-                                    row.child("Starting Chromium…")
-                                }),
-                        )
-                    }),
-            )
+    fn home_entry(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        hinted(
+            "home-entry-hint",
+            "Home",
+            Place::Sidebar(self.sidebar_width()),
+            Button::new("home-entry")
+                .ghost()
+                .small()
+                .w_full()
+                .icon(IconName::House)
+                .when(!self.sidebar_collapsed, |button| button.label("Home"))
+                .selected(self.home_visible())
+                .accessibility_label("Home")
+                .disabled(!self.can_act())
+                .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
+        )
     }
 
-    /// The + button, and beside it a chevron with a menu of engines that a
-    /// right click on + opens too.
-    fn new_tab_buttons(&self, place: Place, cx: &mut Context<Self>) -> Div {
-        // Where the menu drops from, for a click and a key alike.
-        let anchor = Rc::new(Cell::new(Bounds::default()));
-        let (measured, dropped) = (anchor.clone(), anchor.clone());
-        div()
-            .flex()
-            .items_center()
-            .child(
-                hinted(
-                    "new-tab-hint",
-                    "New tab (⌘T)",
-                    place,
-                    Button::new("new-tab")
-                        .ghost()
-                        .xsmall()
-                        .size(theme::ui(NEW_TAB_BUTTON))
-                        .icon(IconName::Plus)
-                        .accessibility_label("New tab")
-                        .disabled(!self.can_act())
-                        .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.show_engine_menu(anchor.get().bottom_left(), window, cx);
-                    }),
-                ),
-            )
-            .child(hinted(
-                "new-tab-engine-hint",
-                "New tab in another engine",
-                place,
-                Button::new("new-tab-engine")
-                    .ghost()
-                    .xsmall()
-                    .w(theme::ui(ENGINE_CHEVRON))
-                    .h(theme::ui(NEW_TAB_BUTTON))
-                    .px_0()
-                    .icon(Icon::new(IconName::ChevronDown).size(theme::ui(10.)))
-                    .accessibility_label("New tab in another engine")
-                    .disabled(!self.can_act())
-                    .on_click(cx.listener(move |shell, _, window, cx| {
-                        shell.show_engine_menu(dropped.get().bottom_left(), window, cx);
-                    })),
-            ))
-            .on_prepaint(move |bounds, _, _| measured.set(bounds))
+    fn prepare_tabs(&self, cx: &mut Context<Self>) -> Entity<TabsView> {
+        let can_act = self.can_act();
+        let own = self.own_page();
+        let personal = self.personal_tab();
+        let window_rows = self.frame.tabs().iter().map(|tab| {
+            let active = own.is_some_and(|own| own.tab == tab.tab);
+            let asleep = self.tab_is_asleep(&tab.tab);
+            let holder = self.frame.notes().holder(&tab.tab);
+            let label = tab_label(tab);
+            TabItem {
+                target: TabTarget {
+                    tab: tab.tab.clone(),
+                    kind: TabKind::Window,
+                },
+                tooltip: tab_tooltip(tab, holder, &label, asleep),
+                label,
+                url: tab.url.clone(),
+                agent: tab.agent.as_ref().map(|agent| agent.mark.clone()),
+                claimed: holder.is_some(),
+                held: tab.held_by_you,
+                asks: !active && self.personal.asks(&Kind::Window, &tab.tab),
+                asleep,
+                loading: tab.loading,
+                active,
+                closable: can_act,
+            }
+        });
+        let personal_rows = self.personal.tabs.iter().map(|page| {
+            let tab = &page.tab;
+            let active = personal == Some(tab);
+            let access = self.personal.access(tab);
+            let title = page
+                .row
+                .as_ref()
+                .map(|row| row.title.as_str())
+                .filter(|title| !title.is_empty())
+                .unwrap_or("New tab");
+            TabItem {
+                target: TabTarget {
+                    tab: tab.clone(),
+                    kind: if page.webkit.is_some() {
+                        TabKind::WebKit
+                    } else {
+                        TabKind::Chromium
+                    },
+                },
+                label: title.into(),
+                tooltip: Default::default(),
+                url: String::new(),
+                agent: access
+                    .and_then(|access| access.agent.as_ref())
+                    .map(|agent| agent.mark.clone()),
+                claimed: false,
+                held: access.is_some_and(|access| access.held),
+                asks: !active && self.personal.asks(&Kind::Personal, tab),
+                asleep: false,
+                loading: false,
+                active,
+                closable: true,
+            }
+        });
+        let facts = TabsFacts {
+            rows: window_rows.chain(personal_rows).collect(),
+            width: self.sidebar_width(),
+            collapsed: self.sidebar_collapsed,
+            can_act,
+            starting_chromium: self.personal.opening,
+        };
+        self.tabs_ui
+            .view
+            .update(cx, |view, _| view.set_facts(facts));
+        self.tabs_ui.view.clone()
+    }
+
+    fn tabs_event(
+        &mut self,
+        _: &Entity<TabsView>,
+        event: &TabsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (target, action) = match event {
+            TabsEvent::NewTab => return self.show_home(window, cx),
+            TabsEvent::EngineMenu(at) => return self.show_engine_menu(*at, window, cx),
+            TabsEvent::Tab(target, action) => (target, action),
+        };
+        let tab = &target.tab;
+        // A rendered row can outlive the tab that supplied it.
+        let kind = match target.kind {
+            TabKind::Window if self.frame.tabs().iter().any(|row| row.tab == *tab) => Kind::Window,
+            TabKind::Chromium | TabKind::WebKit
+                if self.personal.page(tab).is_some_and(|page| {
+                    page.webkit.is_some() == (target.kind == TabKind::WebKit)
+                }) =>
+            {
+                Kind::Personal
+            }
+            _ => return,
+        };
+        match action {
+            TabAction::Select => {
+                self.control(&kind, TabCommand::Select(tab.clone()), window, cx);
+            }
+            TabAction::Close(click) => {
+                if kind == Kind::Window {
+                    if !self.can_act() {
+                        return;
+                    }
+                    self.restore_page_after_click(click, window, cx);
+                }
+                self.control(&kind, TabCommand::Close(tab.clone()), window, cx);
+            }
+            TabAction::Menu(at) if kind == Kind::Personal => {
+                self.show_personal_menu(tab.clone(), *at, window, cx);
+            }
+            TabAction::Menu(at) => {
+                if self.share_conn().is_some() {
+                    // The menu waits for whether an agent holds the tab (#565).
+                    self.send_share(
+                        ShareCommand::Menu {
+                            tab: tab.clone(),
+                            at: *at,
+                        },
+                        cx,
+                    );
+                } else {
+                    self.show_tab_menu(tab.clone(), *at, false, window, cx);
+                }
+            }
+        }
     }
 
     fn show_engine_menu(&self, at: Point<Pixels>, window: &gpui::Window, cx: &mut Context<Self>) {
@@ -408,161 +393,6 @@ impl Shell {
                 _ => shell.open_personal(cx),
             },
         );
-    }
-
-    fn tab_row(&self, tab: &TabRow, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let active = self.own_page().is_some_and(|own| own.tab == tab.tab);
-        let label = tab_label(tab);
-        let select = tab.tab.clone();
-        let close = tab.tab.clone();
-        let target = tab.tab.clone();
-        let cross = format!("close-{}", tab.tab.0);
-        let asleep = self.tab_is_asleep(&tab.tab);
-        let held = tab.held_by_you;
-        let claimant = self.frame.notes().holder(&tab.tab);
-        let chip = tab.agent.as_ref().map(|agent| {
-            let selector = format!("tab-agent-{}", tab.tab.0);
-            agent_chip(&agent.mark).debug_selector(|| selector)
-        });
-        let asks = !active && self.personal.asks(&Kind::Window, &tab.tab);
-        let tooltip = tab_tooltip(tab, claimant, &label, asleep);
-        let row = div()
-            .id(SharedString::from(format!("tab-{}", tab.tab.0)))
-            .group("tab-row")
-            .relative()
-            .h(theme::ui(ROW_HEIGHT))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap_2()
-            .rounded(theme::RADIUS_SM)
-            .text_size(theme::ui(theme::TEXT_SM))
-            .text_color(if active { theme::FG } else { theme::FG_2 })
-            .when(active, |row| row.bg(theme::SURFACE_2))
-            .when(!active, |row| row.hover(|row| row.bg(theme::SURFACE)))
-            // A sleeping tab shows its last screenshot until selected (#671).
-            .when(asleep, |row| row.opacity(0.55));
-        let select = cx.listener(move |shell, _: &gpui::ClickEvent, window, cx| {
-            let select = TabCommand::Select(select.clone());
-            shell.control(&Kind::Window, select, window, cx);
-        });
-        let place = Place::Sidebar(self.sidebar_width());
-        let title = move |window: &mut gpui::Window, cx: &mut gpui::App| {
-            sidebar_hint::build(&tooltip, None, place, window, cx)
-        };
-        let row = if self.sidebar_collapsed {
-            row.justify_center()
-                .tooltip(title)
-                .on_click(select)
-                .child(favicon(tab, &label))
-                // Into the list's padding: further right, the chip or a badge
-                // covers the favicon's letter.
-                .children(chip.map(|chip| {
-                    chip.w(theme::ui(18.))
-                        .absolute()
-                        .top_0()
-                        .left(-theme::ui(4.))
-                }))
-                .when(tab.loading, |row| {
-                    row.child(
-                        activity_dot()
-                            .absolute()
-                            .top(theme::ui(5.))
-                            .right(theme::ui(7.)),
-                    )
-                })
-                .when(held, |row| {
-                    row.child(held_marker().absolute().bottom_0().right(-theme::ui(4.)))
-                })
-                .when(asks, |row| {
-                    row.child(
-                        asks_marker(&tab.tab)
-                            .absolute()
-                            .top_0()
-                            .right(-theme::ui(4.)),
-                    )
-                })
-                .when(claimant.is_some(), |row| {
-                    row.child(claim_marker().absolute().bottom_0().left(-theme::ui(4.)))
-                })
-        } else {
-            row.gap_0()
-                .pr(theme::ui(3.))
-                .child(
-                    // Not the row, or the × would select its tab too.
-                    div()
-                        .id("title")
-                        .on_click(select)
-                        .pl(theme::ui(8.))
-                        .pr_2()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .tooltip(title)
-                        .child(favicon(tab, &label))
-                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                        .when(asleep, |row| {
-                            row.child(
-                                Icon::new(IconName::Moon)
-                                    .size(theme::ui(12.))
-                                    .text_color(theme::FG_3),
-                            )
-                        })
-                        .when(tab.loading, |row| row.child(activity_dot()))
-                        .children(chip)
-                        .when(claimant.is_some(), |row| row.child(claim_marker()))
-                        .when(held, |row| row.child(held_marker()))
-                        .when(asks, |row| row.child(asks_marker(&tab.tab))),
-                )
-                .child(
-                    div()
-                        .id("close-hint")
-                        .debug_selector(|| cross.clone())
-                        .when(self.can_act(), |slot| {
-                            slot.tooltip(move |window, cx| {
-                                sidebar_hint::build("Close tab (⌘W)", None, place, window, cx)
-                            })
-                        })
-                        .flex_shrink_0()
-                        // The active row keeps its close button; others show it on hover.
-                        .when(!active, |slot| {
-                            slot.invisible()
-                                .group_hover("tab-row", |slot| slot.visible())
-                        })
-                        .child(
-                            Button::new(SharedString::from(cross.clone()))
-                                .ghost()
-                                .small()
-                                .size(theme::ui(22.))
-                                .icon(IconName::Close)
-                                .accessibility_label(format!("Close {label}"))
-                                .disabled(!self.can_act())
-                                .on_click(cx.listener(
-                                    move |shell, click: &gpui::ClickEvent, window, cx| {
-                                        shell.restore_page_after_click(click, window, cx);
-                                        let close = TabCommand::Close(close.clone());
-                                        shell.control(&Kind::Window, close, window, cx);
-                                    },
-                                )),
-                        ),
-                )
-        };
-        row.on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |shell, press: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let (tab, at) = (target.clone(), press.position);
-                if shell.share_conn().is_some() {
-                    // The menu waits for whether an agent holds the tab (#565).
-                    shell.send_share(ShareCommand::Menu { tab, at }, cx);
-                } else {
-                    shell.show_tab_menu(tab, at, false, window, cx);
-                }
-            }),
-        )
     }
 
     /// Shows a native menu with its `corner` at `at`, as a GPUI menu would
@@ -715,101 +545,8 @@ impl Shell {
     }
 }
 
-/// The small caps label over the sidebar's list; the rail shows none.
-fn section_header(label: &'static str, collapsed: bool) -> gpui::Div {
-    div()
-        .h(theme::ui(28.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .map(|header| {
-            if collapsed {
-                header.justify_center()
-            } else {
-                header
-                    .justify_between()
-                    .pl(theme::ui(14.))
-                    .pr(theme::ui(9.))
-                    .text_size(theme::ui(theme::TEXT_XS))
-                    .text_color(theme::FG_3)
-                    .child(label)
-            }
-        })
-}
-
 pub(super) fn clamp_width(width: f32) -> f32 {
     width.clamp(MIN_WIDTH, MAX_WIDTH)
-}
-
-fn tab_label(tab: &TabRow) -> SharedString {
-    let title = tab.title.trim();
-    if !title.is_empty() && title != "about:blank" {
-        title.to_owned()
-    } else if tab.url == "about:blank" {
-        "New tab".into()
-    } else {
-        tab.url.clone()
-    }
-    .into()
-}
-
-/// The tab's label, then what its markers mean.
-pub(super) fn tab_tooltip(
-    tab: &TabRow,
-    holder: Option<&str>,
-    label: &SharedString,
-    asleep: bool,
-) -> SharedString {
-    let agent = tab.agent.as_ref();
-    let states = [
-        agent.map(|agent| format!("used by {} [{}]", agent.name, agent.mark.glyph)),
-        asleep.then(|| "sleeping".to_owned()),
-        tab.held_by_you.then(|| "held by you".to_owned()),
-        holder.map(|holder| format!("notes go to {holder}")),
-    ];
-    let states: Vec<_> = states.into_iter().flatten().collect();
-    if states.is_empty() {
-        label.clone()
-    } else {
-        format!("{label} ({})", states.join(", ")).into()
-    }
-}
-
-/// The service reports no favicons, so each row shows its host's initial.
-fn favicon(tab: &TabRow, label: &str) -> impl IntoElement {
-    let host = url::Url::parse(&tab.url).ok().and_then(|url| {
-        url.host_str()
-            .map(|host| host.trim_start_matches("www.").to_owned())
-    });
-    // An IP address has no useful initial, so it falls back to the title.
-    let initial = host
-        .as_deref()
-        .filter(|host| host.starts_with(char::is_alphabetic))
-        .unwrap_or(label)
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map_or_else(String::new, |c| c.to_uppercase().collect());
-    div()
-        .size(theme::ui(16.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(theme::RADIUS_XS)
-        .bg(theme::SURFACE_3)
-        .text_color(theme::FG)
-        .text_size(theme::ui(9.))
-        .line_height(relative(1.))
-        .font_weight(gpui::FontWeight::BOLD)
-        .child(initial)
-}
-
-fn activity_dot() -> gpui::Div {
-    div()
-        .size(theme::ui(6.))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(theme::INFO)
 }
 
 fn control_action(held: bool) -> (&'static str, fn(Tab) -> Action) {
@@ -818,31 +555,4 @@ fn control_action(held: bool) -> (&'static str, fn(Tab) -> Action) {
     } else {
         ("Take control", Action::TakeControl)
     }
-}
-
-/// An agent claimed the tab's notes (#823); the row's tooltip names it.
-fn claim_marker() -> gpui::Div {
-    row_marker(IconName::Bot, theme::INFO)
-}
-
-fn held_marker() -> gpui::Div {
-    row_marker(IconName::CircleUser, theme::POSITIVE)
-}
-
-fn asks_marker(tab: &Tab) -> gpui::Stateful<gpui::Div> {
-    let id = SharedString::from(format!("asks-{}", tab.0));
-    let marker = row_marker(IconName::Download, theme::INFO);
-    hinted(id, "Waiting for your answer", Place::Pointer, marker)
-}
-
-fn row_marker(icon: IconName, color: theme::Oklch) -> gpui::Div {
-    div()
-        .size(theme::ui(16.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(theme::RADIUS_XS)
-        .bg(theme::SURFACE_3)
-        .child(Icon::new(icon).size(theme::ui(12.)).text_color(color))
 }

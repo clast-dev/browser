@@ -613,6 +613,7 @@ mod tests {
             // The × of a tab that is not selected shows under the pointer.
             cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
             cx.simulate_click(at, gpui::Modifiers::none());
+            cx.run_until_parked();
             assert!(matches!(
                 commands.try_recv(),
                 Ok(Command::Browser(Action::Tab(TabCommand::Close(tab)))) if tab.0 == closes
@@ -625,9 +626,42 @@ mod tests {
         let beside =
             cx.debug_bounds("close-t2").unwrap().origin - gpui::point(gpui::px(4.), gpui::px(0.));
         cx.simulate_click(beside, gpui::Modifiers::none());
+        cx.run_until_parked();
         assert!(matches!(
             commands.try_recv(),
             Ok(Command::Browser(Action::Tab(TabCommand::Select(tab)))) if tab.0 == "t2"
         ));
+    }
+
+    #[gpui::test]
+    fn a_tab_gone_when_its_row_event_arrives_is_ignored(cx: &mut gpui::TestAppContext) {
+        use crate::ui::tabs::{TabAction, TabKind, TabTarget, TabsEvent};
+
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        shell.update(cx, |shell, cx| {
+            shell.connected = true;
+            let target = TabTarget {
+                tab: Tab("gone".into()),
+                kind: TabKind::Window,
+            };
+            shell.frame.opened(target.tab.clone());
+            shell.tabs_ui.view.update(cx, |_, cx| {
+                cx.emit(TabsEvent::Tab(target.clone(), TabAction::Select));
+                cx.emit(TabsEvent::Tab(
+                    target,
+                    TabAction::Close(gpui::ClickEvent::default()),
+                ));
+            });
+            shell
+                .frame
+                .apply(&clast_browser_sdk::Event::TabClosed { tab: "gone".into() });
+        });
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
     }
 }
