@@ -172,6 +172,11 @@ pub fn hide_in_request(passwords: &[String], origin: &mut String, want: &mut App
         *url = hide_address(url, passwords);
         let in_names = passwords.iter().map(|p| p.replace(UNNAMED, "_"));
         let all: Vec<String> = passwords.iter().cloned().chain(in_names).collect();
+        // The page can name the file after a short one, which `hide` leaves.
+        let stem = filename.rfind('.').unwrap_or(filename.len());
+        if stem > 0 && all.iter().any(|password| *password == filename[..stem]) {
+            filename.replace_range(..stem, MARK);
+        }
         *filename = hide(filename, &all);
     }
 }
@@ -516,6 +521,16 @@ mod tests {
             filename: "[secret].csv".into(),
         };
         assert_eq!(want, hidden);
+        let mut named = AppWant::Download {
+            url: String::new(),
+            filename: "abc.txt".into(),
+        };
+        hide_in_request(&["abc".to_owned()], &mut origin, &mut named);
+        let hidden = AppWant::Download {
+            url: String::new(),
+            filename: "[secret].txt".into(),
+        };
+        assert_eq!(named, hidden);
         let (mut same, mut files) = (
             "https://shop.example".to_owned(),
             AppWant::Files { multiple: true },

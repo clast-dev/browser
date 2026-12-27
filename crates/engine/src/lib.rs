@@ -105,6 +105,12 @@ impl AppDecision {
     pub fn withdraw(&mut self) -> bool {
         self.gone.take().is_some_and(|gone| gone())
     }
+
+    /// [`Self::withdraw`], for another to call while this one waits. Then
+    /// [`Self::wait`] ends too, and dropping this no longer withdraws.
+    pub fn take_withdraw(&mut self) -> Option<Box<dyn FnOnce() -> bool + Send>> {
+        self.gone.take()
+    }
 }
 
 impl Drop for AppDecision {

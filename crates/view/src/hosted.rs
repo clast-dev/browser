@@ -129,7 +129,7 @@ pub(super) struct HostedViews {
 
 /// How long a page that asks for a file may take to become a service tab: a
 /// new one can ask as soon as it has loaded.
-const EARLY_FILE_WAIT: Duration = Duration::from_secs(5);
+pub(super) const EARLY_FILE_WAIT: Duration = Duration::from_secs(5);
 
 /// How long `select_tab` waits for the app to mount the tab's view.
 const SELECT_WAIT: Duration = Duration::from_secs(5);
@@ -321,7 +321,11 @@ impl HostedViews {
     }
 
     /// The service tab of `page`, once it is one.
-    pub(super) async fn named(views: &Weak<Self>, page: &TabId) -> Option<String> {
+    pub(super) async fn named(
+        views: &Weak<Self>,
+        page: &TabId,
+        within: Duration,
+    ) -> Option<String> {
         let named = async {
             loop {
                 let tab = views.upgrade()?.service_tab(page);
@@ -331,7 +335,7 @@ impl HostedViews {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        let named = tokio::time::timeout(EARLY_FILE_WAIT, named).await;
+        let named = tokio::time::timeout(within, named).await;
         named.ok().flatten()
     }
 

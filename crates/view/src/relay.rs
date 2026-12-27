@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 
 use clast_browser_engine::{
     AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, TabId,
@@ -13,8 +14,11 @@ use clast_browser_engine_webkit::hide_in_request;
 use clast_browser_sdk::host::{HostEvent, HostSender};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::hosted::HostedViews;
+use crate::hosted::{EARLY_FILE_WAIT, HostedViews};
 use crate::personal::files::Actors;
+
+/// A page becomes a tab once it has loaded, which can take this long.
+const OPENS_WITHIN: Duration = Duration::from_secs(60);
 
 /// Numbers the requests of every host in this process.
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -108,8 +112,12 @@ impl Relay {
     /// An agent put files in an input of `page`: the question that its click
     /// on it opened is over, also one still on its way to the service.
     pub(crate) fn uploaded(&self, page: &TabId) {
+        let mut state = self.state();
         let its = |open: &Open| open.picker && open.by_agent && open.page == *page;
-        self.state().open.retain(|_, open| !its(open));
+        let over: Vec<_> = state.open.extract_if(|_, open| its(open)).collect();
+        for (request, _) in over.into_iter().filter(|(_, open)| open.sent) {
+            self.tell(&state, page, HostEvent::AppRequestWithdrawn { request });
+        }
     }
 
     pub(crate) fn closed(&self, page: &TabId) {
@@ -244,7 +252,7 @@ pub(crate) async fn send(
             if !relay.is_open(request) {
                 continue;
             }
-            let Some(tab) = HostedViews::named(&views, &page).await else {
+            let Some(tab) = HostedViews::named(&views, &page, EARLY_FILE_WAIT).await else {
                 relay.answer(request, AppAnswer::Refuse);
                 continue;
             };
@@ -255,7 +263,7 @@ pub(crate) async fn send(
             // Of a page that may not be a tab yet, and never become one.
             let (views, sender) = (views.clone(), sender.clone());
             tokio::spawn(async move {
-                if let Some(tab) = HostedViews::named(&views, &page).await {
+                if let Some(tab) = HostedViews::named(&views, &page, OPENS_WITHIN).await {
                     let _ = sender.event(&tab, event).await;
                 }
             });
@@ -353,7 +361,7 @@ mod tests {
         let mut agents = picker(&sink).unwrap();
         drop(acting);
         let (request, by_person) = next();
-        assert!(!by_person && relay.is_open(request));
+        assert!(!by_person && relay.sends(request));
         sink.person_acts(&page);
         let persons = picker(&sink).unwrap();
         let (its, by_person) = next();
@@ -361,6 +369,8 @@ mod tests {
         relay.uploaded(&page);
         assert!(!relay.is_open(request) && relay.is_open(its));
         assert_eq!(agents.wait().await, None);
+        let withdrawn = asked.try_recv().unwrap().1;
+        assert_eq!(withdrawn, HostEvent::AppRequestWithdrawn { request });
         drop(persons);
 
         // Another document came.

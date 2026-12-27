@@ -18,7 +18,9 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::actions::AgentAction;
 use crate::cursor::{AgentCursorState, Overlay};
-use crate::hosted::{HostedViews, NavigateRequest, SleepGuard, SleepRequest, ViewWork};
+use crate::hosted::{
+    EARLY_FILE_WAIT, HostedViews, NavigateRequest, SleepGuard, SleepRequest, ViewWork,
+};
 use crate::personal::files::{Desk, FileAnswers, FileEvent};
 use crate::{Bounds, Error, Result, ViewHost, engine_error};
 
@@ -598,7 +600,7 @@ async fn name_files(
         let Some(mut event) = event else { return };
         if let FileEvent::Asked(request) = &mut event {
             let named = tokio::select! {
-                named = HostedViews::named(&views, &request.tab) => named,
+                named = HostedViews::named(&views, &request.tab, EARLY_FILE_WAIT) => named,
                 () = events.closed() => return answers.0.detach(),
             };
             let Some(tab) = named else {

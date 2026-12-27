@@ -361,6 +361,19 @@ async fn a_download_that_breaks_off_is_told_once() {
         };
         assert_eq!(reasons, told, "round {round}");
     }
+    // Another document right behind the failure does not hide it.
+    host.asks(&tab, 40, download()).await;
+    let (request, ..) = asked(&mut app).await;
+    let committed = HostEvent::Committed {
+        url: "http://fixture.test/next".into(),
+        revision_hint: 2,
+        can_go_back: false,
+        can_go_forward: false,
+        initiator: None,
+    };
+    host.sender.event(&tab.0, failed(40)).await.unwrap();
+    host.sender.event(&tab.0, committed).await.unwrap();
+    ended(&mut app, request, AppRequestEnd::Cancelled).await;
     env.agent.close_tab(&tab).await.unwrap();
     let mut words = 0;
     loop {
@@ -374,7 +387,7 @@ async fn a_download_that_breaks_off_is_told_once() {
             _ => {}
         }
     }
-    assert_eq!(words, 40);
+    assert_eq!(words, 41);
 }
 
 /// Whichever comes first: a yes always reaches the host, and its end the app.

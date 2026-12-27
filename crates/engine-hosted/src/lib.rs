@@ -2188,6 +2188,8 @@ impl HostSession {
 
 impl Drop for HostSession {
     fn drop(&mut self) {
+        // Before another host can take its place.
+        drop(self.files.take());
         let mut st = self.shared.lock();
         self.shared.drop_host(&mut st, self.generation);
     }
