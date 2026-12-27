@@ -114,7 +114,7 @@ struct Issued {
     /// Issued under the profile rule: in a window already on the profile.
     profile: bool,
     digest: [u8; 32],
-    tab: Option<String>,
+    tab: Option<SharedTab>,
     revoked: watch::Sender<bool>,
     /// Wall-clock times: a Mac's monotonic clock stops while it sleeps,
     /// and "this time" counts the hours the person lived through.
@@ -150,6 +150,11 @@ impl Issued {
             idle_since: Some(now),
             changed: watch::channel(()).0,
         }
+    }
+
+    /// The tab its code was for, of a tab grant.
+    fn root(&self) -> Option<&str> {
+        self.tab.as_ref().map(|share| share.root.as_str())
     }
 
     /// Whether it is an "always" approval that covers `who`'s request.
@@ -567,7 +572,7 @@ impl Pairing {
             ));
         }
         let tab = scope.root.as_str();
-        if st.grants.values().any(|g| g.tab.as_deref() == Some(tab)) {
+        if st.grants.values().any(|g| g.root() == Some(tab)) {
             return Err(body(ErrorCode::Busy, "this tab is already shared"));
         }
         st.shares
@@ -593,17 +598,21 @@ impl Pairing {
     }
 
     /// Consumes the approval and records the grant under the same lock as
-    /// a replacement, stop, tab close, or host disconnect.
+    /// a replacement, stop, tab close, or host disconnect. `hand_over` sends the
+    /// code's notes and tells what the grant has none of
+    /// ([`SharedTab::notes_after`]), before anyone can see the grant.
     pub(crate) fn claim_tab(
         &self,
         digest: &[u8; 32],
         mint: impl FnOnce() -> Approval,
-    ) -> Option<(SharedTab, Handover, Approval)> {
+        hand_over: impl FnOnce(&Handover) -> u64,
+    ) -> Option<(SharedTab, Approval)> {
         let mut st = self.state();
-        let share = st.shares.remove(digest)?;
+        let mut share = st.shares.remove(digest)?;
         if !share.live() {
             return None;
         }
+        share.scope.notes_after = hand_over(&share.notes);
         let approval = mint();
         let who = Requester {
             name: "Shared tab agent".into(),
@@ -612,9 +621,21 @@ impl Pairing {
             role: JoinRole::Tab,
         };
         let mut issued = Issued::new(&st.grants, who, None, false, approval.digest);
-        issued.tab = Some(share.scope.root.clone());
+        issued.tab = Some(share.scope.clone());
         st.grants.insert(approval.grant.clone(), issued);
-        Some((share.scope, share.notes, approval))
+        Some((share.scope, approval))
+    }
+
+    /// Whether grant `id` is that of a shared tab's agent.
+    pub(crate) fn is_tab_grant(&self, id: &str) -> bool {
+        let st = self.state();
+        st.grants.get(id).is_some_and(|g| g.tab.is_some())
+    }
+
+    /// What the agents that claimed a tab have.
+    pub(crate) fn shared_tabs(&self) -> Vec<SharedTab> {
+        let st = self.state();
+        st.grants.values().filter_map(|g| g.tab.clone()).collect()
     }
 
     pub(crate) fn stop_sharing(&self, tab: &str) -> Vec<[u8; 32]> {
@@ -719,7 +740,7 @@ impl Pairing {
                 own_space: false,
                 mark: Some(g.mark.clone()),
                 role: g.who.role,
-                tab: g.tab.clone(),
+                tab: g.root().map(str::to_owned),
                 connected: g.held > 0,
             })
             .collect();
@@ -776,7 +797,7 @@ fn end_tab_shares(st: &mut State, tab: Option<&str>) -> Vec<[u8; 32]> {
     st.shares.retain(|_, share| !matches(&share.scope.root));
     let mut ended = Vec::new();
     st.grants.retain(|_, grant| {
-        if grant.tab.as_deref().is_some_and(matches) {
+        if grant.root().is_some_and(matches) {
             grant.revoked.send_replace(true);
             ended.push(grant.digest);
             false

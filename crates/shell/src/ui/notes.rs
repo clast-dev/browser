@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
 use gpui::{
-    AnyView, App, AppContext as _, Bounds, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable as _, Image, ImageFormat, ObjectFit, Pixels, Point, ScrollHandle, SharedString,
-    Stateful, StyledImage as _, Subscription, Window, div, img, point, prelude::*, px,
+    AnyView, App, AppContext as _, Bounds, Context, Div, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable as _, Image, ImageFormat, ObjectFit, Pixels, Point, ScrollHandle,
+    SharedString, Stateful, StyledImage as _, Subscription, Window, div, img, point, prelude::*,
+    px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -30,7 +31,10 @@ pub(crate) struct NotesFacts {
     pub shown: Option<Tab>,
     pub can_act: bool,
     pub repick_blocked: Option<&'static str>,
+    /// An agent would get a note sent on the tab.
     pub agent: bool,
+    /// So would one that reads the notes of every tab, whenever they were sent.
+    pub joined: bool,
     pub shareable: bool,
     pub conn: Option<u64>,
     pub stays_on_tab: bool,
@@ -283,6 +287,11 @@ impl NotesView {
         }
     }
 
+    /// The note was sent, and no agent of now can read it (#782).
+    fn unread(&self, note: &Note) -> bool {
+        note.status == NoteStatus::Open && note.unreached && !self.facts.joined
+    }
+
     /// The window supplies these when laying out the panel and toolbar.
     pub(crate) fn set_facts(&mut self, facts: NotesFacts) {
         self.facts = facts;
@@ -290,7 +299,7 @@ impl NotesView {
 
     fn hinted(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         text: impl Into<SharedString>,
         child: impl IntoElement,
     ) -> Stateful<Div> {
@@ -1327,8 +1336,33 @@ impl NotesView {
             })
     }
 
+    /// For a note the tab's agent does not have: it was sent to an earlier one.
+    fn send_again(&self, note: &Note, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = note.note.clone();
+        let button = SharedString::from(format!("note-send-again-{id}"));
+        self.hinted(
+            SharedString::from(format!("{button}-hint")),
+            "To every agent that has this tab",
+            Button::new(button.clone())
+                .debug_selector(|| button.to_string())
+                .accessibility_id(button)
+                .small()
+                .outline()
+                .label("Send again")
+                .disabled(!self.facts.can_act)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
+                    view.act(NotesAction::SendAgain(id.clone()), cx);
+                })),
+        )
+    }
+
     fn note_card(&self, note: &Note, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let status = note_status(note.status);
+        let unread = self.unread(note);
+        let status = match unread {
+            true => "No agent has this",
+            false => note_status(note.status),
+        };
         let theme = cx.theme().clone();
         let id = note.note.clone();
         let edit = self.edit.as_ref().filter(|edit| edit.note == id);
@@ -1357,12 +1391,8 @@ impl NotesView {
         let open = (!opened).then(|| id.clone());
         let go_to = id.clone();
         // A watch stays on its tab.
-        let reachable = !self.facts.stays_on_tab
-            || self
-                .facts
-                .shown
-                .as_ref()
-                .is_some_and(|tab| tab.0 == note.tab);
+        let shown = (self.facts.shown.as_ref()).is_some_and(|tab| tab.0 == note.tab);
+        let reachable = !self.facts.stays_on_tab || shown;
         let tab = Tab(note.tab.clone());
         div()
             .id(SharedString::from(format!("note-{id}")))
@@ -1582,6 +1612,11 @@ impl NotesView {
             .when(
                 matches!(note.status, NoteStatus::Answered | NoteStatus::Resolved),
                 |card| card.child(self.reviewed_note_actions(note, cx)),
+            )
+            // Without an agent, the panel's own button hands the note over.
+            .when(
+                unread && self.facts.agent && shown && edit.is_none(),
+                |card| card.child(self.send_again(note, cx)),
             )
             .when_some(
                 edit.filter(|edit| edit.kind == EditorKind::Reply),
@@ -1889,6 +1924,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status,
             screenshot: pin.is_some(),
             answer: None,
@@ -1975,6 +2011,41 @@ mod tests {
         window.run_until_parked();
         cx.read(|cx| assert!(view.read(cx).others));
         assert!(window.debug_bounds("note-save").is_some());
+    }
+
+    #[gpui::test]
+    fn a_sent_note_no_agent_has_offers_to_send_it_again(cx: &mut TestAppContext) {
+        let mut frame = frame(NoteStatus::Open, None);
+        let (view, events, mut window) = panel(cx, &frame, true);
+        let button = "note-send-again-n1";
+        assert!(window.debug_bounds(button).is_none(), "an agent has it");
+        let mut note = frame.notes().items()[0].clone();
+        note.unreached = true;
+        frame.notes = NotesFrame::for_panel_test(vec![note], None);
+        // With an agent on the tab, one that joined the window, and nobody.
+        for (agent, joined, unread) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            window.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    show(view, &frame, cx);
+                    (view.facts.agent, view.facts.joined) = (agent, joined);
+                    assert_eq!(view.unread(&frame.notes().items()[0]), unread);
+                })
+            });
+            window.run_until_parked();
+            let offered = window.debug_bounds(button).is_some();
+            assert_eq!(offered, unread && agent);
+            if offered {
+                click(&mut window, button);
+                assert!(matches!(
+                    events.borrow().as_slice(),
+                    [NotesEvent::Act(NotesAction::SendAgain(id))] if id == "n1"
+                ));
+            }
+        }
     }
 
     #[gpui::test]

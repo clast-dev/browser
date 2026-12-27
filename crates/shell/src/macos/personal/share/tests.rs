@@ -599,7 +599,22 @@ async fn a_note_stays_private_until_the_person_hands_it_over() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].text, "Ask for the full name");
 
-    // Without the agent the notes stay, and a new one needs a code for them.
+    // Without the agent the notes stay. A code without them gives a new one
+    // nothing until the person sends the note again.
+    let unreached = |frame: &Frame| frame.notes().items()[0].unreached;
+    f.run(&shared, Command::Stop);
+    f.ended().await;
+    notes.see(unreached).await;
+    assert!(agent.list_tabs().await.is_err());
+    let (mut agent, _) = f.claim(&shared).await;
+    assert!(unreached(&notes.see(|_| true).await));
+    assert_eq!(agent.notes().list_notes(false).await.unwrap(), []);
+    notes.act(NotesAction::SendAgain(sent[0].note.clone()));
+    notes.see(|frame| !unreached(frame)).await;
+    let again = agent.notes().list_notes(false).await.unwrap();
+    assert_eq!(again[0].text, "Ask for the full name");
+
+    // Or the person makes a code with the notes.
     notes.write("And the address").await;
     f.run(&shared, Command::Stop);
     f.ended().await;

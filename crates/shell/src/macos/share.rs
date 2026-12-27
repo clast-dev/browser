@@ -251,6 +251,13 @@ impl Shell {
         agents.is_none_or(|agents| row.is_some_and(|row| reads_notes(agents, row, holder)))
     }
 
+    /// Whether an agent that joined the window would. Until the agents are
+    /// read, one might.
+    pub(super) fn has_joined_agent(&self) -> bool {
+        let agents = self.sharing.as_ref().and_then(|s| s.agents.as_deref());
+        agents.is_none_or(crate::joined)
+    }
+
     pub(super) fn send_share(&mut self, command: ShareCommand, cx: &mut Context<Self>) {
         let Some(sharing) = self.sharing.as_ref().filter(|_| self.can_act()) else {
             return;

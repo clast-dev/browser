@@ -7,7 +7,7 @@
 //! it; the claims connection tells its agent when it reads that event, so
 //! the end comes after the changes before it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use clast_browser_protocol::{ErrorBody, ErrorCode, Event};
 
@@ -21,6 +21,9 @@ pub(crate) struct Claims(std::sync::Mutex<Inner>);
 struct Inner {
     /// The holder name of each claims connection.
     holders: HashMap<u64, String>,
+    /// Those that read every note of the workspace, not only what was sent to
+    /// a shared tab's agent.
+    joined: HashSet<u64>,
     /// The connection holding each claimed tab, by the tab id clients use.
     tabs: HashMap<String, u64>,
     /// Claims that ended, per connection, until its agent is told.
@@ -44,6 +47,18 @@ impl Claims {
     /// workspace's events from now on.
     pub(crate) fn register(&self, conn: u64, holder: String) {
         self.inner().holders.insert(conn, holder);
+    }
+
+    /// `conn` reads every note of the workspace.
+    pub(crate) fn reads_all(&self, conn: u64) {
+        self.inner().joined.insert(conn);
+    }
+
+    /// Whether `tab`'s claim is that of such a connection.
+    pub(crate) fn held_by_joined(&self, tab: &str) -> bool {
+        let inner = self.inner();
+        let conn = inner.tabs.get(tab);
+        conn.is_some_and(|conn| inner.joined.contains(conn))
     }
 
     /// Gives `tab` to `conn`; whether it is a new claim (claiming again is
@@ -201,6 +216,7 @@ impl Claims {
             keep
         });
         inner.holders.remove(&conn);
+        inner.joined.remove(&conn);
         inner.ended.remove(&conn);
     }
 }

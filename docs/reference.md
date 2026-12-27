@@ -2929,6 +2929,8 @@ requests. Events come in order, from the subscribe on:
   in flight at the crash, the next call or the idle check notices it.
 - `note_changed`: a note was sent or changed status (see [Notes](#notes)),
   with its `tab`. Creating a draft sends nothing.
+- `shares_changed`, to the person's clients only: an agent came to a shared tab or
+  lost it (see [An agent in a shared tab](#an-agent-in-a-shared-tab)).
 
 Events never cross workspaces. Tab ids are the ones the client uses (`t1@1`
 after a restart), and the stream outlasts restarts and crashes.
@@ -3880,6 +3882,15 @@ A tab grant reaches the notes that came with its code and what the person sends
 on its tabs after the claim, edits, replies and reopened notes included. Other
 notes sent there before stay out of its reach, with their captures and history.
 
+To the person's clients, the window and an app's grant, `note_list` marks an
+open note `unreached` when no tab grant reaches it: the agent it went to is
+gone, or the one there now came later. A note on a tab whose notes an agent of
+the whole workspace claimed is never marked. An agent that joined the window
+reads a marked one all the same. `shares_changed` on their event stream says that a tab grant came or
+ended, so that they read the notes again. `note_send_again{note}` (SDK:
+`send_note_again`) sends an open note to every agent that has its tab now, with
+a new request revision.
+
 An agent claims a code with the MCP tool `claim_shared_tab{code}`, which
 replaces the server's workspace with the tab grant for every later call and
 returns the notes waiting on the tab, or
@@ -3940,7 +3951,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `watch`, `watch_clip`, `takeover`, `hand_back`, `drive`, `drive_end`, `watched_dialog` | Forbidden. |
 | `set_overlay`, `clear_overlay` | Forbidden. |
 | `note_ack`, `note_ack_at`, `note_answer`, `note_answer_at`, `note_image`, `note_round_image`, `note_pick_image`, `note_claims`, `note_claim`, `note_release` | Allowed for the notes in its reach. |
-| `note_create`, `note_send`, `note_edit`, `note_pick`, `note_pick_discard`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `set_note_markers` | Forbidden. |
+| `note_create`, `note_send`, `note_edit`, `note_pick`, `note_pick_discard`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `note_send_again`, `set_note_markers` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `attach_app`, `answer_app_request`, `detach_app` | Forbidden. The subscription can report path-free file activity for the shared tabs. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
