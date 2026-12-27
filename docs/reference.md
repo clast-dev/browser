@@ -2938,7 +2938,8 @@ A tab that closes itself (`window.close`) sends no `tab_closed`; the next
 
 `pick_start` (SDK: `Client::pick_start`) lets a person point at an element in
 a tab. The page shows a hover highlight; a click picks the element under the
-pointer (the page never sees that click) and Escape cancels. The call returns
+pointer and Escape cancels. A disabled control is picked like any element, and
+a click in a frame picks the frame. The call returns
 at once, and the result is one event on the `subscribe` stream:
 
 - `picked`: `ref`, `bounds` (the element's border box in viewport CSS pixels
@@ -2953,8 +2954,12 @@ One pick per tab: another start answers `busy`. The overlay is one
 engine-neutral script (`crates/engine/src/picker.js`) in a closed shadow root,
 removed with all its listeners when the pick ends: nothing stays in the page's
 DOM or console. Only real input counts, not events a page script dispatches.
-It covers the top document, not iframes. A capture-phase listener the page
-added on `window` before the pick started still sees the picking click first.
+The engine keeps a person's mouse buttons from the page while a pick runs: no
+page, and no page in a frame, hears of a press, a release or a click. Pointer
+moves and keys still reach the page, so a menu that opens on hover stays open.
+Enter on a focused button of the top document picks it, but a listener the page
+added on `window` before the pick started sees that click first, and in a
+focused frame the key presses the button.
 Chromium uses an isolated world with a CDP binding. The macOS WebKit engine
 loads the same script through `WKUserScript` and registers its message
 handler in the isolated client world. Firefox runs it in the engine's BiDi

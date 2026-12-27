@@ -270,8 +270,8 @@ impl Annotator {
 
     /// Waits for what the person's last click picks: the note belongs there,
     /// not on the element before. A pick that is late still counts, so
-    /// `clicked` stays set. None comes for a click on a disabled button or in
-    /// a frame: another Add takes the element the window still shows.
+    /// `clicked` stays set. A service older than #981 has none for a disabled
+    /// button or a frame: another Add takes the element the window still shows.
     async fn await_pick(&mut self) -> Result<()> {
         let deadline = Instant::now() + PICK_WAIT;
         while self.clicked && self.session.notes.picker(&self.tab).is_some() {
@@ -328,7 +328,15 @@ impl Annotator {
                 self.clicked = true;
                 self.waited = false;
                 self.session.notes.clicked(&self.tab);
-                self.drive(input).await
+                let driven = self.drive(input).await;
+                // Refused, it never ran and picks nothing. After any other
+                // failure, or a dialog that opened meanwhile, it still may.
+                if let Err(Error::Service(body)) = &driven
+                    && matches!(body.code, ErrorCode::DialogOpen | ErrorCode::BadRequest)
+                {
+                    self.clicked = false;
+                }
+                driven
             }
             DriveInput::Wheel { .. } => {
                 self.moved |= self.session.notes.scrolled(&self.tab);

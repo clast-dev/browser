@@ -1206,10 +1206,10 @@ async fn a_note_follows_the_last_click_and_ended_notes_take_no_more() {
     assert!(closed, "a command sent now would go unanswered");
 }
 
-/// #541: a click on a disabled button picks nothing and nobody hears so. An
-/// Add says it once, and no later click passes for that one.
+/// #981: a disabled button is picked like any other, and the click after it
+/// counts. A click the service refuses, as behind a dialog, holds up none.
 #[tokio::test]
-async fn an_add_after_a_click_without_a_pick_is_refused_once() {
+async fn a_disabled_button_is_picked_and_the_next_click_counts() {
     let url = format!("{}/disabled", fixtures(Arc::new(SlowPage::default())).await);
     let (_daemon, endpoint) = daemon::start().await;
     let mut owner = endpoint.driver().await.unwrap();
@@ -1232,19 +1232,9 @@ async fn an_add_after_a_click_without_a_pick_is_refused_once() {
         |update| update,
     ));
     let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
-    let click = |x: f64| {
-        let input = DriveInput::Click {
-            x,
-            y: 18.0,
-            count: 1,
-        };
+    let click = |x: f64, count: u8| {
+        let input = DriveInput::Click { x, y: 18.0, count };
         commands.send(NotesCommand::Input(input)).ok().unwrap();
-    };
-    let add = || {
-        act(NotesAction::Queue {
-            tab: tab.clone(),
-            text: "Make it green".into(),
-        });
     };
     let mut see = async |ready: &dyn Fn(&watched_notes::Update) -> bool| {
         timeout(Duration::from_secs(10), async {
@@ -1258,24 +1248,27 @@ async fn an_add_after_a_click_without_a_pick_is_refused_once() {
         .await
         .expect("the notes changed in time")
     };
-    act(NotesAction::Annotate(tab.clone()));
-    click(50.0);
-    see(&|update| {
-        let picker = update.frame.notes().picker(&tab);
-        matches!(picker, Some(PickerState::Picked { .. }))
-    })
-    .await;
-    click(150.0);
-    add();
-    let refused = see(&|update| update.done == Done::Add).await;
-    assert!(refused.error.is_some());
-    assert!(refused.frame.notes().items().is_empty());
-    click(250.0);
-    add();
-    let added = see(&|update| update.done == Done::Add).await;
-    assert_eq!(added.error, None);
-    let note = &added.frame.notes().items()[0];
-    assert!(note.element.text.contains("First"), "{note:?}");
+    for (x, name) in [(150.0, "Disabled"), (250.0, "Last")] {
+        act(NotesAction::Annotate(tab.clone()));
+        // The first element shows as picked before the click that counts.
+        click(50.0, 1);
+        see(&|update| {
+            let picker = update.frame.notes().picker(&tab);
+            matches!(picker, Some(PickerState::Picked { .. }))
+        })
+        .await;
+        click(x, 3);
+        click(x, 1);
+        act(NotesAction::Queue {
+            tab: tab.clone(),
+            text: "Make it green".into(),
+        });
+        let added = see(&|update| update.done == Done::Add).await;
+        assert_eq!(added.error, None);
+        let notes = added.frame.notes().items();
+        let named = |note: &&clast_browser_sdk::Note| note.element.text.contains(name);
+        assert_eq!(notes.iter().filter(named).count(), 1, "{name}: {notes:?}");
+    }
 }
 
 #[tokio::test]

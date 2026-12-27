@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use clast_browser_engine::{
-    Bounds, EngineError, MAX_ANCHOR, Result, TabEvent, TabEventKind, TabId, anchor_expression,
-    from_page_json, picker_expression, report_reload, reporting_reload,
+    Bounds, DriveInput, EngineError, MAX_ANCHOR, Result, TabEvent, TabEventKind, TabId,
+    anchor_expression, from_page_json, picker_expression, report_reload, reporting_reload,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -52,6 +52,11 @@ fn key(id: u64) -> String {
 fn cancel_src(id: u64) -> String {
     let k = key(id);
     format!("(() => {{ const p = {k}; delete {k}; if (p) p.cancel(); }})()")
+}
+
+/// Has pick `id` pick what is at the point, unless it is over.
+fn pick_src(id: u64, [x, y]: [f64; 2]) -> String {
+    format!("{}?.pick({x}, {y})", key(id))
 }
 
 /// Pick `id`'s picked element, once, as an object.
@@ -188,6 +193,77 @@ impl crate::Shared {
         Ok(())
     }
 
+    /// Takes a person's click while a pick runs: the picker names what is
+    /// there, and the page gets no press. `false` leaves the input to the
+    /// page. Also while the page is about to be replaced, as it may stay.
+    pub(crate) async fn pick_takes(&self, tab: &Tab, input: &DriveInput) -> Result<bool> {
+        let none = lock(tab).is_none() && tab.pick_pressed.load(Ordering::Relaxed) == 0;
+        if none || !presses(input) {
+            return Ok(false);
+        }
+        let _busy = tab.turn_on_any_page().await?;
+        self.pick_takes_now(tab, input).await
+    }
+
+    /// [`Self::pick_takes`] with the tab's turn held, so no pick starts
+    /// meanwhile.
+    pub(crate) async fn pick_takes_now(&self, tab: &Tab, input: &DriveInput) -> Result<bool> {
+        if !presses(input) {
+            return Ok(false);
+        }
+        let pressed = &tab.pick_pressed;
+        let pick = lock(tab).as_ref().map(|p| (p.id, p.context));
+        let at = match input {
+            DriveInput::Down { .. } => {
+                pressed.store(pick.map_or(0, |(id, _)| id), Ordering::Relaxed);
+                None
+            }
+            // The page has no button down.
+            DriveInput::Move { .. } if pressed.load(Ordering::Relaxed) != 0 => return Ok(true),
+            DriveInput::Up { at, .. } => match pressed.load(Ordering::Relaxed) {
+                0 => return Ok(false),
+                // Outside the page, the service lets go of the button.
+                owner if pick.is_some_and(|(id, _)| id == owner) => {
+                    Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0)
+                }
+                // Its pick is over, and no other one gets it.
+                _ => None,
+            },
+            DriveInput::Click { at, .. } => Some(*at),
+            DriveInput::RightClick { .. } => None,
+            _ => return Ok(false),
+        };
+        let up = matches!(input, DriveInput::Up { .. });
+        if pick.is_none() && !up {
+            return Ok(false);
+        }
+        if let (Some((id, context)), Some(at)) = (pick, at) {
+            let pick = json!({ "expression": pick_src(id, at), "contextId": context });
+            tokio::select! {
+                picked = self.call(tab, "Runtime.evaluate", pick.clone()) => {
+                    if let Err(e) = picked {
+                        // The service counts these as a release.
+                        if up
+                            && matches!(e, EngineError::DialogOpened(_) | EngineError::PageCrashed)
+                        {
+                            pressed.store(0, Ordering::Relaxed);
+                        }
+                        return Err(e);
+                    }
+                }
+                // Chromium holds the call back until the server answers. If
+                // the page stays, the picker gets it then, and once.
+                () = tab.revision.opened() => self.after_dialog(tab, "Runtime.evaluate", pick),
+            }
+        }
+        // Not before: a release that failed, or that nobody waited for, comes
+        // again, also at a hand back.
+        if up {
+            pressed.store(0, Ordering::Relaxed);
+        }
+        Ok(true)
+    }
+
     /// A tab about to be unloaded ends its pick first, so the subscriber
     /// still gets a result: the page and its overlay go with it.
     pub(crate) async fn settle_pick_on_unload(&self, tab: &mut Tab, id: &TabId) {
@@ -219,6 +295,18 @@ impl crate::Shared {
             });
         }
     }
+}
+
+/// Whether `input` presses or releases a button, or moves with it down.
+fn presses(input: &DriveInput) -> bool {
+    matches!(
+        input,
+        DriveInput::Click { .. }
+            | DriveInput::RightClick { .. }
+            | DriveInput::Down { .. }
+            | DriveInput::Move { pressed: true, .. }
+            | DriveInput::Up { .. }
+    )
 }
 
 fn lock(tab: &Tab) -> std::sync::MutexGuard<'_, Option<Picking>> {
@@ -916,5 +1004,223 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(described.pointer("/node/nodeName"), Some(&json!("BUTTON")));
+    }
+
+    /// A person's click while a pick runs picks what is there, and neither
+    /// the page nor a page in one of its frames hears of a press (#981, #751).
+    #[tokio::test]
+    async fn no_page_sees_the_click_that_picks() {
+        let page = "data:text/html,<style>* { margin: 0 } body > * { position: absolute; left: 0;\
+            width: 200px; height: 40px; border: 0 }</style>\
+            <script>heard = []; for (const type of ['pointerdown', 'mousedown', 'pointerup',\
+            'mouseup', 'click', 'auxclick', 'contextmenu'])\
+            addEventListener(type, (e) => heard.push(type), true);\
+            addEventListener('message', (e) => heard.push(e.data));</script>\
+            <button id=off disabled style='top: 0'>off</button>\
+            <iframe id=same style='top: 50px' srcdoc=\"<style>* { margin: 0 }</style>\
+            <button style='width: 200px; height: 40px'\
+            onmousedown='parent.heard.push(1)'>in</button>\"></iframe>\
+            <iframe id=other style='top: 100px' src=\"data:text/html,<body\
+            onmousedown='parent.postMessage(2, `*`)'>in\"></iframe>\
+            <video id=film controls style='top: 150px'></video>\
+            <button id=on style='top: 200px'>on</button>";
+        let (_chromium, context, tab) = setup_at(page).await;
+        let mut events = context.events().unwrap();
+        let state = context.tab(&tab).await.unwrap();
+        for (id, y) in [
+            ("off", 20.0),
+            ("same", 70.0),
+            ("other", 120.0),
+            ("film", 170.0),
+            ("on", 220.0),
+        ] {
+            let at = [20.0, y];
+            let click = vec![DriveInput::Click { at, count: 1 }];
+            let press = vec![
+                DriveInput::Down { at, count: 1 },
+                DriveInput::Up { at, count: 1 },
+            ];
+            for inputs in [click, press] {
+                context.pick_start(&tab).await.unwrap();
+                let menu = DriveInput::RightClick { at };
+                for input in std::iter::once(&menu).chain(&inputs) {
+                    context.drive(&tab, input).await.unwrap();
+                }
+                let TabEventKind::Picked { r#ref, .. } = next(&mut events).await else {
+                    panic!("the click on {id} did not pick");
+                };
+                let node = state.refs.lock().await.resolve(&r#ref).unwrap().node;
+                let params = json!({ "backendNodeId": node });
+                let described = context
+                    .cdp
+                    .call(Some(&state.session), "DOM.describeNode", params)
+                    .await
+                    .unwrap();
+                let attributes = described.pointer("/node/attributes").unwrap();
+                assert_eq!(attributes[1], id, "{described}");
+            }
+        }
+        assert_eq!(eval(&context, &tab, "heard").await, json!([]));
+        // The page has its clicks again.
+        let at = [20.0, 70.0];
+        let click = DriveInput::Click { at, count: 1 };
+        context.drive(&tab, &click).await.unwrap();
+        assert_eq!(eval(&context, &tab, "heard").await, json!([1]));
+    }
+
+    /// Serves a page that notes what it hears, and `/held`, whose empty answer
+    /// comes once `release` is told.
+    async fn stays(release: Arc<tokio::sync::Notify>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let release = release.clone();
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).await.unwrap_or(0);
+                    let body = "<style>* { margin: 0 } body > * { display: block; width: 200px;\
+                        height: 40px }</style><button>on</button><form><input name=shadowRoot\
+                        hidden></form><script>heard = []; for (const type of ['mousedown',\
+                        'mouseup', 'click']) addEventListener(type, () => heard.push(type), true)\
+                        </script>";
+                    let answer = if request[..read].starts_with(b"GET /held ") {
+                        release.notified().await;
+                        "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_owned()
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// A press belongs to the pick it was made for: not to the page, not to
+    /// the next pick, and not to the page while another one is on its way.
+    #[tokio::test]
+    async fn a_press_stays_with_its_pick() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let base = stays(release.clone()).await;
+        let (_chromium, context, tab) = setup_at(&base).await;
+        let mut events = context.events().unwrap();
+        let at = [20.0, 20.0];
+        let down = DriveInput::Down { at, count: 1 };
+        let up = DriveInput::Up { at, count: 1 };
+        let click = DriveInput::Click { at, count: 1 };
+        context.pick_start(&tab).await.unwrap();
+        context.drive(&tab, &down).await.unwrap();
+        context.pick_cancel(&tab).await.unwrap();
+        assert_eq!(next(&mut events).await, TabEventKind::PickCancelled);
+        context.pick_start(&tab).await.unwrap();
+        context.drive(&tab, &up).await.unwrap();
+        assert!(context.picking(&tab).await.unwrap(), "no pick gets it");
+
+        // The page stays, as the server has no other for it.
+        context.drive(&tab, &down).await.unwrap();
+        let held = DriveInput::Navigate(format!("{base}/held"));
+        context.drive(&tab, &held).await.unwrap();
+        let state = context.tab(&tab).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !state.revision.opening() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the page is being replaced");
+        context.drive(&tab, &up).await.unwrap();
+        release.notify_one();
+        let picked = next(&mut events).await;
+        assert!(matches!(picked, TabEventKind::Picked { .. }), "{picked:?}");
+        assert!(!state.revision.opening(), "the page stays");
+        assert_eq!(eval(&context, &tab, "heard").await, json!([]));
+
+        // A dialog refuses the release, which then comes again.
+        context.pick_start(&tab).await.unwrap();
+        context.drive(&tab, &down).await.unwrap();
+        let alert = json!({ "expression": "setTimeout(() => alert('Hello'))" });
+        input(&context, &tab, "Runtime.evaluate", alert).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while context.dialog(&tab).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a dialog");
+        let refused = context.drive(&tab, &up).await;
+        let refused = refused.expect_err("the page is behind a dialog");
+        assert!(matches!(refused, EngineError::DialogOpen(_)), "{refused}");
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        context.pick_cancel(&tab).await.unwrap();
+        assert_eq!(next(&mut events).await, TabEventKind::PickCancelled);
+        assert!(
+            !crate::unused_but(&state.0, Duration::ZERO, 1),
+            "a press is down"
+        );
+        let out = DriveInput::Up {
+            at: [-1.0, -1.0],
+            count: 0,
+        };
+        context.drive(&tab, &out).await.unwrap();
+        assert!(crate::unused_but(&state.0, Duration::ZERO, 1));
+        assert_eq!(eval(&context, &tab, "heard").await, json!([]));
+
+        // So does one that the caller gave up on, as the page was busy.
+        context.pick_start(&tab).await.unwrap();
+        context.drive(&tab, &down).await.unwrap();
+        let busy = "setTimeout(() => { const end = Date.now() + 500; while (Date.now() < end); })";
+        input(
+            &context,
+            &tab,
+            "Runtime.evaluate",
+            json!({ "expression": busy }),
+        )
+        .await;
+        let up = tokio::time::timeout(Duration::from_millis(50), context.drive(&tab, &up));
+        assert!(up.await.is_err(), "the page is busy");
+        context.drive(&tab, &out).await.unwrap();
+        let picked = next(&mut events).await;
+        assert!(matches!(picked, TabEventKind::Picked { .. }), "{picked:?}");
+        assert_eq!(eval(&context, &tab, "heard").await, json!([]));
+
+        // A form whose control hides its shadow root is picked like another.
+        context.pick_start(&tab).await.unwrap();
+        let at = [20.0, 60.0];
+        let form = DriveInput::Click { at, count: 1 };
+        context.drive(&tab, &form).await.unwrap();
+        let picked = next(&mut events).await;
+        assert!(matches!(picked, TabEventKind::Picked { .. }), "{picked:?}");
+        context.drive(&tab, &click).await.unwrap();
+        let heard = json!(["mousedown", "mouseup", "click"]);
+        assert_eq!(eval(&context, &tab, "heard").await, heard);
+    }
+
+    /// The highlight follows the pointer onto a frame, whose page alone gets
+    /// the pointer's moves.
+    #[tokio::test]
+    async fn the_highlight_reaches_a_frame() {
+        let page = "data:text/html,<style>* { margin: 0 }</style><h1>head</h1>\
+            <iframe style='width: 200px; height: 90px; border: 0; display: block'></iframe>";
+        let (_chromium, context, tab) = setup_at(page).await;
+        context.pick_start(&tab).await.unwrap();
+        for y in [10.0, 80.0] {
+            let at = [20.0, y];
+            let moved = DriveInput::Move { at, pressed: false };
+            context.drive(&tab, &moved).await.unwrap();
+        }
+        let state = context.tab(&tab).await.unwrap();
+        let whole = json!({ "depth": -1, "pierce": true });
+        let document = context
+            .cdp
+            .call(Some(&state.session), "DOM.getDocument", whole)
+            .await
+            .unwrap();
+        let framed = "width: 200px !important; height: 90px !important";
+        assert!(document.to_string().contains(framed), "{document}");
     }
 }

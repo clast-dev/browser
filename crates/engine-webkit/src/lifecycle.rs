@@ -126,15 +126,53 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             crate::pointer::note_button(event, true);
             crate::pointer::note_press(self, event);
+            if crate::pointer::picks(self, event) {
+                return;
+            }
             // SAFETY: forward the press to WebKit.
             unsafe { msg_send![super(self), mouseDown: event] }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            if !crate::pointer::drags_pick(self, event) {
+                // SAFETY: forward the move to WebKit.
+                unsafe { msg_send![super(self), mouseDragged: event] }
+            }
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
             crate::pointer::note_press(self, event);
+            if crate::pointer::picks(self, event) {
+                return;
+            }
             // SAFETY: forward the press to WebKit.
             unsafe { msg_send![super(self), rightMouseDown: event] }
+        }
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, event: &NSEvent) {
+            if !crate::pointer::releases_pick(self, event) {
+                // SAFETY: forward the release to WebKit.
+                unsafe { msg_send![super(self), rightMouseUp: event] }
+            }
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            if !crate::pointer::picks(self, event) {
+                // SAFETY: forward the press to WebKit.
+                unsafe { msg_send![super(self), otherMouseDown: event] }
+            }
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            if !crate::pointer::releases_pick(self, event) {
+                // SAFETY: forward the release to WebKit.
+                unsafe { msg_send![super(self), otherMouseUp: event] }
+            }
         }
 
         #[unsafe(method(keyDown:))]
@@ -147,6 +185,9 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             crate::pointer::note_button(event, false);
+            if crate::pointer::releases_pick(self, event) {
+                return;
+            }
             // SAFETY: forward the release to WebKit.
             unsafe { msg_send![super(self), mouseUp: event] }
         }

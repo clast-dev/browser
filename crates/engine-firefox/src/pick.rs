@@ -12,8 +12,8 @@
 use std::time::Duration;
 
 use clast_browser_engine::{
-    AnchorMatch, Bounds, EngineError, MAX_ANCHOR, Result, TabEventKind, TabId, anchor_expression,
-    from_page_json, picker_expression,
+    AnchorMatch, Bounds, DriveInput, EngineError, MAX_ANCHOR, Result, TabEventKind, TabId,
+    anchor_expression, from_page_json, picker_expression,
 };
 use futures_util::FutureExt as _;
 use serde::Deserialize;
@@ -45,7 +45,7 @@ const START: &str = "(id, makePicker, project, anchor, report) => {
         const described = reference ? anchor('describe', node) : null;
         report(JSON.stringify({ id, result, reference, anchor: described }));
     });
-    globalThis.clastPick = { id, cancel: pick.cancel };
+    globalThis.clastPick = { id, cancel: pick.cancel, pick: pick.pick };
 }";
 
 /// Called with the shared scripts, the anchor script's operation, the anchor
@@ -356,6 +356,67 @@ impl FirefoxContext {
         let removed = self.remove_overlay(context, id);
         let _ = tokio::time::timeout(REMOVED_WITHIN, removed).await;
         Ok(())
+    }
+
+    /// Takes a person's click while a pick runs: the picker names what is
+    /// there, and the page gets no press. `false` leaves the input to the
+    /// page. Also while the page is about to be replaced: it may stay, and
+    /// its picker answers until then.
+    pub(crate) async fn pick_takes(&self, context: &str, input: &DriveInput) -> Result<bool> {
+        let up = matches!(input, DriveInput::Up { .. });
+        let (pick, at) = {
+            let mut tabs = lock(&self.tabs);
+            let Some(page) = tabs.0.get_mut(context) else {
+                return Ok(false);
+            };
+            let pick = page.picking.as_ref().map(|pick| pick.id);
+            let at = match input {
+                DriveInput::Down { .. } => {
+                    page.pick_pressed = pick;
+                    None
+                }
+                // The page has no button down.
+                DriveInput::Move { pressed: true, .. } if page.pick_pressed.is_some() => {
+                    return Ok(true);
+                }
+                DriveInput::Up { at, .. } => match page.pick_pressed {
+                    None => return Ok(false),
+                    // Outside the page, the service lets go of the button.
+                    owner if owner == pick => Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0),
+                    // Its pick is over, and no other one gets it.
+                    _ => None,
+                },
+                DriveInput::Click { at, .. } => Some(*at),
+                DriveInput::RightClick { .. } => None,
+                _ => return Ok(false),
+            };
+            (pick, at)
+        };
+        if pick.is_none() && !up {
+            return Ok(false);
+        }
+        let mut picked = Ok(String::new());
+        if let (Some(pick), Some([x, y])) = (pick, at) {
+            let script = format!(
+                "(() => {{
+                    if (globalThis.clastPick?.id === {pick}) clastPick.pick({x}, {y});
+                    return '';
+                }})()"
+            );
+            picked = self
+                .unless_dialog(context, self.evaluate(context, script))
+                .await;
+        }
+        // Not before: a release that failed, or that nobody waited for, comes
+        // again, also at a hand back. The service counts one that a dialog
+        // interrupts as a release.
+        if up
+            && matches!(picked, Ok(_) | Err(EngineError::DialogOpened(_)))
+            && let Some(page) = lock(&self.tabs).0.get_mut(context)
+        {
+            page.pick_pressed = None;
+        }
+        picked.map(|_| true)
     }
 
     /// Has the overlay removed without waiting for it.

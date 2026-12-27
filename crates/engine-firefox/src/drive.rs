@@ -670,6 +670,9 @@ impl FirefoxContext {
         use DriveInput as D;
         let in_use = self.awake(tab).await?;
         let context: &String = &in_use;
+        if self.pick_takes(context, input).await? {
+            return Ok(Driven::Done);
+        }
         // As for a Chromium tab, input to a page that is being replaced is
         // dropped; a release still lets go of the button.
         let ends = matches!(input, D::Compose { text, .. } if text.is_empty());

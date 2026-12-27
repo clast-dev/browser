@@ -2306,8 +2306,9 @@ pub trait Context: Send + Sync + 'static {
     }
 
     /// Starts picking on the tab: the page shows a hover highlight, a click
-    /// picks the element under the pointer (the page never sees that click)
-    /// and Escape cancels. The result arrives as one
+    /// picks the element under the pointer and Escape cancels. The engine
+    /// keeps a person's presses from the page and its frames meanwhile, and
+    /// asks the overlay what is at the click. The result arrives as one
     /// [`TabEventKind::Picked`] or [`TabEventKind::PickCancelled`]; the
     /// overlay leaves nothing behind either way. Closing the tab ends a
     /// pending pick without a result event. Fails with [`EngineError::Busy`]

@@ -34,6 +34,11 @@ pub(super) struct PickerState {
     tab: TabId,
     events: broadcast::WeakSender<TabEvent>,
     active: Cell<Option<Active>>,
+    /// The person's buttons that are down for a pick, each with its pick. It
+    /// has none for a later press of the click that ended one.
+    pressed: RefCell<Vec<(isize, Option<u64>)>>,
+    /// The newest press was such a one.
+    took: Cell<bool>,
     picked: RefCell<PickedRefs>,
     markers: Markers,
     passwords: Retained<PasswordHandler>,
@@ -108,6 +113,8 @@ impl Picker {
             tab,
             events,
             active: Cell::new(None),
+            pressed: RefCell::default(),
+            took: Cell::default(),
             picked: RefCell::default(),
             markers: Markers::default(),
             passwords,
@@ -197,6 +204,42 @@ impl Picker {
             picker.cancel_id(active.id);
             let _ = reply.send(result.map(|_| ()));
         });
+    }
+
+    /// Takes a button the person presses while a pick runs: neither the page
+    /// nor a page in one of its frames hears of the press. With `again`, it
+    /// belongs to the click before, which may have ended the pick.
+    pub(super) fn takes_press(&self, button: isize, again: bool) -> bool {
+        let state = self.ivars();
+        let pick = state.active.get().map(|active| active.id);
+        let taken = pick.is_some() || again && state.took.get();
+        state.took.set(taken);
+        let mut pressed = state.pressed.borrow_mut();
+        pressed.retain(|(down, _)| *down != button);
+        if taken {
+            pressed.push((button, pick));
+        }
+        taken
+    }
+
+    pub(super) fn has_press(&self, button: isize) -> bool {
+        let pressed = self.ivars().pressed.borrow();
+        pressed.iter().any(|(down, _)| *down == button)
+    }
+
+    /// Takes the release of such a press, with the pick it was for.
+    pub(super) fn takes_release(&self, button: isize) -> Option<Option<u64>> {
+        let mut pressed = self.ivars().pressed.borrow_mut();
+        let at = pressed.iter().position(|(down, _)| *down == button)?;
+        Some(pressed.remove(at).1)
+    }
+
+    /// Has pick `id` pick what is at the viewport point, unless it is over.
+    pub(super) fn pick(&self, view: &WKWebView, id: u64, [x, y]: [f64; 2]) {
+        if self.matches(id) {
+            let script = format!("globalThis.__clastPicker?.pick({id}, {x}, {y}) ?? 'ok'");
+            page::evaluate_script(view, &script, |_| {});
+        }
     }
 
     pub(super) fn invalidate(&self, view: &WKWebView) {

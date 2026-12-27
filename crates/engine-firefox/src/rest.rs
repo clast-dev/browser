@@ -62,6 +62,7 @@ impl Page {
             && self.dialog.borrow().is_none()
             && self.picking.is_none()
             && self.starting_pick.is_none()
+            && self.pick_pressed.is_none()
             && self.pressed.is_none()
             && self.keys.try_lock().is_ok()
     }

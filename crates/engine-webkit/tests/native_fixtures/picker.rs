@@ -10,7 +10,7 @@ use clast_browser_engine::{
     AnchorMatch, Area, Context, Engine, MarkerPlacement, MarkerTarget, OverlayItem, PageSnapshot,
     TabEvent, TabEventKind, TabId, anchor_expression,
 };
-use clast_browser_engine_webkit::{WebKitContext, WebKitEngine};
+use clast_browser_engine_webkit::{Mouse, WebKitContext, WebKitEngine};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol, ProtocolObject};
@@ -81,7 +81,8 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
     fixture.a_stale_cancel_does_not_end_a_newer_pick(mtm);
     fixture.enter_on_a_focused_button_picks_that_button();
     fixture.pagehide_removes_the_overlay_and_ends_the_pick();
-    fixture.the_clicked_element_stays_picked_when_the_layout_shifts();
+    fixture.no_page_sees_the_click_that_picks();
+    fixture.the_highlight_reaches_a_disabled_button_and_a_frame();
     fixture.a_picked_div_resolves_after_reload();
     fixture.markers_follow_scroll_and_stay_outside_the_page();
     fixture.an_anchor_lookup_requires_a_unique_match_in_the_same_context();
@@ -730,28 +731,119 @@ impl PickerFixture<'_> {
         println!("pagehide_removes_the_overlay_and_ends_the_pick passed");
     }
 
-    fn the_clicked_element_stays_picked_when_the_layout_shifts(&mut self) {
+    /// Neither the page, whose own `window` listener is older than the pick,
+    /// nor a page in one of its frames hears of the press (#981, #751).
+    fn no_page_sees_the_click_that_picks(&mut self) {
+        self.navigate("counter.html");
         self.eval(
             r#"
-            addEventListener('click', () => {
-                document.querySelector('button').style.transform = 'translateX(200px)';
-            }, { capture: true, once: true });
+            document.head.insertAdjacentHTML('beforeend', `<style>* { margin: 0 }
+                body > * { position: absolute; left: 0; width: 200px; height: 40px; border: 0 }
+                </style>`);
+            window.heard = [];
+            for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click',
+                'auxclick', 'contextmenu'])
+                addEventListener(type, (e) => heard.push(type), true);
+            addEventListener('message', (e) => heard.push(e.data));
+            const button = `<style>* { margin: 0 }</style>
+                <button style='width: 200px; height: 40px'`;
+            document.body.innerHTML = `
+                <button id=off disabled style='top: 0'>off</button>
+                <iframe id=same style='top: 50px'
+                    srcdoc="${button} onmousedown='parent.heard.push(1)'>in</button>"></iframe>
+                <iframe id=other style='top: 100px' src="data:text/html,${encodeURIComponent(
+                    button + ` onmousedown='parent.postMessage(2, "*")'>in</button>`)}"></iframe>
+                <video id=film controls style='top: 150px'></video>
+                <button id=on style='top: 200px'>on</button>`;
+            document.body.insertAdjacentHTML('beforeend', '<i id=loaded hidden></i>');
+            Promise.all([...document.querySelectorAll('iframe')].map(
+                (frame) => new Promise((done) => frame.onload = done)
+            )).then(() => { loaded.title = 'yes'; });
             'ok'
         "#,
         );
-        let snapshot = self.snapshot();
+        wait(self.run_loop, || {
+            (self.eval("loaded.title") == "yes").then_some(())
+        });
+        for (id, y) in [
+            ("off", 20.0),
+            ("same", 70.0),
+            ("other", 120.0),
+            ("film", 170.0),
+            ("on", 220.0),
+        ] {
+            self.start();
+            let at = [20.0, y];
+            press_at(self.view, self.window, at, RIGHT);
+            press_at(self.view, self.window, at, LEFT);
+            let (.., anchor) = picked(self.run_loop, self.tab, &mut self.events);
+            let anchor = anchor.expect("an anchor");
+            assert!(anchor.contains(&format!("\"{id}\"")), "{id}: {anchor}");
+            // The second press of a double-click, with the pick over.
+            press_times(self.view, self.window, at, LEFT, 2);
+        }
+        assert_eq!(self.eval("JSON.stringify(heard)"), "[]");
+        // A press belongs to the pick it was made for, not to the next.
+        let [down, up] = LEFT;
         self.start();
-        self.click("Add one");
-        self.picked_button(&snapshot, "Add one");
-        assert_eq!(
-            self.eval("document.querySelector('button').style.transform"),
-            "translateX(200px)"
+        press_at(self.view, self.window, [20.0, 220.0], [down]);
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            context.pick_cancel(&tab).await.unwrap();
+        });
+        self.cancelled();
+        self.start();
+        press_at(self.view, self.window, [20.0, 220.0], [up]);
+        assert_eq!(self.eval("JSON.stringify(heard)"), "[]");
+        press_at(self.view, self.window, [20.0, 20.0], LEFT);
+        let (.., anchor) = picked(self.run_loop, self.tab, &mut self.events);
+        let anchor = anchor.expect("an anchor");
+        assert!(anchor.contains("\"off\""), "{anchor}");
+        // The page has its clicks again, also in a frame.
+        press_at(self.view, self.window, [20.0, 70.0], LEFT);
+        wait(self.run_loop, || {
+            (self.eval("JSON.stringify(heard)") == "[1]").then_some(())
+        });
+        press_at(self.view, self.window, [20.0, 220.0], LEFT);
+        wait(self.run_loop, || {
+            self.eval("JSON.stringify(heard)")
+                .ends_with("\"click\"]")
+                .then_some(())
+        });
+        println!("no_page_sees_the_click_that_picks passed");
+    }
+
+    /// The page hears of no move over a disabled button or a frame.
+    fn the_highlight_reaches_a_disabled_button_and_a_frame(&mut self) {
+        self.client_eval(
+            "(() => { const attach = Element.prototype.attachShadow;
+            Element.prototype.attachShadow = function (init) {
+                return (globalThis.overlay = attach.call(this, init));
+            }; return 'ok'; })()",
         );
-        assert_eq!(
-            self.eval("document.querySelector('h1').textContent"),
-            "Count: 1"
-        );
-        println!("the_clicked_element_stays_picked_when_the_layout_shifts passed");
+        self.start();
+        for (y, top) in [
+            (220.0, "200px"),
+            (20.0, "0px"),
+            (220.0, "200px"),
+            (70.0, "50px"),
+        ] {
+            let (context, tab) = (self.context.clone(), self.tab.clone());
+            run_on_worker(self.runtime, self.run_loop, async move {
+                let moved = Mouse::Move {
+                    at: [20.0, y],
+                    held: false,
+                };
+                context.mouse(&tab, moved).await.unwrap();
+            });
+            assert_eq!(self.client_eval("overlay.firstChild.style.top"), top, "{y}");
+        }
+        let (context, tab) = (self.context.clone(), self.tab.clone());
+        run_on_worker(self.runtime, self.run_loop, async move {
+            context.pick_cancel(&tab).await.unwrap();
+        });
+        self.cancelled();
+        println!("the_highlight_reaches_a_disabled_button_and_a_frame passed");
     }
 
     fn closes_tab(&mut self) {
@@ -862,16 +954,37 @@ fn click_button(run_loop: &NSRunLoop, view: &WKWebView, window: &NSWindow, name:
 }
 
 fn click_at(view: &WKWebView, window: &NSWindow, point: &str) {
-    let [x, y]: [f64; 2] = serde_json::from_str(point).unwrap();
+    press_at(view, window, serde_json::from_str(point).unwrap(), LEFT);
+}
+
+const LEFT: [NSEventType; 2] = [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp];
+const RIGHT: [NSEventType; 2] = [NSEventType::RightMouseDown, NSEventType::RightMouseUp];
+
+fn press_at<const N: usize>(
+    view: &WKWebView,
+    window: &NSWindow,
+    at: [f64; 2],
+    button: [NSEventType; N],
+) {
+    press_times(view, window, at, button, 1);
+}
+
+fn press_times<const N: usize>(
+    view: &WKWebView,
+    window: &NSWindow,
+    [x, y]: [f64; 2],
+    button: [NSEventType; N],
+    clicks: isize,
+) {
     let local_y = if view.isFlipped() {
         y
     } else {
         view.bounds().size.height - y
     };
     let point = view.convertPoint_toView(NSPoint::new(x, local_y), None);
-    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+    for kind in button {
         let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind, point, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, 0, 1, 1.0,
+            kind, point, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, 0, clicks, 1.0,
         ).unwrap();
         window.sendEvent(&event);
     }
