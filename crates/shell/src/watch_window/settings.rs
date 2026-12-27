@@ -75,9 +75,9 @@ const OFFER: Offer = Offer {
     },
     size_hint: None,
     restarts: false,
-    // Only the cursor preview moves, and the section is not here yet. Before it
-    // comes, its four pages must share one renderer: some Vulkan loaders crash
-    // when several start at once (#830).
+    // Only the cursor preview moves, and the section is not here yet. Its pages
+    // make GPU devices of their own. Some Vulkan loaders crash when a device
+    // comes or goes while another thread uses one, as this window does (#830).
     reduce_motion: || false,
 };
 
