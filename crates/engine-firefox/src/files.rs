@@ -30,6 +30,8 @@ use crate::{CALL, Opened, SANDBOX, SCRIPT_FAILED, Tabs, adopt, dom_function, loc
 const TELLS_WITHIN: Duration = Duration::from_millis(500);
 /// How long Firefox gets to end a download.
 const STOPS_WITHIN: Duration = Duration::from_secs(5);
+/// How long after a failure Firefox is told again whether to take downloads.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// Run in the page's own world as a document starts, where alone it reaches an
 /// input that is in no document: its events pass no window.
@@ -46,11 +48,23 @@ const HUSH: &str = "() => {
             return false;
         }
     };
+    // Only this keeps an input that the page dropped until its answer.
+    const asking = new Set();
+    const { add, delete: remove } = Set.prototype;
     const hush = (event) => {
-        if (event.isTrusted && picks(target(event))) apply(stop, event, []);
+        const node = target(event);
+        if (event.isTrusted && picks(node)) {
+            apply(stop, event, []);
+            apply(add, asking, [node]);
+        } else {
+            apply(remove, asking, [node]);
+        }
     };
+    const answered = (event) => apply(remove, asking, [target(event)]);
     const quiet = (node) => {
-        if (picks(node)) apply(listen, node, ['cancel', hush, true]);
+        if (!picks(node)) return;
+        apply(listen, node, ['cancel', hush, true]);
+        apply(listen, node, ['change', answered, true]);
     };
     apply(listen, window, ['cancel', hush, true]);
     apply(listen, window, ['click', (event) => quiet(target(event)), true]);
@@ -67,20 +81,16 @@ const HUSH: &str = "() => {
 }";
 
 const CANCEL: &str = "(input) => { input.dispatchEvent(new Event('cancel', { bubbles: true })); }";
-/// Only this sandbox sees the property.
-const BEFORE_CHOICE: &str = "(input) => {
-    const heard = new AbortController();
-    input.clastHeard = heard;
-    for (const type of ['input', 'change']) {
-        input.addEventListener(type, () => heard.abort(), { capture: true, signal: heard.signal });
-    }
+/// Firefox keeps the files of an input, and tells its page of a cancel, when the
+/// chosen ones have the same names, sizes and types: it does not compare what is
+/// in them. An empty input takes every choice. Only this sandbox sees the
+/// property.
+const EMPTY: &str = "(input) => {
+    input.clastFiles = new DataTransfer();
+    for (const file of input.files) input.clastFiles.items.add(file);
+    input.value = '';
 }";
-/// Firefox answers a choice of the files an input has already with a cancel.
-const AFTER_CHOICE: &str = "(input) => {
-    if (input.clastHeard.signal.aborted) return;
-    input.clastHeard.abort();
-    input.dispatchEvent(new Event('cancel', { bubbles: true }));
-}";
+const PUT_BACK: &str = "(input) => { input.files = input.clastFiles.files; }";
 
 /// What Firefox reports of files, in its order.
 #[derive(Clone)]
@@ -416,9 +426,11 @@ impl Source {
             }
             told.held.extend(document.held);
         }
-        // Read last: a report of an edit comes before the answers.
-        if let Some(page) = lock(&self.tabs).0.get(&asker.top) {
-            told.held.extend(page.passwords.values());
+        // Taken last: a report of an edit comes before the answers. What they
+        // name stays known after its field is empty.
+        if let Some(page) = lock(&self.tabs).0.get_mut(&asker.top) {
+            page.passwords.seen(std::mem::take(&mut told.held));
+            told.held = page.passwords.values();
         }
         told
     }
@@ -434,15 +446,17 @@ impl Source {
     }
 
     async fn choose(&self, context: &str, input: &str, paths: Vec<String>) -> Result<()> {
-        self.on_input(context, input, BEFORE_CHOICE).await?;
+        self.on_input(context, input, EMPTY).await?;
         let files = json!({
             "context": context,
             "element": { "sharedId": input },
             "files": paths,
         });
-        self.bidi.call("input.setFiles", files, CALL).await?;
-        self.on_input(context, input, AFTER_CHOICE).await?;
-        Ok(())
+        let chosen = self.bidi.call("input.setFiles", files, CALL).await;
+        if chosen.is_err() {
+            let _ = self.on_input(context, input, PUT_BACK).await;
+        }
+        chosen.map(drop)
     }
 }
 
@@ -468,17 +482,6 @@ enum Progress {
     Running,
     Complete,
     Failed,
-}
-
-/// What Firefox does with a download that begins.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    /// It loads it.
-    Allows,
-    /// It ends it on its own.
-    Denies,
-    /// One of the two.
-    Changing,
 }
 
 #[derive(Clone)]
@@ -521,7 +524,10 @@ impl Actor {
     ) {
         let mut attached = self.ask.apps.attached();
         attached.mark_changed();
-        let mut mode = Mode::Denies;
+        // Whether Firefox ends each download on its own.
+        let mut denies = true;
+        // When to tell it again, after it did not take the last word.
+        let mut again = None;
         loop {
             tokio::select! {
                 biased;
@@ -531,20 +537,25 @@ impl Actor {
                     if changed.is_err() || state == AppState::Closed {
                         break;
                     }
-                    mode = self.set_mode(state == AppState::Attached).await;
+                    let allowed = state == AppState::Attached;
+                    let set = self.set_behavior(allowed).await;
+                    again = set.is_err().then(|| Instant::now() + AGAIN);
                     // These may have begun before the change.
                     for _ in 0..events.len() {
                         let Ok(event) = events.try_recv() else { break };
-                        self.event(event, Mode::Changing);
+                        self.event(event, false);
                     }
+                    denies = set.is_ok() && !allowed;
                 }
+                () = tokio::time::sleep_until(again.unwrap_or_else(Instant::now).into()),
+                    if again.is_some() => attached.mark_changed(),
                 Some(done) = self.work.join_next(), if !self.work.is_empty() => match done {
                     Ok(Done::Download(id)) => drop(self.downloads.remove(&id)),
                     Ok(Done::Picker(key)) => drop(self.pickers.remove(&key)),
                     Err(_) => break,
                 },
                 event = events.recv() => match event {
-                    Some(event) => self.event(event, mode),
+                    Some(event) => self.event(event, denies),
                     None => break,
                 },
             }
@@ -557,20 +568,16 @@ impl Actor {
         join_all(downloads.map(|download| source.downloads.stop(&source.bidi, download))).await;
     }
 
-    async fn set_mode(&self, attached: bool) -> Mode {
+    async fn set_behavior(&self, allowed: bool) -> Result<Value> {
         let source = &self.ask.source;
-        let behavior = source.behavior(attached);
+        let behavior = source.behavior(allowed);
         let set = source
             .bidi
             .call("browser.setDownloadBehavior", behavior, CALL);
-        match set.await {
-            Ok(_) if attached => Mode::Allows,
-            Ok(_) => Mode::Denies,
-            Err(_) => Mode::Changing,
-        }
+        set.await
     }
 
-    fn event(&mut self, event: FileEvent, mode: Mode) {
+    fn event(&mut self, event: FileEvent, denies: bool) {
         match event {
             FileEvent::Begins {
                 download,
@@ -582,7 +589,7 @@ impl Actor {
                 let of = asker.and_then(|asker| Some((source.tab(&asker.top)?, asker)));
                 let elsewhere = user_context.is_some_and(|id| id != source.user_context);
                 if of.is_some() || !elsewhere {
-                    self.begins(download, url, of, mode);
+                    self.begins(download, url, of, denies);
                 }
             }
             FileEvent::Ends { id, complete } => {
@@ -627,20 +634,24 @@ impl Actor {
         }
     }
 
-    /// `of` is the page that began it, unless that is gone.
-    fn begins(&mut self, download: Running, url: String, of: Option<(TabId, Asker)>, mode: Mode) {
+    /// `of` is the page that began it, unless that is gone. `denies` says that
+    /// Firefox ends it.
+    fn begins(
+        &mut self,
+        download: Running,
+        url: String,
+        mut of: Option<(TabId, Asker)>,
+        denies: bool,
+    ) {
         let ask = self.ask.clone();
-        if let Some((tab, _)) = of.as_ref().filter(|_| mode != Mode::Allows) {
-            let outcome = match *ask.apps.attached().borrow() {
-                AppState::Attached => FileOutcome::Refused,
-                _ => FileOutcome::NoApp,
-            };
-            ask.report(tab, FileActivity::Download, outcome, None);
+        if (denies || *ask.apps.attached().borrow() != AppState::Attached)
+            && let Some((tab, _)) = of.take()
+        {
+            ask.report(&tab, FileActivity::Download, FileOutcome::NoApp, None);
         }
-        if mode == Mode::Denies {
+        if denies {
             return;
         }
-        let of = of.filter(|_| mode == Mode::Allows);
         let of = of.map(|of| (ask.apps.moment(&of.0), of));
         self.downloads.insert(download.id.clone(), download.clone());
         self.work.spawn(async move {
@@ -677,41 +688,35 @@ impl Ask {
         self.apps.report(tab, activity, outcome, request);
     }
 
-    async fn for_download(
-        &self,
-        tab: &TabId,
-        asker: &Asker,
-        moment: Moment,
-        mut want: AppWant,
-    ) -> Option<AppDecision> {
-        let Told { origin, held, all } = self.source.told(asker).await;
-        if !self.source.shows(asker) {
-            let refused = FileOutcome::Refused;
-            self.report(tab, FileActivity::Download, refused, None);
-            return None;
-        }
-        // Either text can hold a password that a busy page did not name.
-        if let AppWant::Download { url, filename } = &mut want
-            && !all
-        {
-            *url = origin_of(url);
-            "download".clone_into(filename);
-        }
-        self.apps.request_since(moment, tab, origin, want, &held)
-    }
-
     /// Asks about a download of the tab's page, and brings its file to its place.
     /// Whether an app wanted it.
     async fn download(
         &self,
         (tab, asker): &(TabId, Asker),
         moment: Moment,
-        url: String,
+        mut url: String,
         download: &Running,
     ) -> bool {
-        let filename = download.name.clone();
+        let Told { origin, held, all } = self.source.told(asker).await;
+        // It broke off, or Firefox still refused it: the app attached just now.
+        let failed = *download.progress.borrow() == Progress::Failed;
+        if failed || !self.source.shows(asker) {
+            let outcome = match failed {
+                true => FileOutcome::Failed,
+                false => FileOutcome::Refused,
+            };
+            self.report(tab, FileActivity::Download, outcome, None);
+            return false;
+        }
+        let mut filename = download.name.clone();
+        // Either text can hold a password that a busy page did not name.
+        if !all {
+            url = origin_of(&url);
+            "download".clone_into(&mut filename);
+        }
         let want = AppWant::Download { url, filename };
-        let Some(mut asked) = self.for_download(tab, asker, moment, want).await else {
+        let asked = self.apps.request_since(moment, tab, origin, want, &held);
+        let Some(mut asked) = asked else {
             return false;
         };
         let Some(outcome) = self.outcome(&mut asked, download).await else {

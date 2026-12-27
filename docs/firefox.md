@@ -211,7 +211,11 @@ engine does it:
   `HTMLElement.prototype.click` and `HTMLInputElement.prototype.showPicker`.
   Two kinds of input still hear the early `cancel`: one in a closed shadow
   root, and one outside the document that gets its click through
-  `dispatchEvent`. A chosen file arrives there too.
+  `dispatchEvent`. A chosen file arrives there too, but Firefox may have thrown
+  the second kind away by then when the page keeps no reference to it.
+- A choice always replaces the files of the input, and the page hears `change`,
+  also when an app chooses the same file again. Firefox by itself would take
+  another file of the same name and size for the same one and keep the old.
 - The questions leave out what the tab's password fields hold and held. When a
   document of the tab does not say that within half a second, the app sees only
   the origin of the download's address, and `download` as its name.

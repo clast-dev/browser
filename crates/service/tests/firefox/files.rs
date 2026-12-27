@@ -18,13 +18,14 @@ const PAGE: &str = "<title>Files</title>
 <a href='/report.txt'>Report</a>
 <a href='/shown.pdf'>Shown document</a>
 <input type=password aria-label=Password>
+<button onclick='prefill()'>Fill and download</button>
 <button onclick='copy()'>Download with password</button>
 <input type=file id=cleared aria-label='Cleared input'>
 <output id=log></output>
 <script>
-  const note = (event) => {
-    const files = [...event.target.files].map((file) => file.name).join();
-    log.textContent += `${event.type}(${files}) `;
+  const note = async (event) => {
+    const files = [...event.target.files].map((file) => file.text());
+    log.textContent += `${event.type}(${await Promise.all(files)}) `;
     if (parent !== self) parent.postMessage(log.textContent, '*');
   };
   const listen = (input) => {
@@ -44,9 +45,13 @@ const PAGE: &str = "<title>Files</title>
     listen(input);
     input.click();
   }
+  const field = document.querySelector('[type=password]');
+  function prefill() {
+    field.value = 'prefilled-secret';
+    document.querySelector('[href=\"/report.txt\"]').click();
+  }
   function copy() {
     const link = document.createElement('a');
-    const field = document.querySelector('[type=password]');
     const secret = field.value;
     field.value = '';
     link.href = '/report.txt?p=' + secret;
@@ -391,20 +396,22 @@ async fn firefox_puts_chosen_files_in_the_input_that_asked() {
         ..
     } = workspace(&service).await;
     let folder = tempfile::tempdir().unwrap();
-    let [one, two] = ["one.txt", "two.txt"].map(|name| folder.path().join(name));
-    for file in [&one, &two] {
-        std::fs::write(file, "content").unwrap();
-    }
+    // Of one name and size, which Firefox takes for the same file.
+    let [one, two] = ["one", "two"].map(|content| {
+        let file = folder.path().join(content).join("file.txt");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, content).unwrap();
+        file
+    });
     let tab = agent.open_tab(Some(&site.url)).await.unwrap();
     let mut logged = Vec::new();
-    // The last choice is the file the input has, which no browser calls a change.
     for (name, answer, log) in [
         ("Attached input", AppAnswer::Refuse, "document cancel()"),
-        ("Attached input", choice(&one), "change(one.txt)"),
-        ("Pick without an input", choice(&two), "change(two.txt)"),
+        ("Attached input", choice(&one), "change(one)"),
+        ("Pick without an input", choice(&two), "change(two)"),
         // Its page takes the file and empties the input for the next one.
-        ("Cleared input", choice(&two), "change(two.txt)"),
-        ("Attached input", choice(&one), "document cancel(one.txt)"),
+        ("Cleared input", choice(&two), "change(two)"),
+        ("Attached input", choice(&two), "change(two)"),
     ] {
         click(&mut agent, &tab, name).await;
         let question = question(&mut app).await;
@@ -435,7 +442,7 @@ async fn firefox_puts_chosen_files_in_the_input_that_asked() {
         asked.push(question.request);
         if asked.len() == 1 {
             app.answer(asked[0], choice(&one)).await.unwrap();
-            noted(&mut agent, &tab, "change(one.txt)").await;
+            noted(&mut agent, &tab, "change(one)").await;
         }
     }
     person.browser().drive_end(&session, &tab).await.unwrap();
@@ -482,4 +489,31 @@ async fn an_address_that_is_a_download_loads_no_page_in_firefox() {
     click(&mut agent, &tab, "Download with password").await;
     let want = format!("{:?}", question(&mut app).await.want);
     assert!(want.contains(".txt") && !want.contains("hunter2"), "{want}");
+    // Nor what the page itself put there, seen with the question before.
+    click(&mut agent, &tab, "Fill and download").await;
+    question(&mut app).await;
+    click(&mut agent, &tab, "Download with password").await;
+    let want = format!("{:?}", question(&mut app).await.want);
+    assert!(
+        want.contains(".txt") && !want.contains("prefilled"),
+        "{want}"
+    );
+}
+
+#[tokio::test]
+async fn firefox_keeps_an_input_that_its_page_dropped_until_the_answer() {
+    let (service, site) = (Service::start().await, site().await);
+    let Workspace {
+        mut agent, mut app, ..
+    } = workspace(&service).await;
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("file.txt");
+    std::fs::write(&file, "kept").unwrap();
+    let tab = agent.open_tab(Some(&site.url)).await.unwrap();
+    click(&mut agent, &tab, "Pick without an input").await;
+    let request = question(&mut app).await.request;
+    // An idle Firefox collects its garbage in this time.
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    app.answer(request, choice(&file)).await.unwrap();
+    noted(&mut agent, &tab, "change(kept)").await;
 }
