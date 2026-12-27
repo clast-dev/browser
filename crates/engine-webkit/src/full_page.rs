@@ -1,17 +1,18 @@
-//! Full-page screenshots. WebKit's snapshot API stops at the view's bounds,
-//! and scrolling or resizing the view would move the page a person looks at.
-//! A document that overflows the view is instead drawn by WebKit as one PDF
-//! page, which leaves the view alone, and turned into pixels off the AppKit
-//! thread.
+//! Screenshots of what lies outside the view: a full page, or an element
+//! ([`draw`]). WebKit's snapshot API stops at the view's bounds, and scrolling
+//! or resizing the view would move the page a person looks at. A document that
+//! overflows the view is instead drawn by WebKit as one PDF page, which leaves
+//! the view alone, and turned into pixels off the AppKit thread.
 
 use std::cell::Cell;
 
 use block2::RcBlock;
 use clast_browser_engine::{EngineError, Result};
+use objc2::MainThreadOnly as _;
 use objc2::rc::{Weak, autoreleasepool};
 use objc2_app_kit::{NSColor, NSPDFImageRep, NSRectFill};
 use objc2_foundation::{NSData, NSError, NSPoint, NSRect, NSSize};
-use objc2_web_kit::WKWebView;
+use objc2_web_kit::{WKPDFConfiguration, WKWebView};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -56,7 +57,9 @@ pub(crate) fn screenshot(view: &WKWebView, finish: impl FnOnce(Result<Image>) + 
         let scale = unsafe { view.pageZoom() * view.magnification() };
         let size = NSSize::new(document.width * scale, document.height * scale);
         match check_size(size) {
-            Ok(()) => draw(&view, finish),
+            Ok(()) => draw(&view, None, move |pdf| {
+                finish(pdf.map(|pdf| Image::Pdf(pdf, None)));
+            }),
             Err(error) => finish(Err(error)),
         }
     });
@@ -85,7 +88,16 @@ fn fitting(view: &WKWebView, document: Document, finish: impl FnOnce(Result<Imag
     });
 }
 
-fn draw(view: &WKWebView, finish: impl FnOnce(Result<Image>) + 'static) {
+/// What of a drawing an image shows: its size, and where the drawing's top
+/// left corner goes in it.
+pub(crate) type Part = (NSSize, NSPoint);
+
+/// Draws `area` of the document, or all of it, as one PDF page.
+pub(crate) fn draw(
+    view: &WKWebView,
+    area: Option<NSRect>,
+    finish: impl FnOnce(Result<Vec<u8>>) + 'static,
+) {
     let finish = Cell::new(Some(finish));
     let callback = RcBlock::new(move |data: *mut NSData, error: *mut NSError| {
         let Some(finish) = finish.take() else { return };
@@ -96,26 +108,33 @@ fn draw(view: &WKWebView, finish: impl FnOnce(Result<Image>) + 'static) {
                 "the page's drawing is larger than {} MiB. Take element or viewport screenshots",
                 MAX_PDF >> 20
             ))),
-            (Some(data), None) => Ok(Image::Pdf(data.to_vec())),
+            (Some(data), None) => Ok(data.to_vec()),
             (None, None) => Err(engine("WebKit returned no page drawing")),
         });
     });
-    // SAFETY: A main-thread view, and an owned block that WebKit copies for
+    // SAFETY: Main-thread objects, and an owned block that WebKit copies for
     // asynchronous delivery. Without a configuration it draws the document's
     // whole bounds.
-    unsafe { view.createPDFWithConfiguration_completionHandler(None, &callback) };
+    unsafe {
+        let configuration = area.map(|area| {
+            let configuration = WKPDFConfiguration::new(view.mtm());
+            configuration.setRect(area);
+            configuration
+        });
+        view.createPDFWithConfiguration_completionHandler(configuration.as_deref(), &callback);
+    }
 }
 
-/// The PNG of a document WebKit drew, one pixel per point. A long page takes
-/// a while, so it runs off the AppKit thread. The caller waits until `by`
-/// at most: the tab's later calls wait for it.
-pub(crate) async fn png(pdf: Vec<u8>, by: Instant) -> Result<Vec<u8>> {
+/// The PNG of a document WebKit drew, or of a `part` of it, one pixel per
+/// point. A long page takes a while, so it runs off the AppKit thread. The
+/// caller waits until `by` at most: the tab's later calls wait for it.
+pub(crate) async fn png(pdf: Vec<u8>, part: Option<Part>, by: Instant) -> Result<Vec<u8>> {
     let work = async {
         let permit = RASTERIZING.acquire().await.expect("never closed");
         tokio::task::spawn_blocking(move || {
             // The work goes on when its caller stops waiting.
             let _permit = permit;
-            rasterize(&pdf)
+            rasterize(pdf, part)
         })
         .await
         .map_err(|e| engine(format!("draw the page: {e}")))?
@@ -125,29 +144,62 @@ pub(crate) async fn png(pdf: Vec<u8>, by: Instant) -> Result<Vec<u8>> {
         .map_err(|_| EngineError::Timeout("screenshot".into()))?
 }
 
-fn rasterize(pdf: &[u8]) -> Result<Vec<u8>> {
+fn rasterize(mut pdf: Vec<u8>, part: Option<Part>) -> Result<Vec<u8>> {
+    keep_colors(&mut pdf);
     autoreleasepool(|_| {
-        let page = NSPDFImageRep::imageRepWithData(&NSData::with_bytes(pdf))
+        let page = NSPDFImageRep::imageRepWithData(&NSData::with_bytes(&pdf))
             .ok_or_else(|| engine("invalid WebKit page drawing"))?;
         // The document may have grown since it was measured.
         let size = page.bounds().size;
         if page.pageCount() != 1 {
             return Err(too_large());
         }
-        let canvas = NSSize::new(size.width.ceil(), size.height.ceil());
+        let whole = NSSize::new(size.width.ceil(), size.height.ceil());
+        let (canvas, at) = part.unwrap_or((whole, NSPoint::ZERO));
         check_size(canvas)?;
         let mut drawn = false;
         let bitmap = bitmap(canvas, || {
             NSColor::whiteColor().set();
             NSRectFill(NSRect::new(NSPoint::ZERO, canvas));
-            let top = NSPoint::new(0.0, canvas.height - size.height);
-            drawn = page.drawInRect(NSRect::new(top, size));
+            let origin = NSPoint::new(at.x, canvas.height - size.height - at.y);
+            drawn = page.drawInRect(NSRect::new(origin, size));
         })?;
         if !drawn {
             return Err(engine("could not draw the page"));
         }
         encode(&bitmap)
     })
+}
+
+/// Blanks the color space of each transparency group. WebKit puts the page in
+/// one of Apple's Generic RGB, which has no saturated red, green or blue: an
+/// image or a canvas in it would lose them. Without its own, a group takes the
+/// bitmap's, as a snapshot of the view does.
+fn keep_colors(pdf: &mut [u8]) {
+    const GROUP: &[u8] = b"/Transparency";
+    let mut from = 0;
+    while let Some(at) = pdf[from..].windows(GROUP.len()).position(|w| w == GROUP) {
+        from += at + GROUP.len();
+        // `/CS 8 0 R`, wrapped anywhere.
+        let mut words = pdf[from..]
+            .split_inclusive(u8::is_ascii_whitespace)
+            .filter(|word| !word.trim_ascii().is_empty())
+            .take(4);
+        let number = |word: Option<&[u8]>| {
+            word.is_some_and(|word| word.trim_ascii().iter().all(u8::is_ascii_digit))
+        };
+        let named = words.next().is_some_and(|word| word.trim_ascii() == b"/CS")
+            && number(words.next())
+            && number(words.next());
+        let Some(end) = words
+            .next()
+            .filter(|word| named && word.trim_ascii() == b"R")
+        else {
+            continue;
+        };
+        let end = end.as_ptr_range().end as usize - pdf.as_ptr() as usize;
+        pdf[from..end].fill(b' ');
+    }
 }
 
 fn check_size(size: NSSize) -> Result<()> {
@@ -170,11 +222,20 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn only_a_groups_color_space_is_blanked() {
+        let mut pdf = b"/S /Transparency\n/CS 8 0\nR >> /CS 9 0 R /Transparency /I true".to_vec();
+        keep_colors(&mut pdf);
+        let blank = " ".repeat("\n/CS 8 0\nR ".len());
+        let want = format!("/S /Transparency{blank}>> /CS 9 0 R /Transparency /I true");
+        assert_eq!(String::from_utf8(pdf).unwrap(), want);
+    }
+
     #[tokio::test]
     async fn a_stuck_drawing_does_not_hold_the_next_caller() {
         let _stuck = RASTERIZING.acquire().await.unwrap();
         let by = Instant::now() + Duration::from_millis(20);
-        let late = png(Vec::new(), by).await;
+        let late = png(Vec::new(), None, by).await;
         assert!(matches!(late, Err(EngineError::Timeout(_))), "{late:?}");
     }
 }
