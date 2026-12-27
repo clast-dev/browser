@@ -84,6 +84,8 @@ pub(super) struct Notes {
     updates: Option<Rc<RefCell<mpsc::Receiver<watched_notes::Update>>>>,
     /// An Annotate the worker has not answered yet.
     arming: bool,
+    /// The reply in the panel gets the keys once the pick is over.
+    back_to_reply: bool,
     editor: Option<Editor>,
     /// The words of an Add the worker has not answered yet.
     adding: Option<SharedString>,
@@ -153,6 +155,7 @@ impl Notes {
             commands: None,
             updates: None,
             arming: false,
+            back_to_reply: false,
             editor: None,
             adding: None,
             lost: Vec::new(),
@@ -246,6 +249,7 @@ impl WatchWindow {
                 || editor.is_some_and(|editor| editor.unfinished(cx).is_some());
             let cancelling = self.picker() == Some(&PickerState::Cancelling);
             if self.annotating() && self.control.dialog.is_none() && !writing && !cancelling {
+                self.notes.back_to_reply = true;
                 self.cancel_pick(window, cx);
                 return Some(unsent);
             }
@@ -267,16 +271,14 @@ impl WatchWindow {
         }
     }
 
-    /// The person picks, and has no editor yet: the window has the keys.
-    fn pick_has_keys(&self) -> bool {
-        self.annotating() && self.notes.editor.is_none()
-    }
-
-    /// The pick is over: a reply they were writing gets the keys back.
+    /// The pick is over: the reply it was for gets the keys back, unless a
+    /// dialog of the page has the panel's place.
     fn focus_reply(&mut self, window: &mut Window, cx: &mut App) {
-        if self.panel_is_drawn(window)
+        if self.notes.back_to_reply
+            && self.panel_is_drawn(window)
             && let Some(field) = self.notes.view.read(cx).edit_focus(cx)
         {
+            self.notes.back_to_reply = false;
             self.focus_field(field, window, cx);
         }
     }
@@ -342,15 +344,12 @@ impl WatchWindow {
     /// The watch or its worker is over, and any pick with it. A worker that
     /// still runs answers what it has. The notes stay on show.
     pub(super) fn stop_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picking = self.pick_has_keys();
         self.close_editor(window, cx);
         let notes = &mut self.notes;
         notes.commands = None;
         notes.arming = false;
         notes.frame.notes.end_picks();
-        if picking {
-            self.focus_reply(window, cx);
-        }
+        self.focus_reply(window, cx);
     }
 
     fn act_on_notes(
@@ -382,7 +381,9 @@ impl WatchWindow {
     }
 
     fn start_pick(&mut self, action: NotesAction, window: &mut Window, cx: &mut Context<Self>) {
+        let for_reply = matches!(action, NotesAction::PickAgain { .. });
         if self.act_on_notes(action, window, cx) {
+            self.notes.back_to_reply = for_reply;
             // The window has the keys: Escape ends the pick.
             self.focus.focus(window, cx);
         }
@@ -486,7 +487,7 @@ impl WatchWindow {
             self.notes_ended(error, window, cx);
             return;
         }
-        let picking = self.pick_has_keys();
+        let picking = self.annotating();
         if done == Done::Annotate {
             self.notes.arming = false;
         }
@@ -508,7 +509,7 @@ impl WatchWindow {
         let connected = before.active().is_some();
         self.notes.shown |= connected && drafts(&frame) > drafts(before);
         let view = self.notes.view.clone();
-        let (lost, picked, gone) = view.update(cx, |view, cx| {
+        let (lost, gone, picked) = view.update(cx, |view, cx| {
             let (words, field) = (view.unsent(cx), view.edit_focus(cx));
             view.set_frame(&frame, cx);
             let kept = view.edit_focus(cx).is_some();
@@ -517,9 +518,10 @@ impl WatchWindow {
             }
             let gone = field.filter(|_| view.edit_focus(cx).is_none());
             let picked = view.take_reply_focus(cx).is_some();
-            (words.filter(|_| !kept), picked, gone)
+            (words.filter(|_| !kept), gone, picked)
         });
         self.notes.lost.extend(lost);
+        self.notes.back_to_reply |= picked;
         if let Some(field) = gone {
             self.field_gone(&field);
         }
@@ -528,7 +530,7 @@ impl WatchWindow {
             self.notes.error = error;
         }
         self.show_target(window, cx);
-        if picked || picking && !self.annotating() {
+        if picking && !self.annotating() {
             self.focus_reply(window, cx);
         }
         self.clear_unsent_notice(cx);
@@ -1496,6 +1498,7 @@ mod tests {
             (960., false, false),
             (420., true, false),
             (420., false, true),
+            (420., true, true),
         ] {
             let (view, _sent, cx) = picking_for_a_reply(width, 400., cx);
             if dialog {
@@ -1537,6 +1540,19 @@ mod tests {
         assert!(sent.act().is_none(), "the pick ended");
         cx.simulate_input("er");
         assert_eq!(reply(&view, cx), "Darker");
+    }
+
+    #[gpui::test]
+    fn a_pick_for_a_new_note_gives_no_keys_to_a_reply(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        click(cx, "toggle-notes");
+        update(&view, &answered(false), None, Done::Other, cx);
+        click(cx, "note-reply-n1");
+        cx.simulate_input("Dark");
+        click(cx, "annotate");
+        assert!(matches!(sent.act(), Some(NotesAction::Annotate(_))));
+        update(&view, &answered(false), None, Done::Annotate, cx);
+        view.update_in(cx, |view, window, _| assert!(view.focus.is_focused(window)));
     }
 
     #[gpui::test]
