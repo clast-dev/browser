@@ -16,6 +16,10 @@ mod callbacks;
 mod console;
 #[path = "dialogs.rs"]
 mod dialogs;
+#[path = "../../../../tests/support/element_page.rs"]
+mod element_page;
+#[path = "element_shots.rs"]
+mod element_shots;
 #[path = "engine.rs"]
 mod engine;
 #[path = "files.rs"]
@@ -74,6 +78,7 @@ pub(super) fn run() {
             .build()
             .expect("start fixture test runtime");
 
+        element_shots::exercise_element_shots(mtm, &runtime, &run_loop);
         callbacks::exercise_callbacks(mtm, &runtime, &run_loop);
         let engine = WebKitEngine::new(mtm);
         run_on_worker(&runtime, &run_loop, async move {
