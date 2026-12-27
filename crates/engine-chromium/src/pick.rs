@@ -855,6 +855,40 @@ mod tests {
         ));
     }
 
+    /// #904: under a dialog the page cannot report the cancel. What it reports
+    /// later is neither a second result nor the end of the next pick.
+    #[tokio::test]
+    async fn a_pick_cancelled_under_a_dialog_has_one_result() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        let mut results = async |within: u64| {
+            let mut results = Vec::new();
+            let all = async {
+                loop {
+                    results.push(next(&mut events).await);
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(within), all).await;
+            results
+        };
+        context.pick_start(&tab).await.unwrap();
+        eval(&context, &tab, "setTimeout(() => alert('late'), 50); 0").await;
+        let opened = tokio::time::timeout(Duration::from_secs(10), async {
+            while context.dialog(&tab).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        opened.await.expect("the page opens its dialog");
+        context.pick_cancel(&tab).await.unwrap();
+        assert_eq!(results(300).await, [TabEventKind::PickCancelled]);
+
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        context.pick_start(&tab).await.unwrap();
+        assert_eq!(results(500).await, []);
+        let state = context.tab(&tab).await.unwrap();
+        assert!(lock(&state).is_some(), "the next pick goes on");
+    }
+
     #[tokio::test]
     async fn synthetic_pagehide_leaves_the_pick_active() {
         let (_chromium, context, tab) = setup().await;

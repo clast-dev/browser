@@ -1024,8 +1024,8 @@ impl Session {
         let requests = self.tabs.requests();
         if repick.picking {
             if let Err(error) = requests.pick_cancel(&repick.tab).await {
-                // It still runs, as under a dialog: the person can cancel it
-                // again, and what they pick has a place to go.
+                // It still runs: the person can cancel it again, and what they
+                // pick has a place to go.
                 self.notes.repick = Some(repick);
                 return Err(error);
             }
@@ -1541,7 +1541,9 @@ impl Session {
         }
         let ids = self.notes.marker_ids(tab);
         let requests = self.tabs.requests();
-        if requests.notes().set_note_markers(tab, &ids).await.is_err() {
+        if let Err(error) = requests.notes().set_note_markers(tab, &ids).await
+            && error.code() == Some(ErrorCode::DialogOpen)
+        {
             let _ = requests.notes().set_note_markers(tab, &[]).await;
         }
     }
