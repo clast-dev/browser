@@ -69,7 +69,7 @@ use clast_browser_os::local::{ReadHalf, Stream, WriteHalf};
 pub use clast_browser_protocol::{
     AppAnswer, AppWant, DialogKind, FileActivity, FileOutcome, HostBriefRequest,
     HostConsoleMessage, HostDialog, HostElementShot, HostEvent, HostFile, HostHeld, HostOp,
-    HostRequestDetails, HostRequestStep, HostResponseBody, HostResult, HostSentBody,
+    HostRequestDetails, HostRequestStep, HostResponseBody, HostResult, HostSentBody, HostText,
     HostTrafficPoint, LoginField, MarkerTarget, MouseEvent, OverlayItem, OverlayPlacement,
     SiteCookieKey, ViewState,
 };

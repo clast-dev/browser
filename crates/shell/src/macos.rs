@@ -1134,6 +1134,9 @@ impl Shell {
         let has = access.map(|access| match access.held {
             true => (crate::PERSONAL_HELD, "You have control."),
             false if self.annotating_watched() => (crate::PERSONAL_ANNOTATED, "The agent waits."),
+            false if personal.is_some_and(|tab| self.personal.agents(tab).len() > 1) => {
+                (crate::PERSONAL_SHARED_MORE, "Several agents have this tab.")
+            }
             false => (crate::PERSONAL_SHARED, "An agent has this tab."),
         });
         if let Some(wrong) = self.page_wrong() {
@@ -3821,6 +3824,52 @@ mod tests {
             .unwrap();
     }
 
+    /// #904: Escape goes to the page, not through the window, so the pick's end
+    /// takes away what the window said while it ran.
+    #[gpui::test]
+    fn a_pick_that_ends_takes_its_error_with_it(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(2);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, _, cx| {
+                let watch = Watching::personal(Tab("chromium".into())).0;
+                let slot = watch.slot.clone();
+                let tab = watch.notes.tab.clone().expect("a tab that takes notes");
+                shell.watching = Some(watch);
+                let mut answer = |picks: bool, error: Option<&str>| {
+                    let mut frame = crate::Frame::default();
+                    if picks {
+                        let bounds = clast_browser_sdk::Bounds {
+                            x: 1.,
+                            y: 1.,
+                            width: 9.,
+                            height: 9.,
+                        };
+                        frame.notes.pick_for_test(&tab, bounds);
+                    }
+                    let update = crate::watched_notes::Update {
+                        frame,
+                        error: error.map(Into::into),
+                        done: crate::watched_notes::Done::Other,
+                    };
+                    shell.watched_notes_update(&slot, update, cx);
+                    shell.error.clone()
+                };
+                let told = Some("The page opened a dialog.".to_owned());
+                assert_eq!(answer(true, told.as_deref()), told);
+                assert_eq!(answer(true, None), told, "the pick still runs");
+                assert_eq!(answer(false, None), None);
+                // One that no pick left behind stays.
+                assert_eq!(answer(false, told.as_deref()), told);
+                assert_eq!(answer(false, None), told);
+            })
+            .unwrap();
+    }
+
     /// #9: a watch shows only its own stream's newest frame, and ends when
     /// the person acts on a window tab or the stream ends. Stopping needs
     /// no queued command.
@@ -5081,6 +5130,17 @@ mod tests {
         assert!(cx.debug_bounds("joined-notice").is_none());
     }
 
+    fn tab_agent(glyph: &str) -> clast_browser_sdk::TabAgent {
+        clast_browser_sdk::TabAgent {
+            grant: format!("grant-{glyph}"),
+            name: "Shared tab agent".into(),
+            mark: clast_browser_sdk::AgentMark {
+                color: 1,
+                glyph: glyph.into(),
+            },
+        }
+    }
+
     /// #193: only the tab a joined agent used shows its chip, in the sidebar
     /// and in the rail, and its tooltip names the agent.
     #[gpui::test]
@@ -5145,6 +5205,28 @@ mod tests {
                 "Page (used by Claude Code [CL])"
             ]
         );
+
+        // #782: a second agent has t1 from a code. The rail has room for one.
+        let codes: Vec<_> = ["SA", "SB"].map(tab_agent).into();
+        let row = frame.tabs.tab_mut("t1").unwrap();
+        (row.agent, row.shared_with) = (codes.last().cloned(), codes);
+        let tooltip = crate::ui::tabs::tab_tooltip(row, None, &"Page".into(), false);
+        assert_eq!(
+            tooltip,
+            "Page (used by Shared tab agent [SA] and Shared tab agent [SB])"
+        );
+        for collapsed in [false, true] {
+            cx.update(|window, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.sidebar_collapsed = collapsed;
+                    shell.update(Update::Changed(frame.clone()), window, cx);
+                });
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("tab-agent-t1").is_some());
+            assert_eq!(cx.debug_bounds("tab-agent-t1-1").is_some(), !collapsed);
+            assert!(cx.debug_bounds("tab-agent-t1-2").is_none());
+        }
         for tab in ["t1", "t2"] {
             frame.apply(&Event::TabClosed { tab: tab.into() });
         }

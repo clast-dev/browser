@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use clast_browser_sdk::{AgentMark, Tab};
+use clast_browser_sdk::{AgentMark, Tab, TabAgent};
 use gpui::{
     AnyView, App, Bounds, ClickEvent, Context, Div, ElementId, EventEmitter, MouseButton,
     MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, Window, div, prelude::*,
@@ -44,7 +44,8 @@ pub(crate) struct TabItem {
     pub label: SharedString,
     pub tooltip: SharedString,
     pub url: String,
-    pub agent: Option<AgentMark>,
+    /// Of each agent that has the tab.
+    pub agents: Vec<AgentMark>,
     pub claimed: bool,
     pub held: bool,
     pub asks: bool,
@@ -213,6 +214,16 @@ impl TabsView {
         }
     }
 
+    /// The marks a row shows. The rail has room for one: the tooltip names
+    /// the others.
+    fn chips<'a>(&self, item: &'a TabItem) -> impl Iterator<Item = &'a AgentMark> + use<'a> {
+        let room = match self.facts.collapsed {
+            true => 1,
+            false => usize::MAX,
+        };
+        item.agents.iter().take(room)
+    }
+
     fn window_row(
         &self,
         item: &TabItem,
@@ -223,8 +234,11 @@ impl TabsView {
         let active = item.active;
         let label = &item.label;
         let cross = format!("close-{}", tab.0);
-        let chip = item.agent.as_ref().map(|mark| {
-            let selector = format!("tab-agent-{}", tab.0);
+        let chips = self.chips(item).enumerate().map(|(nth, mark)| {
+            let selector = match nth {
+                0 => format!("tab-agent-{}", tab.0),
+                _ => format!("tab-agent-{}-{nth}", tab.0),
+            };
             agent_chip(mark).debug_selector(|| selector)
         });
         let row = div()
@@ -254,7 +268,7 @@ impl TabsView {
                 .child(favicon(&item.url, label))
                 // Into the list's padding: further right, the chip or a badge
                 // covers the favicon's letter.
-                .children(chip.map(|chip| {
+                .children(chips.map(|chip| {
                     chip.w(theme::ui(18.))
                         .absolute()
                         .top_0()
@@ -309,7 +323,7 @@ impl TabsView {
                             )
                         })
                         .when(item.loading, |row| row.child(activity_dot()))
-                        .children(chip)
+                        .children(chips)
                         .when(item.claimed, |row| row.child(claim_marker()))
                         .when(item.held, |row| row.child(held_marker()))
                         .when(item.asks, |row| row.child(self.asks_marker(tab))),
@@ -348,14 +362,22 @@ impl TabsView {
         item: &TabItem,
         select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let tab = &item.target.tab;
+        let chips = self.chips(item).enumerate().map(|(nth, mark)| {
+            let selector = format!("chromium-agent-{}-{nth}", tab.0);
+            agent_chip(mark).debug_selector(|| selector)
+        });
+        let place = HintPlace::Sidebar(self.facts.width);
+        let (hint, tooltip) = (self.hint, item.tooltip.clone());
         let (engine, short, close_label) = if item.target.kind == TabKind::WebKit {
             ("WebKit", "Wk", "Close WebKit tab")
         } else {
             ("Chromium", "Cr", "Close Chromium tab")
         };
         div()
+            .id(SharedString::from(format!("chromium-row-{}", tab.0)))
+            .tooltip(move |window, cx| hint(&tooltip, place, window, cx))
             .flex()
             .items_center()
             .gap(theme::ui(4.))
@@ -364,24 +386,34 @@ impl TabsView {
             .rounded(theme::RADIUS_SM)
             .when(item.active, |row| row.bg(theme::SURFACE_2))
             .child(
+                // With the badges, which cover most of the rail.
                 div()
                     .id(SharedString::from(format!("chromium-{}", tab.0)))
                     .debug_selector(|| format!("chromium-{}", tab.0))
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(theme::ui(theme::TEXT_SM))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(theme::ui(4.))
                     .cursor_pointer()
-                    .child(if self.facts.collapsed {
-                        short.to_owned()
-                    } else {
-                        format!("{engine} · {}", item.label)
-                    })
-                    .on_click(select),
+                    .on_click(select)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme::ui(theme::TEXT_SM))
+                            .child(if self.facts.collapsed {
+                                short.to_owned()
+                            } else {
+                                format!("{engine} · {}", item.label)
+                            }),
+                    )
+                    .children(chips)
+                    .when(item.held, |row| row.child(held_marker()))
+                    .when(item.asks, |row| row.child(self.asks_marker(tab))),
             )
-            .children(item.agent.as_ref().map(agent_chip))
-            .when(item.held, |row| row.child(held_marker()))
-            .when(item.asks, |row| row.child(self.asks_marker(tab)))
             .when(!self.facts.collapsed, |row| {
                 row.child(
                     Button::new(SharedString::from(format!("close-chromium-{}", tab.0)))
@@ -488,13 +520,34 @@ pub(crate) fn tab_tooltip(
     label: &SharedString,
     asleep: bool,
 ) -> SharedString {
-    let agent = tab.agent.as_ref();
     let states = [
-        agent.map(|agent| format!("used by {} [{}]", agent.name, agent.mark.glyph)),
+        used_by(tab.agents()),
         asleep.then(|| "sleeping".to_owned()),
         tab.held_by_you.then(|| "held by you".to_owned()),
         holder.map(|holder| format!("notes go to {holder}")),
     ];
+    with_states(label, states)
+}
+
+/// The same for a tab of the person's own browser.
+pub(crate) fn personal_tooltip<'a>(
+    label: &SharedString,
+    agents: impl Iterator<Item = &'a TabAgent>,
+) -> SharedString {
+    with_states(label, [used_by(agents)])
+}
+
+fn used_by<'a>(agents: impl Iterator<Item = &'a TabAgent>) -> Option<String> {
+    let agents: Vec<_> = agents
+        .map(|agent| format!("{} [{}]", agent.name, agent.mark.glyph))
+        .collect();
+    (!agents.is_empty()).then(|| format!("used by {}", agents.join(" and ")))
+}
+
+fn with_states(
+    label: &SharedString,
+    states: impl IntoIterator<Item = Option<String>>,
+) -> SharedString {
     let states: Vec<_> = states.into_iter().flatten().collect();
     if states.is_empty() {
         label.clone()
@@ -594,7 +647,7 @@ mod tests {
                     label: "Page".into(),
                     tooltip: "Page".into(),
                     url: "https://example.com".into(),
-                    agent: None,
+                    agents: Vec::new(),
                     claimed: false,
                     held: false,
                     asks: false,

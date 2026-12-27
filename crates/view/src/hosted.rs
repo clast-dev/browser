@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
+use clast_browser_engine::shown::hide_shown;
 use clast_browser_engine::{
     Capability, ConsoleMessage, Context, Cookie, CookieKey, DOWNLOAD_STARTED, EngineError, HeldKey,
     InspectOptions, InspectTarget, LoginField as EngineField, MarkerPlacement,
@@ -359,6 +360,36 @@ impl HostedViews {
         sender.reply(call.id, 0, outcome).await
     }
 
+    /// Answers [`HostOp::HideHeld`].
+    async fn answer_hidden(
+        &self,
+        call: HostCall,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        let outcome = self.hidden(&call).await.map_err(error_body);
+        sender.reply(call.id, 0, outcome).await
+    }
+
+    async fn hidden(&self, call: &HostCall) -> clast_browser_engine::Result<HostResult> {
+        let HostOp::HideHeld { texts } = &call.call else {
+            unreachable!("only calls that hide come here");
+        };
+        // A tab that is still opening has held nothing. The call must not say
+        // that it is unknown, which would close it.
+        let tab = self.tab(&call.tab);
+        let page = tab.as_ref().and_then(|tab| tab.page.as_ref());
+        let awake = match page {
+            Some(page) => self.context.hidden_by_app(page, texts).await,
+            None => Ok(None),
+        };
+        let gone = |_| EngineError::HostUnavailable("the view closed meanwhile".into());
+        let hidden = awake.map_err(gone)?.unwrap_or_else(|| {
+            let held = tab.map(|tab| tab.passwords.values()).unwrap_or_default();
+            texts.iter().map(|text| hide_shown(text, &held)).collect()
+        });
+        Ok(HostResult::Hidden { texts: hidden })
+    }
+
     fn page_closed(&self, page: &TabId) {
         if let Some((desk, number)) = self.files.get() {
             desk.closed(*number, page);
@@ -539,6 +570,7 @@ impl HostedViews {
         mut local: mpsc::Receiver<ViewWork>,
     ) -> clast_browser_sdk::Result<()> {
         let mut running = JoinSet::new();
+        let mut hiding = JoinSet::new();
         // A queue exists only while its tab has work in flight. Local
         // navigation, sleep and forwarded calls share the same view.
         let mut queues = HashMap::<String, TabQueue>::new();
@@ -565,7 +597,17 @@ impl HostedViews {
                         self.answer_files(call, &sender).await?;
                         continue;
                     }
+                    // Asks no page, so it waits for nothing that does.
+                    if matches!(call.call, HostOp::HideHeld { .. }) {
+                        let (views, sender) = (self.clone(), sender.clone());
+                        hiding.spawn(async move { views.answer_hidden(call, &sender).await });
+                        continue;
+                    }
                     ViewWork::Call(call)
+                }
+                Some(hidden) = hiding.join_next() => {
+                    hidden.map_err(|error| clast_browser_sdk::Error::Protocol(error.to_string()))??;
+                    continue;
                 }
                 request = local.recv() => {
                     let Some(request) = request else { return Ok(()) };
@@ -1547,6 +1589,7 @@ impl HostedViews {
             | HostOp::DeleteCookies { .. }
             | HostOp::AppsAttached { .. }
             | HostOp::AnswerAppRequest { .. }
+            | HostOp::HideHeld { .. }
             | HostOp::Network
             | HostOp::RequestDetails { .. }
             | HostOp::ResponseBody { .. }

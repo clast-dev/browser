@@ -921,6 +921,15 @@ pub enum HostOp {
     AppsAttached {
         attached: bool,
     },
+    /// `texts` about the tab, which the service is about to show; answers
+    /// [`HostResult::Hidden`] with each as clients may see it, without what the
+    /// tab's password fields held. The host does not tell those. It answers at
+    /// once, also while the tab loads or has a dialog open, and for a tab it has
+    /// not opened yet with the texts as they are: `unknown_tab` would close
+    /// the tab. Hosts that declare `hide_held`.
+    HideHeld {
+        texts: Vec<HostText>,
+    },
     /// The answer to the host's own request of that number
     /// ([`HostEvent::AppRequested`]), `refuse` also when nobody gave one.
     /// Names no tab. A request that is over takes none.
@@ -1087,6 +1096,28 @@ pub struct HostHeld {
     pub url: String,
 }
 
+/// A text of [`HostOp::HideHeld`]. The kind says how the passwords in it are
+/// told from other text.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "text", rename_all = "snake_case")]
+pub enum HostText {
+    /// The address of a page, or its host.
+    Address(String),
+    Title(String),
+    /// Why a call failed, in which an address can be.
+    Error(String),
+    /// What a page says, as in a dialog or of the element a note is about.
+    Page(String),
+}
+
+impl HostText {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Address(text) | Self::Title(text) | Self::Error(text) | Self::Page(text) => text,
+        }
+    }
+}
+
 /// Page text is plain here; the service marks it untrusted for clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1197,6 +1228,10 @@ pub enum HostResult {
     Inspected {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inspected: Option<String>,
+    },
+    /// Answers [`HostOp::HideHeld`]: its texts, in order.
+    Hidden {
+        texts: Vec<String>,
     },
     /// Answers [`HostOp::Fill`]: the value the field then holds, empty for a
     /// password field.
@@ -1542,8 +1577,8 @@ pub enum Event {
         note: String,
     },
     /// The person's clients only: an agent got a tab from a code or lost it,
-    /// so [`Note::unreached`] may have changed. Older clients read this as
-    /// [`Event::Unknown`].
+    /// so [`Note::unreached`] and [`TabEntry::shared_with`] may have changed.
+    /// Older clients read this as [`Event::Unknown`].
     SharesChanged,
     /// Host subscribers only: an agent asks to join under `name`, which it
     /// chose itself. Answer with [`Op::AnswerJoin`].
@@ -6060,6 +6095,12 @@ pub struct TabEntry {
     /// grant lasts. Only the host token's listing carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<TabAgent>,
+    /// The agents that have the tab from a code, for it or for a tab whose
+    /// page led to it, in the order they claimed. Only the host token's
+    /// listing carries them, and [`Event::SharesChanged`] says to read it
+    /// again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<TabAgent>,
     /// The tab whose page opened this one (a `target="_blank"` link or
     /// `window.open`); absent for a tab a client opened, and from services
     /// before #534.

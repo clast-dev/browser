@@ -408,6 +408,61 @@ async fn an_agents_pointer_keys_and_files_reach_the_shared_page() {
     f.personal.shutdown().await;
 }
 
+/// #919: the window knows what the password fields of the person's page held, and
+/// the service does not.
+#[tokio::test]
+async fn an_agent_sees_no_password_that_the_shared_page_copied() {
+    const LOGIN: &str = "<!doctype html><title>Login</title>
+        <input type=password aria-label='Code' id=code>
+        <button onclick='copy()'>Copy</button>
+        <button onclick='alert(document.title)'>Say</button>
+        <p id=copied>Nothing</p>
+        <script>
+            function copy() {
+                copied.dataset.testid = document.title = `Key ${code.value}`;
+                history.pushState({}, '', `#${code.value}`);
+                code.remove();
+            }
+        </script>";
+    let mut f = Fixture::start().await;
+    std::fs::write(f.dir.path().join("page.html"), LOGIN).unwrap();
+    let shared = f.open().await;
+    let (mut agent, tab) = f.claim(&shared).await;
+    let field = find(&mut agent, &tab, "Code").await;
+    agent.fill(&tab, &field, "Hunter22").await.unwrap();
+    let copy = find(&mut agent, &tab, "Copy").await;
+    agent.click(&tab, &copy).await.unwrap();
+    f.titled(&shared, "Key Hunter22").await;
+    let page = TabId(shared.0.clone());
+    let context = f.personal.context_for(&page).unwrap().clone();
+    while !context.tab_info(&page).await.unwrap().url.contains('#') {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let snapshot = agent.snapshot(&tab).await.unwrap();
+    assert!(!format!("{snapshot:?}").contains("Hunter"), "{snapshot:?}");
+    let info = agent.tab_info(&tab).await.unwrap();
+    assert!(info.url.ends_with("page.html#[secret]"), "{info:?}");
+    assert_eq!(info.title.text, "Key [secret]");
+    let listed = agent.list_tabs().await.unwrap();
+    assert_eq!(listed[0].url, info.url);
+
+    let target = clast_browser_sdk::Target::Selector("#copied".into());
+    let read = agent.inspect().element(&tab, target, None, None).await;
+    let read = read.unwrap();
+    assert!(read.html.contains("Key [secret]"), "{read:?}");
+    assert!(!format!("{read:?}").contains("Hunter"), "{read:?}");
+
+    let say = find(&mut agent, &tab, "Say").await;
+    let said = agent.click(&tab, &say).await;
+    let Err(clast_browser_sdk::Error::DialogOpened(dialog)) = said else {
+        panic!("the click opens a dialog: {said:?}")
+    };
+    assert_eq!(dialog.message.text, "Key [secret]");
+    agent.answer_dialog(&tab, true, None).await.unwrap();
+    f.personal.shutdown().await;
+}
+
 impl Fixture {
     /// The page the person opens from `tab`'s link.
     async fn follow_link(&mut self, tab: &Tab) -> Tab {
@@ -484,6 +539,17 @@ async fn the_person_holds_a_page_against_every_agent_that_reaches_it() {
     second.navigate(&own, "about:blank").await.unwrap();
     first.snapshot(&own).await.unwrap();
     assert!(second.snapshot(&tab).await.is_err(), "only its own tab");
+
+    // Each share names its own agent, whichever acted last.
+    f.run(&popup, Command::Hold(false));
+    let mut agents = Vec::new();
+    while agents.len() < 2 {
+        let state = f.state(|state| state.pages.contains_key(&popup)).await;
+        let agent = state.agent.expect("an agent claimed it").grant;
+        if !agents.contains(&agent) {
+            agents.push(agent);
+        }
+    }
 
     // The end of one share changes nothing for the other.
     f.run(&shared, Command::Stop);

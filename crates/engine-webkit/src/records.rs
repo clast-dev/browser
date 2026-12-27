@@ -1,7 +1,7 @@
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{ConsoleMessage, NetworkRequest, RequestDetails};
 
-use crate::passwords::hide;
+use clast_browser_engine::shown::hide;
 
 /// What a tab recorded since it opened, without the passwords typed in it.
 pub struct TabRecords {

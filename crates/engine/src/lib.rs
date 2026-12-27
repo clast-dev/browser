@@ -23,15 +23,16 @@ pub mod passwords;
 pub mod popup;
 pub mod request_rules;
 pub mod reveal;
+pub mod shown;
 pub mod test_setup;
 
 pub use clast_browser_protocol::{
     AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
     AccessibilitySkipReason, AnchorMatch, AppAnswer, AppWant, Capability, CertificateHosts,
-    ColorScheme, CookieSameSite, FileActivity, FileOutcome, MAX_ACCESSIBILITY_ITEMS,
-    MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest, OverlayItem, OverlayPlacement,
-    ReducedMotion, RequestAction, RequestRule, RequestRules, SecretValue, SetupCookie, SetupItem,
-    SetupScript, SetupStorage, TestSetup, Viewport,
+    ColorScheme, CookieSameSite, FileActivity, FileOutcome, HostText as ShownText,
+    MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest, OverlayItem,
+    OverlayPlacement, ReducedMotion, RequestAction, RequestRule, RequestRules, SecretValue,
+    SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -506,6 +507,32 @@ pub struct InspectedMatches {
     pub count: u32,
     /// The first few, without the elements in them.
     pub first: Vec<InspectedNode>,
+}
+
+/// `selector` with its CSS escapes decoded, as the page spells its names.
+pub fn unescaped_selector(selector: &str) -> String {
+    let mut out = String::with_capacity(selector.len());
+    let mut chars = selector.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6
+            && let Some(digit) = chars.next_if(char::is_ascii_hexdigit)
+        {
+            hex.push(digit);
+        }
+        if hex.is_empty() {
+            out.extend(chars.next());
+        } else {
+            chars.next_if_eq(&' ');
+            let code = u32::from_str_radix(&hex, 16).ok();
+            out.push(code.and_then(char::from_u32).unwrap_or('\u{fffd}'));
+        }
+    }
+    out
 }
 
 /// Longest anchor an engine keeps; a longer one (a page with a very deep
@@ -2618,6 +2645,19 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Messages>> + Send {
         let _ = (tab, request, since);
         async { Err(EngineError::Unsupported(Capability::Traffic)) }
+    }
+
+    /// `texts` about the tab as clients may see them, in order, from an app
+    /// that keeps what the tab's password fields held: [`Context::typed_passwords`]
+    /// does not tell those. `None` from every other engine. Waits for no page
+    /// and never loads a tab.
+    fn hidden_by_app(
+        &self,
+        tab: &TabId,
+        texts: &[ShownText],
+    ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send {
+        let _ = (tab, texts);
+        async { Ok(None) }
     }
 
     /// The values the tab's password fields held since it opened, for the

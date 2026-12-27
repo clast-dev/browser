@@ -1768,7 +1768,8 @@ While a dialog is open on a tab, every other change to it, from any
 connection, answers `dialog_open` before anything runs: `navigate`, `back`,
 `forward`, `reload`, `stop`, `click`, `type`, `press`, `fill`,
 `select_option`, `paste`, `pointer` (every gesture), `key_down`, `key_up`,
-`pick_start`, `pick_cancel` and workflows. Only `answer_dialog` and closing the tab pass. On Chromium
+`pick_start` and workflows. Only `answer_dialog`, `pick_cancel` and closing the
+tab pass. On Chromium
 the page is blocked, so reads that need it (`snapshot`, `screenshot`,
 `response_body`, `scripts`, a workflow's `wait` and `assert`) fail at once with
 `dialog_open` instead of hanging; tab info, the tab list, console and
@@ -2982,6 +2983,9 @@ at once, and the result is one event on the `subscribe` stream:
   navigation, an element that could not be named, or a hosted WebKit view
   sleeping or losing its host.
 
+`pick_cancel` also ends a pick while the page has a dialog open. The overlay
+then goes with the dialog, before any later input.
+
 One pick per tab: another start answers `busy`. The overlay is one
 engine-neutral script (`crates/engine/src/picker.js`) in a closed shadow root,
 removed with all its listeners when the pick ends: nothing stays in the page's
@@ -3684,17 +3688,23 @@ as the label `Password` is also the start of `Password1`. The journal hides the 
 On WebKit the Mac app hides them itself and does not tell them to the service,
 which only learns that they changed, for [`since`](#only-what-changed), and how the
 page's address may be shown. Events still give the service the page's real address
-and title, which can hold a copy. A text of a WebKit snapshot that is cut off at 256
+and title, which can hold a copy, so it asks the app how to show each before a reply
+has it. A text of a WebKit snapshot that is cut off at 256
 characters does not end in the start of one either. With a workflow's secrets, and
 in the journal, a name, value or description there with a hidden password in it is
 hidden whole, and so is what follows the origin of an address with one.
 A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
-use the tab's real address. On Chromium, tab info, tab lists, workflow reports and the notice
-that a tab was loaded again, also as an event, hide the same values in URLs and
-titles, and so do dialogs, the summary of a performance trace, the addresses
-in notes, and the errors of calls on the tab and of workflow steps. Element
-anchors hide them on WebKit too. An error of a tab that closed meanwhile keeps its code, and its message says
+use the tab's real address. On Chromium and hosted WebKit, and for a personal
+Chromium tab that the Mac app shares, tab info, tab lists, workflow reports and the
+notice that a tab was loaded again, also as an event, hide the same values in URLs and
+titles, and so do dialogs, the addresses in notes, the errors of calls on the tab
+and of workflow steps, `inspect`, and the summary of a performance trace on Chromium.
+Element anchors hide them too. While the app is gone, or takes more than 2 seconds
+to answer, an address shows only its site and a title nothing, unless the app hid
+something in the same text before. An app that starts again does not know what the
+fields held: only such a text is still hidden then. An app from before it could be
+asked shows them all. An error of a tab that closed meanwhile keeps its code, and its message says
 only that the tab closed. The person's app reads its notes with the real
 address, and so does an app that shows and drives tabs for them. A tab that a
 page opened hides what the tab it came from held too. The other events, the
@@ -3916,6 +3926,10 @@ reads a marked one all the same. `shares_changed` on their event stream says tha
 ended, so that they read the notes again. `note_send_again{note}` (SDK:
 `send_note_again`) sends an open note to every agent that has its tab now, with
 a new request revision.
+
+For the host token, `list_tabs` gives each tab `shared_with`: every agent that
+has it from a code, for the tab or for one whose page led to it, first to last.
+`shares_changed` says to read that again too.
 
 An agent claims a code with the MCP tool `claim_shared_tab{code}`, which
 replaces the server's workspace with the tab grant for every later call and

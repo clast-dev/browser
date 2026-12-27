@@ -1,7 +1,7 @@
 use clast_browser_sdk::Tab;
 use gpui::{
-    Context, Div, Entity, MouseButton, Pixels, Point, Stateful, Subscription, Window, div,
-    prelude::*, px,
+    Context, Div, Entity, MouseButton, Pixels, Point, SharedString, Stateful, Subscription, Window,
+    div, prelude::*, px,
 };
 use gpui_component::{
     Disableable as _, Selectable as _, Sizable as _,
@@ -19,7 +19,7 @@ use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, popup, theme};
 use crate::ui::tabs::{
     HintPlace, TabAction, TabItem, TabKind, TabTarget, TabsEvent, TabsFacts, TabsView,
-    section_header, tab_label, tab_tooltip,
+    personal_tooltip, section_header, tab_label, tab_tooltip,
 };
 use crate::{Action, TabCommand, save_sidebar_collapsed, save_sidebar_width, usage_label};
 
@@ -257,7 +257,7 @@ impl Shell {
                 tooltip: tab_tooltip(tab, holder, &label, asleep),
                 label,
                 url: tab.url.clone(),
-                agent: tab.agent.as_ref().map(|agent| agent.mark.clone()),
+                agents: tab.agents().map(|agent| agent.mark.clone()).collect(),
                 claimed: holder.is_some(),
                 held: tab.held_by_you,
                 asks: !active && self.personal.asks(&Kind::Window, &tab.tab),
@@ -277,6 +277,8 @@ impl Shell {
                 .map(|row| row.title.as_str())
                 .filter(|title| !title.is_empty())
                 .unwrap_or("New tab");
+            let label = SharedString::from(title.to_owned());
+            let agents = self.personal.agents(tab);
             TabItem {
                 target: TabTarget {
                     tab: tab.clone(),
@@ -286,12 +288,10 @@ impl Shell {
                         TabKind::Chromium
                     },
                 },
-                label: title.into(),
-                tooltip: Default::default(),
+                tooltip: personal_tooltip(&label, agents.iter().copied()),
+                label,
                 url: String::new(),
-                agent: access
-                    .and_then(|access| access.agent.as_ref())
-                    .map(|agent| agent.mark.clone()),
+                agents: agents.iter().map(|agent| agent.mark.clone()).collect(),
                 claimed: false,
                 held: access.is_some_and(|access| access.held),
                 asks: !active && self.personal.asks(&Kind::Personal, tab),

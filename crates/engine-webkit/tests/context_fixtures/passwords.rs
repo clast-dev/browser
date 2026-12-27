@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use clast_browser_engine::{AnchorMatch, Context, Engine, TabEventKind, TabId};
+use clast_browser_engine::{
+    AnchorMatch, Context, Engine, InspectOptions, InspectTarget, ShownText, TabEventKind, TabId,
+};
 use clast_browser_engine_webkit::{Mouse, WebKitContext, WebKitEngine};
 
 use super::{fixture_url, ref_of};
@@ -56,6 +58,8 @@ pub(super) async fn a_page_that_copies_a_password_shows_it_nowhere(engine: &WebK
     assert_ne!(held[0], held[1]);
     assert_eq!(held[1], held[2]);
 
+    a_reply_about_the_tab_hides_it(&context, &tab, &url).await;
+
     let copied = named("button \"Copied\"");
     let part = context.snapshot_root(&tab, &copied).await.unwrap();
     let whole = format!("- button \"Use [secret]\" [ref={copied}]\n  - text \"Copied\"\n");
@@ -96,6 +100,32 @@ pub(super) async fn a_page_that_copies_a_password_shows_it_nowhere(engine: &WebK
     assert!(shown.contains("\"Typed [secret]\""), "{shown}");
     assert!(!shown.contains("Shadow33"), "{shown}");
     println!("a_page_that_copies_a_password_shows_it_nowhere passed");
+}
+
+/// #919: what the service asks the app before it shows it, and an element that
+/// is read once no field holds the password any more.
+async fn a_reply_about_the_tab_hides_it(context: &WebKitContext, tab: &TabId, url: &str) {
+    let texts = [
+        ShownText::Address(format!("{url}#{PASSWORD}")),
+        ShownText::Title(format!("Hello {PASSWORD}")),
+        ShownText::Error(format!("cannot open {url}#{PASSWORD}")),
+    ];
+    let shown = context.hidden_by_app(tab, &texts).await.unwrap().unwrap();
+    let hidden = [
+        format!("{url}#[secret]"),
+        "Hello [secret]".into(),
+        format!("cannot open {url}#[secret]"),
+    ];
+    assert_eq!(shown, hidden);
+
+    let copied = InspectTarget::Selector("#copied".into());
+    let options = InspectOptions::default();
+    let found = context.inspect(tab, &copied, &options).await.unwrap();
+    let found = found.unwrap();
+    assert!(!found.candidates.is_empty());
+    let found = found.to_json();
+    assert!(found.contains("Use [secret]"), "{found}");
+    assert!(!found.contains("Hunt"), "{found}");
 }
 
 async fn an_anchor_hides_it_and_still_finds_its_element(context: &WebKitContext, tab: &TabId) {

@@ -158,14 +158,13 @@ impl crate::Shared {
             }
             // The install may still run, late (a timed-out call is sent
             // all the same): commands of a session run in order, so this
-            // one removes it.
-            let _ = self
-                .call(
-                    &tab,
-                    "Runtime.evaluate",
-                    json!({ "expression": cancel_src(pick), "contextId": context }),
-                )
-                .await;
+            // one removes it, and one that a dialog holds up goes after it.
+            let cancel = json!({ "expression": cancel_src(pick), "contextId": context });
+            if let Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) =
+                self.call(&tab, "Runtime.evaluate", cancel.clone()).await
+            {
+                self.after_dialog(&tab, "Runtime.evaluate", cancel);
+            }
         }
         started
     }
@@ -181,12 +180,24 @@ impl crate::Shared {
             return Ok(());
         };
         // The overlay reports the cancel itself; the task sends the event.
-        // Under a dialog the page cannot run it: it runs once the dialog is
-        // gone, whoever asked, or the overlay would keep taking input.
+        // Under a dialog the page cannot run it: the pick ends without it, and
+        // the overlay goes once the dialog is gone.
         let cancel = json!({ "expression": cancel_src(pick), "contextId": context });
         match self.call(&tab, "Runtime.evaluate", cancel.clone()).await {
-            Err(EngineError::DialogOpen(_)) => {
-                self.after_dialog(&tab, "Runtime.evaluate", cancel);
+            Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {
+                // The task may stop before it lets go of the element.
+                let release = json!({ "objectGroup": GROUP });
+                self.after_dialog_all(
+                    &tab,
+                    vec![
+                        ("Runtime.evaluate", cancel),
+                        ("Runtime.releaseObjectGroup", release),
+                    ],
+                );
+                let kind = TabEventKind::PickCancelled;
+                if let Some(ended) = finish(&tab, id.clone(), pick, kind, &self.events) {
+                    ended.task.abort();
+                }
                 return Ok(());
             }
             cancelled => cancelled?,
@@ -394,14 +405,34 @@ async fn wait(
             None
         }
     };
-    // Free for the next pick before the event says this one is over.
-    lock(&tab).take();
-    // As the tab's watcher does: nothing follows the tab's close.
+    finish(
+        &tab,
+        id,
+        pick,
+        kind.unwrap_or(TabEventKind::PickCancelled),
+        &out,
+    );
+}
+
+/// Ends pick `pick` with `kind`, unless something else ended it before: a pick
+/// has one result. The next one waits for the lock, so it cannot start before
+/// this result is sent.
+fn finish(
+    tab: &Tab,
+    id: TabId,
+    pick: u64,
+    kind: TabEventKind,
+    out: &broadcast::Sender<TabEvent>,
+) -> Option<Picking> {
+    let mut slot = lock(tab);
+    let ended = slot.take_if(|p| p.id == pick)?;
+    // As the tab's watcher does: nothing follows the tab's close, which waits
+    // for this lock.
     let open = tab.open.lock().unwrap_or_else(|e| e.into_inner());
     if *open {
-        let kind = kind.unwrap_or(TabEventKind::PickCancelled);
         let _ = out.send(TabEvent { tab: id, kind });
     }
+    Some(ended)
 }
 
 /// The picked element as a ref of the page it was picked on; `None` when
@@ -882,6 +913,40 @@ mod tests {
             next(&mut events).await,
             TabEventKind::Picked { .. }
         ));
+    }
+
+    /// #904: under a dialog the page cannot report the cancel. What it reports
+    /// later is neither a second result nor the end of the next pick.
+    #[tokio::test]
+    async fn a_pick_cancelled_under_a_dialog_has_one_result() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        let mut results = async |within: u64| {
+            let mut results = Vec::new();
+            let all = async {
+                loop {
+                    results.push(next(&mut events).await);
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(within), all).await;
+            results
+        };
+        context.pick_start(&tab).await.unwrap();
+        eval(&context, &tab, "setTimeout(() => alert('late'), 50); 0").await;
+        let opened = tokio::time::timeout(Duration::from_secs(10), async {
+            while context.dialog(&tab).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        opened.await.expect("the page opens its dialog");
+        context.pick_cancel(&tab).await.unwrap();
+        assert_eq!(results(300).await, [TabEventKind::PickCancelled]);
+
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        context.pick_start(&tab).await.unwrap();
+        assert_eq!(results(500).await, []);
+        let state = context.tab(&tab).await.unwrap();
+        assert!(lock(&state).is_some(), "the next pick goes on");
     }
 
     #[tokio::test]

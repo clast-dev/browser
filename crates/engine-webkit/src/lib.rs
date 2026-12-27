@@ -30,12 +30,13 @@ mod upload;
 
 use base64::Engine as _;
 use clast_browser_engine::passwords::Passwords;
+use clast_browser_engine::shown::{self, hide_inspected, hide_shown};
 use clast_browser_engine::{
     AnchorMatch, AppRequests, Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context,
     Described, Dialog, Engine, EngineError, HeldKey, InspectOptions, InspectTarget, Inspected,
     Located, LoginBinding, LoginField, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot,
-    Recorded, RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, StartCheck,
-    TabEvent, TabId, TabInfo, Traffic, TrafficPoint, UploadFile, Viewport,
+    Recorded, RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, ShownText,
+    StartCheck, TabEvent, TabId, TabInfo, Traffic, TrafficPoint, UploadFile, Viewport,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -56,7 +57,6 @@ pub use cookies::{
 pub use lifecycle::set_automatic_frame;
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot, search_link};
-pub use passwords::hide_in_request;
 pub use pointer::{Mouse, Placement};
 pub use records::TabRecords;
 pub use sign_in::{Filled, LoginEvent, LoginForm, Password, SavedLogins, SignIn, fill_login};
@@ -1341,10 +1341,23 @@ impl Context for WebKitContext {
     }
 
     async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
-        self.on_page(tab, "cancel pick", |view, delegate, reply| {
-            delegate.picker().cancel(view, reply);
-        })
-        .await
+        let ended = lifecycle::with_tab(self.id, tab, "cancel pick", |view, delegate, reply| {
+            let _ = reply.send(Ok(delegate.picker().end(view)));
+        });
+        if !ended.await? {
+            return Ok(());
+        }
+        // Scripts run in order: this one ends once the overlay is gone. Behind
+        // a dialog both wait for its answer, and the caller does not.
+        let removed = self.on_page(tab, "cancel pick", |view, _, reply| {
+            page::evaluate_script(view, "'ok'", move |result| {
+                let _ = reply.send(result.map(drop));
+            });
+        });
+        match removed.await {
+            Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => Ok(()),
+            removed => removed,
+        }
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
@@ -1505,7 +1518,7 @@ impl Context for WebKitContext {
             for entry in &mut brief.entries {
                 records::hide_request(&mut entry.request, &passwords);
                 if let Some(url) = &mut entry.document_url {
-                    *url = passwords::hide(url, &passwords);
+                    *url = shown::hide(url, &passwords);
                 }
             }
             for headers in brief.credential_headers.values_mut() {
@@ -1541,11 +1554,7 @@ impl Context for WebKitContext {
             })
             .await?;
         let passwords = lifecycle::passwords(self.id, tab, read.held).await?;
-        Ok(passwords::hide_described(
-            read.described,
-            read.cut,
-            &passwords,
-        ))
+        Ok(shown::hide_described(read.described, read.cut, &passwords))
     }
 
     async fn inspect(
@@ -1555,10 +1564,19 @@ impl Context for WebKitContext {
         options: &InspectOptions,
     ) -> Result<Option<Inspected>> {
         let (target, options) = (target.clone(), options.clone());
-        self.on_page(tab, "inspect", move |view, delegate, reply| {
+        let found = self.on_page(tab, "inspect", move |view, delegate, reply| {
             page::inspect(view, delegate.clone(), target, &options, reply);
-        })
-        .await
+        });
+        // The page's script hides what a field holds now, and a snapshot gave
+        // the name.
+        let found = found.await?;
+        let held = lifecycle::passwords(self.id, tab, Vec::new()).await?;
+        Ok(found.map(|found| hide_inspected(found, &held)))
+    }
+
+    async fn hidden_by_app(&self, tab: &TabId, texts: &[ShownText]) -> Result<Option<Vec<String>>> {
+        let held = lifecycle::passwords(self.id, tab, Vec::new()).await?;
+        Ok(Some(texts.iter().map(|t| hide_shown(t, &held)).collect()))
     }
 
     async fn set_overlay(
@@ -1611,10 +1629,28 @@ impl Context for WebKitContext {
         revision: Option<u64>,
         markers: &[MarkerTarget],
     ) -> Result<MarkerPlacement> {
+        let stale = || EngineError::StaleRevision("the page changed".into());
+        if markers.is_empty() {
+            // Also under a dialog: the badges are the view's, not the page's.
+            return lifecycle::with_tab(
+                self.id,
+                tab,
+                "clear markers",
+                move |view, delegate, reply| {
+                    let current = revision.is_none_or(|r| r == delegate.revision());
+                    if current {
+                        delegate.picker().remove_markers(view);
+                    }
+                    let cleared = current.then(MarkerPlacement::default);
+                    let _ = reply.send(cleared.ok_or_else(stale));
+                },
+            )
+            .await;
+        }
         let markers = markers.to_vec();
         self.on_page(tab, "set markers", move |view, delegate, reply| {
             if revision.is_some_and(|r| r != delegate.revision()) {
-                let _ = reply.send(Err(EngineError::StaleRevision("the page changed".into())));
+                let _ = reply.send(Err(stale()));
                 return;
             }
             delegate.picker().set_markers(view, &markers, reply);

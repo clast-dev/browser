@@ -135,7 +135,7 @@ size, its form input and its sign-ins.
   size. It can go to `http` and `https` addresses only, as you can from the
   address field, so files and Chromium's own settings pages stay out of reach.
 - Two agents can have one tab: one through its own code, the other because its
-  tab opened it. **Take control** pauses both.
+  tab opened it. The tab's row shows both, and **Take control** pauses both.
 - A tab in an isolated session cannot be shared or annotated.
 
 The Chromium runtime can also run on Unix without the Mac window.
