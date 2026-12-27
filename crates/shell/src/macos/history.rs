@@ -63,6 +63,7 @@ impl Shell {
         self.dismiss_address_suggestions(cx);
         self.usage.open = false;
         self.stop_watching(cx);
+        self.take_keys(window, cx);
         self.settings = None;
         let back = Back {
             label: "Back to tabs",

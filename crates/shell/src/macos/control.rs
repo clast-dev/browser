@@ -483,19 +483,29 @@ mod tests {
             cx.simulate_keystrokes("cmd-w");
             cx.run_until_parked();
         };
+        // Opened from the address bar, and with the keys in a field or not.
+        let ways = [true, false].map(|settings| [true, false].map(|field| (settings, field)));
         for home in [false, true] {
-            for settings in [true, false] {
+            for (settings, field) in ways.concat() {
                 shell.update_in(cx, |shell, window, cx| {
                     if home && shell.home.is_none() {
                         shell.show_home(window, cx);
                     }
+                    shell.focus_address(window, cx);
                     if settings {
                         assert!(shell.show_settings(window, cx));
-                        max_loaded(shell, cx).focus_handle(cx).focus(window, cx);
                     } else {
                         shell.toggle_history(window, cx);
-                        let view = shell.history_view().unwrap().clone();
-                        view.focus_handle(cx).focus(window, cx);
+                    }
+                });
+                cx.run_until_parked();
+                shell.update_in(cx, |shell, window, cx| {
+                    let handle = match shell.history_view() {
+                        Some(view) => view.focus_handle(cx),
+                        None => max_loaded(shell, cx).focus_handle(cx),
+                    };
+                    if field {
+                        handle.focus(window, cx);
                     }
                 });
                 press(cx);
