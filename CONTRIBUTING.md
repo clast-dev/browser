@@ -18,10 +18,11 @@ posting them. Report vulnerabilities through the private channel in the
 
 The Rust toolchain is pinned in `rust-toolchain.toml`; rustup installs it on
 the first `cargo` call. On Linux, the workspace also needs `pkg-config` and the
-development files of fontconfig and xkbcommon. On Debian or Ubuntu:
+development files of fontconfig and xkbcommon, and its tests need
+`dbus-daemon`. On Debian or Ubuntu:
 
 ```sh
-sudo apt-get install pkg-config libfontconfig-dev libxkbcommon-dev
+sudo apt-get install pkg-config libfontconfig-dev libxkbcommon-dev dbus-daemon
 ```
 
 From the repository root, this prints and runs the checks your change needs:
