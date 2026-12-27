@@ -455,7 +455,7 @@ impl NotesFrame {
     }
 
     /// Adds a pick of the element at `bounds` on `tab`.
-    #[cfg(all(test, any(target_os = "linux", windows)))]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
     pub(crate) fn pick_for_test(&mut self, tab: &Tab, bounds: clast_browser_sdk::Bounds) {
         let annotation = self.annotations.entry(tab.0.clone()).or_default();
         annotation.picks += 1;

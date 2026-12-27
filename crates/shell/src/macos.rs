@@ -3800,6 +3800,52 @@ mod tests {
             .unwrap();
     }
 
+    /// #904: Escape goes to the page, not through the window, so the pick's end
+    /// takes away what the window said while it ran.
+    #[gpui::test]
+    fn a_pick_that_ends_takes_its_error_with_it(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(2);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        window
+            .update(cx, |shell, _, cx| {
+                let watch = Watching::personal(Tab("chromium".into())).0;
+                let slot = watch.slot.clone();
+                let tab = watch.notes.tab.clone().expect("a tab that takes notes");
+                shell.watching = Some(watch);
+                let mut answer = |picks: bool, error: Option<&str>| {
+                    let mut frame = crate::Frame::default();
+                    if picks {
+                        let bounds = clast_browser_sdk::Bounds {
+                            x: 1.,
+                            y: 1.,
+                            width: 9.,
+                            height: 9.,
+                        };
+                        frame.notes.pick_for_test(&tab, bounds);
+                    }
+                    let update = crate::watched_notes::Update {
+                        frame,
+                        error: error.map(Into::into),
+                        done: crate::watched_notes::Done::Other,
+                    };
+                    shell.watched_notes_update(&slot, update, cx);
+                    shell.error.clone()
+                };
+                let told = Some("The page opened a dialog.".to_owned());
+                assert_eq!(answer(true, told.as_deref()), told);
+                assert_eq!(answer(true, None), told, "the pick still runs");
+                assert_eq!(answer(false, None), None);
+                // One that no pick left behind stays.
+                assert_eq!(answer(false, told.as_deref()), told);
+                assert_eq!(answer(false, None), told);
+            })
+            .unwrap();
+    }
+
     /// #9: a watch shows only its own stream's newest frame, and ends when
     /// the person acts on a window tab or the stream ends. Stopping needs
     /// no queued command.

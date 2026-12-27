@@ -404,7 +404,16 @@ impl Shell {
         if panel.sync(&notes.frame, &frame, cx) && connected {
             self.notes_visible = true;
         }
+        // Escape ends a pick without the window, whose last word on it goes too.
+        let picks = |frame: &Notes| {
+            let tab = notes.tab.as_ref();
+            tab.is_some_and(|tab| frame.notes().picker(tab).is_some())
+        };
+        let over = picks(&notes.frame) && !picks(&frame);
         notes.frame = frame;
+        if over && error.is_none() {
+            self.error = None;
+        }
         if done == Done::Edit {
             panel
                 .view
