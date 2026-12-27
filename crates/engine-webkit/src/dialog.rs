@@ -175,7 +175,7 @@ define_class!(
         #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
         fn open_panel(
             &self,
-            _: &WKWebView,
+            view: &WKWebView,
             parameters: &WKOpenPanelParameters,
             frame: &WKFrameInfo,
             done: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
@@ -185,7 +185,7 @@ define_class!(
             let wanted = unsafe {
                 (parameters.allowsMultipleSelection(), parameters.allowsDirectories())
             };
-            crate::files::pick(self.mtm(), state.context, &state.tab, frame, wanted, done.copy());
+            crate::files::pick(view, state.context, &state.tab, frame, wanted, done.copy());
         }
 
         /// A window the page opens becomes a tab of the same context, named

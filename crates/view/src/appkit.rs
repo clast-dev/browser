@@ -569,7 +569,12 @@ async fn name_files(
     answers: FileAnswers,
     views: Weak<HostedViews>,
 ) {
-    while let Some(mut event) = asked.recv().await {
+    loop {
+        let event = tokio::select! {
+            event = asked.recv() => event,
+            () = events.closed() => return,
+        };
+        let Some(mut event) = event else { return };
         if let FileEvent::Asked(request) = &mut event {
             let named = async {
                 loop {

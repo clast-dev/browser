@@ -9,7 +9,7 @@ use clast_browser_engine::{
     AppAnswer, AppDecision, AppRequests, AppState, AppWant, Context, DOWNLOAD_STARTED, Engine,
     EngineError, FileActivity, FileOutcome, SecretValue, TabEventKind, TabId, TabInfo,
 };
-use clast_browser_engine_webkit::{WebKitContext, WebKitEngine};
+use clast_browser_engine_webkit::{Mouse, WebKitContext, WebKitEngine};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
@@ -32,6 +32,11 @@ const PAGE: &str = "<title>Files</title>\
     const files = [...(input?.files ?? [])].map(async f => f.name + '=' + await f.text());\
     out.textContent = what + ' ' + (await Promise.all(files)).join() }</script>";
 
+/// Its frame is one file input, and goes with a click below it.
+const FRAMED: &str = "<body style=margin:0><iframe style='border:0;width:400px;height:100px' \
+    srcdoc=\"<body style=margin:0><input type=file style='width:400px;height:100px'>\"></iframe>\
+    <button onclick=\"document.querySelector('iframe').remove()\">Drop</button>";
+
 async fn site() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -45,6 +50,7 @@ async fn site() -> String {
                 let (kind, extra, body) = match request.split(' ').nth(1).unwrap_or("/") {
                     "/report" => ("text/plain", attached, REPORT),
                     "/data" | "/cut" => ("application/octet-stream", "", REPORT),
+                    "/framed" => ("text/html", "", FRAMED),
                     "/other" => ("text/html", "", "<title>Other</title>other"),
                     _ => ("text/html", "", PAGE),
                 };
@@ -393,7 +399,22 @@ async fn chosen_files_reach_the_page_and_a_no_cancels(engine: &WebKitEngine) {
         .await;
     site.shows(&tab, "no folder").await;
 
-    // A picker goes with its page, and with its tab.
+    // A picker goes with its frame, with its page, and with its tab.
+    let framed = format!("{}/framed", site.origin);
+    site.context.navigate(&tab, &framed).await.unwrap();
+    for press in [Mouse::Down([50., 50.]), Mouse::Up([50., 50.])] {
+        site.context.mouse(&tab, press).await.unwrap();
+    }
+    let Heard::Asked { answer, .. } = site.heard().await else {
+        panic!("a frame asks");
+    };
+    // Longer than the frame is looked at again.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    site.quiet().await;
+    site.click(&tab, "Drop").await;
+    site.gone().await;
+    drop(answer);
+    site.context.navigate(&tab, &site.origin).await.unwrap();
     site.click(&tab, "One").await;
     let _answer = site.asked(&tab, files(false)).await;
     site.context.reload(&tab).await.unwrap();

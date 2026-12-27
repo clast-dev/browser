@@ -12,9 +12,9 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
 use clast_browser_engine::{
-    Capability, ConsoleMessage, Context, Cookie, CookieKey, EngineError, HeldKey, InspectOptions,
-    InspectTarget, LoginField as EngineField, MarkerPlacement, NetworkRequest as Request, SameSite,
-    TabEvent, TabEventKind, TabId, TabInfo, Viewport,
+    Capability, ConsoleMessage, Context, Cookie, CookieKey, DOWNLOAD_STARTED, EngineError, HeldKey,
+    InspectOptions, InspectTarget, LoginField as EngineField, MarkerPlacement,
+    NetworkRequest as Request, SameSite, TabEvent, TabEventKind, TabId, TabInfo, Viewport,
 };
 use clast_browser_engine_webkit::{
     LoadPhase, LoadStatus, Mouse, RECORDS_KEPT, StoreId, TabMetadata, UploadMeta, WebKitContext,
@@ -607,7 +607,11 @@ impl HostedViews {
                     ViewNavigation::Forward => self.context.forward(&page).await,
                     ViewNavigation::Reload => self.context.reload(&page).await,
                 }
-                .map_err(engine_error)
+                .or_else(|error| match error {
+                    // The page stays, and the app asks about the file.
+                    EngineError::NavigationFailed(why) if why == DOWNLOAD_STARTED => Ok(()),
+                    error => Err(engine_error(error)),
+                })
             };
             let mut navigation = std::pin::pin!(navigation);
             // The first poll queues the load on AppKit, ahead of any Stop
@@ -1151,10 +1155,9 @@ impl HostedViews {
                 "the call expired before it ran".into(),
             ));
         }
-        if let Some((desk, number)) = self.files.get()
-            && crate::actions::acts(&call.call)
-        {
-            desk.acts(*number, page, true);
+        let files = self.files.get();
+        let files = files.filter(|_| crate::actions::acts(&call.call));
+        let _acting = files.map(|(desk, number)| {
             // An agent that brings its files answers what its click asked.
             if matches!(
                 call.call,
@@ -1162,7 +1165,8 @@ impl HostedViews {
             ) {
                 desk.uploaded(*number, page);
             }
-        }
+            desk.acting(*number, page)
+        });
         // Agents also act in tabs the app does not show. Those leave the
         // cursor, which the window has one of, to the tab on screen.
         let cursor = matches!(
