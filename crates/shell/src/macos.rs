@@ -1393,6 +1393,8 @@ impl Shell {
         // pages: inspection allowed here must not follow an id there.
         self.page.retain_inspectable(|_| false);
         self.notes = NotesPanel::new(cx);
+        // The window keeps the last frame, and the panel lists its notes.
+        self.notes.sync(&self.frame, &self.frame, cx);
         self.notes_visible = false;
         self.note_editors.clear();
         self.pairing.view.update(cx, |view, cx| view.disconnect(cx));

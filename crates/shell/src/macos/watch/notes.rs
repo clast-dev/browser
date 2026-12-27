@@ -400,21 +400,16 @@ impl Shell {
         notes
             .editors
             .retain(|id, _| frame.notes().annotations.contains_key(id));
-        if done == Done::Ended {
-            notes.ui = None;
-        } else {
-            let panel = notes.ui.get_or_insert_with(|| NotesPanel::new(cx));
-            if panel.sync(&notes.frame, &frame, cx) && connected {
-                self.notes_visible = true;
-            }
-            if done == Done::Edit {
-                panel
-                    .view
-                    .update(cx, |view, cx| view.finish_edit(error.clone(), cx));
-            }
+        let panel = notes.ui.get_or_insert_with(|| NotesPanel::new(cx));
+        if panel.sync(&notes.frame, &frame, cx) && connected {
+            self.notes_visible = true;
         }
         notes.frame = frame;
-        if done != Done::Edit && error.is_some() {
+        if done == Done::Edit {
+            panel
+                .view
+                .update(cx, |view, cx| view.finish_edit(error, cx));
+        } else if error.is_some() {
             self.error = error;
         }
         cx.notify();

@@ -304,10 +304,40 @@ mod tests {
     use std::time::Duration;
 
     use super::super::{Shell, Update, sidebar, start_test_service};
-    use crate::Frame;
-    use clast_browser_sdk::{Client, Event};
-    use gpui::TestAppContext;
+    use crate::{Frame, NotesFrame};
+    use clast_browser_sdk::{Client, Event, Tab};
+    use gpui::{TestAppContext, VisualTestContext};
     use tokio::sync::mpsc;
+
+    #[gpui::test]
+    fn the_panel_lists_the_last_notes_after_a_lost_connection(cx: &mut TestAppContext) {
+        cx.update(crate::ui::init);
+        let window = cx.add_window(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let note = serde_json::json!({
+            "note": "n1", "tab": "t1", "url": "about:blank", "revision": 1, "ref": "e1",
+            "element": {"origin": "about:blank", "nonce": "fixture", "text": "button"},
+            "text": "Original text", "request_revision": 1, "round": 1,
+            "status": "draft", "screenshot": false,
+        });
+        let mut frame = Frame::default();
+        frame.opened(Tab("t1".into()));
+        frame.notes = NotesFrame::for_panel_test(vec![serde_json::from_value(note).unwrap()], None);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.update(Update::Changed(frame), window, cx);
+                shell.disconnect(None, window, cx);
+                shell.notes_visible = true;
+                cx.notify();
+            })
+            .unwrap();
+        let mut window = VisualTestContext::from_window(window.into(), cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("note-edit-n1").is_some());
+    }
 
     #[gpui::test]
     fn a_claim_updates_only_its_tabs_holder_in_the_sidebar(cx: &mut TestAppContext) {
