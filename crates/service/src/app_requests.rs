@@ -797,8 +797,9 @@ mod tests {
     }
 
     fn save() -> AppAnswer {
+        let path = std::env::temp_dir().join("a").display().to_string();
         AppAnswer::Save {
-            path: clast_browser_protocol::SecretValue("/tmp/a".into()),
+            path: clast_browser_protocol::SecretValue(path),
             replace: false,
         }
     }
