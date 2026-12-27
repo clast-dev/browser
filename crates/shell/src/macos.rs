@@ -39,6 +39,7 @@ mod viewer;
 mod watch;
 mod window;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use std::sync::Arc;
@@ -87,7 +88,7 @@ use self::{
     control::Kind,
     history::{HistoryReply, HistoryUi},
     idle::{MemoryPressure, NativePages, OpenNotes},
-    notes::NotesUi,
+    notes::NotesPanel,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, chrome_view, focus_chrome},
     pairing::{PairingCommand, PairingUi},
     recording::RecordingUi,
@@ -797,7 +798,10 @@ pub struct Shell {
     history: Option<HistoryUi>,
     site_import_fixture: Option<site_import::Source>,
     page: PageSlot,
-    notes: NotesUi,
+    notes: NotesPanel,
+    notes_visible: bool,
+    notes_scroll: Option<ScrollHandle>,
+    note_editors: HashMap<String, annotation::Composer>,
     viewer: Option<viewer::Viewer>,
     recording: RecordingUi,
     activity: ActivityUi,
@@ -1020,7 +1024,10 @@ impl Shell {
             history: None,
             site_import_fixture: None,
             page,
-            notes: NotesUi::default(),
+            notes: NotesPanel::new(cx),
+            notes_visible: false,
+            notes_scroll: None,
+            note_editors: HashMap::new(),
             viewer: None,
             recording: RecordingUi::new(cx),
             activity: ActivityUi::default(),
@@ -1385,7 +1392,9 @@ impl Shell {
         // A later connection is a new workspace, whose tab ids name other
         // pages: inspection allowed here must not follow an id there.
         self.page.retain_inspectable(|_| false);
-        self.notes = NotesUi::default();
+        self.notes = NotesPanel::new(cx);
+        self.notes_visible = false;
+        self.note_editors.clear();
         self.pairing.view.update(cx, |view, cx| view.disconnect(cx));
         self.agent_tabs = AgentTabs::default();
         self.workspace = None;
@@ -1842,7 +1851,9 @@ impl Shell {
                 frame
             }
             Update::NoteEditFinished(frame, error) => {
-                self.notes.finish_edit(error, cx);
+                self.notes
+                    .view
+                    .update(cx, |view, cx| view.finish_edit(error, cx));
                 frame
             }
             Update::ViewChanged(tab) => {
@@ -1999,8 +2010,10 @@ impl Shell {
         if selected && !personal {
             self.close_viewer(window, cx);
         }
+        self.note_editors
+            .retain(|id, _| frame.notes().annotations.contains_key(id));
         if self.notes.sync(&self.frame, &frame, cx) {
-            self.notes.visible = true;
+            self.notes_visible = true;
         }
         self.watch_note_agents();
         let before: Vec<Tab> = self
@@ -2649,6 +2662,7 @@ fn connect_undo_menu() {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.viewport = Some(window.viewport_size());
+        let notes_panel = self.prepare_notes_panel(window, cx);
         if self.lights_size != theme::interface_size() {
             self.lights_size = theme::interface_size();
             let center = theme::ui(sidebar::TOOLBAR_HEIGHT / 2.);
@@ -2750,9 +2764,9 @@ impl Render for Shell {
                                 shell.toggle_inspection(cx)
                             }))
                     })
-                    .when(self.replying_to().is_some(), |frame| {
-                        frame.on_action(cx.listener(|shell, _: &PickAgain, window, cx| {
-                            shell.pick_again(window, cx);
+                    .when(self.is_replying(cx), |frame| {
+                        frame.on_action(cx.listener(|shell, _: &PickAgain, _, cx| {
+                            shell.pick_again(cx);
                         }))
                     })
                     .on_action(
@@ -3081,9 +3095,7 @@ impl Render for Shell {
                             .when(self.activity.visible, |content| {
                                 content.child(self.activity_panel(cx))
                             })
-                            .when(self.notes.visible, |content| {
-                                content.child(self.notes_panel(cx))
-                            }),
+                            .children(notes_panel),
                     ),
             )
             .children(self.render_viewer(window, cx))

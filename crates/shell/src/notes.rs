@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use crate::Session;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum NotesAction {
     Annotate(Tab),
     UndoMove(Tab),
@@ -406,6 +406,26 @@ pub(super) fn has_open_note(notes: &[Note], tab: &Tab) -> bool {
 }
 
 impl NotesFrame {
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+    pub(crate) fn for_panel_test(notes: Vec<Note>, pin: Option<(String, Vec<u8>)>) -> Self {
+        Self {
+            notes,
+            pinned: pin
+                .into_iter()
+                .map(|(id, png)| {
+                    (
+                        id,
+                        CaptureImage {
+                            png: Arc::new(png),
+                            metadata: None,
+                        },
+                    )
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     pub fn items(&self) -> &[Note] {
         &self.notes
     }
@@ -518,7 +538,7 @@ impl NotesFrame {
     }
 
     /// The pick the answer of `round`, else the current answer, is about.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     pub(crate) fn answered_pick(&self, id: &str, round: Option<u64>) -> Option<u64> {
         let note = self.notes.iter().find(|note| note.note == id)?;
         // A reopened note still shows the answer of the round before.
@@ -584,7 +604,7 @@ impl NotesFrame {
         self.pinned.get(id).map(|image| &image.png)
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     pub(crate) fn comparison(
         &self,
         id: &str,

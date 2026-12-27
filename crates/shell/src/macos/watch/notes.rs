@@ -3,14 +3,17 @@
 //! them, started by the first Annotate or once the Notes panel shows. The
 //! panel alone does not make a personal tab known to the service.
 
-use gpui::{div, prelude::*};
+use std::collections::HashMap;
+
+use gpui::{Entity, div, prelude::*};
 use gpui_component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 
 use super::*;
-use crate::macos::notes::NotesUi;
+use crate::macos::{annotation::Composer, notes::NotesPanel};
+use crate::ui::notes::NotesView;
 use crate::watched_notes::{self, Command as NotesCommand, Done};
 use crate::{Action, Frame as Notes, NotesAction};
 
@@ -19,7 +22,8 @@ pub(in crate::macos) struct WatchedNotes {
     /// What the service calls the tab. `None` for one that takes no notes.
     pub(in crate::macos) tab: Option<Tab>,
     pub(in crate::macos) frame: Notes,
-    pub(in crate::macos) ui: NotesUi,
+    pub(in crate::macos) ui: Option<NotesPanel>,
+    pub(in crate::macos) editors: HashMap<String, Composer>,
     commands: Option<mpsc::UnboundedSender<NotesCommand>>,
     /// An Annotate the worker has not answered yet.
     arming: bool,
@@ -218,14 +222,22 @@ impl Shell {
             .map_or(&self.frame, |notes| &notes.frame)
     }
 
-    pub(in crate::macos) fn notes_ui(&self) -> &NotesUi {
-        self.watched_notes().map_or(&self.notes, |notes| &notes.ui)
+    pub(in crate::macos) fn notes_view(&self) -> Option<&Entity<NotesView>> {
+        match self.watched_notes() {
+            Some(notes) => notes.ui.as_ref().map(|panel| &panel.view),
+            None => Some(&self.notes.view),
+        }
     }
 
-    pub(in crate::macos) fn notes_ui_mut(&mut self) -> &mut NotesUi {
+    pub(in crate::macos) fn note_editors(&self) -> &HashMap<String, Composer> {
+        self.watched_notes()
+            .map_or(&self.note_editors, |notes| &notes.editors)
+    }
+
+    pub(in crate::macos) fn note_editors_mut(&mut self) -> &mut HashMap<String, Composer> {
         match &mut self.watching {
-            Some(watch) if watch.notes.tab.is_some() => &mut watch.notes.ui,
-            _ => &mut self.notes,
+            Some(watch) if watch.notes.tab.is_some() => &mut watch.notes.editors,
+            _ => &mut self.note_editors,
         }
     }
 
@@ -288,7 +300,7 @@ impl Shell {
         let notes = &mut watch.notes;
         notes.arming |= arming;
         let editor = notes.tab.as_ref();
-        let editor = editor.and_then(|tab| notes.ui.editors.get_mut(&tab.0));
+        let editor = editor.and_then(|tab| notes.editors.get_mut(&tab.0));
         if let Some(editor) = editor.filter(|_| settles) {
             editor.settled = true;
             notes.adding = words;
@@ -379,19 +391,30 @@ impl Shell {
         if let Some(words) = adding.filter(|_| done == Done::Ended || error.is_some()) {
             if gone {
                 self.unfinished.lose(words);
-            } else if let Some(editor) = notes.ui.editors.get_mut(id) {
+            } else if let Some(editor) = notes.editors.get_mut(id) {
                 editor.settled = false;
             }
         }
         // Drafts of an earlier watch, in its first frame, are not new.
         let connected = notes.frame.active().is_some();
-        if notes.ui.sync(&notes.frame, &frame, cx) && connected {
-            self.notes.visible = true;
+        notes
+            .editors
+            .retain(|id, _| frame.notes().annotations.contains_key(id));
+        if done == Done::Ended {
+            notes.ui = None;
+        } else {
+            let panel = notes.ui.get_or_insert_with(|| NotesPanel::new(cx));
+            if panel.sync(&notes.frame, &frame, cx) && connected {
+                self.notes_visible = true;
+            }
+            if done == Done::Edit {
+                panel
+                    .view
+                    .update(cx, |view, cx| view.finish_edit(error.clone(), cx));
+            }
         }
         notes.frame = frame;
-        if done == Done::Edit {
-            notes.ui.finish_edit(error, cx);
-        } else if error.is_some() {
+        if done != Done::Edit && error.is_some() {
             self.error = error;
         }
         cx.notify();
@@ -401,7 +424,7 @@ impl Shell {
     /// through with them.
     fn unfinished_note(&self) -> Option<Words> {
         let notes = self.watched_notes()?;
-        let editor = notes.ui.editors.get(&notes.tab.as_ref()?.0)?;
+        let editor = notes.editors.get(&notes.tab.as_ref()?.0)?;
         Some(Words {
             page: self
                 .personal_url()
