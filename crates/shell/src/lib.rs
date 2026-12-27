@@ -11,7 +11,7 @@ use clast_browser_kit::{drive, watched_input};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod agents;
 pub mod alerts;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod clip;
 pub mod history;
 #[cfg(target_os = "macos")]
@@ -22,6 +22,8 @@ pub mod launch;
 pub mod login;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod recording;
 pub mod sessions;
 pub mod settings;
 pub mod settings_search;

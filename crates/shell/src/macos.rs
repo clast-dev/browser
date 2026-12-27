@@ -89,6 +89,7 @@ use self::{
     notes::NotesUi,
     page_slot::{FocusMonitor, PageSlot, chrome_has_focus, chrome_view, focus_chrome},
     pairing::{PairingCommand, PairingUi},
+    recording::RecordingUi,
     sessions::{SessionCommand, SessionsUi},
     show::{GuestSlot, Showing},
     watch::{
@@ -786,7 +787,7 @@ pub struct Shell {
     page: PageSlot,
     notes: NotesUi,
     viewer: Option<viewer::Viewer>,
-    recording: recording::Ui,
+    recording: RecordingUi,
     activity: ActivityUi,
     usage: usage::UsageUi,
     pairing: PairingUi,
@@ -1009,7 +1010,7 @@ impl Shell {
             page,
             notes: NotesUi::default(),
             viewer: None,
-            recording: recording::Ui::default(),
+            recording: RecordingUi::new(cx),
             activity: ActivityUi::default(),
             usage: usage::UsageUi::load(preferences.as_deref(), window, cx),
             pairing: PairingUi::new(cx),
@@ -1348,7 +1349,7 @@ impl Shell {
     /// again after a restart, which keeps the restart in progress until the
     /// window is ready or fails.
     fn disconnect(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.recording.stop();
+        self.recording.stop(cx);
         // A restart or a lost connection ends every share and its code.
         self.sharing = None;
         self.drop_share_notice(None);
@@ -1942,7 +1943,7 @@ impl Shell {
                     self.watch_view.keys_given();
                     self.restore_personal_address(window, cx);
                 }
-                if self.watch_update(&slot, update) {
+                if self.watch_update(&slot, update, cx) {
                     cx.notify();
                 }
                 return;
@@ -1976,7 +1977,7 @@ impl Shell {
             self.tab_scroll.scroll_to_item(index);
         }
         if selected {
-            self.recording.stop_local();
+            self.recording.stop_local(cx);
         }
         if selected && !personal {
             self.close_viewer(window, cx);
@@ -2840,9 +2841,12 @@ impl Render for Shell {
                                                 bar.child(self.record_button(entry.tab.clone(), cx))
                                             },
                                         )
-                                        .when_some(self.watching.as_ref(), |bar, watch| {
-                                            bar.child(self.clip_picker(watch, cx))
-                                        })
+                                        .when_some(
+                                            self.watching
+                                                .as_ref()
+                                                .filter(|watch| self.records(watch, cx)),
+                                            |bar, watch| bar.child(self.clip_picker(watch, cx)),
+                                        )
                                 })
                                 .when(self.takes_notes(), |bar| {
                                     bar.child(self.picker_button(cx))
@@ -2850,7 +2854,7 @@ impl Render for Shell {
                                 }),
                         )
                     })
-                    .when_some(self.clip_bar(cx), |column, bar| column.child(bar))
+                    .when_some(self.recording.bar(cx), |column, bar| column.child(bar))
                     .when(self.usage.open, |column| {
                         column.child(self.usage_details(cx))
                     })

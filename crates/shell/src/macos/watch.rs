@@ -839,7 +839,7 @@ impl Shell {
         if self.watched() == Some((&session, &tab)) {
             return;
         }
-        self.recording.stop();
+        self.recording.stop(cx);
         self.keep_unfinished_note();
         self.reset_address_edit(cx);
         self.stop_showing();
@@ -894,7 +894,7 @@ impl Shell {
     /// Stops watching and shows the window's own tab again.
     pub fn stop_watching(&mut self, cx: &mut Context<Self>) {
         if self.watching.is_some() {
-            self.recording.stop();
+            self.recording.stop(cx);
             self.keep_unfinished_note();
         }
         let waking = self.sessions.waking.take().is_some();
@@ -985,7 +985,12 @@ impl Shell {
     }
 
     /// Applies a stream's update; false when nothing on screen changed.
-    pub(super) fn watch_update(&mut self, slot: &Arc<FrameSlot>, update: WatchUpdate) -> bool {
+    pub(super) fn watch_update(
+        &mut self,
+        slot: &Arc<FrameSlot>,
+        update: WatchUpdate,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(watching) = self
             .watching
             .as_mut()
@@ -1030,7 +1035,7 @@ impl Shell {
                 self.error = Some(message);
             }
             WatchUpdate::Ended(message) => {
-                self.recording.stop();
+                self.recording.stop(cx);
                 self.keep_unfinished_note();
                 self.watching = None;
                 popup::dismiss();

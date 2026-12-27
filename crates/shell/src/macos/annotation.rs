@@ -283,7 +283,7 @@ impl Shell {
         let watched = self.watched_notes().is_some();
         let active = self
             .notes_tab()
-            .filter(|_| !covered && !self.recording.recording_local());
+            .filter(|_| !covered && !self.recording.recording_local(cx));
         for (id, editor) in &self.notes_ui().editors {
             if active.as_ref().is_none_or(|t| t.0 != *id) {
                 editor.card.setHidden(true);

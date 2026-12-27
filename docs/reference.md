@@ -2989,12 +2989,14 @@ look up saved anchors and use their new refs and revision.
 outside the workspace. The person clicks an element, it keeps a badge there
 across reloads, and an agent reads the bug from the example's own MCP server.
 
-## Record an element on Mac
+## Record an element
 
-In WebKit, pick an element and choose **Record element**. When watching
-Chromium, hand back control first, then choose **Pick element to record**.
-Click the highlighted region to start. You can take control again during
-recording. The bar shows the elapsed time and a **Stop** button.
+On Mac, pick an element in WebKit and choose **Record element**. When watching
+Chromium in the window on Mac, Linux or Windows, hand back control first, then
+choose **Pick element to record**, the camera in the toolbar. Click the element
+to start: the click takes control of the tab and does not reach the page. You
+can hand back and take control again during recording. The bar shows the elapsed
+time and a **Stop** button. Watched Firefox tabs do not offer it.
 
 The clip follows the element as it moves or changes size. Keep it fully
 visible. When it leaves the page view, recording pauses and the last picture
@@ -3005,16 +3007,20 @@ page input from either the person or the agent, with a ring for clicks.
 The recorder does not read the desktop pointer or record audio.
 
 Choose **Stop**, then **Play**, **Save…** or **Discard**. Until you save, the
-clip lives in memory and closes with the window. Save to a new file. Use
+clip lives in memory and closes with the window. On Linux and Windows, going
+back to the session list waits until you save or discard it; another tab of the
+session keeps it in the bar. Save to a new
+file. On Linux, **Save…** needs a desktop portal with a file chooser. Use
 `.mov` for a QuickTime movie with lossless PNG frames (play it with VLC or
 ffplay), or `.png` for an animated PNG you can open in a browser. The new
-file is readable and writable only by your account.
+file is readable and writable only by your account; on Windows it takes the
+access of the folder you choose.
 
 The recorder samples up to six times a second for one minute or 32 MiB of
 compressed frames. Each crop can span up to 2,048 pixels per side and
 2,073,600 pixels in total. Navigation, closing the tab, losing the element
 or a capture timeout ends the clip. You can save the frames already captured.
-If there are none, the bar reports the failure. See the [engine limits](recording.md#engine-limits).
+If there are none, the bar closes and the window says why. See the [engine limits](recording.md#engine-limits).
 
 ## Takeover
 

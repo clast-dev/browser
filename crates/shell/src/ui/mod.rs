@@ -10,6 +10,7 @@
 
 pub(crate) mod history;
 pub(crate) mod pairing;
+pub(crate) mod recording;
 pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod theme;
