@@ -802,7 +802,7 @@ pub struct Shell {
     notes_visible: bool,
     notes_scroll: Option<ScrollHandle>,
     note_editors: HashMap<String, annotation::Composer>,
-    viewer: Option<viewer::Viewer>,
+    viewer: Option<viewer::OpenViewer>,
     recording: RecordingUi,
     activity: ActivityUi,
     usage: usage::UsageUi,
@@ -3100,7 +3100,7 @@ impl Render for Shell {
                             .children(notes_panel),
                     ),
             )
-            .children(self.render_viewer(window, cx))
+            .children(self.viewer.as_ref().map(|open| open.view.clone()))
     }
 }
 
