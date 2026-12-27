@@ -2500,6 +2500,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_open_tooltip_never_names_who_had_control_before(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        let control = |cx: &mut VisualTestContext, driving| {
+            view.update_in(cx, |view, window, cx| {
+                view.update_control(asked(driving), window);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        control(cx, false);
+        let icon = cx.debug_bounds("status").unwrap().center();
+        cx.simulate_mouse_move(icon, None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("hint").is_some());
+        control(cx, true);
+        assert!(cx.debug_bounds("hint").is_none());
+    }
+
+    #[gpui::test]
     fn a_press_closes_only_the_notice_it_began_on(cx: &mut TestAppContext) {
         let (view, cx) = watching(cx);
         let fail = |cx: &mut VisualTestContext, text: &str, transition| {
