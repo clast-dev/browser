@@ -177,6 +177,16 @@ pub(super) fn end_picker(context: u64, tab: &TabId) {
     }));
 }
 
+/// Whether a file input of the tab's page waits for an answer.
+pub(super) fn has_picker(context: u64, tab: &TabId) -> bool {
+    REQUESTS.with_borrow(|requests| {
+        let mut own = requests
+            .values()
+            .filter(|r| r.context == context && r.tab == *tab);
+        own.any(is_picker)
+    })
+}
+
 /// Whether the tab's page waits for an answer.
 pub(super) fn asks(context: u64, tab: &TabId) -> bool {
     REQUESTS.with_borrow(|requests| {
@@ -556,23 +566,24 @@ fn look_at_frame(key: u64, first: bool) {
     }
 }
 
-/// The origin of the inner frame that began `download`, where WebKit names
-/// it. The page itself is known by its address.
+/// The origin of the frame that began `download`, where WebKit names it.
 pub(super) fn origin_of_download(download: &WKDownload) -> Option<String> {
     if !download.respondsToSelector(sel!(originatingFrame)) {
         return None;
     }
     // SAFETY: checked above, on the main thread.
-    unsafe { inner_origin(&download.originatingFrame()) }
+    unsafe { asking_origin(&download.originatingFrame()) }
 }
 
-/// The origin of `frame`, unless it is the page itself.
+/// The origin of `frame`. `None` for the page itself without one, which is
+/// then known by its address.
 ///
 /// # Safety
 /// On the main thread, with a live frame.
-pub(super) unsafe fn inner_origin(frame: &WKFrameInfo) -> Option<String> {
+pub(super) unsafe fn asking_origin(frame: &WKFrameInfo) -> Option<String> {
     // SAFETY: the caller's promise.
-    unsafe { (!frame.isMainFrame()).then(|| frame_origin(frame)) }
+    let (page, origin) = unsafe { (frame.isMainFrame(), frame_origin(frame)) };
+    (!page || origin != "null").then_some(origin)
 }
 
 /// The origin of the address that `response` is for.

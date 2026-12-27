@@ -28,7 +28,12 @@ const PAGE: &str = "<title>Files</title>\
     <input type=file aria-label=One onchange=\"told('one', this)\" oncancel=\"told('no one')\">\
     <input type=file aria-label=Many multiple onchange=\"told('many', this)\">\
     <input type=file aria-label=Folder webkitdirectory oncancel=\"told('no folder')\">\
-    <p id=out></p><script>async function told(what, input) {\
+    <div id=host></div><button onclick=\"const page = window.open('').document; \
+    page.write(`<title>Written</title><a href='${location.origin}/report'>Written report</a>\
+    <a href='${location.origin}/other' download='named.txt'>Written name</a>`); page.close()\">Write</button>\
+    <p id=out></p><script>host.attachShadow({mode: 'open'}).innerHTML = \
+    '<input type=file aria-label=Shadow>'; const inner = host.shadowRoot.firstChild; \
+    inner.onchange = () => told('shadow', inner); inner.oncancel = () => told('no shadow');async function told(what, input) {\
     const files = [...(input?.files ?? [])].map(async f => f.name + '=' + await f.text());\
     out.textContent = what + ' ' + (await Promise.all(files)).join() }</script>";
 
@@ -360,6 +365,27 @@ async fn a_tab_opened_for_a_download_closes_and_its_opener_asks(engine: &WebKitE
     });
     assert_ne!(closed.await.expect("the empty tab closes"), tab);
     assert_eq!(site.context.list_tabs().await.unwrap().len(), 1);
+
+    // One that its opener wrote is a page of the opener's site, and stays.
+    site.click(&tab, "Write").await;
+    let written = loop {
+        let tabs = site.context.list_tabs().await.unwrap();
+        if let Some((written, _)) = tabs.into_iter().find(|(id, _)| *id != tab) {
+            break written;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    site.shows(&written, "Written name").await;
+    for (link, path, name) in [
+        ("Written report", "/report", "report.csv"),
+        ("Written name", "/other", "named.txt"),
+    ] {
+        site.click(&written, link).await;
+        let answer = site.asked(&written, site.download(path, name)).await;
+        drop(answer);
+        site.gone().await;
+    }
+    assert_eq!(site.context.list_tabs().await.unwrap().len(), 2);
     println!("a_tab_opened_for_a_download_closes_and_its_opener_asks passed");
 }
 
@@ -413,22 +439,31 @@ async fn chosen_files_reach_the_page_and_a_no_cancels(engine: &WebKitEngine) {
     site.shows(&tab, "many a.txt=A.TXT,b.txt=B.TXT").await;
 
     // An agent's files stay, though the panel its click opened then closes.
-    site.click(&tab, "One").await;
-    let answer = site.asked(&tab, files(false)).await;
-    let page = site.context.snapshot(&tab).await.unwrap().text;
-    let input = page.lines().find(|line| line.contains("\"One\"")).unwrap();
-    let brought = UploadFile {
-        name: "c.txt".into(),
-        mime: "text/plain".into(),
-        bytes: b"C".to_vec().into(),
-    };
-    let input = ref_of(input);
-    site.context.upload(&tab, input, &[brought]).await.unwrap();
-    site.shows(&tab, "one c.txt=C").await;
-    drop(answer);
-    site.gone().await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    site.shows(&tab, "one c.txt=C").await;
+    // The next cancel is the page's again.
+    for (input, what) in [("One", "one"), ("Shadow", "shadow")] {
+        site.click(&tab, input).await;
+        let answer = site.asked(&tab, files(false)).await;
+        let page = site.context.snapshot(&tab).await.unwrap().text;
+        let name = format!("\"{input}\"");
+        let line = page.lines().find(|line| line.contains(&name)).unwrap();
+        let brought = UploadFile {
+            name: "c.txt".into(),
+            mime: "text/plain".into(),
+            bytes: b"C".to_vec().into(),
+        };
+        let r = ref_of(line);
+        site.context.upload(&tab, r, &[brought]).await.unwrap();
+        let has = format!("{what} c.txt=C");
+        site.shows(&tab, &has).await;
+        drop(answer);
+        site.gone().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        site.shows(&tab, &has).await;
+        site.click(&tab, input).await;
+        drop(site.asked(&tab, files(false)).await);
+        site.gone().await;
+        site.shows(&tab, &format!("no {what}")).await;
+    }
 
     site.click(&tab, "Folder").await;
     site.reported(FileActivity::FilePicker, FileOutcome::Refused)

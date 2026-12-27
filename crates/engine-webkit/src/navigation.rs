@@ -191,7 +191,7 @@ define_class!(
             // SAFETY: WebKit hands over a live action on the main thread.
             let origin = unsafe {
                 let frame = action.sourceFrame();
-                frame.and_then(|frame| crate::files::inner_origin(&frame))
+                frame.and_then(|frame| crate::files::asking_origin(&frame))
             };
             self.follow(origin, download);
         }
@@ -562,17 +562,29 @@ impl NavigationDelegate {
 
 /// Somebody clicked or typed in `view`: the `person`, or an agent.
 pub(crate) fn note_use(view: &WKWebView, person: bool) {
+    with_delegate(view, |delegate| {
+        let state = delegate.ivars();
+        state.used.set(true);
+        if person {
+            crate::lifecycle::person_acts(state.context, delegate.mtm(), &state.tab);
+        }
+    });
+}
+
+/// Whether a file input of the page waits for its app.
+pub(crate) fn asks_for_files(view: &WKWebView) -> bool {
+    let asks = with_delegate(view, |delegate| {
+        crate::files::has_picker(delegate.ivars().context, &delegate.ivars().tab)
+    });
+    asks.unwrap_or(false)
+}
+
+fn with_delegate<R>(view: &WKWebView, f: impl FnOnce(&NavigationDelegate) -> R) -> Option<R> {
     // SAFETY: called on AppKit with a live view; the tab keeps its delegate.
-    let delegate = unsafe { view.navigationDelegate() };
-    let delegate = delegate.as_deref().map(AsRef::<AnyObject>::as_ref);
-    let Some(delegate) = delegate.and_then(|d| d.downcast_ref::<NavigationDelegate>()) else {
-        return;
-    };
-    let state = delegate.ivars();
-    state.used.set(true);
-    if person {
-        crate::lifecycle::person_acts(state.context, delegate.mtm(), &state.tab);
-    }
+    let delegate = unsafe { view.navigationDelegate() }?;
+    AsRef::<AnyObject>::as_ref(&*delegate)
+        .downcast_ref::<NavigationDelegate>()
+        .map(f)
 }
 
 /// `url` without its fragment, with the scheme and host lowercased and an
