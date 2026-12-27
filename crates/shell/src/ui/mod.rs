@@ -15,6 +15,7 @@ pub(crate) mod pairing;
 pub(crate) mod recording;
 pub(crate) mod sessions;
 pub(crate) mod settings;
+pub(crate) mod tabs;
 pub(crate) mod theme;
 pub(crate) mod usage;
 pub(crate) mod viewer;

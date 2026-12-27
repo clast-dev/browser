@@ -982,6 +982,18 @@ impl Stream {
     }
 
     /// Sends `event`; `person`: a host said the person started this commit.
+    ///
+    /// Takes the brief's lock and others of the stream, and callers hold
+    /// locks of their own: a tab's lease, a request for the person, the
+    /// marks, the notes. Those that nest are taken in this order:
+    ///
+    /// 1. the notes, the marks
+    /// 2. the workspace's tabs
+    /// 3. the leases, the requests for the person, the pairing
+    /// 4. the brief
+    ///
+    /// So nothing is sent while the tabs are locked (a close would take the
+    /// marks), and no other lock is taken under the brief's.
     fn send_marked(&self, mut event: Event, person: bool) {
         lock(&self.brief).event(&event, person);
         self.secrets.event(&mut event);
@@ -1001,6 +1013,22 @@ impl Stream {
             self.marks.close(tab);
         }
         let _ = self.sender.send(Recorded { event, exit: None });
+    }
+
+    /// Keeps the values of a secret workflow in `tab` out of its briefs.
+    fn brief_secrets(
+        &self,
+        tabs: &std::sync::Mutex<tab_lifecycle::Tabs>,
+        access: &Access,
+        tab: &str,
+        redactor: &secrets::Redactor,
+    ) {
+        // A close takes the brief's lock after the tab is no longer open,
+        // so it releases what is kept here.
+        let tabs = lock(tabs);
+        if tabs.is_open(tab) {
+            lock(&self.brief).secret_workflow(access, tab, redactor);
+        }
     }
 
     /// Lets the engine events of browser `generation` in.
@@ -4833,12 +4861,8 @@ impl Service {
                 let _ordered = entry.events.tab_secrets.recording.lock().await;
                 let running = entry.events.tab_secrets.run(&client, r)?;
                 if caps.contains(&Capability::Traffic) {
-                    // A close takes the brief's lock after the tab is no
-                    // longer open, so it releases what is kept here.
-                    let mut brief = lock(&entry.events.brief);
-                    if lock(&entry.tabs).is_open(&client) {
-                        brief.secret_workflow(access, &client, r);
-                    }
+                    let tabs = &entry.tabs;
+                    entry.events.brief_secrets(tabs, access, &client, r);
                 }
                 Some(running)
             }

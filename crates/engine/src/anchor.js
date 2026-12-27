@@ -21,6 +21,9 @@
 // lookalike is. A removed element therefore never hands its note to a
 // lookalike that moved into its place.
 //
+// `shown` says that its texts leave out those of scripts and styles, which no
+// one sees. An anchor saved without it is compared with them.
+//
 // The role and accessible name, when it has them, are for its label only:
 // nothing finds an element by them, and anchors saved without them work.
 //
@@ -56,10 +59,12 @@
 			.trim()
 			.slice(0, MAX_TEXT);
 	// The element's first text, reading only as much as the slice needs.
-	const textOf = (el) => {
+	const textOf = (el, shown = true) => {
 		const walk = Document.prototype.createTreeWalker.call(doc, el, NodeFilter.SHOW_TEXT);
 		let text = '';
 		for (let seen = 0; text.length < 4 * MAX_TEXT && seen < 256 && walk.nextNode(); seen++) {
+			const parent = parentOf(walk.currentNode);
+			if (shown && parent && /^(script|style|noscript)$/.test(tagOf(parent))) continue;
 			text += walk.currentNode.data.slice(0, 4 * MAX_TEXT);
 		}
 		return cut(text);
@@ -91,14 +96,14 @@
 		return null;
 	};
 
-	const contextOf = (el) => {
+	const contextOf = (el, shown) => {
 		let depth = 0;
 		for (let node = parentOf(el); node && depth++ < MAX_DEPTH; node = parentOf(node)) {
 			const label = cut(attribute(node, 'aria-label'));
 			if (label) return { kind: attribute(node, 'role') || tagOf(node), text: label };
 		}
 		const heading = headingBefore(el);
-		const text = heading && textOf(heading);
+		const text = heading && textOf(heading, shown);
 		return text ? { kind: 'heading', text } : null;
 	};
 
@@ -145,7 +150,9 @@
 	const same = (a, b) =>
 		(a?.kind ?? null) === (b?.kind ?? null) && (a?.text ?? null) === (b?.text ?? null);
 	const isLookalike = (anchor, el) =>
-		tagOf(el) === anchor.tag && textOf(el) === anchor.text && same(contextOf(el), anchor.context);
+		tagOf(el) === anchor.tag &&
+		textOf(el, anchor.shown === true) === anchor.text &&
+		same(contextOf(el, anchor.shown === true), anchor.context);
 	// The elements with the anchor's tag, text and context; null when the
 	// page has too many of that tag to read.
 	const lookalikes = (anchor) => {
@@ -198,7 +205,14 @@
 			path.unshift([tagOf(node), nthOfType(node)]);
 			node = parentOf(node);
 		}
-		const anchor = { root: id, path, tag: tagOf(el), text: textOf(el), context: contextOf(el) };
+		const anchor = {
+			root: id,
+			path,
+			tag: tagOf(el),
+			text: textOf(el),
+			context: contextOf(el),
+			shown: true
+		};
 		const alike = lookalikes(anchor);
 		if (!alike) return null;
 		const legacy = { ...anchor, lookalikes: alike.length };

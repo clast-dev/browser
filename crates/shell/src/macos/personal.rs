@@ -1517,9 +1517,9 @@ mod tests {
             };
             window.update(&mut cx, set_up).unwrap();
             cx.run_until_parked();
-            let second = cx.debug_bounds("chromium-agent-t1-g2");
+            let second = cx.debug_bounds("chromium-agent-t1-1");
             assert_eq!(second.is_some(), !collapsed);
-            let first = cx.debug_bounds("chromium-agent-t1-g1").unwrap();
+            let first = cx.debug_bounds("chromium-agent-t1-0").unwrap();
             let badge = second.unwrap_or(first).center();
             cx.simulate_click(badge, gpui::Modifiers::none());
             let shown = window.update(&mut cx, |shell, _, _| shell.personal_tab().cloned());
