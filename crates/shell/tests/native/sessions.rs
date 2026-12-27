@@ -475,6 +475,29 @@ async fn show_a_backstage_tab(
     assert_eq!(id, loaded, "showing the tab reloaded it");
     assert!(shown_ticks > before, "the shown page runs");
 
+    // #996: Annotate says why it cannot pick here, and a click on it neither
+    // stops watching nor picks in the window's own tab.
+    let content = native.contentView().unwrap();
+    let annotate = |title: &str| title == "Annotate";
+    let x = toolbar_button(cx, &content, "the Annotate button", annotate).await;
+    assert!(buttons::find_button(&content, true, &annotate).is_none());
+    hover_until(cx, env, &content, (x, 20.), "why it is disabled", |hint| {
+        hint.contains("agent's WebKit tab")
+    })
+    .await;
+    capture(native, "annotate-on-a-backstage-tab");
+    click_at(native, f64::from(x), 20.);
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    assert_eq!(web_views(native), own_views + 1, "the tab still shows");
+    let own = own_tabs(cx, env);
+    cx.read_entity(&env.shell, |shell, _| {
+        let notes = shell.notes_frame().notes();
+        assert!(own.iter().all(|tab| notes.picker(tab).is_none()));
+    });
+    println!("ok annotate_is_off_on_a_shown_backstage_tab");
+
     let agent = files_of_a_shown_backstage_tab(cx, env, native, agent).await;
 
     // #912: Close Tab parks the agent's tab and closes none of the window's.
