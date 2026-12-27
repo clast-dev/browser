@@ -21,7 +21,6 @@
 //! The functions block on child processes; run them off the UI thread.
 
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -30,6 +29,12 @@ use crate::update::Build;
 /// The name the entry is registered under.
 pub const SERVER: &str = "clast-browser";
 const TOKEN_ENV: &str = "CLAST_BROWSER_TOKEN";
+/// What to do when neither the link nor a copy to link exists.
+pub(crate) const INSTALL: &str = if cfg!(target_os = "macos") {
+    "install the app with scripts/mac-app.sh --install"
+} else {
+    "install Clast Browser with scripts/install.sh"
+};
 /// The link's directory, when set; otherwise `~/.local/bin`.
 pub const LINK_DIR_ENV: &str = "CLAST_BROWSER_LINK_DIR";
 /// Where `agy mcp` keeps its servers, under the home directory.
@@ -156,27 +161,30 @@ impl Env {
         })
     }
 
+    /// What a window reads and changes.
+    #[cfg(not(test))]
+    pub(crate) fn of_the_person() -> Option<Env> {
+        Env::from_process()
+    }
+
     /// An environment with no agent CLI and no home to read, so a test
     /// that opens Settings never runs the person's CLIs against their
     /// configuration.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn isolated() -> Env {
+    #[cfg(test)]
+    pub(crate) fn of_the_person() -> Option<Env> {
         let none = std::env::temp_dir().join("clast-browser-test-no-agents");
-        Env {
+        Some(Env {
             path: none.join("bin").into_os_string(),
             home: none.join("home"),
             link: none.join("link").join(SERVER),
             bundled: None,
-        }
+        })
     }
 
     fn find(&self, program: &str) -> Option<PathBuf> {
         std::env::split_paths(&self.path)
             .map(|dir| dir.join(program))
-            .find(|path| {
-                path.metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            })
+            .find(|path| path.metadata().is_ok_and(|m| m.is_file() && runs(&m)))
     }
 
     fn run(&self, program: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Output, String> {
@@ -222,10 +230,7 @@ impl Env {
     /// regular file is never replaced.
     fn point_link(&self) -> Result<(), String> {
         let Some(bundled) = &self.bundled else {
-            return Err(format!(
-                "{} does not exist; install the app with scripts/mac-app.sh --install",
-                self.link.display()
-            ));
+            return Err(format!("{} does not exist; {INSTALL}", self.link.display()));
         };
         // Gatekeeper runs a quarantined download from a random read-only
         // path that is gone after a restart.
@@ -247,7 +252,7 @@ impl Env {
             }
             std::fs::remove_file(&self.link).map_err(fail)?;
         }
-        std::os::unix::fs::symlink(bundled, &self.link).map_err(fail)
+        symlink(bundled, &self.link).map_err(fail)
     }
 
     fn skill_file(&self, agent: Agent) -> PathBuf {
@@ -299,6 +304,13 @@ impl Env {
             .is_some_and(|other| build.newer_than(&other))
     }
 
+    /// Whether `PATH` leads to the program the link runs.
+    fn finds_link(&self) -> bool {
+        let real = |path: PathBuf| path.canonicalize().ok();
+        let found = self.find(SERVER).and_then(real);
+        found.is_some() && found == real(self.link.clone())
+    }
+
     /// Whether the link runs the bundled copy itself.
     fn links_bundled(&self) -> bool {
         let real = |path: &Path| path.canonicalize().ok();
@@ -308,6 +320,22 @@ impl Env {
             .is_some_and(|bundled| real(&self.link) == Some(bundled))
     }
 }
+
+#[cfg(unix)]
+fn runs(file: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    file.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn runs(_: &std::fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file as symlink;
 
 /// One registered `clast-browser` entry, as the agent's CLI shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -508,7 +536,13 @@ pub fn describe(problems: &[Problem]) -> String {
 
 fn status(agent: Agent, env: &Env) -> Status {
     match entry(agent, env) {
-        Ok(entry) => with_link(judge(&entry, &env.link), env),
+        Ok(mut entry) => {
+            // `clast-browser` on `PATH`, as the README registers it.
+            if entry.command == SERVER && env.finds_link() {
+                entry.command = env.link.display().to_string();
+            }
+            with_link(judge(&entry, &env.link), env)
+        }
         Err(status) => status,
     }
 }
@@ -657,7 +691,10 @@ pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
             env.ensure_link()?;
             // A right entry stays, with the options the person added to it
             // (`--engine`, Codex's `env_vars`); only the skill is rewritten.
-            if status(agent, env) != Status::Current {
+            // Without options, one by name gets the link's path: the agent
+            // can run with another `PATH`.
+            let named = entry(agent, env).is_ok_and(|e| e.command == SERVER && !e.customized());
+            if named || status(agent, env) != Status::Current {
                 remove()?;
                 add()?;
             }
@@ -764,10 +801,11 @@ fn parse_antigravity(text: &str) -> Result<Option<Entry>, ()> {
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
     const LINK: &str = "/home/u/.local/bin/clast-browser";
@@ -1203,6 +1241,68 @@ esac
         );
     }
 
+    /// The README registers `clast-browser` by name, with an engine.
+    #[test]
+    fn an_entry_that_finds_the_link_on_path_is_right() {
+        let fx = fixture(&[Agent::Claude], true);
+        let args = ["mcp", "--engine", "chromium"];
+        let store = store(&fx.env, Agent::Claude);
+        let text = format!("  Command: {SERVER}\n  Args: {}\n", args.join(" "));
+        fs::write(&store, &text).unwrap();
+        fx.env.write_skill(Agent::Claude).unwrap();
+        let elsewhere = state(&fx, Agent::Claude).status;
+        let named = Status::NeedsFix(vec![Problem::Command(SERVER.into())]);
+        assert_eq!(elsewhere, named, "PATH has no clast-browser");
+
+        let bin = fx.env.link.parent().unwrap().display();
+        let path = format!("{}:{bin}", fx.env.path.display());
+        let env = Env {
+            path: path.into(),
+            ..fx.env.clone()
+        };
+        assert_eq!(report(Agent::Claude, &env).status, Status::Current);
+        fs::remove_file(env.skill_file(Agent::Claude)).unwrap();
+        act(Agent::Claude, Action::Fix, &env).unwrap();
+        assert_eq!(report(Agent::Claude, &env).status, Status::Current);
+        assert_eq!(fs::read_to_string(&store).unwrap(), text, "left as it was");
+    }
+
+    /// The agent can have another `PATH` than the app, with an old copy.
+    #[test]
+    fn a_start_gives_an_entry_by_name_the_path_of_the_link() {
+        let mut fx = fixture(&[Agent::Claude], false);
+        let nightly = |fx: &Fixture, build: &str| {
+            let program = fx._dir.path().join(build).join(SERVER);
+            fs::create_dir_all(program.parent().unwrap()).unwrap();
+            script(
+                &program,
+                &format!("#!/bin/sh\necho 0.1.0-nightly.{build}\n"),
+            );
+            program
+        };
+        let old = nightly(&fx, "20261201.aaaaaaa");
+        fx.env.bundled = Some(nightly(&fx, "20261202.bbbbbbb"));
+        symlink(&old, &fx.env.link).unwrap();
+        let bin = fx.env.link.parent().unwrap().display();
+        fx.env.path = format!("{}:{bin}", fx.env.path.display()).into();
+        let store = store(&fx.env, Agent::Claude);
+        fs::write(&store, format!("  Command: {SERVER}\n  Args: mcp\n")).unwrap();
+
+        let updated = update(&fx.env, None);
+        assert_eq!(
+            updated,
+            [(
+                Agent::Claude,
+                Ok("0.1.0-nightly.20261202.bbbbbbb".to_owned())
+            )]
+        );
+        assert!(fx.env.links_bundled());
+        let entry = fs::read_to_string(&store).unwrap();
+        let link = format!("Command: {}\n", fx.env.link.display());
+        assert!(entry.contains(&link), "{entry}");
+        assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
+    }
+
     #[test]
     fn remove_keeps_other_files_in_the_skill_directory() {
         let fx = fixture(&[Agent::Codex], true);
@@ -1222,7 +1322,7 @@ esac
         assert!(before.actions().is_empty());
         assert_eq!(before.build, None);
         let error = act(Agent::Claude, Action::Connect, &fx.env).unwrap_err();
-        assert!(error.contains("mac-app.sh --install"), "{error}");
+        assert!(error.contains(INSTALL), "{error}");
     }
 
     /// A downloaded app has its `clast-browser` but no link yet.

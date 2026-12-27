@@ -18,6 +18,9 @@ pub(crate) const LOGIN_LABEL: &str = "Start at login";
 pub(crate) const LOGIN_HINT: &str = "Choose what starts when you log in";
 pub(crate) const SIZE_LABEL: &str = "Interface size";
 pub(crate) const SIZE_HINT: &str = "⌃⌘+ larger · ⌃⌘− smaller · ⌃⌘0 reset";
+pub(crate) const AGENT_APPS_LABEL: &str = "Agent apps";
+pub(crate) const AGENT_APPS_HINT: &str =
+    "Connect Claude Code, Codex or Antigravity to this browser";
 pub(crate) const TINT_LABEL: &str = "Tint";
 pub(crate) const TINT_HINT: &str = "Hex colour, e.g. #8ccaff. Clear to reset.";
 
@@ -276,7 +279,7 @@ pub fn key_hint(key: Key) -> &'static str {
         Key::AgentOpen => "show_inactive, notify or none",
         Key::PersonalEngine => "Automatic uses WebKit. Chromium has a separate profile.",
         Key::AgentEngine => "Flags and environment override this. Firefox requires Linux.",
-        Key::UpdateAgents => "Checked each time the app starts",
+        Key::UpdateAgents => "Agents an older build connected",
         Key::AutoAllowJoin => "Also into your signed-in windows. Agents already in stay",
         Key::CursorRefActions
         | Key::JournalFullUrls
@@ -334,6 +337,30 @@ pub fn applies_live(key: Key) -> bool {
             | Key::PersonalEngine
             | Key::AgentEngine
     )
+}
+
+/// When a saved value counts, as its row says.
+pub(crate) fn applies(key: Key) -> &'static str {
+    match key {
+        // A tab that is watched already keeps its rate.
+        Key::WatchFps | Key::DriveFps => "applies to the next watch",
+        Key::UpdateAgents => "applies at the next app start",
+        _ if applies_live(key) => "applies at once",
+        _ => "needs a restart",
+    }
+}
+
+/// What the card with the rows of `keys` says about their file.
+pub(crate) fn saved_note(state_dir: &Path, keys: &[Key]) -> String {
+    let file = settings::path(state_dir);
+    let note = format!(
+        "Saved in {}, the file clast-browser config edits.",
+        file.display()
+    );
+    if keys.iter().all(|&key| applies_live(key)) {
+        return note;
+    }
+    format!("{note} The browser service reads it when it starts.")
 }
 
 /// A `settings.toml` key as the view shows it.
@@ -780,6 +807,25 @@ mod tests {
                 Key::SearchEngine
             ]
         );
+    }
+
+    #[test]
+    fn a_row_and_its_card_say_the_same_about_a_restart() {
+        for key in Key::ALL {
+            let row = applies(key) == "needs a restart";
+            assert_eq!(row, !applies_live(key), "{key:?}");
+        }
+        for key in [Key::WatchFps, Key::DriveFps] {
+            assert_eq!(applies(key), "applies to the next watch");
+        }
+        assert_eq!(applies(Key::UpdateAgents), "applies at the next app start");
+        let starts = |section: Section| {
+            let note = saved_note(Path::new("state"), section.keys());
+            assert!(note.contains(settings::FILE_NAME), "{note}");
+            note.contains("when it starts")
+        };
+        assert!(!starts(Section::Agents) && !starts(Section::Search));
+        assert!(starts(Section::Tabs) && starts(Section::Service));
     }
 
     #[test]

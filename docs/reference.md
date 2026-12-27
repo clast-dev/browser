@@ -333,7 +333,7 @@ engine = "automatic"      # new agent workspaces only, also accepts "webkit", "c
 settle_after = "60m"      # --session-settle-after, CLAST_BROWSER_SESSION_SETTLE_AFTER; "off" never
 keep_settled = "24h"      # --session-keep-settled, CLAST_BROWSER_SESSION_KEEP_SETTLED; 1h to 30d
 auto_allow_join = "on"    # --auto-allow-join, CLAST_BROWSER_AUTO_ALLOW_JOIN; "off" asks Allow/Deny
-update_agents = "on"      # at start, the Mac app updates agents an older build connected; "off" leaves them
+update_agents = "on"      # at start, the app updates agents an older build connected; "off" leaves them
 
 [service]
 exit_idle_after = "30m"   # --service-exit-idle-after, CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER; "off" never
@@ -375,8 +375,9 @@ value in the file, a flag or a variable, refuses the start with
 On Linux and Windows, **Settings** in the window's session list, or Ctrl+,,
 changes the keys that work there: idle tabs, the agents' engine, sessions, the
 frame rates, the journal and when the service stops. **Appearance** resizes the
-window's own controls. It shows which saved values wait until the service next
-starts. While a service with another state directory answers, it shows no
+window's own controls. On Linux, **Agents** also connects Claude Code, Codex and
+Antigravity, as on a Mac. Settings shows which saved values wait until the
+service next starts. While a service with another state directory answers, it shows no
 settings and asks for `CLAST_BROWSER_STATE_DIR`: that service would not read
 them.
 
@@ -983,12 +984,14 @@ build, the server's instructions and its first tool result name both builds
 and say what to do: restart the server, or connect the agent again when it is
 registered with an older copy.
 
-On macOS, each start of a nightly, alpha or release app updates the agents
+On macOS and Linux, each start of a nightly, alpha or release app updates the agents
 that an older build of its channel connected under Settings > Agents: the
 link, the registration and the skill. The agent's row then says “Updated to …”,
 or why it could not, with Retry. Entries you turned off, gave options of their
 own, or pointed at a newer or local build stay as they are.
-`sessions.update_agents = "off"` turns this off.
+`sessions.update_agents = "off"` turns this off. On Linux, a window started on
+one tab, or with `CLAST_BROWSER_SOCKET` but no `CLAST_BROWSER_STATE_DIR`,
+updates nothing.
 
 ### The `/clast-browser` command
 
@@ -1003,7 +1006,7 @@ instead ([An agent in a shared tab](#an-agent-in-a-shared-tab)). Claude Code
 and Antigravity take the `/clast-browser` form, Codex `$clast-browser`; any
 agent that loaded the skill also follows a pasted code on its own.
 
-On macOS, Settings > Agent apps > Connect installs it next to the MCP entry:
+On macOS and Linux, Settings > Agents > Connect installs it next to the MCP entry:
 `~/.claude/skills/clast-browser/` for Claude Code, `~/.agents/skills/` for
 Codex (read whatever `CODEX_HOME` is) and `~/.gemini/config/skills/` for Antigravity. Remove deletes it, and
 a copy from another build shows Fix. The app owns that file: an update
@@ -1828,12 +1831,20 @@ A download needs an open tab. Both `open_tab` and `navigate` say the address
 started a download and return `navigation_failed`. Of those two calls,
 only `navigate` on an existing tab asks the app.
 
+A download link whose page or frame is gone before the server answers asks
+nobody and sends no event, as Chromium does not report such a download. The
+service stops it and removes its file. It looks for these at growing
+intervals for about 20 minutes after a page or frame goes or the last app
+disconnects, and longer while it finds one. After a disconnect it first lets
+the approved downloads end. The file of a download that begins later can stay
+until the service looks again, or the workspace ends.
+
 An approved download is saved once complete and can finish after the tab
-navigates or closes, until the workspace ends. An existing file is replaced
-only with `replace: true`. Another volume gets the file under a temporary
-name first, so the chosen path never holds a part of it. A service that is
-killed during that copy, or a drive that does not respond while the service
-stops, can leave the temporary file.
+navigates or closes, or the last app disconnects, until the workspace ends.
+An existing file is replaced only with `replace: true`. Another volume gets
+the file under a temporary name first, so the chosen path never holds a part
+of it. A service that is killed during that copy, or a drive that does not
+respond while the service stops, can leave the temporary file.
 
 A volume without hard links, such as exFAT, has no single step for a new
 file: its name first holds an empty file for a few milliseconds. A kill at
