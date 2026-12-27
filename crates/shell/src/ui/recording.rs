@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use gpui::{
     Context, EventEmitter, Image, ImageFormat, ObjectFit, RenderImage, Task, Window, div, img,
-    prelude::*,
+    prelude::*, relative,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -18,6 +18,9 @@ use tokio::sync::oneshot;
 use super::theme;
 use crate::clip::Clip;
 use crate::recording::{Feed, Progress, save};
+
+/// A window lower than this puts the buttons of a finished clip first.
+const LOW_BELOW: f32 = 240.;
 
 /// Why there is no recording, for the window's error line.
 #[derive(Debug, Clone, PartialEq)]
@@ -258,12 +261,37 @@ impl RecordingView {
 
 impl Render for RecordingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A low window keeps the room for the buttons and the page.
-        let room = window.viewport_size().height * 0.5 - theme::ui(80.);
-        let picture = theme::ui(128.).min(room);
         // One line leaves a low window a page to click in.
         let one_line = self.clip.is_none();
-        div()
+        let status = div()
+            .flex_1()
+            .min_w(theme::ui(120.))
+            // The live picture wraps out of sight where it has no room.
+            .when(one_line, |line| {
+                line.flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .h(theme::ui(24.))
+                    .line_height(theme::ui(24.))
+                    .overflow_hidden()
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(theme::ui(120.))
+                    .when(one_line, |status| status.truncate())
+                    .child(self.status.clone()),
+            )
+            .when_some(self.preview.clone(), |line, preview| {
+                line.child(
+                    img(preview)
+                        .debug_selector(|| "preview".to_owned())
+                        .w(theme::ui(88.))
+                        .h(theme::ui(24.))
+                        .object_fit(ObjectFit::Contain),
+                )
+            });
+        let bar = div()
             .debug_selector(|| "recording-bar".to_owned())
             .flex_none()
             .flex()
@@ -275,38 +303,9 @@ impl Render for RecordingView {
             .py_2()
             .bg(cx.theme().muted)
             .text_color(theme::FG)
-            .text_sm()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(theme::ui(120.))
-                    // The live picture wraps out of sight where it has no room.
-                    .when(one_line, |line| {
-                        line.flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .h(theme::ui(24.))
-                            .line_height(theme::ui(24.))
-                            .overflow_hidden()
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(theme::ui(120.))
-                            .when(one_line, |status| status.truncate())
-                            .child(self.status.clone()),
-                    )
-                    .when_some(self.preview.clone(), |line, preview| {
-                        line.child(
-                            img(preview)
-                                .debug_selector(|| "preview".to_owned())
-                                .w(theme::ui(88.))
-                                .h(theme::ui(24.))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                    }),
-            )
-            .when(self.is_recording(), |bar| {
+            .text_sm();
+        if self.clip.is_none() {
+            return bar.child(status).when(self.is_recording(), |bar| {
                 bar.when(!self.picking, |bar| {
                     bar.child(div().text_color(cx.theme().danger).child("● REC"))
                 })
@@ -317,41 +316,48 @@ impl Render for RecordingView {
                         .label(if self.picking { "Cancel" } else { "Stop" })
                         .on_click(cx.listener(|view, _, _, cx| view.stop(cx))),
                 )
-            })
-            .when_some(
-                self.texture.clone().filter(|_| picture >= theme::ui(24.)),
-                |bar, texture| {
-                    bar.child(
-                        img(texture)
-                            .w(picture * 1.75)
-                            .h(picture)
-                            .object_fit(ObjectFit::Contain),
-                    )
-                },
-            )
-            .when(self.clip.is_some(), |bar| {
-                bar.child(
-                    Button::new("play-clip")
-                        .small()
-                        .label("Play")
-                        .on_click(cx.listener(|view, _, window, cx| view.play(window, cx))),
+            });
+        }
+        let buttons = [
+            Button::new("play-clip")
+                .debug_selector(|| "play-clip".to_owned())
+                .small()
+                .label("Play")
+                .on_click(cx.listener(|view, _, window, cx| view.play(window, cx))),
+            Button::new("save-clip")
+                .debug_selector(|| "save-clip".to_owned())
+                .small()
+                .primary()
+                .label("Save…")
+                .disabled(self.saving)
+                .on_click(cx.listener(|view, _, _, cx| view.save(cx))),
+            Button::new("discard-clip")
+                .debug_selector(|| "discard-clip".to_owned())
+                .small()
+                .label("Discard")
+                .disabled(self.saving)
+                .on_click(cx.listener(|view, _, window, cx| view.discard(window, cx))),
+        ];
+        let height = window.viewport_size().height;
+        let playing = self.texture.clone().map(|texture| {
+            img(texture)
+                .debug_selector(|| "playing".to_owned())
+                .object_fit(ObjectFit::Contain)
+        });
+        if height < theme::ui(LOW_BELOW) {
+            // What does not fit scrolls out of view: rather the words than a
+            // button or the picture.
+            return bar
+                .children(buttons)
+                .children(
+                    playing.map(|picture| picture.flex_1().min_w(theme::ui(42.)).h(theme::ui(24.))),
                 )
-                .child(
-                    Button::new("save-clip")
-                        .small()
-                        .primary()
-                        .label("Save…")
-                        .disabled(self.saving)
-                        .on_click(cx.listener(|view, _, _, cx| view.save(cx))),
-                )
-                .child(
-                    Button::new("discard-clip")
-                        .small()
-                        .label("Discard")
-                        .disabled(self.saving)
-                        .on_click(cx.listener(|view, _, window, cx| view.discard(window, cx))),
-                )
-            })
+                .child(status.flex_basis(relative(1.)));
+        }
+        let picture = theme::ui(128.).min(height * 0.5 - theme::ui(80.));
+        bar.child(status)
+            .children(playing.map(|playing| playing.w(picture * 1.75).h(picture)))
+            .children(buttons)
     }
 }
 
@@ -466,6 +472,40 @@ mod tests {
             assert!(preview.right() <= stop.left(), "{at}");
             assert_eq!(preview.bottom() <= bar.bottom(), fits, "{at}");
             assert!(fits || preview.top() >= stop.bottom(), "{at}");
+        }
+        window.update(|_, cx| theme::set_interface_size(100, cx));
+    }
+
+    #[gpui::test]
+    fn a_low_window_shows_a_finished_clip_and_its_buttons_above_the_words(cx: &mut TestAppContext) {
+        let (view, _, window) = open(cx);
+        let _recorder = begin(&view, true, window);
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.show(Progress::Done(clip(), "Stopped".into()), cx);
+                view.play(window, cx);
+            });
+        });
+        for (percent, room) in [(100, 130.), (110, 120.), (125, 108.), (150, 80.)] {
+            window.simulate_resize(gpui::size(gpui::px(420.), gpui::px(260.)));
+            window.update(|_, cx| theme::set_interface_size(percent, cx));
+            for status in [
+                "Stopped · 2 frames · MOV or PNG, no audio",
+                "Choose a new file name. File exists (os error 17)",
+            ] {
+                view.update(window, |view, _| view.status = status.into());
+                window.run_until_parked();
+                let bar = window.debug_bounds("recording-bar").unwrap();
+                for part in ["play-clip", "save-clip", "discard-clip", "playing"] {
+                    let bounds = window.debug_bounds(part).unwrap_or_else(|| {
+                        panic!("no {part} at {percent}%");
+                    });
+                    let at = format!("{part} at {percent}%: {bounds:?} in {bar:?}");
+                    assert!(bounds.bottom() - bar.top() <= gpui::px(room), "{at}");
+                    assert!(bounds.right() <= bar.right(), "{at}");
+                    assert!(bounds.size.height >= theme::ui(19.), "{at}");
+                }
+            }
         }
         window.update(|_, cx| theme::set_interface_size(100, cx));
     }
