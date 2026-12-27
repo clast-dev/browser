@@ -122,6 +122,7 @@ mod tests {
             cx.read(|cx| shell.read(cx).note_viewer_label(cx))
         };
         assert_eq!(open(true, cx), None, "the answer has no image");
+        assert!(!Captures::new([None, None], Err("Missing geometry")).has(false));
         assert_eq!(open(false, cx), Some("Before"));
         let focused = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| shell.read(cx).focus.is_focused(window))

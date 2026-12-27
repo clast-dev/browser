@@ -190,7 +190,8 @@ impl Focusable for CaptureViewer {
 }
 
 impl CaptureViewer {
-    /// Shows After first when `after` is set, and nothing without that image.
+    /// Shows After first when `after` is set. The window opens it only when
+    /// the captures [have](Captures::has) that image.
     pub fn new(
         title: String,
         captures: Captures,
