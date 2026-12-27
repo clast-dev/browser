@@ -855,11 +855,20 @@ impl Shell {
         self.recording.stop(cx);
         self.keep_unfinished_note();
         self.reset_address_edit(cx);
+        // Another tab of the same session leaves its open questions alone.
+        let shown = self.showing.as_mut().filter(|s| s.session == session);
+        let answers = shown.and_then(|showing| showing.files.take());
         self.stop_showing();
         self.sessions.waking = None;
         if let Some(host) = super::engine_host::backstaged(cx, &session) {
             self.watching = None;
-            self.showing = Some(Showing::new(session, tab, banner, host, cx));
+            let files = answers.filter(WatchedFiles::runs).or_else(|| {
+                let (files, start) = FilesStart::new(session.clone());
+                self.send(start, cx).then_some(files)
+            });
+            let mut showing = Showing::new(session, tab, banner, host, cx);
+            showing.files = files;
+            self.showing = Some(showing);
             cx.notify();
             return;
         }

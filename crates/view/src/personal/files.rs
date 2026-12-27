@@ -78,13 +78,63 @@ struct State {
     open: HashMap<u64, Open>,
     /// A download can still come from a tab that closed.
     closed: HashSet<(u64, TabId)>,
-    /// The tabs in which an agent acted last.
-    agents: HashSet<(u64, TabId)>,
-    /// Those in which an agent's action still runs. What a page asks for
-    /// meanwhile counts as the agent's, also after a click of the person's.
-    acting: HashSet<(u64, TabId)>,
+    actors: Actors<(u64, TabId)>,
     /// Nobody hears the questions any more.
     detached: bool,
+}
+
+/// Who acted last in each tab.
+pub(crate) struct Actors<K> {
+    /// The tabs in which an agent did.
+    agents: HashSet<K>,
+    /// Those in which an agent's action still runs. What a page asks for
+    /// meanwhile counts as the agent's, also after a click of the person's.
+    acting: HashSet<K>,
+}
+
+impl<K> Default for Actors<K> {
+    fn default() -> Self {
+        Self {
+            agents: HashSet::new(),
+            acting: HashSet::new(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> Actors<K> {
+    pub(crate) fn by_agent(&self, tab: &K) -> bool {
+        self.agents.contains(tab)
+    }
+
+    pub(crate) fn agent(&mut self, tab: K) {
+        self.agents.insert(tab);
+    }
+
+    pub(crate) fn person(&mut self, tab: &K) {
+        if !self.acting.contains(tab) {
+            self.agents.remove(tab);
+        }
+    }
+
+    /// An agent's action begins, until [`Self::end`].
+    #[cfg(target_os = "macos")]
+    pub(crate) fn begin(&mut self, tab: K) {
+        self.agents.insert(tab.clone());
+        self.acting.insert(tab);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn end(&mut self, tab: &K) {
+        self.acting.remove(tab);
+    }
+
+    pub(crate) fn closed(&mut self, tab: &K) {
+        self.agents.remove(tab);
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&K) -> bool) {
+        self.agents.retain(keep);
+    }
 }
 
 struct Open {
@@ -164,7 +214,7 @@ impl Desk {
     pub(crate) fn closed(&self, context: u64, tab: &TabId) {
         let mut state = self.state();
         let key = (context, tab.clone());
-        state.agents.remove(&key);
+        state.actors.closed(&key);
         state.closed.insert(key);
         self.end(&mut state, |asked| {
             !asked.wanted && asked.context == context && &asked.tab == tab
@@ -185,8 +235,7 @@ impl Desk {
     pub(crate) fn acting(self: &Arc<Self>, context: u64, tab: &TabId) -> Acting {
         let tab = (context, tab.clone());
         let mut state = self.state();
-        state.agents.insert(tab.clone());
-        state.acting.insert(tab.clone());
+        state.actors.begin(tab.clone());
         drop(state);
         Acting(self.clone(), tab)
     }
@@ -196,9 +245,9 @@ impl Desk {
         let tab = (context, tab.clone());
         let mut state = self.state();
         match agent {
-            true => state.agents.insert(tab),
-            false => !state.acting.contains(&tab) && state.agents.remove(&tab),
-        };
+            true => state.actors.agent(tab),
+            false => state.actors.person(&tab),
+        }
     }
 
     /// Whether a file of `context` is still on its way to where the person
@@ -229,7 +278,7 @@ pub(crate) struct Acting(Arc<Desk>, (u64, TabId));
 #[cfg(target_os = "macos")]
 impl Drop for Acting {
     fn drop(&mut self) {
-        self.0.state().acting.remove(&self.1);
+        self.0.state().actors.end(&self.1);
     }
 }
 
@@ -269,7 +318,7 @@ impl AppRequests for Sink {
         {
             return None;
         }
-        let by_agent = state.agents.contains(&key);
+        let by_agent = state.actors.by_agent(&key);
         let asked = Open {
             tab: tab.clone(),
             context: self.context,
@@ -300,7 +349,7 @@ impl AppRequests for Sink {
             let mut state = self.desk.state();
             (self.desk).end(&mut state, |asked| asked.context == self.context);
             state.closed.retain(|(context, _)| *context != self.context);
-            state.agents.retain(|(context, _)| *context != self.context);
+            state.actors.retain(|(context, _)| *context != self.context);
         }
     }
 

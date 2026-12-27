@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -33,6 +33,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 mod cookies;
 mod drive;
+mod files;
 mod pointer;
 
 use pointer::{Cleanup, Release};
@@ -120,6 +121,8 @@ const DECLARABLE: &[Capability] = &[
     Capability::SelectTab,
     Capability::SiteCookies,
     Capability::Drive,
+    Capability::Downloads,
+    Capability::FilePicker,
 ];
 
 /// Bytes of a file per [`wire::HostOp::UploadChunk`], before base64: well
@@ -204,13 +207,20 @@ impl Drop for Writing {
 }
 
 impl OutgoingCall {
-    /// The time left to send with this call. Expired overlay cleanup still
-    /// goes to the host with zero time left. Other expired calls return `None`.
+    /// The time left to send with this call. Expired overlay cleanup and
+    /// answers about files still go to the host with zero time left. Other
+    /// expired calls return `None`.
     pub fn remaining(&self) -> Option<Duration> {
         self.expires
             .checked_duration_since(Instant::now())
             .or_else(|| {
-                matches!(self.call, wire::HostOp::ClearOverlay { .. }).then_some(Duration::ZERO)
+                let must_send = matches!(
+                    self.call,
+                    wire::HostOp::ClearOverlay { .. }
+                        | wire::HostOp::AppsAttached { .. }
+                        | wire::HostOp::AnswerAppRequest { .. }
+                );
+                must_send.then_some(Duration::ZERO)
             })
     }
 
@@ -965,6 +975,7 @@ impl HostedContext {
                 answered,
             }),
             gone,
+            files: OnceLock::new(),
         })
     }
 
@@ -1620,6 +1631,7 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::Place { .. } | O::Mouse { .. } | O::ReleasePointer => Capability::Pointer,
         O::CopyCookies { .. } | O::DeleteCookies { .. } => Capability::SiteCookies,
         O::Drive { .. } | O::Viewport => Capability::Drive,
+        O::AppsAttached { .. } | O::AnswerAppRequest { .. } => Capability::Downloads,
     }
 }
 
@@ -1709,6 +1721,8 @@ pub struct HostSession {
     generation: u64,
     queue: Option<Queue>,
     gone: Arc<Notify>,
+    /// Asks the workspace's apps for its pages ([`HostSession::ask_apps`]).
+    files: OnceLock<files::Files>,
 }
 
 /// The ids of the calls to write.
@@ -1970,6 +1984,7 @@ impl HostSession {
             };
             self.shared.remove_tab(&mut st, &tab, reason);
         }
+        let closed = missing.then(|| tab.clone());
         // A host with no dialog open makes the one cached when the call was
         // queued stale. One the host reported after that is newer: it stays.
         if let wire::HostOutcome::Error(e) = &outcome
@@ -1992,6 +2007,9 @@ impl HostSession {
             self.shared.forgot.notify_waiters();
         }
         drop(st);
+        if let (Some(tab), Some(files)) = (closed, self.files.get()) {
+            files.document_gone(&tab);
+        }
         if let Waiter::Caller(tx) = p.waiter {
             let _ = tx.send((mapped, p.ref_epoch, outcome, dialog));
         }
@@ -2007,6 +2025,16 @@ impl HostSession {
             return;
         };
         h.heard = Instant::now();
+        if let H::AppRequested { .. } | H::AppRequestWithdrawn { .. } | H::FileActivity { .. } =
+            event
+        {
+            let known = st.tab(&id).is_ok();
+            drop(st);
+            if let Some(files) = self.files.get() {
+                files.event(id, known, event);
+            }
+            return;
+        }
         if let H::Opened { opener } = event {
             // A tab the host opened unasked, under the id it chose.
             let ref_epoch = h.ref_epoch;
@@ -2035,6 +2063,7 @@ impl HostSession {
         let Ok(t) = st.tab(&id) else { return };
         let completes_pick = matches!(&event, H::Picked { .. } | H::PickCancelled);
         let early_pick_result = completes_pick && !std::mem::take(&mut t.picking);
+        let document_gone = matches!(&event, H::Committed { .. } | H::Closed | H::Crashed);
         let kind = match event {
             H::Committed {
                 url,
@@ -2087,7 +2116,10 @@ impl HostSession {
                 t.asleep = state == wire::ViewState::Asleep;
                 None
             }
-            H::Opened { .. } => None,
+            H::Opened { .. }
+            | H::AppRequested { .. }
+            | H::AppRequestWithdrawn { .. }
+            | H::FileActivity { .. } => None,
             H::Closed => {
                 self.shared.remove_tab(&mut st, &id, CloseReason::Person);
                 None
@@ -2147,11 +2179,17 @@ impl HostSession {
         if st.tab(&id).is_ok_and(|t| t.dialog.is_none()) {
             self.shared.dialog_gone(&mut st, &id);
         }
+        drop(st);
+        if let Some(files) = self.files.get().filter(|_| document_gone) {
+            files.document_gone(&id);
+        }
     }
 }
 
 impl Drop for HostSession {
     fn drop(&mut self) {
+        // Before another host can take its place.
+        drop(self.files.take());
         let mut st = self.shared.lock();
         self.shared.drop_host(&mut st, self.generation);
     }

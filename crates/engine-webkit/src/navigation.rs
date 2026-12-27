@@ -141,6 +141,9 @@ define_class!(
             crate::pointer::document_gone(view);
             self.picker().clear_markers();
             self.end_picker();
+            // Before anybody hears of the new one.
+            let state = self.ivars();
+            crate::files::document_left(state.context, self.mtm(), &state.tab);
             self.ivars().metadata.refresh(view, revision.get(), true);
             self.picker().invalidate(view);
         }
@@ -171,6 +174,9 @@ define_class!(
             let state = self.ivars();
             let answered = crate::lifecycle::has_apps(state.context, self.mtm());
             let policy = crate::files::policy(response, answered);
+            if policy == WKNavigationResponsePolicy::Cancel && !answered {
+                crate::files::nobody_saves(state.context, self.mtm(), &state.tab, response);
+            }
             // SAFETY: WebKit hands over a live response on the main thread.
             if unsafe { response.isForMainFrame() } {
                 let downloads = policy == WKNavigationResponsePolicy::Download;
@@ -220,6 +226,8 @@ define_class!(
             // Its dialog went with the page; a reload must not be refused.
             crate::dialog::content_terminated(view);
             self.end_picker();
+            let state = self.ivars();
+            crate::files::document_left(state.context, self.mtm(), &state.tab);
             crate::pointer::document_gone(view);
             self.abandon_load();
             self.picker().clear_markers();

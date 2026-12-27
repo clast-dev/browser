@@ -27,7 +27,7 @@ use super::control::view_navigation;
 use super::engine_host::{self, Backstage};
 use super::history_buttons::Direction;
 use super::page_slot::{self, FILL};
-use super::watch::{InputMonitor, drive_failed};
+use super::watch::{InputMonitor, WatchedFiles, drive_failed};
 use super::{Shell, theme};
 use crate::{TabRow, Tabs};
 
@@ -47,6 +47,8 @@ pub(super) struct Showing {
     /// The tab's address and load state; `None` until the service told them.
     pub(super) page: Option<TabRow>,
     _follow: Task<()>,
+    /// The window answers for the agent's session meanwhile.
+    pub(super) files: Option<WatchedFiles>,
 }
 
 /// Keeps `page` at what the service says of `tab`, and at `None` while the
@@ -383,6 +385,7 @@ impl Showing {
             _control: control,
             page: None,
             _follow: follow,
+            files: None,
         }
     }
 

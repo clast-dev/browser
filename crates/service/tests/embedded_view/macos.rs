@@ -55,7 +55,9 @@ pub(super) fn run() {
     let grant = runtime.block_on(daemon.workspace());
     // The app's own connections use the host token.
     let token = grant.host_token.clone();
-    let mut host = drive(&runtime, AppKitHost::connect(mtm, daemon.socket(), &token)).unwrap();
+    // With its files asked through the service, which its loss ends too.
+    let connect = AppKitHost::connect_for_agents(mtm, daemon.socket(), &token, None, None);
+    let mut host = drive(&runtime, connect).unwrap();
     let mut events = host.take_view_events().unwrap();
     assert_eq!(events.try_recv(), Ok(ViewEvent::Attached));
     let mut clients = drive(&runtime, Clients::connect(daemon.socket(), &grant));

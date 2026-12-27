@@ -66,14 +66,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clast_browser_os::local::{ReadHalf, Stream, WriteHalf};
+pub use clast_browser_protocol::{
+    AppAnswer, AppWant, DialogKind, FileActivity, FileOutcome, HostBriefRequest,
+    HostConsoleMessage, HostDialog, HostElementShot, HostEvent, HostFile, HostHeld, HostOp,
+    HostRequestDetails, HostRequestStep, HostResponseBody, HostResult, HostSentBody,
+    HostTrafficPoint, LoginField, MarkerTarget, MouseEvent, OverlayItem, OverlayPlacement,
+    SiteCookieKey, ViewState,
+};
 use clast_browser_protocol::{
     ClientMessage, HostOutcome, PROTOCOL_VERSION, Role, ServerMessage, monotonic_now_ms,
-};
-pub use clast_browser_protocol::{
-    DialogKind, HostBriefRequest, HostConsoleMessage, HostDialog, HostElementShot, HostEvent,
-    HostFile, HostHeld, HostOp, HostRequestDetails, HostRequestStep, HostResponseBody, HostResult,
-    HostSentBody, HostTrafficPoint, LoginField, MarkerTarget, MouseEvent, OverlayItem,
-    OverlayPlacement, SiteCookieKey, ViewState,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;

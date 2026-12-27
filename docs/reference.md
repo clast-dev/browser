@@ -1792,9 +1792,11 @@ the tab.
 
 ### Downloads and file pickers
 
-Chromium reports the `downloads` and `file_picker` capabilities. Its
-downloads and file inputs ask a workspace's attached apps. With no app
-attached, Chromium refuses both and the tab stays usable. Folder inputs
+Chromium, and the WebKit workspaces of agents that the Mac app hosts, report
+the `downloads` and `file_picker` capabilities. Their downloads and file
+inputs ask a workspace's attached apps. With no app attached, both are refused
+and the tab stays usable. WebKit then shows an attachment that it can, such as
+a text file, as a page. Folder inputs
 (`webkitdirectory`) and `showOpenFilePicker()` are refused. The
 [`upload` command](#native-controls-and-pasting) still sends bytes directly
 to a file input.
@@ -1873,6 +1875,25 @@ broke off or could not be saved. The call that caused the activity or the
 tab's next agent call carries the same fields in a `file_activity` notice.
 The CLI and MCP print it.
 Local paths are private to the app's answer.
+
+WebKit differs in three points. A download loads nothing until its answer, so
+a server that waits too long can end it. It leaves nothing to look for when
+its page went first. And the app that hosts the tabs saves the file, so an
+approved download fails when that app quits.
+
+A host that declares `downloads` or `file_picker` first gets `apps_attached
+{ attached }`, and again after each change. Only then does it report
+`app_requested { request, origin, want, by_person }` for a tab, with a number
+of its own and without what the tab's password fields held. Apps see
+`by_person` only while a person also has the tab. `answer_app_request { request,
+answer }` is the answer, `refuse` also when nobody gave one. The host says
+that the page that asked went with `app_request_withdrawn { request }`: a
+question without an answer is then over and gets `refuse`, and a download an app
+said yes to goes on. It says what became of a file with `file_activity
+{ activity, outcome, request? }`, which also ends the question of a download
+that broke off. The service ends a
+tab's open questions when the host reports a new document, a crash or the
+tab's end, and ends all of them, and the downloads, when the host goes.
 
 ### Holding keys
 

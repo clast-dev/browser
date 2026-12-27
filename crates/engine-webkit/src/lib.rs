@@ -56,6 +56,7 @@ pub use cookies::{
 pub use lifecycle::set_automatic_frame;
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot, search_link};
+pub use passwords::hide_in_request;
 pub use pointer::{Mouse, Placement};
 pub use records::TabRecords;
 pub use sign_in::{Filled, LoginEvent, LoginForm, Password, SavedLogins, SignIn, fill_login};

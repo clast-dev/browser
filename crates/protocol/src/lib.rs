@@ -911,6 +911,21 @@ pub enum HostOp {
     DeleteCookies {
         keys: Vec<SiteCookieKey>,
     },
+    /// Whether an app answers the workspace's downloads and file pickers
+    /// ([`Op::AttachApp`]). Names no tab. Comes first of all calls about
+    /// files, and after each change. Only then may the host send
+    /// [`HostEvent::AppRequested`] and [`HostEvent::FileActivity`]. Hosts
+    /// that declare `downloads` or `file_picker`.
+    AppsAttached {
+        attached: bool,
+    },
+    /// The answer to the host's own request of that number
+    /// ([`HostEvent::AppRequested`]), `refuse` also when nobody gave one.
+    /// Names no tab. A request that is over takes none.
+    AnswerAppRequest {
+        request: u64,
+        answer: AppAnswer,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1340,6 +1355,33 @@ pub enum HostEvent {
     /// The page's process ended. The tab stays, and its calls answer
     /// [`ErrorCode::PageCrashed`] until the next [`HostEvent::Committed`].
     Crashed,
+    /// The page wants to save or to read a file, which the workspace's apps
+    /// answer. `request` is a number the host never gives again. The host has
+    /// hidden what the tab's password fields held in the texts.
+    /// `by_person` says that the person acted in the tab last, as far as the
+    /// host knows. [`HostOp::AnswerAppRequest`] ends it, or
+    /// [`HostEvent::FileActivity`].
+    AppRequested {
+        request: u64,
+        origin: String,
+        want: AppWant,
+        #[serde(default)]
+        by_person: bool,
+    },
+    /// The page that asked went. Without an answer yet the question is over,
+    /// and `refuse` follows. A download that an app said yes to goes on.
+    AppRequestWithdrawn {
+        request: u64,
+    },
+    /// What became of a download or a file picker: of the download `request`,
+    /// also when it broke off before its answer, and otherwise of one that
+    /// the host sent no request for. The tab of `request` may have closed.
+    FileActivity {
+        activity: FileActivity,
+        outcome: FileOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<u64>,
+    },
 }
 
 /// A dialog as a host reports it; the page's text is plain here.

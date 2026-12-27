@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use clast_browser_engine::hidden::{Hidden, MIN_COPIED};
 use clast_browser_engine::passwords::{self, BINDING, Passwords, WATCH, WORLD};
-use clast_browser_engine::{Described, HeldByApp, PageSnapshot, from_page_json};
+use clast_browser_engine::{AppWant, Described, HeldByApp, PageSnapshot, from_page_json};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
@@ -24,6 +24,8 @@ const MARK: &str = "[secret]";
 const MIN: usize = 4;
 /// A longer value is in no host.
 const MAX_HOST_BYTES: usize = 1 << 10;
+/// What a browser replaces in the name of a download.
+const UNNAMED: [char; 9] = ['"', '*', '/', ':', '<', '>', '?', '\\', '|'];
 /// How often text is decoded: a URL in a parameter of a URL is encoded twice.
 const DECODED: usize = 3;
 
@@ -160,6 +162,23 @@ fn hide_address(url: &str, passwords: &[String]) -> String {
     let shown = in_host.in_host().redact(&url[host..end]);
     let host = shown.map(|shown| format!("{}{shown}{}", &url[..host], &url[end..]));
     hide_written(host.as_deref().unwrap_or(url), passwords, false)
+}
+
+/// What a page wants of an app, and the origin it asks from, without what the
+/// tab's password fields held: for an app in another process.
+pub fn hide_in_request(passwords: &[String], origin: &mut String, want: &mut AppWant) {
+    *origin = hide_address(origin, passwords);
+    if let AppWant::Download { url, filename } = want {
+        *url = hide_address(url, passwords);
+        let in_names = passwords.iter().map(|p| p.replace(UNNAMED, "_"));
+        let all: Vec<String> = passwords.iter().cloned().chain(in_names).collect();
+        // The page can name the file after a short one, which `hide` leaves.
+        let stem = filename.rfind('.').unwrap_or(filename.len());
+        if stem > 0 && all.iter().any(|password| *password == filename[..stem]) {
+            filename.replace_range(..stem, MARK);
+        }
+        *filename = hide(filename, &all);
+    }
 }
 
 fn hide_written(text: &str, passwords: &[String], part: bool) -> String {
@@ -485,5 +504,38 @@ mod tests {
         let shown = "http://ab.c/about?f=[secret]&g=abc&h=[secret]x&i=hunted";
         assert_eq!(hide(url, &passwords), shown);
         assert_eq!(hide(url, &[]), url);
+    }
+
+    #[test]
+    fn a_request_for_a_file_leaves_no_password_to_another_process() {
+        let mut origin = "https://hunter22.shop.example".to_owned();
+        let mut want = AppWant::Download {
+            url: "https://shop.example/r?p=Hunter%2F22".into(),
+            filename: "Hunter_22.csv".into(),
+        };
+        let passwords = ["Hunter/22".to_owned(), "Hunter22".to_owned()];
+        hide_in_request(&passwords, &mut origin, &mut want);
+        assert_eq!(origin, "https://[secret].shop.example");
+        let hidden = AppWant::Download {
+            url: "https://shop.example/r?p=[secret]".into(),
+            filename: "[secret].csv".into(),
+        };
+        assert_eq!(want, hidden);
+        let mut named = AppWant::Download {
+            url: String::new(),
+            filename: "abc.txt".into(),
+        };
+        hide_in_request(&["abc".to_owned()], &mut origin, &mut named);
+        let hidden = AppWant::Download {
+            url: String::new(),
+            filename: "[secret].txt".into(),
+        };
+        assert_eq!(named, hidden);
+        let (mut same, mut files) = (
+            "https://shop.example".to_owned(),
+            AppWant::Files { multiple: true },
+        );
+        hide_in_request(&passwords, &mut same, &mut files);
+        assert_eq!(same, "https://shop.example");
     }
 }

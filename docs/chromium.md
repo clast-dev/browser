@@ -95,7 +95,11 @@ differences:
   refused a file. It never learns the path.
 
 While nobody watches and no other app answers for the session, its downloads
-and file pickers are refused at once. An agent's WebKit tab that the app shows cannot save or choose files yet.
+and file pickers are refused at once.
+
+An agent's WebKit tab that you watch asks the same way. Its download starts
+only once you answer, and quitting the app stops it. While nobody answers, a
+file that WebKit can show, such as a text file, opens as a page.
 
 ### When the service reaches a personal tab
 

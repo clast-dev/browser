@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::host::Host;
 use clast_browser_sdk::{
-    Client, CookieSameSite, Endpoint, Event, ProfileHost, SigninScope, SiteCookie, Tab,
-    WorkspaceEngine, WorkspaceOptions,
+    AppAnswer, AppHost, AppWant, Client, CookieSameSite, Endpoint, Event, FileActivity,
+    FileOutcome, Notice, ProfileHost, SecretValue, SigninScope, SiteCookie, Tab, WorkspaceEngine,
+    WorkspaceOptions,
 };
 use tokio::time::{sleep, timeout};
 
@@ -709,20 +710,23 @@ async fn popup_server() -> String {
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0; 4096];
-            let n = stream.read(&mut request).await.unwrap_or(0);
-            let body = if request[..n].starts_with(b"GET /popup ") {
-                "<title>Popup</title><button>Inside popup</button><p id=p>count 0</p>\
+            // WebKit also opens connections it does not use yet.
+            tokio::spawn(async move {
+                let mut request = vec![0; 4096];
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                let body = if request[..n].starts_with(b"GET /popup ") {
+                    "<title>Popup</title><button>Inside popup</button><p id=p>count 0</p>\
                  <script>let n=0;const f=()=>{p.textContent='count '+(++n);requestAnimationFrame(f)};\
                  requestAnimationFrame(f)</script>"
-            } else {
-                "<title>Links</title><a href=/popup target=_blank>Open in a new tab</a>"
-            };
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(reply.as_bytes()).await;
+                } else {
+                    "<title>Links</title><a href=/popup target=_blank>Open in a new tab</a>"
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
         }
     });
     base
@@ -774,4 +778,202 @@ async fn a_blank_link_opens_a_tab_the_agent_lists_and_uses() {
     .await
     .expect("the popup draws frames");
     owner.browser().end_session(&grant.workspace).await.unwrap();
+}
+
+/// A page with a download and a file input that says what became of it.
+async fn file_server() -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // WebKit also opens connections it does not use yet.
+            tokio::spawn(async move {
+                let mut request = vec![0; 4096];
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                let report = request[..n].starts_with(b"GET /report");
+                let (head, body) = match report {
+                    true => (
+                        "Content-Type: application/octet-stream\r\n\
+                     Content-Disposition: attachment; filename=\"report.bin\"",
+                        "the report",
+                    ),
+                    false => (
+                        "Content-Type: text/html",
+                        "<title>Files</title><a href=/report>Report</a>\
+                     <input type=file aria-label=Pick onchange=\"this.files[0].text()\
+                     .then(text => out.textContent = 'got ' + text)\" \
+                     oncancel=\"out.textContent = 'cancelled'\"><p id=out></p>",
+                    ),
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\n{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    base
+}
+
+async fn click_named(agent: &mut Client, tab: &Tab, name: &str) {
+    let text = agent.snapshot(tab).await.unwrap().content.text;
+    let line = text.lines().find(|line| line.contains(name));
+    let line = line.unwrap_or_else(|| panic!("no {name}: {text}"));
+    let (_, rest) = line.split_once("[ref=").unwrap();
+    let r = rest.split_once(']').unwrap().0.to_owned();
+    agent.click(tab, &r).await.unwrap();
+}
+
+/// What the agent's calls told it of its files, once they did.
+async fn told(agent: &mut Client, tab: &Tab) -> (FileActivity, FileOutcome) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(Notice::FileActivity {
+                activity, outcome, ..
+            }) = agent.take_notice()
+            {
+                return (activity, outcome);
+            }
+            sleep(Duration::from_millis(25)).await;
+            agent.snapshot(tab).await.unwrap();
+        }
+    })
+    .await
+    .expect("the agent hears of its file")
+}
+
+async fn page_says(agent: &mut Client, tab: &Tab, want: &str) {
+    let says = async {
+        while !agent
+            .snapshot(tab)
+            .await
+            .unwrap()
+            .content
+            .text
+            .contains(want)
+        {
+            sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let says = timeout(Duration::from_secs(10), says).await;
+    says.unwrap_or_else(|_| panic!("the page never said {want}"));
+}
+
+async fn asks(app: &mut AppHost) -> (u64, AppWant) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::AppRequested { request, want, .. } = app.next().await.unwrap().unwrap() {
+                return (request, want);
+            }
+        }
+    })
+    .await
+    .expect("the page asks the app")
+}
+
+/// #533: the pages of an agent's WebKit session ask the apps attached to it,
+/// through the service, as Chromium's do.
+#[tokio::test]
+async fn an_agents_webkit_page_asks_the_apps_of_its_session_for_files() {
+    let _one = one_at_a_time().await;
+    let (_daemon, endpoint) = daemon::start().await;
+    let _host = EngineHost::new(endpoint.socket.with_extension("shell.sock"));
+    let base = file_server().await;
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| SecretValue(folder.path().join(name).to_str().unwrap().into());
+
+    let mut creator = owner(&endpoint).await;
+    let grant = creator
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(Some(&base)).await.unwrap();
+    let ours = persistent_stores().then(|| own_store(&endpoint));
+
+    // Nobody answers: the agent is told, and the page goes on.
+    click_named(&mut agent, &tab, "Report").await;
+    let nobody = |what| (what, FileOutcome::NoApp);
+    assert_eq!(told(&mut agent, &tab).await, nobody(FileActivity::Download));
+    click_named(&mut agent, &tab, "Pick").await;
+    let picker = nobody(FileActivity::FilePicker);
+    assert_eq!(told(&mut agent, &tab).await, picker);
+    page_says(&mut agent, &tab, "cancelled").await;
+
+    let session = Some(grant.workspace.as_str());
+    let mut app = AppHost::attach(owner(&endpoint).await, session)
+        .await
+        .unwrap();
+    // The app hears of it a moment after the service.
+    let (request, want) = timeout(Duration::from_secs(10), async {
+        loop {
+            click_named(&mut agent, &tab, "Report").await;
+            let asked = timeout(Duration::from_millis(500), app.next()).await;
+            if let Ok(Ok(Some(Event::AppRequested { request, want, .. }))) = asked {
+                return (request, want);
+            }
+        }
+    })
+    .await
+    .expect("the download asks");
+    let named = matches!(&want, AppWant::Download { filename, url }
+        if filename == "report.bin" && *url == format!("{base}/report"));
+    assert!(named, "{want:?}");
+    let save = AppAnswer::Save {
+        path: path("report.bin"),
+        replace: false,
+    };
+    app.answer(request, save).await.unwrap();
+    let ended = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::AppDownloadEnded { request, saved } = app.next().await.unwrap().unwrap() {
+                return (request, saved);
+            }
+        }
+    });
+    assert_eq!(ended.await.unwrap(), (request, true));
+    let saved = std::fs::read_to_string(folder.path().join("report.bin")).unwrap();
+    assert_eq!(saved, "the report");
+    while told(&mut agent, &tab).await != (FileActivity::Download, FileOutcome::Finished) {}
+
+    std::fs::write(folder.path().join("mine.txt"), "my file").unwrap();
+    click_named(&mut agent, &tab, "Pick").await;
+    let (request, want) = asks(&mut app).await;
+    assert_eq!(want, AppWant::Files { multiple: false });
+    let paths = vec![path("mine.txt")];
+    app.answer(request, AppAnswer::Files { paths })
+        .await
+        .unwrap();
+    page_says(&mut agent, &tab, "got my file").await;
+
+    click_named(&mut agent, &tab, "Report").await;
+    let (request, _) = asks(&mut app).await;
+    app.answer(request, AppAnswer::Refuse).await.unwrap();
+
+    // Another document ends the question.
+    for name in ["Pick", "Report"] {
+        click_named(&mut agent, &tab, name).await;
+        let (request, _) = asks(&mut app).await;
+        agent.reload(&tab).await.unwrap();
+        let late = app.answer(request, AppAnswer::Refuse).await;
+        assert_eq!(
+            late.unwrap_err().code(),
+            Some(clast_browser_sdk::ErrorCode::UnknownRequest),
+            "{name}"
+        );
+    }
+    creator
+        .browser()
+        .end_session(&grant.workspace)
+        .await
+        .unwrap();
+    // A download that is over keeps nothing of it.
+    if let Some(ours) = ours {
+        store_deleted(&ours).await;
+    }
 }

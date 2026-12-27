@@ -182,8 +182,9 @@ pub(super) fn a_crashed_page_takes_its_dialog_with_it(
     run_loop: &NSRunLoop,
 ) {
     let engine = WebKitEngine::new(mtm);
-    let (context, tab) = run_on_worker(runtime, run_loop, async move {
+    let (context, tab, left) = run_on_worker(runtime, run_loop, async move {
         let context = engine.create_context().await.unwrap();
+        let left = super::files::count_left(&context);
         let tab = context
             .open_tab(Some(&fixture_url("dialogs.html")))
             .await
@@ -195,8 +196,9 @@ pub(super) fn a_crashed_page_takes_its_dialog_with_it(
             matches!(opened, Err(EngineError::DialogOpened(_))),
             "{opened:?}"
         );
-        (context, tab)
+        (context, tab, left)
     });
+    let left_before = left.load(std::sync::atomic::Ordering::Relaxed);
     let view = context.view(mtm, &tab).unwrap();
     // A crash, not WebKit's `_killWebContentProcess`: WebKit tells the
     // delegate only about terminations its client did not ask for.
@@ -219,6 +221,8 @@ pub(super) fn a_crashed_page_takes_its_dialog_with_it(
             assert!(std::time::Instant::now() < deadline, "the dialog stayed");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        let left = left.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(left, left_before + 1, "its questions about files end");
         context.reload(&tab).await.unwrap();
         let page = context.snapshot(&tab).await.unwrap().text;
         assert!(page.contains("\"Warn\""), "{page}");

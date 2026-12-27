@@ -11,6 +11,7 @@ mod drive;
 mod fake_engine;
 mod history;
 mod hosted;
+mod hosted_files;
 mod human_requests;
 mod identity;
 mod input_holds;

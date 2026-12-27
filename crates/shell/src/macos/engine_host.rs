@@ -46,7 +46,7 @@ pub fn host(
     };
     let store = store.and_then(StoreId::parse);
     let mtm = MainThreadMarker::new().expect("the shell app runs on the main thread");
-    let connect = runtime.spawn(AppKitHost::connect_in_store(
+    let connect = runtime.spawn(AppKitHost::connect_for_agents(
         mtm,
         &endpoint.socket,
         token,
