@@ -5,6 +5,7 @@
 
 use clast_browser_engine::{Capability, Cookie, CookieCopy, CookieKey, Result, SameSite, TabId};
 use clast_browser_protocol as wire;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::oneshot;
 
@@ -129,9 +130,28 @@ impl HostedContext {
         Ok(self.wait(queued, None).await?.result)
     }
 
-    /// Queues a call on the workspace's store, which names no tab.
+    /// Queues a call on the workspace's store.
     fn enqueue_cookies(
         &self,
+        st: &mut State,
+        op: wire::HostOp,
+        waiter: Waiter,
+    ) -> Result<(u64, u64, Claim)> {
+        if let Some(host) = &st.host
+            && !host.capabilities.contains(&Capability::SiteCookies)
+        {
+            return Err(clast_browser_engine::EngineError::Unsupported(
+                Capability::SiteCookies,
+            ));
+        }
+        self.shared.enqueue_tabless(st, op, waiter)
+    }
+}
+
+impl Shared {
+    /// Queues a call that names no tab.
+    pub(crate) fn enqueue_tabless(
+        self: &Arc<Self>,
         st: &mut State,
         op: wire::HostOp,
         waiter: Waiter,
@@ -139,11 +159,6 @@ impl HostedContext {
         let Some(host) = &st.host else {
             return Err(unavailable("no host is connected to this workspace"));
         };
-        if !host.capabilities.contains(&Capability::SiteCookies) {
-            return Err(clast_browser_engine::EngineError::Unsupported(
-                Capability::SiteCookies,
-            ));
-        }
         let (generation, ref_epoch, calls) = (host.generation, host.ref_epoch, host.calls.clone());
         st.next_call += 1;
         let (id, claim) = (st.next_call, Claim::default());
@@ -152,9 +167,9 @@ impl HostedContext {
             tab: String::new(),
             revision: None,
             call: op,
-            expires: Instant::now() + self.shared.timing.deadline,
+            expires: Instant::now() + self.timing.deadline,
             claim: claim.clone(),
-            shared: self.shared.clone(),
+            shared: self.clone(),
             generation,
         };
         st.pending.insert(

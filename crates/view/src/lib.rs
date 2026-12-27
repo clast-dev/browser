@@ -12,6 +12,8 @@ mod cursor;
 mod hosted;
 #[cfg(unix)]
 pub mod personal;
+#[cfg(target_os = "macos")]
+mod relay;
 #[cfg(unix)]
 mod wire;
 

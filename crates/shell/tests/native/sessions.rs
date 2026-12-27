@@ -475,6 +475,8 @@ async fn show_a_backstage_tab(
     assert_eq!(id, loaded, "showing the tab reloaded it");
     assert!(shown_ticks > before, "the shown page runs");
 
+    let agent = files_of_a_shown_backstage_tab(cx, env, native, agent).await;
+
     env.act(cx, |shell, cx| shell.stop_watching(cx));
     wait_for(cx, "the view back in the backstage", |_| {
         (web_views(native) == own_views).then_some(())
@@ -515,6 +517,50 @@ fn guest_view(view: Retained<NSView>, own: usize) -> Option<Retained<WKWebView>>
     view.subviews()
         .iter()
         .find_map(|view| guest_view(view, own))
+}
+
+/// The window asks about a download of the shown tab's session in the line
+/// above it, and stops answering when the person stops watching (#533).
+async fn files_of_a_shown_backstage_tab(
+    cx: &mut AsyncApp,
+    env: &Env<'_>,
+    native: &NSWindow,
+    agent: Agent,
+) -> Agent {
+    let agent = Agent::try_unwrap(agent).unwrap_or_else(|_| panic!("the fixture owns the agent"));
+    let mut agent = agent.into_inner();
+    let page = "data:text/html,<title>files</title><script>setTimeout(() => {\
+        const a = document.createElement('a'); a.download = 'notes.txt';\
+        a.href = URL.createObjectURL(new Blob(['notes'])); a.click() }, 300)</script>";
+    // In a tab of its own: the one on show goes on as it is.
+    let (agent, other) = env
+        .runtime
+        .spawn(async move {
+            let other = agent.open_tab(Some(page)).await.unwrap();
+            (agent, other)
+        })
+        .await
+        .unwrap();
+    let line = |cx: &mut AsyncApp| cx.read_entity(&env.shell, |shell, _| shell.file_line());
+    let says = wait_for(cx, "the line above the page to ask", |cx| line(cx)).await;
+    assert_eq!(says, "Another tab: Save “notes.txt” from this page?");
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    capture(native, "show-backstage-tab-download");
+    let agent = env
+        .runtime
+        .spawn(async move {
+            let mut agent = agent;
+            agent.close_tab(&other).await.unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    // The question went with its tab.
+    wait_for(cx, "the line to go", |cx| line(cx).is_none().then_some(())).await;
+    println!("ok the_line_above_a_backstage_tab_asks_for_its_session");
+    Agent::new(agent.into())
 }
 
 /// #408: the mouse's history buttons move an agent's WebKit tab, which the

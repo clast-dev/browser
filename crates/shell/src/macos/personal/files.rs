@@ -317,8 +317,7 @@ impl Shell {
             .is_some_and(|(place, tab)| place == *kind && tab.0 == request.tab.0)
     }
 
-    /// The tab on show, unless it is an agent's WebKit tab that the app hosts,
-    /// which cannot ask yet.
+    /// The tab on show.
     fn file_place(&self) -> Option<(Kind, &Tab)> {
         if let Some(watch) = &self.watching {
             let kind = match watch.personal {
@@ -326,6 +325,9 @@ impl Shell {
                 false => Kind::Agent(watch.session.clone()),
             };
             return Some((kind, &watch.tab));
+        }
+        if let Some(shown) = &self.showing {
+            return Some((Kind::Agent(shown.session.clone()), &shown.tab));
         }
         self.own_page().map(|page| (Kind::Window, &page.tab))
     }

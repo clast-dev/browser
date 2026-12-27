@@ -5,7 +5,7 @@ use std::collections::{
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -34,6 +34,7 @@ use tokio::task::JoinSet;
 use crate::actions::ActionLog;
 use crate::cursor::{AgentCursor, Pointer};
 use crate::personal::files::Desk;
+use crate::relay::{self, Relay, Sending};
 use crate::wire::{
     self, console_message, engine_markers, engine_traffic_point, error_body, host_dialog,
     network_request, publish, request_details, traffic_point,
@@ -122,7 +123,13 @@ pub(super) struct HostedViews {
     /// Asks the app about downloads and file pickers, under the context's
     /// number there. Its tabs are the engine's pages.
     files: OnceLock<(Arc<Desk>, u64)>,
+    /// Asks the apps of the workspace instead, through the service.
+    relay: OnceLock<(Arc<Relay>, Sending)>,
 }
+
+/// How long a page that asks for a file may take to become a service tab: a
+/// new one can ask as soon as it has loaded.
+const EARLY_FILE_WAIT: Duration = Duration::from_secs(5);
 
 /// How long `select_tab` waits for the app to mount the tab's view.
 const SELECT_WAIT: Duration = Duration::from_secs(5);
@@ -293,6 +300,7 @@ impl HostedViews {
             own_store,
             popup_prefix: RandomState::new().hash_one(0) as u32,
             files: OnceLock::new(),
+            relay: OnceLock::new(),
         }
     }
 
@@ -301,6 +309,50 @@ impl HostedViews {
         if self.files.set((desk.clone(), number)).is_ok() {
             self.context.set_app_requests(sink);
         }
+    }
+
+    /// Has the workspace's apps answer the files of the tabs.
+    pub(super) fn relay_files(self: &Arc<Self>, sender: &HostSender) {
+        let (relay, asked) = Relay::new();
+        (self.context).set_app_requests(Arc::new(relay::Sink(relay.clone())));
+        let send = relay::send(asked, relay.clone(), Arc::downgrade(self), sender.clone());
+        let sending = Sending(tokio::spawn(send).abort_handle());
+        let _ = self.relay.set((relay, sending));
+    }
+
+    /// The service tab of `page`, once it is one.
+    pub(super) async fn named(views: &Weak<Self>, page: &TabId) -> Option<String> {
+        let named = async {
+            loop {
+                let tab = views.upgrade()?.service_tab(page);
+                if tab.is_some() {
+                    return tab;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let named = tokio::time::timeout(EARLY_FILE_WAIT, named).await;
+        named.ok().flatten()
+    }
+
+    /// Answers a call about the files of the tabs, which waits for no tab.
+    async fn answer_files(
+        &self,
+        call: HostCall,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        let outcome = match (self.relay.get(), call.call) {
+            (Some((relay, _)), HostOp::AppsAttached { attached }) => {
+                relay.set_attached(attached);
+                Ok(HostResult::Done)
+            }
+            (Some((relay, _)), HostOp::AnswerAppRequest { request, answer }) => {
+                relay.answer(request, answer);
+                Ok(HostResult::Done)
+            }
+            _ => Err(error_body(EngineError::Unsupported(Capability::Downloads))),
+        };
+        sender.reply(call.id, 0, outcome).await
     }
 
     fn page_closed(&self, page: &TabId) {
@@ -483,6 +535,10 @@ impl HostedViews {
                         if !self.answer_cookies(&call, &sender).await? {
                             return Ok(());
                         }
+                        continue;
+                    }
+                    if matches!(call.call, HostOp::AppsAttached { .. } | HostOp::AnswerAppRequest { .. }) {
+                        self.answer_files(call, &sender).await?;
                         continue;
                     }
                     ViewWork::Call(call)
@@ -830,7 +886,7 @@ impl HostedViews {
         }
     }
 
-    async fn flush_updates(&self, sender: &HostSender) -> clast_browser_sdk::Result<()> {
+    pub(super) async fn flush_updates(&self, sender: &HostSender) -> clast_browser_sdk::Result<()> {
         let mut delivery = self.delivery.lock().await;
         self.drain_updates(&mut delivery.updates, sender).await
     }
@@ -1459,6 +1515,8 @@ impl HostedViews {
             | HostOp::Console
             | HostOp::CopyCookies { .. }
             | HostOp::DeleteCookies { .. }
+            | HostOp::AppsAttached { .. }
+            | HostOp::AnswerAppRequest { .. }
             | HostOp::Network
             | HostOp::RequestDetails { .. }
             | HostOp::ResponseBody { .. }

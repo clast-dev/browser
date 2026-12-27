@@ -62,6 +62,7 @@ async fn site() -> String {
                     "/report" => ("text/plain", attached, REPORT),
                     "/data" | "/cut" => ("application/octet-stream", "", REPORT),
                     "/framed" => ("text/html", "", FRAMED),
+                    "/none" => ("", "", ""),
                     "/other" => ("text/html", "", "<title>Other</title>other"),
                     _ => ("text/html", "", PAGE),
                 };
@@ -71,8 +72,12 @@ async fn site() -> String {
                     } else {
                         0
                     };
+                let status = match request.starts_with("GET /none") {
+                    true => "204 No Content",
+                    false => "200 OK",
+                };
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n{extra}\
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{extra}\
                      Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
                 );
                 let _ = stream.write_all(head.as_bytes()).await;
@@ -137,6 +142,7 @@ impl AppRequests for App {
 
 struct Site {
     context: WebKitContext,
+    attached: watch::Sender<AppState>,
     heard: Mutex<mpsc::UnboundedReceiver<Heard>>,
     origin: String,
 }
@@ -145,13 +151,15 @@ impl Site {
     async fn new(engine: &WebKitEngine) -> Self {
         let context = engine.create_context().await.unwrap();
         let (sender, heard) = mpsc::unbounded_channel();
+        let attached = watch::Sender::new(AppState::Attached);
         context.set_app_requests(Arc::new(App {
             heard: sender,
-            attached: watch::Sender::new(AppState::Attached),
+            attached: attached.clone(),
             next: AtomicU64::new(1),
         }));
         Self {
             context,
+            attached,
             heard: Mutex::new(heard),
             origin: site().await,
         }
@@ -238,6 +246,7 @@ pub(super) async fn exercise_files(engine: &WebKitEngine) {
     a_download_goes_on_without_its_tab(engine).await;
     chosen_files_reach_the_page_and_a_no_cancels(engine).await;
     without_an_app_an_attachment_shows_as_before(engine).await;
+    an_app_hears_what_was_refused_while_nobody_answered(engine).await;
 }
 
 async fn a_download_is_saved_after_a_yes_and_a_no_leaves_nothing(engine: &WebKitEngine) {
@@ -520,4 +529,24 @@ async fn without_an_app_an_attachment_shows_as_before(engine: &WebKitEngine) {
         "{data:?}"
     );
     println!("without_an_app_an_attachment_shows_as_before passed");
+}
+
+/// As the apps of an agent's workspace come and go (#533).
+async fn an_app_hears_what_was_refused_while_nobody_answered(engine: &WebKitEngine) {
+    let site = Site::new(engine).await;
+    let tab = site.open().await;
+    // An answer without a document is no download.
+    let none = format!("{}/none", site.origin);
+    let _ = site.context.navigate(&tab, &none).await;
+    site.quiet().await;
+    site.attached.send_replace(AppState::Detached);
+    let _ = site.context.navigate(&tab, &none).await;
+    site.quiet().await;
+    site.click(&tab, "Data").await;
+    site.reported(FileActivity::Download, FileOutcome::NoApp)
+        .await;
+    site.click(&tab, "Report").await;
+    site.shows(&tab, "a,b").await;
+    site.quiet().await;
+    println!("an_app_hears_what_was_refused_while_nobody_answered passed");
 }

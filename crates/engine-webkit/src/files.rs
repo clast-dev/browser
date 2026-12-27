@@ -243,6 +243,22 @@ pub(super) fn policy(
     }
 }
 
+/// Tells whoever decides about files that `response`, which the page cannot
+/// show, was refused as no app answers.
+pub(super) fn nobody_saves(
+    context: u64,
+    mtm: MainThreadMarker,
+    tab: &TabId,
+    response: &WKNavigationResponse,
+) {
+    // SAFETY: WebKit hands over a live response on the main thread.
+    let url = unsafe { response.response() }.URL();
+    let apps = lifecycle::apps(context, mtm);
+    if let Some(apps) = apps.filter(|_| url.is_some_and(|url| !url.isFileURL())) {
+        (apps.requests).report(tab, FileActivity::Download, FileOutcome::NoApp, None);
+    }
+}
+
 fn is_attachment(disposition: &str) -> bool {
     let kind = disposition.split(';').next().unwrap_or_default();
     kind.trim().eq_ignore_ascii_case("attachment")

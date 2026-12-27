@@ -171,6 +171,9 @@ define_class!(
             let state = self.ivars();
             let answered = crate::lifecycle::has_apps(state.context, self.mtm());
             let policy = crate::files::policy(response, answered);
+            if policy == WKNavigationResponsePolicy::Cancel && !answered {
+                crate::files::nobody_saves(state.context, self.mtm(), &state.tab, response);
+            }
             // SAFETY: WebKit hands over a live response on the main thread.
             if unsafe { response.isForMainFrame() } {
                 let downloads = policy == WKNavigationResponsePolicy::Download;

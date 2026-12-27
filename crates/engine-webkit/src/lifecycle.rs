@@ -874,9 +874,12 @@ pub(super) fn set_apps(id: u64, apps: Apps) {
     });
 }
 
+pub(super) fn apps(id: u64, mtm: MainThreadMarker) -> Option<Apps> {
+    context(id, mtm).ok()?.apps.borrow().clone()
+}
+
 pub(super) fn has_apps(id: u64, mtm: MainThreadMarker) -> bool {
-    let context = context(id, mtm);
-    context.is_ok_and(|context| context.apps.borrow().as_ref().is_some_and(Apps::answer))
+    apps(id, mtm).is_some_and(|apps| apps.answer())
 }
 
 /// What tab `tab` of context `id` asks its app with. `None` without an app,
@@ -895,8 +898,7 @@ pub(super) fn asker(id: u64, mtm: MainThreadMarker, tab: &TabId) -> Option<Asker
 
 /// The person used the page of tab `tab` of context `id`.
 pub(super) fn person_acts(id: u64, mtm: MainThreadMarker, tab: &TabId) {
-    let apps = context(id, mtm).ok().and_then(|c| c.apps.borrow().clone());
-    if let Some(apps) = apps {
+    if let Some(apps) = apps(id, mtm) {
         apps.person_acts(tab);
     }
 }

@@ -149,7 +149,7 @@ The [`sdk::host` documentation](../crates/sdk/src/host.rs) has the request loop,
 and [the reference](reference.md#another-app-as-the-visible-browser) has the
 protocol, including what happens to workspaces the previous app hosted.
 
-### Answer file requests for a Chromium workspace
+### Answer file requests for a workspace
 
 Use the SDK's `browser` feature and open a dedicated connection for
 `AppHost::attach`. Pass the session ID with the owner token. A workspace's
@@ -172,5 +172,7 @@ URL. If the last app disconnects or its grant is revoked, the workspace sees
 outstanding requests as refused.
 
 The app must be attached to receive prompts. Check the workspace's
-capabilities before offering to handle them. See
+capabilities before offering to handle them: Chromium has them, and so do the
+WebKit workspaces of agents. An app that hosts such a workspace with its own
+views passes on what its pages ask. `AppKitHost::connect_for_agents` does it. See
 [Downloads and file pickers](reference.md#downloads-and-file-pickers).

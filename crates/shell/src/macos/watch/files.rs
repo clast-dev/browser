@@ -48,6 +48,12 @@ pub(in crate::macos) struct FilesStart {
     said: mpsc::UnboundedReceiver<Said>,
 }
 
+impl From<FilesStart> for Command {
+    fn from(start: FilesStart) -> Self {
+        Self::WatchFiles(start)
+    }
+}
+
 impl FilesStart {
     pub(super) fn new(session: String) -> (WatchedFiles, Self) {
         let (task, said) = mpsc::unbounded_channel();
@@ -62,7 +68,7 @@ impl FilesStart {
 
     /// Until nobody watches and no download runs, or the service says that it
     /// has nothing to ask: the session ended, or its engine asks no app.
-    pub(super) async fn run(mut self, endpoint: Endpoint, updates: mpsc::Sender<Update>) {
+    pub(in crate::macos) async fn run(mut self, endpoint: Endpoint, updates: mpsc::Sender<Update>) {
         loop {
             let attached = async {
                 let owner = endpoint.for_person().await?;

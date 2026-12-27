@@ -259,6 +259,8 @@ enum Command {
     },
     /// Start or stop watching a headless tab (#9).
     Watch(WatchStart),
+    /// Answer the files of a session whose tab this app shows as its own view.
+    WatchFiles(watch::FilesStart),
     WatchNotes(watch::NotesStart),
     /// Restart the service so startup settings apply, then reconnect.
     Restart,
@@ -524,6 +526,10 @@ async fn drive(
                         }
                         Some(Command::Watch(start)) => {
                             _watch = Some(Stream::start(&endpoint, start, updates.clone()));
+                            continue;
+                        }
+                        Some(Command::WatchFiles(start)) => {
+                            tokio::spawn(start.run(endpoint.clone(), updates.clone()));
                             continue;
                         }
                         Some(Command::WatchNotes(start)) => {

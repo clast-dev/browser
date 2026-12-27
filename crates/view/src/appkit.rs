@@ -71,14 +71,18 @@ const HOST_PROVIDED: &[&str] = &["pointer", "pointer_hold", "select_tab"];
 
 /// The hello's capabilities: every operation the WebKit engine implements,
 /// since the views forward those to it, plus [`HOST_PROVIDED`],
-/// `fill_login` for a host that has saved logins to fill, and
-/// `site_cookies` for one whose store is its workspace's own.
-fn declared_capabilities(fill_login: bool, site_cookies: bool) -> Vec<&'static str> {
+/// `fill_login` for a host that has saved logins to fill,
+/// `site_cookies` for one whose store is its workspace's own, and
+/// `downloads` and `file_picker` for one whose files the workspace's apps
+/// answer.
+fn declared_capabilities(fill_login: bool, site_cookies: bool, files: bool) -> Vec<&'static str> {
+    let files = files.then_some([Capability::Downloads, Capability::FilePicker]);
     WebKitEngine::available_capabilities()
         .iter()
         .copied()
         .chain(fill_login.then_some(Capability::FillLogin))
         .chain(site_cookies.then_some(Capability::SiteCookies))
+        .chain(files.into_iter().flatten())
         .map(|c| c.name())
         .chain(HOST_PROVIDED.iter().copied())
         .collect()
@@ -120,7 +124,22 @@ impl AppKitHost {
         store: Option<StoreId>,
     ) -> impl Future<Output = Result<Self>> + Send + 'static {
         let own = store.filter(|_| persistent_stores());
-        Self::start(mtm, socket, token, state_dir, store, None, own)
+        Self::start(mtm, socket, token, state_dir, store, None, own, false)
+    }
+
+    /// [`AppKitHost::connect_in_store`] for a workspace of agents. Its tabs'
+    /// downloads and file pickers ask the apps attached to the workspace
+    /// ([`clast_browser_sdk::AppHost`]), which this one can be too, and not
+    /// [`AppKitHost::answer_files`].
+    pub fn connect_for_agents(
+        mtm: MainThreadMarker,
+        socket: &Path,
+        token: &str,
+        state_dir: Option<&Path>,
+        store: Option<StoreId>,
+    ) -> impl Future<Output = Result<Self>> + Send + 'static {
+        let own = store.filter(|_| persistent_stores());
+        Self::start(mtm, socket, token, state_dir, store, None, own, true)
     }
 
     /// [`AppKitHost::connect_in_store`] for a window on the person's
@@ -135,10 +154,12 @@ impl AppKitHost {
         store: Option<StoreId>,
         saved: Option<Arc<dyn SavedLogins>>,
     ) -> impl Future<Output = Result<Self>> + Send + 'static {
-        Self::start(mtm, socket, token, state_dir, store, saved, None)
+        Self::start(mtm, socket, token, state_dir, store, saved, None, false)
     }
 
-    /// `own` is `store` when the service may copy cookies into it.
+    /// `own` is `store` when the service may copy cookies into it. With
+    /// `relays` the workspace's apps answer the files of the tabs.
+    #[expect(clippy::too_many_arguments)]
     fn start(
         mtm: MainThreadMarker,
         socket: &Path,
@@ -147,6 +168,7 @@ impl AppKitHost {
         store: Option<StoreId>,
         saved: Option<Arc<dyn SavedLogins>>,
         own: Option<StoreId>,
+        relays: bool,
     ) -> impl Future<Output = Result<Self>> + Send + 'static {
         let engine = WebKitEngine::new(mtm);
         let socket = socket.to_owned();
@@ -163,7 +185,7 @@ impl AppKitHost {
             // The app shows one tab at a time; the others are detached, and
             // agents work in them while the person looks at another.
             context.park_for_input();
-            let declared = declared_capabilities(saved.is_some(), own.is_some());
+            let declared = declared_capabilities(saved.is_some(), own.is_some(), relays);
             if let Some(saved) = saved {
                 context.lend_saved_logins(saved);
             }
@@ -173,6 +195,9 @@ impl AppKitHost {
             let _ = events.send(ViewEvent::Attached);
             let logins = context.logins();
             let views = Arc::new(HostedViews::new(context, events.clone(), state_dir, own));
+            if relays {
+                views.relay_files(&sender);
+            }
             let (requests, local) = mpsc::channel(8);
             let task = tokio::spawn(views.clone().serve(calls, sender, local));
             let logins = tokio::spawn(relay_logins(logins, Arc::downgrade(&views), events));
@@ -558,10 +583,6 @@ async fn relay_logins(
     }
 }
 
-/// How long a page that asks for a file may take to become a service tab: a
-/// new one can ask as soon as it has loaded.
-const EARLY_FILE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Hands on what the pages ask under the ids of their service tabs.
 async fn name_files(
     mut asked: mpsc::UnboundedReceiver<FileEvent>,
@@ -576,20 +597,11 @@ async fn name_files(
         };
         let Some(mut event) = event else { return };
         if let FileEvent::Asked(request) = &mut event {
-            let named = async {
-                loop {
-                    let tab = views.upgrade()?.service_tab(&request.tab);
-                    if tab.is_some() {
-                        return tab;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            };
             let named = tokio::select! {
-                named = tokio::time::timeout(EARLY_FILE_WAIT, named) => named,
+                named = HostedViews::named(&views, &request.tab) => named,
                 () = events.closed() => return answers.0.detach(),
             };
-            let Ok(Some(tab)) = named else {
+            let Some(tab) = named else {
                 answers.answer(request.id, AppAnswer::Refuse);
                 continue;
             };
@@ -738,12 +750,17 @@ mod tests {
                 "a host cannot declare {capability:?}"
             );
         }
-        let declared = declared_capabilities(false, false);
+        let declared = declared_capabilities(false, false, false);
         assert!(!declared.contains(&"fill_login"), "{declared:?}");
-        assert!(declared_capabilities(true, false).contains(&"fill_login"));
+        assert!(declared_capabilities(true, false, false).contains(&"fill_login"));
         // Never the person's profile, whose cookies a revoke would delete.
-        assert!(!declared_capabilities(true, false).contains(&"site_cookies"));
-        assert!(declared_capabilities(false, true).contains(&"site_cookies"));
+        assert!(!declared_capabilities(true, false, false).contains(&"site_cookies"));
+        assert!(declared_capabilities(false, true, false).contains(&"site_cookies"));
+        for files in ["downloads", "file_picker"] {
+            assert!(!declared.contains(&files), "the app answers its own");
+            assert!(declared_capabilities(false, true, true).contains(&files));
+            assert!(declared_capability(files).is_some());
+        }
         assert!(declared_capability("site_cookies").is_some());
         let from_engine: Vec<Capability> = declared
             .iter()
