@@ -894,6 +894,7 @@ async fn an_agents_webkit_page_asks_the_apps_of_its_session_for_files() {
         .await
         .unwrap();
     let tab = agent.open_tab(Some(&base)).await.unwrap();
+    let ours = persistent_stores().then(|| own_store(&endpoint));
 
     // Nobody answers: the agent is told, and the page goes on.
     click_named(&mut agent, &tab, "Report").await;
@@ -950,18 +951,29 @@ async fn an_agents_webkit_page_asks_the_apps_of_its_session_for_files() {
         .unwrap();
     page_says(&mut agent, &tab, "got my file").await;
 
-    // Another document ends the question.
-    click_named(&mut agent, &tab, "Pick").await;
+    click_named(&mut agent, &tab, "Report").await;
     let (request, _) = asks(&mut app).await;
-    agent.reload(&tab).await.unwrap();
-    let late = app.answer(request, AppAnswer::Refuse).await;
-    assert_eq!(
-        late.unwrap_err().code(),
-        Some(clast_browser_sdk::ErrorCode::UnknownRequest)
-    );
+    app.answer(request, AppAnswer::Refuse).await.unwrap();
+
+    // Another document ends the question.
+    for name in ["Pick", "Report"] {
+        click_named(&mut agent, &tab, name).await;
+        let (request, _) = asks(&mut app).await;
+        agent.reload(&tab).await.unwrap();
+        let late = app.answer(request, AppAnswer::Refuse).await;
+        assert_eq!(
+            late.unwrap_err().code(),
+            Some(clast_browser_sdk::ErrorCode::UnknownRequest),
+            "{name}"
+        );
+    }
     creator
         .browser()
         .end_session(&grant.workspace)
         .await
         .unwrap();
+    // A download that is over keeps nothing of it.
+    if let Some(ours) = ours {
+        store_deleted(&ours).await;
+    }
 }
