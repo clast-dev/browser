@@ -40,8 +40,8 @@ this repository existed; its full history is in `git log`.
   session's agent, which only the owner token lists, searches, deletes and
   clears. Agent browsing is kept only with `history.record_agents = "on"`,
   and `history.retention` removes old entries.
-- An attached app can answer the downloads and file pickers of Chromium
-  sessions, and of agents' WebKit sessions, through the SDK. Downloads need
+- An attached app can answer the downloads and file pickers of Chromium and
+  Firefox sessions, and of agents' WebKit sessions, through the SDK. Downloads need
   an open tab. With no app, both are refused and the
   agent gets a notice. macOS saves mark downloads for the first-open check
   on volumes that support quarantine.

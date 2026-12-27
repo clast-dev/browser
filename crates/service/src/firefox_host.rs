@@ -10,20 +10,24 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area as EngineArea, Capability, Chord, Context, Dialog, DialogKind as EngineDialogKind, Driven,
-    Engine, EngineError, TabEventKind, TabId, TabInfo,
+    Area as EngineArea, Capability, Chord, Context, DOWNLOAD_STARTED, Dialog,
+    DialogKind as EngineDialogKind, Driven, Engine, EngineError, FileActivity, FileOutcome,
+    TabEventKind, TabId, TabInfo,
 };
-use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, Status, ensure_firefox};
+use clast_browser_engine_firefox::{
+    CAPABILITIES, Firefox, FirefoxContext, Status, ensure_firefox, remove_profile,
+};
 use clast_browser_engine_hosted::{HostedContext, holds_its_tab};
 use clast_browser_protocol::{
-    Area, Bounds, DialogKind, ErrorBody, ErrorCode, HostDialog, LoadState, NetworkRequest,
-    monotonic_now_ms,
+    AppAnswer, Area, Bounds, DialogKind, ErrorBody, ErrorCode, HostDialog, LoadState,
+    NetworkRequest, monotonic_now_ms,
 };
 use clast_browser_sdk::host::{
     Host, HostCall, HostCalls, HostConsoleMessage, HostEvent, HostOp, HostResult, HostSender,
@@ -35,6 +39,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::oneshot;
 
+use crate::firefox_files::{Relay, Sink, Told as FilesTold};
 use crate::lock;
 
 /// How long a host gets to start Firefox and attach after installation.
@@ -72,12 +77,15 @@ impl HostProcess {
 impl Launcher {
     /// Starts the host for the workspace whose host token is `token`.
     /// Returns its process handle and the pipe carrying its install status.
-    /// `exited` runs once the process is gone, however it ended.
+    /// `exited` runs once the process is gone, however it ended; `runs` is
+    /// held until its profile is gone too.
     pub(crate) async fn spawn(
         &self,
         token: &str,
         exited: impl FnOnce() + Send + 'static,
+        runs: tokio::sync::OwnedRwLockReadGuard<()>,
     ) -> std::io::Result<(HostProcess, ChildStdout)> {
+        let tag = format!("-{}", &crate::random_hex()[..16]);
         let freeze_after = self.freeze_after.map(|idle| idle.as_millis().to_string());
         let mut child = Command::new(&self.exe)
             .arg("firefox-host")
@@ -85,6 +93,8 @@ impl Launcher {
             .arg(&self.socket)
             .arg("--cache-dir")
             .arg(&self.cache_dir)
+            .arg("--profile-tag")
+            .arg(&tag)
             .args(freeze_after.iter().flat_map(|ms| ["--freeze-after", ms]))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -110,6 +120,12 @@ impl Launcher {
             }
             exited();
             drop(reaped);
+            // A host that was killed could not.
+            let removed = tokio::task::spawn_blocking(move || remove_profile(&tag)).await;
+            if let Ok(Err(e)) = removed {
+                eprintln!("clast-browserd: a Firefox profile stays in the temporary folder: {e}");
+            }
+            drop(runs);
         });
         Ok((
             HostProcess {
@@ -196,6 +212,7 @@ async fn terminate(child: &mut Child) {
 pub(crate) async fn run(
     socket: &Path,
     cache_dir: PathBuf,
+    profile_tag: &str,
     freeze_after: Option<Duration>,
 ) -> Result<(), String> {
     let mut token = String::new();
@@ -216,10 +233,42 @@ pub(crate) async fn run(
             .map_err(|e| format!("send Firefox install status: {e}"))?;
     }
     let exe = installed?;
+    // Handled before there is a profile, which the signal would leave behind.
+    let terminated = crate::daemon::terminated().map_err(|e| format!("signal handler: {e}"))?;
+    let mut stopped = pin!(async {
+        tokio::select! {
+            () = terminated => {}
+            // A terminal sends it to the service and to its hosts.
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    });
     let start = std::time::Instant::now();
-    let firefox = Firefox::launch(&exe)
+    let firefox = Firefox::launch_unless(&exe, profile_tag, stopped.as_mut())
         .await
         .map_err(|e| format!("start firefox: {e}"))?;
+    let ended = {
+        let mut hosting = pin!(host(&firefox, socket, token, freeze_after, start));
+        let ended = tokio::select! {
+            ended = &mut hosting => ended,
+            () = exit(&firefox) => Err("firefox exited".to_owned()),
+            () = stopped => Ok(()),
+        };
+        firefox.stop_saves().await;
+        ended
+    };
+    firefox.close().await;
+    ended
+}
+
+/// Attaches `firefox` as the host of the workspace `token` is for and serves
+/// it until the service hangs up.
+async fn host(
+    firefox: &Firefox,
+    socket: &Path,
+    token: &str,
+    freeze_after: Option<Duration>,
+    start: std::time::Instant,
+) -> Result<(), String> {
     let context = firefox
         .create_context()
         .await
@@ -244,30 +293,25 @@ pub(crate) async fn run(
         "clast-browser firefox-host: started and attached in {:.2?}",
         start.elapsed()
     );
+    let (files, asked) = Relay::new();
+    context.set_app_requests(std::sync::Arc::new(Sink(files.clone())));
     let session = Session {
         context,
+        files,
         events: tokio::sync::Mutex::new(sender.clone()),
         sender,
         tabs: Default::default(),
         closes: Default::default(),
         driven: Default::default(),
     };
-    let terminated = crate::daemon::terminated().map_err(|e| format!("signal handler: {e}"))?;
     // Side by side: none of them waits for a page another one reads.
-    let ended = tokio::select! {
+    tokio::select! {
         ended = session.serve(calls) => ended.map_err(|e| e.to_string()),
         ended = session.look_for_tabs() => ended.map_err(|e| e.to_string()),
         ended = session.tell_changes() => ended.map_err(|e| e.to_string()),
+        ended = session.tell_files(asked) => ended.map_err(|e| e.to_string()),
         () = session.freeze_idle(freeze_after) => unreachable!("runs until dropped"),
-        () = exit(&firefox) => Err("firefox exited".to_owned()),
-        () = terminated => Ok(()),
-    };
-    // Stops Firefox: its process ends with the engine, whose kill task needs
-    // the runtime a moment longer.
-    drop(session);
-    drop(firefox);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    ended
+    }
 }
 
 async fn exit(firefox: &Firefox) {
@@ -331,6 +375,9 @@ struct Tab {
     /// Reads discovery still owes it while it loads.
     refreshes: u8,
     told: Told,
+    /// Its first page has not loaded. An address that is a download leaves no
+    /// tab then, so nobody is asked about it.
+    opening: bool,
 }
 
 /// What the service was last told of a tab beside its document.
@@ -412,6 +459,7 @@ impl Drop for Closing<'_> {
 
 struct Session {
     context: FirefoxContext,
+    files: std::sync::Arc<Relay>,
     sender: HostSender,
     /// Sends events. Held from reading what the service was told until it has
     /// heard the rest, so that calls that run at once tell nothing twice or in
@@ -437,6 +485,20 @@ impl Session {
             let mut next = tokio::select! {
                 call = calls.next_call() => match call? {
                     Some(call) => {
+                        // About no tab, so neither waits for one.
+                        match call.call {
+                            HostOp::AppsAttached { attached } => {
+                                self.files.set_attached(attached);
+                                self.sender.reply(call.id, 0, Ok(HostResult::Done)).await?;
+                                continue;
+                            }
+                            HostOp::AnswerAppRequest { request, answer } => {
+                                self.files.answer(request, answer);
+                                self.sender.reply(call.id, 0, Ok(HostResult::Done)).await?;
+                                continue;
+                            }
+                            _ => {}
+                        }
                         if matches!(call.call, HostOp::CloseTab) {
                             lock(&self.tabs).closing.insert(call.tab.clone());
                             self.closes.notify_waiters();
@@ -499,6 +561,46 @@ impl Session {
             drop(events);
             self.publish_changes().await?;
         }
+    }
+
+    /// Tells what the pages ask of files, each question after the commit of the
+    /// document that asks: the next commit ends it.
+    async fn tell_files(&self, mut asked: FilesTold) -> clast_browser_sdk::Result<()> {
+        while let Some((page, event)) = asked.recv().await {
+            let question = match event {
+                HostEvent::AppRequested { request, .. } => Some(request),
+                _ => None,
+            };
+            if question.is_some_and(|request| !self.files.is_open(request)) {
+                continue;
+            }
+            self.announce_popups(&*self.events.lock().await).await?;
+            let name = self.names(|tab| tab.page == page).pop();
+            // The open that began the download tells of it.
+            let opens = name.as_ref().is_some_and(|name| {
+                self.tab(name, |tab| tab.opening) == Some(true)
+                    && self.status(name).is_some_and(|status| status.revision == 1)
+            });
+            let Some(request) = question else {
+                if !opens {
+                    // The number names the download of a tab that closed.
+                    let name = name.unwrap_or_default();
+                    self.events.lock().await.event(&name, event).await?;
+                }
+                continue;
+            };
+            let Some(name) = name.filter(|_| !opens) else {
+                self.files.answer(request, AppAnswer::Refuse);
+                continue;
+            };
+            let within = tokio::time::Instant::now() + self.publish_within();
+            self.publish(&name, within).await?;
+            let events = self.events.lock().await;
+            if self.files.sends(request) {
+                events.event(&name, event).await?;
+            }
+        }
+        std::future::pending().await
     }
 
     /// The Firefox tab behind `tab`, while it is open.
@@ -610,7 +712,10 @@ impl Session {
     async fn close_page(&self, tab: &str) -> Result<(), EngineError> {
         let closed = lock(&self.tabs).open.remove(tab);
         match closed {
-            Some(tab) => self.context.close_tab(&tab.page).await,
+            Some(tab) => {
+                self.files.closed(&tab.page);
+                self.context.close_tab(&tab.page).await
+            }
             None => Ok(()),
         }
     }
@@ -635,13 +740,28 @@ impl Session {
                     dialogs: 0,
                     refreshes: 0,
                     told: Told::default(),
+                    opening: url.is_some(),
                 };
                 let old = lock(&self.tabs).open.insert(call.tab.clone(), tab);
                 if let Some(old) = old {
                     let _ = self.context.close_tab(&old.page).await;
                 }
                 if let Some(url) = url {
-                    self.context.navigate(&page, url).await?;
+                    let loaded = self.context.navigate(&page, url).await;
+                    if matches!(loaded, Ok(()) | Err(EngineError::DialogOpened(_))) {
+                        self.tab(&call.tab, |tab| tab.opening = false);
+                    }
+                    if let Err(EngineError::NavigationFailed(why)) = &loaded
+                        && why == DOWNLOAD_STARTED
+                    {
+                        let refused = HostEvent::FileActivity {
+                            activity: FileActivity::Download,
+                            outcome: FileOutcome::Refused,
+                            request: None,
+                        };
+                        let _ = self.events.lock().await.event(&call.tab, refused).await;
+                    }
+                    loaded?;
                 }
                 return Ok((HostResult::Done, None));
             }
@@ -654,6 +774,16 @@ impl Session {
         let Some(page) = self.page(&call.tab) else {
             return Err(EngineError::UnknownTab(call.tab.clone()));
         };
+        match call.call {
+            HostOp::Drive { .. } => self.files.acts(&page, true),
+            HostOp::Navigate { .. }
+            | HostOp::Click { .. }
+            | HostOp::Type { .. }
+            | HostOp::Press { .. }
+            | HostOp::Fill { .. }
+            | HostOp::SelectOption { .. } => self.files.acts(&page, false),
+            _ => {}
+        }
         if let Some(expected) = call.revision
             && self.context.status(&page)?.revision != expected
         {
@@ -849,7 +979,8 @@ impl Session {
     async fn close(&self, events: &HostSender, name: &str) -> clast_browser_sdk::Result<()> {
         self.announce_popups(events).await?;
         let closed = lock(&self.tabs).open.remove(name);
-        if closed.is_some() {
+        if let Some(tab) = closed {
+            self.files.closed(&tab.page);
             events.event(name, HostEvent::Closed).await?;
         }
         Ok(())
@@ -887,6 +1018,7 @@ impl Session {
             dialogs: 0,
             refreshes: REFRESHES,
             told: Told::default(),
+            opening: false,
         };
         tabs.open.insert(name.clone(), tab);
         Some((name, opener))

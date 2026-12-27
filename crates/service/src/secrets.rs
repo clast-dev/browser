@@ -220,7 +220,7 @@ impl Redactor {
 
     /// The values also as a host has them in the hosts of the URLs in a text. In
     /// all of it, the password `Password` would take an ordinary word with it.
-    fn and_hosts(mut self: Arc<Self>) -> Arc<Self> {
+    pub(crate) fn and_hosts(mut self: Arc<Self>) -> Arc<Self> {
         let hosts = self.for_host();
         Arc::make_mut(&mut self).hosts = hosts;
         self

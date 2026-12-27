@@ -9,22 +9,24 @@
 //! sandbox, as on hosted WebKit; key presses and a person's input to a
 //! watched tab (`drive.rs`) are BiDi input actions.
 //! Page dialogs are reported and answered (`dialogs.rs`), and a person can
-//! pick an element (`pick.rs`).
+//! pick an element (`pick.rs`). Downloads and file pickers ask an app
+//! (`files.rs`).
 //! Everything else answers [`EngineError::Unsupported`].
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use clast_browser_engine::passwords::{self, Passwords};
 use clast_browser_engine::{
-    ALT, AnchorMatch, Area, CONTROL, Capability, Chord, ConsoleMessage, Context, Dialog,
-    DriveInput, Driven, Engine, EngineError, Level, META, NetworkRequest, PageSnapshot, Recorded,
-    Result, SHIFT, Screenshot, SelectedOption, TabEventKind, TabId, TabInfo, Viewport,
-    from_page_json,
+    ALT, AnchorMatch, AppRequests, Area, CONTROL, Capability, Chord, ConsoleMessage, Context,
+    DOWNLOAD_STARTED, Dialog, DriveInput, Driven, Engine, EngineError, Level, META, NetworkRequest,
+    PageSnapshot, Recorded, Result, SHIFT, Screenshot, SelectedOption, TabEventKind, TabId,
+    TabInfo, Viewport, from_page_json,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,12 +38,14 @@ mod bidi;
 mod dialogs;
 mod download;
 mod drive;
+mod files;
 mod pick;
 mod rest;
 
 use bidi::{Bidi, CRASHED, engine};
 use dialogs::{Shown, shown_of};
 pub use download::{FIREFOX_VERSION, ensure_firefox};
+use files::FileEvent;
 
 /// The DOM projection hosted WebKit uses. It is plain DOM script; only its
 /// marker operation, which this engine never calls, needs WebKit.
@@ -61,6 +65,8 @@ const MAX_ENTRIES: usize = 1000;
 const MAX_TEXT: usize = 8 << 10;
 /// The BiDi sandbox every page script runs in.
 const SANDBOX: &str = "clast";
+/// How the error of a script that ran and threw begins.
+const SCRIPT_FAILED: &str = "page script failed";
 
 const CALL: Duration = Duration::from_secs(30);
 const LOAD: Duration = Duration::from_secs(60);
@@ -84,6 +90,8 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Network,
     Capability::Drive,
     Capability::Dialogs,
+    Capability::Downloads,
+    Capability::FilePicker,
     Capability::Pick,
     Capability::Anchor,
     Capability::AnchorLookup,
@@ -146,6 +154,10 @@ struct Page {
     dialog: watch::Sender<Option<Shown>>,
     /// The document that is to replace this one.
     opening: Option<Opening>,
+    /// The last navigation that was a download, by its BiDi id.
+    downloaded: Option<String>,
+    /// What the tab's password fields held, for a context with an app to ask.
+    passwords: Passwords,
     /// The document has not finished loading.
     unfinished: bool,
     /// The document whose click is swallowed, as a release outside the page
@@ -222,11 +234,15 @@ pub struct Firefox {
     next_ref: Arc<AtomicU64>,
     changes: Arc<Notify>,
     mouse: Arc<drive::Mouse>,
+    downloads: Arc<files::Downloads>,
+    feeds: files::Feeds,
     exited: Arc<AtomicBool>,
     pid: Option<u32>,
     /// The BiDi server's loopback port.
     ports: [u16; 1],
-    _kill: oneshot::Sender<()>,
+    kill: oneshot::Sender<()>,
+    /// Closes once the process and its profile are gone.
+    gone: watch::Receiver<()>,
 }
 
 impl Firefox {
@@ -235,10 +251,61 @@ impl Firefox {
         self.pid.filter(|_| !self.exited())
     }
 
+    /// Refuses new saves of downloads and waits until those under way removed
+    /// what they wrote of a file. For a process that is about to exit.
+    pub async fn stop_saves(&self) {
+        self.downloads.saves.stop().await;
+    }
+
+    /// Ends the process and waits until it and its profile are gone.
+    pub async fn close(mut self) {
+        drop(self.kill);
+        let _ = self.gone.changed().await;
+    }
+
     /// Starts `exe` headless with a fresh profile and opens a BiDi session.
     pub async fn launch(exe: &Path) -> Result<Self> {
-        let profile = new_profile(&std::env::temp_dir())?;
-        std::fs::write(profile.path().join("user.js"), PREFS)
+        Self::launch_unless(exe, "", std::future::pending()).await
+    }
+
+    /// [`Firefox::launch`], given up once `stopped` resolves. A start that
+    /// fails or is given up returns once the process and its profile are gone.
+    /// The profile's name ends with `tag`, for [`remove_profile`].
+    pub async fn launch_unless(
+        exe: &Path,
+        tag: &str,
+        stopped: impl Future<Output = ()>,
+    ) -> Result<Self> {
+        let (removed, mut gone) = watch::channel(());
+        let started = tokio::select! {
+            // First, so that a signal `stopped` waits for is handled before
+            // there is a profile.
+            biased;
+            () = stopped => Err(engine("stopped while Firefox started")),
+            started = Self::start(exe, tag, removed, gone.clone()) => started,
+        };
+        if started.is_err() {
+            let _ = gone.changed().await;
+        }
+        started
+    }
+
+    /// `removed` is dropped once the process and its profile are gone.
+    async fn start(
+        exe: &Path,
+        tag: &str,
+        removed: watch::Sender<()>,
+        gone: watch::Receiver<()>,
+    ) -> Result<Self> {
+        let profile = new_profile(&std::env::temp_dir(), tag)?;
+        // Firefox leaves files in its temporary folder, such as an add-on it
+        // downloaded. This one goes with the profile.
+        let temp = profile.path().join("tmp");
+        std::fs::create_dir(&temp).map_err(|e| engine(format!("profile: {e}")))?;
+        let downloads = files::Downloads::new(profile.path())
+            .map_err(|e| engine(format!("download directory: {e}")))?;
+        let prefs = format!("{PREFS}{}", downloads.preferences());
+        std::fs::write(profile.path().join("user.js"), prefs)
             .map_err(|e| engine(format!("profile: {e}")))?;
         std::fs::write(profile.path().join("xulstore.json"), window_store())
             .map_err(|e| engine(format!("profile: {e}")))?;
@@ -249,6 +316,7 @@ impl Firefox {
             .arg(profile.path())
             .arg("about:blank")
             .env("MOZ_CRASHREPORTER_DISABLE", "1")
+            .env("TMPDIR", &temp)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -288,6 +356,7 @@ impl Firefox {
             }
             child_exited.store(true, Ordering::SeqCst);
             drop(profile);
+            drop(removed);
         });
 
         let ws = tokio::time::timeout(START, async {
@@ -314,10 +383,19 @@ impl Firefox {
         let events = tabs.clone();
         let changes = Arc::new(Notify::new());
         let changed = changes.clone();
+        let feeds = files::Feeds::default();
+        let told = feeds.clone();
+        let loads = Mutex::new(files::Loads::default());
         let bidi = Bidi::connect(
             &ws,
             Box::new(move |method, params| {
-                if record(&mut lock(&events), method, params) {
+                let mut tabs = lock(&events);
+                let mut loads = lock(&loads);
+                loads.note(method, params);
+                if let Some(event) = FileEvent::of(&tabs, &mut loads, method, params) {
+                    lock(&told).retain(|feed| feed.send(event.clone()).is_ok());
+                }
+                if record(&mut tabs, method, params) {
                     changed.notify_one();
                 }
             }),
@@ -331,6 +409,7 @@ impl Firefox {
                     "alert": "ignore",
                     "beforeUnload": "ignore",
                     "confirm": "ignore",
+                    "file": "dismiss",
                     "prompt": "ignore",
                 },
             } } }),
@@ -345,10 +424,13 @@ impl Firefox {
             next_ref: Arc::new(AtomicU64::new(1)),
             changes,
             mouse: Arc::default(),
+            downloads: Arc::new(downloads),
+            feeds,
             exited,
             pid,
             ports: [port],
-            _kill: kill,
+            kill,
+            gone,
         })
     }
 }
@@ -360,31 +442,66 @@ const PROFILE_PREFIX: &str = "clast-firefox-";
 /// its [`Firefox`] ends, but a process that exits first (an early return, a
 /// SIGKILL) cannot remove it, so this first removes the profiles in `dir`
 /// whose process is gone.
-fn new_profile(dir: &Path) -> Result<tempfile::TempDir> {
+fn new_profile(dir: &Path, tag: &str) -> Result<tempfile::TempDir> {
     sweep_profiles(dir);
     tempfile::Builder::new()
         .prefix(&format!("{PROFILE_PREFIX}{}-", std::process::id()))
+        .suffix(tag)
         .tempdir_in(dir)
         .map_err(|e| engine(format!("profile: {e}")))
 }
 
 /// Removes the profiles in `dir` whose owning process no longer runs.
 fn sweep_profiles(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let owner = name
-            .to_str()
-            .and_then(|n| n.strip_prefix(PROFILE_PREFIX))
-            .and_then(|n| n.split_once('-'))
-            .and_then(|(pid, _)| u32::try_from(pid.parse::<i32>().ok()?).ok());
-        if owner.is_some_and(|pid| pid > 0 && !clast_browser_os::process::exists(pid)) {
+    for (owner, profile) in profiles(dir) {
+        if !clast_browser_os::process::exists(owner) {
             // Another user's profile, or one already removed, stays an error
             // nobody needs to see.
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = std::fs::remove_dir_all(profile);
         }
+    }
+}
+
+/// The profiles in `dir`, each with the process that owns it.
+fn profiles(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let owned = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let (pid, _) = name
+            .to_str()?
+            .strip_prefix(PROFILE_PREFIX)?
+            .split_once('-')?;
+        let owner = u32::try_from(pid.parse::<i32>().ok()?).ok()?;
+        (owner > 0).then(|| (owner, entry.path()))
+    });
+    owned.collect()
+}
+
+/// How long the Firefox of a process that is gone gets to stop writing to its
+/// profile.
+const WRITERS_GONE: Duration = Duration::from_secs(2);
+
+/// Removes the profile named with `tag`, if its process, now gone, left it
+/// behind. Blocks.
+pub fn remove_profile(tag: &str) -> std::io::Result<()> {
+    let deadline = Instant::now() + WRITERS_GONE;
+    loop {
+        let mut removed = Ok(());
+        for (_, profile) in profiles(&std::env::temp_dir()) {
+            if profile
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(tag.as_bytes())
+            {
+                removed = removed.and(std::fs::remove_dir_all(profile));
+            }
+        }
+        if removed.is_ok() || Instant::now() >= deadline {
+            return removed;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -409,6 +526,9 @@ fn sweep_profiles(dir: &Path) {
 /// (`dom.block_multiple_popups`, on by default). Every popup has a window of its
 /// own, as every tab has ([`FirefoxContext::settle_popups`]). The bar that tells
 /// of a refused one, which nobody sees, would take its height from the page.
+///
+/// By default Firefox shows a downloaded file that it can, such as a PDF, in a
+/// window of its own.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -422,6 +542,7 @@ user_pref("remote.events.async.wheel.enabled", true);
 user_pref("dom.disable_open_during_load", true);
 user_pref("privacy.popups.showBrowserMessage", false);
 user_pref("browser.link.open_newwindow", 2);
+user_pref("browser.download.force_save_internally_handled_attachments", true);
 "#;
 
 /// The size of every window: that of the screen headless Firefox has.
@@ -446,6 +567,7 @@ const EVENTS: &[&str] = &[
     "browsingContext.navigationCommitted",
     "browsingContext.navigationFailed",
     "browsingContext.downloadWillBegin",
+    "browsingContext.downloadEnd",
     "browsingContext.load",
     "browsingContext.historyUpdated",
     "browsingContext.fragmentNavigated",
@@ -453,6 +575,7 @@ const EVENTS: &[&str] = &[
     "browsingContext.contextDestroyed",
     "browsingContext.userPromptOpened",
     "browsingContext.userPromptClosed",
+    "input.fileDialogOpened",
     "log.entryAdded",
     // What a script reports through a channel it was given.
     "script.message",
@@ -572,6 +695,9 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
             return true;
         }
         "browsingContext.navigationFailed" | "browsingContext.downloadWillBegin" if top_level => {
+            if method == "browsingContext.downloadWillBegin" {
+                page.downloaded = p["navigation"].as_str().map(str::to_owned);
+            }
             return page.keeps(p);
         }
         "browsingContext.load" if top_level => {
@@ -591,6 +717,10 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
         }
         "script.message" if top_level && p["channel"] == pick::CHANNEL => {
             return page.picked(&p["data"]);
+        }
+        "script.message" if p["channel"] == passwords::BINDING => {
+            let report = p["data"]["value"].as_str().unwrap_or_default();
+            page.passwords.record(report);
         }
         "log.entryAdded" => {
             let level = match p["level"].as_str() {
@@ -733,6 +863,9 @@ impl Engine for Firefox {
             next_ref: self.next_ref.clone(),
             changes: self.changes.clone(),
             mouse: self.mouse.clone(),
+            downloads: self.downloads.clone(),
+            feeds: self.feeds.clone(),
+            files: Mutex::default(),
             user_context,
             opened: Arc::default(),
         })
@@ -749,6 +882,9 @@ pub struct FirefoxContext {
     next_ref: Arc<AtomicU64>,
     changes: Arc<Notify>,
     mouse: Arc<drive::Mouse>,
+    downloads: Arc<files::Downloads>,
+    feeds: files::Feeds,
+    files: Mutex<Option<files::Files>>,
     user_context: String,
     opened: Arc<Mutex<Opened>>,
 }
@@ -756,6 +892,48 @@ pub struct FirefoxContext {
 /// A context's tabs in the order they opened: service tab id and BiDi browsing
 /// context, and the counter for the next id.
 type Opened = (Vec<(TabId, String)>, u64);
+
+/// [`FirefoxContext::adopt_popups`], without their windows.
+fn adopt(tabs: &Mutex<Tabs>, opened: &Mutex<Opened>, user_context: &str) {
+    let mut opened = lock(opened);
+    let mut tabs = lock(tabs);
+    let mine = tabs.2.extract_if(.., |(of, _)| of == user_context);
+    for (_, context) in mine {
+        opened.1 += 1;
+        let tab = TabId(format!("t{}", opened.1));
+        opened.0.push((tab, context));
+    }
+}
+
+/// Evaluates `expression` in the sandbox of a browsing context; its string
+/// result. For `activated` see [`FirefoxContext::evaluate_as`].
+async fn run_script(
+    bidi: &Bidi,
+    context: &str,
+    expression: String,
+    activated: bool,
+) -> Result<String> {
+    let params = json!({
+        "expression": expression,
+        "target": { "context": context, "sandbox": SANDBOX },
+        "awaitPromise": false,
+        "resultOwnership": "none",
+        "userActivation": activated,
+    });
+    let result = bidi.call("script.evaluate", params, CALL).await?;
+    match result["type"].as_str() {
+        Some("success") => result["result"]["value"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| engine("page script returned no string")),
+        _ => Err(engine(format!(
+            "{SCRIPT_FAILED}: {}",
+            result["exceptionDetails"]["text"]
+                .as_str()
+                .unwrap_or("unknown exception")
+        ))),
+    }
+}
 
 impl Drop for FirefoxContext {
     fn drop(&mut self) {
@@ -907,21 +1085,7 @@ impl FirefoxContext {
     /// Lists the popups pages of this context opened since the last call,
     /// each as the next tab.
     fn adopt_popups(&self) {
-        let popups: Vec<String> = {
-            let mut tabs = lock(&self.tabs);
-            let (mine, rest) = std::mem::take(&mut tabs.2)
-                .into_iter()
-                .partition(|(user_context, _)| *user_context == self.user_context);
-            tabs.2 = rest;
-            mine.into_iter().map(|(_, context)| context).collect()
-        };
-        let mut opened = lock(&self.opened);
-        for context in popups {
-            opened.1 += 1;
-            let tab = TabId(format!("t{}", opened.1));
-            opened.0.push((tab, context));
-        }
-        drop(opened);
+        adopt(&self.tabs, &self.opened, &self.user_context);
         let _ = self.settling_popups();
     }
 
@@ -1052,26 +1216,7 @@ impl FirefoxContext {
         expression: String,
         activated: bool,
     ) -> Result<String> {
-        let params = json!({
-            "expression": expression,
-            "target": { "context": context, "sandbox": SANDBOX },
-            "awaitPromise": false,
-            "resultOwnership": "none",
-            "userActivation": activated,
-        });
-        let result = self.call("script.evaluate", params, CALL).await?;
-        match result["type"].as_str() {
-            Some("success") => result["result"]["value"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| engine("page script returned no string")),
-            _ => Err(engine(format!(
-                "page script failed: {}",
-                result["exceptionDetails"]["text"]
-                    .as_str()
-                    .unwrap_or("unknown exception")
-            ))),
-        }
+        self.named(run_script(&self.bidi, context, expression, activated).await)
     }
 
     /// Runs one operation of the DOM projection with a JSON `argument`.
@@ -1379,6 +1524,19 @@ fn chord_actions(chord: &Chord) -> Vec<Value> {
 }
 
 impl Context for FirefoxContext {
+    /// Call it before the first tab opens.
+    fn set_app_requests(&self, requests: Arc<dyn AppRequests>) {
+        let source = files::Source {
+            bidi: self.bidi.clone(),
+            tabs: self.tabs.clone(),
+            opened: self.opened.clone(),
+            user_context: self.user_context.clone(),
+            downloads: self.downloads.clone(),
+        };
+        let files = files::Files::start(source, &self.feeds, requests);
+        *lock(&self.files) = Some(files);
+    }
+
     async fn crashed(&self, tab: &TabId) -> Result<bool> {
         Ok(self.status(tab)?.crashed)
     }
@@ -1484,6 +1642,9 @@ impl Context for FirefoxContext {
     async fn close_tab(&self, tab: &TabId) -> Result<()> {
         let context = self.context(tab)?;
         clast_browser_engine::may_start()?;
+        if let Some(files) = &*lock(&self.files) {
+            files.close_tab(tab);
+        }
         lock(&self.opened).0.retain(|(id, _)| id != tab);
         lock(&self.tabs).0.remove(&context);
         self.call("browsingContext.close", json!({ "context": context }), CALL)
@@ -1506,7 +1667,13 @@ impl Context for FirefoxContext {
         clast_browser_engine::may_start()?;
         let load = self.go("browsingContext.navigate", params);
         match self.named(self.unless_dialog(&context, load).await) {
-            Ok(_) => Ok(()),
+            Ok(loaded) => {
+                let downloaded = self.page(&context, |page| page.downloaded.clone())?;
+                match downloaded.is_some_and(|navigation| loaded["navigation"] == navigation) {
+                    true => Err(EngineError::NavigationFailed(DOWNLOAD_STARTED.into())),
+                    false => Ok(()),
+                }
+            }
             Err(EngineError::Engine(message)) => Err(EngineError::NavigationFailed(message)),
             Err(e) => Err(e),
         }
@@ -1841,6 +2008,11 @@ mod tests {
             next_ref: Arc::default(),
             changes: Arc::default(),
             mouse: Arc::default(),
+            downloads: Arc::new(
+                files::Downloads::new(tempfile::tempdir().unwrap().path()).unwrap(),
+            ),
+            feeds: Arc::default(),
+            files: Mutex::default(),
             user_context: "user".into(),
             opened: Arc::default(),
         };
@@ -1941,9 +2113,9 @@ mod tests {
             std::fs::create_dir(path).unwrap();
             std::fs::write(path.join("user.js"), PREFS).unwrap();
         }
-        let earlier = new_profile(dir.path()).unwrap();
+        let earlier = new_profile(dir.path(), "").unwrap();
 
-        let current = new_profile(dir.path()).unwrap();
+        let current = new_profile(dir.path(), "").unwrap();
 
         assert!(!leaked.exists(), "an ended process's profile is removed");
         assert!(other.exists(), "other directories stay");
