@@ -8,6 +8,7 @@ use clast_browser_sdk::{DriveInput, Tab};
 use clast_browser_view::ViewNavigation;
 use gpui::{Context, Window};
 
+use super::page_slot::focus_chrome;
 use super::watch::DriveCommand;
 use super::{Shell, personal};
 use crate::Action;
@@ -209,6 +210,24 @@ impl Shell {
         }
     }
 
+    /// Close Tab: closes the tab on screen, or stops watching an agent's.
+    pub(super) fn close_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home_visible() {
+            self.leave_home(window, cx);
+        } else if let Some(tab) = self.personal_tab().cloned() {
+            self.control(&Kind::Personal, TabCommand::Close(tab), window, cx);
+        } else if self.watched().is_some() {
+            // Its agent closes it. A field that goes with it, as a note's,
+            // must not take the window's shortcuts along.
+            focus_chrome(window);
+            self.focus.focus(window, cx);
+            self.stop_watching(cx);
+        } else if let Some(page) = self.frame.active() {
+            let close = TabCommand::Close(page.tab.clone());
+            self.control(&Kind::Window, close, window, cx);
+        }
+    }
+
     pub(super) fn on_screen(&self) -> Option<OnScreen> {
         if let Some(tab) = self.personal_tab() {
             return Some((Kind::Personal, tab.clone()));
@@ -353,5 +372,97 @@ mod tests {
                 assert!(shell.watched().is_some());
             })
             .unwrap();
+    }
+
+    /// #912: ⌘W goes to what is on screen, and works again right after.
+    #[gpui::test]
+    fn close_tab_leaves_an_agents_tab_and_then_closes_the_windows_own(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            super::super::bind_keys(cx);
+        });
+        let (actions, mut commands) = mpsc::channel(8);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let tab = Tab("t1".into());
+        shell.update(cx, |shell, cx| {
+            shell.connected = true;
+            // The window's own tab has the same id.
+            shell.frame.opened(tab.clone());
+            shell.watch_tab("w1".into(), tab.clone(), "Watching".into(), cx);
+        });
+        let Ok(Command::Watch(_start)) = commands.try_recv() else {
+            panic!("expected a watch start")
+        };
+        cx.run_until_parked();
+        // The person types in the agent's page.
+        cx.update(|window, cx| {
+            let keys = shell.read(cx).page_keys.read(cx).focus.clone();
+            keys.focus(window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("cmd-w");
+        assert!(commands.try_recv().is_err(), "the own tab stays open");
+        cx.update(|window, cx| {
+            let shell = shell.read(cx);
+            assert_eq!(shell.on_screen(), Some((Kind::Window, tab.clone())));
+            assert_eq!(shell.error, None);
+            // Not left in a field that went with the agent's tab.
+            assert!(shell.focus.is_focused(window));
+        });
+
+        cx.simulate_keystrokes("cmd-w");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Tab(TabCommand::Close(closed)))) if closed == tab
+        ));
+    }
+
+    /// #914: the × is on the row, where a click selects the tab.
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn the_cross_on_a_row_only_closes_its_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        shell.update(cx, |shell, cx| {
+            shell.connected = true;
+            for tab in ["t1", "t2"] {
+                shell.frame.opened(Tab(tab.into()));
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let selected = shell.read_with(cx, |shell, _| shell.own_page().unwrap().tab.clone());
+        assert_eq!(selected.0, "t1");
+        for (cross, closes) in [("close-t1", "t1"), ("close-t2", "t2")] {
+            let at = cx.debug_bounds(cross).expect(cross).center();
+            // The × of a tab that is not selected shows under the pointer.
+            cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+            cx.simulate_click(at, gpui::Modifiers::none());
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::Browser(Action::Tab(TabCommand::Close(tab)))) if tab.0 == closes
+            ));
+            assert!(
+                commands.try_recv().is_err(),
+                "{cross} sends more than Close"
+            );
+        }
+        let beside =
+            cx.debug_bounds("close-t2").unwrap().origin - gpui::point(gpui::px(4.), gpui::px(0.));
+        cx.simulate_click(beside, gpui::Modifiers::none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Browser(Action::Tab(TabCommand::Select(tab)))) if tab.0 == "t2"
+        ));
     }
 }

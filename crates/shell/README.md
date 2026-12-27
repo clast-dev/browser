@@ -166,7 +166,8 @@ CLAST_BROWSER_STATE_DIR=/tmp/clast-shell.XXXXXX \
 
 The tabs are listed in the sidebar; the header holds the active tab's
 controls. Use **⌘T** or **+** for a new tab, **⌘L** to focus the address, and **⌘W** or the
-tab's close button to close a tab. The close button shows on the active row and
+tab's close button to close a tab. On an agent's tab, **⌘W** stops watching and
+closes no tab. The close button shows on the active row and
 on hover. Choose **View → Toggle Sidebar**, press **⌃⌘S** or click the sidebar
 button to collapse the sidebar to a rail of tab initials. The shell saves that
 choice as `shell-sidebar` in the state directory and restores it on the next
