@@ -84,6 +84,8 @@ pub(super) struct DelegateState {
     used: Cell<bool>,
     /// The main-frame load WebKit is about to interrupt is a download.
     downloads: Cell<bool>,
+    /// The site of that download, when no page asked for it but an address.
+    addressed: Cell<Option<String>>,
 }
 
 define_class!(
@@ -173,23 +175,38 @@ define_class!(
             if unsafe { response.isForMainFrame() } {
                 let downloads = policy == WKNavigationResponsePolicy::Download;
                 state.downloads.set(downloads);
+                let addressed = downloads && state.pending.borrow().is_some();
+                state.addressed.set(addressed.then(|| crate::files::origin_of_response(response)));
             }
             decide.call((policy,));
         }
 
         #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
-        fn action_downloads(&self, _: &WKWebView, _: &WKNavigationAction, download: &WKDownload) {
-            self.follow(download);
+        fn action_downloads(
+            &self,
+            _: &WKWebView,
+            action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            // SAFETY: WebKit hands over a live action on the main thread.
+            let origin = unsafe {
+                let frame = action.sourceFrame();
+                frame.and_then(|frame| crate::files::inner_origin(&frame))
+            };
+            self.follow(origin, download);
         }
 
         #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
         fn response_downloads(
             &self,
             _: &WKWebView,
-            _: &WKNavigationResponse,
+            response: &WKNavigationResponse,
             download: &WKDownload,
         ) {
-            self.follow(download);
+            // SAFETY: as above.
+            let addressed = unsafe { response.isForMainFrame() }.then(|| self.ivars().addressed.take());
+            let inner = || crate::files::origin_of_download(download);
+            self.follow(addressed.flatten().or_else(inner), download);
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
@@ -262,6 +279,7 @@ impl NavigationDelegate {
             tab,
             used: Cell::default(),
             downloads: Cell::default(),
+            addressed: Cell::default(),
         });
         // SAFETY: the superclass initializer is called once on an allocated NSObject.
         unsafe { msg_send![super(this), init] }
@@ -269,10 +287,17 @@ impl NavigationDelegate {
 
     /// Follows a download the page began. A tab another page opened that has
     /// shown and done nothing is there for it alone.
-    fn follow(&self, download: &WKDownload) {
+    fn follow(&self, origin: Option<String>, download: &WKDownload) {
         let state = self.ivars();
         let only = state.revision.get() == 0 && !state.used.get();
-        crate::files::began(self.mtm(), state.context, &state.tab, only, download);
+        crate::files::began(
+            self.mtm(),
+            state.context,
+            &state.tab,
+            only,
+            origin,
+            download,
+        );
     }
 
     pub(super) fn end_picker(&self) {

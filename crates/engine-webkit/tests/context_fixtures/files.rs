@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clast_browser_engine::{
     AppAnswer, AppDecision, AppRequests, AppState, AppWant, Context, DOWNLOAD_STARTED, Engine,
-    EngineError, FileActivity, FileOutcome, SecretValue, TabEventKind, TabId, TabInfo,
+    EngineError, FileActivity, FileOutcome, SecretValue, TabEventKind, TabId, TabInfo, UploadFile,
 };
 use clast_browser_engine_webkit::{Mouse, WebKitContext, WebKitEngine};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -317,6 +317,19 @@ async fn a_download_is_saved_after_a_yes_and_a_no_leaves_nothing(engine: &WebKit
         .await;
     drop(answer);
     site.gone().await;
+    // A typed address of another site is that site's download.
+    let other = self::site().await;
+    let went = site
+        .context
+        .navigate(&tab, &format!("{other}/report"))
+        .await;
+    assert!(went.is_err(), "{went:?}");
+    let Heard::Asked { origin, answer, .. } = site.heard().await else {
+        panic!("an address asks");
+    };
+    assert_eq!(origin, other);
+    drop(answer);
+    site.gone().await;
     let opened = site.context.open_tab(Some(&report)).await;
     assert!(opened.is_err(), "{opened:?}");
     site.quiet().await;
@@ -398,6 +411,24 @@ async fn chosen_files_reach_the_page_and_a_no_cancels(engine: &WebKitEngine) {
     answer.send(AppAnswer::Files { paths }).unwrap();
     site.gone().await;
     site.shows(&tab, "many a.txt=A.TXT,b.txt=B.TXT").await;
+
+    // An agent's files stay, though the panel its click opened then closes.
+    site.click(&tab, "One").await;
+    let answer = site.asked(&tab, files(false)).await;
+    let page = site.context.snapshot(&tab).await.unwrap().text;
+    let input = page.lines().find(|line| line.contains("\"One\"")).unwrap();
+    let brought = UploadFile {
+        name: "c.txt".into(),
+        mime: "text/plain".into(),
+        bytes: b"C".to_vec().into(),
+    };
+    let input = ref_of(input);
+    site.context.upload(&tab, input, &[brought]).await.unwrap();
+    site.shows(&tab, "one c.txt=C").await;
+    drop(answer);
+    site.gone().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    site.shows(&tab, "one c.txt=C").await;
 
     site.click(&tab, "Folder").await;
     site.reported(FileActivity::FilePicker, FileOutcome::Refused)

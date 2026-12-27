@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use block2::{DynBlock, RcBlock};
 use clast_browser_engine::{
-    AppAnswer, AppDecision, AppRequests, AppWant, FileActivity, FileOutcome, TabId,
+    AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, TabId,
 };
 use clast_browser_os::downloads::{self, Saves, Staging};
 use objc2::rc::Retained;
@@ -29,6 +29,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 
 use crate::lifecycle::{self, dispatch};
+use crate::sign_in::origin_text;
 
 type Place = RcBlock<dyn Fn(*mut NSURL)>;
 type Chosen = RcBlock<dyn Fn(*mut NSArray<NSURL>)>;
@@ -58,6 +59,11 @@ impl Apps {
             saves: Arc::default(),
             open: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// Whether somebody still listens.
+    pub(super) fn answer(&self) -> bool {
+        *self.requests.attached().borrow() == AppState::Attached
     }
 
     pub(super) fn person_acts(&self, tab: &TabId) {
@@ -234,11 +240,13 @@ fn is_attachment(disposition: &str) -> bool {
 
 /// Follows a download that tab `tab` of `context` began. A tab that a page
 /// opened for it alone, `only`, closes, and the page that opened it asks.
+/// Without an `origin` it is the page's.
 pub(super) fn began(
     mtm: MainThreadMarker,
     context: u64,
     tab: &TabId,
     only: bool,
+    origin: Option<String>,
     download: &WKDownload,
 ) {
     let opener = only
@@ -246,7 +254,7 @@ pub(super) fn began(
         .flatten();
     let tab = opener.as_ref().unwrap_or(tab);
     let key = next();
-    let delegate = DownloadDelegate::new(mtm, key);
+    let delegate = DownloadDelegate::new(mtm, key, origin);
     // SAFETY: the download holds its delegate weakly, and the request
     // below keeps both until the download ends.
     unsafe { download.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
@@ -268,7 +276,7 @@ define_class!(
     // the main thread.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = u64]
+    #[ivars = (u64, Option<String>)]
     struct DownloadDelegate;
 
     unsafe impl NSObjectProtocol for DownloadDelegate {}
@@ -277,12 +285,12 @@ define_class!(
         #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
         fn decide_place(
             &self,
-            download: &WKDownload,
+            _: &WKDownload,
             response: &NSURLResponse,
             filename: &NSString,
             place: &DynBlock<dyn Fn(*mut NSURL)>,
         ) {
-            self.ask(download, response, filename, place.copy());
+            self.ask(response, filename, place.copy());
         }
 
         #[unsafe(method(downloadDidFinish:))]
@@ -298,28 +306,23 @@ define_class!(
 );
 
 impl DownloadDelegate {
-    fn new(mtm: MainThreadMarker, key: u64) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(key);
+    fn new(mtm: MainThreadMarker, key: u64, origin: Option<String>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars((key, origin));
         // SAFETY: the allocated NSObject is initialized exactly once.
         unsafe { msg_send![super(this), init] }
     }
 
     fn end(&self, how: Progress) {
-        let key = self.ivars();
+        let (key, _) = self.ivars();
         let ended = REQUESTS.with_borrow_mut(|requests| requests.remove(key));
         if let Some(Waiting::Download { progress, .. }) = ended.as_ref().map(|r| &r.waiting) {
             progress.send_replace(how);
         }
     }
 
-    fn ask(
-        &self,
-        download: &WKDownload,
-        response: &NSURLResponse,
-        filename: &NSString,
-        place: Place,
-    ) {
-        let key = *self.ivars();
+    fn ask(&self, response: &NSURLResponse, filename: &NSString, place: Place) {
+        let (key, origin) = self.ivars();
+        let key = *key;
         let source = REQUESTS.with_borrow(|requests| {
             let request = requests.get(&key)?;
             let Waiting::Download { progress, .. } = &request.waiting else {
@@ -335,7 +338,7 @@ impl DownloadDelegate {
                 url: url.map(|url| url.to_string()).unwrap_or_default(),
                 filename: filename.to_string(),
             };
-            let decision = asker.ask(origin_of_download(download), want)?;
+            let decision = asker.ask(origin.clone(), want)?;
             Some((asker, staging, decision, progress))
         });
         let Some((asker, staging, decision, progress)) = asked else {
@@ -555,15 +558,29 @@ fn look_at_frame(key: u64, first: bool) {
 
 /// The origin of the inner frame that began `download`, where WebKit names
 /// it. The page itself is known by its address.
-fn origin_of_download(download: &WKDownload) -> Option<String> {
+pub(super) fn origin_of_download(download: &WKDownload) -> Option<String> {
     if !download.respondsToSelector(sel!(originatingFrame)) {
         return None;
     }
     // SAFETY: checked above, on the main thread.
-    unsafe {
-        let frame = download.originatingFrame();
-        (!frame.isMainFrame()).then(|| frame_origin(&frame))
-    }
+    unsafe { inner_origin(&download.originatingFrame()) }
+}
+
+/// The origin of `frame`, unless it is the page itself.
+///
+/// # Safety
+/// On the main thread, with a live frame.
+pub(super) unsafe fn inner_origin(frame: &WKFrameInfo) -> Option<String> {
+    // SAFETY: the caller's promise.
+    unsafe { (!frame.isMainFrame()).then(|| frame_origin(frame)) }
+}
+
+/// The origin of the address that `response` is for.
+pub(super) fn origin_of_response(response: &WKNavigationResponse) -> String {
+    // SAFETY: WebKit hands over a live response on the main thread.
+    let url = unsafe { response.response() }.URL();
+    let url = url.and_then(|url| url.absoluteString());
+    origin_of(&url.map(|url| url.to_string()).unwrap_or_default())
 }
 
 /// `null` for a frame without a site of its own.
@@ -580,10 +597,7 @@ unsafe fn frame_origin(frame: &WKFrameInfo) -> String {
     if host.is_empty() {
         return "null".into();
     }
-    match port {
-        0 => format!("{scheme}://{host}"),
-        port => format!("{scheme}://{host}:{port}"),
-    }
+    origin_text(&scheme, &host, port)
 }
 
 fn origin_of(url: &str) -> String {

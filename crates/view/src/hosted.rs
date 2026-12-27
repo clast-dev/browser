@@ -1157,16 +1157,7 @@ impl HostedViews {
         }
         let files = self.files.get();
         let files = files.filter(|_| crate::actions::acts(&call.call));
-        let _acting = files.map(|(desk, number)| {
-            // An agent that brings its files answers what its click asked.
-            if matches!(
-                call.call,
-                HostOp::UploadChunk { .. } | HostOp::Upload { .. }
-            ) {
-                desk.uploaded(*number, page);
-            }
-            desk.acting(*number, page)
-        });
+        let _acting = files.map(|(desk, number)| desk.acting(*number, page));
         // Agents also act in tabs the app does not show. Those leave the
         // cursor, which the window has one of, to the tab on screen.
         let cursor = matches!(
@@ -1288,6 +1279,10 @@ impl HostedViews {
                     })
                     .collect();
                 ctx.upload_commit(page, r#ref, *upload, files).await?;
+                // The files answer what the agent's own click asked.
+                if let Some((desk, number)) = self.files.get() {
+                    desk.uploaded(*number, page);
+                }
                 HostResult::Done
             }
             HostOp::UploadDiscard { upload } => {

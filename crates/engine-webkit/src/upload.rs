@@ -67,6 +67,11 @@ const COMMIT: &str = "(ref, upload, files) => {
         transfer.items.add(file);
     });
     node.files = transfer.files;
+    // The app closes the panel a click on the input opened. The files are the
+    // page's answer: a cancel after them could make it drop them.
+    const quiet = (e) => { if (e.target === node) e.stopImmediatePropagation(); };
+    addEventListener('cancel', quiet, true);
+    setTimeout(() => removeEventListener('cancel', quiet, true), 2000);
     node.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     node.dispatchEvent(new Event('change', { bubbles: true }));
     return JSON.stringify({ status: 'ok' });

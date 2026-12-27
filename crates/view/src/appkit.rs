@@ -585,7 +585,11 @@ async fn name_files(
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
             };
-            let Ok(Some(tab)) = tokio::time::timeout(EARLY_FILE_WAIT, named).await else {
+            let named = tokio::select! {
+                named = tokio::time::timeout(EARLY_FILE_WAIT, named) => named,
+                () = events.closed() => return answers.0.detach(),
+            };
+            let Ok(Some(tab)) = named else {
                 answers.answer(request.id, AppAnswer::Refuse);
                 continue;
             };

@@ -875,7 +875,8 @@ pub(super) fn set_apps(id: u64, apps: Apps) {
 }
 
 pub(super) fn has_apps(id: u64, mtm: MainThreadMarker) -> bool {
-    context(id, mtm).is_ok_and(|context| context.apps.borrow().is_some())
+    let context = context(id, mtm);
+    context.is_ok_and(|context| context.apps.borrow().as_ref().is_some_and(Apps::answer))
 }
 
 /// What tab `tab` of context `id` asks its app with. `None` without an app,

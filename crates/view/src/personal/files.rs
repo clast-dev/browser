@@ -235,6 +235,9 @@ struct Sink {
 
 impl AppRequests for Sink {
     fn attached(&self) -> watch::Receiver<AppState> {
+        if self.desk.state().detached {
+            return watch::channel(AppState::Detached).1;
+        }
         self.attached.subscribe()
     }
 
