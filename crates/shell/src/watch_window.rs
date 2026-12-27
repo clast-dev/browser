@@ -36,6 +36,7 @@ mod address;
 mod background;
 mod history;
 mod home;
+mod notes;
 mod popup;
 mod settings;
 mod strip;
@@ -44,6 +45,7 @@ mod usage;
 use address::{AddressBar, Shortcut};
 use background::Background;
 use home::HomeWindow;
+use notes::Notes;
 use strip::StripTab;
 
 use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
@@ -242,23 +244,18 @@ fn shown<V: Render>(root: AnyView, cx: &App) -> Option<Entity<V>> {
     root.read(cx).view().clone().downcast().ok()
 }
 
-/// How far the frame reaches in from each side of the window. The component
-/// root draws one where the desktop leaves it to the app, as GNOME does.
-fn frame(window: &Window) -> Edges<Pixels> {
-    // The root's border comes on top of the padding for its shadow.
-    window_paddings(window).map(|side| {
-        if *side > px(0.) {
-            *side + px(1.)
-        } else {
-            *side
-        }
-    })
+/// The room inside the frame.
+fn content_size(window: &Window) -> Size<Pixels> {
+    let (frame, window) = (ui::frame(window), window.viewport_size());
+    size(
+        window.width - frame.left - frame.right,
+        window.height - frame.top - frame.bottom,
+    )
 }
 
 /// The width inside the frame.
 fn content_width(window: &Window) -> Pixels {
-    let frame = frame(window);
-    window.viewport_size().width - frame.left - frame.right
+    content_size(window).width
 }
 
 /// Whether a left press at `at` resizes the window: the root's band for that
@@ -294,6 +291,7 @@ enum Notice {
     Address,
     Strip,
     Recording,
+    Notes,
     RightClick,
     Ended,
     /// It goes by itself once the person has control.
@@ -626,8 +624,10 @@ struct WatchWindow {
     recording_error: Option<String>,
     /// Where the person clicked to pick the element, until they have control.
     pick_at: Option<[f64; 2]>,
-    /// The session's browser can record an element.
-    records: bool,
+    /// The session's browser is Chromium: it can record an element, and its
+    /// tabs take notes.
+    chromium: bool,
+    notes: Notes,
     _recording_events: [Subscription; 2],
     send: mpsc::UnboundedSender<Command>,
     /// The watch and drive tasks of `tab`.
@@ -656,6 +656,7 @@ impl WatchWindow {
             listed,
         ));
         let connection = link.open(&tab);
+        let notes = Notes::new(false, window, cx);
         let recording = cx.new(|_| RecordingView::default());
         let recording_events = [
             cx.subscribe(&recording, |view, _, failed: &RecordingFailed, cx| {
@@ -705,7 +706,8 @@ impl WatchWindow {
             recording,
             recording_error: None,
             pick_at: None,
-            records: false,
+            chromium: false,
+            notes,
             _recording_events: recording_events,
             send: connection.send.clone(),
             tasks: Vec::new(),
@@ -718,14 +720,15 @@ impl WatchWindow {
         view
     }
 
-    /// Whether its browser can record. And a notification and the command line
+    /// Which browser it is. And a notification and the command line
     /// know only the session's id, while the list marks the session by when it
     /// was made, too.
     fn learn_session(&self, cx: &mut Context<Self>) {
         let (endpoint, session) = (self.link.endpoint.clone(), self.link.session.clone());
         let tasks = self.link.tasks.clone();
         cx.spawn(async move |this, cx| {
-            // Without an answer the window offers no recording: ask again.
+            // Without an answer the window offers no recording and no notes:
+            // ask again.
             while this.upgrade().is_some() {
                 let endpoint = endpoint.clone();
                 let listed = tasks.spawn(async move {
@@ -738,7 +741,7 @@ impl WatchWindow {
                 if let Some(session) = sessions.into_iter().find(|s| s.id == session) {
                     this.update(cx, |view, cx| {
                         view.link.created_ms = Some(session.created_ms);
-                        view.records = session.engine.as_deref() == Some("chromium");
+                        view.chromium = session.engine.as_deref() == Some("chromium");
                         cx.notify();
                     })
                     .ok();
@@ -868,6 +871,7 @@ impl WatchWindow {
     fn end(&mut self, message: String, cx: &mut Context<Self>) {
         self.send.send(Command::Stop).ok();
         self.recording.update(cx, RecordingView::stop);
+        self.stop_notes(cx);
         self.composer.cancel();
         self.press = None;
         self.prompt = None;
@@ -905,6 +909,7 @@ impl WatchWindow {
             (Notice::Address, self.address_bar.error()),
             (Notice::Strip, self.strip_notice),
             (Notice::Recording, self.recording_error.as_deref()),
+            (Notice::Notes, self.notes.error.as_deref()),
             (
                 Notice::Waiting,
                 matches!(self.pending, Some(Pending::TakeControl))
@@ -925,6 +930,7 @@ impl WatchWindow {
             Notice::Address => self.address_bar.clear_error(),
             Notice::Strip => self.clear_strip_notice(),
             Notice::Recording => self.recording_error = None,
+            Notice::Notes => self.notes.error = None,
             Notice::RightClick => self.right_click_closed = true,
             Notice::Ended => self.ended_closed = true,
             Notice::Waiting => {}
@@ -939,7 +945,9 @@ impl WatchWindow {
         } else {
             (Command::TakeControl, Pending::TakeControl)
         };
-        if self.ended.is_none() && self.pending.is_none() && self.send.send(command).is_ok() {
+        // The notes have the tab while the person picks or writes.
+        let free = self.pending.is_none() && !self.annotating();
+        if self.ended.is_none() && free && self.send.send(command).is_ok() {
             self.pending = Some(pending);
             self.popup = None;
             self.address_bar.reset();
@@ -968,8 +976,10 @@ impl WatchWindow {
         self.tabs.as_deref()?.iter().find(|tab| tab.id == id)
     }
 
-    /// Stops the tasks of the watched tab and drops its frame.
+    /// Stops the tasks of the watched tab and drops its frame and notes.
     fn detach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_viewer(window, cx);
+        self.notes = Notes::new(self.notes.shown, window, cx);
         self.send.send(Command::Stop).ok();
         self.recording.update(cx, RecordingView::stop);
         for task in self.tasks.drain(..) {
@@ -983,7 +993,8 @@ impl WatchWindow {
 
     /// Watches `target`, a session's tab, or goes back to the list of
     /// sessions. Like a switch to another tab, it never hands control back
-    /// by itself. Nor does it drop a clip the person has yet to save.
+    /// by itself. Nor does it drop a clip the person has yet to save, or what
+    /// they write in a note.
     fn leave_for(
         &mut self,
         target: Option<(String, Tab)>,
@@ -997,10 +1008,12 @@ impl WatchWindow {
             return;
         }
         self.hand_back_offer = None;
+        let unsent = self.unsent_note(cx);
         self.strip_notice = match (self.ended.is_some(), &self.pending, self.control.driving) {
             (false, Some(_), _) => Some("Wait for the current action, then choose Sessions again."),
             (false, None, true) => Some("Hand back control before you leave this tab."),
             _ if self.recording.read(cx).is_unsaved() => Some(UNSAVED_CLIP),
+            _ if unsent.is_some() => unsent,
             _ => {
                 self.detach(window, cx);
                 self.recording
@@ -1062,6 +1075,11 @@ impl WatchWindow {
             }
             strip::Switch::To => {}
         }
+        if let Some(unsent) = self.unsent_note(cx) {
+            self.strip_notice = Some(unsent);
+            cx.notify();
+            return;
+        }
         self.detach(window, cx);
         self.tab = Tab(tab.id.clone());
         self.ended = None;
@@ -1085,13 +1103,16 @@ impl WatchWindow {
         self.reveal_watched = true;
         let connection = self.link.open(&self.tab);
         self.attach(connection, window, cx);
+        if self.notes.shown {
+            self.start_notes(window, cx);
+        }
         self.focus.focus(window, cx);
         cx.notify();
     }
 
     /// Records the element the person picks next in the page.
     fn record(&mut self, cx: &mut Context<Self>) {
-        if !self.can_record(cx) {
+        if !self.can_pick(cx) || self.annotating() {
             return;
         }
         let (recorder, feed) = recording::channel();
@@ -1106,7 +1127,7 @@ impl WatchWindow {
     }
 
     /// A pick starts while the agent has control, as the service wants it.
-    fn can_record(&self, cx: &App) -> bool {
+    fn can_pick(&self, cx: &App) -> bool {
         self.frame.is_some()
             && !self.control.driving
             && self.control.dialog.is_none()
@@ -1714,6 +1735,168 @@ fn line_field(
         )
 }
 
+impl WatchWindow {
+    /// The page area: the frame, where the person's pointer goes, and what is
+    /// drawn over it.
+    fn page(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let ended = self.ended.is_some();
+        let view = cx.entity();
+        div()
+            .id("page")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .cursor(if self.annotating() || self.picks_by_click(cx) {
+                CursorStyle::Crosshair
+            } else {
+                cursor_style(self.control.cursor)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                    let size = window.viewport_size();
+                    if on_resize_band(window_paddings(window), size, event.position) {
+                        return;
+                    }
+                    let Some([x, y]) = view.at(event.position, false) else {
+                        return;
+                    };
+                    if view.annotating() {
+                        // The words keep the keys until the new pick.
+                        window.prevent_default();
+                        if event.click_count == 1 {
+                            view.point(DriveInput::Click { x, y, count: 1 });
+                        }
+                    } else if view.picks_by_click(cx) {
+                        view.pick([x, y], window, cx);
+                    } else if view.can_reach_page() {
+                        view.stop_editing_address(cx);
+                        let count = event.click_count.clamp(1, 2) as u8;
+                        view.press = Some(LeftPress {
+                            count,
+                            other_button_released: false,
+                        });
+                        view.focus.focus(window, cx);
+                        view.input(DriveInput::Down { x, y, count });
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                    if view.can_reach_page()
+                        && view.press.is_none()
+                        && let Some([x, y]) = view.at(event.position, false)
+                    {
+                        view.stop_editing_address(cx);
+                        view.focus.focus(window, cx);
+                        view.right_click_closed = false;
+                        view.input(DriveInput::RightClick { x, y });
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
+                if view.press.is_none()
+                    && let Some([x, y]) = view.at(event.position, false)
+                {
+                    view.point(DriveInput::Move {
+                        x,
+                        y,
+                        pressed: false,
+                    });
+                }
+            }))
+            .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _, _| {
+                if let Some([x, y]) = view.at(event.position, false) {
+                    let css = view.frame.as_ref().map_or([0.; 2], |frame| frame.css);
+                    let [delta_x, delta_y] = wheel_delta(event.delta, css);
+                    if delta_x != 0.0 || delta_y != 0.0 {
+                        view.point(DriveInput::Wheel {
+                            x,
+                            y,
+                            delta_x,
+                            delta_y,
+                        });
+                    }
+                }
+            }))
+            .children(self.frame.as_ref().map(|frame| {
+                page_picture(frame.image.clone()).when(ended, |image| image.opacity(0.4))
+            }))
+            // An element hears moves only while hovered; a drag goes on
+            // outside the page.
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, cx| {
+                        let state = view.read(cx);
+                        let before = state.page_bounds.replace(bounds);
+                        // A dialog is laid out for the page area.
+                        if before.size != bounds.size && state.control.dialog.is_some() {
+                            let view = view.clone();
+                            window.on_next_frame(move |_, cx| {
+                                view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                        if state.can_reach_page()
+                            && state.popup.is_none()
+                            && state.address_bar.edit().is_none()
+                        {
+                            window.handle_input(
+                                &state.focus,
+                                ElementInputHandler::new(bounds, view.clone()),
+                                cx,
+                            );
+                        }
+                        let mouse_up = view.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture && mouse_up.read(cx).press.is_some()
+                            {
+                                mouse_up.update(cx, |state, _| state.mouse_up(event));
+                            }
+                        });
+                        let exit = view.clone();
+                        window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                exit.update(cx, |state, _| {
+                                    if let Some(press) = &mut state.press {
+                                        // On reentry a buttonless move can signal a missed left release.
+                                        press.other_button_released = false;
+                                    }
+                                });
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            let state = view.read(cx);
+                            let Some(press) = &state.press else {
+                                return;
+                            };
+                            if press.lost(event.pressed_button) {
+                                view.update(cx, |state, _| state.release(event.position));
+                            } else if let Some([x, y]) = state.at(event.position, true) {
+                                state.input(DriveInput::Move {
+                                    x,
+                                    y,
+                                    pressed: true,
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .children(self.popup_panel(cx))
+            .children(self.dialog_panel(window, cx))
+    }
+}
+
 impl EntityInputHandler for WatchWindow {
     fn text_for_range(
         &mut self,
@@ -1855,8 +2038,9 @@ impl Render for WatchWindow {
             Some(Pending::HandBack) => "Handing back…",
             Some(Pending::TakeControl) => "Taking control…",
             None if self.control.opening => "Opening the page…",
-            None => holder(driving),
+            None => self.annotating_status().unwrap_or(holder(driving)),
         };
+        let held = driving || self.annotating();
         let notice = self
             .notice()
             .map(|(notice, text)| (notice, text.to_owned()));
@@ -1864,14 +2048,13 @@ impl Render for WatchWindow {
             .hand_back_offer
             .as_ref()
             .filter(|_| driving && !ended && self.pending.is_none());
-        let view = cx.entity();
-        let enabled = live && self.pending.is_none();
+        let enabled = live && self.pending.is_none() && !self.annotating();
         let width = content_width(window);
         let compact = width < theme::ui(COMPACT_BELOW);
         let (gap, inset) = if compact { (4., 8.) } else { (12., 12.) };
         // The words of an ended watch have the room of the buttons it lacks.
         let status_icon = (width < theme::ui(ICON_BELOW) && live).then(|| {
-            let (icon, text) = status_mark(driving, status);
+            let (icon, text) = status_mark(held, status);
             let mark = div()
                 // By its text: an open tooltip goes when that changes.
                 .id(SharedString::from(format!("status-{text}")))
@@ -1930,7 +2113,7 @@ impl Render for WatchWindow {
                     })
                     .child(label)
             }))
-            .children((self.records && !ended).then(|| {
+            .children((self.chromium && !ended).then(|| {
                 Button::new("pick-clip")
                     .ghost()
                     .small()
@@ -1943,9 +2126,11 @@ impl Render for WatchWindow {
                     } else {
                         "Pick an element to record\nprivately for up to 60 seconds"
                     })
-                    .disabled(!self.can_record(cx))
+                    .disabled(!self.can_pick(cx) || self.annotating())
                     .on_click(cx.listener(|view, _, _, cx| view.record(cx)))
             }))
+            .children((self.chromium && !ended).then(|| self.annotate_button(cx)))
+            .children((self.chromium).then(|| self.notes_button(cx)))
             .child(status_icon.unwrap_or_else(|| {
                 div()
                     .min_w_0()
@@ -1971,8 +2156,11 @@ impl Render for WatchWindow {
             .bg(rgb(0x263346))
             .text_color(rgb(0xf1f5f9))
             .child(toolbar_row)
-            .child(self.strip_row(cx))
-            .child(self.address_row(window, cx))
+            .when(!self.notes_need_room(window), |toolbar| {
+                toolbar
+                    .child(self.strip_row(cx))
+                    .child(self.address_row(window, cx))
+            })
             .children(notice.map(|(notice, message)| {
                 div()
                     .flex()
@@ -2038,12 +2226,15 @@ impl Render for WatchWindow {
                         .child(format!("Hand back and watch {}", tab.label)),
                 )
             }));
+        let own_keys = self.notes.has_keys(window, cx);
+        let page = self.page(window, cx);
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(0x10151d))
-            .key_context(RAW_KEYS)
+            .when(!own_keys, |view| view.key_context(RAW_KEYS))
             .track_focus(&self.focus)
             .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, _| {
                 view.dialog_input.key_up(&event.keystroke.key);
@@ -2059,6 +2250,14 @@ impl Render for WatchWindow {
                     {
                         view.switch_to(&tab, window, cx);
                     }
+                    return;
+                }
+                if view.notes.has_keys(window, cx) {
+                    return;
+                }
+                if view.annotating() && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    view.cancel_pick(window, cx);
                     return;
                 }
                 if view.control.dialog.is_some() {
@@ -2139,161 +2338,9 @@ impl Render for WatchWindow {
                     .overflow_y_scroll()
                     .child(self.recording.clone())
             }))
-            .child(
-                div()
-                    .id("page")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .cursor(if self.picks_by_click(cx) {
-                        CursorStyle::Crosshair
-                    } else {
-                        cursor_style(self.control.cursor)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                            let size = window.viewport_size();
-                            if on_resize_band(window_paddings(window), size, event.position) {
-                                return;
-                            }
-                            let Some([x, y]) = view.at(event.position, false) else {
-                                return;
-                            };
-                            if view.picks_by_click(cx) {
-                                view.pick([x, y], window, cx);
-                            } else if view.can_reach_page() {
-                                view.stop_editing_address(cx);
-                                let count = event.click_count.clamp(1, 2) as u8;
-                                view.press = Some(LeftPress {
-                                    count,
-                                    other_button_released: false,
-                                });
-                                view.focus.focus(window, cx);
-                                view.input(DriveInput::Down { x, y, count });
-                            }
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                            if view.can_reach_page()
-                                && view.press.is_none()
-                                && let Some([x, y]) = view.at(event.position, false)
-                            {
-                                view.stop_editing_address(cx);
-                                view.focus.focus(window, cx);
-                                view.right_click_closed = false;
-                                view.input(DriveInput::RightClick { x, y });
-                            }
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
-                        if view.press.is_none()
-                            && let Some([x, y]) = view.at(event.position, false)
-                        {
-                            view.input(DriveInput::Move {
-                                x,
-                                y,
-                                pressed: false,
-                            });
-                        }
-                    }))
-                    .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _, _| {
-                        if let Some([x, y]) = view.at(event.position, false) {
-                            let css = view.frame.as_ref().map_or([0.; 2], |frame| frame.css);
-                            let [delta_x, delta_y] = wheel_delta(event.delta, css);
-                            if delta_x != 0.0 || delta_y != 0.0 {
-                                view.input(DriveInput::Wheel {
-                                    x,
-                                    y,
-                                    delta_x,
-                                    delta_y,
-                                });
-                            }
-                        }
-                    }))
-                    .children(self.frame.as_ref().map(|frame| {
-                        page_picture(frame.image.clone()).when(ended, |image| image.opacity(0.4))
-                    }))
-                    // An element hears moves only while hovered; a drag goes on
-                    // outside the page.
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, (), window, cx| {
-                                let state = view.read(cx);
-                                let before = state.page_bounds.replace(bounds);
-                                // A dialog is laid out for the page area.
-                                if before.size != bounds.size && state.control.dialog.is_some() {
-                                    let view = view.clone();
-                                    window.on_next_frame(move |_, cx| {
-                                        view.update(cx, |_, cx| cx.notify());
-                                    });
-                                }
-                                if state.can_reach_page()
-                                    && state.popup.is_none()
-                                    && state.address_bar.edit().is_none()
-                                {
-                                    window.handle_input(
-                                        &state.focus,
-                                        ElementInputHandler::new(bounds, view.clone()),
-                                        cx,
-                                    );
-                                }
-                                let mouse_up = view.clone();
-                                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                                    if phase == DispatchPhase::Capture
-                                        && mouse_up.read(cx).press.is_some()
-                                    {
-                                        mouse_up.update(cx, |state, _| state.mouse_up(event));
-                                    }
-                                });
-                                let exit = view.clone();
-                                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
-                                    if phase == DispatchPhase::Capture {
-                                        exit.update(cx, |state, _| {
-                                            if let Some(press) = &mut state.press {
-                                                // On reentry a buttonless move can signal a missed left release.
-                                                press.other_button_released = false;
-                                            }
-                                        });
-                                    }
-                                });
-                                window.on_mouse_event(
-                                    move |event: &MouseMoveEvent, phase, _, cx| {
-                                        if phase != DispatchPhase::Capture {
-                                            return;
-                                        }
-                                        let state = view.read(cx);
-                                        let Some(press) = &state.press else {
-                                            return;
-                                        };
-                                        if press.lost(event.pressed_button) {
-                                            view.update(cx, |state, _| {
-                                                state.release(event.position)
-                                            });
-                                        } else if let Some([x, y]) = state.at(event.position, true)
-                                        {
-                                            state.input(DriveInput::Move {
-                                                x,
-                                                y,
-                                                pressed: true,
-                                            });
-                                        }
-                                    },
-                                );
-                            },
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    )
-                    .children(self.popup_panel(cx))
-                    .children(self.dialog_panel(window, cx)),
-            )
+            .children(self.lost_notes(cx))
+            .child(self.with_notes(page, window, cx))
+            .children(self.capture_viewer())
     }
 }
 
@@ -2459,7 +2506,9 @@ mod tests {
     use super::*;
 
     /// A watched tab in the smallest window at an interface size of 150%.
-    fn watching(cx: &mut TestAppContext) -> (Entity<WatchWindow>, &mut VisualTestContext) {
+    pub(super) fn watching(
+        cx: &mut TestAppContext,
+    ) -> (Entity<WatchWindow>, &mut VisualTestContext) {
         cx.update(|cx| {
             ui::init(cx);
             theme::set_interface_size(150, cx);
@@ -2492,7 +2541,7 @@ mod tests {
         (watched.unwrap(), window)
     }
 
-    fn empty_page(cx: &mut TestAppContext) -> Arc<RenderImage> {
+    pub(super) fn empty_page(cx: &mut TestAppContext) -> Arc<RenderImage> {
         let page = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"/>"#;
         let image = Image::from_bytes(ImageFormat::Svg, page.to_vec());
         let image = image.to_image_data(cx.update(|cx| cx.svg_renderer()));
@@ -2520,7 +2569,7 @@ mod tests {
         let (view, cx) = watching(cx);
         for driving in [false, true] {
             view.update_in(cx, |view, window, cx| {
-                view.records = true;
+                view.chromium = true;
                 view.update_control(asked(driving), window);
                 cx.notify();
             });

@@ -19,9 +19,10 @@ pub(crate) mod usage;
 pub(crate) mod viewer;
 
 use gpui::{
-    App, Bounds, IntoElement, KeyBinding, NoAction, ScrollHandle, SharedString, Styled as _,
-    canvas, fill, point, px, rgb, size,
+    App, Bounds, Edges, IntoElement, KeyBinding, NoAction, Pixels, ScrollHandle, SharedString,
+    Styled as _, Window, canvas, fill, point, px, rgb, size,
 };
+use gpui_component::window_paddings;
 
 // The default asset source embeds only the component library's own icons.
 gpui_kit_assets::icon_assets!(
@@ -76,6 +77,19 @@ impl gpui::AssetSource for ShellAssets {
 /// binding goes before a view's `on_key_down`.
 pub(crate) const RAW_KEYS: &str = "RawKeys";
 
+/// How far the frame reaches in from each side of the window. The component
+/// root draws one where the desktop leaves it to the app, as GNOME does.
+pub(crate) fn frame(window: &Window) -> Edges<Pixels> {
+    // The root's border comes on top of the padding for its shadow.
+    window_paddings(window).map(|side| {
+        if *side > px(0.) {
+            *side + px(1.)
+        } else {
+            *side
+        }
+    })
+}
+
 /// Shows how far `scroll` is, at the right edge of the `relative` element
 /// around what scrolls. It takes no clicks.
 pub(crate) fn scrollbar(scroll: ScrollHandle) -> impl IntoElement {
@@ -113,8 +127,7 @@ pub(crate) fn init(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use gpui::{
-        Context, FocusHandle, IntoElement, KeyDownEvent, Render, TestAppContext, Window, div,
-        prelude::*,
+        Context, FocusHandle, IntoElement, KeyDownEvent, Render, TestAppContext, div, prelude::*,
     };
     use gpui_component::Root;
 

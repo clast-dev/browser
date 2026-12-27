@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, Image, MouseButton, Pixels, Point,
-    RenderImage, Task, Window, div, img, point, prelude::*, px,
+    App, Context, Edges, EventEmitter, FocusHandle, Focusable, Image, MouseButton, Pixels, Point,
+    RenderImage, Task, Window, div, img, point, prelude::*, px, size,
 };
 use gpui_component::{
     Disableable as _, FocusTrapElement as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -37,7 +37,7 @@ const GRIP_NEAR: f32 = 120.;
 /// the pointer approaches, hovers and presses.
 #[derive(Default)]
 struct Grip {
-    /// The pointer over the stage, in window coordinates.
+    /// The pointer over the stage, from the viewer's top left corner.
     pointer: Option<Point<Pixels>>,
     /// The drawn center height within the stage, once drawn.
     y: Option<f32>,
@@ -161,7 +161,7 @@ impl Captures {
 #[derive(Debug)]
 pub(crate) struct ViewerClosed;
 
-/// The window shows it above everything else, from its top left corner.
+/// The window shows it above everything else, over all its frame leaves.
 pub(crate) struct CaptureViewer {
     title: String,
     images: [Option<Arc<Image>>; 2],
@@ -179,6 +179,7 @@ pub(crate) struct CaptureViewer {
     reduce_motion: bool,
     /// How much of the bar's left end the window's own buttons cover.
     bar_inset: Pixels,
+    frame: fn(&Window) -> Edges<Pixels>,
 }
 
 impl EventEmitter<ViewerClosed> for CaptureViewer {}
@@ -223,6 +224,7 @@ impl CaptureViewer {
             grip: Grip::default(),
             reduce_motion,
             bar_inset,
+            frame: super::frame,
         };
         viewer.display(mode, current, cx);
         viewer
@@ -352,7 +354,13 @@ impl Render for CaptureViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let label = self.label();
         let viewer = self;
+        let frame = (viewer.frame)(window);
+        let origin = point(frame.left, frame.top);
         let viewport = window.viewport_size();
+        let viewport = size(
+            viewport.width - frame.left - frame.right,
+            viewport.height - frame.top - frame.bottom,
+        );
         let side = viewer.mode == Mode::SideBySide;
         let divider = viewer.mode == Mode::Divider;
         let half = point(
@@ -421,7 +429,7 @@ impl Render for CaptureViewer {
             (viewer.grip.y.unwrap_or(y), viewer.grip.scale)
         });
         let anchor = move |position: Point<Pixels>| {
-            let mut relative = position - center;
+            let mut relative = position - origin - center;
             if side {
                 relative.x += if relative.x < px(0.) { pane.x } else { -pane.x };
             }
@@ -457,9 +465,9 @@ impl Render for CaptureViewer {
                     MouseButton::Left,
                     cx.listener(move |viewer, event: &gpui::MouseDownEvent, _, cx| {
                         let t = &mut viewer.transform;
-                        if divider && (event.position.x - split).abs() <= px(GRIP_REACH) {
-                            viewer.divider_offset =
-                                Some(event.position.x - viewport.width * viewer.split);
+                        let x = event.position.x - origin.x;
+                        if divider && (x - split).abs() <= px(GRIP_REACH) {
+                            viewer.divider_offset = Some(x - viewport.width * viewer.split);
                             t.drag = None;
                         } else if event.click_count == 2 {
                             if t.zoom.is_some() {
@@ -480,14 +488,14 @@ impl Render for CaptureViewer {
                 .on_mouse_move(
                     cx.listener(move |viewer, event: &gpui::MouseMoveEvent, _, cx| {
                         if divider {
-                            viewer.grip.pointer = Some(event.position);
+                            viewer.grip.pointer = Some(event.position - origin);
                             cx.notify();
                         }
                         let t = &mut viewer.transform;
                         if event.pressed_button == Some(MouseButton::Left) {
                             if let Some(offset) = viewer.divider_offset {
-                                viewer.split =
-                                    ((event.position.x - offset) / viewport.width).clamp(0., 1.);
+                                let x = event.position.x - origin.x;
+                                viewer.split = ((x - offset) / viewport.width).clamp(0., 1.);
                                 cx.notify();
                             } else if let Some(start) = t.drag {
                                 t.pan = geometry.clamp(event.position - start, zoom);
@@ -654,6 +662,8 @@ impl Render for CaptureViewer {
                 .on_click(cx.listener(move |viewer, _, _, cx| viewer.command(key, cx)))
         };
         let paired = viewer.images.iter().all(Option::is_some);
+        // A small window leaves out what the keys and the wheel do as well.
+        let roomy = viewport.width >= viewer.bar_inset + theme::ui(450.);
         let options = div()
             .h(px(OPTIONS))
             .flex_shrink_0()
@@ -692,7 +702,7 @@ impl Render for CaptureViewer {
                         .child(format!("Divider unavailable · {reason}")),
                 )
             })
-            .when(divider, |row| {
+            .when(divider && roomy, |row| {
                 row.child(
                     div()
                         .text_sm()
@@ -749,8 +759,13 @@ impl Render for CaptureViewer {
                             .text_color(theme::FG_2)
                             .child(viewer.title.clone()),
                     )
-                    .child(button("fit", "Fit", "0"))
-                    .child(button("actual", "Actual size", "1"))
+                    .when(roomy, |bar| {
+                        bar.child(button("fit", "Fit", "0")).child(button(
+                            "actual",
+                            "Actual size",
+                            "1",
+                        ))
+                    })
                     .child(button("zoom-out", "−", "-").accessibility_label("Zoom out"))
                     .child(div().w(px(52.)).text_center().child(percent))
                     .child(button("zoom-in", "+", "+").accessibility_label("Zoom in"))
@@ -919,6 +934,22 @@ mod tests {
             cx.simulate_keystrokes(key);
             cx.read(|cx| assert_eq!(host.read(cx).viewer(cx).split(), Some(split)));
         }
+        // Inside a frame the window draws, the divider stays under the pointer.
+        cx.update(|_, cx| {
+            let viewer = host.read(cx).viewer.as_ref().unwrap().0.clone();
+            viewer.update(cx, |viewer, cx| {
+                viewer.frame = |_| Edges::all(px(20.));
+                viewer.split = 0.5;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let grab = point(px(370.), px(260.));
+        cx.simulate_mouse_down(grab, MouseButton::Left, Default::default());
+        let quarter = point(px(20. + 700. / 4.), px(260.));
+        cx.simulate_mouse_move(quarter, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(quarter, MouseButton::Left, Default::default());
+        cx.read(|cx| assert_eq!(host.read(cx).viewer(cx).split(), Some(0.25)));
         cx.simulate_keystrokes("s d");
         cx.run_until_parked();
         cx.read(|cx| {

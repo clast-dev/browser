@@ -349,7 +349,7 @@ impl Annotation {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl Annotation {
     pub(super) fn moves(&self) -> usize {
         self.targets.len().saturating_sub(1)
@@ -426,6 +426,25 @@ impl NotesFrame {
         }
     }
 
+    /// Adds a pick of the element at `bounds` on `tab`.
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(crate) fn pick_for_test(&mut self, tab: &Tab, bounds: clast_browser_sdk::Bounds) {
+        let annotation = self.annotations.entry(tab.0.clone()).or_default();
+        annotation.picks += 1;
+        let reference = format!("e{}", annotation.picks);
+        annotation.targets.push(TargetBox {
+            reference: reference.clone(),
+            revision: 1,
+            bounds,
+            scrolls: annotation.scrolls,
+        });
+        let state = PickerState::Picked {
+            reference,
+            revision: 1,
+        };
+        self.picker.insert(tab.0.clone(), state);
+    }
+
     pub fn items(&self) -> &[Note] {
         &self.notes
     }
@@ -497,7 +516,7 @@ impl NotesFrame {
     }
 
     /// The page scrolled since the tab's target was picked.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     pub(crate) fn target_moved(&self, tab: &Tab) -> bool {
         self.annotations.get(&tab.0).is_some_and(|annotation| {
             let target = annotation.targets.last();
@@ -548,9 +567,17 @@ impl NotesFrame {
         pick.as_ref().map(|pick| pick.pick)
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     pub(crate) fn target(&self, tab: &Tab) -> Option<&TargetBox> {
         self.annotations.get(&tab.0)?.targets.last()
+    }
+
+    /// The connection that picked is gone, and its picks with it.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn end_picks(&mut self) {
+        self.annotations.clear();
+        self.picker.clear();
+        self.repick = None;
     }
 
     fn arm_move(&mut self, tab: &Tab) {
