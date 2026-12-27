@@ -170,7 +170,7 @@ fn is_picker(request: &Request) -> bool {
     matches!(request.waiting, Waiting::Picker { .. })
 }
 
-/// Another document replaced the tab's.
+/// The tab's document went.
 pub(super) fn document_left(context: u64, mtm: MainThreadMarker, tab: &TabId) {
     if let Some(apps) = lifecycle::apps(context, mtm) {
         apps.requests.cancel(Some(tab));

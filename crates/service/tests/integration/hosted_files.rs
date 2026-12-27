@@ -238,6 +238,7 @@ async fn the_apps_of_a_workspace_answer_for_the_pages_of_its_host() {
     let withdrawn = HostEvent::AppRequestWithdrawn { request: 9 };
     host.sender.event(&other.0, withdrawn).await.unwrap();
     ended(&mut app, request, AppRequestEnd::Cancelled).await;
+    host.refused(9).await;
     host.asks(&other, 3, PICKER).await;
     let (request, by_person, _) = asked(&mut app).await;
     assert!(by_person);
@@ -264,6 +265,7 @@ async fn a_hosts_request_ends_with_its_page_and_with_the_host() {
     let withdrawn = HostEvent::AppRequestWithdrawn { request: 1 };
     host.sender.event(&tab.0, withdrawn).await.unwrap();
     ended(&mut app, first, AppRequestEnd::Cancelled).await;
+    host.refused(1).await;
 
     host.asks(&tab, 2, download()).await;
     let (second, ..) = asked(&mut app).await;
@@ -373,6 +375,67 @@ async fn a_download_that_breaks_off_is_told_once() {
         }
     }
     assert_eq!(words, 40);
+}
+
+/// Whichever comes first: a yes always reaches the host, and its end the app.
+#[tokio::test]
+async fn a_yes_that_crosses_the_end_of_the_page_still_counts() {
+    let mut env = start().await;
+    let mut host = env.files_host().await;
+    let tab = env.agent.open_tab(None).await.unwrap();
+    let mut app = env.attach().await.unwrap();
+    while host.told().await != (HostOp::AppsAttached { attached: true }) {}
+    for number in 0..40 {
+        host.asks(&tab, number, download()).await;
+        let (request, ..) = asked(&mut app).await;
+        let withdrawn = HostEvent::AppRequestWithdrawn { request: number };
+        let (yes, _) = tokio::join!(
+            app.answer(request, env.save()),
+            host.sender.event(&tab.0, withdrawn)
+        );
+        if yes.is_err() {
+            ended(&mut app, request, AppRequestEnd::Cancelled).await;
+            host.refused(number).await;
+            continue;
+        }
+        ended(&mut app, request, AppRequestEnd::Answered).await;
+        let saves = HostOp::AnswerAppRequest {
+            request: number,
+            answer: env.save(),
+        };
+        assert_eq!(host.told().await, saves);
+        let finished = HostEvent::FileActivity {
+            activity: FileActivity::Download,
+            outcome: FileOutcome::Finished,
+            request: Some(number),
+        };
+        host.sender.event(&tab.0, finished).await.unwrap();
+        let saved = true;
+        assert_eq!(
+            next(&mut app).await,
+            Event::AppDownloadEnded { request, saved }
+        );
+    }
+    // A failure that crosses a no is no second word.
+    host.asks(&tab, 50, download()).await;
+    let (request, ..) = asked(&mut app).await;
+    app.answer(request, AppAnswer::Refuse).await.unwrap();
+    host.refused(50).await;
+    let failed = HostEvent::FileActivity {
+        activity: FileActivity::Download,
+        outcome: FileOutcome::Failed,
+        request: Some(50),
+    };
+    host.sender.event(&tab.0, failed).await.unwrap();
+    let mut words = Vec::new();
+    while words.last() != Some(&FileOutcome::Refused) {
+        words.push(env.hears().await.1);
+    }
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        env.agent.tab_info(&tab).await.unwrap();
+        assert!(env.agent.take_notice().is_none());
+    }
 }
 
 #[tokio::test]

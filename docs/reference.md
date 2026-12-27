@@ -1886,10 +1886,12 @@ A host that declares `downloads` or `file_picker` first gets `apps_attached
 `app_requested { request, origin, want, by_person }` for a tab, with a number
 of its own and without what the tab's password fields held. Apps see
 `by_person` only while a person also has the tab. `answer_app_request { request,
-answer }` is the answer, `refuse` also when nobody gave one. The host takes a
-file picker back with `app_request_withdrawn { request }`. It says what became
-of a file with `file_activity { activity, outcome, request? }`, which also ends
-the question of a download that broke off. The service ends a
+answer }` is the answer, `refuse` also when nobody gave one. The host says
+that the page that asked went with `app_request_withdrawn { request }`: a
+question without an answer is then over and gets `refuse`, and a download an app
+said yes to goes on. It says what became of a file with `file_activity
+{ activity, outcome, request? }`, which also ends the question of a download
+that broke off. The service ends a
 tab's open questions when the host reports a new document, a crash or the
 tab's end, and ends all of them, and the downloads, when the host goes.
 

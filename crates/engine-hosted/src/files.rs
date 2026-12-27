@@ -7,16 +7,25 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use clast_browser_engine::{AppDecision, AppRequests, AppState, Capability, Moment, TabId};
 use clast_browser_protocol as wire;
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 
 use crate::{HostSession, Shared, Waiter};
 
 enum Open {
-    /// Ends it before its answer: with what became of the download, or with
-    /// nothing for a file picker.
-    Asked(oneshot::Sender<Option<Word>>),
+    Asked(mpsc::UnboundedSender<End>),
     /// An app said where the download goes, in the broker's request `asked`.
-    Saving { tab: TabId, asked: u64 },
+    Saving {
+        tab: TabId,
+        asked: u64,
+    },
+}
+
+/// What a host says of a request before it has the answer.
+enum End {
+    /// Its page went.
+    Left,
+    /// What became of the download.
+    Word(Word),
 }
 
 type Word = (wire::FileActivity, wire::FileOutcome);
@@ -123,13 +132,28 @@ impl Files {
                     None => self.host.answer(request, wire::AppAnswer::Refuse),
                 }
             }
-            wire::HostEvent::AppRequestWithdrawn { request } => self.end(request, None),
+            wire::HostEvent::AppRequestWithdrawn { request } => {
+                if let Some(Open::Asked(ends)) = lock(&self.open).get(&request) {
+                    let _ = ends.send(End::Left);
+                }
+            }
             wire::HostEvent::FileActivity {
                 activity,
                 outcome,
                 request: Some(request),
-            } if lock(&self.open).contains_key(&request) => {
-                self.end(request, Some((activity, outcome)));
+            } => {
+                let open = lock(&self.open).remove(&request);
+                match open {
+                    Some(Open::Asked(ends)) => {
+                        let _ = ends.send(End::Word((activity, outcome)));
+                    }
+                    // Its tab may have closed since.
+                    Some(Open::Saving { tab, asked }) => {
+                        (self.requests).report(&tab, activity, outcome, Some(asked));
+                    }
+                    // The answer it crossed said how it ended.
+                    None => {}
+                }
             }
             wire::HostEvent::FileActivity {
                 activity, outcome, ..
@@ -138,54 +162,66 @@ impl Files {
         }
     }
 
-    /// The host is done with `request`. Its tab may have closed since.
-    fn end(&self, request: u64, word: Option<Word>) {
-        let open = lock(&self.open).remove(&request);
-        match open {
-            Some(Open::Asked(gone)) => drop(gone.send(word)),
-            Some(Open::Saving { tab, asked }) => {
-                let (activity, outcome) = word.unwrap_or(FAILED);
-                (self.requests).report(&tab, activity, outcome, Some(asked));
-            }
-            None => {}
-        }
-    }
-
     fn wait(&self, request: u64, tab: TabId, mut decision: AppDecision) {
-        let (gone, mut ended) = oneshot::channel();
-        lock(&self.open).insert(request, Open::Asked(gone));
+        let (ends, mut ended) = mpsc::unbounded_channel();
+        lock(&self.open).insert(request, Open::Asked(ends));
         let (open, host) = (self.open.clone(), self.host.clone());
         let requests = self.requests.clone();
         tokio::spawn(async move {
             let asked = decision.request();
-            let answer = tokio::select! {
-                answer = decision.wait() => {
-                    let mut open = lock(&open);
-                    // Otherwise the host ended it at the same time.
-                    if open.remove(&request).is_some() {
+            let word = loop {
+                tokio::select! {
+                    answer = decision.wait() => {
                         let answer = answer.unwrap_or(wire::AppAnswer::Refuse);
-                        if matches!(answer, wire::AppAnswer::Save { .. }) {
-                            open.insert(request, Open::Saving { tab, asked });
+                        let saves = matches!(answer, wire::AppAnswer::Save { .. });
+                        {
+                            let mut open = lock(&open);
+                            if open.remove(&request).is_some() {
+                                if saves {
+                                    open.insert(request, Open::Saving { tab, asked });
+                                }
+                                drop(open);
+                                return host.answer(request, answer);
+                            }
                         }
-                        drop(open);
-                        return host.answer(request, answer);
-                    }
-                    answer
-                }
-                word = &mut ended => {
-                    let word = word.ok().flatten();
-                    if decision.withdraw() {
-                        if let Some((activity, outcome)) = word {
-                            requests.report(&tab, activity, outcome, None);
+                        if !saves {
+                            return;
                         }
-                        return;
+                        // The host ended it just as the yes came.
+                        break loop {
+                            match ended.recv().await {
+                                Some(End::Left) => {}
+                                Some(End::Word(word)) => break word,
+                                None => break FAILED,
+                            }
+                        };
                     }
-                    let answer = decision.wait().await;
-                    return crossed(&*requests, &tab, asked, answer, word);
+                    end = ended.recv() => {
+                        let withdrawn = decision.withdraw();
+                        let word = match end {
+                            // A question without an answer is now a no.
+                            Some(End::Left) => continue,
+                            Some(End::Word(word)) => Some(word),
+                            // The host is gone.
+                            None => None,
+                        };
+                        if withdrawn {
+                            if let Some((activity, outcome)) = word {
+                                requests.report(&tab, activity, outcome, None);
+                            }
+                            return;
+                        }
+                        let answer = decision.wait().await;
+                        if !matches!(answer, Some(wire::AppAnswer::Save { .. })) {
+                            return;
+                        }
+                        break word.unwrap_or(FAILED);
+                    }
                 }
             };
-            let word = ended.await.ok().flatten();
-            crossed(&*requests, &tab, asked, answer, word);
+            // The app that said yes hears how the download ended.
+            let (activity, outcome) = word;
+            requests.report(&tab, activity, outcome, Some(asked));
         });
     }
 
@@ -209,19 +245,3 @@ impl Drop for Files {
 }
 
 const FAILED: Word = (wire::FileActivity::Download, wire::FileOutcome::Failed);
-
-/// The host ended the broker's request `asked` just as its answer came. The
-/// app that said yes hears how the download ended. Any other end was told
-/// with the answer.
-fn crossed(
-    requests: &dyn AppRequests,
-    tab: &TabId,
-    asked: u64,
-    answer: Option<wire::AppAnswer>,
-    word: Option<Word>,
-) {
-    if matches!(answer, Some(wire::AppAnswer::Save { .. })) {
-        let (activity, outcome) = word.unwrap_or(FAILED);
-        requests.report(tab, activity, outcome, Some(asked));
-    }
-}

@@ -226,6 +226,8 @@ define_class!(
             // Its dialog went with the page; a reload must not be refused.
             crate::dialog::content_terminated(view);
             self.end_picker();
+            let state = self.ivars();
+            crate::files::document_left(state.context, self.mtm(), &state.tab);
             crate::pointer::document_gone(view);
             self.abandon_load();
             self.picker().clear_markers();

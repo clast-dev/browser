@@ -1360,7 +1360,7 @@ pub enum HostEvent {
     /// hidden what the tab's password fields held in the texts.
     /// `by_person` says that the person acted in the tab last, as far as the
     /// host knows. [`HostOp::AnswerAppRequest`] ends it, or
-    /// [`HostEvent::AppRequestWithdrawn`] or [`HostEvent::FileActivity`].
+    /// [`HostEvent::FileActivity`].
     AppRequested {
         request: u64,
         origin: String,
@@ -1368,13 +1368,14 @@ pub enum HostEvent {
         #[serde(default)]
         by_person: bool,
     },
-    /// The page that waits for a file went before the answer came.
+    /// The page that asked went. Without an answer yet the question is over,
+    /// and `refuse` follows. A download that an app said yes to goes on.
     AppRequestWithdrawn {
         request: u64,
     },
     /// What became of a download or a file picker: of the download `request`,
     /// also when it broke off before its answer, and otherwise of one that
-    /// nobody was asked about. The tab of `request` may have closed.
+    /// the host sent no request for. The tab of `request` may have closed.
     FileActivity {
         activity: FileActivity,
         outcome: FileOutcome,

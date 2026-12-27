@@ -2,7 +2,7 @@
 //! the service, whose attached apps answer (#533). What the tabs' password
 //! fields held stays here: the texts are sent without it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -31,13 +31,17 @@ struct State {
     heard: bool,
     /// The questions without an answer.
     open: HashMap<u64, Open>,
+    /// The downloads that broke off before the service heard of them.
+    unheard: HashSet<u64>,
     actors: Actors<TabId>,
 }
 
 struct Open {
     page: TabId,
-    /// The file picker of an agent's action.
-    agents_picker: bool,
+    picker: bool,
+    by_agent: bool,
+    /// The service has it, so an app may have said yes by now.
+    sent: bool,
     answer: oneshot::Sender<AppAnswer>,
 }
 
@@ -83,17 +87,34 @@ impl Relay {
         self.state().open.contains_key(&request)
     }
 
+    /// Whether the question is still open. It goes to the service now.
+    fn sends(&self, request: u64) -> bool {
+        let mut state = self.state();
+        let open = state.open.get_mut(&request);
+        open.map(|open| open.sent = true).is_some()
+    }
+
+    /// The document of `page` went, and its questions. The service answers
+    /// those it has, as an app may have said yes to a download.
+    fn left(&self, page: &TabId) {
+        let mut state = self.state();
+        state.open.retain(|_, open| open.page != *page || open.sent);
+        let of_page = state.open.iter().filter(|(_, open)| open.page == *page);
+        for (&request, _) in of_page {
+            self.tell(&state, page, HostEvent::AppRequestWithdrawn { request });
+        }
+    }
+
     /// An agent put files in an input of `page`: the question that its click
     /// on it opened is over, also one still on its way to the service.
     pub(crate) fn uploaded(&self, page: &TabId) {
-        let its = |open: &Open| open.agents_picker && open.page == *page;
+        let its = |open: &Open| open.picker && open.by_agent && open.page == *page;
         self.state().open.retain(|_, open| !its(open));
     }
 
     pub(crate) fn closed(&self, page: &TabId) {
-        let mut state = self.state();
-        state.actors.closed(page);
-        state.open.retain(|_, open| open.page != *page);
+        self.state().actors.closed(page);
+        self.left(page);
     }
 
     /// An agent acts in `page` until the guard goes, one action at a time.
@@ -139,7 +160,9 @@ impl AppRequests for Sink {
         let picker = want.activity() == FileActivity::FilePicker;
         let open = Open {
             page: tab.clone(),
-            agents_picker: by_agent && picker,
+            picker,
+            by_agent,
+            sent: false,
             answer,
         };
         state.open.insert(request, open);
@@ -154,19 +177,27 @@ impl AppRequests for Sink {
         let (relay, tab) = (relay.clone(), tab.clone());
         Some(AppDecision::new(request, answered, move || {
             let mut state = relay.state();
-            let open = state.open.remove(&request).is_some();
+            let Some(open) = state.open.remove(&request) else {
+                return false;
+            };
             // What became of a download follows, and ends its question.
-            if open && picker {
-                relay.tell(&state, &tab, HostEvent::AppRequestWithdrawn { request });
+            match (picker, open.sent) {
+                (true, true) => {
+                    relay.tell(&state, &tab, HostEvent::AppRequestWithdrawn { request });
+                }
+                (false, false) => drop(state.unheard.insert(request)),
+                _ => {}
             }
-            open
+            true
         }))
     }
 
-    /// The service ends the questions of a tab as it hears of the commit.
     fn cancel(&self, tab: Option<&TabId>) {
-        let of_tab = |open: &Open| tab.is_none_or(|tab| open.page == *tab);
-        self.0.state().open.retain(|_, open| !of_tab(open));
+        match tab {
+            Some(tab) => self.0.left(tab),
+            // The host goes too.
+            None => self.0.state().open.clear(),
+        }
     }
 
     fn person_acts(&self, tab: &TabId) {
@@ -180,12 +211,14 @@ impl AppRequests for Sink {
         outcome: FileOutcome,
         request: Option<u64>,
     ) {
+        let mut state = self.0.state();
+        let request = request.filter(|request| !state.unheard.remove(request));
         let event = HostEvent::FileActivity {
             activity,
             outcome,
             request,
         };
-        self.0.tell(&self.0.state(), tab, event);
+        self.0.tell(&state, tab, event);
     }
 }
 
@@ -216,8 +249,17 @@ pub(crate) async fn send(
                 continue;
             };
             let Some(views) = views.upgrade() else { return };
-            let open = || relay.is_open(request);
-            views.send_question(&tab, event, &sender, open).await
+            let sends = || relay.sends(request);
+            views.send_question(&tab, event, &sender, sends).await
+        } else if let HostEvent::FileActivity { request: None, .. } = event {
+            // Of a page that may not be a tab yet, and never become one.
+            let (views, sender) = (views.clone(), sender.clone());
+            tokio::spawn(async move {
+                if let Some(tab) = HostedViews::named(&views, &page).await {
+                    let _ = sender.event(&tab, event).await;
+                }
+            });
+            Ok(())
         } else {
             let Some(views) = views.upgrade() else { return };
             // The number names the request of a tab that closed.
@@ -276,6 +318,7 @@ mod tests {
 
         let gone = picker(&sink).unwrap();
         let request = number();
+        assert!(relay.sends(request));
         drop(gone);
         let withdrawn = asked.try_recv().unwrap().1;
         assert_eq!(withdrawn, HostEvent::AppRequestWithdrawn { request });
@@ -333,12 +376,50 @@ mod tests {
         assert!(!relay.is_open(left.request()));
         assert_eq!(left.wait().await, None);
         assert!(!left.withdraw());
+    }
 
-        // One that broke off is told once, as what became of it.
-        while asked.try_recv().is_ok() {}
-        let mut broken = ask().unwrap();
-        assert!(broken.withdraw());
-        assert!(asked.try_recv().is_ok());
-        assert!(asked.try_recv().is_err());
+    #[tokio::test]
+    async fn a_yes_reaches_a_download_whose_page_went_meanwhile() {
+        let (relay, mut asked) = Relay::new();
+        let sink = Sink(relay.clone());
+        relay.set_attached(true);
+        let page = TabId("1".into());
+        let want = AppWant::Download {
+            url: "https://shop.example/a".into(),
+            filename: "a".into(),
+        };
+        let ask = || sink.request(&page, "null".into(), want.clone(), &[]);
+        let mut sent = ask().unwrap();
+        let request = sent.request();
+        assert!(relay.sends(request));
+        sink.cancel(Some(&page));
+        asked.try_recv().unwrap();
+        let withdrawn = asked.try_recv().unwrap().1;
+        assert_eq!(withdrawn, HostEvent::AppRequestWithdrawn { request });
+        let yes = AppAnswer::Save {
+            path: clast_browser_sdk::SecretValue("/tmp/a".into()),
+            replace: false,
+        };
+        relay.answer(request, yes.clone());
+        assert_eq!(sent.wait().await, Some(yes));
+
+        // The service knows the number of one it has. Of one that broke off
+        // before, it hears as of one that nobody was asked about.
+        for heard in [true, false] {
+            let mut broken = ask().unwrap();
+            let request = broken.request();
+            assert!(!heard || relay.sends(request));
+            assert!(broken.withdraw());
+            assert!(!relay.sends(request));
+            let (activity, outcome) = (FileActivity::Download, FileOutcome::Failed);
+            sink.report(&page, activity, outcome, Some(request));
+            asked.try_recv().unwrap();
+            let word = HostEvent::FileActivity {
+                activity,
+                outcome,
+                request: heard.then_some(request),
+            };
+            assert_eq!(asked.try_recv().unwrap().1, word);
+        }
     }
 }

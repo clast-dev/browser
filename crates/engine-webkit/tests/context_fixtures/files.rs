@@ -146,6 +146,18 @@ impl AppRequests for App {
     }
 }
 
+/// Counts how often a tab of `context` leaves its document.
+pub(super) fn count_left(context: &WebKitContext) -> Arc<AtomicU64> {
+    let left = Arc::<AtomicU64>::default();
+    context.set_app_requests(Arc::new(App {
+        heard: mpsc::unbounded_channel().0,
+        attached: watch::Sender::new(AppState::Attached),
+        next: AtomicU64::new(1),
+        left: left.clone(),
+    }));
+    left
+}
+
 struct Site {
     context: WebKitContext,
     attached: watch::Sender<AppState>,
