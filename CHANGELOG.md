@@ -44,7 +44,9 @@ this repository existed; its full history is in `git log`.
   Firefox sessions, and of agents' WebKit sessions, through the SDK. Downloads need
   an open tab. With no app, both are refused and the
   agent gets a notice. macOS saves mark downloads for the first-open check
-  on volumes that support quarantine.
+  on volumes that support quarantine. Agents list their downloads with
+  `clast-browser downloads` or MCP's `downloads`, with the path of a saved
+  file when the app shares it.
 - The Mac app asks about the downloads and file pickers of your own Chromium
   tabs, the window's own WebKit tabs and the agent's session you watch.
 
