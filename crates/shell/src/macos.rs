@@ -5444,12 +5444,21 @@ mod tests {
                 shell
                     .address
                     .update(cx, |state, cx| state.set_value("ATLAS", window, cx));
+            })
+            .unwrap();
+        window
+            .update(cx, |shell, window, cx| {
                 assert!(shell.home_key("down", window, cx));
                 assert_eq!(
                     shell.selected_site(cx).as_deref(),
                     Some("http://localhost:3001/")
                 );
                 choose_list(shell, cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.address_has_focus(window, cx));
                 assert_eq!(shell.address_text(cx).as_ref(), "ATLAS");
                 shell.home_key("down", window, cx);
                 shell.submit_address(window, cx);
