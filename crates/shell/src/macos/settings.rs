@@ -135,6 +135,7 @@ impl Shell {
             return;
         };
         self.reset_address_edit(cx);
+        self.take_keys(window, cx);
         self.settings = Some(self.settings_ui(state_dir, window, cx));
         // The service's own values show which file values wait for a restart.
         self.send(Command::Settings, cx);
