@@ -9,7 +9,7 @@ use clast_browser_engine::MAX_ANCHOR;
 use objc2_foundation::NSUUID;
 use serde_json::{Value, json};
 
-use crate::passwords::{collapsed, hide};
+use clast_browser_engine::shown::{collapsed, hide};
 
 /// Anchors with hidden text kept in the app. A person picks each.
 const MAX_KEPT: usize = 256;

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::Passwords;
+use clast_browser_engine::shown::hide_shown;
 use clast_browser_engine::{
     Capability, ConsoleMessage, Context, Cookie, CookieKey, DOWNLOAD_STARTED, EngineError, HeldKey,
     InspectOptions, InspectTarget, LoginField as EngineField, MarkerPlacement,
@@ -18,7 +19,7 @@ use clast_browser_engine::{
 };
 use clast_browser_engine_webkit::{
     LoadPhase, LoadStatus, Mouse, RECORDS_KEPT, StoreId, TabMetadata, UploadMeta, WebKitContext,
-    copy_cookies, delete_cookies, hide_shown,
+    copy_cookies, delete_cookies,
 };
 use clast_browser_sdk::host::{
     HostCall, HostCalls, HostElementShot, HostEvent, HostHeld, HostOp, HostResult, HostSender,

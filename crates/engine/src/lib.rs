@@ -23,6 +23,7 @@ pub mod passwords;
 pub mod popup;
 pub mod request_rules;
 pub mod reveal;
+pub mod shown;
 pub mod test_setup;
 
 pub use clast_browser_protocol::{

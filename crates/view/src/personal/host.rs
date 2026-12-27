@@ -11,13 +11,13 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::token;
+use clast_browser_engine::shown::{hide_address, hide_described, hide_inspected, hide_shown};
 use clast_browser_engine::{
     Area as EngineArea, Capability, Context, DriveInput, Driven, EngineError, HeldKey,
     InspectOptions, InspectTarget, LoadState as EngineLoad, PointFrame, Result as EngineResult,
     TabEvent, TabEventKind, TabId, TabInfo, UploadFile, checking_start,
 };
 use clast_browser_engine_chromium::Mouse;
-use clast_browser_engine_webkit::{hide_address, hide_described, hide_inspected, hide_shown};
 use clast_browser_sdk::host::{
     Host, HostCall, HostCalls, HostElementShot, HostEvent, HostFile, HostHeld, HostOp, HostResult,
     HostSender, MouseEvent,
