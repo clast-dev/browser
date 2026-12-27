@@ -259,11 +259,10 @@ impl RecordingView {
 impl Render for RecordingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A low window keeps the room for the buttons and the page.
-        let size = window.viewport_size();
-        let room = size.height * 0.5 - theme::ui(80.);
+        let room = window.viewport_size().height * 0.5 - theme::ui(80.);
         let picture = theme::ui(128.).min(room);
-        // In a small window the live picture would push Stop to a second row.
-        let previews = size.width.max(size.height) >= theme::ui(400.);
+        // One line leaves a low window a page to click in.
+        let one_line = self.clip.is_none();
         div()
             .debug_selector(|| "recording-bar".to_owned())
             .flex_none()
@@ -281,18 +280,32 @@ impl Render for RecordingView {
                 div()
                     .flex_1()
                     .min_w(theme::ui(120.))
-                    // One line leaves a low window a page to click in.
-                    .when(self.is_recording(), |status| status.truncate())
-                    .child(self.status.clone()),
+                    // The live picture wraps out of sight where it has no room.
+                    .when(one_line, |line| {
+                        line.flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .h(theme::ui(24.))
+                            .line_height(theme::ui(24.))
+                            .overflow_hidden()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(theme::ui(120.))
+                            .when(one_line, |status| status.truncate())
+                            .child(self.status.clone()),
+                    )
+                    .when_some(self.preview.clone(), |line, preview| {
+                        line.child(
+                            img(preview)
+                                .debug_selector(|| "preview".to_owned())
+                                .w(theme::ui(88.))
+                                .h(theme::ui(24.))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    }),
             )
-            .when_some(self.preview.clone().filter(|_| previews), |bar, preview| {
-                bar.child(
-                    img(preview)
-                        .w(theme::ui(88.))
-                        .h(theme::ui(24.))
-                        .object_fit(ObjectFit::Contain),
-                )
-            })
             .when(self.is_recording(), |bar| {
                 bar.when(!self.picking, |bar| {
                     bar.child(div().text_color(cx.theme().danger).child("● REC"))
@@ -426,9 +439,8 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_recording_takes_one_row_of_the_smallest_window(cx: &mut TestAppContext) {
+    fn a_recording_takes_one_row_and_shows_its_picture_where_it_fits(cx: &mut TestAppContext) {
         let (view, _, window) = open(cx);
-        window.simulate_resize(gpui::size(gpui::px(420.), gpui::px(260.)));
         let _recorder = begin(&view, true, window);
         view.update(window, |view, cx| {
             view.show(Progress::Status("Recording · 60 s / 60 s".into()), cx);
@@ -436,13 +448,24 @@ mod tests {
             let png = Image::from_bytes(ImageFormat::Png, png);
             view.preview = Some(png.to_image_data(cx.svg_renderer()).unwrap());
         });
-        for percent in crate::INTERFACE_SIZES {
+        for (width, percent, fits) in [
+            (420., 80, true),
+            (420., 100, true),
+            (420., 150, false),
+            (640., 150, true),
+        ] {
+            window.simulate_resize(gpui::size(gpui::px(width), gpui::px(260.)));
             window.update(|_, cx| theme::set_interface_size(percent, cx));
             window.run_until_parked();
             let bar = window.debug_bounds("recording-bar").unwrap();
             let stop = window.debug_bounds("stop-clip").unwrap();
-            assert!(bar.size.height <= theme::ui(48.), "{percent}%: {bar:?}");
-            assert!(stop.right() <= gpui::px(420.), "{percent}%: {stop:?}");
+            let preview = window.debug_bounds("preview").unwrap();
+            let at = format!("{width} at {percent}%: {bar:?} {stop:?} {preview:?}");
+            assert!(bar.size.height <= theme::ui(48.), "{at}");
+            assert!(stop.right() <= bar.right(), "{at}");
+            assert!(preview.right() <= stop.left(), "{at}");
+            assert_eq!(preview.bottom() <= bar.bottom(), fits, "{at}");
+            assert!(fits || preview.top() >= stop.bottom(), "{at}");
         }
         window.update(|_, cx| theme::set_interface_size(100, cx));
     }
