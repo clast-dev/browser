@@ -45,6 +45,11 @@ impl AgentApps {
         self.reports.as_deref().filter(|_| !self.busy)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_reports(&mut self, reports: Vec<Report>) {
+        self.reports = Some(reports);
+    }
+
     /// Why the last change failed.
     pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()

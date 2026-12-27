@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use clast_browser_sdk::settings::{self as service, Key, Setting};
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, ScrollAnchor,
-    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, ScrollHandle,
+    SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
     Disableable as _, Icon, Selectable as _, Sizable as _,
@@ -102,6 +102,13 @@ pub(crate) enum Restart {
     Refused(String),
 }
 
+/// The row the person looked for.
+struct Mark {
+    target: Target,
+    /// The page keeps the row in view, until the person scrolls.
+    follow: bool,
+}
+
 /// The view's parts: the sections ([`Self::nav`]), the search field
 /// ([`Self::search_field`]) and the section on show ([`Self::page`]). The
 /// window places them.
@@ -110,7 +117,7 @@ pub(crate) struct SettingsView {
     offer: Offer,
     section: Section,
     search: Entity<InputState>,
-    mark: Option<(Target, ScrollAnchor)>,
+    mark: Option<Mark>,
     scroll: ScrollHandle,
     /// Gets the focus once a search is over.
     focus: FocusHandle,
@@ -302,7 +309,7 @@ impl SettingsView {
 
     /// The setting the person looked for, until they do something else.
     pub fn marked(&self) -> Option<(Section, Target)> {
-        Some((self.section, self.mark.as_ref()?.0))
+        Some((self.section, self.mark.as_ref()?.target))
     }
 
     /// Whether the hits of a search show in place of the section.
@@ -405,16 +412,10 @@ impl SettingsView {
     ) {
         self.end_search(window, cx);
         self.show_section(section, Some(target), cx);
-        let anchor = ScrollAnchor::for_handle(self.scroll.clone());
-        if target != Target::Section {
-            let anchor = anchor.clone();
-            // Give the new section a layout before the anchor reads its position.
-            window.on_next_frame(move |window, cx| {
-                anchor.scroll_to(window, cx);
-                window.on_next_frame(|window, _| window.refresh());
-            });
-        }
-        self.mark = Some((target, anchor));
+        self.mark = Some(Mark {
+            target,
+            follow: target != Target::Section,
+        });
         self.focus.focus(window, cx);
     }
 
@@ -425,17 +426,40 @@ impl SettingsView {
     }
 
     pub fn mark_row(&self, target: Target, row: impl IntoElement) -> AnyElement {
-        if let Some((_, anchor)) = self.mark.as_ref().filter(|(marked, _)| *marked == target) {
+        if let Some(mark) = self.mark.as_ref().filter(|mark| mark.target == target) {
             div()
                 .id("marked-setting")
+                .debug_selector(|| "marked-setting".to_owned())
+                .relative()
                 .bg(theme::SURFACE_3)
                 .rounded(theme::RADIUS_SM)
-                .anchor_scroll(Some(anchor.clone()))
                 .child(row)
+                .when(mark.follow, |row| row.child(self.keep_in_view()))
                 .into_any_element()
         } else {
             row.into_any_element()
         }
+    }
+
+    /// Fills the marked row and scrolls the page to it, again when what is
+    /// above it grows.
+    fn keep_in_view(&self) -> impl IntoElement + use<> {
+        let scroll = self.scroll.clone();
+        gpui::canvas(
+            move |row, window, cx| {
+                let at = scroll.offset();
+                let above = row.top() - scroll.bounds().top() - at.y;
+                let to = (-above).clamp(-scroll.max_offset().y, px(0.));
+                // Less than a point is rounding, and would never settle.
+                if (to - at.y).abs() >= px(1.) {
+                    scroll.set_offset(gpui::point(at.x, to));
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
     }
 
     /// Takes what the service runs with; `None` when it does not answer.
@@ -654,6 +678,12 @@ impl SettingsView {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .capture_any_mouse_down(cx.listener(|view, _, _, cx| view.clear_mark(cx)))
+            .on_scroll(cx.listener(|view, _, _, cx| {
+                if let Some(mark) = view.mark.as_mut().filter(|mark| mark.follow) {
+                    mark.follow = false;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .max_w(page_width())
@@ -737,6 +767,9 @@ impl SettingsView {
                     .ghost()
                     .small()
                     .w_full()
+                    // A long title takes a second line.
+                    .h_auto()
+                    .min_h_6()
                     .accessibility_label(format!("{}, {}", entry.title, entry.section.label()))
                     // The button centres its content, so one child fills it.
                     .child(
@@ -744,8 +777,18 @@ impl SettingsView {
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .gap_2()
-                            .child(div().text_color(theme::FG).child(entry.title.clone()))
+                            .flex_wrap()
+                            .gap_x_2()
+                            // The button cuts its content off at the line box.
+                            .py_0p5()
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("settings-result-{index}"))
+                                    .max_w_full()
+                                    .whitespace_normal()
+                                    .text_color(theme::FG)
+                                    .child(entry.title.clone()),
+                            )
                             .child(div().text_color(theme::FG_3).child(entry.section.label())),
                     )
                     .on_click(cx.listener(move |view, _, window, cx| view.jump(entry, window, cx)))
@@ -869,6 +912,7 @@ impl SettingsView {
         } else {
             div()
                 .w(theme::ui(CONTROL_WIDTH))
+                .debug_selector(|| format!("field-{}", key.name()))
                 .child(text_field(&self.inputs[key.name()]))
                 .into_any_element()
         };
@@ -1091,7 +1135,8 @@ pub(crate) fn setting_row(
                 .children(pending.map(|pending| note(pending, theme::INFO)))
                 .children(error.map(|error| note(error, theme::NEGATIVE))),
         )
-        .child(div().flex_shrink_0().max_w_full().child(control))
+        // A flex box, so that a control wider than the row shrinks with it.
+        .child(div().flex().flex_shrink_0().max_w_full().child(control))
         .into_any_element()
 }
 
@@ -1458,6 +1503,120 @@ mod tests {
             view.read_with(cx, |view, _| view.error(SIZE).cloned()),
             None
         );
+    }
+
+    #[gpui::test]
+    fn a_field_stays_inside_its_card(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(OFFER, dir.path(), cx);
+        for section in Section::ALL {
+            view.update(cx, |view, cx| view.open(section, cx));
+            let fields: Vec<_> = view.read_with(cx, |view, _| {
+                let keys = OFFER.keys(section);
+                keys.filter(|key| view.inputs.contains_key(key.name()))
+                    .collect()
+            });
+            for key in fields {
+                let selector: &'static str = format!("field-{}", key.name()).leak();
+                cx.simulate_resize(gpui::size(px(1000.), px(900.)));
+                for percent in [100, 150] {
+                    cx.update(|_, cx| theme::set_interface_size(percent, cx));
+                    cx.run_until_parked();
+                    let wide = cx.debug_bounds(selector).expect(selector);
+                    assert_eq!(wide.size.width, theme::ui(CONTROL_WIDTH), "{selector}");
+                }
+
+                // The room the page has in the smallest window of Linux and
+                // Windows, beside this window's list of 200 points.
+                let width = px(200. + 330.);
+                cx.simulate_resize(gpui::size(width, px(900.)));
+                cx.run_until_parked();
+                let narrow = cx.debug_bounds(selector).expect(selector);
+                let edge = width - theme::ui(28. + 14.);
+                assert!(narrow.right() <= edge, "{selector}: {narrow:?}, {edge:?}");
+                assert!(narrow.size.width > px(150.), "{selector}: {narrow:?}");
+            }
+        }
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
+    }
+
+    fn search(view: &Entity<SettingsView>, text: &str, cx: &mut VisualTestContext) {
+        let search = view.read_with(cx, |view, _| view.search.clone());
+        search.update_in(cx, |input, window, cx| {
+            input.focus(window, cx);
+            input.insert(text.to_owned(), window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_found_row_stays_in_view_while_the_rows_above_it_grow(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(OFFER, dir.path(), cx);
+        cx.simulate_resize(gpui::size(px(530.), px(200.)));
+        let report = |hint: &str| crate::agents::Report {
+            agent: crate::agents::Agent::Claude,
+            status: crate::agents::Status::Unknown(hint.to_owned()),
+            link: PathBuf::new(),
+            link_ready: false,
+            build: None,
+        };
+        let read = |reports: Vec<_>, cx: &mut VisualTestContext| {
+            let agents = view.read_with(cx, |view, _| view.agents.clone());
+            agents.update(cx, |agents, cx| {
+                agents.set_reports(reports);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let top = cx.debug_bounds("marked-setting").unwrap().top();
+            (top, view.read_with(cx, |view, _| view.scroll.offset().y))
+        };
+
+        search(&view, "frames", cx);
+        press(cx, "enter");
+        let (top, before) = read(vec![report("short")], cx);
+        assert!(top.abs() < px(1.), "{top:?}");
+        let (top, after) = read(vec![report(&"long ".repeat(200)); 3], cx);
+        assert!(after < before - px(200.), "{before:?} {after:?}");
+        assert!(top.abs() < px(1.), "{top:?}");
+
+        // Nor does a window that had room for the whole page lose the row.
+        let resize = |height, cx: &mut VisualTestContext| {
+            cx.simulate_resize(gpui::size(px(530.), px(height)));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.scroll.offset().y)
+        };
+        assert_eq!(resize(20_000., cx), px(0.));
+        assert_eq!(resize(200., cx), after);
+
+        // A person who scrolled stays where they are, also at the same place.
+        for by in [50., -50.] {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: point(px(400.), px(100.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(by))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        }
+        let (_, still) = read(vec![report(&"long ".repeat(400)); 3], cx);
+        assert_eq!(still, after);
+    }
+
+    #[gpui::test]
+    fn a_long_result_of_a_search_wraps(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(OFFER, dir.path(), cx);
+        cx.update(|_, cx| theme::set_interface_size(150, cx));
+        search(&view, "frames", cx);
+        let one_line = cx.debug_bounds("settings-result-0").unwrap().size.height;
+        cx.simulate_resize(gpui::size(px(480.), px(900.)));
+        cx.run_until_parked();
+        let title = cx.debug_bounds("settings-result-0").unwrap();
+        assert!(title.size.height > one_line, "{title:?}");
+        assert!(title.right() <= px(480.) - theme::ui(28.), "{title:?}");
+        let next = cx.debug_bounds("settings-result-1").unwrap();
+        assert!(title.bottom() <= next.top(), "{title:?} {next:?}");
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
     }
 
     /// Only a window that offers the agent apps reads the agents.
