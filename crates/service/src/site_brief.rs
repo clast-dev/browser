@@ -239,10 +239,6 @@ impl Observations {
     pub(crate) fn event(&mut self, event: &Event, person: bool) {
         let (client, url) = match event {
             Event::NavigationCommitted { tab, url } | Event::UrlChanged { tab, url } => (tab, url),
-            Event::TabClosed { tab } => {
-                self.closed(tab);
-                return;
-            }
             Event::Lagged { .. } => {
                 self.missed_events = true;
                 return;
@@ -326,6 +322,20 @@ impl Observations {
         if let Some(at) = self.tabs.iter().position(|tab| tab.client == client) {
             self.tabs.remove(at);
             self.dropped += 1;
+        }
+    }
+
+    /// Closes every tab that is not `open`.
+    pub(crate) fn retain(&mut self, open: impl Fn(&str) -> bool) {
+        let workflows = self.workflows.keys().map(|(tab, _)| tab);
+        let kept = workflows
+            .chain(self.scopes.keys())
+            .chain(self.fragments.keys())
+            .chain(&self.unconfirmed)
+            .chain(self.tabs.iter().map(|tab| &tab.client));
+        let gone: HashSet<String> = kept.filter(|tab| !open(tab)).cloned().collect();
+        for tab in &gone {
+            self.closed(tab);
         }
     }
 
@@ -2601,6 +2611,117 @@ mod tests {
             drop(held);
             assert!(free, "the brief stayed locked");
         });
+    }
+
+    /// A workspace's stream and tabs, and what they know of a secret an
+    /// agent's workflow typed.
+    struct Typing {
+        stream: Arc<crate::Stream>,
+        tabs: Arc<std::sync::Mutex<crate::tab_lifecycle::Tabs>>,
+        redactor: Arc<Redactor>,
+    }
+
+    impl Typing {
+        fn new() -> Self {
+            let stream = crate::Stream::new();
+            let tabs = Arc::default();
+            stream.follow(&tabs);
+            stream.start_feed(1);
+            let redactor = Redactor::from_values(["fixturesecret"].into_iter()).unwrap();
+            Self {
+                stream,
+                tabs,
+                redactor,
+            }
+        }
+
+        fn types_in(&self, tab: &str) {
+            let running = self.stream.tab_secrets.run(tab, &self.redactor);
+            drop(running.unwrap());
+            (self.stream).brief_secrets(&self.tabs, &Access::Agent, tab, &self.redactor);
+        }
+
+        /// Whether replies about `tab` hide the secret, and how many tabs'
+        /// secrets the brief hides.
+        fn hidden(&self, tab: &str) -> (bool, usize) {
+            let mut read = Read::new(&[]);
+            lock(&self.stream.brief).redact_workflows(&Access::Agent, &mut read);
+            let typed = self.stream.tab_secrets.known(tab, &[]);
+            let hides = typed.is_some_and(|r| {
+                let mut text = "fixturesecret".to_owned();
+                r.str(&mut text);
+                !text.contains("fixturesecret")
+            });
+            (hides, read.known.len())
+        }
+    }
+
+    /// #1030: a window lends a tab again under the id it had, and the close
+    /// of the earlier one comes through only then.
+    #[test]
+    fn a_late_close_keeps_what_was_typed_in_the_reopened_tab() {
+        use clast_browser_engine::{CloseReason::Person, TabLifecycleEvent as Lifecycle};
+        let typing = Typing::new();
+        let record = |event| lock(&typing.tabs).record("x".into(), event);
+        let close_comes_through = || {
+            let closed = Event::TabClosed { tab: "x".into() };
+            typing.stream.feed(1, closed, false);
+        };
+        record(Lifecycle::Opened);
+        typing.types_in("x");
+        assert_eq!(typing.hidden("x"), (true, 1));
+
+        record(Lifecycle::Closed(Person));
+        assert_eq!(typing.hidden("x"), (true, 1), "until the close is recorded");
+        record(Lifecycle::Opened);
+        assert_eq!(typing.hidden("x"), (false, 0), "another tab");
+        typing.types_in("x");
+        close_comes_through();
+        assert_eq!(typing.hidden("x"), (true, 1));
+
+        record(Lifecycle::Closed(Person));
+        close_comes_through();
+        assert_eq!(typing.hidden("x"), (false, 0));
+    }
+
+    /// A close that a lag behind the engine dropped, of a tab nobody claimed.
+    #[tokio::test]
+    async fn a_lag_releases_what_was_typed_in_tabs_that_closed() {
+        use clast_browser_engine::{Context as _, EVENT_BUFFER};
+        let typing = Typing::new();
+        let context = Arc::new(clast_browser_engine_fake::FakeContext::default());
+        crate::tab_lifecycle::Tabs::observe(&typing.tabs, &*context, 1, 0);
+        let from = context.events().unwrap();
+        let kept = context.open_tab(None).await.unwrap();
+        let gone = context.open_tab(None).await.unwrap();
+        for tab in [&kept, &gone] {
+            typing.types_in(&tab.0);
+        }
+        // The close, then enough loads to push it out of the engine's
+        // buffer, all before the forwarder reads anything.
+        context.close_tab(&gone).await.unwrap();
+        for i in 0..EVENT_BUFFER {
+            let url = format!("http://a/{i}");
+            context.navigate(&kept, &url).await.unwrap();
+        }
+        assert_eq!(typing.hidden(&gone.0), (true, 2));
+
+        let pipe = crate::Pipe {
+            context: Arc::downgrade(&context),
+            to: typing.stream.clone(),
+            feed: (1, 0),
+            nonce: String::new(),
+        };
+        let task = tokio::spawn(pipe.run(from));
+        let released = async {
+            while typing.hidden(&gone.0) != (false, 1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let released = tokio::time::timeout(Duration::from_secs(5), released).await;
+        task.abort();
+        released.expect("the closed tab's secret goes");
+        assert_eq!(typing.hidden(&kept.0), (true, 1));
     }
 
     #[test]

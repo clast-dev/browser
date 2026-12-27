@@ -8,7 +8,7 @@ use crate::{client_tab, lock};
 
 const CLOSED_TABS_KEPT: usize = 64;
 
-type Closed = Box<dyn Fn(&str) + Send + Sync>;
+type Observer = Box<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SharedTab {
@@ -27,7 +27,8 @@ pub(crate) struct Tabs {
     opening_sequence: u64,
     /// Each ancestor and the opening sequence of the next tab on the path.
     ancestors: HashMap<String, Vec<(String, u64)>>,
-    on_close: Option<Closed>,
+    on_open: Option<Observer>,
+    on_close: Option<Observer>,
 }
 
 impl Tabs {
@@ -50,26 +51,35 @@ impl Tabs {
             if state.generation != Some(generation) {
                 return;
             }
-            let tab = client_tab(tab.0.clone(), epoch);
-            match event {
-                TabLifecycleEvent::Opened => {
-                    state.ancestors.remove(&tab);
-                    // An app lends a tab again under the name it had.
-                    state.closed.retain(|(closed, _)| *closed != tab);
-                    state.open.push(tab);
-                }
-                TabLifecycleEvent::Closed(reason) => {
-                    state.open.retain(|id| *id != tab);
-                    let reason = match reason {
-                        EngineReason::Client => CloseReason::Client,
-                        EngineReason::Page => CloseReason::Page,
-                        EngineReason::Person => CloseReason::Person,
-                        EngineReason::Unknown => CloseReason::Unknown,
-                    };
-                    state.remember(tab, reason);
-                }
-            }
+            state.record(client_tab(tab.0.clone(), epoch), event);
         }));
+    }
+
+    pub(crate) fn record(&mut self, tab: String, event: TabLifecycleEvent) {
+        match event {
+            TabLifecycleEvent::Opened => {
+                // One that slept is open already.
+                if !self.is_open(&tab)
+                    && let Some(open) = &self.on_open
+                {
+                    open(&tab);
+                }
+                self.ancestors.remove(&tab);
+                // An app lends a tab again under the name it had.
+                self.closed.retain(|(closed, _)| *closed != tab);
+                self.open.push(tab);
+            }
+            TabLifecycleEvent::Closed(reason) => {
+                self.open.retain(|id| *id != tab);
+                let reason = match reason {
+                    EngineReason::Client => CloseReason::Client,
+                    EngineReason::Page => CloseReason::Page,
+                    EngineReason::Person => CloseReason::Person,
+                    EngineReason::Unknown => CloseReason::Unknown,
+                };
+                self.remember(tab, reason);
+            }
+        }
     }
 
     pub(crate) fn end(&mut self, generation: u64) {
@@ -102,7 +112,13 @@ impl Tabs {
         self.closed.push_back((tab, reason));
     }
 
-    pub(crate) fn on_close(&mut self, close: Closed) {
+    /// `open` runs before the tab counts as open, so what an earlier tab of
+    /// that name left can go.
+    pub(crate) fn on_open(&mut self, open: Observer) {
+        self.on_open = Some(open);
+    }
+
+    pub(crate) fn on_close(&mut self, close: Observer) {
         self.on_close = Some(close);
     }
 

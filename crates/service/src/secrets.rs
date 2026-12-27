@@ -822,7 +822,8 @@ fn is_js_space(c: char) -> bool {
 }
 
 /// What a workspace's tabs hold of secret workflows, by client tab id, as
-/// its event stream names them: a tab's close there releases them.
+/// its event stream names them: a tab's close there releases them, unless
+/// a tab of that id opened again since.
 #[derive(Default)]
 pub(crate) struct Tabs {
     state: std::sync::Mutex<TabState>,
@@ -930,6 +931,14 @@ impl Tabs {
         state.typed.remove(tab);
         state.clips.retain(|_, target| target != tab);
         state.recording.remove(tab);
+    }
+
+    /// Closes every tab that is not `open`.
+    pub(crate) fn retain(&self, open: impl Fn(&str) -> bool) {
+        let mut state = lock(&self.state);
+        state.typed.retain(|tab, _| open(tab));
+        state.clips.retain(|_, tab| open(tab));
+        state.recording.retain(|tab| open(tab));
     }
 
     /// Its browser ended, and every tab with it.

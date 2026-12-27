@@ -923,6 +923,8 @@ struct Stream {
     journal: journal::Session,
     brief: std::sync::Mutex<site_brief::Observations>,
     brief_transition: tokio::sync::Mutex<()>,
+    /// Its workspace's tabs, which know of a close before it comes here.
+    tabs: std::sync::OnceLock<std::sync::Weak<std::sync::Mutex<tab_lifecycle::Tabs>>>,
     /// Who each of its commits belongs to, for the history (#97).
     history: Arc<history::Tabs>,
     /// Its session's identity, which each tab open carries (#907).
@@ -947,6 +949,7 @@ impl Stream {
             journal: journal::Session::default(),
             brief: std::sync::Mutex::default(),
             brief_transition: tokio::sync::Mutex::default(),
+            tabs: std::sync::OnceLock::new(),
             history: Arc::default(),
             identity: std::sync::OnceLock::new(),
         })
@@ -967,8 +970,8 @@ impl Stream {
     /// 3. the leases, the requests for the person, the pairing
     /// 4. the brief
     ///
-    /// So nothing is sent while the tabs are locked (a close would take the
-    /// marks), and no other lock is taken under the brief's.
+    /// So no other lock is taken under the brief's. A tab's close takes the
+    /// marks and the tabs too: it is sent under none of these.
     fn send_marked(&self, mut event: Event, person: bool) {
         lock(&self.brief).event(&event, person);
         self.secrets.event(&mut event);
@@ -981,7 +984,7 @@ impl Stream {
             *identity = Some(lock(cell).clone());
         }
         if let Event::TabClosed { tab } = &event {
-            self.tab_secrets.close(tab);
+            self.release_closed(tab);
             self.baselines.close(tab);
             self.journal.close(tab);
             self.human.close_tab(tab);
@@ -1004,6 +1007,41 @@ impl Stream {
         if tabs.is_open(tab) {
             lock(&self.brief).secret_workflow(access, tab, redactor);
         }
+    }
+
+    /// Names its workspace's tabs, once.
+    fn follow(self: &Arc<Self>, tabs: &Arc<std::sync::Mutex<tab_lifecycle::Tabs>>) {
+        let _ = self.tabs.set(Arc::downgrade(tabs));
+        let stream = self.clone();
+        lock(tabs).on_open(Box::new(move |tab| stream.release(tab)));
+    }
+
+    /// Drops what secret workflows left of `tab`. Called holding the tabs.
+    fn release(&self, tab: &str) {
+        lock(&self.brief).closed(tab);
+        self.tab_secrets.close(tab);
+    }
+
+    /// The close of `tab` came through. A window may have lent the tab again
+    /// since; then this was done as it opened ([`tab_lifecycle::Tabs`]), and
+    /// what is kept now is the new tab's (#1030).
+    fn release_closed(&self, tab: &str) {
+        let tabs = self.tabs.get().and_then(std::sync::Weak::upgrade);
+        let tabs = tabs.as_deref().map(lock);
+        if !tabs.as_ref().is_some_and(|tabs| tabs.is_open(tab)) {
+            self.release(tab);
+        }
+    }
+
+    /// The stream may have lost closes: drops what [`Stream::release`] would
+    /// have of every tab that is no longer open.
+    fn release_lost(&self) {
+        let Some(tabs) = self.tabs.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let tabs = lock(&tabs);
+        lock(&self.brief).retain(|tab| tabs.is_open(tab));
+        self.tab_secrets.retain(|tab| tabs.is_open(tab));
     }
 
     /// Lets the engine events of browser `generation` in.
@@ -1126,10 +1164,12 @@ impl<C: Context> Pipe<C> {
         }
     }
 
-    /// The lag may have lost a claimed tab's close: ends the claims on
-    /// tabs that are no longer open. Tabs claimed while the list is read
-    /// are left alone, since they are not in it yet.
+    /// The lag may have lost a tab's close: drops what secret workflows left
+    /// of tabs that are no longer open, and ends the claims on them. Tabs
+    /// claimed while the list is read are left alone, since they are not in
+    /// it yet.
     async fn reconcile(&self) {
+        self.to.release_lost();
         let Some(context) = self.context.upgrade() else {
             return;
         };
@@ -5081,8 +5121,7 @@ impl Service {
             Op::CloseTab { tab } => {
                 ws.close_tab(&TabId(tab.clone())).await.map_err(fail)?;
                 let client = client_tab(tab, epoch);
-                lock(&entry.events.brief).closed(&client);
-                entry.events.tab_secrets.close(&client);
+                entry.events.release_closed(&client);
                 entry.events.journal.close(&client);
                 entry.leases.remove(&client);
                 entry.holds.remove(&client);
@@ -7650,6 +7689,7 @@ impl Service {
         session: Arc<sessions::Session>,
     ) -> WorkspaceEntry<Ctx<DynContext>> {
         let _ = events.identity.set(session.identity.clone());
+        events.follow(&tabs);
         let id = format!("w{n}");
         events.history.start(self.history.clone(), id.clone());
         let pairing = Arc::new(pairing::Pairing::default());
