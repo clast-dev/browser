@@ -886,7 +886,7 @@ impl Tabs {
     /// A recording may start on `tab`: not while a secret workflow runs
     /// there. Called holding [`Tabs::recording`], as are the next two.
     pub(crate) fn may_record(&self, tab: &str) -> Result<(), ErrorBody> {
-        if lock(&self.state).running.get(tab).is_some_and(|n| *n > 0) {
+        if self.runs(tab) {
             return Err(ErrorBody {
                 code: ErrorCode::Busy,
                 message: "a workflow with secrets is running on this tab; record it after".into(),
@@ -933,12 +933,16 @@ impl Tabs {
         state.recording.remove(tab);
     }
 
-    /// Closes every tab that is not `open`.
-    pub(crate) fn retain(&self, open: impl Fn(&str) -> bool) {
-        let mut state = lock(&self.state);
-        state.typed.retain(|tab, _| open(tab));
-        state.clips.retain(|_, tab| open(tab));
-        state.recording.retain(|tab| open(tab));
+    /// The tabs something is kept of.
+    pub(crate) fn kept(&self) -> HashSet<String> {
+        let state = lock(&self.state);
+        let kept = state.typed.keys().chain(state.clips.values());
+        kept.chain(&state.recording).cloned().collect()
+    }
+
+    /// Whether a secret workflow runs on `tab`.
+    pub(crate) fn runs(&self, tab: &str) -> bool {
+        lock(&self.state).running.contains_key(tab)
     }
 
     /// Its browser ended, and every tab with it.

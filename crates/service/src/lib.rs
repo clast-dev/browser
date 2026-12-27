@@ -1018,22 +1018,6 @@ impl Stream {
         let _ = self.sender.send(Recorded { event, exit: None });
     }
 
-    /// Keeps the values of a secret workflow in `tab` out of its briefs.
-    fn brief_secrets(
-        &self,
-        tabs: &std::sync::Mutex<tab_lifecycle::Tabs>,
-        access: &Access,
-        tab: &str,
-        redactor: &secrets::Redactor,
-    ) {
-        // A close takes the brief's lock after the tab is no longer open,
-        // so it releases what is kept here.
-        let tabs = lock(tabs);
-        if tabs.is_open(tab) {
-            lock(&self.brief).secret_workflow(access, tab, redactor);
-        }
-    }
-
     /// Names its workspace's tabs, once.
     fn follow(self: &Arc<Self>, tabs: &Arc<std::sync::Mutex<tab_lifecycle::Tabs>>) {
         let _ = self.tabs.set(Arc::downgrade(tabs));
@@ -1041,15 +1025,45 @@ impl Stream {
         lock(tabs).on_open(Box::new(move |tab| stream.release(tab)));
     }
 
-    /// Drops what secret workflows left of `tab`. Called holding the tabs.
-    fn release(&self, tab: &str) {
-        lock(&self.brief).closed(tab);
-        self.tab_secrets.close(tab);
+    /// A secret workflow starts on `tab`: what it types stays hidden in
+    /// replies about the tab, and with `brief` in its briefs, until the tab
+    /// closes and the workflow ended.
+    fn secret_workflow(
+        &self,
+        access: &Access,
+        tab: &str,
+        redactor: &Arc<secrets::Redactor>,
+        brief: bool,
+    ) -> Result<SecretWorkflow<'_>, ErrorBody> {
+        let tabs = self.tabs.get().and_then(std::sync::Weak::upgrade);
+        // No tab opens or closes between the steps.
+        let _tabs = tabs.as_deref().map(lock);
+        let running = self.tab_secrets.run(tab, redactor)?;
+        if brief {
+            lock(&self.brief).secret_workflow(access, tab, redactor);
+        }
+        Ok(SecretWorkflow {
+            _running: running,
+            _ended: SecretsEnd {
+                stream: self,
+                tab: tab.to_owned(),
+            },
+        })
     }
 
-    /// The close of `tab` came through. A window may have lent the tab again
-    /// since; then this was done as it opened ([`tab_lifecycle::Tabs`]), and
-    /// what is kept now is the new tab's (#1030).
+    /// Drops what secret workflows left of `tab`, unless one still runs: it
+    /// can go on in a tab that opens under the same id. Called holding the
+    /// tabs.
+    fn release(&self, tab: &str) {
+        if !self.tab_secrets.runs(tab) {
+            lock(&self.brief).closed(tab);
+            self.tab_secrets.close(tab);
+        }
+    }
+
+    /// The close of `tab` came through, or its secret workflow ended. A
+    /// window may have lent the tab again since the close; then what is kept
+    /// is the new tab's (#1030), and [`Stream::follow`] released the rest.
     fn release_closed(&self, tab: &str) {
         let tabs = self.tabs.get().and_then(std::sync::Weak::upgrade);
         let tabs = tabs.as_deref().map(lock);
@@ -1058,15 +1072,13 @@ impl Stream {
         }
     }
 
-    /// The stream may have lost closes: drops what [`Stream::release`] would
-    /// have of every tab that is no longer open.
+    /// The stream may have lost closes.
     fn release_lost(&self) {
-        let Some(tabs) = self.tabs.get().and_then(std::sync::Weak::upgrade) else {
-            return;
-        };
-        let tabs = lock(&tabs);
-        lock(&self.brief).retain(|tab| tabs.is_open(tab));
-        self.tab_secrets.retain(|tab| tabs.is_open(tab));
+        let mut kept = self.tab_secrets.kept();
+        kept.extend(lock(&self.brief).kept());
+        for tab in kept {
+            self.release_closed(&tab);
+        }
     }
 
     /// Lets the engine events of browser `generation` in.
@@ -1141,6 +1153,24 @@ impl Stream {
                 self.send(Event::TabClosed { tab });
             }
         }
+    }
+}
+
+/// A secret workflow running on a tab. Dropped in this order: it counts as
+/// ended before what it left is looked at.
+struct SecretWorkflow<'a> {
+    _running: secrets::Running<'a>,
+    _ended: SecretsEnd<'a>,
+}
+
+struct SecretsEnd<'a> {
+    stream: &'a Stream,
+    tab: String,
+}
+
+impl Drop for SecretsEnd<'_> {
+    fn drop(&mut self) {
+        self.stream.release_closed(&self.tab);
     }
 }
 
@@ -4899,12 +4929,8 @@ impl Service {
             None => None,
             Some(r) => {
                 let _ordered = entry.events.tab_secrets.recording.lock().await;
-                let running = entry.events.tab_secrets.run(&client, r)?;
-                if caps.contains(&Capability::Traffic) {
-                    let tabs = &entry.tabs;
-                    entry.events.brief_secrets(tabs, access, &client, r);
-                }
-                Some(running)
+                let brief = caps.contains(&Capability::Traffic);
+                Some(entry.events.secret_workflow(access, &client, r, brief)?)
             }
         };
         let untaken = {

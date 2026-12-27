@@ -150,9 +150,12 @@ impl Tabs {
     }
 
     /// The engine saw a client's close; the service knows that client was
-    /// the person, through the shell holding the host token.
+    /// the person, through the shell holding the host token. One open now
+    /// was lent again since: engines report a close before they answer it.
     pub(crate) fn closed_by_person(&mut self, tab: &str) {
-        self.open.retain(|id| id != tab);
+        if self.is_open(tab) {
+            return;
+        }
         match self.closed.iter_mut().find(|(id, _)| id == tab) {
             Some((_, reason)) => *reason = CloseReason::Person,
             None => self.remember(tab.to_owned(), CloseReason::Person),
