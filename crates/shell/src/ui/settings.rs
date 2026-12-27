@@ -1,14 +1,16 @@
 //! The settings: a list of sections, a search over their rows, and the
 //! controls for `settings.toml`. A window adds what only its system has.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use clast_browser_sdk::settings::{self as service, Key, Setting};
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, ScrollAnchor,
-    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, ScrollHandle,
+    SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
     Disableable as _, Icon, Selectable as _, Sizable as _,
@@ -102,6 +104,13 @@ pub(crate) enum Restart {
     Refused(String),
 }
 
+/// The row the person looked for.
+struct Mark {
+    target: Target,
+    /// How far the page scrolled to show the row; `None` until it has.
+    shown_at: Rc<Cell<Option<gpui::Pixels>>>,
+}
+
 /// The view's parts: the sections ([`Self::nav`]), the search field
 /// ([`Self::search_field`]) and the section on show ([`Self::page`]). The
 /// window places them.
@@ -110,7 +119,7 @@ pub(crate) struct SettingsView {
     offer: Offer,
     section: Section,
     search: Entity<InputState>,
-    mark: Option<(Target, ScrollAnchor)>,
+    mark: Option<Mark>,
     scroll: ScrollHandle,
     /// Gets the focus once a search is over.
     focus: FocusHandle,
@@ -302,7 +311,7 @@ impl SettingsView {
 
     /// The setting the person looked for, until they do something else.
     pub fn marked(&self) -> Option<(Section, Target)> {
-        Some((self.section, self.mark.as_ref()?.0))
+        Some((self.section, self.mark.as_ref()?.target))
     }
 
     /// Whether the hits of a search show in place of the section.
@@ -405,16 +414,10 @@ impl SettingsView {
     ) {
         self.end_search(window, cx);
         self.show_section(section, Some(target), cx);
-        let anchor = ScrollAnchor::for_handle(self.scroll.clone());
-        if target != Target::Section {
-            let anchor = anchor.clone();
-            // Give the new section a layout before the anchor reads its position.
-            window.on_next_frame(move |window, cx| {
-                anchor.scroll_to(window, cx);
-                window.on_next_frame(|window, _| window.refresh());
-            });
-        }
-        self.mark = Some((target, anchor));
+        self.mark = Some(Mark {
+            target,
+            shown_at: Rc::default(),
+        });
         self.focus.focus(window, cx);
     }
 
@@ -425,17 +428,47 @@ impl SettingsView {
     }
 
     pub fn mark_row(&self, target: Target, row: impl IntoElement) -> AnyElement {
-        if let Some((_, anchor)) = self.mark.as_ref().filter(|(marked, _)| *marked == target) {
+        if let Some(mark) = self.mark.as_ref().filter(|mark| mark.target == target) {
             div()
                 .id("marked-setting")
+                .debug_selector(|| "marked-setting".to_owned())
+                .relative()
                 .bg(theme::SURFACE_3)
                 .rounded(theme::RADIUS_SM)
-                .anchor_scroll(Some(anchor.clone()))
                 .child(row)
+                .when(target != Target::Section, |row| {
+                    row.child(self.keep_in_view(mark.shown_at.clone()))
+                })
                 .into_any_element()
         } else {
             row.into_any_element()
         }
+    }
+
+    /// Fills the marked row and scrolls the page to it, again when what is
+    /// above it grows, until the person scrolls.
+    fn keep_in_view(&self, shown_at: Rc<Cell<Option<gpui::Pixels>>>) -> impl IntoElement + use<> {
+        let scroll = self.scroll.clone();
+        gpui::canvas(
+            move |row, window, cx| {
+                let at = scroll.offset();
+                if shown_at.get().is_some_and(|shown| shown != at.y) {
+                    return;
+                }
+                let above = row.top() - scroll.bounds().top() - at.y;
+                let to = (-above).clamp(-scroll.max_offset().y, px(0.));
+                shown_at.set(Some(at.y));
+                // Less than a point is rounding, and would never settle.
+                if (to - at.y).abs() >= px(1.) {
+                    shown_at.set(Some(to));
+                    scroll.set_offset(gpui::point(at.x, to));
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
     }
 
     /// Takes what the service runs with; `None` when it does not answer.
@@ -737,6 +770,10 @@ impl SettingsView {
                     .ghost()
                     .small()
                     .w_full()
+                    // A long title takes a second line.
+                    .h_auto()
+                    .min_h_6()
+                    .py_0p5()
                     .accessibility_label(format!("{}, {}", entry.title, entry.section.label()))
                     // The button centres its content, so one child fills it.
                     .child(
@@ -744,8 +781,16 @@ impl SettingsView {
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .gap_2()
-                            .child(div().text_color(theme::FG).child(entry.title.clone()))
+                            .flex_wrap()
+                            .gap_x_2()
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("settings-result-{index}"))
+                                    .max_w_full()
+                                    .whitespace_normal()
+                                    .text_color(theme::FG)
+                                    .child(entry.title.clone()),
+                            )
                             .child(div().text_color(theme::FG_3).child(entry.section.label())),
                     )
                     .on_click(cx.listener(move |view, _, window, cx| view.jump(entry, window, cx)))
@@ -1099,7 +1144,7 @@ pub(crate) fn setting_row(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::cell::RefCell;
 
     use clast_browser_sdk::settings::Source;
     use gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, point};
@@ -1494,6 +1539,76 @@ mod tests {
                 assert!(narrow.size.width > px(150.), "{selector}: {narrow:?}");
             }
         }
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
+    }
+
+    fn search(view: &Entity<SettingsView>, text: &str, cx: &mut VisualTestContext) {
+        let search = view.read_with(cx, |view, _| view.search.clone());
+        search.update_in(cx, |input, window, cx| {
+            input.focus(window, cx);
+            input.insert(text.to_owned(), window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_found_row_stays_in_view_while_the_rows_above_it_grow(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(OFFER, dir.path(), cx);
+        cx.simulate_resize(gpui::size(px(530.), px(200.)));
+        let report = |hint: &str| crate::agents::Report {
+            agent: crate::agents::Agent::Claude,
+            status: crate::agents::Status::Unknown(hint.to_owned()),
+            link: PathBuf::new(),
+            link_ready: false,
+            build: None,
+        };
+        let read = |reports: Vec<_>, cx: &mut VisualTestContext| {
+            let agents = view.read_with(cx, |view, _| view.agents.clone());
+            agents.update(cx, |agents, cx| {
+                agents.set_reports(reports);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let top = cx.debug_bounds("marked-setting").unwrap().top();
+            (top, view.read_with(cx, |view, _| view.scroll.offset().y))
+        };
+
+        search(&view, "frames", cx);
+        press(cx, "enter");
+        let (top, before) = read(vec![report("short")], cx);
+        assert!(top.abs() < px(1.), "{top:?}");
+        let (top, after) = read(vec![report(&"long ".repeat(200)); 3], cx);
+        assert!(after < before - px(200.), "{before:?} {after:?}");
+        assert!(top.abs() < px(1.), "{top:?}");
+
+        // A person who scrolled stays where they are.
+        cx.simulate_event(gpui::ScrollEvent {
+            position: point(px(400.), px(100.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(50.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let there = view.read_with(cx, |view, _| view.scroll.offset().y);
+        assert_eq!(there, after + px(50.));
+        let (_, still) = read(vec![report(&"long ".repeat(400)); 3], cx);
+        assert_eq!(still, there);
+    }
+
+    #[gpui::test]
+    fn a_long_result_of_a_search_wraps(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(OFFER, dir.path(), cx);
+        cx.update(|_, cx| theme::set_interface_size(150, cx));
+        search(&view, "frames", cx);
+        let one_line = cx.debug_bounds("settings-result-0").unwrap().size.height;
+        cx.simulate_resize(gpui::size(px(480.), px(900.)));
+        cx.run_until_parked();
+        let title = cx.debug_bounds("settings-result-0").unwrap();
+        assert!(title.size.height > one_line, "{title:?}");
+        assert!(title.right() <= px(480.) - theme::ui(28.), "{title:?}");
+        let next = cx.debug_bounds("settings-result-1").unwrap();
+        assert!(title.bottom() <= next.top(), "{title:?} {next:?}");
         cx.update(|_, cx| theme::set_interface_size(100, cx));
     }
 
