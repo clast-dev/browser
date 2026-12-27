@@ -160,6 +160,8 @@ origin and ask the person where to save the download or which files to
 choose. Send `AppAnswer::Save` or `AppAnswer::Files` with absolute paths
 on the service's machine. Send `AppAnswer::Refuse` when the person cancels.
 Set `replace` only when the person approved replacing the existing file.
+The workspace's agents see that a download was saved, not where. To let them
+read the path too, save with `AppHost::save_for_agents`.
 Dismiss any open prompt on `Event::AppRequestEnded`. Another app may have
 answered first. `Event::AppDownloadEnded` says once whether an approved
 download was saved. To stop taking prompts and still hear that, call

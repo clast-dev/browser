@@ -6,8 +6,8 @@ use crate::host::BrowserApp;
 use crate::{
     AppAnswer, Client, DevServerProject, DriveInput, Error, ErrorBody, ErrorCode, Event,
     GrantEntry, HistoryEntry, JoinGrant, JoinRole, JoinScope, Op, Popup, ProfileHost, Reply,
-    Result, Screenshot, SessionInfo, Stats, StreamTransport, Tab, TabSummary, WaitingSession,
-    Watch, WatchedDialogState, WorkspaceGrant, settings, unexpected,
+    Result, Screenshot, SecretValue, SessionInfo, Stats, StreamTransport, Tab, TabSummary,
+    WaitingSession, Watch, WatchedDialogState, WorkspaceGrant, settings, unexpected,
 };
 
 /// A connection that answers a workspace's downloads and file pickers.
@@ -54,9 +54,29 @@ impl AppHost {
 
     /// Answer an open request. The first valid answer counts.
     pub async fn answer(&mut self, request: u64, answer: AppAnswer) -> Result<()> {
-        self.transport
-            .exchange(Op::AnswerAppRequest { request, answer }, &mut self.events)
-            .await
+        self.send(request, answer, false).await
+    }
+
+    /// Save a download at `path`, and let the workspace's agents read that path
+    /// once the file is there ([`Client::list_downloads`]). A service without
+    /// that call saves the file and shares nothing.
+    pub async fn save_for_agents(
+        &mut self,
+        request: u64,
+        path: SecretValue,
+        replace: bool,
+    ) -> Result<()> {
+        let answer = AppAnswer::Save { path, replace };
+        self.send(request, answer, true).await
+    }
+
+    async fn send(&mut self, request: u64, answer: AppAnswer, share_path: bool) -> Result<()> {
+        let op = Op::AnswerAppRequest {
+            request,
+            answer,
+            share_path,
+        };
+        self.transport.exchange(op, &mut self.events).await
     }
 
     /// Leave open and new requests to other apps, or without one to a refusal,

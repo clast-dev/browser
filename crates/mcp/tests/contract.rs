@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clast_browser_engine::{Capability, Engine};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
@@ -1314,6 +1314,7 @@ async fn lists_the_tools() {
             "select_option",
             "paste",
             "upload",
+            "downloads",
             "answer_dialog",
             "screenshot",
             "compare_screenshots",
@@ -1726,6 +1727,28 @@ async fn tabs_lists_and_close_removes() {
                 .is_some_and(|t| t.starts_with("browser: chromium headless")),
             "{last}"
         );
+    }
+}
+
+#[tokio::test]
+async fn downloads_lists_what_became_of_each_without_asking_the_agent() {
+    let browser = browser().await;
+    let mut mcp = Mcp::start(browser.state.path()).await;
+    assert_eq!(mcp.ok("downloads", json!({})).await, "no downloads");
+    let page = "data:text/html,<a download=a.txt href='data:text/plain,x'>Get it</a>";
+    mcp.ok("open", json!({ "url": page })).await;
+    let page = mcp.ok("snapshot", json!({ "tab": "t1" })).await;
+    let link = ref_of(&page, "link \"Get it\"");
+    mcp.ok("click", json!({ "tab": "t1", "ref": link })).await;
+    let refused = "download 1 of tab t1: refused, because no app was attached";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let listed = mcp.ok("downloads", json!({})).await;
+        if listed.contains(refused) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{listed}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

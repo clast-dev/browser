@@ -4200,6 +4200,14 @@ impl Service {
                 let deleted = test_sign_in::delete(&self.files_dir, &id.0);
                 return (deleted.map(|()| Reply::Done), None);
             }
+            Op::ListDownloads => {
+                let to_agent = !matches!(
+                    access,
+                    Access::Feature(_) | Access::App(_) | Access::Tab { .. }
+                );
+                let downloads = ws.events.apps.downloads(to_agent);
+                return (Ok(Reply::Downloads { downloads }), None);
+            }
             Op::Receipt { action } => {
                 let limits = *lock(&self.receipt_limits);
                 return (ws.receipts.lookup(&action, limits), None);
@@ -4960,6 +4968,7 @@ impl Service {
             | Op::AttachProfile
             | Op::AttachApp { .. }
             | Op::AnswerAppRequest { .. }
+            | Op::ListDownloads
             | Op::DetachApp
             | Op::JournalList
             | Op::JournalShow { .. }
@@ -10619,6 +10628,7 @@ async fn hide_held(shown: Option<&Shown<'_>>, reply: &mut Reply) {
         | Reply::CertificateHosts(_)
         | Reply::TestSetup(_)
         | Reply::TestSignIn(_)
+        | Reply::Downloads { .. }
         | Reply::Accessibility(_)
         | Reply::Recording(_)
         | Reply::Usage(_)
@@ -11402,6 +11412,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::AttachProfile
         | Op::AttachApp { .. }
         | Op::AnswerAppRequest { .. }
+        | Op::ListDownloads
         | Op::DetachApp
         | Op::JournalList
         | Op::JournalShow { .. }
@@ -11536,6 +11547,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::AttachProfile
         | Op::AttachApp { .. }
         | Op::AnswerAppRequest { .. }
+        | Op::ListDownloads
         | Op::DetachApp
         | Op::JournalList
         | Op::JournalShow { .. }
@@ -11638,6 +11650,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::RevokeSiteSignin { .. }
         | Op::Receipt { .. } => return None,
         Op::RequestSiteSignin { .. } => Capability::SiteCookies,
+        Op::ListDownloads => Capability::Downloads,
         Op::SaveTestSignIn { .. } | Op::RestoreTestSignIn { .. } | Op::DeleteTestSignIn { .. } => {
             Capability::TestSignIn
         }
