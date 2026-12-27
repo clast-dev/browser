@@ -2031,11 +2031,12 @@ points inside an element, named in the element's own frame:
   within 5 s answers `outcome_unknown`.
   A host also declares `pointer_hold` to support `down` across calls.
   Hosted WebKit needs unit page zoom for pointer input and element
-  screenshots. Its screenshots can capture elements that fit inside the
-  view after scrolling, and full pages up to 14,400 pixels a side and about
-  33.5 million in all. A page that overflows the view is captured without
-  scrolling or resizing it, at one pixel per view point, so on a Retina
-  display its image is half the scale of a viewport screenshot. No image
+  screenshots. Its screenshots can capture elements up to 4,096 pixels a
+  side and about 8.4 million in all, and full pages up to 14,400 pixels a
+  side and about 33.5 million in all. A page that overflows the view, or an
+  element that is not all in view, is captured without scrolling or resizing
+  the page, at one pixel per view point, so on a Retina display its image is
+  half the scale of a viewport screenshot. No image
   may be larger than 44 MiB. A screenshot WebKit cannot take answers
   `unsupported` with the reason or limit.
   Wheel turns scroll at the placed point, including
@@ -2851,10 +2852,13 @@ recording, and a tab that is recording is never unloaded while idle.
 
 Use `clast-browser screenshot TAB FILE --full-page` to capture a whole page.
 Omit the flag for the viewport, or use `--ref REF` for one element. On
-Chromium, a screenshot of an element does not scroll the page. If a scrolling
-part of the page cuts the element off, that part moves for the capture and then
-back. Content that loads or appears only once it is scrolled into view can be
-missing: scroll the element into view first with `pointer`'s
+Chromium and hosted WebKit, a screenshot of an element does not scroll the page.
+If a scrolling part of the page cuts the element off, that part moves for the
+capture and then back. On WebKit the person can see that for a moment, and with
+a WebKit older than Safari 26 a part in a closed shadow root does not move, so
+the picture lacks what it cuts off. An element larger than the part shows only
+as far as the part does. Content that loads or appears only once it is scrolled
+into view can be missing: scroll the element into view first with `pointer`'s
 `scroll_into_view`. A bar fixed over the element shows in the picture. Use
 `clast-browser compare-screenshots BEFORE AFTER [--diff FILE]` to compare two
 local PNGs without connecting to the service. It prints width and height,

@@ -337,7 +337,7 @@ impl WebKitContext {
             .await?;
         let png = match shot.image {
             Image::Png(png) => png,
-            Image::Pdf(pdf) => full_page::png(pdf, by).await?,
+            Image::Pdf(pdf, part) => full_page::png(pdf, part, by).await?,
         };
         if png.len() > MAX_PNG {
             return Err(EngineError::CannotCapture(format!(

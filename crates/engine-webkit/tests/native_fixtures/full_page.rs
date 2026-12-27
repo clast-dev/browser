@@ -92,6 +92,7 @@ pub(super) fn exercise_full_page(mtm: MainThreadMarker, runtime: &Runtime, run_l
 
     // An element capture records its crop in document coordinates, as
     // Chromium does, so a scroll between two captures keeps them comparable.
+    // Out of view it is drawn, and the page stays (#808).
     eval(
         run_loop,
         &view,
@@ -107,7 +108,7 @@ pub(super) fn exercise_full_page(mtm: MainThreadMarker, runtime: &Runtime, run_l
         super::ref_of(line).to_owned()
     };
     let mut crops = Vec::new();
-    for scroll in [600, 700] {
+    for scroll in [600, 700, 0, 910] {
         eval(run_loop, &view, &format!("scrollTo(0, {scroll}); ''"));
         let (context, tab, probe) = (context.clone(), tab.clone(), probe.clone());
         let shot = run_on_worker(runtime, run_loop, async move {
@@ -115,8 +116,10 @@ pub(super) fn exercise_full_page(mtm: MainThreadMarker, runtime: &Runtime, run_l
         })
         .expect("capture the probe");
         crops.push(shot.geometry.expect("WebKit measures the crop").crop);
+        let at = eval(run_loop, &view, "String(scrollY)");
+        assert_eq!(at, scroll.to_string(), "the page moved");
     }
-    assert_eq!(crops, [[20.0, 900.0, 120.0, 30.0]; 2]);
+    assert_eq!(crops, [[20.0, 900.0, 120.0, 30.0]; 4]);
     window.close();
     println!("full-page screenshots passed");
 }
