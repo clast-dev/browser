@@ -27,7 +27,9 @@ pub use accessibility::{
 };
 pub use capability::Capability;
 mod app_requests;
-pub use app_requests::{AppAnswer, AppRequestEnd, AppWant, FileActivity, FileOutcome};
+pub use app_requests::{
+    AppAnswer, AppRequestEnd, AppWant, Download, DownloadState, FileActivity, FileOutcome,
+};
 pub use certificate_hosts::{CertificateHosts, MAX_CERTIFICATE_HOSTS};
 pub use request_rules::{
     MAX_REQUEST_RULES, MAX_RULE_BODY, MAX_RULE_HEADER_VALUE, MAX_RULE_HEADERS, MAX_RULE_URL,
@@ -2702,7 +2704,14 @@ pub enum Op {
     AnswerAppRequest {
         request: u64,
         answer: AppAnswer,
+        /// The workspace's agents may read where the download was saved
+        /// ([`Op::ListDownloads`]). Only with [`AppAnswer::Save`]. An older
+        /// service shares nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        share_path: bool,
     },
+    /// The workspace's latest downloads, oldest first. Starts no browser.
+    ListDownloads,
     /// This connection answers no more requests. It stays open and hears how
     /// approved downloads end ([`Event::AppDownloadEnded`]). Without another
     /// app the workspace's open requests are refused.
@@ -5207,6 +5216,10 @@ pub enum Reply {
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
     CertificateHosts(CertificateHosts),
+    /// Answers [`Op::ListDownloads`].
+    Downloads {
+        downloads: Vec<Download>,
+    },
     PageScript(PageScriptResult),
     TestSetup(TestSetup),
     RequestRules(RequestRules),

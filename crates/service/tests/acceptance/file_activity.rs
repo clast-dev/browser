@@ -1,7 +1,8 @@
 use super::*;
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, hold_chrome};
 use clast_browser_sdk::{
-    AppAnswer, AppHost, AppRequestEnd, AppWant, DriveInput, FileActivity, FileOutcome, SecretValue,
+    AppAnswer, AppHost, AppRequestEnd, AppWant, DownloadState, DriveInput, FileActivity,
+    FileOutcome, SecretValue,
 };
 use std::sync::Arc;
 use tokio::sync::{Notify, oneshot};
@@ -574,6 +575,109 @@ async fn chromium_saves_an_approved_download_and_refuses_new_ones_after_the_app_
 }
 
 #[tokio::test]
+async fn chromium_tells_agents_where_an_approved_download_is() {
+    let (service, (base, _, _)) = (Service::start().await, fixture().await);
+    let Workspace {
+        mut agent,
+        mut app,
+        mut events,
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let mut other = workspace(&service.socket, &service.owner_token()).await;
+    let page = format!("{base}/file-activity.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let [first, second] = ["fixture.txt", "fixture (1).txt"].map(|name| output.path().join(name));
+    assert!(agent.list_downloads().await.unwrap().is_empty());
+
+    // Two of one name: the second does not take the place of the first, and
+    // its failure names no path.
+    let shown = |path: &Path| Some(path.to_str().unwrap().to_owned());
+    let mut expected = Vec::new();
+    for (target, outcome, state, path_shown) in [
+        (
+            &first,
+            FileOutcome::Finished,
+            DownloadState::Finished,
+            shown(&first),
+        ),
+        (&first, FileOutcome::Failed, DownloadState::Failed, None),
+        (
+            &second,
+            FileOutcome::Finished,
+            DownloadState::Finished,
+            shown(&second),
+        ),
+    ] {
+        click(&mut agent, &tab, "Download a file").await;
+        let (id, ..) = request(&mut app).await;
+        let last = agent.list_downloads().await.unwrap().pop().unwrap();
+        assert_eq!((last.state, last.path), (DownloadState::Asked, None));
+        app.save_for_agents(id, path(target), false).await.unwrap();
+        activity(&mut events, FileActivity::Download, outcome).await;
+        expected.push((tab.0.clone(), state, path_shown));
+        assert_eq!(listed(&mut agent).await, expected);
+        assert_eq!(std::fs::read(&first).unwrap(), b"download bytes");
+    }
+    assert_eq!(std::fs::read(&second).unwrap(), b"download bytes");
+
+    // One that its app keeps to itself, and one that it refuses.
+    let kept = output.path().join("kept.txt");
+    let save = AppAnswer::Save {
+        path: path(&kept),
+        replace: false,
+    };
+    for (answer, outcome, state) in [
+        (save, FileOutcome::Finished, DownloadState::Finished),
+        (
+            AppAnswer::Refuse,
+            FileOutcome::Refused,
+            DownloadState::Refused,
+        ),
+    ] {
+        click(&mut agent, &tab, "Download a file").await;
+        let (id, ..) = request(&mut app).await;
+        app.answer(id, answer).await.unwrap();
+        activity(&mut events, FileActivity::Download, outcome).await;
+        expected.push((tab.0.clone(), state, None));
+        assert_eq!(listed(&mut agent).await, expected);
+    }
+
+    // A name that climbs out of a folder is no path when the app sees it.
+    let climbs = "data:text/html,<a download='../../climbs.txt' href='data:text/plain,x'>Climb</a>";
+    agent.navigate(&tab, climbs).await.unwrap();
+    click(&mut agent, &tab, "Climb").await;
+    let (_, _, _, want) = request(&mut app).await;
+    let AppWant::Download { filename, .. } = want else {
+        panic!("{want:?}");
+    };
+    assert!(!filename.contains(['/', '\\']), "{filename}");
+    // It ends with its page.
+    agent.navigate(&tab, &page).await.unwrap();
+    expected.push((tab.0.clone(), DownloadState::Cancelled, None));
+    assert_eq!(listed(&mut agent).await, expected);
+
+    app.close().await.unwrap();
+    click(&mut agent, &tab, "Download a file").await;
+    activity(&mut events, FileActivity::Download, FileOutcome::NoApp).await;
+    expected.push((tab.0.clone(), DownloadState::NoApp, None));
+    assert_eq!(listed(&mut agent).await, expected);
+    until(|| staged_files(service.state.path()).is_empty()).await;
+
+    // Of no other workspace, also with a tab of the same name.
+    let theirs = other.agent.open_tab(Some(&page)).await.unwrap();
+    assert_eq!(theirs, tab);
+    assert!(other.agent.list_downloads().await.unwrap().is_empty());
+}
+
+/// The workspace's downloads, without their ids, which grow.
+async fn listed(agent: &mut Client) -> Vec<(String, DownloadState, Option<String>)> {
+    let downloads = agent.list_downloads().await.unwrap();
+    assert!(downloads.is_sorted_by(|one, next| one.id < next.id));
+    let listed = downloads.into_iter().map(|d| (d.tab, d.state, d.path));
+    listed.collect()
+}
+
+#[tokio::test]
 async fn chromium_tells_the_agent_about_a_download_that_fails_before_the_answer() {
     let (service, (base, _, release)) = (Service::start().await, fixture().await);
     let Workspace {
@@ -594,6 +698,8 @@ async fn chromium_tells_the_agent_about_a_download_that_fails_before_the_answer(
             reason: AppRequestEnd::Cancelled,
         }
     );
+    let failed = (tab.0.clone(), DownloadState::Failed, None);
+    assert_eq!(listed(&mut agent).await, [failed]);
     until(|| staged_files(service.state.path()).is_empty()).await;
 }
 

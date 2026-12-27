@@ -160,6 +160,9 @@ pub trait AppRequests: Send + Sync + 'static {
     }
     /// A tab left its document or closed. `None` ends the whole context.
     fn cancel(&self, tab: Option<&TabId>);
+    /// The page of `request` went. Said before [`AppDecision::withdraw`], which
+    /// alone means that a download broke off.
+    fn page_went(&self, _request: u64) {}
     /// The person clicked or typed in the tab, whose view the engine hosts.
     fn person_acts(&self, _tab: &TabId) {}
     /// `request` is the one that led to it, if the app was asked. Its

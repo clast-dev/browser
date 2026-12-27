@@ -309,7 +309,7 @@ impl Page {
 }
 
 pub(super) struct Ui {
-    requests: Option<mpsc::Sender<Request>>,
+    pub(super) requests: Option<mpsc::Sender<Request>>,
     _quit: Option<gpui::Subscription>,
     _blur: gpui::Subscription,
     pub(super) tabs: Vec<Page>,

@@ -149,6 +149,7 @@ async fn app_requests_are_scoped_and_only_the_first_valid_answer_wins() {
         .request(Op::AnswerAppRequest {
             request,
             answer: AppAnswer::Refuse,
+            share_path: false,
         })
         .await
         .unwrap()

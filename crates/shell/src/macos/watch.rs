@@ -859,7 +859,6 @@ impl Shell {
             return;
         }
         self.recording.stop(cx);
-        self.keep_unfinished_note();
         self.reset_address_edit(cx);
         // Another tab of the same session leaves its open questions alone.
         let shown = self.showing.as_mut().filter(|s| s.session == session);
@@ -867,6 +866,7 @@ impl Shell {
         self.stop_showing();
         self.sessions.waking = None;
         if let Some(host) = super::engine_host::backstaged(cx, &session) {
+            self.keep_unfinished_note(cx);
             self.watching = None;
             let files = answers.filter(WatchedFiles::runs).or_else(|| {
                 let (files, start) = FilesStart::new(session.clone());
@@ -881,6 +881,7 @@ impl Shell {
         // A space no app hosts now, after the app or the service restarted:
         // shown once the service handed it to this app.
         if self.is_space(&session, cx) {
+            self.keep_unfinished_note(cx);
             self.watching = None;
             if self.revive(&session, cx) {
                 self.sessions.waking = Some((session, tab, banner));
@@ -903,7 +904,9 @@ impl Shell {
             drive: inputs,
             files: start_files,
         };
+        // Refused, the watch goes on, and so does what is written in it.
         if self.send(start, cx) {
+            self.keep_unfinished_note(cx);
             let before = self.watching.take().and_then(|watch| watch.files);
             self.watching = Some(Watching {
                 files: files.or(before),
@@ -932,7 +935,7 @@ impl Shell {
     pub fn stop_watching(&mut self, cx: &mut Context<Self>) {
         if self.watching.is_some() {
             self.recording.stop(cx);
-            self.keep_unfinished_note();
+            self.keep_unfinished_note(cx);
         }
         let waking = self.sessions.waking.take().is_some();
         if waking | self.watching.take().is_some() | self.stop_showing() {
@@ -1076,7 +1079,7 @@ impl Shell {
             }
             WatchUpdate::Ended(message) => {
                 self.recording.stop(cx);
-                self.keep_unfinished_note();
+                self.keep_unfinished_note(cx);
                 self.watching = None;
                 popup::dismiss();
                 self.error = Some(message);
