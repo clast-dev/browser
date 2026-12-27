@@ -173,12 +173,17 @@ impl crate::Shared {
             return Ok(());
         };
         // The overlay reports the cancel itself; the task sends the event.
-        // Under a dialog the page cannot run it: it runs once the dialog is
-        // gone, whoever asked, or the overlay would keep taking input.
+        // Under a dialog the page cannot run it: the pick ends without it, and
+        // the overlay goes once the dialog is gone.
         let cancel = json!({ "expression": cancel_src(pick), "contextId": context });
         match self.call(&tab, "Runtime.evaluate", cancel.clone()).await {
-            Err(EngineError::DialogOpen(_)) => {
+            Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {
                 self.after_dialog(&tab, "Runtime.evaluate", cancel);
+                let ended = lock(&tab).take_if(|p| p.id == pick);
+                if let Some(ended) = ended {
+                    ended.task.abort();
+                    self.send_cancelled(&tab, id);
+                }
                 return Ok(());
             }
             cancelled => cancelled?,
@@ -286,6 +291,11 @@ impl crate::Shared {
         let _ = self
             .unless_dialog(tab, async { cancel.await.map_err(crate::engine) })
             .await;
+        self.send_cancelled(tab, id);
+    }
+
+    /// Says that a pick is over which its own task no longer reports.
+    fn send_cancelled(&self, tab: &Tab, id: &TabId) {
         let open = tab.open.lock().unwrap_or_else(|e| e.into_inner());
         if *open {
             let kind = TabEventKind::PickCancelled;

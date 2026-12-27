@@ -1767,7 +1767,8 @@ While a dialog is open on a tab, every other change to it, from any
 connection, answers `dialog_open` before anything runs: `navigate`, `back`,
 `forward`, `reload`, `stop`, `click`, `type`, `press`, `fill`,
 `select_option`, `paste`, `pointer` (every gesture), `key_down`, `key_up`,
-`pick_start`, `pick_cancel` and workflows. Only `answer_dialog` and closing the tab pass. On Chromium
+`pick_start` and workflows. Only `answer_dialog`, `pick_cancel` and closing the
+tab pass. On Chromium
 the page is blocked, so reads that need it (`snapshot`, `screenshot`,
 `response_body`, `scripts`, a workflow's `wait` and `assert`) fail at once with
 `dialog_open` instead of hanging; tab info, the tab list, console and

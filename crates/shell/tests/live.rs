@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    Client, DriveInput, Endpoint, ErrorCode, Event, NoteImage, NoteStatus, Tab, WorkspaceEngine,
-    WorkspaceOptions,
+    Client, DriveInput, Endpoint, ErrorCode, Event, NoteImage, NoteStatus, Tab, Watch,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_shell::{
     Action, ActionError, DevServers, Frame, Load, NotesAction, PickerState, Repick, Session,
@@ -75,6 +75,15 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                     "<style>button { position: absolute; top: 0; width: 100px; height: 36px }</style>
                      <button>First</button><button disabled style='left: 100px'>Disabled</button>
                      <button style='left: 200px'>Last</button>"
+                } else if request.starts_with("GET /late ") {
+                    "<style>button { position: absolute; top: 0; left: 0; width: 100px; height: 36px }</style>
+                     <button onclick='out.textContent = `Clicks: ${++clicks}`'>First</button><output id='out'></output>
+                     <script>
+                       let clicks = 0;
+                       addEventListener('mousemove', (event) => {
+                         if (event.clientY > 300) setTimeout(() => alert('late'), 50);
+                       });
+                     </script>"
                 } else {
                     ""
                 };
@@ -1268,6 +1277,164 @@ async fn a_disabled_button_is_picked_and_the_next_click_counts() {
         let notes = added.frame.notes().items();
         let named = |note: &&clast_browser_sdk::Note| note.element.text.contains(name);
         assert_eq!(notes.iter().filter(named).count(), 1, "{name}: {notes:?}");
+    }
+}
+
+/// #904: a dialog that a timer opens during a pick keeps neither the person in
+/// the pick nor the agent out of the tab.
+#[tokio::test]
+async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Cancel,
+        Discard,
+        Watch,
+        Reply,
+    }
+
+    let url = format!("{}/late", fixtures(Arc::new(SlowPage::default())).await);
+    let (_daemon, endpoint) = daemon::start().await;
+    let mut owner = endpoint.driver().await.unwrap();
+    for end in [End::Cancel, End::Discard, End::Watch, End::Reply] {
+        let grant = owner
+            .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+            .await
+            .unwrap();
+        let mut agent = Client::connect(&endpoint.socket, &grant.token)
+            .await
+            .unwrap();
+        let tab = agent.open_tab(Some(&url)).await.unwrap();
+        let button = async |agent: &mut Client| {
+            let page = agent.snapshot(&tab).await.unwrap();
+            let (_, rest) = page.content.text.split_once("[ref=").unwrap();
+            let r#ref = rest.split(']').next().unwrap().to_owned();
+            (r#ref, page.revision)
+        };
+        let mut note = String::new();
+        if end == End::Reply {
+            let (first, revision) = button(&mut agent).await;
+            let created = agent
+                .notes()
+                .create_note(&tab, &first, revision, "Bigger", false);
+            note = created.await.unwrap().note;
+            let sent = agent.notes().send_notes().await.unwrap().remove(0);
+            let request = sent.request_revision.unwrap();
+            let ack = agent.notes().acknowledge_note_at(&note, request).await;
+            ack.unwrap();
+            let answer = agent.notes().answer_note_at(&note, request, "Done").await;
+            answer.unwrap();
+        }
+        let view = async || {
+            let watcher = endpoint.driver().await.unwrap();
+            let mut watch = Watch::open(watcher, &grant.workspace, &tab).await.unwrap();
+            watch.next().await.unwrap().unwrap().image
+        };
+
+        let (commands, received) = mpsc::unbounded_channel();
+        let (updates, mut shown) = mpsc::channel(64);
+        tokio::spawn(watched_notes::run(
+            endpoint.clone(),
+            grant.workspace.clone(),
+            tab.clone(),
+            received,
+            updates,
+            |update| update,
+        ));
+        let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
+        let mut see = async |ready: &dyn Fn(&Frame) -> bool| {
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let update = shown.recv().await.expect("the notes still run");
+                    assert_eq!(update.error, None, "{end:?}");
+                    if ready(&update.frame) {
+                        return update.frame;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{end:?}: the notes changed in time"))
+        };
+        let pick = || match end {
+            End::Reply => act(NotesAction::PickAgain {
+                note: note.clone(),
+                tab: tab.clone(),
+            }),
+            _ => act(NotesAction::Annotate(tab.clone())),
+        };
+        let input = |input| commands.send(NotesCommand::Input(input)).ok().unwrap();
+        // The note's badge is there before the pick.
+        see(&|frame| frame.notes().items().len() == usize::from(end == End::Reply)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let clean = view().await;
+
+        pick();
+        let picking = |frame: &Frame| frame.notes().picker(&tab) == Some(&PickerState::Picking);
+        let picked = |frame: &Frame| match end {
+            End::Reply => {
+                let repick = frame.notes().repick(&note);
+                repick.is_some_and(|repick| repick.picked.is_some() && !repick.picking)
+            }
+            _ => matches!(frame.notes().picker(&tab), Some(PickerState::Picked { .. })),
+        };
+        see(&picking).await;
+        if end != End::Cancel {
+            let [x, y] = [50.0, 18.0];
+            input(DriveInput::Click { x, y, count: 1 });
+            see(&picked).await;
+        }
+        if end == End::Reply {
+            pick();
+            see(&picking).await;
+        }
+        let (x, y, pressed) = (50.0, 400.0, false);
+        input(DriveInput::Move { x, y, pressed });
+        timeout(Duration::from_secs(10), async {
+            let mut driver = endpoint.driver().await.unwrap();
+            loop {
+                let state = driver.browser().watched_dialog(&grant.workspace, &tab);
+                if state.await.unwrap().dialog.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the page opened its dialog");
+
+        match end {
+            End::Cancel => act(NotesAction::CancelPick(tab.clone())),
+            End::Discard | End::Reply => act(NotesAction::Discard(tab.clone())),
+            End::Watch => {}
+        }
+        if end == End::Watch {
+            drop(commands);
+        } else {
+            let frame = see(&|frame| frame.notes().picker(&tab).is_none()).await;
+            assert!(
+                end != End::Reply || picked(&frame),
+                "the earlier pick stays"
+            );
+        }
+        timeout(Duration::from_secs(5), async {
+            while agent.answer_dialog(&tab, true, None).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{end:?}: the agent answers the dialog"));
+
+        // Neither an outline nor a picker is left.
+        timeout(Duration::from_secs(10), async {
+            while view().await != clean {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{end:?}: the page looks as before the pick"));
+        let (first, _) = button(&mut agent).await;
+        agent.click(&tab, &first).await.unwrap();
+        let page = agent.snapshot(&tab).await.unwrap().content.text;
+        assert!(page.contains("Clicks: 1"), "{end:?}: {page}");
     }
 }
 

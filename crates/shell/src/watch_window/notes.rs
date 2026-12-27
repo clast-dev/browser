@@ -393,22 +393,7 @@ impl WatchWindow {
 
     /// Escape and Cancel end the pick, and the words of its note go.
     pub(super) fn cancel_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.control.dialog.is_none() {
-            self.act_on_notes(NotesAction::Discard(self.tab.clone()), window, cx);
-            return;
-        }
-        // The service ends no pick under a dialog (#904). Hanging up does,
-        // and frees the tab.
-        self.notes.listener = None;
-        self.notes.adding = None;
-        if let Some(editor) = &mut self.notes.editor {
-            editor.settle(true, cx);
-        }
-        self.notes_ended(None, window, cx);
-        self.notes.error = None;
-        if self.notes.shown {
-            self.start_notes(window, cx);
-        }
+        self.act_on_notes(NotesAction::Discard(self.tab.clone()), window, cx);
     }
 
     /// Escape in the panel ends a pick, but no note that has its editor.
@@ -455,11 +440,6 @@ impl WatchWindow {
                 self.start_pick(action.clone(), window, cx);
             }
             NotesEvent::Act(NotesAction::Discard(_)) => self.cancel_pick(window, cx),
-            NotesEvent::Act(NotesAction::DropPick)
-                if self.annotating() && self.control.dialog.is_some() =>
-            {
-                self.cancel_pick(window, cx);
-            }
             NotesEvent::Act(action) => {
                 let sent = self.act_on_notes(action.clone(), window, cx);
                 if matches!(
@@ -1756,7 +1736,8 @@ mod tests {
                 continue;
             }
             click(cx, "cancel-note");
-            assert!(sent.notes.is_closed(), "the service still has the pick");
+            assert!(matches!(sent.act(), Some(NotesAction::Discard(_))));
+            update(&view, &blank(), None, Done::Annotate, cx);
             view.read_with(cx, |view, cx| {
                 assert!(!view.annotating() && view.notes.unsent(cx).is_none());
                 assert_eq!(view.dialog_advice(cx), "Take control to answer.");

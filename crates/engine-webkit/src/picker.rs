@@ -244,6 +244,11 @@ impl Picker {
 
     pub(super) fn invalidate(&self, view: &WKWebView) {
         self.ivars().picked.borrow_mut().clear();
+        self.end(view);
+    }
+
+    /// Ends the pick now. The page takes its overlay away when it can.
+    pub(super) fn end(&self, view: &WKWebView) {
         if let Some(active) = self.ivars().active.get() {
             self.cancel_id(active.id);
             self.clear_overlay(view, active.id);

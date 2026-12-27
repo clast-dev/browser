@@ -1341,10 +1341,17 @@ impl Context for WebKitContext {
     }
 
     async fn pick_cancel(&self, tab: &TabId) -> Result<()> {
-        self.on_page(tab, "cancel pick", |view, delegate, reply| {
+        let cancelled = self.on_page(tab, "cancel pick", |view, delegate, reply| {
             delegate.picker().cancel(view, reply);
-        })
-        .await
+        });
+        match cancelled.await {
+            // The page cannot run it now. The overlay goes with the dialog.
+            Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {
+                lifecycle::end_pick(self.id, tab);
+                Ok(())
+            }
+            cancelled => cancelled,
+        }
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {

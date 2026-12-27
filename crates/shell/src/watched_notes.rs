@@ -97,7 +97,10 @@ pub async fn run<T: Send>(
                 command = commands.recv() => match command {
                     Some(command) => coalesce(command, &mut commands),
                     // The window is done with the tab.
-                    None => return Ok(()),
+                    None => {
+                        notes.session.clear_outline(&notes.tab).await;
+                        return Ok(());
+                    }
                 },
                 event = notes.session.recv() => vec![Work::Event(event?)],
             };

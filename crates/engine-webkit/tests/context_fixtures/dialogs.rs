@@ -174,6 +174,35 @@ pub(super) async fn dialogs_block_the_page_until_answered(engine: &WebKitEngine)
     println!("dialogs_block_the_page_until_answered passed");
 }
 
+/// The blocked page cannot run the picker's cancel, so the pick ends without it.
+pub(super) async fn a_pick_ends_under_a_dialog(engine: &WebKitEngine) {
+    let context = engine.create_context().await.unwrap();
+    let url = fixture_url("dialogs.html");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let mut events = context.events().unwrap();
+    let page = context.snapshot(&tab).await.unwrap().text;
+    let button = |name: &str| ref_of(page.lines().find(|l| l.contains(name)).unwrap()).to_owned();
+    context.click(&tab, &button("Slow")).await.unwrap();
+    context.pick_start(&tab).await.unwrap();
+    assert!(matches!(
+        next_dialog_event(&mut events).await,
+        TabEventKind::DialogOpened(_)
+    ));
+    let cancelled = async {
+        context.pick_cancel(&tab).await.unwrap();
+        while events.recv().await.unwrap().kind != TabEventKind::PickCancelled {}
+    };
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), cancelled).await;
+    assert!(cancelled.is_ok(), "the pick goes on behind the dialog");
+    assert!(context.dialog(&tab).await.unwrap().is_some());
+    context.answer_dialog(&tab, true, None).await.unwrap();
+    // The picker would keep this click from the page.
+    context.click(&tab, &button("Count")).await.unwrap();
+    let after = context.snapshot(&tab).await.unwrap().text;
+    assert!(after.contains("count 1"), "{after}");
+    println!("a_pick_ends_under_a_dialog passed");
+}
+
 /// The content process ending with a dialog open: the dialog closes, and
 /// the tab reloads instead of refusing with `DialogOpen` (#957).
 pub(super) fn a_crashed_page_takes_its_dialog_with_it(
