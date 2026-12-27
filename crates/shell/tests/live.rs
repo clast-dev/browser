@@ -71,6 +71,10 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                            document.querySelector('output').textContent = `Clicks: ${++clicks}`;
                          });
                      </script>"
+                } else if request.starts_with("GET /disabled ") {
+                    "<style>button { position: absolute; top: 0; width: 100px; height: 36px }</style>
+                     <button>First</button><button disabled style='left: 100px'>Disabled</button>
+                     <button style='left: 200px'>Last</button>"
                 } else {
                     ""
                 };
@@ -1200,6 +1204,78 @@ async fn a_note_follows_the_last_click_and_ended_notes_take_no_more() {
     revoked.await.unwrap();
     let (_, closed) = see(&|update| update.done == Done::Ended).await;
     assert!(closed, "a command sent now would go unanswered");
+}
+
+/// #541: a click on a disabled button picks nothing and nobody hears so. An
+/// Add says it once, and no later click passes for that one.
+#[tokio::test]
+async fn an_add_after_a_click_without_a_pick_is_refused_once() {
+    let url = format!("{}/disabled", fixtures(Arc::new(SlowPage::default())).await);
+    let (_daemon, endpoint) = daemon::start().await;
+    let mut owner = endpoint.driver().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let (commands, received) = mpsc::unbounded_channel();
+    let (updates, mut shown) = mpsc::channel(64);
+    tokio::spawn(watched_notes::run(
+        endpoint.clone(),
+        grant.workspace.clone(),
+        tab.clone(),
+        received,
+        updates,
+        |update| update,
+    ));
+    let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
+    let click = |x: f64| {
+        let input = DriveInput::Click {
+            x,
+            y: 18.0,
+            count: 1,
+        };
+        commands.send(NotesCommand::Input(input)).ok().unwrap();
+    };
+    let add = || {
+        act(NotesAction::Queue {
+            tab: tab.clone(),
+            text: "Make it green".into(),
+        });
+    };
+    let mut see = async |ready: &dyn Fn(&watched_notes::Update) -> bool| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = shown.recv().await.expect("the notes still run");
+                if ready(&update) {
+                    return update;
+                }
+            }
+        })
+        .await
+        .expect("the notes changed in time")
+    };
+    act(NotesAction::Annotate(tab.clone()));
+    click(50.0);
+    see(&|update| {
+        let picker = update.frame.notes().picker(&tab);
+        matches!(picker, Some(PickerState::Picked { .. }))
+    })
+    .await;
+    click(150.0);
+    add();
+    let refused = see(&|update| update.done == Done::Add).await;
+    assert!(refused.error.is_some());
+    assert!(refused.frame.notes().items().is_empty());
+    click(250.0);
+    add();
+    let added = see(&|update| update.done == Done::Add).await;
+    assert_eq!(added.error, None);
+    let note = &added.frame.notes().items()[0];
+    assert!(note.element.text.contains("First"), "{note:?}");
 }
 
 #[tokio::test]

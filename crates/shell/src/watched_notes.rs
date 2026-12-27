@@ -20,7 +20,7 @@ use crate::{Action, ActionError, Frame, NotesAction, PickerState, Session, Sessi
 const GRANT_NAME: &str = "Clast Browser notes";
 
 /// How long an Add waits for the pick of the click before it.
-const PICK_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const PICK_WAIT: Duration = Duration::from_secs(2);
 
 pub enum Command {
     Act(NotesAction),
@@ -182,6 +182,8 @@ struct Annotator {
     /// A click whose pick has not ended yet. A second one is dropped: the
     /// picker is gone until the pick starts again, so the page would get it.
     clicked: bool,
+    /// An Add waited in vain for the pick of that click.
+    waited: bool,
     /// A scroll moved the target since the window last heard.
     moved: bool,
 }
@@ -197,6 +199,7 @@ impl Annotator {
             tab,
             driving: false,
             clicked: false,
+            waited: false,
             moved: false,
         })
     }
@@ -241,7 +244,7 @@ impl Annotator {
             })?;
         }
         let adds = matches!(action, NotesAction::Queue { .. });
-        if adds && self.clicked {
+        if adds && self.clicked && !self.waited {
             self.await_pick().await?;
         }
         let picked = matches!(
@@ -266,14 +269,15 @@ impl Annotator {
     }
 
     /// Waits for what the person's last click picks: the note belongs there,
-    /// not on the element before.
+    /// not on the element before. A pick that is late still counts, so
+    /// `clicked` stays set. None comes for a click on a disabled button or in
+    /// a frame: another Add takes the element the window still shows.
     async fn await_pick(&mut self) -> Result<()> {
         let deadline = Instant::now() + PICK_WAIT;
-        while self.clicked {
+        while self.clicked && self.session.notes.picker(&self.tab).is_some() {
             let Ok(event) = timeout_at(deadline, self.session.recv()).await else {
-                // The next try takes the element the window shows.
-                self.clicked = false;
-                let message = "Your last click picked nothing. Check the element, then add again.";
+                self.waited = true;
+                let message = "Your last click has not picked an element. Add again to keep the note where it is, or cancel it.";
                 return Err(Error::Service(ErrorBody {
                     code: ErrorCode::Busy,
                     message: message.into(),
@@ -322,6 +326,7 @@ impl Annotator {
                     return Ok(());
                 }
                 self.clicked = true;
+                self.waited = false;
                 self.session.notes.clicked(&self.tab);
                 self.drive(input).await
             }

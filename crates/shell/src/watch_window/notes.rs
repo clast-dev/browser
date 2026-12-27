@@ -3,7 +3,7 @@
 //! [`watched_notes`] serves them on a connection of its own, which takes the
 //! tab while the person picks and writes.
 
-use std::sync::LazyLock;
+use std::{cell::RefCell, future::poll_fn, rc::Rc, sync::LazyLock};
 
 use clast_browser_sdk::{Bounds, DriveInput};
 use gpui::{
@@ -48,12 +48,17 @@ const LOW_BELOW: f32 = 320.;
 const UNSENT: &str = "Finish or cancel your note before you leave this tab.";
 const LOST: &str = "Dismiss the note that was not added before you leave this tab.";
 
-/// How many workers run. Each has a grant to give back.
-static WORKERS: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+/// Each worker that runs has one, and a grant to give back.
+static WORKERS: LazyLock<watch::Sender<()>> = LazyLock::new(watch::Sender::default);
 
 /// Waits until no worker runs.
 pub(super) async fn workers_done() {
-    let _ = WORKERS.subscribe().wait_for(|running| *running == 0).await;
+    WORKERS.closed().await;
+}
+
+/// `worker`, which counts as running until it ends in any way.
+async fn counted(worker: impl Future<Output = ()>, _running: watch::Receiver<()>) {
+    worker.await;
 }
 
 /// Where the editor for a new note is.
@@ -75,6 +80,8 @@ pub(super) struct Notes {
     frame: Frame,
     /// To the worker, once Annotate or the panel started it.
     commands: Option<mpsc::UnboundedSender<Command>>,
+    /// From it.
+    updates: Option<Rc<RefCell<mpsc::Receiver<watched_notes::Update>>>>,
     /// An Annotate the worker has not answered yet.
     arming: bool,
     editor: Option<Editor>,
@@ -144,6 +151,7 @@ impl Notes {
             focus: [cx.focus_handle(), cx.focus_handle()],
             frame: Frame::default(),
             commands: None,
+            updates: None,
             arming: false,
             editor: None,
             adding: None,
@@ -253,11 +261,16 @@ impl WatchWindow {
             return;
         }
         if self.notes.commands.is_some() {
-            // The one before ended, and its last update is still on the way.
+            // The one before ended. It answered what it did before it closed.
+            if let Some(updates) = self.notes.updates.take() {
+                while let Ok(update) = { updates.borrow_mut().try_recv() } {
+                    self.notes_update(update, window, cx);
+                }
+            }
             self.notes_ended(None, window, cx);
         }
         let (commands, received) = mpsc::unbounded_channel();
-        let (updates, mut updated) = mpsc::channel(64);
+        let (updates, updated) = mpsc::channel(64);
         let worker = watched_notes::run(
             self.link.endpoint.clone(),
             self.link.session.clone(),
@@ -266,14 +279,13 @@ impl WatchWindow {
             updates,
             |update| update,
         );
-        WORKERS.send_modify(|running| *running += 1);
-        self.link.tasks.spawn(async move {
-            worker.await;
-            WORKERS.send_modify(|running| *running -= 1);
-        });
+        let worker = counted(worker, WORKERS.subscribe());
+        self.link.tasks.spawn(worker);
+        let updated = Rc::new(RefCell::new(updated));
+        self.notes.updates = Some(updated.clone());
         self.notes.commands = Some(commands);
         self.notes.listener = Some(cx.spawn_in(window, async move |view, window| {
-            while let Some(update) = updated.recv().await {
+            while let Some(update) = poll_fn(|cx| updated.borrow_mut().poll_recv(cx)).await {
                 let shown = view.update_in(window, |view, window, cx| {
                     view.notes_update(update, window, cx);
                 });
@@ -498,9 +510,8 @@ impl WatchWindow {
             return;
         };
         self.notes.lost.extend(editor.unfinished(cx));
-        let field = editor.input.focus_handle(cx);
-        match &mut self.notes.viewer {
-            Some(viewer) if viewer.origin == field => viewer.origin = self.focus.clone(),
+        match &self.notes.viewer {
+            // It finds that the editor is gone when it closes.
             Some(_) => {}
             None if self.notes.focus[0].contains_focused(window, cx) => {}
             None => self.focus.focus(window, cx),
@@ -931,7 +942,11 @@ impl WatchWindow {
     pub(super) fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Viewer { view, origin, .. }) = self.notes.viewer.take() {
             view.update(cx, |view, cx| view.release(window, cx));
-            origin.focus(window, cx);
+            // It can have gone in the meantime, as a reply's field does.
+            match self.focus.contains(&origin, window) {
+                true => origin.focus(window, cx),
+                false => self.focus.focus(window, cx),
+            }
             cx.notify();
         }
     }
@@ -1312,6 +1327,56 @@ mod tests {
         assert!(viewer_has_keys(&view, cx), "the editor's end took the keys");
         cx.simulate_keystrokes("escape");
         view.update_in(cx, |view, window, _| assert!(view.focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn a_closed_capture_gives_no_keys_to_a_reply_that_is_gone(cx: &mut TestAppContext) {
+        let (view, _sent, cx) = noted(960., 650., 100, cx);
+        click(cx, "toggle-notes");
+        let frame = answered(true);
+        update(&view, &frame, None, Done::Other, cx);
+        click(cx, "note-reply-n1");
+        cx.simulate_input("Darker");
+        click(cx, "note-reply-send");
+        click(cx, "note-before-n1");
+        assert!(!leaves(&view, cx), "nobody knows yet that it was sent");
+        update(&view, &frame, None, Done::Edit, cx);
+        assert!(viewer_has_keys(&view, cx));
+        cx.simulate_keystrokes("escape");
+        view.update_in(cx, |view, window, _| assert!(view.focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn the_last_answers_of_an_ended_worker_count(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        let (updates, updated) = mpsc::channel(2);
+        let mut frame = blank();
+        pick(&mut frame, 100.);
+        update(&view, &frame, None, Done::Annotate, cx);
+        cx.simulate_input("Make it green");
+        click(cx, "add-note");
+        let added = watched_notes::Update {
+            frame: answered(false),
+            error: None,
+            done: Done::Add,
+        };
+        assert!(updates.try_send(added).is_ok());
+        sent.notes.close();
+        view.update(cx, |view, _| {
+            view.notes.updates = Some(Rc::new(RefCell::new(updated)));
+        });
+        click(cx, "toggle-notes");
+        view.read_with(cx, |view, _| assert!(view.notes.lost.is_empty()));
+        assert!(cx.debug_bounds("note-reply-n1").is_some(), "it is listed");
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_panics_no_longer_counts() {
+        let running = watch::Sender::default();
+        let worker = counted(async { panic!("on purpose") }, running.subscribe());
+        assert!(tokio::spawn(worker).await.is_err());
+        let done = tokio::time::timeout(std::time::Duration::from_secs(1), running.closed());
+        assert!(done.await.is_ok());
     }
 
     #[gpui::test]

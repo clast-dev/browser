@@ -64,6 +64,7 @@ use crate::watched_input::dialogs::{
 use crate::watched_input::{
     Composer, Composition, Field, PageCursor, page_point, page_point_clamped, visible_char,
 };
+use crate::watched_notes::PICK_WAIT;
 
 const BAR: f32 = 42.;
 const DIALOG_LINE_HEIGHT: f32 = 20.;
@@ -88,8 +89,9 @@ const UNSAVED_CLIP: &str = "Save or discard the recording before you leave this 
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
-/// How long an exit waits for what gives the notes' grants back.
-const EXIT_WAIT: Duration = Duration::from_secs(1);
+/// How long an exit waits for what gives the notes' grants back, which can be
+/// waiting for a pick itself.
+const EXIT_WAIT: Duration = PICK_WAIT.saturating_add(Duration::from_secs(1));
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
