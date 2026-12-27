@@ -1755,7 +1755,7 @@ fn profile_of(host: u32) -> PathBuf {
 }
 
 #[tokio::test]
-async fn a_killed_host_leaves_no_profile_after_the_next_start() {
+async fn a_killed_host_leaves_no_profile() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.firefox_workspace().await;
     let tab = ws
@@ -1774,8 +1774,11 @@ async fn a_killed_host_leaves_no_profile_after_the_next_start() {
     until_host_lost(&mut ws, &tab).await;
     gone(&everything, "the host and its Firefox").await;
 
-    service.firefox_workspace().await;
-    assert!(!profile.exists(), "{profile:?} outlived its host");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while profile.exists() {
+        assert!(Instant::now() < deadline, "{profile:?} outlived its host");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// What `dir` holds.
@@ -1846,7 +1849,8 @@ async fn a_service_stopped_while_firefox_starts_leaves_no_profile() {
     }
     exits_after(&mut service, "-TERM").await;
     assert_eq!(names_in(temp.path()), [""; 0]);
-    starting.await.unwrap().unwrap_err();
+    // It may have started just before the signal.
+    let _ = starting.await.unwrap();
 }
 
 #[tokio::test]

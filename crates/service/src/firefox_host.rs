@@ -21,7 +21,9 @@ use clast_browser_engine::{
     DialogKind as EngineDialogKind, Driven, Engine, EngineError, FileActivity, FileOutcome,
     TabEventKind, TabId, TabInfo,
 };
-use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, Status, ensure_firefox};
+use clast_browser_engine_firefox::{
+    CAPABILITIES, Firefox, FirefoxContext, Status, ensure_firefox, remove_profiles_of,
+};
 use clast_browser_engine_hosted::{HostedContext, holds_its_tab};
 use clast_browser_protocol::{
     AppAnswer, Area, Bounds, DialogKind, ErrorBody, ErrorCode, HostDialog, LoadState,
@@ -110,6 +112,11 @@ impl Launcher {
             tokio::select! {
                 _ = child.wait() => {}
                 _ = killed => terminate(&mut child).await,
+            }
+            // A host that was killed could not.
+            let removed = tokio::task::spawn_blocking(move || remove_profiles_of(pid)).await;
+            if let Ok(Err(e)) = removed {
+                eprintln!("clast-browserd: a Firefox profile stays in the temporary folder: {e}");
             }
             exited();
             drop(reaped);

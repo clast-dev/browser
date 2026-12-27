@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -273,8 +273,11 @@ impl Firefox {
     pub async fn launch_unless(exe: &Path, stopped: impl Future<Output = ()>) -> Result<Self> {
         let (removed, mut gone) = watch::channel(());
         let started = tokio::select! {
-            started = Self::start(exe, removed, gone.clone()) => started,
+            // First, so that a signal `stopped` waits for is handled before
+            // there is a profile.
+            biased;
             () = stopped => Err(engine("stopped while Firefox started")),
+            started = Self::start(exe, removed, gone.clone()) => started,
         };
         if started.is_err() {
             let _ = gone.changed().await;
@@ -443,21 +446,50 @@ fn new_profile(dir: &Path) -> Result<tempfile::TempDir> {
 
 /// Removes the profiles in `dir` whose owning process no longer runs.
 fn sweep_profiles(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let owner = name
-            .to_str()
-            .and_then(|n| n.strip_prefix(PROFILE_PREFIX))
-            .and_then(|n| n.split_once('-'))
-            .and_then(|(pid, _)| u32::try_from(pid.parse::<i32>().ok()?).ok());
-        if owner.is_some_and(|pid| pid > 0 && !clast_browser_os::process::exists(pid)) {
+    for (owner, profile) in profiles(dir) {
+        if !clast_browser_os::process::exists(owner) {
             // Another user's profile, or one already removed, stays an error
             // nobody needs to see.
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = std::fs::remove_dir_all(profile);
         }
+    }
+}
+
+/// The profiles in `dir`, each with the process that owns it.
+fn profiles(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let owned = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let (pid, _) = name
+            .to_str()?
+            .strip_prefix(PROFILE_PREFIX)?
+            .split_once('-')?;
+        let owner = u32::try_from(pid.parse::<i32>().ok()?).ok()?;
+        (owner > 0).then(|| (owner, entry.path()))
+    });
+    owned.collect()
+}
+
+/// How long the Firefox of a process that is gone gets to stop writing to its
+/// profile.
+const WRITERS_GONE: Duration = Duration::from_secs(2);
+
+/// Removes the profiles that process `owner`, now gone, left behind. Blocks.
+pub fn remove_profiles_of(owner: u32) -> std::io::Result<()> {
+    let deadline = Instant::now() + WRITERS_GONE;
+    loop {
+        let mut removed = Ok(());
+        for (of, profile) in profiles(&std::env::temp_dir()) {
+            if of == owner {
+                removed = removed.and(std::fs::remove_dir_all(profile));
+            }
+        }
+        if removed.is_ok() || Instant::now() >= deadline {
+            return removed;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
