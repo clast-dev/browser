@@ -181,6 +181,15 @@ impl Issued {
         }
     }
 
+    /// How a tab shows this grant's agent.
+    fn tab_agent(&self, id: &str) -> TabAgent {
+        TabAgent {
+            grant: id.to_owned(),
+            name: self.who.name.clone(),
+            mark: self.mark.clone(),
+        }
+    }
+
     /// The tab its code was for, of a tab grant.
     fn root(&self) -> Option<&str> {
         self.tab.as_ref().map(|share| share.root.as_str())
@@ -681,10 +690,15 @@ impl Pairing {
         st.grants.get(id).is_some_and(|g| g.tab.is_some())
     }
 
-    /// What the agents that claimed a tab have.
-    pub(crate) fn shared_tabs(&self) -> Vec<SharedTab> {
+    /// The agents that claimed a tab, first to last, and what each has.
+    pub(crate) fn shared_tabs(&self) -> Vec<(TabAgent, SharedTab)> {
         let st = self.state();
-        st.grants.values().filter_map(|g| g.tab.clone()).collect()
+        let mut claimed: Vec<_> = (st.grants.iter())
+            .filter_map(|(id, g)| Some((g.issued_at, g.tab_agent(id), g.tab.clone()?)))
+            .collect();
+        claimed.sort_by_key(|(at, ..)| *at);
+        let claimed = claimed.into_iter();
+        claimed.map(|(_, agent, share)| (agent, share)).collect()
     }
 
     pub(crate) fn stop_sharing(&self, tab: &str) -> Vec<[u8; 32]> {
@@ -769,11 +783,7 @@ impl Pairing {
 
     /// How a tab shows the agent of grant `id`, while it exists.
     pub(crate) fn tab_agent(&self, id: &str) -> Option<TabAgent> {
-        self.state().grants.get(id).map(|g| TabAgent {
-            grant: id.to_owned(),
-            name: g.who.name.clone(),
-            mark: g.mark.clone(),
-        })
+        self.state().grants.get(id).map(|g| g.tab_agent(id))
     }
 
     pub(crate) fn grants(&self) -> Vec<GrantEntry> {

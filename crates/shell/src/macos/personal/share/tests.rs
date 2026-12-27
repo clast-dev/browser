@@ -485,6 +485,17 @@ async fn the_person_holds_a_page_against_every_agent_that_reaches_it() {
     first.snapshot(&own).await.unwrap();
     assert!(second.snapshot(&tab).await.is_err(), "only its own tab");
 
+    // Each share names its own agent, whichever acted last.
+    f.run(&popup, Command::Hold(false));
+    let mut agents = Vec::new();
+    while agents.len() < 2 {
+        let state = f.state(|state| state.pages.contains_key(&popup)).await;
+        let agent = state.agent.expect("an agent claimed it").grant;
+        if !agents.contains(&agent) {
+            agents.push(agent);
+        }
+    }
+
     // The end of one share changes nothing for the other.
     f.run(&shared, Command::Stop);
     f.ended().await;

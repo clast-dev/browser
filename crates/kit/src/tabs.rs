@@ -79,6 +79,8 @@ pub struct TabRow {
     pub held_by_you: bool,
     /// The joined agent that opened this tab or last acted in it.
     pub agent: Option<TabAgent>,
+    /// The agents that have this tab from a code, as last listed.
+    pub shared_with: Vec<TabAgent>,
     pub navigation_error: Option<String>,
     /// `loading` as the browser reports it, without this window's own loads.
     browser_loading: bool,
@@ -96,9 +98,17 @@ impl TabRow {
             loading: false,
             held_by_you: false,
             agent: None,
+            shared_with: Vec::new(),
             navigation_error: None,
             browser_loading: false,
         }
+    }
+
+    /// Those with a code for the tab, and the one that acted last.
+    pub fn agents(&self) -> impl Iterator<Item = &TabAgent> {
+        let shared = |agent: &&TabAgent| self.shared_with.iter().any(|a| a.grant == agent.grant);
+        let other = self.agent.as_ref().filter(|agent| !shared(agent));
+        self.shared_with.iter().chain(other)
     }
 
     fn set_browser_loading(&mut self, loading: bool) {
@@ -115,6 +125,7 @@ impl From<TabSummary> for TabRow {
             can_go_back: tab.can_go_back,
             can_go_forward: tab.can_go_forward,
             agent: tab.agent,
+            shared_with: tab.shared_with,
             ..Self::new(tab.tab)
         }
     }
@@ -238,6 +249,17 @@ impl Tabs {
             .collect();
         if self.active().is_none() {
             self.active = self.tabs.first().map(|tab| tab.tab.clone());
+        }
+    }
+
+    /// Takes only who has each tab from the service's list. The tabs that
+    /// opened or closed since are left to their events.
+    pub(crate) fn share(&mut self, listing: Vec<TabSummary>) {
+        let mut listed: HashMap<_, _> = (listing.into_iter())
+            .map(|tab| (tab.tab.0, tab.shared_with))
+            .collect();
+        for row in &mut self.tabs {
+            row.shared_with = listed.remove(&row.tab.0).unwrap_or_default();
         }
     }
 
