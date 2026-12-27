@@ -75,6 +75,8 @@ const OFFER: Offer = Offer {
     },
     size_hint: None,
     restarts: false,
+    // Only the cursor preview moves, and the section is not here yet.
+    reduce_motion: || false,
 };
 
 /// What the window learns of the service's settings.
@@ -222,7 +224,7 @@ impl SettingsWindow {
             }
             // The view does all a section of this window needs, and the
             // window offers no restart.
-            SettingsEvent::Opened(..) | SettingsEvent::Restart => {}
+            SettingsEvent::Opened(_) | SettingsEvent::Restart => {}
         })
         .detach();
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
@@ -256,7 +258,7 @@ impl Render for SettingsWindow {
                 (
                     view.nav(collapsed, cx).into_any_element(),
                     view.search_field(),
-                    view.page(Own::default(), cx),
+                    view.page(Own::default(), window.viewport_size().height, cx),
                 )
             })
         });

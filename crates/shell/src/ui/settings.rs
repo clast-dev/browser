@@ -26,6 +26,7 @@ use crate::settings_search::{self, Entry, Target};
 use crate::{INTERFACE_SIZES, save_interface_size};
 
 pub(crate) mod agents;
+mod cursor;
 mod engines;
 
 /// How often an open view looks for hand edits to the files.
@@ -38,8 +39,8 @@ pub(crate) const SIZE: &str = "interface-size";
 /// What the person did that the view's window acts on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum SettingsEvent {
-    /// This section shows now, at this row if the person looked for one.
-    Opened(Section, Option<Target>),
+    /// This section shows now.
+    Opened(Section),
     /// A value was written. The window reads what the service runs with and
     /// hands it to [`SettingsView::show_running`].
     Saved,
@@ -59,6 +60,8 @@ pub(crate) struct Offer {
     pub size_hint: Option<&'static str>,
     /// The window can restart the service for values that wait for it.
     pub restarts: bool,
+    /// Whether the person asked the system for less motion.
+    pub reduce_motion: fn() -> bool,
 }
 
 impl Offer {
@@ -86,8 +89,6 @@ pub(crate) struct Own {
     pub row: Option<AnyElement>,
     /// What comes before the file's rows.
     pub above: Option<AnyElement>,
-    /// Stays in view over the scrolling rest, in place of the heading.
-    pub pinned: Option<AnyElement>,
 }
 
 /// Where Restart browser stands.
@@ -128,6 +129,8 @@ pub(crate) struct SettingsView {
     /// The refusals, by key, that [`Self::save_typed`] went to.
     told: HashSet<(&'static str, String)>,
     engines: engines::EnginesUi,
+    /// `None` in a window without the section.
+    cursor: Option<cursor::CursorUi>,
     agents: Entity<agents::AgentApps>,
     /// Where to look for the agents instead of the process's environment.
     pub agents_env: Option<crate::agents::Env>,
@@ -251,6 +254,7 @@ impl SettingsView {
                         // reload shows the file only in untouched fields.
                         view.reload(window, cx);
                     }
+                    view.poll_cursor(window, cx);
                 });
                 if open.is_err() {
                     break;
@@ -259,6 +263,8 @@ impl SettingsView {
         });
         let mut engines = engines::EnginesUi::new(window, cx);
         subscriptions.append(&mut engines.subscriptions);
+        let cursor = (offer.sections.contains(&Section::AgentCursor))
+            .then(|| cursor::CursorUi::new(offer.reduce_motion, window, cx));
         let agents = agents::agent_apps(cx);
         subscriptions.push(cx.observe(&agents, |_, _, cx| cx.notify()));
         let mut view = Self {
@@ -276,6 +282,7 @@ impl SettingsView {
             typed: HashSet::new(),
             told: HashSet::new(),
             engines,
+            cursor,
             agents,
             agents_env: None,
             read: [None; 2],
@@ -285,6 +292,7 @@ impl SettingsView {
             _poll: poll,
         };
         view.reload(window, cx);
+        view.reload_cursor(window, cx);
         view
     }
 
@@ -372,7 +380,10 @@ impl SettingsView {
         if section == Section::Agents && self.has_agent_apps() {
             self.read_agents(cx);
         }
-        cx.emit(SettingsEvent::Opened(section, target));
+        if let (Some(Target::Knob(_, name)), Some(ui)) = (target, &mut self.cursor) {
+            ui.reveal(name);
+        }
+        cx.emit(SettingsEvent::Opened(section));
         cx.notify();
     }
 
@@ -626,9 +637,12 @@ impl SettingsView {
             .child(text_field(&self.search))
     }
 
-    /// The section on show, or the hits of a search.
-    pub fn page(&self, own: Own, cx: &mut Context<Self>) -> AnyElement {
-        let is_pinned = own.pinned.is_some();
+    /// The section on show, or the hits of a search, in a window `height` tall.
+    pub fn page(&self, own: Own, height: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let cursor = (self.cursor.as_ref()).filter(|_| self.shows(Section::AgentCursor, cx));
+        let (cursor, pinned) = cursor.map(|ui| self.cursor_section(ui, height, cx)).unzip();
+        let pinned = pinned.flatten();
+        let is_pinned = pinned.is_some();
         let page = div()
             .id("settings-page")
             .absolute()
@@ -658,6 +672,7 @@ impl SettingsView {
                             page.child(self.heading())
                         };
                         page.children(own.above)
+                            .children(cursor)
                             .when(
                                 self.section == Section::Agents && self.has_agent_apps(),
                                 |page| page.child(self.agent_apps_card(cx)),
@@ -672,7 +687,7 @@ impl SettingsView {
                             })
                     }),
             );
-        let Some(pinned) = own.pinned else {
+        let Some(pinned) = pinned else {
             return page.into_any_element();
         };
         div()
@@ -1098,18 +1113,21 @@ mod tests {
         describe: Section::description,
         size_hint: Some(model::SIZE_HINT),
         restarts: true,
+        // A moving preview would never let a test come to rest.
+        reduce_motion: || true,
     };
 
     /// A window that only places the view, as each system's window does.
     struct Host(Entity<SettingsView>);
 
     impl Render for Host {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let height = window.viewport_size().height;
             let (nav, search, page) = self.0.update(cx, |view, cx| {
                 (
                     view.nav(false, cx).into_any_element(),
                     view.search_field(),
-                    view.page(Own::default(), cx),
+                    view.page(Own::default(), height, cx),
                 )
             });
             div()
@@ -1402,10 +1420,7 @@ mod tests {
 
         let row = cx.debug_bounds("settings-Service").unwrap();
         cx.simulate_click(row.center(), Modifiers::none());
-        assert_eq!(
-            events.take(),
-            [SettingsEvent::Opened(Section::Service, None)]
-        );
+        assert_eq!(events.take(), [SettingsEvent::Opened(Section::Service)]);
     }
 
     #[gpui::test]
@@ -1511,10 +1526,7 @@ mod tests {
             assert!(!view.searching(cx));
             assert_eq!(view.marked(), Some((Section::Tabs, target)));
         });
-        assert_eq!(
-            events.take(),
-            [SettingsEvent::Opened(Section::Tabs, Some(target))]
-        );
+        assert_eq!(events.take(), [SettingsEvent::Opened(Section::Tabs)]);
         cx.simulate_click(point(px(600.), px(850.)), Modifiers::none());
         assert_eq!(view.read_with(cx, |view, _| view.marked()), None);
     }

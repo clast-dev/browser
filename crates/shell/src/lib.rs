@@ -61,7 +61,7 @@ use clast_browser_sdk::{
     Client, DevServerProject, Endpoint, Event, LoadState, Note, Result, Role, Tab, Usage,
 };
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod cursor_preview;
 mod notes;
 pub use notes::{NotesAction, NotesFrame, PickerState, Repick};
