@@ -6,7 +6,7 @@ use std::time::Duration;
 use clast_browser_sdk::SessionInfo;
 use gpui::App;
 use ksni::menu::StandardItem;
-use ksni::{MenuItem, OfflineReason, TrayMethods};
+use ksni::{MenuItem, TrayMethods};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{Instant, timeout};
 
@@ -27,7 +27,7 @@ impl Item {
     fn entry(label: &str, event: fn() -> Event) -> MenuItem<Self> {
         StandardItem {
             label: label.into(),
-            activate: Box::new(move |item: &mut Self| {
+            activate: Box::new(move |item: &mut Self, _| {
                 item.events.send(event()).ok();
             }),
             ..Default::default()
@@ -71,7 +71,7 @@ impl ksni::Tray for Item {
         self.icon_pixmap()
     }
 
-    fn activate(&mut self, _: i32, _: i32) {
+    fn activate(&mut self, _: i32, _: i32, _: Option<String>) {
         self.events.send(Event::Show(None)).ok();
     }
 
@@ -87,7 +87,7 @@ impl ksni::Tray for Item {
             StandardItem {
                 // An underscore marks an access key; two show as one.
                 label: text.replace('_', "__"),
-                activate: Box::new(move |item: &mut Self| {
+                activate: Box::new(move |item: &mut Self, _| {
                     item.events.send(Event::Show(Some(id.clone()))).ok();
                 }),
                 ..Default::default()
@@ -100,7 +100,7 @@ impl ksni::Tray for Item {
         menu
     }
 
-    fn watcher_offline(&self, _: OfflineReason) -> bool {
+    fn tray_unavailable(&self, _: ksni::Error) -> bool {
         self.gone.notify_one();
         false
     }
@@ -209,11 +209,11 @@ mod tests {
                 ("Quit Clast Browser", true),
             ]
         );
-        (entries[1].activate)(&mut item);
+        (entries[1].activate)(&mut item, None);
         assert!(matches!(received.try_recv(), Ok(Event::Show(Some(id))) if id == "w1/r1"));
-        (entries[2].activate)(&mut item);
+        (entries[2].activate)(&mut item, None);
         assert!(matches!(received.try_recv(), Ok(Event::Show(None))));
-        (entries[3].activate)(&mut item);
+        (entries[3].activate)(&mut item, None);
         assert!(matches!(received.try_recv(), Ok(Event::Quit)));
     }
 

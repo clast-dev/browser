@@ -28,7 +28,7 @@ gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["wayland"] }
 libc.workspace = true
-ksni = { version = "=0.3.9", default-features = false, features = ["async-io"] }
+ksni = { version = "=0.4.0", default-features = false, features = ["zruntime"] }
 
 [target.'cfg(windows)'.dependencies]
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12" }
