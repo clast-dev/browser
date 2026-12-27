@@ -197,20 +197,21 @@ impl crate::Shared {
     /// there, and the page gets no press. `false` leaves the input to the
     /// page. Also while the page is about to be replaced, as it may stay.
     pub(crate) async fn pick_takes(&self, tab: &Tab, input: &DriveInput) -> Result<bool> {
-        let presses = matches!(
-            input,
-            DriveInput::Click { .. }
-                | DriveInput::RightClick { .. }
-                | DriveInput::Down { .. }
-                | DriveInput::Move { pressed: true, .. }
-                | DriveInput::Up { .. }
-        );
-        let pressed = &tab.pick_pressed;
-        if !presses || lock(tab).is_none() && pressed.load(Ordering::Relaxed) == 0 {
+        let none = lock(tab).is_none() && tab.pick_pressed.load(Ordering::Relaxed) == 0;
+        if none || !presses(input) {
             return Ok(false);
         }
-        // No pick starts meanwhile.
         let _busy = tab.turn_on_any_page().await?;
+        self.pick_takes_now(tab, input).await
+    }
+
+    /// [`Self::pick_takes`] with the tab's turn held, so no pick starts
+    /// meanwhile.
+    pub(crate) async fn pick_takes_now(&self, tab: &Tab, input: &DriveInput) -> Result<bool> {
+        if !presses(input) {
+            return Ok(false);
+        }
+        let pressed = &tab.pick_pressed;
         let pick = lock(tab).as_ref().map(|p| (p.id, p.context));
         let at = match input {
             DriveInput::Down { .. } => {
@@ -238,7 +239,17 @@ impl crate::Shared {
         if let Some(at) = at {
             let pick = json!({ "expression": pick_src(id, at), "contextId": context });
             tokio::select! {
-                picked = self.call(tab, "Runtime.evaluate", pick.clone()) => drop(picked?),
+                picked = self.call(tab, "Runtime.evaluate", pick.clone()) => {
+                    // Refused, the release comes again, also at a hand back.
+                    let gone = matches!(
+                        picked,
+                        Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::PageCrashed)
+                    );
+                    if matches!(input, DriveInput::Up { .. }) && !gone {
+                        pressed.store(id, Ordering::Relaxed);
+                    }
+                    picked?;
+                }
                 // Chromium holds the call back until the server answers. If
                 // the page stays, the picker gets it then, and once.
                 () = tab.revision.opened() => self.after_dialog(tab, "Runtime.evaluate", pick),
@@ -278,6 +289,18 @@ impl crate::Shared {
             });
         }
     }
+}
+
+/// Whether `input` presses or releases a button, or moves with it down.
+fn presses(input: &DriveInput) -> bool {
+    matches!(
+        input,
+        DriveInput::Click { .. }
+            | DriveInput::RightClick { .. }
+            | DriveInput::Down { .. }
+            | DriveInput::Move { pressed: true, .. }
+            | DriveInput::Up { .. }
+    )
 }
 
 fn lock(tab: &Tab) -> std::sync::MutexGuard<'_, Option<Picking>> {
@@ -1109,6 +1132,36 @@ mod tests {
         let picked = next(&mut events).await;
         assert!(matches!(picked, TabEventKind::Picked { .. }), "{picked:?}");
         assert!(!state.revision.opening(), "the page stays");
+        assert_eq!(eval(&context, &tab, "heard").await, json!([]));
+
+        // A dialog refuses the release, which then comes again.
+        context.pick_start(&tab).await.unwrap();
+        context.drive(&tab, &down).await.unwrap();
+        let alert = json!({ "expression": "setTimeout(() => alert('Hello'))" });
+        input(&context, &tab, "Runtime.evaluate", alert).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while context.dialog(&tab).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a dialog");
+        let refused = context.drive(&tab, &up).await;
+        let refused = refused.expect_err("the page is behind a dialog");
+        assert!(matches!(refused, EngineError::DialogOpen(_)), "{refused}");
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        context.pick_cancel(&tab).await.unwrap();
+        assert_eq!(next(&mut events).await, TabEventKind::PickCancelled);
+        assert!(
+            !crate::unused_but(&state.0, Duration::ZERO, 1),
+            "a press is down"
+        );
+        let out = DriveInput::Up {
+            at: [-1.0, -1.0],
+            count: 0,
+        };
+        context.drive(&tab, &out).await.unwrap();
+        assert!(crate::unused_but(&state.0, Duration::ZERO, 1));
         assert_eq!(eval(&context, &tab, "heard").await, json!([]));
 
         // A form whose control hides its shadow root is picked like another.

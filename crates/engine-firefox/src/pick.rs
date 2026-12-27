@@ -395,14 +395,24 @@ impl FirefoxContext {
             (pick, at)
         };
         if let Some([x, y]) = at {
-            let pick = format!(
+            let script = format!(
                 "(() => {{
                     if (globalThis.clastPick?.id === {pick}) clastPick.pick({x}, {y});
                     return '';
                 }})()"
             );
-            self.unless_dialog(context, self.evaluate(context, pick))
-                .await?;
+            let picked = self
+                .unless_dialog(context, self.evaluate(context, script))
+                .await;
+            // Refused, the release comes again, also at a hand back.
+            let gone = matches!(picked, Ok(_) | Err(EngineError::DialogOpened(_)));
+            if matches!(input, DriveInput::Up { .. })
+                && !gone
+                && let Some(page) = lock(&self.tabs).0.get_mut(context)
+            {
+                page.pick_pressed = Some(pick);
+            }
+            picked?;
         }
         Ok(true)
     }

@@ -5805,6 +5805,10 @@ impl ChromiumContext {
         if !any_page && tab.is_returning() {
             return Err(loads_again());
         }
+        // One that started since `drive_input` asked.
+        if self.pick_takes_now(&tab, input).await? {
+            return Ok(Driven::Done);
+        }
         let loads = match input {
             DriveInput::Click { .. }
             | DriveInput::Down { .. }
@@ -8914,6 +8918,8 @@ fn unused(tab: &Arc<Tab>, idle: Duration) -> bool {
 fn unused_but(tab: &Arc<Tab>, idle: Duration, others: usize) -> bool {
     Arc::strong_count(tab) == 1 + others
         && lock_held(tab).is_empty()
+        // Its release would go to the page that comes back.
+        && tab.pick_pressed.load(Ordering::Relaxed) == 0
         && tab.idle_for(Instant::now()) >= idle
         && !tab.tracing.load(Ordering::Relaxed)
         && !tab.streaming.load(Ordering::Relaxed)

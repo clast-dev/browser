@@ -329,12 +329,13 @@ impl Annotator {
                 self.waited = false;
                 self.session.notes.clicked(&self.tab);
                 let driven = self.drive(input).await;
-                // It never ran, so nothing is picked. After any other
-                // failure it may still be.
-                let refused = driven.as_ref().err().and_then(Error::code);
-                let refused =
-                    matches!(refused, Some(ErrorCode::DialogOpen | ErrorCode::BadRequest));
-                self.clicked &= !refused;
+                // Refused, it never ran and picks nothing. After any other
+                // failure, or a dialog that opened meanwhile, it still may.
+                if let Err(Error::Service(body)) = &driven
+                    && matches!(body.code, ErrorCode::DialogOpen | ErrorCode::BadRequest)
+                {
+                    self.clicked = false;
+                }
                 driven
             }
             DriveInput::Wheel { .. } => {
