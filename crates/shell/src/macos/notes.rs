@@ -329,7 +329,8 @@ impl Shell {
 mod tests {
     use std::time::Duration;
 
-    use super::super::{Command, Shell, Update, sidebar, start_test_service};
+    use super::super::{Command, Shell, Update, start_test_service};
+    use crate::ui::tabs::tab_tooltip;
     use crate::{Action, Frame, NotesAction, NotesFrame};
     use clast_browser_sdk::{Client, Event, Tab};
     use gpui::{TestAppContext, VisualTestContext, Window};
@@ -484,7 +485,7 @@ mod tests {
                     let notes = shell.frame().notes();
                     assert_eq!(notes.holder(&first), holder);
                     assert_eq!(
-                        sidebar::tab_tooltip(claimed, notes.holder(&first), &"Page".into(), false),
+                        tab_tooltip(claimed, notes.holder(&first), &"Page".into(), false),
                         tooltip
                     );
                     assert!(tabs.iter().any(|row| row.tab == second));
