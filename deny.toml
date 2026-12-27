@@ -28,8 +28,9 @@ unmaintained = "workspace"
 yanked = "deny"
 ignore = [
   # zbus 5.x has no patched release, and the libraries that draw the Linux
-  # window need it. zbus 6.x is patched in Cargo.lock.
-  { id = "RUSTSEC-2026-0724", reason = "a program on the same D-Bus can cut the Linux window off from the bus; no patched zbus 5.x exists (#1009)" },
+  # window need it. zbus 6.x is patched in Cargo.lock. The check fails again
+  # after the expiry date, so this is looked at again by then.
+  { id = "RUSTSEC-2026-0724", expiry = "2027-02-28", reason = "a program on the same D-Bus can cut the Linux window off from the bus; no patched zbus 5.x exists (#1009)" },
 ]
 
 [licenses]
