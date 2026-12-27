@@ -4,11 +4,11 @@
 //! ([`crate::sign_in`]).
 
 use std::cell::RefCell;
-use std::ops::Range;
 
 use clast_browser_engine::hidden::{Hidden, MIN_COPIED};
 use clast_browser_engine::passwords::{self, BINDING, Passwords, WATCH, WORLD};
-use clast_browser_engine::{AppWant, Described, HeldByApp, PageSnapshot, from_page_json};
+use clast_browser_engine::shown::{MARK, collapsed, hide_address};
+use clast_browser_engine::{HeldByApp, PageSnapshot, from_page_json};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
@@ -17,17 +17,6 @@ use objc2_web_kit::{
     WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKUserScript,
     WKUserScriptInjectionTime, WKWebViewConfiguration,
 };
-
-/// What a hidden value reads, as in the service's replies.
-const MARK: &str = "[secret]";
-/// A shorter value, or start of one, is hidden only as a whole parameter.
-const MIN: usize = 4;
-/// A longer value is in no host.
-const MAX_HOST_BYTES: usize = 1 << 10;
-/// What a browser replaces in the name of a download.
-const UNNAMED: [char; 9] = ['"', '*', '/', ':', '<', '>', '?', '\\', '|'];
-/// How often text is decoded: a URL in a parameter of a URL is encoded twice.
-const DECODED: usize = 3;
 
 define_class!(
     // SAFETY: NSObject permits subclassing and WebKit delivers script
@@ -102,144 +91,6 @@ impl PasswordHandler {
     }
 }
 
-/// A character of decoded text, and the bytes it was written as.
-type Written = (char, Range<usize>);
-
-/// Percent-decodes `text` once. What decodes to no character stays.
-fn decode(text: &[Written]) -> Vec<Written> {
-    let escape = |at: usize| -> Option<u8> {
-        let digit = |i: usize| text.get(at + i)?.0.to_digit(16);
-        (text.get(at)?.0 == '%').then_some(())?;
-        u8::try_from(digit(1)? * 16 + digit(2)?).ok()
-    };
-    let mut out = Vec::with_capacity(text.len());
-    let mut at = 0;
-    while at < text.len() {
-        let bytes: Vec<u8> = (0..4).map_while(|i| escape(at + 3 * i)).collect();
-        let decoded = (1..=bytes.len()).find_map(|n| {
-            let char = std::str::from_utf8(&bytes[..n]).ok()?.chars().next()?;
-            Some((char, at + 3 * n))
-        });
-        let (char, next) = decoded.unwrap_or((text[at].0, at + 1));
-        out.push((char, text[at].1.start..text[next - 1].1.end));
-        at = next;
-    }
-    out
-}
-
-/// Where a parameter, path segment or quoted string ends.
-fn ends(next: Option<&Written>) -> bool {
-    next.is_none_or(|(c, _)| c.is_whitespace() || "&#/?;=\"'".contains(*c))
-}
-
-/// How many characters at the start of `text` to hide for `password`: all of
-/// it, or with `part` the start of it a page sent while it was being typed.
-fn found(text: &[Written], starts: bool, password: &[char], part: bool) -> Option<usize> {
-    let same = |(t, p): &(&Written, &char)| t.0 == **p || (t.0 == '+' && **p == ' ');
-    let n = text.iter().zip(password).take_while(same).count();
-    let whole = n == password.len();
-    let ended = ends(text.get(n));
-    let hidden = (n >= MIN && (whole || (part && ended))) || (whole && n > 0 && starts && ended);
-    hidden.then_some(n)
-}
-
-/// `text` without `passwords`, also where it has them percent- or
-/// JSON-encoded, as in a URL.
-pub(super) fn hide(text: &str, passwords: &[String]) -> String {
-    hide_written(text, passwords, true)
-}
-
-/// The address of a page without `passwords`, also as its host has them. Only
-/// whole ones: a path can be the start of one.
-fn hide_address(url: &str, passwords: &[String]) -> String {
-    let mut in_host = Hidden::default();
-    let short = passwords.iter().filter(|p| p.len() <= MAX_HOST_BYTES);
-    short.for_each(|p| in_host.add(p, MIN_COPIED));
-    let host = url.find("://").map_or(0, |at| at + 3);
-    let end = url[host..]
-        .find(['/', '?', '#'])
-        .map_or(url.len(), |at| host + at);
-    let shown = in_host.in_host().redact(&url[host..end]);
-    let host = shown.map(|shown| format!("{}{shown}{}", &url[..host], &url[end..]));
-    hide_written(host.as_deref().unwrap_or(url), passwords, false)
-}
-
-/// What a page wants of an app, and the origin it asks from, without what the
-/// tab's password fields held: for an app in another process.
-pub fn hide_in_request(passwords: &[String], origin: &mut String, want: &mut AppWant) {
-    *origin = hide_address(origin, passwords);
-    if let AppWant::Download { url, filename } = want {
-        *url = hide_address(url, passwords);
-        let in_names = passwords.iter().map(|p| p.replace(UNNAMED, "_"));
-        let all: Vec<String> = passwords.iter().cloned().chain(in_names).collect();
-        // The page can name the file after a short one, which `hide` leaves.
-        let stem = filename.rfind('.').unwrap_or(filename.len());
-        if stem > 0 && all.iter().any(|password| *password == filename[..stem]) {
-            filename.replace_range(..stem, MARK);
-        }
-        *filename = hide(filename, &all);
-    }
-}
-
-fn hide_written(text: &str, passwords: &[String], part: bool) -> String {
-    let mut wanted: Vec<Vec<char>> = Vec::new();
-    for password in passwords {
-        // One that is longer than the text is not in it. A page can fill in
-        // megabytes.
-        let end = password.char_indices().nth(text.len() + 1);
-        let password = end.map_or(&**password, |(end, _)| &password[..end]);
-        let json = serde_json::Value::from(password).to_string();
-        let json = &json[1..json.len() - 1];
-        wanted.push(password.chars().collect());
-        if json != password {
-            wanted.push(json.chars().collect());
-        }
-    }
-    if wanted.is_empty() {
-        return text.to_owned();
-    }
-    let mut hidden: Vec<Range<usize>> = Vec::new();
-    let mut read: Vec<Written> = text
-        .char_indices()
-        .map(|(at, c)| (c, at..at + c.len_utf8()))
-        .collect();
-    for _ in 0..=DECODED {
-        let mut at = 0;
-        while at < read.len() {
-            let starts = at == 0 || ends(read.get(at - 1));
-            let longest = wanted
-                .iter()
-                .filter_map(|password| found(&read[at..], starts, password, part))
-                .max();
-            if let Some(n) = longest {
-                hidden.push(read[at].1.start..read[at + n - 1].1.end);
-            }
-            at += longest.unwrap_or(1);
-        }
-        let next = decode(&read);
-        if next.len() == read.len() {
-            break;
-        }
-        read = next;
-    }
-    marked(text, hidden)
-}
-
-/// `text` with a mark for each run of `hidden`.
-fn marked(text: &str, mut hidden: Vec<Range<usize>>) -> String {
-    hidden.sort_by_key(|range| range.start);
-    let (mut out, mut from) = (String::new(), 0);
-    for range in hidden {
-        if range.start >= from {
-            out.push_str(&text[from..range.start]);
-            out.push_str(MARK);
-        }
-        from = from.max(range.end);
-    }
-    out.push_str(&text[from..]);
-    out
-}
-
 /// A snapshot as the page's script wrote it.
 pub(super) struct Projected {
     pub(super) url: String,
@@ -291,35 +142,6 @@ impl Projected {
     }
 }
 
-/// What `describe.js` read of an element, for the journal, without each text
-/// that has one of `passwords`: next to a mark can be the rest of a secret that
-/// only the service knows. With `cut`, also one that can end in the start of
-/// a password.
-pub(super) fn hide_described(described: Described, cut: bool, passwords: &[String]) -> Described {
-    let mut hidden = Hidden::default();
-    for password in passwords {
-        hidden.add(password, MIN_COPIED);
-        hidden.add(&collapsed(password), MIN_COPIED);
-    }
-    if hidden.is_empty() {
-        return described;
-    }
-    let hide = |text: Option<String>| {
-        text.map(|text| {
-            let shown = match cut {
-                true => hidden.redact_cut(&text),
-                false => hidden.redact(&text),
-            };
-            shown.map_or(text, |_| MARK.to_owned())
-        })
-    };
-    Described {
-        label: hide(described.label),
-        text: hide(described.text),
-        test_id: hide(described.test_id),
-    }
-}
-
 /// `line` of a snapshot with each JSON string in it as `show` answers it for
 /// its place and text, or as it is.
 fn in_quotes(line: &str, show: impl Fn(usize, &str) -> Option<String>) -> String {
@@ -348,14 +170,6 @@ fn in_quotes(line: &str, show: impl Fn(usize, &str) -> Option<String>) -> String
     }
     out.push_str(rest);
     out
-}
-
-/// `value` with white space as the page's scripts write it: what `\s` matches
-/// in JavaScript.
-pub(super) fn collapsed(value: &str) -> String {
-    let space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
-    let words = value.split(space).filter(|word| !word.is_empty());
-    words.collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -447,95 +261,5 @@ mod tests {
         assert_eq!(token(&["b", "a"], &[]), token(&["a"], &["b", "a"]));
         assert_ne!(token(&["a"], &[]), token(&["a", "b"], &[]));
         assert_ne!(token(&[], &[]), token(&["a"], &[]));
-    }
-
-    #[test]
-    fn a_description_hides_a_password_and_one_cut_off_whole() {
-        for (cut, text) in [(true, "[secret]"), (false, "At Hunter")] {
-            let described = Described {
-                label: Some("Copy Hunter22".into()),
-                text: Some("At Hunter".into()),
-                test_id: Some("Hunters".into()),
-            };
-            let shown = hide_described(described, cut, &["Hunter22".into()]);
-            assert_eq!(shown.label.as_deref(), Some("[secret]"));
-            assert_eq!(shown.text.as_deref(), Some(text));
-            assert_eq!(shown.test_id.as_deref(), Some("Hunters"));
-        }
-    }
-
-    #[test]
-    fn a_password_is_hidden_however_the_page_wrote_it() {
-        let passwords = ["w&rd +1/é\"x".to_owned()];
-        for (url, shown) in [
-            (
-                "http://a/?f=w%26rd+%2B1%2F%C3%A9%22x&b=1",
-                "http://a/?f=[secret]&b=1",
-            ),
-            (
-                "http://a/?f=w&rd%20+1/%C3%A9%22x#top",
-                "http://a/?f=[secret]#top",
-            ),
-            (
-                "http://a/w%26rd%20%2B1%2F%C3%A9%22x/b",
-                "http://a/[secret]/b",
-            ),
-            (
-                "http://a/?to=http%3A%2F%2Fb%2F%3Ff%3Dw%2526rd%2520%252B1%252F%25C3%25A9%2522x",
-                "http://a/?to=http%3A%2F%2Fb%2F%3Ff%3D[secret]",
-            ),
-            (
-                "http://a/?j={%22p%22:%22w%26rd%20%2B1%2F%C3%A9\\%22x%22}",
-                "http://a/?j={%22p%22:%22[secret]%22}",
-            ),
-            // Sent while it was being typed, or cut off.
-            ("http://a/?f=w%26rd&b=1", "http://a/?f=[secret]&b=1"),
-            ("http://a/?f=w%26rd+%2B …", "http://a/?f=[secret] …"),
-            ("http://a/?f=w%26r&b=%zz%", "http://a/?f=w%26r&b=%zz%"),
-        ] {
-            assert_eq!(hide(url, &passwords), shown, "{url}");
-        }
-    }
-
-    #[test]
-    fn a_short_password_is_hidden_only_as_a_whole_parameter() {
-        let passwords = ["ab".to_owned(), "hunter22".to_owned(), String::new()];
-        let url = "http://ab.c/about?f=ab&g=abc&h=hunter22x&i=hunted";
-        let shown = "http://ab.c/about?f=[secret]&g=abc&h=[secret]x&i=hunted";
-        assert_eq!(hide(url, &passwords), shown);
-        assert_eq!(hide(url, &[]), url);
-    }
-
-    #[test]
-    fn a_request_for_a_file_leaves_no_password_to_another_process() {
-        let mut origin = "https://hunter22.shop.example".to_owned();
-        let mut want = AppWant::Download {
-            url: "https://shop.example/r?p=Hunter%2F22".into(),
-            filename: "Hunter_22.csv".into(),
-        };
-        let passwords = ["Hunter/22".to_owned(), "Hunter22".to_owned()];
-        hide_in_request(&passwords, &mut origin, &mut want);
-        assert_eq!(origin, "https://[secret].shop.example");
-        let hidden = AppWant::Download {
-            url: "https://shop.example/r?p=[secret]".into(),
-            filename: "[secret].csv".into(),
-        };
-        assert_eq!(want, hidden);
-        let mut named = AppWant::Download {
-            url: String::new(),
-            filename: "abc.txt".into(),
-        };
-        hide_in_request(&["abc".to_owned()], &mut origin, &mut named);
-        let hidden = AppWant::Download {
-            url: String::new(),
-            filename: "[secret].txt".into(),
-        };
-        assert_eq!(named, hidden);
-        let (mut same, mut files) = (
-            "https://shop.example".to_owned(),
-            AppWant::Files { multiple: true },
-        );
-        hide_in_request(&passwords, &mut same, &mut files);
-        assert_eq!(same, "https://shop.example");
     }
 }

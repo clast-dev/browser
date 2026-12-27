@@ -76,6 +76,7 @@ mod dev_servers;
 mod firefox_files;
 mod firefox_host;
 mod firefox_stats;
+mod held;
 mod history;
 mod holds;
 mod hosted;
@@ -4609,10 +4610,11 @@ impl Service {
             && let Some(tab) = engine_tab(client, epoch)
         {
             let known = ws.events.tab_secrets.typed(client);
-            match context.typed_passwords(&TabId(tab)).await {
-                Ok(passwords) => secrets::hide_address(&passwords, known.as_deref(), url),
-                // Closed since: its address says nothing now.
-                Err(_) => reload = None,
+            let tab = TabId(tab);
+            let hidden = held::address(&*context, &tab, known.as_deref(), url);
+            // Closed since: its address says nothing now.
+            if hidden.await.is_err() {
+                reload = None;
             }
         }
         let reloaded = page
@@ -4756,24 +4758,11 @@ impl Service {
             // A workflow step that opened one failed there, and says why.
             Failure::Refused(dialog) | Failure::Opened(dialog) => dialog,
         };
-        let known = match shown {
-            Some(shown) => shown.known().await,
-            None => None,
-        };
-        self.dialog_refusal(dialog, known.as_deref())
-    }
-
-    /// [`ErrorCode::DialogOpen`] naming the dialog, its text marked as the
-    /// page's, without the values of `known`.
-    fn dialog_refusal(
-        &self,
-        dialog: clast_browser_engine::Dialog,
-        known: Option<&secrets::Redactor>,
-    ) -> ErrorBody {
+        // It names the dialog, its text marked as the page's.
         let kind = dialog.kind.name();
         let mut view = wire_dialog(dialog, &self.nonce);
-        if let Some(known) = known {
-            known.dialog(&mut view);
+        if let Some(shown) = shown {
+            shown.dialog(&mut view).await;
         }
         let mut message =
             format!("a {kind} dialog is open in this tab; answer it with answer_dialog\n");
@@ -4955,12 +4944,10 @@ impl Service {
         if Self::hides_passwords(entry, access)
             && let Some(i) = &mut info
         {
-            match ws.typed_passwords(&tab).await {
-                Ok(passwords) => {
-                    let known = entry.events.tab_secrets.typed(&client);
-                    secrets::hide_page(&passwords, known.as_deref(), &mut i.url, &mut i.title);
-                }
-                Err(_) => info = None,
+            let known = entry.events.tab_secrets.typed(&client);
+            let hidden = held::page(&**ws, &tab, known.as_deref(), &mut i.url, &mut i.title);
+            if hidden.await.is_err() {
+                info = None;
             }
         }
         let evidence = self.capture(entry, ws, epoch, &tab, redactor.clone()).await;
@@ -5075,8 +5062,8 @@ impl Service {
                 let tab = TabId(tab);
                 let mut info = ws.tab_info(&tab).await.map_err(fail)?;
                 if hides {
-                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
-                    secrets::hide_page(&passwords, None, &mut info.url, &mut info.title);
+                    let hidden = held::page(&**ws, &tab, None, &mut info.url, &mut info.title);
+                    hidden.await.map_err(fail)?;
                 }
                 Ok(Reply::TabInfo {
                     title: self.untrusted(&info.url, info.title),
@@ -5088,17 +5075,21 @@ impl Service {
                 })
             }
             Op::ListTabs => {
-                let mut tabs = Vec::new();
-                for (tab, mut info) in ws.list_tabs().await.map_err(fail)? {
-                    if Self::hides_passwords(entry, access) {
+                let hides = Self::hides_passwords(entry, access);
+                let listed = ws.list_tabs().await.map_err(fail)?.into_iter();
+                // At once: an app is asked about each.
+                let shown = futures_util::future::join_all(listed.map(async |(tab, mut info)| {
+                    let (url, title) = (&mut info.url, &mut info.title);
+                    if hides && held::page(&**ws, &tab, None, url, title).await.is_err() {
                         // One that closed meanwhile is not listed.
-                        let Ok(passwords) = ws.typed_passwords(&tab).await else {
-                            continue;
-                        };
-                        secrets::hide_page(&passwords, None, &mut info.url, &mut info.title);
+                        return None;
                     }
-                    tabs.push(self.tab_entry(entry, epoch, tab, info));
-                }
+                    Some((tab, info))
+                }));
+                let entries = shown.await.into_iter().flatten();
+                let mut tabs: Vec<_> = entries
+                    .map(|(tab, info)| self.tab_entry(entry, epoch, tab, info))
+                    .collect();
                 mark_crashed(&**ws, &mut tabs).await;
                 Ok(Reply::Tabs { tabs })
             }
@@ -5360,12 +5351,16 @@ impl Service {
                 })?;
                 let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                 let secrets = &entry.events.tab_secrets;
-                let known = secrets.known(&client_tab(tab.0, epoch), &passwords);
+                let client = client_tab(tab.0.clone(), epoch);
+                // Next to what an app hid can be the rest of a workflow's secret.
+                let marked = secrets.typed(&client).is_some()
+                    && ws.hidden_by_app(&tab, &[]).await.map_err(fail)?.is_some();
+                let known = secrets.known(&client, &passwords);
                 Ok(Reply::Inspected(Box::new(inspect::reply(
                     found,
                     role,
                     selector,
-                    known.as_deref(),
+                    (known.as_deref(), marked),
                     self.nonce.clone(),
                     max as usize,
                 ))))
@@ -5410,8 +5405,8 @@ impl Service {
                 // this is the readback's origin.
                 let mut url = ws.tab_info(&tab).await.map_err(fail)?.url;
                 if Self::hides_passwords(entry, access) {
-                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
-                    secrets::hide_address(&passwords, None, &mut url);
+                    let hidden = held::address(&**ws, &tab, None, &mut url);
+                    hidden.await.map_err(fail)?;
                 }
                 let value = ws.fill(&tab, &r#ref, &text).await.map_err(fail)?;
                 Ok(Reply::Filled {
@@ -5434,8 +5429,8 @@ impl Service {
                 // Read before the change, as for a fill.
                 let mut url = ws.tab_info(&tab).await.map_err(fail)?.url;
                 if Self::hides_passwords(entry, access) {
-                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
-                    secrets::hide_address(&passwords, None, &mut url);
+                    let hidden = held::address(&**ws, &tab, None, &mut url);
+                    hidden.await.map_err(fail)?;
                 }
                 let selected = ws
                     .select_option(&tab, &r#ref, &option)
@@ -5868,9 +5863,12 @@ impl Service {
                 let (real, url) = shown.address(&info.url).await;
                 let hidden = url != real;
                 let page = secrets::page_id(&self.page_key, &real);
-                let dom = match shown.known().await {
-                    Some(known) => entry.anchors.hide(&known, &page, dom),
-                    None => dom,
+                let dom = if hides {
+                    let mut texts = anchors::texts(&dom);
+                    shown.texts(&mut texts).await;
+                    entry.anchors.hide(&page, dom, texts)
+                } else {
+                    dom
                 };
                 let dom = self.untrusted(&url, dom);
                 let mut anchor = ElementAnchor::from_pick(url, dom);
@@ -10593,54 +10591,45 @@ impl<'a> Shown<'a> {
         }
         // First: a close of the tab takes them with it.
         let typed = self.entry.events.tab_secrets.typed(&self.client);
-        let passwords = self.ws.typed_passwords(&self.tab).await;
-        hidden_error(e, passwords, typed.as_deref())
+        held::error(self.ws, &self.tab, typed.as_deref(), e).await
+    }
+
+    /// Hides it in what the page says.
+    async fn texts(&self, texts: &mut [String]) {
+        if !self.hides {
+            return;
+        }
+        let known = self.known().await;
+        let hidden = held::texts(self.ws, &self.tab, known.as_deref(), texts);
+        if hidden.await.is_err() {
+            texts.iter_mut().for_each(|t| SECRET_MARK.clone_into(t));
+        }
+    }
+
+    /// Hides it in a dialog of the tab.
+    async fn dialog(&self, dialog: &mut Dialog) {
+        if !self.hides {
+            return;
+        }
+        let known = self.known().await;
+        let hidden = held::dialog(self.ws, &self.tab, known.as_deref(), dialog);
+        if hidden.await.is_err() {
+            secrets::Redactor::everything().dialog(dialog);
+        }
     }
 
     /// An address of the tab, with the one [`Op::TabInfo`] would answer.
     async fn address(&self, url: &str) -> (String, String) {
         let mut shown = url.to_owned();
         if self.hides {
-            match self.ws.typed_passwords(&self.tab).await {
-                Ok(passwords) => {
-                    let typed = self.entry.events.tab_secrets.typed(&self.client);
-                    secrets::hide_address(&passwords, typed.as_deref(), &mut shown);
-                }
-                Err(_) => SECRET_MARK.clone_into(&mut shown),
+            let typed = self.entry.events.tab_secrets.typed(&self.client);
+            let hidden = held::address(self.ws, &self.tab, typed.as_deref(), &mut shown);
+            if hidden.await.is_err() {
+                SECRET_MARK.clone_into(&mut shown);
             }
         }
         (url.to_owned(), shown)
     }
-}
-
-/// The error `e` of a call on a tab, which can name an address or an element of
-/// the page, without the values of `known` and what the tab's password fields
-/// held. When that is not known, why is all the error says next to its code.
-pub(crate) fn hidden_error(
-    mut e: ErrorBody,
-    passwords: clast_browser_engine::Result<Vec<String>>,
-    known: Option<&secrets::Redactor>,
-) -> ErrorBody {
-    // The service's and the browser's own words.
-    if matches!(
-        e.code,
-        ErrorCode::UnknownTab
-            | ErrorCode::TabClosed
-            | ErrorCode::BrowserCrashed
-            | ErrorCode::PageCrashed
-            | ErrorCode::HostUnavailable
-            | ErrorCode::UnderHumanControl
-            | ErrorCode::StaleRef
-            | ErrorCode::UnknownRef
-    ) {
-        return e;
-    }
-    match passwords {
-        Ok(passwords) => secrets::hide_error(&passwords, known, &mut e),
-        Err(EngineError::UnknownTab(_)) => e.message = "the tab closed during the call".into(),
-        Err(gone) => e.message = error(gone).message,
-    }
-    e
 }
 
 /// Hides in a reply what the password fields of its tab, `shown`, held. Each
@@ -10648,10 +10637,8 @@ pub(crate) fn hidden_error(
 async fn hide_held(shown: Option<&Shown<'_>>, reply: &mut Reply) {
     match reply {
         Reply::DialogOpen { dialog } => {
-            if let Some(shown) = shown
-                && let Some(known) = shown.known().await
-            {
-                known.dialog(dialog);
+            if let Some(shown) = shown {
+                shown.dialog(dialog).await;
             }
         }
         // Hidden where the reply is made: before it is cut to a size or
@@ -10993,10 +10980,8 @@ async fn pinned_texts(shown: &Shown<'_>, pinned: &notes::Pinned) -> [(String, St
     let mut label = element.text.clone();
     // The engine hid them in the line of a snapshot, not in the picker's
     // anchor.
-    if pinned.dom.is_some()
-        && let Some(known) = shown.known().await
-    {
-        known.str(&mut label);
+    if pinned.dom.is_some() {
+        shown.texts(std::slice::from_mut(&mut label)).await;
     }
     [
         shown.address(&pinned.url).await,

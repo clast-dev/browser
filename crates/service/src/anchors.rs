@@ -6,7 +6,8 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
-use crate::secrets::Redactor;
+use clast_browser_protocol::SECRET_MARK;
+
 use crate::{lock, random_hex};
 
 /// Anchors with hidden text kept for a workspace. A person picks each.
@@ -28,15 +29,16 @@ struct Whole {
 }
 
 impl Kept {
-    /// `dom`, from `page`, without the values of `known`, for [`Self::whole`] to
-    /// find again.
-    pub(crate) fn hide(&self, known: &Redactor, page: &str, dom: String) -> String {
+    /// `dom`, from `page`, with its [`texts`] as in `hidden`, for [`Self::whole`]
+    /// to find again.
+    pub(crate) fn hide(&self, page: &str, dom: String, hidden: Vec<String>) -> String {
         // An app's host can answer anything: what does not parse shows nothing.
         let anchor: Value = clast_browser_engine::from_page_json(&dom).unwrap_or_default();
         let mut shown = anchor.clone();
-        // Also the start of a value: the engine cuts texts off, and does not say
-        // where.
-        hide_strings(known, &mut shown);
+        let mut hidden = hidden.into_iter();
+        each_text(&mut shown, &mut |text| {
+            *text = hidden.next().unwrap_or_else(|| SECRET_MARK.to_owned());
+        });
         if shown == anchor && anchor.is_object() {
             return dom;
         }
@@ -86,13 +88,22 @@ impl Kept {
     }
 }
 
+/// The page's texts in an anchor, in order. The engine cuts them off, and does
+/// not say where.
+pub(crate) fn texts(dom: &str) -> Vec<String> {
+    let mut anchor: Value = clast_browser_engine::from_page_json(dom).unwrap_or_default();
+    let mut texts = Vec::new();
+    each_text(&mut anchor, &mut |text| texts.push(std::mem::take(text)));
+    texts
+}
+
 /// Not keys and numbers, which are the engine's own words: a password `text`
 /// or `1` would hide a part of every anchor.
-fn hide_strings(known: &Redactor, value: &mut Value) {
+fn each_text(value: &mut Value, each: &mut impl FnMut(&mut String)) {
     match value {
-        Value::String(text) => known.str(text),
-        Value::Array(values) => values.iter_mut().for_each(|v| hide_strings(known, v)),
-        Value::Object(object) => object.values_mut().for_each(|v| hide_strings(known, v)),
+        Value::String(text) => each(text),
+        Value::Array(values) => values.iter_mut().for_each(|v| each_text(v, each)),
+        Value::Object(object) => object.values_mut().for_each(|v| each_text(v, each)),
         _ => {}
     }
 }
@@ -100,9 +111,16 @@ fn hide_strings(known: &Redactor, value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::Redactor;
 
     const PAGE: &str = "a";
     const ANCHOR: &str = r#"{"root":null,"path":[["div",1]],"tag":"div","text":"Key Hunter22","context":{"kind":"region","text":"For Hunter22"},"lookalikes":1,"strict":{"identity":["Hunter22","","","","",""],"scope":["id","at-Hunter22",""],"count":1}}"#;
+
+    fn hide(kept: &Kept, passwords: &[&str], dom: String) -> String {
+        let (known, mut shown) = (known(passwords), texts(&dom));
+        shown.iter_mut().for_each(|text| known.str(text));
+        kept.hide(PAGE, dom, shown)
+    }
 
     fn known(passwords: &[&str]) -> std::sync::Arc<Redactor> {
         let passwords: Vec<_> = passwords.iter().map(|p| (*p).to_owned()).collect();
@@ -112,13 +130,13 @@ mod tests {
     #[test]
     fn a_hidden_anchor_shows_no_password_and_still_names_the_whole_one() {
         let kept = Kept::default();
-        let shown = kept.hide(&known(&["Hunter22"]), PAGE, ANCHOR.into());
+        let shown = hide(&kept, &["Hunter22"], ANCHOR.into());
         assert!(!shown.contains("Hunter22"), "{shown}");
         assert_eq!(shown.matches("[secret]").count(), 4, "{shown}");
         assert_eq!(kept.whole(PAGE, &shown).as_deref(), Some(ANCHOR));
         assert_eq!(kept.whole("b", &shown), None);
         // The same element picked again takes no more room.
-        assert_eq!(kept.hide(&known(&["Hunter22"]), PAGE, ANCHOR.into()), shown);
+        assert_eq!(hide(&kept, &["Hunter22"], ANCHOR.into()), shown);
         assert_eq!(Kept::default().whole(PAGE, &shown), None);
     }
 
@@ -126,7 +144,7 @@ mod tests {
     fn the_start_of_a_password_that_the_engine_cut_off_does_not_show() {
         let kept = Kept::default();
         let cut = ANCHOR.replace("Key Hunter22", "Key Hunter");
-        let shown = kept.hide(&known(&["Hunter22"]), PAGE, cut.clone());
+        let shown = hide(&kept, &["Hunter22"], cut.clone());
         assert!(!shown.contains("Hunter"), "{shown}");
         assert_eq!(kept.whole(PAGE, &shown), Some(cut));
     }
@@ -135,7 +153,7 @@ mod tests {
     fn an_anchor_with_nothing_to_hide_stays_as_it_is() {
         let kept = Kept::default();
         for password in ["Other333", "lookalikes", "1"] {
-            let shown = kept.hide(&known(&[password]), PAGE, ANCHOR.into());
+            let shown = hide(&kept, &[password], ANCHOR.into());
             assert_eq!(shown, ANCHOR, "{password}");
         }
         assert_eq!(kept.whole(PAGE, ANCHOR).as_deref(), Some(ANCHOR));
@@ -145,7 +163,7 @@ mod tests {
     fn an_answer_that_is_no_anchor_shows_nothing() {
         let kept = Kept::default();
         for answer in ["Hunter22 {", "\"Hunter22\"", "[\"Hunter22\"]"] {
-            let shown = kept.hide(&known(&["Other333"]), PAGE, answer.into());
+            let shown = hide(&kept, &["Other333"], answer.into());
             assert!(!shown.contains("Hunter22"), "{shown}");
             assert_eq!(kept.whole(PAGE, &shown).as_deref(), Some(answer));
         }
@@ -156,7 +174,7 @@ mod tests {
         let kept = Kept::default();
         let pick = |n: usize| {
             let anchor = ANCHOR.replace("Key", &format!("Key {n}"));
-            kept.hide(&known(&["Hunter22"]), PAGE, anchor)
+            hide(&kept, &["Hunter22"], anchor)
         };
         let first = pick(0);
         let second = pick(1);

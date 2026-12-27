@@ -30,12 +30,13 @@ mod upload;
 
 use base64::Engine as _;
 use clast_browser_engine::passwords::Passwords;
+use clast_browser_engine::shown::{self, hide_inspected, hide_shown};
 use clast_browser_engine::{
     AnchorMatch, AppRequests, Area, BriefTraffic, Capability, Chord, ConsoleMessage, Context,
     Described, Dialog, Engine, EngineError, HeldKey, InspectOptions, InspectTarget, Inspected,
     Located, LoginBinding, LoginField, MarkerPlacement, MarkerTarget, NetworkRequest, PageSnapshot,
-    Recorded, RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, StartCheck,
-    TabEvent, TabId, TabInfo, Traffic, TrafficPoint, UploadFile, Viewport,
+    Recorded, RequestDetails, ResponseBody, Result, Screenshot, SelectedOption, ShownText,
+    StartCheck, TabEvent, TabId, TabInfo, Traffic, TrafficPoint, UploadFile, Viewport,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
@@ -56,7 +57,6 @@ pub use cookies::{
 pub use lifecycle::set_automatic_frame;
 pub use metadata::{LoadPhase, LoadStatus, TabMetadata};
 pub use page::{CapturedElement, CapturedShot, search_link};
-pub use passwords::hide_in_request;
 pub use pointer::{Mouse, Placement};
 pub use records::TabRecords;
 pub use sign_in::{Filled, LoginEvent, LoginForm, Password, SavedLogins, SignIn, fill_login};
@@ -1518,7 +1518,7 @@ impl Context for WebKitContext {
             for entry in &mut brief.entries {
                 records::hide_request(&mut entry.request, &passwords);
                 if let Some(url) = &mut entry.document_url {
-                    *url = passwords::hide(url, &passwords);
+                    *url = shown::hide(url, &passwords);
                 }
             }
             for headers in brief.credential_headers.values_mut() {
@@ -1554,11 +1554,7 @@ impl Context for WebKitContext {
             })
             .await?;
         let passwords = lifecycle::passwords(self.id, tab, read.held).await?;
-        Ok(passwords::hide_described(
-            read.described,
-            read.cut,
-            &passwords,
-        ))
+        Ok(shown::hide_described(read.described, read.cut, &passwords))
     }
 
     async fn inspect(
@@ -1568,10 +1564,19 @@ impl Context for WebKitContext {
         options: &InspectOptions,
     ) -> Result<Option<Inspected>> {
         let (target, options) = (target.clone(), options.clone());
-        self.on_page(tab, "inspect", move |view, delegate, reply| {
+        let found = self.on_page(tab, "inspect", move |view, delegate, reply| {
             page::inspect(view, delegate.clone(), target, &options, reply);
-        })
-        .await
+        });
+        // The page's script hides what a field holds now, and a snapshot gave
+        // the name.
+        let found = found.await?;
+        let held = lifecycle::passwords(self.id, tab, Vec::new()).await?;
+        Ok(found.map(|found| hide_inspected(found, &held)))
+    }
+
+    async fn hidden_by_app(&self, tab: &TabId, texts: &[ShownText]) -> Result<Option<Vec<String>>> {
+        let held = lifecycle::passwords(self.id, tab, Vec::new()).await?;
+        Ok(Some(texts.iter().map(|t| hide_shown(t, &held)).collect()))
     }
 
     async fn set_overlay(

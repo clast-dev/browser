@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use clast_browser_engine::{
     Context, EngineError, InspectOptions, InspectTarget, Inspected as Found, InspectedCandidate,
-    InspectedChild, InspectedKind, InspectedNode, InspectedPlace, TabId,
+    InspectedChild, InspectedKind, InspectedNode, InspectedPlace, TabId, unescaped_selector,
 };
 use clast_browser_protocol::{
     ElementPlace, FindBy, Inspected, SECRET_MARK, SelectorCandidate, SelectorMatches,
@@ -133,43 +133,21 @@ fn plain_role(node: &InspectedNode) -> &'static [&'static str] {
     }
 }
 
-/// `selector` with its CSS escapes decoded, as the page spells its names.
-fn unescaped(selector: &str) -> String {
-    let mut out = String::with_capacity(selector.len());
-    let mut chars = selector.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let mut hex = String::new();
-        while hex.len() < 6
-            && let Some(digit) = chars.next_if(char::is_ascii_hexdigit)
-        {
-            hex.push(digit);
-        }
-        if hex.is_empty() {
-            out.extend(chars.next());
-        } else {
-            chars.next_if_eq(&' ');
-            let code = u32::from_str_radix(&hex, 16).ok();
-            out.push(code.and_then(char::from_u32).unwrap_or('\u{fffd}'));
-        }
-    }
-    out
-}
-
 /// `found` as a client may see it. `selector` is the one it was found by and
-/// `known` the values the service knows to be secret.
+/// `known` the values the service knows to be secret. With `marked`, a text with
+/// a mark in it already is hidden whole.
 pub(crate) fn reply(
     found: Found,
     role: Option<SelectorCandidate>,
     selector: Option<String>,
-    known: Option<&Redactor>,
+    (known, marked): (Option<&Redactor>, bool),
     nonce: String,
     max_bytes: usize,
 ) -> Inspected {
     let hide = |s: &mut String| {
+        if marked && s.contains(SECRET_MARK) {
+            SECRET_MARK.clone_into(s);
+        }
         if let Some(known) = known {
             known.str(s);
         }
@@ -180,7 +158,7 @@ pub(crate) fn reply(
     let shown = |s: &str| {
         let mut attributes = s.split('[').skip(1).filter_map(|a| a.split_once('='));
         !attributes.any(|(name, _)| redact::is_secret(name))
-            && [s.to_owned(), unescaped(s)].into_iter().all(|s| {
+            && [s.to_owned(), unescaped_selector(s)].into_iter().all(|s| {
                 let mut hidden = s.clone();
                 hide(&mut hidden);
                 hidden == s
@@ -217,13 +195,16 @@ pub(crate) fn reply(
     };
     let mut path = found.path;
     for name in path.iter_mut().filter(|name| !shown(name)) {
-        *name = unescaped(name);
+        *name = unescaped_selector(name);
         hide(name);
     }
     // A frame's host is the page's choice, and always lowercase.
     let mut origin = crate::origin(&found.url);
     if let Some(known) = known.and_then(Redactor::for_host) {
         known.str(&mut origin);
+    }
+    if marked && origin.contains(SECRET_MARK) {
+        SECRET_MARK.clone_into(&mut origin);
     }
     Inspected {
         origin,
@@ -383,17 +364,47 @@ mod tests {
         }
     }
 
+    /// `Key-Hunter22` is a workflow's secret, and the app hid its end.
+    #[test]
+    fn a_text_in_which_an_app_hid_something_shows_no_rest_of_a_secret() {
+        let html = |marked| {
+            let tree = element("b", &[("id", "Key-[secret]")], "Use Key-[secret]");
+            let known = Redactor::from_values(["Key-Hunter22"].into_iter());
+            let known = (known.as_deref(), marked);
+            let mut found = found(tree, &[]);
+            found.url = "https://key-[secret].test/".into();
+            let shown = reply(found, None, None, known, "n".into(), 1000);
+            let origin = if marked {
+                "[secret]"
+            } else {
+                "https://key-[secret].test"
+            };
+            assert_eq!(shown.origin, origin);
+            shown.html
+        };
+        assert_eq!(html(true), r#"<b id="[secret]">[secret]</b>"#);
+        // The service's own Chromium: only the page's words can be next to it.
+        assert_eq!(html(false), r#"<b id="Key-[secret]">Use Key-[secret]</b>"#);
+    }
+
     /// A name the page made of a known value, in each place a name shows.
     #[test]
     fn known_values_in_names_are_hidden_however_css_escapes_them() {
         let secret = "9hunt.er:2";
         let tree = element("b", &[("id", secret), (secret, "1")], "");
         let escaped = r"#\39 hunt\.er\:2";
-        assert_eq!(unescaped(escaped), format!("#{secret}"));
+        assert_eq!(unescaped_selector(escaped), format!("#{secret}"));
         let mut found = found(tree, &[(InspectedKind::Id, escaped, 1, false)]);
         found.path = vec![format!("b{escaped}")];
         let known = Redactor::from_values([secret].into_iter());
-        let shown = reply(found, None, None, known.as_deref(), "n".into(), 1000);
+        let shown = reply(
+            found,
+            None,
+            None,
+            (known.as_deref(), false),
+            "n".into(),
+            1000,
+        );
         assert_eq!(shown.candidates, []);
         assert_eq!(shown.path, ["b#[secret]"]);
         assert_eq!(shown.html, r#"<b id="[secret]" [secret]="1"></b>"#);
@@ -402,7 +413,14 @@ mod tests {
     fn html(tree: InspectedNode, known: &[&str], max: usize) -> Inspected {
         let known = Redactor::from_values(known.iter().copied());
         let found = found(tree, &[]);
-        reply(found, None, None, known.as_deref(), "n".into(), max)
+        reply(
+            found,
+            None,
+            None,
+            (known.as_deref(), false),
+            "n".into(),
+            max,
+        )
     }
 
     #[test]
@@ -440,7 +458,15 @@ mod tests {
             let mut found = found(element("p", &[], ""), &[]);
             found.url = url.into();
             let known = Redactor::from_values(["Hunter22"].into_iter());
-            reply(found, None, None, known.as_deref(), String::new(), 1000).origin
+            reply(
+                found,
+                None,
+                None,
+                (known.as_deref(), false),
+                String::new(),
+                1000,
+            )
+            .origin
         };
         assert_eq!(origin("https://pay.test/a"), "https://pay.test");
         assert_eq!(origin("https://hunter22.test/a"), "https://[secret].test");
@@ -483,7 +509,14 @@ mod tests {
             unique: false,
             generated: false,
         };
-        let shown = reply(found, Some(role), None, known.as_deref(), "n".into(), 100);
+        let shown = reply(
+            found,
+            Some(role),
+            None,
+            (known.as_deref(), false),
+            "n".into(),
+            100,
+        );
         let order: Vec<_> = shown
             .candidates
             .iter()

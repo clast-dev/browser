@@ -345,8 +345,7 @@ pub(crate) async fn run_planned<C: Context>(
             Err(Failure::Error(e)) if optional && skippable(&e, runner.deadline) => {
                 // Now, as the tab can close before the workflow ends.
                 let e = if hides {
-                    let passwords = ctx.typed_passwords(tab).await;
-                    crate::hidden_error(e, passwords, runner.known.as_deref())
+                    crate::held::error(ctx, tab, runner.known.as_deref(), e).await
                 } else {
                     e
                 };
