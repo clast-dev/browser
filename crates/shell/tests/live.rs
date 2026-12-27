@@ -1127,6 +1127,81 @@ async fn a_watched_tabs_note_is_sent_read_and_resolved() {
     assert_eq!(listed[0].status, NoteStatus::Resolved);
 }
 
+/// #541: Add right after a click pins the note where the person clicked, and
+/// notes that ended take no command they would not answer.
+#[tokio::test]
+async fn a_note_follows_the_last_click_and_ended_notes_take_no_more() {
+    let url = format!("{}/notes", fixtures(Arc::new(SlowPage::default())).await);
+    let (_daemon, endpoint) = daemon::start().await;
+    let mut owner = endpoint.driver().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let (commands, received) = mpsc::unbounded_channel();
+    let (updates, mut shown) = mpsc::channel(64);
+    tokio::spawn(watched_notes::run(
+        endpoint.clone(),
+        grant.workspace.clone(),
+        tab.clone(),
+        received,
+        updates,
+        |update| update,
+    ));
+    let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
+    let click = |x: f64| {
+        let input = DriveInput::Click {
+            x,
+            y: 18.0,
+            count: 1,
+        };
+        commands.send(NotesCommand::Input(input)).ok().unwrap();
+    };
+    let mut see = async |ready: &dyn Fn(&watched_notes::Update) -> bool| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = shown.recv().await.expect("the notes still run");
+                if ready(&update) {
+                    // Without a wait: what is asserted next held then.
+                    return (update, commands.is_closed());
+                }
+            }
+        })
+        .await
+        .expect("the notes changed in time")
+    };
+
+    act(NotesAction::Annotate(tab.clone()));
+    click(40.0);
+    let picked = |update: &watched_notes::Update| {
+        let picker = update.frame.notes().picker(&tab);
+        matches!(picker, Some(PickerState::Picked { .. }))
+    };
+    see(&picked).await;
+    click(190.0);
+    act(NotesAction::Queue {
+        tab: tab.clone(),
+        text: "Not this one".into(),
+    });
+    let (added, _) = see(&|update| update.done == Done::Add).await;
+    assert_eq!(added.error, None);
+    let note = &added.frame.notes().items()[0];
+    assert!(note.element.text.contains("Remove target"), "{note:?}");
+
+    let grants = owner.browser().grants(Some(&grant.workspace)).await;
+    let notes = grants.unwrap().remove(0);
+    let revoked = owner
+        .browser()
+        .revoke_grant(Some(&grant.workspace), &notes.grant);
+    revoked.await.unwrap();
+    let (_, closed) = see(&|update| update.done == Done::Ended).await;
+    assert!(closed, "a command sent now would go unanswered");
+}
+
 #[tokio::test]
 async fn shell_keeps_other_tabs_responsive_during_slow_navigation() {
     let (_daemon, endpoint) = start_daemon().await;

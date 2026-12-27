@@ -5,16 +5,22 @@
 //! picker gets their pointer, the page none of it, and the agents wait. The
 //! tab goes back as soon as no pick and no target is left.
 
+use std::time::Duration;
+
 use clast_browser_sdk::{
     DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinGrant, JoinRole, Result, Tab,
 };
 use tokio::sync::mpsc;
+use tokio::time::{Instant, timeout_at};
 
 use crate::watched_input::merge;
 use crate::{Action, ActionError, Frame, NotesAction, PickerState, Session, SessionEvent};
 
 /// The grant's name, in `sessions grants` and the journal.
 const GRANT_NAME: &str = "Clast Browser notes";
+
+/// How long an Add waits for the pick of the click before it.
+const PICK_WAIT: Duration = Duration::from_secs(2);
 
 pub enum Command {
     Act(NotesAction),
@@ -71,6 +77,7 @@ pub async fn run<T: Send>(
     let grant = match join(&endpoint, &workspace).await {
         Ok(grant) => grant,
         Err(error) => {
+            commands.close();
             send(Frame::default(), Some(error.to_string()), Done::Ended).await;
             return;
         }
@@ -112,6 +119,9 @@ pub async fn run<T: Send>(
     .await;
     let served: Result<()> = served;
     let lost = served.err().map(|error| error.to_string());
+    // Whatever the window sends from now on starts another run. `Ended`
+    // answers what is still queued.
+    commands.close();
     send(Frame::default(), lost, Done::Ended).await;
     // Ends the connections too, and with them a pick and the hold on the tab.
     let revoked = async {
@@ -231,6 +241,9 @@ impl Annotator {
             })?;
         }
         let adds = matches!(action, NotesAction::Queue { .. });
+        if adds && self.clicked {
+            self.await_pick().await?;
+        }
         let picked = matches!(
             self.session.notes.picker(&self.tab),
             Some(PickerState::Picked { .. })
@@ -250,6 +263,27 @@ impl Annotator {
             // asks for.
             Ok(()) | Err(ActionError::InvalidAddress | ActionError::Unsupported(_)) => Ok(()),
         }
+    }
+
+    /// Waits for what the person's last click picks: the note belongs there,
+    /// not on the element before.
+    async fn await_pick(&mut self) -> Result<()> {
+        let deadline = Instant::now() + PICK_WAIT;
+        while self.clicked {
+            let Ok(event) = timeout_at(deadline, self.session.recv()).await else {
+                // The next try takes the element the window shows.
+                self.clicked = false;
+                let message = "Your last click picked nothing. Check the element, then add again.";
+                return Err(Error::Service(ErrorBody {
+                    code: ErrorCode::Busy,
+                    message: message.into(),
+                }));
+            };
+            if let SessionEvent::Browser(event) = event? {
+                self.apply(&event).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn apply(&mut self, event: &Event) -> Result<()> {
