@@ -15,6 +15,7 @@ const PAGE: &str = "<title>Files</title>
 <input type=file id=attached aria-label='Attached input'>
 <button onclick='pick()'>Pick without an input</button>
 <a href='/slow/report.txt'>Slow report</a>
+<a href='/late/report.txt' download>Late report</a>
 <a href='/report.txt'>Report</a>
 <a href='/shown.pdf'>Shown document</a>
 <input type=password aria-label=Password>
@@ -101,6 +102,20 @@ async fn site() -> Site {
                     "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\n{attachment}\
                      connection: close\r\n\r\n"
                 );
+                if route.starts_with("/late/") {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    let hangs_up = tokio::select! {
+                        _ = stream.read_u8() => true,
+                        _ = finished.wait_for(|finished| *finished) => false,
+                    };
+                    // An answer that goes on until Firefox ends it.
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    while !hangs_up && stream.write_all(b".").await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
                 let _ = stream.write_all(head.as_bytes()).await;
                 if route.starts_with("/slow/") {
                     active.fetch_add(1, Ordering::SeqCst);
@@ -363,6 +378,27 @@ async fn firefox_saves_a_download_after_a_yes_and_ends_it_after_a_no() {
     while outcome(&mut events).await != finished {}
     assert_eq!(agent.list_tabs().await.unwrap().len(), 1);
 
+    // One that begins after its page went is not the next page's, and asks nobody.
+    for closes in [false, true] {
+        site.finish.send_replace(false);
+        click(&mut agent, &tab, "Late report").await;
+        until("the request", || loading() == 1).await;
+        if closes {
+            agent.close_tab(&tab).await.unwrap();
+        } else {
+            agent.navigate(&tab, &site.url).await.unwrap();
+        }
+        site.finish.send_replace(true);
+        until("the late one to end", || {
+            loading() == 0 && staged(&service).is_empty()
+        })
+        .await;
+        while let Ok(event) = tokio::time::timeout(Duration::ZERO, app.next()).await {
+            let event = event.unwrap().unwrap();
+            assert!(!matches!(event, Event::AppRequested { .. }), "{event:?}");
+        }
+    }
+
     // One whose tab closes as it begins, asked about or not, does not go on.
     site.finish.send_replace(false);
     for wait in [0, 5, 20, 60] {
@@ -384,6 +420,45 @@ async fn firefox_saves_a_download_after_a_yes_and_ends_it_after_a_no() {
         () = ended => {}
         () = async { answers.await; std::future::pending().await } => {}
     }
+}
+
+#[tokio::test]
+async fn firefox_saves_an_approved_download_after_its_app_left() {
+    let (service, site) = (Service::start().await, site().await);
+    let Workspace {
+        mut agent,
+        mut app,
+        mut events,
+        ..
+    } = workspace(&service).await;
+    let folder = tempfile::tempdir().unwrap();
+    let target = folder.path().join("report.txt");
+    let tab = agent.open_tab(Some(&site.url)).await.unwrap();
+    let loading = || site.loading.load(Ordering::SeqCst);
+
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        click(&mut agent, &tab, "Slow report").await;
+        asked.push(question(&mut app).await.request);
+    }
+    until("both to load", || loading() == 2).await;
+    app.answer(asked[0], save(&target, false)).await.unwrap();
+    app.close().await.unwrap();
+    // The one without an answer ends.
+    let refused = (FileActivity::Download, FileOutcome::Refused);
+    assert_eq!(outcome(&mut events).await, refused);
+    until("the open one to end", || loading() == 1).await;
+    // A new one is refused while the approved one goes on.
+    click(&mut agent, &tab, "Slow report").await;
+    let no_app = (FileActivity::Download, FileOutcome::NoApp);
+    assert_eq!(outcome(&mut events).await, no_app);
+    until("the new one to end", || loading() == 1).await;
+    site.finish.send_replace(true);
+    let finished = (FileActivity::Download, FileOutcome::Finished);
+    assert_eq!(outcome(&mut events).await, finished);
+    let content = std::fs::read_to_string(&target).unwrap();
+    assert_eq!(content.trim_start_matches('.'), "all of the report");
+    until("the staging to empty", || staged(&service).is_empty()).await;
 }
 
 #[tokio::test]

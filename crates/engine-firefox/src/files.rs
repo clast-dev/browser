@@ -5,7 +5,7 @@
 //! Firefox dismisses every file picker at once and tells the page of a cancel,
 //! which [`HUSH`] keeps from it until the app answered.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,7 @@ const TELLS_WITHIN: Duration = Duration::from_millis(500);
 const STOPS_WITHIN: Duration = Duration::from_secs(5);
 /// How long after a failure Firefox is told again whether to take downloads.
 const AGAIN: Duration = Duration::from_secs(1);
+const MAX_LOADS: usize = 1024;
 
 /// Run in the page's own world as a document starts, where alone it reaches an
 /// input that is in no document: its events pass no window.
@@ -67,6 +68,7 @@ const HUSH: &str = "() => {
         apply(listen, node, ['change', answered, true]);
     };
     apply(listen, window, ['cancel', hush, true]);
+    apply(listen, window, ['change', answered, true]);
     apply(listen, window, ['click', (event) => quiet(target(event)), true]);
     for (const [of, name] of [[HTMLElement, 'click'], [HTMLInputElement, 'showPicker']]) {
         const own = Object.getOwnPropertyDescriptor(of.prototype, name);
@@ -100,6 +102,7 @@ pub(crate) enum FileEvent {
         url: String,
         /// `None` once the tab is gone.
         user_context: Option<String>,
+        /// `None` once the page that began it is gone.
         asker: Option<Asker>,
     },
     Ends {
@@ -128,9 +131,75 @@ pub(crate) struct Asker {
     revision: u64,
 }
 
+/// The latest requests for a document. The download of a link with `download`
+/// can begin after its page went, and Firefox then names the page that came
+/// after.
+#[derive(Default)]
+pub(crate) struct Loads(VecDeque<Load>);
+
+struct Load {
+    context: String,
+    request: String,
+    navigation: String,
+    /// The address that answered.
+    answered: Option<String>,
+    /// Another document came while it had no answer.
+    left: bool,
+}
+
+impl Loads {
+    pub(crate) fn note(&mut self, method: &str, p: &Value) {
+        let Some(context) = p["context"].as_str() else {
+            return;
+        };
+        let request = p["request"]["request"].as_str().unwrap_or_default();
+        let known = self.0.iter_mut().find(|load| load.request == request);
+        match (method, p["navigation"].as_str(), known) {
+            ("network.beforeRequestSent", Some(navigation), None) => {
+                if self.0.len() == MAX_LOADS {
+                    self.0.pop_front();
+                }
+                self.0.push_back(Load {
+                    context: context.to_owned(),
+                    request: request.to_owned(),
+                    navigation: navigation.to_owned(),
+                    answered: None,
+                    left: false,
+                });
+            }
+            ("network.responseStarted", _, Some(load)) => {
+                // One in the address itself answers at once, and can be long.
+                let url = p["request"]["url"].as_str();
+                let url = url.filter(|url| !url.starts_with("data:"));
+                load.answered = url.map(|url| without_fragment(url).to_owned());
+            }
+            ("browsingContext.navigationCommitted", navigation, _) => {
+                self.0.retain(|load| Some(&*load.navigation) != navigation);
+                for load in self.0.iter_mut().filter(|load| load.context == context) {
+                    load.left = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the page that began the download of `url` in `context` went.
+    fn left(&self, context: &str, url: &str) -> bool {
+        let mut loads = self.0.iter().rev();
+        let load = loads.find(|load| {
+            load.context == context && load.answered.as_deref() == Some(without_fragment(url))
+        });
+        load.is_some_and(|load| load.left)
+    }
+}
+
+fn without_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
 impl FileEvent {
     /// What `method` says, with the tabs as they were before it.
-    pub(crate) fn of(tabs: &Tabs, method: &str, p: &Value) -> Option<Self> {
+    pub(crate) fn of(tabs: &Tabs, loads: &Loads, method: &str, p: &Value) -> Option<Self> {
         let context = p["context"].as_str()?;
         let asker = || {
             let top = tabs.top(context)?;
@@ -154,7 +223,9 @@ impl FileEvent {
                 },
                 url: p["url"].as_str().unwrap_or_default().to_owned(),
                 user_context: p["userContext"].as_str().map(str::to_owned),
-                asker: asker(),
+                asker: (!loads.left(context, p["url"].as_str().unwrap_or_default()))
+                    .then(asker)
+                    .flatten(),
             },
             "browsingContext.downloadEnd" => Self::Ends {
                 id: id()?,
@@ -242,9 +313,17 @@ impl Downloads {
                 return;
             }
             let addon = json!({ "extensionData": { "type": "path", "path": this.addon } });
-            if this.write_addon(&downloads).is_ok()
-                && let Ok(installed) = bidi.call("webExtension.install", addon, CALL).await
+            let written = this.write_addon(&downloads);
+            let installed = match written {
+                Ok(()) => bidi.call("webExtension.install", addon, CALL).await,
+                Err(e) => Err(EngineError::Engine(e.to_string())),
+            };
+            if let Err(e) = &installed
+                && !bidi.closed()
             {
+                eprintln!("firefox: could not end a refused download: {e}");
+            }
+            if let Ok(installed) = installed {
                 let until = Instant::now() + STOPS_WITHIN;
                 let goes_on =
                     |download: &Running| download.runs() && this.path(&download.name).exists();
@@ -365,6 +444,15 @@ impl Source {
         json!({ "downloadBehavior": behavior, "userContexts": [self.user_context] })
     }
 
+    /// Tells Firefox whether to load downloads, until it knows. Returns `allowed`.
+    async fn allow(self, allowed: bool) -> bool {
+        let (method, behavior) = ("browser.setDownloadBehavior", self.behavior(allowed));
+        while (self.bidi.call(method, behavior.clone(), CALL).await).is_err() {
+            tokio::time::sleep(AGAIN).await;
+        }
+        allowed
+    }
+
     fn tab(&self, top: &str) -> Option<TabId> {
         adopt(&self.tabs, &self.opened, &self.user_context);
         let opened = lock(&self.opened);
@@ -405,7 +493,7 @@ impl Source {
             )
         });
         let mut told = Told {
-            origin: origin_of(&asker.url),
+            origin: "null".into(),
             held: Vec::new(),
             all: true,
         };
@@ -420,8 +508,10 @@ impl Source {
                 told.all = false;
                 continue;
             };
-            // Another document can be there by now.
-            if *context == asker.context && document.url == asker.url {
+            // Another document can be there by now. A page can also give itself
+            // another address, of the same site.
+            let same = || origin_of(&document.url) == origin_of(&asker.url);
+            if *context == asker.context && same() {
                 told.origin = document.origin;
             }
             told.held.extend(document.held);
@@ -429,8 +519,9 @@ impl Source {
         // Taken last: a report of an edit comes before the answers. What they
         // name stays known after its field is empty.
         if let Some(page) = lock(&self.tabs).0.get_mut(&asker.top) {
-            page.passwords.seen(std::mem::take(&mut told.held));
-            told.held = page.passwords.values();
+            page.passwords.seen(told.held.clone());
+            // It forgets the oldest of many.
+            told.held.extend(page.passwords.values());
         }
         told
     }
@@ -461,7 +552,8 @@ impl Source {
 }
 
 struct Told {
-    /// The origin of the document that asks.
+    /// The origin of the document that asks, `null` when it did not say: a frame
+    /// in a sandbox has an address of an origin that is not its own.
     origin: String,
     /// What the tab's password fields hold and held, as far as it is known.
     held: Vec<String>,
@@ -526,8 +618,8 @@ impl Actor {
         attached.mark_changed();
         // Whether Firefox ends each download on its own.
         let mut denies = true;
-        // When to tell it again, after it did not take the last word.
-        let mut again = None;
+        // Tells it whether to, while it does not know yet.
+        let mut telling = None;
         loop {
             tokio::select! {
                 biased;
@@ -537,18 +629,21 @@ impl Actor {
                     if changed.is_err() || state == AppState::Closed {
                         break;
                     }
-                    let allowed = state == AppState::Attached;
-                    let set = self.set_behavior(allowed).await;
-                    again = set.is_err().then(|| Instant::now() + AGAIN);
-                    // These may have begun before the change.
+                    denies = false;
+                    let tells = self.ask.source.clone().allow(state == AppState::Attached);
+                    telling = Some(Box::pin(tells));
+                }
+                allowed = async { telling.as_mut().expect("it tells").await },
+                    if telling.is_some() =>
+                {
+                    telling = None;
+                    // These may have begun before.
                     for _ in 0..events.len() {
                         let Ok(event) = events.try_recv() else { break };
                         self.event(event, false);
                     }
-                    denies = set.is_ok() && !allowed;
+                    denies = !allowed;
                 }
-                () = tokio::time::sleep_until(again.unwrap_or_else(Instant::now).into()),
-                    if again.is_some() => attached.mark_changed(),
                 Some(done) = self.work.join_next(), if !self.work.is_empty() => match done {
                     Ok(Done::Download(id)) => drop(self.downloads.remove(&id)),
                     Ok(Done::Picker(key)) => drop(self.pickers.remove(&key)),
@@ -566,15 +661,6 @@ impl Actor {
         let source = &self.ask.source;
         let downloads = std::mem::take(&mut self.downloads).into_values();
         join_all(downloads.map(|download| source.downloads.stop(&source.bidi, download))).await;
-    }
-
-    async fn set_behavior(&self, allowed: bool) -> Result<Value> {
-        let source = &self.ask.source;
-        let behavior = source.behavior(allowed);
-        let set = source
-            .bidi
-            .call("browser.setDownloadBehavior", behavior, CALL);
-        set.await
     }
 
     fn event(&mut self, event: FileEvent, denies: bool) {
@@ -808,5 +894,40 @@ impl Ask {
         if went && !told {
             refuse(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_download_belongs_to_the_document_that_asked_for_it() {
+        let mut loads = Loads::default();
+        let mut note = |method: &str, request: &str, navigation: &str, url: &str| {
+            let request = json!({ "request": request, "url": url });
+            let p = json!({ "context": "c", "navigation": navigation, "request": request });
+            loads.note(method, &p);
+            let left = |url: &str| loads.left("c", url);
+            (left("https://a.test/late"), left("https://a.test/now"))
+        };
+        let (sent, answered) = ("network.beforeRequestSent", "network.responseStarted");
+        let committed = "browsingContext.navigationCommitted";
+        note(sent, "1", "first", "https://a.test/go");
+        note(sent, "2", "page", "https://a.test/");
+        note(answered, "2", "page", "https://a.test/");
+        note(committed, "", "page", "");
+        // Redirected, under the same id.
+        note(sent, "1", "first", "https://a.test/late");
+        let first = note(answered, "1", "first", "https://a.test/late#part");
+        assert_eq!(first, (true, false));
+        note(sent, "3", "second", "https://a.test/now");
+        let second = note(answered, "3", "second", "https://a.test/now");
+        assert_eq!(second, (true, false));
+        // Asked for once more, by the page that is there.
+        note(sent, "4", "third", "https://a.test/late");
+        let third = note(answered, "4", "third", "https://a.test/late");
+        assert_eq!(third, (false, false));
+        assert!(!loads.left("another", "https://a.test/late"));
     }
 }

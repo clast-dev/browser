@@ -218,7 +218,8 @@ engine does it:
   another file of the same name and size for the same one and keep the old.
 - The questions leave out what the tab's password fields hold and held. When a
   document of the tab does not say that within half a second, the app sees only
-  the origin of the download's address, and `download` as its name.
+  the origin of the download's address, and `download` as its name. When it is
+  the document that asks, its origin is `null` in the question.
 - While an unfinished download has the same name, Firefox numbers the next one,
   and the app sees `report(1).txt`.
 - A PDF sent as an attachment is saved, not opened.
@@ -232,4 +233,6 @@ Mozilla ships a release every four weeks. Bump the pin with each one:
    `FIREFOX_VERSION`, `FIREFOX_RELEASED` and the hashes in `download.rs` and in this table
    together.
 3. Run `cargo test --locked -p clast-browser-engine-firefox`. Its tests
-   download the new build.
+   download the new build. Then run
+   `cargo test --locked -p clast-browser-service --test firefox`, which also
+   tests how downloads end and what a page hears of a file picker.
