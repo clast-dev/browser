@@ -411,6 +411,14 @@ impl WatchWindow {
         }
     }
 
+    /// Escape in the panel ends a pick, but no note that has its editor.
+    fn escape_in_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.annotating() && self.notes.editor.is_none() {
+            cx.stop_propagation();
+            self.cancel_pick(window, cx);
+        }
+    }
+
     /// What helps with a dialog of the page while the notes have the tab.
     pub(super) fn dialog_advice(&self, cx: &App) -> &'static str {
         let editor = self.notes.editor.as_ref();
@@ -709,6 +717,15 @@ impl WatchWindow {
             div()
                 .debug_selector(|| "notes".into())
                 .track_focus(&self.notes.focus[0])
+                .capture_action(cx.listener(|view, _: &Escape, window, cx| {
+                    view.escape_in_panel(window, cx);
+                }))
+                .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                    // One of its buttons has the keys.
+                    if event.keystroke.key == "escape" {
+                        view.escape_in_panel(window, cx);
+                    }
+                }))
                 .flex_none()
                 .h_full()
                 .map(|panel| match covers {
@@ -1572,6 +1589,31 @@ mod tests {
         });
         cx.run_until_parked();
         view.update_in(cx, |view, window, _| assert!(view.focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn escape_in_a_reply_ends_its_pick_and_keeps_the_words(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = picking_for_a_reply(960., 650., cx);
+        assert!(!leaves(&view, cx));
+        cx.simulate_input("er");
+        cx.simulate_keystrokes("escape");
+        assert!(matches!(sent.act(), Some(NotesAction::Discard(_))));
+        update(&view, &answered(false), None, Done::Annotate, cx);
+        // Without a pick it does nothing.
+        cx.simulate_keystrokes("escape");
+        assert!(sent.act().is_none());
+        cx.simulate_input("!");
+        assert_eq!(reply(&view, cx), "Darker!");
+
+        // The words of a new note are not the reply's to cancel.
+        let mut frame = answered(false);
+        pick(&mut frame, 100.);
+        update(&view, &frame, None, Done::Annotate, cx);
+        cx.simulate_input("Note");
+        click(cx, "note-field");
+        cx.simulate_keystrokes("escape");
+        assert!(sent.act().is_none());
+        assert_eq!(words(&view, cx), "Note");
     }
 
     #[gpui::test]

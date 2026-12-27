@@ -124,7 +124,7 @@ type Minted = Arc<std::sync::atomic::AtomicBool>;
 
 #[derive(Default)]
 struct MainReply {
-    notice: Option<Notice>,
+    notices: Vec<Notice>,
     identity: Option<ReplyIdentity>,
     close_reason: Option<CloseReason>,
     script_failed: bool,
@@ -132,7 +132,7 @@ struct MainReply {
 
 impl MainReply {
     fn capture(&mut self, client: &mut Client) {
-        self.notice = client.take_notice();
+        self.notices.extend(client.take_notice());
         self.identity = client.last_identity().cloned();
         self.close_reason = client.last_close_reason();
     }
@@ -1386,7 +1386,7 @@ impl Session {
             .map(text_item)
             .into_iter()
             .chain(fallback.map(text_item))
-            .chain(main.notice.iter().map(|n| text_item(describe_notice(n))))
+            .chain(main.notices.iter().map(|n| text_item(describe_notice(n))))
             .collect();
         let mut reply = match result {
             Ok(items) => {
@@ -2437,6 +2437,9 @@ impl Session {
             }
             other => unreachable!("parse_call admits only known tools, not {other}"),
         };
+        // A notice can come between the action and the state lookup, whose
+        // reply then carries it: the service gives each one out only once.
+        main.notices.extend(c.take_notice());
         if broken {
             self.client = None;
         }
