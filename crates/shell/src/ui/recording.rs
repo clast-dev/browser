@@ -486,6 +486,7 @@ mod tests {
                 view.play(window, cx);
             });
         });
+        // The window's toolbar leaves at least this much to the bar.
         for (percent, room) in [(100, 130.), (110, 120.), (125, 108.), (150, 80.)] {
             window.simulate_resize(gpui::size(gpui::px(420.), gpui::px(260.)));
             window.update(|_, cx| theme::set_interface_size(percent, cx));
@@ -493,7 +494,10 @@ mod tests {
                 "Stopped · 2 frames · MOV or PNG, no audio",
                 "Choose a new file name. File exists (os error 17)",
             ] {
-                view.update(window, |view, _| view.status = status.into());
+                view.update(window, |view, cx| {
+                    view.status = status.into();
+                    cx.notify();
+                });
                 window.run_until_parked();
                 let bar = window.debug_bounds("recording-bar").unwrap();
                 for part in ["play-clip", "save-clip", "discard-clip", "playing"] {
