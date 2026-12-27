@@ -88,6 +88,8 @@ const UNSAVED_CLIP: &str = "Save or discard the recording before you leave this 
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
+/// How long an exit waits for what gives the notes' grants back.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -192,6 +194,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             *startup.borrow_mut() = Err(error.into());
             cx.quit();
         }
+    });
+    // The runtime takes its tasks along. A worker still gives back its grant.
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(EXIT_WAIT, notes::workers_done()).await;
     });
     result.replace(Ok(()))
 }
@@ -811,7 +817,7 @@ impl WatchWindow {
                                     }
                                     view.close_popup_of_another_document();
                                 }
-                                Feed::Ended(message) => view.end(message, cx),
+                                Feed::Ended(message) => view.end(message, window, cx),
                             }
                             cx.notify();
                         }).is_err() {
@@ -870,10 +876,10 @@ impl WatchWindow {
     }
 
     /// The watch is over: the last frame stays, dimmed.
-    fn end(&mut self, message: String, cx: &mut Context<Self>) {
+    fn end(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
         self.send.send(Command::Stop).ok();
         self.recording.update(cx, RecordingView::stop);
-        self.stop_notes(cx);
+        self.stop_notes(window, cx);
         self.composer.cancel();
         self.press = None;
         self.prompt = None;
@@ -1614,7 +1620,7 @@ impl WatchWindow {
             }))
             .children(truncated.then(|| div().flex_none().child("The page message was shortened.")))
             .children(
-                (!self.control.driving).then(|| div().flex_none().child("Take control to answer.")),
+                (!self.control.driving).then(|| div().flex_none().child(self.dialog_advice(cx))),
             )
             .children(prompt)
             .children(buttons);
@@ -2158,6 +2164,7 @@ impl Render for WatchWindow {
                     .text_sm()
                     .child(format!("Tab {}", self.tab.0))
             }));
+        let notes_need_room = self.notes_need_room(window);
         let toolbar = div()
             .flex()
             .flex_col()
@@ -2165,7 +2172,7 @@ impl Render for WatchWindow {
             .bg(rgb(0x263346))
             .text_color(rgb(0xf1f5f9))
             .child(toolbar_row)
-            .when(!self.notes_need_room(window), |toolbar| {
+            .when(!notes_need_room, |toolbar| {
                 toolbar
                     .child(self.strip_row(cx))
                     .child(self.address_row(window, cx))
@@ -2182,11 +2189,18 @@ impl Render for WatchWindow {
                             .id("notice")
                             .flex_1()
                             .min_w_0()
-                            .max_h(theme::ui(54.))
-                            .overflow_y_scroll()
                             .text_sm()
                             .line_height(theme::ui(18.))
-                            .whitespace_normal()
+                            .map(|notice| match notes_need_room {
+                                true => notice.truncate().tooltip({
+                                    let message = message.clone();
+                                    move |window, cx| hint(message.clone().into(), window, cx)
+                                }),
+                                false => notice
+                                    .max_h(theme::ui(54.))
+                                    .overflow_y_scroll()
+                                    .whitespace_normal(),
+                            })
                             .child(message.clone()),
                     )
                     .children((notice != Notice::Waiting).then(|| {
@@ -2557,7 +2571,7 @@ mod tests {
         image.unwrap()
     }
 
-    fn asked(driving: bool) -> Control {
+    pub(super) fn asked(driving: bool) -> Control {
         let mut control = Control::default();
         control.driving = driving;
         control.dialog = Some(clast_browser_sdk::WatchedDialog {
@@ -2671,8 +2685,8 @@ mod tests {
     #[gpui::test]
     fn an_ended_watch_can_give_a_clip_the_room_of_its_notices(cx: &mut TestAppContext) {
         let (view, cx) = watching(cx);
-        view.update(cx, |view, cx| {
-            view.end("The tab was closed.".into(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.end("The tab was closed.".into(), window, cx);
             view.strip_notice = Some(UNSAVED_CLIP);
             let shown = |view: &WatchWindow| view.notice().map(|(notice, _)| notice);
             assert_eq!(shown(view), Some(Notice::Strip));
@@ -2680,7 +2694,7 @@ mod tests {
             assert_eq!(shown(view), Some(Notice::Ended));
             view.close_notice(Notice::Ended, cx);
             assert_eq!(shown(view), None);
-            view.end("The browser service stopped.".into(), cx);
+            view.end("The browser service stopped.".into(), window, cx);
             assert_eq!(shown(view), Some(Notice::Ended), "another watch ended");
         });
     }

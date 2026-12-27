@@ -656,6 +656,7 @@ impl Render for CaptureViewer {
         }
         let button = |id: &'static str, text: &'static str, key: &'static str| {
             Button::new(id)
+                .debug_selector(move || id.into())
                 .small()
                 .ghost()
                 .label(text)

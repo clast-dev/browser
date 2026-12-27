@@ -348,6 +348,13 @@ impl NotesView {
         );
     }
 
+    /// Nobody will answer the edit that was dispatched: it can be sent again.
+    pub(crate) fn release_edit(&mut self, error: String, cx: &mut Context<Self>) {
+        if self.edit.as_ref().is_some_and(|edit| edit.pending) {
+            self.finish_edit(Some(error), cx);
+        }
+    }
+
     /// What the person wrote in the panel and has not sent or saved.
     pub(crate) fn unsent(&self, cx: &App) -> Option<SharedString> {
         let edit = self.edit.as_ref()?;

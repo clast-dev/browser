@@ -3,6 +3,8 @@
 //! [`watched_notes`] serves them on a connection of its own, which takes the
 //! tab while the person picks and writes.
 
+use std::sync::LazyLock;
+
 use clast_browser_sdk::{Bounds, DriveInput};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable as _, Pixels,
@@ -15,7 +17,7 @@ use gpui_component::{
     input::{Enter, Escape, Textarea, TextareaState, Undo},
 };
 use gpui_kit_assets::IconName;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{WatchWindow, content_size, hint};
 use crate::drive::view_rect;
@@ -31,6 +33,10 @@ const EDITOR: [f32; 2] = [280., 114.];
 /// What the editor keeps free around itself, and beside its element.
 const MARGIN: f32 = 8.;
 const GAP: f32 = 10.;
+/// The page's least height under a docked editor. With less, the editor goes
+/// to its right and takes this share of the width.
+const PAGE: f32 = 60.;
+const RIGHT_SHARE: f32 = 0.62;
 
 /// The panel beside the page, and a window too narrow for both.
 const PANEL: f32 = 320.;
@@ -41,6 +47,23 @@ const LOW_BELOW: f32 = 320.;
 /// Leaving the tab drops its notes' view, and these words with it.
 const UNSENT: &str = "Finish or cancel your note before you leave this tab.";
 const LOST: &str = "Dismiss the note that was not added before you leave this tab.";
+
+/// How many workers run. Each has a grant to give back.
+static WORKERS: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// Waits until no worker runs.
+pub(super) async fn workers_done() {
+    let _ = WORKERS.subscribe().wait_for(|running| *running == 0).await;
+}
+
+/// Where the editor for a new note is.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// Over the page, from its top left corner.
+    Beside([f32; 2]),
+    Above,
+    Right,
+}
 
 pub(super) struct Notes {
     pub(super) shown: bool,
@@ -90,6 +113,12 @@ impl Editor {
     fn unfinished(&self, cx: &App) -> Option<SharedString> {
         let text = self.input.read(cx).value();
         (!self.settled && !text.trim().is_empty()).then_some(text)
+    }
+
+    fn settle(&mut self, settled: bool, cx: &mut App) {
+        self.settled = settled;
+        self.input
+            .update(cx, |input, cx| input.set_readonly(settled, cx));
     }
 }
 
@@ -197,9 +226,17 @@ impl WatchWindow {
             field = Some(editor.input.focus_handle(cx));
         }
         if let Some(field) = field {
-            field.focus(window, cx);
+            self.focus_field(field, window, cx);
         }
         Some(unsent)
+    }
+
+    /// Gives `field` the keys, or has an open capture give them to it.
+    fn focus_field(&mut self, field: FocusHandle, window: &mut Window, cx: &mut App) {
+        match &mut self.notes.viewer {
+            Some(viewer) => viewer.origin = field,
+            None => field.focus(window, cx),
+        }
     }
 
     fn clear_unsent_notice(&mut self, cx: &App) {
@@ -210,21 +247,30 @@ impl WatchWindow {
         }
     }
 
-    pub(super) fn start_notes(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn start_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let running = self.notes.commands.as_ref();
         if self.ended.is_some() || running.is_some_and(|commands| !commands.is_closed()) {
             return;
         }
+        if self.notes.commands.is_some() {
+            // The one before ended, and its last update is still on the way.
+            self.notes_ended(None, window, cx);
+        }
         let (commands, received) = mpsc::unbounded_channel();
         let (updates, mut updated) = mpsc::channel(64);
-        self.link.tasks.spawn(watched_notes::run(
+        let worker = watched_notes::run(
             self.link.endpoint.clone(),
             self.link.session.clone(),
             self.tab.clone(),
             received,
             updates,
             |update| update,
-        ));
+        );
+        WORKERS.send_modify(|running| *running += 1);
+        self.link.tasks.spawn(async move {
+            worker.await;
+            WORKERS.send_modify(|running| *running -= 1);
+        });
         self.notes.commands = Some(commands);
         self.notes.listener = Some(cx.spawn_in(window, async move |view, window| {
             while let Some(update) = updated.recv().await {
@@ -240,21 +286,18 @@ impl WatchWindow {
 
     /// The watch is over: the worker answers what it has and ends. The notes
     /// stay on show.
-    pub(super) fn stop_notes(&mut self, cx: &App) {
+    pub(super) fn stop_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_editor(window, cx);
         let notes = &mut self.notes;
         notes.commands = None;
         notes.arming = false;
         notes.frame.notes.end_picks();
-        let editor = notes.editor.take();
-        notes
-            .lost
-            .extend(editor.and_then(|editor| editor.unfinished(cx)));
     }
 
     fn act_on_notes(
         &mut self,
         action: NotesAction,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         self.start_notes(window, cx);
@@ -271,7 +314,8 @@ impl WatchWindow {
         notes.error = None;
         if let Some(editor) = notes.editor.as_mut().filter(|_| settles) {
             notes.adding = editor.unfinished(cx).filter(|_| adding);
-            editor.settled = true;
+            // Nothing typed from now on would be in the note.
+            editor.settle(true, cx);
         }
         self.clear_unsent_notice(cx);
         cx.notify();
@@ -286,14 +330,42 @@ impl WatchWindow {
     }
 
     /// Escape and Cancel end the pick, and the words of its note go.
-    pub(super) fn cancel_pick(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.act_on_notes(NotesAction::Discard(self.tab.clone()), window, cx);
+    pub(super) fn cancel_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.control.dialog.is_none() {
+            self.act_on_notes(NotesAction::Discard(self.tab.clone()), window, cx);
+            return;
+        }
+        // The service ends no pick under a dialog (#904). Hanging up does,
+        // and frees the tab.
+        self.notes.listener = None;
+        self.notes.adding = None;
+        if let Some(editor) = &mut self.notes.editor {
+            editor.settle(true, cx);
+        }
+        self.notes_ended(None, window, cx);
+        self.notes.error = None;
+        if self.notes.shown {
+            self.start_notes(window, cx);
+        }
+    }
+
+    /// What helps with a dialog of the page while the notes have the tab.
+    pub(super) fn dialog_advice(&self, cx: &App) -> &'static str {
+        let editor = self.notes.editor.as_ref();
+        if !self.annotating() {
+            "Take control to answer."
+        } else if editor.is_some_and(|editor| editor.unfinished(cx).is_some()) {
+            "Copy your note and cancel it. Then take control to answer."
+        } else {
+            "Cancel the pick. Then take control to answer."
+        }
     }
 
     /// Sends the person's pointer over the page to the picker while they
     /// annotate, else to the page.
     pub(super) fn point(&self, input: DriveInput) {
         match &self.notes.commands {
+            Some(_) if self.annotating() && self.control.dialog.is_some() => {}
             Some(commands) if self.annotating() => {
                 commands.send(Command::Input(input)).ok();
             }
@@ -312,6 +384,12 @@ impl WatchWindow {
             NotesEvent::Act(action) if action.picks() => {
                 self.start_pick(action.clone(), window, cx);
             }
+            NotesEvent::Act(NotesAction::Discard(_)) => self.cancel_pick(window, cx),
+            NotesEvent::Act(NotesAction::DropPick)
+                if self.annotating() && self.control.dialog.is_some() =>
+            {
+                self.cancel_pick(window, cx);
+            }
             NotesEvent::Act(action) => {
                 let sent = self.act_on_notes(action.clone(), window, cx);
                 if matches!(
@@ -329,7 +407,7 @@ impl WatchWindow {
                 }
             }
             NotesEvent::OpenCapture(capture) => self.open_viewer(capture, window, cx),
-            NotesEvent::FocusField(field) => field.focus(window, cx),
+            NotesEvent::FocusField(field) => self.focus_field(field.clone(), window, cx),
             // The facts offer none of these: an agent's own tab has no code
             // for another one, and a watch stays on its tab.
             NotesEvent::Handover(..) | NotesEvent::SendMenu { .. } | NotesEvent::SelectTab(_) => {}
@@ -343,66 +421,90 @@ impl WatchWindow {
         cx: &mut Context<Self>,
     ) {
         let watched_notes::Update { frame, error, done } = update;
-        let ended = done == Done::Ended;
-        if ended || done == Done::Annotate {
+        // The page's own words can follow in later lines.
+        let error = error.and_then(|error| Some(error.lines().next()?.to_owned()));
+        if done == Done::Ended {
+            self.notes_ended(error, window, cx);
+            return;
+        }
+        if done == Done::Annotate {
             self.notes.arming = false;
         }
-        // The page left or the connection ended: the editor goes, but not
-        // its words.
-        let annotation = frame.notes().annotations.get(&self.tab.0);
-        let gone = annotation.is_none();
-        let editor = self.notes.editor.take_if(|_| gone);
-        let closed = editor.is_some();
-        let mut lost = editor.and_then(|editor| editor.unfinished(cx));
-        let adding = self.notes.adding.take_if(|_| ended || done == Done::Add);
-        if let Some(words) = adding.filter(|_| ended || error.is_some()) {
-            match &mut self.notes.editor {
-                Some(editor) => editor.settled = false,
-                None => lost = Some(words),
-            }
+        let refused = error.is_some();
+        let adding = self.notes.adding.take_if(|_| done == Done::Add);
+        // The page left: the editor goes, but not its words.
+        if !frame.notes().annotations.contains_key(&self.tab.0) {
+            self.close_editor(window, cx);
+            self.notes.lost.extend(adding.filter(|_| refused));
+        } else if refused
+            && self.notes.adding.is_none()
+            && let Some(editor) = &mut self.notes.editor
+        {
+            editor.settle(false, cx);
         }
-        if ended {
-            // The last notes stay, and with them what the person writes.
-            self.notes.frame.notes.end_picks();
-            let failed = error.clone();
-            let failed = Some(failed.unwrap_or_else(|| "The notes were disconnected.".into()));
-            let frame = self.notes.frame.clone();
-            self.notes.view.update(cx, |view, cx| {
-                view.set_frame(&frame, cx);
-                view.finish_edit(failed, cx);
-            });
-        } else {
-            // Drafts of an earlier watch, in its first frame, are not new.
-            let before = &self.notes.frame;
-            let drafts = |frame: &Frame| frame.notes().drafts_on(&self.tab);
-            let connected = before.active().is_some();
-            self.notes.shown |= connected && drafts(&frame) > drafts(before);
-            let view = self.notes.view.clone();
-            let reply = view.update(cx, |view, cx| {
-                let words = view.unsent(cx);
-                view.set_frame(&frame, cx);
-                let kept = view.edit_focus(cx).is_some();
-                if done == Done::Edit {
-                    view.finish_edit(error.clone(), cx);
-                }
-                lost = lost.take().or(words.filter(|_| !kept));
-                view.take_reply_focus(cx)
-            });
-            self.notes.frame = frame;
-            if let Some(field) = reply {
-                field.focus(window, cx);
+        // Drafts of an earlier watch, in its first frame, are not new.
+        let before = &self.notes.frame;
+        let drafts = |frame: &Frame| frame.notes().drafts_on(&self.tab);
+        let connected = before.active().is_some();
+        self.notes.shown |= connected && drafts(&frame) > drafts(before);
+        let view = self.notes.view.clone();
+        let (lost, reply) = view.update(cx, |view, cx| {
+            let words = view.unsent(cx);
+            view.set_frame(&frame, cx);
+            let kept = view.edit_focus(cx).is_some();
+            if done == Done::Edit {
+                view.finish_edit(error.clone(), cx);
             }
-        }
+            (words.filter(|_| !kept), view.take_reply_focus(cx))
+        });
         self.notes.lost.extend(lost);
-        if done != Done::Edit && error.is_some() {
+        self.notes.frame = frame;
+        if let Some(field) = reply {
+            self.focus_field(field, window, cx);
+        }
+        if done != Done::Edit && refused {
             self.notes.error = error;
         }
         self.show_target(window, cx);
         self.clear_unsent_notice(cx);
-        if closed && !self.notes.focus[0].contains_focused(window, cx) {
-            self.focus.focus(window, cx);
-        }
         cx.notify();
+    }
+
+    /// The worker is gone, and answers nothing more. The last notes stay, and
+    /// with them what the person writes.
+    fn notes_ended(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_editor(window, cx);
+        let notes = &mut self.notes;
+        notes.commands = None;
+        notes.arming = false;
+        notes.lost.extend(notes.adding.take());
+        notes.frame.notes.end_picks();
+        let failed = error.clone();
+        let failed = failed.unwrap_or_else(|| "The notes were disconnected.".into());
+        notes.view.update(cx, |view, cx| {
+            view.set_frame(&notes.frame, cx);
+            view.release_edit(failed, cx);
+        });
+        if error.is_some() {
+            notes.error = error;
+        }
+        self.clear_unsent_notice(cx);
+        cx.notify();
+    }
+
+    /// Takes the editor away and keeps the words that are not in a note yet.
+    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.notes.editor.take() else {
+            return;
+        };
+        self.notes.lost.extend(editor.unfinished(cx));
+        let field = editor.input.focus_handle(cx);
+        match &mut self.notes.viewer {
+            Some(viewer) if viewer.origin == field => viewer.origin = self.focus.clone(),
+            Some(_) => {}
+            None if self.notes.focus[0].contains_focused(window, cx) => {}
+            None => self.focus.focus(window, cx),
+        }
     }
 
     /// Opens the editor for the picked element, or moves it there.
@@ -437,14 +539,28 @@ impl WatchWindow {
                 // on its own.
                 let end = input.value().len();
                 input.set_selected_range(end..end, cx);
-                input.focus(window, cx);
             });
+            let field = editor.input.focus_handle(cx);
+            self.focus_field(field, window, cx);
         }
     }
 
-    fn add_note(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// Adding and going back need the page, which waits for its dialog.
+    fn can_change_note(&self) -> bool {
         let editor = self.notes.editor.as_ref();
-        if let Some(editor) = editor.filter(|editor| editor.target.is_some())
+        self.control.dialog.is_none() && editor.is_some_and(|editor| !editor.settled)
+    }
+
+    fn undo_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_change_note() {
+            self.act_on_notes(NotesAction::UndoMove(self.tab.clone()), window, cx);
+        }
+    }
+
+    fn add_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.notes.editor.as_ref();
+        if self.can_change_note()
+            && let Some(editor) = editor.filter(|editor| editor.target.is_some())
             && let Some(text) = editor.unfinished(cx)
         {
             let (tab, text) = (self.tab.clone(), text.trim().to_owned());
@@ -538,11 +654,11 @@ impl WatchWindow {
                 .child(self.notes.view.clone())
         });
         let view = cx.entity();
-        let beside = self.editor_place();
-        let editor = self.note_editor(beside, cx);
-        let (docked, floating) = match beside {
-            Some(_) => (None, editor),
-            None => (editor, None),
+        let place = self.editor_place();
+        let editor = self.note_editor(place, cx);
+        let (docked, floating) = match place {
+            Place::Beside(_) => (None, editor),
+            Place::Above | Place::Right => (editor, None),
         };
         div()
             .flex_1()
@@ -555,7 +671,10 @@ impl WatchWindow {
                     .min_w_0()
                     .h_full()
                     .flex()
-                    .flex_col()
+                    .map(|room| match place {
+                        Place::Right => room.flex_row_reverse(),
+                        _ => room.flex_col(),
+                    })
                     .child(
                         canvas(
                             move |bounds, window, cx| {
@@ -584,12 +703,22 @@ impl WatchWindow {
         content_size(window).width < theme::ui(NARROW_BELOW)
     }
 
+    fn editor_place(&self) -> Place {
+        let above = theme::ui(EDITOR[1] + PAGE) + px(MARGIN * 2.);
+        match self.beside_element() {
+            Some(at) => Place::Beside(at),
+            None if self.notes.room.height < above => Place::Right,
+            None => Place::Above,
+        }
+    }
+
     /// Where the editor goes beside its element, from the page area's top
-    /// left corner. `None` where no side has the room, or while nobody knows
-    /// where the element is: the page does not say where a scroll moved it.
-    fn editor_place(&self) -> Option<[f32; 2]> {
+    /// left corner. `None` where no side has the room, where it could cover a
+    /// dialog, or while nobody knows where the element is: the page does not
+    /// say where a scroll moved it.
+    fn beside_element(&self) -> Option<[f32; 2]> {
         let target = self.notes.editor.as_ref()?.target.as_ref()?;
-        if self.notes.frame.notes().target_moved(&self.tab) {
+        if self.notes.frame.notes().target_moved(&self.tab) || self.control.dialog.is_some() {
             return None;
         }
         let Bounds {
@@ -610,14 +739,29 @@ impl WatchWindow {
 
     fn note_editor(
         &self,
-        place: Option<[f32; 2]>,
+        place: Place,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let editor = self.notes.editor.as_ref()?;
         let theme = cx.theme();
-        let room = self.notes.room - size(px(MARGIN * 2.), px(MARGIN * 2.));
+        let tight = place == Place::Right;
+        let (mut room, mut margin) = (self.notes.room, MARGIN);
+        if tight {
+            room.width *= RIGHT_SHARE;
+            margin /= 2.;
+        }
+        let room = room - size(px(margin * 2.), px(margin * 2.));
         let picked = editor.target.is_some();
         let empty = editor.unfinished(cx).is_none();
+        let can_change = self.can_change_note();
+        let can_undo = can_change && !editor.boundaries.is_empty();
+        let button = |id: &'static str, label: &'static str| {
+            let button = Button::new(id).debug_selector(|| id.into()).label(label);
+            match tight {
+                true => button.xsmall(),
+                false => button.small(),
+            }
+        };
         let card = div()
             .id("note-editor")
             .debug_selector(|| "note-editor".into())
@@ -625,15 +769,17 @@ impl WatchWindow {
             .w(theme::ui(EDITOR[0]).min(room.width))
             .h(theme::ui(EDITOR[1]).min(room.height))
             .map(|card| match place {
-                Some([x, y]) => card.absolute().left(px(x)).top(px(y)),
-                None => card.flex_none().m(px(MARGIN)).self_end(),
+                Place::Beside([x, y]) => card.absolute().left(px(x)).top(px(y)),
+                Place::Above => card.flex_none().m(px(MARGIN)).self_end(),
+                Place::Right => card.flex_none().m(px(margin)),
             })
+            .overflow_y_scroll()
             .occlude()
             .cursor_default()
             .flex()
             .flex_col()
-            .gap(theme::ui(6.))
-            .p(theme::ui(8.))
+            .gap(theme::ui(if tight { 3. } else { 6. }))
+            .p(theme::ui(margin))
             .bg(theme::SURFACE_2)
             .text_color(theme.foreground)
             .border_1()
@@ -657,8 +803,7 @@ impl WatchWindow {
                     editor.boundaries.last() == Some(&editor.input.read(cx).value())
                 }) {
                     cx.stop_propagation();
-                    let undo = NotesAction::UndoMove(view.tab.clone());
-                    view.act_on_notes(undo, window, cx);
+                    view.undo_move(window, cx);
                 }
             }))
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
@@ -669,9 +814,10 @@ impl WatchWindow {
                 }
             }))
             .child(
-                div().flex_1().min_h_0().child(
+                div().flex_1().min_h(theme::ui(20.)).child(
                     Textarea::new(&editor.input)
                         .aria_label("Note text")
+                        .readonly(editor.settled)
                         .h(relative(1.))
                         .w_full(),
                 ),
@@ -680,37 +826,24 @@ impl WatchWindow {
                 div()
                     .flex()
                     .flex_none()
-                    .gap_2()
-                    .child(
-                        Button::new("undo-move")
-                            .debug_selector(|| "undo-move".into())
-                            .small()
+                    .when(!tight, |row| row.gap_2())
+                    // Without the room, only when it can be used.
+                    .children((!tight || can_undo).then(|| {
+                        button("undo-move", if picked { "Undo" } else { "Pick again" })
                             .ghost()
-                            .label(if picked { "Undo" } else { "Pick again" })
-                            .disabled(editor.boundaries.is_empty())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                let undo = NotesAction::UndoMove(view.tab.clone());
-                                view.act_on_notes(undo, window, cx);
-                            })),
-                    )
+                            .disabled(!can_undo)
+                            .on_click(cx.listener(|view, _, window, cx| view.undo_move(window, cx)))
+                    }))
                     .child(div().flex_1())
                     .child(
-                        Button::new("cancel-note")
-                            .debug_selector(|| "cancel-note".into())
-                            .small()
-                            .ghost()
-                            .label("Cancel")
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.cancel_pick(window, cx)),
-                            ),
+                        button("cancel-note", "Cancel").ghost().on_click(
+                            cx.listener(|view, _, window, cx| view.cancel_pick(window, cx)),
+                        ),
                     )
                     .child(
-                        Button::new("add-note")
-                            .debug_selector(|| "add-note".into())
-                            .small()
+                        button("add-note", "Add")
                             .primary()
-                            .label("Add")
-                            .disabled(!picked || empty)
+                            .disabled(!can_change || !picked || empty)
                             .on_click(cx.listener(|view, _, window, cx| view.add_note(window, cx))),
                     ),
             );
@@ -832,7 +965,7 @@ mod tests {
     use clast_browser_sdk::{Note, NoteStatus, Tab, Untrusted};
     use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point};
 
-    use super::super::tests::{empty_page, watching};
+    use super::super::tests::{asked, empty_page, watching};
     use super::super::{Command as PageCommand, Frame as Shot};
     use super::*;
     use crate::NotesFrame;
@@ -1079,7 +1212,9 @@ mod tests {
             update(&view, &frame, None, Done::Annotate, cx);
             cx.simulate_input("Make it green");
             if ends {
-                view.update(cx, |view, cx| view.end("The tab was closed.".into(), cx));
+                view.update_in(cx, |view, window, cx| {
+                    view.end("The tab was closed.".into(), window, cx)
+                });
                 // The worker answers once more before it ends.
                 update(&view, &frame, None, Done::Other, cx);
                 view.read_with(cx, |view, _| assert!(view.notes.editor.is_none()));
@@ -1137,6 +1272,156 @@ mod tests {
         cx.update(|window, _| assert!(origin.is_focused(window)));
     }
 
+    fn viewer_has_keys(view: &Entity<WatchWindow>, cx: &mut VisualTestContext) -> bool {
+        view.update_in(cx, |view, window, cx| {
+            let viewer = view.notes.viewer.as_ref().unwrap();
+            viewer.view.focus_handle(cx).is_focused(window)
+        })
+    }
+
+    #[gpui::test]
+    fn nothing_takes_the_keys_from_an_open_capture(cx: &mut TestAppContext) {
+        let (view, _sent, cx) = noted(960., 650., 100, cx);
+        click(cx, "toggle-notes");
+        let mut frame = answered(true);
+        update(&view, &frame, None, Done::Other, cx);
+        click(cx, "note-reply-n1");
+        cx.simulate_input("Darker");
+        click(cx, "note-before-n1");
+        assert!(!leaves(&view, cx), "the reply is not sent");
+        assert!(viewer_has_keys(&view, cx), "a try to leave took the keys");
+        cx.simulate_keystrokes("x escape y");
+        let unsent = view.read_with(cx, |view, cx| view.notes.view.read(cx).unsent(cx));
+        assert_eq!(unsent.as_deref(), Some("Darkery"), "it goes on there");
+
+        click(cx, "note-before-n1");
+        pick(&mut frame, 100.);
+        update(&view, &frame, None, Done::Annotate, cx);
+        assert!(viewer_has_keys(&view, cx), "a pick took the keys");
+        cx.simulate_keystrokes("x escape");
+        cx.simulate_input("Note");
+        assert_eq!(words(&view, cx), "Note");
+
+        // The editor goes with its page, below an open capture.
+        click(cx, "note-before-n1");
+        view.update(cx, |view, cx| {
+            let editor = view.notes.editor.as_ref().unwrap();
+            view.notes.viewer.as_mut().unwrap().origin = editor.input.focus_handle(cx);
+        });
+        update(&view, &answered(true), None, Done::Other, cx);
+        assert!(viewer_has_keys(&view, cx), "the editor's end took the keys");
+        cx.simulate_keystrokes("escape");
+        view.update_in(cx, |view, window, _| assert!(view.focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn words_typed_after_add_are_not_taken(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        let mut frame = blank();
+        pick(&mut frame, 100.);
+        update(&view, &frame, None, Done::Annotate, cx);
+        cx.simulate_input("One");
+        cx.simulate_keystrokes("ctrl-enter");
+        assert!(matches!(sent.act(), Some(NotesAction::Queue { text, .. }) if text == "One"));
+        cx.simulate_input(" two");
+        cx.simulate_keystrokes("ctrl-enter ctrl-z");
+        assert_eq!(words(&view, cx), "One", "the note would not have it");
+        assert!(sent.act().is_none(), "it was added twice");
+        update(&view, &frame, Some("The page is busy."), Done::Add, cx);
+        cx.simulate_input(" two");
+        assert_eq!(words(&view, cx), "One two");
+        cx.simulate_keystrokes("ctrl-enter");
+        assert!(matches!(sent.act(), Some(NotesAction::Queue { text, .. }) if text == "One two"));
+    }
+
+    #[gpui::test]
+    fn an_ended_worker_gets_nothing_and_keeps_no_words(cx: &mut TestAppContext) {
+        let runs = |view: &WatchWindow| view.notes.commands.as_ref().unwrap().is_closed();
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        let mut frame = blank();
+        pick(&mut frame, 100.);
+        update(&view, &frame, None, Done::Annotate, cx);
+        cx.simulate_input("Make it green");
+        // It ended, and the window has not heard yet.
+        sent.notes.close();
+        click(cx, "add-note");
+        assert!(sent.act().is_none());
+        view.read_with(cx, |view, _| {
+            assert!(!runs(view), "another one runs");
+            assert_eq!(view.notes.lost, ["Make it green"]);
+        });
+
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        click(cx, "toggle-notes");
+        update(&view, &answered(false), None, Done::Other, cx);
+        click(cx, "note-reply-n1");
+        cx.simulate_input("Darker");
+        sent.notes.close();
+        click(cx, "note-reply-send");
+        view.read_with(cx, |view, cx| {
+            assert!(!runs(view), "another one runs");
+            let unsent = view.notes.view.read(cx).unsent(cx);
+            assert_eq!(unsent.as_deref(), Some("Darker"));
+        });
+    }
+
+    #[gpui::test]
+    fn an_add_the_worker_never_read_keeps_its_words(cx: &mut TestAppContext) {
+        let (view, _sent, cx) = noted(960., 650., 100, cx);
+        let mut frame = blank();
+        pick(&mut frame, 100.);
+        update(&view, &frame, None, Done::Annotate, cx);
+        cx.simulate_input("Make it green");
+        click(cx, "add-note");
+        update(&view, &Frame::default(), None, Done::Ended, cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.notes.lost, ["Make it green"]);
+            assert!(view.notes.commands.is_none() && !view.annotating());
+        });
+    }
+
+    #[gpui::test]
+    fn a_dialog_of_the_page_never_traps_the_person(cx: &mut TestAppContext) {
+        for words in ["", "Make it green"] {
+            let (view, mut sent, cx) = noted(960., 650., 100, cx);
+            let mut frame = blank();
+            pick(&mut frame, 100.);
+            update(&view, &frame, None, Done::Annotate, cx);
+            cx.simulate_input(words);
+            let beside = cx.debug_bounds("note-editor").unwrap();
+            view.update_in(cx, |view, window, cx| {
+                view.update_control(asked(false), window);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let editor = cx.debug_bounds("note-editor").unwrap();
+            let page = view.read_with(cx, |view, _| view.page_bounds.get());
+            assert!(page.intersects(&beside) && !page.intersects(&editor));
+            view.read_with(cx, |view, cx| {
+                let advice = view.dialog_advice(cx);
+                assert!(advice.to_lowercase().contains("cancel"), "{advice}");
+                assert_eq!(advice.contains("Copy your note"), !words.is_empty());
+            });
+            // The service refuses an Add under the dialog.
+            click(cx, "add-note");
+            cx.simulate_keystrokes("ctrl-enter");
+            cx.simulate_click(page.center(), Modifiers::none());
+            assert!(sent.act().is_none());
+            assert_eq!(leaves(&view, cx), words.is_empty());
+            if words.is_empty() {
+                continue;
+            }
+            click(cx, "cancel-note");
+            assert!(sent.notes.is_closed(), "the service still has the pick");
+            view.read_with(cx, |view, cx| {
+                assert!(!view.annotating() && view.notes.unsent(cx).is_none());
+                assert_eq!(view.dialog_advice(cx), "Take control to answer.");
+            });
+            assert!(sent.page.try_recv().is_err(), "the page got input");
+            assert!(leaves(&view, cx));
+        }
+    }
+
     #[gpui::test]
     fn typing_in_the_panel_never_reaches_a_driven_page(cx: &mut TestAppContext) {
         let (view, mut sent, cx) = noted(960., 650., 100, cx);
@@ -1154,24 +1439,40 @@ mod tests {
 
     #[gpui::test]
     fn the_smallest_window_reaches_every_button(cx: &mut TestAppContext) {
-        for percent in [100, 125, 150] {
-            let (view, _sent, cx) = noted(420., 260., percent, cx);
-            let window = gpui::Bounds::new(point(px(0.), px(0.)), size(px(420.), px(260.)));
-            let inside = |cx: &mut VisualTestContext, selector: &'static str| {
-                let bounds = cx.debug_bounds(selector).expect(selector);
-                assert_eq!(
-                    bounds.intersect(&window),
-                    bounds,
-                    "{selector} at {percent}%"
-                );
-                bounds
-            };
-            let mut frame = blank();
-            pick(&mut frame, 100.);
-            update(&view, &frame, None, Done::Annotate, cx);
+        // The second is what a frame of its own leaves of the first.
+        for (width, height) in [(420., 260.), (378., 218.)] {
+            for percent in [100, 125, 150] {
+                reaches_every_button(width, height, percent, cx);
+            }
+        }
+    }
+
+    fn reaches_every_button(width: f32, height: f32, percent: u32, cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(width, height, percent, cx);
+        let window = gpui::Bounds::new(point(px(0.), px(0.)), size(px(width), px(height)));
+        let case = format!("{width}x{height} at {percent}%");
+        let inside = |cx: &mut VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            assert_eq!(bounds.intersect(&window), bounds, "{selector}, {case}");
+            bounds
+        };
+        let mut frame = blank();
+        pick(&mut frame, 100.);
+        update(&view, &frame, None, Done::Annotate, cx);
+        cx.simulate_input("Make it green");
+        for error in [
+            None,
+            Some("Your last click picked nothing. Check the element."),
+        ] {
+            update(&view, &frame, error, Done::Add, cx);
             let editor = inside(cx, "note-editor");
-            for button in ["undo-move", "cancel-note", "add-note", "annotate"] {
-                inside(cx, button);
+            for button in ["cancel-note", "add-note", "annotate"] {
+                let button = inside(cx, button);
+                assert!(!button.is_empty(), "{case}");
+            }
+            for button in ["cancel-note", "add-note"] {
+                let button = inside(cx, button);
+                assert_eq!(button.intersect(&editor), button, "{case}");
             }
             let (page, element) = view.read_with(cx, |view, _| {
                 let page = view.page_bounds.get();
@@ -1185,15 +1486,45 @@ mod tests {
                 let at = page.origin + point(x, y);
                 (page, gpui::Bounds::new(at, size(width, height)))
             });
-            assert!(page.size.height > px(8.), "{page:?} at {percent}%");
-            assert!(!editor.intersects(&element), "it covers its element");
-            update(&view, &answered(false), None, Done::Add, cx);
-            click(cx, "toggle-notes");
-            inside(cx, "send-notes");
-            inside(cx, "toggle-notes");
-            let panel = inside(cx, "notes");
-            assert!(panel.size.width >= px(418.), "{panel:?} at {percent}%");
+            assert!(page.size.height >= px(50.), "{page:?}, {case}");
+            assert!(page.size.width >= px(100.), "{page:?}, {case}");
+            assert!(
+                !editor.intersects(&element),
+                "it covers its element, {case}"
+            );
         }
+        update(&view, &answered(true), None, Done::Add, cx);
+        // What is over the notes goes on a click.
+        for bar in ["close-notice", "dismiss-lost-note"] {
+            inside(cx, bar);
+            click(cx, bar);
+        }
+        click(cx, "toggle-notes");
+        inside(cx, "send-notes");
+        inside(cx, "toggle-notes");
+        let panel = inside(cx, "notes");
+        assert!(panel.size.width >= px(width - 2.), "{panel:?}, {case}");
+        let scrolled_to = |cx: &mut VisualTestContext, selector: &'static str| {
+            let by = panel.center().y - cx.debug_bounds(selector).expect(selector).center().y;
+            view.update(cx, |view, cx| {
+                let scroll = &view.notes.scroll;
+                scroll.set_offset(scroll.offset() + point(px(0.), by));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            click(cx, selector);
+        };
+        scrolled_to(cx, "note-reply-n1");
+        cx.simulate_input("Darker");
+        scrolled_to(cx, "note-reply-send");
+        assert!(
+            matches!(sent.act(), Some(NotesAction::Reply { .. })),
+            "{case}"
+        );
+        scrolled_to(cx, "note-before-n1");
+        inside(cx, "close-capture");
+        click(cx, "close-capture");
+        view.read_with(cx, |view, _| assert!(view.notes.viewer.is_none(), "{case}"));
     }
 
     #[gpui::test]
