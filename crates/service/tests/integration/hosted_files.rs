@@ -7,8 +7,9 @@ use std::time::Duration;
 use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
-    AppAnswer, AppHost, AppRequestEnd, AppWant, Client, ErrorCode, Event, FileActivity,
-    FileOutcome, Notice, SecretValue, Tab, WorkspaceEngine, WorkspaceOptions,
+    AppAnswer, AppHost, AppRequestEnd, AppWant, Client, Download, DownloadState, ErrorCode, Event,
+    FileActivity, FileOutcome, JoinRole, Notice, SecretValue, Tab, WorkspaceEngine,
+    WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::sync::mpsc;
@@ -208,8 +209,13 @@ async fn the_apps_of_a_workspace_answer_for_the_pages_of_its_host() {
     host.asks(&tab, 2, download()).await;
     let (request, by_person, want) = asked(&mut app).await;
     assert_eq!((by_person, want), (false, download()));
-    app.answer(request, env.save()).await.unwrap();
     let answer = env.save();
+    let AppAnswer::Save { path, replace } = answer.clone() else {
+        unreachable!()
+    };
+    app.save_for_agents(request, path.clone(), replace)
+        .await
+        .unwrap();
     let saves = HostOp::AnswerAppRequest { request: 2, answer };
     assert_eq!(host.told().await, saves);
     ended(&mut app, request, AppRequestEnd::Answered).await;
@@ -227,6 +233,22 @@ async fn the_apps_of_a_workspace_answer_for_the_pages_of_its_host() {
         saved: true,
     };
     assert_eq!(next(&mut app).await, saved);
+
+    // Its place is for the workspace's agents, and not for a feature or app
+    // that the person let in.
+    let shown = env.agent.list_downloads().await.unwrap();
+    assert_eq!(shown[0].path.as_ref(), Some(&path.0));
+    let mut owner = Client::connect(&env.socket, &env.owner).await.unwrap();
+    for role in [JoinRole::Feature, JoinRole::App] {
+        let grant = owner.browser().issue_grant(&env.session, "Reporter", role);
+        let token = grant.await.unwrap().token;
+        let mut reporter = Client::connect(&env.socket, &token).await.unwrap();
+        let shown = reporter.list_downloads().await.unwrap();
+        assert_eq!(
+            (shown[0].state, &shown[0].path),
+            (DownloadState::Finished, &None)
+        );
+    }
 
     // The person's own click, which the app may open a panel for. An agent's
     // stays one when the person takes the tab before it arrives.
@@ -266,6 +288,15 @@ async fn a_hosts_request_ends_with_its_page_and_with_the_host() {
     host.sender.event(&tab.0, withdrawn).await.unwrap();
     ended(&mut app, first, AppRequestEnd::Cancelled).await;
     host.refused(1).await;
+
+    host.asks(&tab, 5, download()).await;
+    let (left, ..) = asked(&mut app).await;
+    let withdrawn = HostEvent::AppRequestWithdrawn { request: 5 };
+    host.sender.event(&tab.0, withdrawn).await.unwrap();
+    ended(&mut app, left, AppRequestEnd::Cancelled).await;
+    host.refused(5).await;
+    let listed = env.agent.list_downloads().await.unwrap();
+    assert_eq!(listed[0].state, DownloadState::Cancelled);
 
     host.asks(&tab, 2, download()).await;
     let (second, ..) = asked(&mut app).await;
@@ -388,6 +419,10 @@ async fn a_download_that_breaks_off_is_told_once() {
         }
     }
     assert_eq!(words, 41);
+    let downloads = env.agent.list_downloads().await.unwrap();
+    assert_eq!(downloads.len(), 41);
+    let failed = |d: &Download| d.state == DownloadState::Failed && d.path.is_none();
+    assert!(downloads.iter().all(failed), "{downloads:?}");
 }
 
 /// Whichever comes first: a yes always reaches the host, and its end the app.

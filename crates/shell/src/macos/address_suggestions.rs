@@ -200,8 +200,11 @@ impl Shell {
         if self.personal_tab().is_some() {
             return;
         }
-        if let Some(home) = &mut self.home {
-            home.selected = None;
+        if self.home.is_some() {
+            self.home_ui
+                .view
+                .update(cx, |view, cx| view.clear_selected(cx));
+            // The text filters the sites.
             cx.notify();
         }
         if !self.can_act() || !self.address_has_focus(window, cx) || !chrome_has_focus(window) {

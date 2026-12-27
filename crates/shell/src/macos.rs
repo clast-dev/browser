@@ -794,7 +794,7 @@ pub struct Shell {
     address: Entity<InputState>,
     synced_address: String,
     home: Option<home::Home>,
-    home_layout: home::Layout,
+    home_ui: home::HomeUi,
     address_suggestions: AddressSuggestions,
     search_links: search_link::Asked,
     focus: FocusHandle,
@@ -882,6 +882,7 @@ pub struct Shell {
     _focus_monitor: Option<FocusMonitor>,
     _history_buttons: Option<InputMonitor>,
     _window_activation: Subscription,
+    _focus_lost: Subscription,
     _window_closed: Subscription,
     _backstage_hosts: Subscription,
     _updates_changed: Subscription,
@@ -957,6 +958,13 @@ impl Shell {
             }
             shell.report_focus(window, cx);
         });
+        // A focused field that goes, such as the editor of a saved note, takes
+        // the focus along: no shortcut or menu entry of the window works then.
+        let focus_lost = cx.on_focus_lost(window, |shell, window, cx| {
+            if shell.viewer.is_none() {
+                shell.focus.focus(window, cx);
+            }
+        });
         let window_id = window.window_handle().window_id();
         let shell = cx.weak_entity();
         let window_closed = cx.on_window_closed(move |cx, closed| {
@@ -1021,7 +1029,7 @@ impl Shell {
             address,
             synced_address: String::new(),
             home: None,
-            home_layout: home::Layout::load(preferences.as_deref()),
+            home_ui: home::HomeUi::load(preferences.as_deref(), window, cx),
             address_suggestions: AddressSuggestions::default(),
             search_links: search_link::Asked::default(),
             focus: cx.focus_handle(),
@@ -1099,6 +1107,7 @@ impl Shell {
             _focus_monitor: focus_monitor,
             _history_buttons: history_buttons,
             _window_activation: window_activation,
+            _focus_lost: focus_lost,
             _window_closed: window_closed,
             _backstage_hosts: backstage_hosts,
             _updates_changed: updates_changed,
@@ -1414,6 +1423,8 @@ impl Shell {
         // A later connection is a new workspace, whose tab ids name other
         // pages: inspection allowed here must not follow an id there.
         self.page.retain_inspectable(|_| false);
+        let unsent = self.notes.view.read(cx).unsent_edit(cx);
+        self.unfinished.lose_edit(unsent);
         self.notes = NotesPanel::new(cx);
         // The window keeps the last frame, and the panel lists its notes.
         self.notes.sync(&self.frame, &self.frame, cx);
@@ -1428,7 +1439,7 @@ impl Shell {
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
         if self.personal_tab().is_none() {
-            self.keep_unfinished_note();
+            self.keep_unfinished_note(cx);
             self.watching = None;
             self.watch_view.clear();
         }
@@ -1493,7 +1504,7 @@ impl Shell {
         let Some(value) = value else {
             return;
         };
-        if let Some(url) = self.home.as_ref().and_then(|home| home.selected.clone()) {
+        if let Some(url) = self.selected_site(cx) {
             self.open_tile(&url, window, cx);
             return;
         }
@@ -2042,9 +2053,9 @@ impl Shell {
         }
         self.note_editors
             .retain(|id, _| frame.notes().annotations.contains_key(id));
-        if self.notes.sync(&self.frame, &frame, cx) {
-            self.notes_visible = true;
-        }
+        let (drafted, lost) = self.notes.sync(&self.frame, &frame, cx);
+        self.notes_visible |= drafted;
+        self.unfinished.lose_edit(lost);
         self.watch_note_agents();
         let before: Vec<Tab> = self
             .frame
@@ -2069,8 +2080,7 @@ impl Shell {
             && self.frame.active().is_none()
             && self.frame.browser_exit_message().is_none()
         {
-            self.home = Some(home::Home::default());
-            self.send(Command::Discover, cx);
+            self.start_home(None, cx);
             if self.home_visible() {
                 self.focus_address(window, cx);
             }
@@ -2693,6 +2703,9 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.viewport = Some(window.viewport_size());
         let notes_panel = self.prepare_notes_panel(window, cx);
+        if self.home_visible() {
+            self.sync_home(cx);
+        }
         if self.lights_size != theme::interface_size() {
             self.lights_size = theme::interface_size();
             let center = theme::ui(sidebar::TOOLBAR_HEIGHT / 2.);
@@ -3100,7 +3113,7 @@ impl Render for Shell {
                                         .size_full(),
                                     )
                                     .when(self.home_visible(), |page| {
-                                        page.child(self.home_page(cx))
+                                        page.child(self.home_ui.view.clone())
                                     })
                                     .when(
                                         self.home.is_none()
@@ -3371,7 +3384,15 @@ mod tests {
     use super::*;
     use crate::save_interface_size;
     use crate::sessions::Change;
+    use crate::ui::home::Layout;
     use clast_browser_sdk::JoinScope;
+
+    fn choose_list(shell: &Shell, cx: &mut Context<Shell>) {
+        shell
+            .home_ui
+            .view
+            .update(cx, |view, cx| view.choose(Layout::List, cx));
+    }
 
     #[test]
     fn workspace_token_is_concealed_and_transient() {
@@ -5337,7 +5358,7 @@ mod tests {
                     servers,
                 }]);
                 shell.show_home(window, cx);
-                shell.choose_layout(home::Layout::List, window, cx);
+                choose_list(shell, cx);
             });
         });
         cx.run_until_parked();
@@ -5347,6 +5368,56 @@ mod tests {
             assert_eq!(row.origin.x, first.origin.x);
             assert_eq!(row.size.width, first.size.width);
         }
+        cx.simulate_input("Site 1");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("home-url-0").is_some());
+        assert!(cx.debug_bounds("home-url-1").is_none());
+    }
+
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn home_opens_a_clicked_site_and_starts_over_without_a_mark(cx: &mut gpui::TestAppContext) {
+        use clast_browser_sdk::{DevServer, DevServerProject};
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.connected = true;
+                shell.frame.dev_servers = DevServers::Available(vec![DevServerProject {
+                    project: None,
+                    servers: vec![DevServer {
+                        label: "Orchard".into(),
+                        url: "http://localhost:3000/".into(),
+                        up: true,
+                        reported_worktree: None,
+                    }],
+                }]);
+                shell.show_home(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                assert!(shell.home_key("down", window, cx));
+                assert!(shell.selected_site(cx).is_some());
+                shell.show_home(window, cx);
+                assert_eq!(shell.selected_site(cx), None);
+            });
+        });
+        cx.run_until_parked();
+        let site = cx.debug_bounds("home-url-0").unwrap().center();
+        cx.simulate_click(site, gpui::Modifiers::none());
+        let mut opened = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let Command::Browser(Action::Tab(TabCommand::Open(url))) = command {
+                opened.push(url);
+            }
+        }
+        assert_eq!(opened, [Some("http://localhost:3000/".into())]);
     }
 
     #[gpui::test]
@@ -5371,12 +5442,12 @@ mod tests {
                         .connect((requests, runtime.spawn(async {})), cx);
                     shell.show_home(window, cx);
                     if launch == 0 {
-                        assert_eq!(shell.home_layout, home::Layout::Grid);
-                        shell.choose_layout(home::Layout::List, window, cx);
+                        assert_eq!(shell.home_ui.view.read(cx).layout(), Layout::Grid);
+                        choose_list(shell, cx);
                         return;
                     }
                     shell.show_home(window, cx);
-                    assert_eq!(shell.home_layout, home::Layout::List);
+                    assert_eq!(shell.home_ui.view.read(cx).layout(), Layout::List);
                     shell.address.update(cx, |state, cx| {
                         state.set_value("localhost:3000", window, cx)
                     });
@@ -5430,12 +5501,22 @@ mod tests {
                 shell
                     .address
                     .update(cx, |state, cx| state.set_value("ATLAS", window, cx));
+            })
+            .unwrap();
+        window
+            .update(cx, |shell, window, cx| {
                 assert!(shell.home_key("down", window, cx));
                 assert_eq!(
-                    shell.home.as_ref().unwrap().selected.as_deref(),
+                    shell.selected_site(cx).as_deref(),
                     Some("http://localhost:3001/")
                 );
-                shell.choose_layout(home::Layout::List, window, cx);
+                shell.focus.focus(window, cx);
+                choose_list(shell, cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.address_has_focus(window, cx));
                 assert_eq!(shell.address_text(cx).as_ref(), "ATLAS");
                 shell.home_key("down", window, cx);
                 shell.submit_address(window, cx);
