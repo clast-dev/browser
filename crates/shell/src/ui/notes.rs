@@ -348,10 +348,6 @@ impl NotesView {
         );
     }
 
-    pub(crate) fn is_editing(&self) -> bool {
-        self.edit.is_some()
-    }
-
     /// What the person wrote in the panel and has not sent or saved.
     pub(crate) fn unsent(&self, cx: &App) -> Option<SharedString> {
         let edit = self.edit.as_ref()?;
@@ -364,9 +360,11 @@ impl NotesView {
 
     /// After a pick, give the reply's field the keys back when laying out the page.
     pub(crate) fn take_reply_focus(&mut self, cx: &App) -> Option<FocusHandle> {
-        if !std::mem::take(&mut self.refocus) {
-            return None;
-        }
+        std::mem::take(&mut self.refocus).then(|| self.edit_focus(cx))?
+    }
+
+    /// The field of the open edit or reply.
+    pub(crate) fn edit_focus(&self, cx: &App) -> Option<FocusHandle> {
         Some(self.edit.as_ref()?.input.editor.focus_handle(cx))
     }
 

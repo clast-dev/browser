@@ -668,7 +668,7 @@ impl Render for CaptureViewer {
             .h(px(OPTIONS))
             .flex_shrink_0()
             .flex()
-            .gap_2()
+            .when(roomy, |row| row.gap_2())
             .items_center()
             .justify_center()
             .bg(theme::SURFACE)

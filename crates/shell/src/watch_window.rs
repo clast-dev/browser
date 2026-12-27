@@ -80,6 +80,8 @@ const REM: f32 = 16.;
 const COMPACT_BELOW: f32 = 480.;
 /// And one narrower than this shows who has control as an icon.
 const ICON_BELOW: f32 = 380.;
+/// And the narrowest has an arrow for Sessions.
+const ARROW_BELOW: f32 = 320.;
 
 /// Leaving the watched tab drops its window view, and the clip with it.
 const UNSAVED_CLIP: &str = "Save or discard the recording before you leave this tab.";
@@ -1008,7 +1010,7 @@ impl WatchWindow {
             return;
         }
         self.hand_back_offer = None;
-        let unsent = self.unsent_note(cx);
+        let unsent = self.unsent_note(window, cx);
         self.strip_notice = match (self.ended.is_some(), &self.pending, self.control.driving) {
             (false, Some(_), _) => Some("Wait for the current action, then choose Sessions again."),
             (false, None, true) => Some("Hand back control before you leave this tab."),
@@ -1075,7 +1077,7 @@ impl WatchWindow {
             }
             strip::Switch::To => {}
         }
-        if let Some(unsent) = self.unsent_note(cx) {
+        if let Some(unsent) = self.unsent_note(window, cx) {
             self.strip_notice = Some(unsent);
             cx.notify();
             return;
@@ -2094,7 +2096,14 @@ impl Render for WatchWindow {
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.leave_for(None, window, cx);
                     }))
-                    .child("Sessions"),
+                    .map(|button| match width < theme::ui(ARROW_BELOW) {
+                        true => button
+                            .role(gpui::Role::Button)
+                            .aria_label("Sessions")
+                            .tooltip(|window, cx| hint("Sessions".into(), window, cx))
+                            .child(Icon::new(IconName::ArrowLeft).size(theme::ui(18.))),
+                        false => button.child("Sessions"),
+                    }),
             )
             .children((!ended).then(|| {
                 div()

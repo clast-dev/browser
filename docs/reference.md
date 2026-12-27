@@ -3189,6 +3189,12 @@ A person pins a note on an element, an agent fixes it and answers with a
 capture, and the person resolves it. The SDK has every step; the MCP server
 gives agents `notes`, `note_ack`, `note_answer` and `note_image`.
 
+In the window on Mac, Linux or Windows, **Annotate** in the toolbar picks an
+element in a watched Chromium tab, and **Show notes** opens the panel to send,
+read, answer and resolve notes. On Linux and Windows, going back to the session
+list or to another tab waits until you add, send or cancel what you are
+writing; closing the window drops it.
+
 1. `Client::notes().create_note(tab, ref, revision, text, screenshot)` (feature
    `unstable-notes`) pins a draft on
    an element from the snapshot or picker at the tab's current revision

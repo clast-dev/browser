@@ -1048,6 +1048,85 @@ async fn a_watched_tab_is_annotated_moved_and_undone_before_the_agent_hears_of_i
     agent.snapshot(&tab).await.unwrap();
 }
 
+/// #541: the person sends a note on a watched Chromium tab, reads the answer
+/// with its capture and resolves it.
+#[tokio::test]
+async fn a_watched_tabs_note_is_sent_read_and_resolved() {
+    let url = format!("{}/notes", fixtures(Arc::new(SlowPage::default())).await);
+    let (_daemon, endpoint) = daemon::start().await;
+    let mut owner = endpoint.driver().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let (commands, received) = mpsc::unbounded_channel();
+    let (updates, mut shown) = mpsc::channel(64);
+    tokio::spawn(watched_notes::run(
+        endpoint.clone(),
+        grant.workspace.clone(),
+        tab.clone(),
+        received,
+        updates,
+        |update| update,
+    ));
+    let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
+    let mut see = async |ready: &dyn Fn(&Frame) -> bool| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = shown.recv().await.expect("the notes still run");
+                assert_eq!(update.error, None);
+                if ready(&update.frame) {
+                    return update.frame.notes().items().first().cloned();
+                }
+            }
+        })
+        .await
+        .expect("the notes changed in time")
+    };
+
+    act(NotesAction::Annotate(tab.clone()));
+    let click = DriveInput::Click {
+        x: 40.0,
+        y: 18.0,
+        count: 1,
+    };
+    commands.send(NotesCommand::Input(click)).ok().unwrap();
+    see(&|frame| matches!(frame.notes().picker(&tab), Some(PickerState::Picked { .. }))).await;
+    act(NotesAction::Queue {
+        tab: tab.clone(),
+        text: "Make it green".into(),
+    });
+    act(NotesAction::Send(tab.clone()));
+    let status = |frame: &Frame, status| {
+        let note = frame.notes().items().first();
+        note.is_some_and(|note| note.status == status)
+    };
+    let sent = see(&|frame| status(frame, NoteStatus::Open)).await.unwrap();
+
+    let request = sent.request_revision.unwrap();
+    let id = &sent.note;
+    let ack = agent.notes().acknowledge_note_at(id, request).await;
+    ack.unwrap();
+    let answer = "It is green now";
+    let answered = agent.notes().answer_note_at(id, request, answer).await;
+    answered.unwrap();
+    let answered = see(&|frame| {
+        status(frame, NoteStatus::Answered) && frame.notes().capture(&sent.note).is_some()
+    })
+    .await
+    .unwrap();
+    assert_eq!(answered.answer.unwrap().text, "It is green now");
+
+    act(NotesAction::Resolve(sent.note.clone()));
+    see(&|frame| status(frame, NoteStatus::Resolved)).await;
+    let listed = agent.notes().list_notes(true).await.unwrap();
+    assert_eq!(listed[0].status, NoteStatus::Resolved);
+}
+
 #[tokio::test]
 async fn shell_keeps_other_tabs_responsive_during_slow_navigation() {
     let (_daemon, endpoint) = start_daemon().await;

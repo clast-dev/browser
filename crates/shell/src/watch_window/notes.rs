@@ -6,7 +6,8 @@
 use clast_browser_sdk::{Bounds, DriveInput};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable as _, Pixels,
-    SharedString, Size, Subscription, Task, Window, canvas, div, prelude::*, px, relative, size,
+    ScrollHandle, SharedString, Size, Subscription, Task, Window, canvas, div, prelude::*, px,
+    relative, size,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -44,6 +45,8 @@ const LOST: &str = "Dismiss the note that was not added before you leave this ta
 pub(super) struct Notes {
     pub(super) shown: bool,
     view: Entity<NotesView>,
+    /// The panel goes while the person picks in a narrow window.
+    scroll: ScrollHandle,
     /// Around the panel, and around the editor: their keys are not the page's.
     focus: [FocusHandle; 2],
     frame: Frame,
@@ -108,6 +111,7 @@ impl Notes {
         Self {
             shown,
             view,
+            scroll: ScrollHandle::new(),
             focus: [cx.focus_handle(), cx.focus_handle()],
             frame: Frame::default(),
             commands: None,
@@ -170,7 +174,7 @@ impl WatchWindow {
         self.notes.shown
             && !self.annotating()
             && self.control.dialog.is_none()
-            && content_size(window).width < theme::ui(NARROW_BELOW)
+            && self.is_narrow(window)
     }
 
     /// The notes need the room of the tabs and the address.
@@ -179,10 +183,22 @@ impl WatchWindow {
             && (self.annotating() || self.notes_cover_page(window))
     }
 
-    /// Why the person has to stay on the tab, where they see their words.
-    pub(super) fn unsent_note(&mut self, cx: &App) -> Option<&'static str> {
+    /// Why the person has to stay on the tab, where they go on writing.
+    pub(super) fn unsent_note(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<&'static str> {
         let unsent = self.notes.unsent(cx)?;
-        self.notes.shown |= self.notes.view.read(cx).unsent(cx).is_some();
+        let panel = self.notes.view.read(cx);
+        let mut field = panel.edit_focus(cx).filter(|_| panel.unsent(cx).is_some());
+        self.notes.shown |= field.is_some();
+        if let Some(editor) = &self.notes.editor {
+            field = Some(editor.input.focus_handle(cx));
+        }
+        if let Some(field) = field {
+            field.focus(window, cx);
+        }
         Some(unsent)
     }
 
@@ -228,6 +244,7 @@ impl WatchWindow {
         let notes = &mut self.notes;
         notes.commands = None;
         notes.arming = false;
+        notes.frame.notes.end_picks();
         let editor = notes.editor.take();
         notes
             .lost
@@ -268,7 +285,7 @@ impl WatchWindow {
         }
     }
 
-    /// Escape while the person picks, before they write.
+    /// Escape and Cancel end the pick, and the words of its note go.
     pub(super) fn cancel_pick(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.act_on_notes(NotesAction::Discard(self.tab.clone()), window, cx);
     }
@@ -347,7 +364,8 @@ impl WatchWindow {
         if ended {
             // The last notes stay, and with them what the person writes.
             self.notes.frame.notes.end_picks();
-            let failed = Some(error.clone().unwrap_or_else(|| "Try again.".into()));
+            let failed = error.clone();
+            let failed = Some(failed.unwrap_or_else(|| "The notes were disconnected.".into()));
             let frame = self.notes.frame.clone();
             self.notes.view.update(cx, |view, cx| {
                 view.set_frame(&frame, cx);
@@ -363,7 +381,7 @@ impl WatchWindow {
             let reply = view.update(cx, |view, cx| {
                 let words = view.unsent(cx);
                 view.set_frame(&frame, cx);
-                let kept = view.is_editing();
+                let kept = view.edit_focus(cx).is_some();
                 if done == Done::Edit {
                     view.finish_edit(error.clone(), cx);
                 }
@@ -395,7 +413,8 @@ impl WatchWindow {
         };
         let (picks, moves) = (annotation.picks, annotation.moves());
         let target = notes.target(&self.tab).cloned();
-        if target.is_none() && self.notes.editor.is_none() {
+        // The worker still answers what it had when the watch ended.
+        if self.ended.is_some() || target.is_none() && self.notes.editor.is_none() {
             return;
         }
         let editor = self.notes.editor.get_or_insert_with(|| Editor {
@@ -502,6 +521,7 @@ impl WatchWindow {
                 repick_blocked: self.annotate_blocked(cx),
                 agent: true,
                 stays_on_tab: true,
+                scroll: Some(self.notes.scroll.clone()),
                 fills: true,
                 ..NotesFacts::default()
             };
@@ -1035,6 +1055,7 @@ mod tests {
             view.switch_to(&other, window, cx);
             assert_eq!(view.strip_notice, Some(UNSENT));
             assert_eq!(view.tab.0, "t1");
+            assert!(view.notes.has_keys(window, cx), "the words lost the keys");
         });
         // Refused by the service, the words stay in the editor.
         click(cx, "add-note");
@@ -1059,6 +1080,9 @@ mod tests {
             cx.simulate_input("Make it green");
             if ends {
                 view.update(cx, |view, cx| view.end("The tab was closed.".into(), cx));
+                // The worker answers once more before it ends.
+                update(&view, &frame, None, Done::Other, cx);
+                view.read_with(cx, |view, _| assert!(view.notes.editor.is_none()));
             } else {
                 update(&view, &blank(), None, Done::Other, cx);
             }
