@@ -47,6 +47,9 @@ You can **Annotate** a page as in a WebKit tab. WebKit sign-ins, saved login
 tools and the Web Inspector stay with WebKit. Use **Back to WebKit** to leave a
 Chromium tab running. Close it with ⌘W. Personal Chromium tabs dismiss JavaScript dialogs automatically. A
 confirmation or prompt gets Cancel, so sites that require OK may need WebKit.
+The line above the page says so. It also says what else went wrong there: the
+page crashed and needs **Reload**, or a click did not reach it. If an agent
+has the tab, the line keeps saying so.
 
 A page opens a tab only from a click or key press, one per input; Chromium
 closes the others. The tab is in the sidebar at once, also while its server

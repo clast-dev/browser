@@ -188,6 +188,10 @@ pub(super) struct Watching {
     pub(super) banner: String,
     /// Of a dialog that a personal tab's agent has yet to answer.
     pub(super) waiting: Option<String>,
+    /// A personal tab's page crashed and no other has loaded yet.
+    pub(super) crashed: bool,
+    /// What went wrong on a personal tab, until the person goes on.
+    pub(super) trouble: Option<String>,
     pub(super) slot: Arc<FrameSlot>,
     frame: Option<Frame>,
     /// To the stream, for the person's input ([`WatchStart::drive`]).
@@ -223,6 +227,8 @@ impl Watching {
                 tab,
                 banner: "Chromium · Personal · Separate sign-ins. WebKit tools unavailable.".into(),
                 waiting: None,
+                crashed: false,
+                trouble: None,
                 slot,
                 frame: None,
                 drive,
@@ -907,6 +913,8 @@ impl Shell {
                 tab,
                 banner,
                 waiting: None,
+                crashed: false,
+                trouble: None,
                 slot,
                 frame: None,
                 drive,
@@ -1045,7 +1053,7 @@ impl Shell {
                 }
             }
             WatchUpdate::Driving => watching.driving = true,
-            WatchUpdate::Clicked => {}
+            WatchUpdate::Clicked => watching.trouble = None,
             // For a window that shows the tab's dialogs and holds its
             // popups; this one's drivers send none of them.
             WatchUpdate::Watched(_)
@@ -1054,14 +1062,17 @@ impl Shell {
             | WatchUpdate::Unsupported => return false,
             WatchUpdate::Dialog(took, message) => {
                 watching.driving |= took;
-                self.error = Some(message);
+                self.page_trouble(message);
             }
             WatchUpdate::DriveFailed(message) => {
                 watching.driving = watching.personal;
                 watching.cursor = PageCursor::Arrow;
                 self.watch_view.blur();
                 popup::dismiss();
-                self.error = Some(message);
+                // The strip says that for as long as it is so.
+                if message != crate::PERSONAL_CRASHED {
+                    self.page_trouble(message);
+                }
             }
             WatchUpdate::Ended(message) => {
                 self.recording.stop(cx);
@@ -1072,6 +1083,23 @@ impl Shell {
             }
         }
         true
+    }
+
+    /// Says what went wrong on the page on show: above a personal page in the
+    /// strip, which is there anyway. A bar would take the page's height.
+    pub(super) fn page_trouble(&mut self, message: String) {
+        match &mut self.watching {
+            Some(watch) if watch.personal => watch.trouble = Some(message),
+            _ => self.error = Some(message),
+        }
+    }
+
+    /// The person does something else: what went wrong before is over.
+    pub(super) fn go_on(&mut self) {
+        self.error = None;
+        if let Some(watch) = &mut self.watching {
+            watch.trouble = None;
+        }
     }
 
     /// The cursor over the page area: the page's own while the person
