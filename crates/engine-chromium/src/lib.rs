@@ -6179,7 +6179,7 @@ impl ChromiumContext {
             };
             Ok((self.settle_notes(&tab, notes).await?, highlight))
         };
-        let settled = match unless_left(left, settle).await {
+        let (settled, highlight) = match unless_left(left, settle).await {
             _ if left() => return Err(gone()),
             None => return Err(gone()),
             Some(Err(EngineError::Engine(_))) if self.found_crashed(&tab).await => {
@@ -6211,7 +6211,8 @@ impl ChromiumContext {
             // puts the view back.
             let cut = matches!(shot, Some(Err(EngineError::DialogOpened(_))));
             let clipping = capturing.clipping.take_if(|_| cut);
-            let _ = done.send((shot, capturing));
+            // Not before the picture is taken, also when the caller has gone.
+            let _ = done.send((shot, capturing, highlight));
             // The workspace can end before the dialog does.
             drop(engine);
             if clipping.is_some() {
@@ -6225,10 +6226,10 @@ impl ChromiumContext {
                 }
             }
         });
-        let (shot, _capturing) = shot
+        let (shot, _capturing, highlight) = shot
             .await
             .map_err(|error| EngineError::Engine(error.to_string()))?;
-        drop(settled);
+        drop((settled, highlight));
         if left() {
             return Err(gone());
         }
@@ -9524,6 +9525,14 @@ mod tests {
         let bottom = "Array.from(__clastOverlay.root.children) \
              .find((box) => !box.hidden).firstChild.getBoundingClientRect().bottom";
         assert_eq!(context.in_world(&page, bottom).await.unwrap(), 90);
+        let settles = async |expression: &str, wanted: Value| {
+            let settled = tokio::time::timeout(Duration::from_secs(10), async {
+                while context.in_world(&page, expression).await.unwrap() != wanted {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            assert!(settled.await.is_ok(), "{expression} is not {wanted}");
+        };
         // Until the overlay's own timer has had its turn.
         let later = "new Promise((done) => setTimeout(done, 700))";
         let swap = "one.style.visibility = 'hidden'; two.style.visibility = 'visible';";
@@ -9539,18 +9548,21 @@ mod tests {
         wait(swap).await;
         let shown =
             format!("[{bottom}, Array.from(__clastOverlay.root.children, (b) => b.hidden)]");
-        assert_eq!(
-            context.in_world(&page, &shown).await.unwrap(),
-            json!([90, [true, false]])
-        );
+        settles(&shown, json!([90, [true, false]])).await;
 
+        // Badges set while the page hides the host have no size to place yet.
         let host = "document.querySelector('[popover]')";
-        let back = "one.style.visibility = 'visible'; one.style.top = '120px';";
         wait(&format!(
-            "{host}.style.setProperty('display', 'none', 'important'); {back}"
+            "{host}.style.setProperty('display', 'none', 'important');"
         ))
         .await;
-        wait(&format!("{host}.remove(); one.style.top = '150px';")).await;
+        let set = context.set_markers(&tab, Some(revision), &markers);
+        let set = tokio::time::timeout(Duration::from_secs(10), set).await;
+        set.expect("the page still runs").unwrap();
+        wait(&format!("{host}.style.removeProperty('display');")).await;
+        settles(&shown, json!([90, [true, false]])).await;
+        wait(&format!("{host}.remove(); two.style.top = '150px';")).await;
+        wait("one.style.visibility = 'visible';").await;
         let placed = context
             .set_markers(&tab, Some(revision), &markers)
             .await

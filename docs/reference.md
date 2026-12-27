@@ -3024,7 +3024,8 @@ takes a `ref` from the supplied tab revision, an optional `badge`
 string capped at 32 characters, and an `outline` flag. The reply lists refs
 under `drawn`, `hidden` (connected, with no mark in the viewport), and
 `missing` (no live element). A stale tab revision answers `stale_revision`.
-A badge sits above its element, or below one at the top of the viewport. The
+A badge sits above its element, or below one at the top of the viewport, or
+inside one that fills it. The
 badges of a layer go side by side, 2 pixels apart, and overlap only when the
 viewport has no room left for that.
 

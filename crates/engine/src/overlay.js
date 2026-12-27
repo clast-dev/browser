@@ -225,6 +225,7 @@
 	// Above its element, or else below it, so that its text stays readable, and
 	// in the first free place there: the badges of a layer never meet while the
 	// viewport has room. Those of another layer may be hidden for a capture.
+	// WebKit's native badges follow this too: `badge_origin` in `markers.rs`.
 	function placeBadges(marks) {
 		const viewport = visualViewport;
 		const start = viewport?.offsetLeft ?? 0;
