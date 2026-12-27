@@ -632,6 +632,9 @@ pub struct TabSummary {
     /// With the host token: the joined agent that opened the tab or last
     /// acted in it, while its grant lasts.
     pub agent: Option<TabAgent>,
+    /// With the host token: the agents that have the tab from a code, for it
+    /// or for a tab whose page led to it.
+    pub shared_with: Vec<TabAgent>,
     /// The tab whose page opened this one, by a link or `window.open`;
     /// `None` for a tab a client opened.
     pub opener: Option<Tab>,
@@ -1193,6 +1196,7 @@ impl Client {
                     can_go_forward: t.can_go_forward,
                     notes_claimed_by: t.notes_claimed_by,
                     agent: t.agent,
+                    shared_with: t.shared_with,
                     opener: t.opener.map(Tab),
                     crashed: t.crashed,
                 })

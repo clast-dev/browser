@@ -8,6 +8,7 @@ pub(super) use self::files::Answers;
 use self::share::{Access, Command as ShareCommand, Relays, ShareReply, Shared};
 use super::*;
 use crate::{PERSONAL_COPIED, share_notice, share_text};
+use clast_browser_sdk::TabAgent;
 use clast_browser_sdk::settings::{File, Key};
 use clast_browser_view::personal::{
     DOWNLOAD_STARTED, EngineError, FileAnswers, FileEvent, Personal, TabId, TabInfo,
@@ -419,6 +420,16 @@ impl Ui {
     /// What an agent has of `tab`, shared itself or opened by a shared one.
     pub(super) fn access(&self, tab: &Tab) -> Option<&Access> {
         self.shares.get(&self.owner(tab)?)?.pages.get(tab)
+    }
+
+    /// Each agent that has `tab`, through its own code or that of a tab whose
+    /// page opened it.
+    pub(super) fn agents(&self, tab: &Tab) -> Vec<&TabAgent> {
+        let shares = self.shares.values();
+        let has = shares.filter(|shared| shared.claimed && shared.pages.contains_key(tab));
+        let mut agents: Vec<_> = has.filter_map(|shared| shared.agent.as_ref()).collect();
+        agents.sort_by(|a, b| a.grant.cmp(&b.grant));
+        agents
     }
 }
 
@@ -1416,10 +1427,11 @@ mod tests {
 
             // Once an agent has the tab, the strip says so for as long.
             let state = |held| {
-                let access = Access { held, agent: None };
+                let access = Access { held };
                 let pages = [tab.clone(), popup.clone()].map(|tab| (tab, access.clone()));
                 let shared = Shared {
                     claimed: true,
+                    agent: agent("g1"),
                     pages: pages.into(),
                 };
                 Reply::Share(tab.clone(), ShareReply::State(shared))
@@ -1433,6 +1445,28 @@ mod tests {
                 assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_SHARED));
                 assert_eq!(shell.personal.owner(reached).as_ref(), Some(&tab));
             }
+
+            // Another agent comes to the tab the shared one opened.
+            let own = Shared {
+                claimed: true,
+                agent: agent("g2"),
+                pages: [(popup.clone(), Access::default())].into(),
+            };
+            let own = Reply::Share(popup.clone(), ShareReply::State(own));
+            shell.personal_reply(own, window, cx);
+            let grants = |shell: &Shell, tab| -> Vec<_> {
+                let agents = shell.personal.agents(tab).into_iter();
+                agents.map(|agent| agent.grant.clone()).collect()
+            };
+            assert_eq!(grants(shell, &popup), ["g1", "g2"]);
+            assert_eq!(grants(shell, &tab), ["g1"]);
+            assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_SHARED));
+            shell.select_personal(popup.clone(), window, cx);
+            assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_SHARED_MORE));
+            let ended = Reply::Share(popup.clone(), ShareReply::Ended);
+            shell.personal_reply(ended, window, cx);
+            assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_SHARED));
+
             shell.personal_reply(state(true), window, cx);
             assert_eq!(shell.strip().as_deref(), Some(crate::PERSONAL_HELD));
             let ended = Reply::Share(tab, ShareReply::Ended);
@@ -1441,6 +1475,67 @@ mod tests {
             assert_eq!(shell.notice_bar(), None);
         });
         shown.unwrap();
+    }
+
+    /// #782: the rail has room for one agent, and the row still shows its tab.
+    #[gpui::test]
+    fn the_rail_marks_one_agent_and_a_click_there_shows_the_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let [tab, other] = ["t1", "t2"].map(|id| Tab(id.into()));
+        let (requests, _rx) = mpsc::channel(8);
+        let set_up = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            shell.personal.requests = Some(requests);
+            for page in [&tab, &other] {
+                shell.personal.tabs.push(Page::new(page.clone()));
+            }
+            shell.select_personal(other.clone(), window, cx);
+            // Each has the tab through a code of its own, one for `other`.
+            for (root, grant) in [(&tab, "g1"), (&other, "g2")] {
+                let shared = Shared {
+                    claimed: true,
+                    agent: agent(grant),
+                    pages: [(tab.clone(), Access::default())].into(),
+                };
+                let state = Reply::Share(root.clone(), ShareReply::State(shared));
+                shell.personal_reply(state, window, cx);
+            }
+        });
+        set_up.unwrap();
+
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        for collapsed in [false, true] {
+            let collapse = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                shell.sidebar_collapsed = collapsed;
+                cx.notify();
+            };
+            window.update(&mut cx, collapse).unwrap();
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("chromium-agent-t1-g1").is_some());
+            let second = cx.debug_bounds("chromium-agent-t1-g2");
+            assert_eq!(second.is_some(), !collapsed);
+        }
+        let chip = cx.debug_bounds("chromium-agent-t1-g1").unwrap();
+        cx.simulate_click(chip.center(), gpui::Modifiers::none());
+        let shown = window.update(&mut cx, |shell, _, _| shell.personal_tab().cloned());
+        assert_eq!(shown.unwrap(), Some(tab));
+    }
+
+    fn agent(grant: &str) -> Option<TabAgent> {
+        let mark = clast_browser_sdk::AgentMark {
+            color: 1,
+            glyph: grant.into(),
+        };
+        Some(TabAgent {
+            grant: grant.into(),
+            name: "Shared tab agent".into(),
+            mark,
+        })
     }
 
     /// A bar would take its height from the page.
@@ -1495,9 +1590,10 @@ mod tests {
             says(shell, "no code");
             // Who has the tab shows beside it.
             let state = |held| {
-                let access = Access { held, agent: None };
+                let access = Access { held };
                 let shared = Shared {
                     claimed: true,
+                    agent: None,
                     pages: [(tab.clone(), access)].into(),
                 };
                 Reply::Share(tab.clone(), ShareReply::State(shared))
@@ -1579,12 +1675,10 @@ mod tests {
             assert_eq!(annotated(), std::slice::from_ref(&tab));
 
             // The person's own hold is in the way of their picking.
-            let access = Access {
-                held: true,
-                agent: None,
-            };
+            let access = Access { held: true };
             let shared = Shared {
                 claimed: true,
+                agent: None,
                 pages: [(tab.clone(), access)].into(),
             };
             let held = Reply::Share(tab.clone(), ShareReply::State(shared));

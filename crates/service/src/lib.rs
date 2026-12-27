@@ -6147,7 +6147,7 @@ impl Service {
                     let shares = entry.pairing.shared_tabs();
                     store.mark_unreached(&mut notes, |tab, sent| {
                         entry.events.claims.held_by_joined(tab)
-                            || shares.iter().any(|share| {
+                            || shares.iter().any(|(_, share)| {
                                 sent.reaches(share.notes_after)
                                     && lock(&entry.tabs).within(share, tab)
                             })
@@ -7235,6 +7235,7 @@ impl Service {
             can_go_back: info.can_go_back,
             can_go_forward: info.can_go_forward,
             agent: None,
+            shared_with: Vec::new(),
             opener: info.opener.map(|opener| opener.0),
             crashed: false,
         }
@@ -11121,8 +11122,12 @@ fn client_tabs(reply: Reply, epoch: u32, workspace: &str) -> Reply {
 /// tab; agents learn nothing of each other's grants.
 fn marked<C>(ws: &WorkspaceEntry<C>, access: &Access, mut reply: Reply) -> Reply {
     if let (Access::Host, Reply::Tabs { tabs }) = (access, &mut reply) {
+        let shares = ws.pairing.shared_tabs();
         for t in tabs {
             t.agent = ws.events.marks.of(&t.tab, &ws.pairing);
+            let scope = lock(&ws.tabs);
+            let has = shares.iter().filter(|(_, s)| scope.within(s, &t.tab));
+            t.shared_with = has.map(|(agent, _)| agent.clone()).collect();
         }
     }
     if let (Access::Tab { share, .. }, Reply::Tabs { tabs }) = (access, &mut reply) {

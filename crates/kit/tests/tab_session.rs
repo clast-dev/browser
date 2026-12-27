@@ -37,6 +37,8 @@ struct State {
     capabilities: Option<Vec<&'static str>>,
     /// The service does not list its tabs.
     refuse_lists: bool,
+    /// The tabs an agent has from a code.
+    shared: Vec<&'static str>,
 }
 
 impl State {
@@ -67,7 +69,11 @@ impl State {
                     .tabs
                     .iter()
                     .map(|(id, url)| {
-                        json!({"tab": id, "url": url, "revision": 1,
+                        let agent = json!({"grant": "g1", "name": "agent",
+                            "mark": {"color": 0, "glyph": "Ag"}});
+                        let shared = self.shared.iter().filter(|shared| *shared == id);
+                        let agents: Vec<_> = shared.map(|_| agent.clone()).collect();
+                        json!({"tab": id, "url": url, "revision": 1, "shared_with": agents,
                             "can_go_back": false, "can_go_forward": false,
                             "title": {"origin": url, "nonce": "n", "text": ""}})
                     })
@@ -274,6 +280,50 @@ async fn tabs_open_get_selected_and_close() {
         (ids(session.tabs()), shown(session.tabs())),
         (vec!["t1", "agent"], Some("t1"))
     );
+}
+
+/// The listing that says who has each tab is ahead of the events: a shared tab
+/// that closed is gone from it before its `tab_closed` comes.
+#[tokio::test]
+async fn who_has_a_tab_is_read_again_without_moving_the_window() {
+    let service = Service::start(&["a", "b", "c"]);
+    let mut session = service.connect().await;
+    session.select_now(&Tab("b".into()));
+    let shared = |tabs: &Tabs| -> Vec<String> {
+        let shared = tabs.tabs().iter().filter(|tab| tab.agents().count() == 1);
+        shared.map(|tab| tab.tab.0.clone()).collect()
+    };
+    let changed = json!({"kind": "shares_changed"});
+    service.state.lock().unwrap().shared = vec!["b", "c"];
+    service.event(changed.clone());
+    until(&mut session, |tabs| shared(tabs) == ["b", "c"]).await;
+
+    {
+        let mut state = service.state.lock().unwrap();
+        state.tabs.retain(|(id, _)| id != "b");
+        state.shared = vec!["c"];
+    }
+    service.event(changed.clone());
+    until(&mut session, |tabs| shared(tabs) == ["c"]).await;
+    assert_eq!(shown(session.tabs()), Some("b"), "its end is still to come");
+    service.event(json!({"kind": "tab_closed", "tab": "b"}));
+    until(&mut session, |tabs| tabs.tabs().len() == 2).await;
+    assert_eq!(shown(session.tabs()), Some("c"), "the tab after it");
+
+    // A tab that a shared one's page opened says so in the list only.
+    {
+        let mut state = service.state.lock().unwrap();
+        state.tabs.push(("d".into(), "about:blank".into()));
+        state.shared.push("d");
+    }
+    service.event(json!({"kind": "tab_opened", "tab": "d"}));
+    until(&mut session, |tabs| shared(tabs) == ["c", "d"]).await;
+    // A browser too busy to answer costs the window nothing.
+    service.state.lock().unwrap().refuse_lists = true;
+    service.event(changed);
+    service.event(json!({"kind": "tab_closed", "tab": "a"}));
+    until(&mut session, |tabs| ids(tabs) == ["c", "d"]).await;
+    assert_eq!(shared(session.tabs()), ["c", "d"]);
 }
 
 #[tokio::test]

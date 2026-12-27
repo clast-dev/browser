@@ -3891,6 +3891,10 @@ ended, so that they read the notes again. `note_send_again{note}` (SDK:
 `send_note_again`) sends an open note to every agent that has its tab now, with
 a new request revision.
 
+For the host token, `list_tabs` gives each tab `shared_with`: every agent that
+has it from a code, for the tab or for one whose page led to it, first to last.
+`shares_changed` says to read that again too.
+
 An agent claims a code with the MCP tool `claim_shared_tab{code}`, which
 replaces the server's workspace with the tab grant for every later call and
 returns the notes waiting on the tab, or

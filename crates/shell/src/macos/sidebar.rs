@@ -21,7 +21,7 @@ use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, popup, theme};
 use crate::ui::sessions::agent_chip;
 use crate::{Action, TabCommand, TabRow, save_sidebar_collapsed, save_sidebar_width, usage_label};
-use clast_browser_sdk::Tab;
+use clast_browser_sdk::{Tab, TabAgent};
 
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
 const MIN_WIDTH: f32 = 160.;
@@ -241,9 +241,13 @@ impl Shell {
                         let target = tab.clone();
                         let active = self.personal_tab() == Some(&tab);
                         let access = self.personal.access(&tab);
-                        let chip = access
-                            .and_then(|access| access.agent.as_ref())
-                            .map(|agent| agent_chip(&agent.mark));
+                        let agents = self.personal.agents(&tab);
+                        let used_by = used_by(agents.iter().copied());
+                        let chips = agents.into_iter().take(self.chip_room()).map(|agent| {
+                            let selector = format!("chromium-agent-{}-{}", tab.0, agent.grant);
+                            agent_chip(&agent.mark).debug_selector(|| selector)
+                        });
+                        let chips: Vec<_> = chips.collect();
                         let held = access.is_some_and(|access| access.held);
                         let asks = !active && self.personal.asks(&Kind::Personal, &tab);
                         let title = page
@@ -252,7 +256,29 @@ impl Shell {
                             .map(|i| i.title.as_str())
                             .filter(|s| !s.is_empty())
                             .unwrap_or("New tab");
+                        let tooltip: SharedString = match used_by {
+                            Some(used_by) => format!("{title} ({used_by})").into(),
+                            None => title.to_owned().into(),
+                        };
+                        let row = SharedString::from(format!("chromium-row-{}", tab.0));
+                        let select = cx.listener(move |shell, _: &gpui::ClickEvent, window, cx| {
+                            let select = TabCommand::Select(tab.clone());
+                            shell.control(&Kind::Personal, select, window, cx);
+                        });
+                        // In the rail the badges leave the title no room, so
+                        // the row takes the click. Beside the title it would
+                        // take that of the × too.
+                        let (on_row, on_title) = match self.sidebar_collapsed {
+                            true => (Some(select), None),
+                            false => (None, Some(select)),
+                        };
                         div()
+                            .id(row.clone())
+                            .debug_selector(|| row.to_string())
+                            .tooltip(move |window, cx| {
+                                sidebar_hint::build(&tooltip, None, place, window, cx)
+                            })
+                            .when_some(on_row, |row, select| row.cursor_pointer().on_click(select))
                             .flex()
                             .items_center()
                             .gap(theme::ui(4.))
@@ -272,7 +298,7 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("chromium-{}", tab.0)))
+                                    .id(SharedString::from(format!("chromium-{}", page.tab.0)))
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
@@ -285,12 +311,9 @@ impl Shell {
                                     } else {
                                         format!("Chromium · {title}")
                                     })
-                                    .on_click(cx.listener(move |shell, _, window, cx| {
-                                        let select = TabCommand::Select(tab.clone());
-                                        shell.control(&Kind::Personal, select, window, cx);
-                                    })),
+                                    .when_some(on_title, |title, select| title.on_click(select)),
                             )
-                            .children(chip)
+                            .children(chips)
                             .when(held, |row| row.child(held_marker()))
                             .when(asks, |row| row.child(asks_marker(&page.tab)))
                             .when(!self.sidebar_collapsed, |row| {
@@ -334,6 +357,16 @@ impl Shell {
                         )
                     }),
             )
+    }
+
+    /// How many agents a row can mark. The rail has room for one: the tooltip
+    /// names the others.
+    fn chip_room(&self) -> usize {
+        if self.sidebar_collapsed {
+            1
+        } else {
+            usize::MAX
+        }
     }
 
     /// The + button, and beside it a chevron with a menu of engines that a
@@ -420,10 +453,17 @@ impl Shell {
         let asleep = self.tab_is_asleep(&tab.tab);
         let held = tab.held_by_you;
         let claimant = self.frame.notes().holder(&tab.tab);
-        let chip = tab.agent.as_ref().map(|agent| {
-            let selector = format!("tab-agent-{}", tab.tab.0);
-            agent_chip(&agent.mark).debug_selector(|| selector)
-        });
+        let chips = tab
+            .agents()
+            .take(self.chip_room())
+            .enumerate()
+            .map(|(nth, agent)| {
+                let selector = match nth {
+                    0 => format!("tab-agent-{}", tab.tab.0),
+                    _ => format!("tab-agent-{}-{nth}", tab.tab.0),
+                };
+                agent_chip(&agent.mark).debug_selector(|| selector)
+            });
         let asks = !active && self.personal.asks(&Kind::Window, &tab.tab);
         let tooltip = tab_tooltip(tab, claimant, &label, asleep);
         let row = div()
@@ -457,7 +497,7 @@ impl Shell {
                 .child(favicon(tab, &label))
                 // Into the list's padding: further right, the chip or a badge
                 // covers the favicon's letter.
-                .children(chip.map(|chip| {
+                .children(chips.map(|chip| {
                     chip.w(theme::ui(18.))
                         .absolute()
                         .top_0()
@@ -512,7 +552,7 @@ impl Shell {
                             )
                         })
                         .when(tab.loading, |row| row.child(activity_dot()))
-                        .children(chip)
+                        .children(chips)
                         .when(claimant.is_some(), |row| row.child(claim_marker()))
                         .when(held, |row| row.child(held_marker()))
                         .when(asks, |row| row.child(asks_marker(&tab.tab))),
@@ -753,6 +793,13 @@ fn tab_label(tab: &TabRow) -> SharedString {
     .into()
 }
 
+fn used_by<'a>(agents: impl Iterator<Item = &'a TabAgent>) -> Option<String> {
+    let agents: Vec<_> = agents
+        .map(|agent| format!("{} [{}]", agent.name, agent.mark.glyph))
+        .collect();
+    (!agents.is_empty()).then(|| format!("used by {}", agents.join(" and ")))
+}
+
 /// The tab's label, then what its markers mean.
 pub(super) fn tab_tooltip(
     tab: &TabRow,
@@ -760,9 +807,8 @@ pub(super) fn tab_tooltip(
     label: &SharedString,
     asleep: bool,
 ) -> SharedString {
-    let agent = tab.agent.as_ref();
     let states = [
-        agent.map(|agent| format!("used by {} [{}]", agent.name, agent.mark.glyph)),
+        used_by(tab.agents()),
         asleep.then(|| "sleeping".to_owned()),
         tab.held_by_you.then(|| "held by you".to_owned()),
         holder.map(|holder| format!("notes go to {holder}")),

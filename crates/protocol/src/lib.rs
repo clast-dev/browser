@@ -1540,8 +1540,8 @@ pub enum Event {
         note: String,
     },
     /// The person's clients only: an agent got a tab from a code or lost it,
-    /// so [`Note::unreached`] may have changed. Older clients read this as
-    /// [`Event::Unknown`].
+    /// so [`Note::unreached`] and [`TabEntry::shared_with`] may have changed.
+    /// Older clients read this as [`Event::Unknown`].
     SharesChanged,
     /// Host subscribers only: an agent asks to join under `name`, which it
     /// chose itself. Answer with [`Op::AnswerJoin`].
@@ -6047,6 +6047,12 @@ pub struct TabEntry {
     /// grant lasts. Only the host token's listing carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<TabAgent>,
+    /// The agents that have the tab from a code, for it or for a tab whose
+    /// page led to it, in the order they claimed. Only the host token's
+    /// listing carries them, and [`Event::SharesChanged`] says to read it
+    /// again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<TabAgent>,
     /// The tab whose page opened this one (a `target="_blank"` link or
     /// `window.open`); absent for a tab a client opened, and from services
     /// before #534.
