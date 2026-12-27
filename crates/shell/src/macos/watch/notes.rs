@@ -13,7 +13,7 @@ use gpui_component::{
 
 use super::*;
 use crate::macos::{annotation::Composer, notes::NotesPanel};
-use crate::ui::notes::NotesView;
+use crate::ui::notes::{NotesView, Unsent};
 use crate::watched_notes::{self, Command as NotesCommand, Done};
 use crate::{Action, Frame as Notes, NotesAction};
 
@@ -55,10 +55,10 @@ pub(in crate::macos) struct NotesStart {
     commands: mpsc::UnboundedReceiver<NotesCommand>,
 }
 
-/// Words of notes that were not added, by the window's own count.
+/// Words that no note has, by the window's own count.
 #[derive(Default)]
 pub(in crate::macos) struct Unfinished {
-    /// Being added while their watch ended: its worker still answers.
+    /// Being added or saved while their watch ended: its worker still answers.
     adding: Vec<(Arc<FrameSlot>, Words)>,
     /// Shown until the person dismisses them.
     lost: Vec<(u64, Words)>,
@@ -66,9 +66,41 @@ pub(in crate::macos) struct Unfinished {
 }
 
 struct Words {
+    of: Writing,
     /// The address of the page they were written on.
     page: String,
     text: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Writing {
+    Note,
+    Edit,
+    Reply,
+}
+
+impl Words {
+    fn notice(&self) -> String {
+        let Self { page, text, .. } = self;
+        match self.of {
+            Writing::Note => format!("Your note on {page} was not added: {text}"),
+            Writing::Edit => format!("Your edit of a note on {page} was not saved: {text}"),
+            Writing::Reply => format!("Your reply to a note on {page} was not sent: {text}"),
+        }
+    }
+}
+
+impl From<Unsent> for Words {
+    fn from(unsent: Unsent) -> Self {
+        Self {
+            of: match unsent.reply {
+                true => Writing::Reply,
+                false => Writing::Edit,
+            },
+            page: unsent.page,
+            text: unsent.text.into(),
+        }
+    }
 }
 
 impl Unfinished {
@@ -77,11 +109,26 @@ impl Unfinished {
         self.lost.push((self.next, words));
     }
 
-    /// The worker of a watch that ended added its note, or did not.
-    fn answered(&mut self, slot: &Arc<FrameSlot>, added: bool) {
-        let ours = |(from, _): &mut (Arc<FrameSlot>, Words)| Arc::ptr_eq(from, slot);
+    pub(in crate::macos) fn lose_edit(&mut self, unsent: Option<Unsent>) {
+        if let Some(unsent) = unsent {
+            self.lose(unsent.into());
+        }
+    }
+
+    /// The worker of a watch that ended took the words `done` is about, or
+    /// did not.
+    fn answered(&mut self, slot: &Arc<FrameSlot>, done: Done, taken: bool) {
+        let ours = |(from, words): &mut (Arc<FrameSlot>, Words)| {
+            let about = match done {
+                Done::Add => words.of == Writing::Note,
+                Done::Edit => words.of != Writing::Note,
+                Done::Ended => true,
+                _ => false,
+            };
+            about && Arc::ptr_eq(from, slot)
+        };
         let words: Vec<_> = self.adding.extract_if(.., ours).collect();
-        if !added {
+        if !taken {
             words.into_iter().for_each(|(_, words)| self.lose(words));
         }
     }
@@ -363,11 +410,9 @@ impl Shell {
     ) {
         let watching = self.watching.as_ref();
         if watching.is_none_or(|watch| !Arc::ptr_eq(&watch.slot, slot)) {
-            if matches!(update.done, Done::Add | Done::Ended) {
-                let added = update.done == Done::Add && update.error.is_none();
-                self.unfinished.answered(slot, added);
-                cx.notify();
-            }
+            let taken = update.done != Done::Ended && update.error.is_none();
+            self.unfinished.answered(slot, update.done, taken);
+            cx.notify();
             return;
         }
         let words = self.unfinished_note();
@@ -401,9 +446,10 @@ impl Shell {
             .editors
             .retain(|id, _| frame.notes().annotations.contains_key(id));
         let panel = notes.ui.get_or_insert_with(|| NotesPanel::new(cx));
-        if panel.sync(&notes.frame, &frame, cx) && connected {
-            self.notes_visible = true;
-        }
+        let (drafted, lost) = panel.sync(&notes.frame, &frame, cx);
+        self.notes_visible |= drafted && connected;
+        let saved = done == Done::Edit && error.is_none();
+        self.unfinished.lose_edit(lost.filter(|_| !saved));
         notes.frame = frame;
         if done == Done::Edit {
             panel
@@ -421,6 +467,7 @@ impl Shell {
         let notes = self.watched_notes()?;
         let editor = notes.editors.get(&notes.tab.as_ref()?.0)?;
         Some(Words {
+            of: Writing::Note,
             page: self
                 .personal_url()
                 .or_else(|| self.watched_url())
@@ -431,9 +478,9 @@ impl Shell {
         })
     }
 
-    /// Keeps the words of an unfinished note in the window: the watch that
-    /// holds them is about to end.
-    pub(in crate::macos) fn keep_unfinished_note(&mut self) {
+    /// Keeps the words of an unfinished note, edit or reply in the window: the
+    /// watch that holds them is about to end.
+    pub(in crate::macos) fn keep_unfinished_note(&mut self, cx: &gpui::App) {
         let words = self.unfinished_note();
         let Some(watch) = &mut self.watching else {
             return;
@@ -443,9 +490,20 @@ impl Shell {
         } else if let Some(words) = words {
             self.unfinished.lose(words);
         }
+        let panel = watch.notes.ui.as_ref();
+        let Some(unsent) = panel.and_then(|panel| panel.view.read(cx).unsent(cx)) else {
+            return;
+        };
+        if unsent.pending {
+            self.unfinished
+                .adding
+                .push((watch.slot.clone(), unsent.into()));
+        } else {
+            self.unfinished.lose(unsent.into());
+        }
     }
 
-    /// The words of notes that were not added, until dismissed.
+    /// The words that no note has, until dismissed.
     pub(in crate::macos) fn lost_notes(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if self.unfinished.lost.is_empty() {
             return None;
@@ -459,10 +517,7 @@ impl Shell {
                 .gap_2()
                 .px_4()
                 .py_2()
-                .child(div().flex_1().min_w_0().child(format!(
-                    "Your note on {} was not added: {}",
-                    lost.page, lost.text
-                )))
+                .child(div().flex_1().min_w_0().child(lost.notice()))
                 .child(
                     Button::new(("copy-lost-note", id))
                         .small()
@@ -503,5 +558,171 @@ impl Shell {
             tab,
             escape: self.focus.is_focused(window),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+
+    use super::*;
+    use crate::NotesFrame;
+    use crate::macos::personal::Page;
+
+    const PAGE: &str = "http://a.test/";
+
+    fn noted(tab: &str) -> Notes {
+        let note = serde_json::json!({
+            "note": "n1", "tab": tab, "url": PAGE, "revision": 1, "ref": "e1",
+            "element": {"origin": PAGE, "nonce": "fixture", "text": "button"},
+            "text": "Darker", "request_revision": 1, "round": 1, "status": "open",
+        });
+        let mut frame = Notes::default();
+        frame.opened(Tab(tab.into()));
+        frame.notes = NotesFrame::for_panel_test(vec![serde_json::from_value(note).unwrap()], None);
+        frame
+    }
+
+    fn shell(cx: &mut TestAppContext) -> (WindowHandle<Shell>, impl Sized + use<>) {
+        cx.update(crate::ui::init);
+        let (actions, commands) = mpsc::channel(8);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let (requests, asked) = mpsc::channel(16);
+        window
+            .update(cx, |shell, _, _| {
+                shell.connected = true;
+                shell.personal.requests = Some(requests);
+                for tab in ["t1", "t2"] {
+                    shell.personal.tabs.push(Page::new(Tab(tab.into())));
+                }
+            })
+            .unwrap();
+        (window, (commands, asked))
+    }
+
+    /// Adds to the text of the note in the panel.
+    fn edit(window: WindowHandle<Shell>, cx: &mut TestAppContext) {
+        let mut window = VisualTestContext::from_window(window.into(), cx);
+        window.run_until_parked();
+        let at = window.debug_bounds("note-edit-n1").expect("Edit").center();
+        window.simulate_click(at, Modifiers::none());
+        window.run_until_parked();
+        window.simulate_input(", please");
+        window.run_until_parked();
+    }
+
+    /// The person edits the note of the personal tab `t1`. Returns its watch.
+    fn edit_personal(window: WindowHandle<Shell>, cx: &mut TestAppContext) -> Arc<FrameSlot> {
+        let slot = window
+            .update(cx, |shell, window, cx| {
+                shell.select_personal(Tab("t1".into()), window, cx);
+                shell.notes_visible = true;
+                let slot = shell.watching.as_ref().unwrap().slot.clone();
+                let tab = shell.notes_tab().unwrap();
+                shell.watched_notes_update(&slot, update(noted(&tab.0), None, Done::Other), cx);
+                slot
+            })
+            .unwrap();
+        edit(window, cx);
+        slot
+    }
+
+    fn update(frame: Notes, error: Option<&str>, done: Done) -> watched_notes::Update {
+        watched_notes::Update {
+            frame,
+            error: error.map(Into::into),
+            done,
+        }
+    }
+
+    fn lost(shell: &Shell) -> Vec<String> {
+        let lost = shell.unfinished.lost.iter();
+        lost.map(|(_, words)| words.notice()).collect()
+    }
+
+    fn unsaved() -> [String; 1] {
+        [format!(
+            "Your edit of a note on {PAGE} was not saved: Darker, please"
+        )]
+    }
+
+    #[gpui::test]
+    fn another_tab_leaves_the_words_of_an_unsaved_edit(cx: &mut TestAppContext) {
+        let (window, _ends) = shell(cx);
+        edit_personal(window, cx);
+        window
+            .update(cx, |shell, window, cx| {
+                assert_eq!(lost(shell), [""; 0]);
+                shell.select_personal(Tab("t2".into()), window, cx);
+                assert_eq!(lost(shell), unsaved());
+                // Nothing was being written there.
+                shell.stop_watching(cx);
+                assert_eq!(lost(shell), unsaved());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_edit_whose_notes_ended_leaves_its_words(cx: &mut TestAppContext) {
+        let (window, _ends) = shell(cx);
+        let slot = edit_personal(window, cx);
+        window
+            .update(cx, |shell, window, cx| {
+                // The service stops: the personal tab stays, its notes do not.
+                shell.disconnect(Some("The service stopped.".into()), window, cx);
+                assert!(shell.personal_tab().is_some());
+                let ended = update(Notes::default(), None, Done::Ended);
+                shell.watched_notes_update(&slot, ended, cx);
+                assert_eq!(lost(shell), unsaved());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_windows_own_edit_leaves_its_words_when_the_service_stops(cx: &mut TestAppContext) {
+        let (window, _ends) = shell(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.update(crate::macos::Update::Changed(noted("t1")), window, cx);
+                shell.notes_visible = true;
+                cx.notify();
+            })
+            .unwrap();
+        edit(window, cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.disconnect(None, window, cx);
+                assert_eq!(lost(shell), unsaved());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_edit_being_saved_is_lost_only_if_the_service_refuses_it(cx: &mut TestAppContext) {
+        for (error, done, left) in [
+            (None, Done::Edit, vec![]),
+            (Some("refused"), Done::Edit, unsaved().to_vec()),
+            (None, Done::Ended, unsaved().to_vec()),
+        ] {
+            let (window, _ends) = shell(cx);
+            let slot = edit_personal(window, cx);
+            window
+                .update(cx, |shell, _, cx| {
+                    let view = shell.notes_view().unwrap().clone();
+                    view.update(cx, |view, cx| view.edit_dispatched(true, cx));
+                    shell.stop_watching(cx);
+                    // The answer to an Add says nothing of the edit.
+                    let added = update(Notes::default(), None, Done::Add);
+                    shell.watched_notes_update(&slot, added, cx);
+                    assert_eq!(lost(shell), [""; 0]);
+                    shell.watched_notes_update(&slot, update(Notes::default(), error, done), cx);
+                    assert_eq!(lost(shell), left);
+                    assert!(shell.unfinished.adding.is_empty());
+                })
+                .unwrap();
+        }
     }
 }

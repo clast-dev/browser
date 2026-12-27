@@ -1414,6 +1414,8 @@ impl Shell {
         // A later connection is a new workspace, whose tab ids name other
         // pages: inspection allowed here must not follow an id there.
         self.page.retain_inspectable(|_| false);
+        let unsent = self.notes.view.read(cx).unsent(cx);
+        self.unfinished.lose_edit(unsent);
         self.notes = NotesPanel::new(cx);
         // The window keeps the last frame, and the panel lists its notes.
         self.notes.sync(&self.frame, &self.frame, cx);
@@ -1428,7 +1430,7 @@ impl Shell {
         // The connection's end took the stream with it, and the sessions
         // list that offered a backstage tab.
         if self.personal_tab().is_none() {
-            self.keep_unfinished_note();
+            self.keep_unfinished_note(cx);
             self.watching = None;
             self.watch_view.clear();
         }
@@ -2042,9 +2044,9 @@ impl Shell {
         }
         self.note_editors
             .retain(|id, _| frame.notes().annotations.contains_key(id));
-        if self.notes.sync(&self.frame, &frame, cx) {
-            self.notes_visible = true;
-        }
+        let (drafted, lost) = self.notes.sync(&self.frame, &frame, cx);
+        self.notes_visible |= drafted;
+        self.unfinished.lose_edit(lost);
         self.watch_note_agents();
         let before: Vec<Tab> = self
             .frame

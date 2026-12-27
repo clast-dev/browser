@@ -859,7 +859,7 @@ impl Shell {
             return;
         }
         self.recording.stop(cx);
-        self.keep_unfinished_note();
+        self.keep_unfinished_note(cx);
         self.reset_address_edit(cx);
         // Another tab of the same session leaves its open questions alone.
         let shown = self.showing.as_mut().filter(|s| s.session == session);
@@ -932,7 +932,7 @@ impl Shell {
     pub fn stop_watching(&mut self, cx: &mut Context<Self>) {
         if self.watching.is_some() {
             self.recording.stop(cx);
-            self.keep_unfinished_note();
+            self.keep_unfinished_note(cx);
         }
         let waking = self.sessions.waking.take().is_some();
         if waking | self.watching.take().is_some() | self.stop_showing() {
@@ -1076,7 +1076,7 @@ impl Shell {
             }
             WatchUpdate::Ended(message) => {
                 self.recording.stop(cx);
-                self.keep_unfinished_note();
+                self.keep_unfinished_note(cx);
                 self.watching = None;
                 popup::dismiss();
                 self.error = Some(message);
