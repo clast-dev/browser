@@ -771,7 +771,14 @@ impl Render for CaptureViewer {
                         ))
                     })
                     .child(button("zoom-out", "−", "-").accessibility_label("Zoom out"))
-                    .child(div().w(px(52.)).text_center().child(percent))
+                    .child(
+                        div()
+                            .min_w(px(52.))
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_center()
+                            .child(percent),
+                    )
                     .child(button("zoom-in", "+", "+").accessibility_label("Zoom in"))
                     .child(button("close-capture", "Close", "escape").outline()),
             )
