@@ -5,7 +5,7 @@
 //! Firefox dismisses every file picker at once and tells the page of a cancel,
 //! which [`HUSH`] keeps from it until the app answered.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::passwords;
 use clast_browser_engine::{
-    AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, Moment,
-    Result, TabId, from_page_json,
+    AppAnswer, AppDecision, AppRequests, AppState, AppWant, EngineError, FileActivity, FileOutcome,
+    Moment, Result, TabId, from_page_json,
 };
 use clast_browser_os::downloads::{self, Saves, Staging};
 use futures_util::future::join_all;
@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::bidi::Bidi;
-use crate::{CALL, Opened, SANDBOX, Tabs, adopt, dom_function, lock, run_script};
+use crate::{CALL, Opened, SANDBOX, SCRIPT_FAILED, Tabs, adopt, dom_function, lock, run_script};
 
 /// How long the documents of a tab get to say what their password fields hold.
 const TELLS_WITHIN: Duration = Duration::from_millis(500);
@@ -38,15 +38,22 @@ const HUSH: &str = "() => {
     const { addEventListener: listen } = EventTarget.prototype;
     const { stopImmediatePropagation: stop, composedPath: path } = Event.prototype;
     const { get: type } = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type');
+    const target = (event) => apply(path, event, [])[0];
+    const picks = (node) => {
+        try {
+            return apply(type, node, []) === 'file';
+        } catch {
+            return false;
+        }
+    };
     const hush = (event) => {
-        if (event.isTrusted) apply(stop, event, []);
+        if (event.isTrusted && picks(target(event))) apply(stop, event, []);
     };
     const quiet = (node) => {
-        try {
-            if (apply(type, node, []) === 'file') apply(listen, node, ['cancel', hush, true]);
-        } catch {}
+        if (picks(node)) apply(listen, node, ['cancel', hush, true]);
     };
-    apply(listen, window, ['click', (event) => quiet(apply(path, event, [])[0]), true]);
+    apply(listen, window, ['cancel', hush, true]);
+    apply(listen, window, ['click', (event) => quiet(target(event)), true]);
     for (const [of, name] of [[HTMLElement, 'click'], [HTMLInputElement, 'showPicker']]) {
         const own = Object.getOwnPropertyDescriptor(of.prototype, name);
         own.value = new Proxy(own.value, {
@@ -61,10 +68,17 @@ const HUSH: &str = "() => {
 
 const CANCEL: &str = "(input) => { input.dispatchEvent(new Event('cancel', { bubbles: true })); }";
 /// Only this sandbox sees the property.
-const BEFORE_CHOICE: &str = "(input) => { input.clastFileBefore = input.files[0]; }";
+const BEFORE_CHOICE: &str = "(input) => {
+    const heard = new AbortController();
+    input.clastHeard = heard;
+    for (const type of ['input', 'change']) {
+        input.addEventListener(type, () => heard.abort(), { capture: true, signal: heard.signal });
+    }
+}";
 /// Firefox answers a choice of the files an input has already with a cancel.
 const AFTER_CHOICE: &str = "(input) => {
-    if (input.files[0] !== input.clastFileBefore) return;
+    if (input.clastHeard.signal.aborted) return;
+    input.clastHeard.abort();
     input.dispatchEvent(new Event('cancel', { bubbles: true }));
 }";
 
@@ -72,11 +86,11 @@ const AFTER_CHOICE: &str = "(input) => {
 #[derive(Clone)]
 pub(crate) enum FileEvent {
     Begins {
-        id: String,
-        /// Its name in the staging directory.
-        name: String,
+        download: Running,
         url: String,
-        asker: Asker,
+        /// `None` once the tab is gone.
+        user_context: Option<String>,
+        asker: Option<Asker>,
     },
     Ends {
         id: String,
@@ -122,10 +136,15 @@ impl FileEvent {
         let id = || Some(p["download"].as_str()?.to_owned());
         Some(match method {
             "browsingContext.downloadWillBegin" => Self::Begins {
-                id: id()?,
-                name: p["suggestedFilename"].as_str()?.to_owned(),
+                download: Running {
+                    id: id()?,
+                    name: p["suggestedFilename"].as_str()?.to_owned(),
+                    began: p["timestamp"].as_u64()?,
+                    progress: watch::Sender::new(Progress::Running),
+                },
                 url: p["url"].as_str().unwrap_or_default().to_owned(),
-                asker: asker()?,
+                user_context: p["userContext"].as_str().map(str::to_owned),
+                asker: asker(),
             },
             "browsingContext.downloadEnd" => Self::Ends {
                 id: id()?,
@@ -179,11 +198,28 @@ impl Downloads {
         )
     }
 
-    /// Ends a download and removes its files. The add-on does its work as it is
-    /// installed, and goes again. It knows a download by its file, so the file of
-    /// one that completes meanwhile keeps its name until then.
+    /// Gives the file of a download that is complete a name that no other one
+    /// gets, as Firefox can use its own again once the file moves.
+    fn keep(&self, download: &Running) -> std::io::Result<()> {
+        std::fs::rename(self.path(&download.name), self.path(&download.id))
+    }
+
+    /// Ends a download that nobody wants. Returns once it is over.
+    async fn end(self: &Arc<Self>, bidi: &Arc<Bidi>, download: &Running) {
+        let mut progress = download.progress.subscribe();
+        let mut pause = Duration::from_secs(1);
+        while download.runs() && !bidi.closed() {
+            self.stop(bidi, download.clone()).await;
+            let ended = progress.wait_for(|progress| *progress != Progress::Running);
+            let _ = tokio::time::timeout(pause, ended).await;
+            pause = (pause * 2).min(CALL);
+        }
+        self.staging.discard(&download.id);
+    }
+
+    /// Has Firefox end a download and remove its files. The add-on does its work
+    /// as it is installed, and goes again.
     async fn stop(self: &Arc<Self>, bidi: &Arc<Bidi>, download: Running) {
-        let name = download.name.clone();
         lock(&self.unwanted).push(download);
         let (this, bidi) = (self.clone(), bidi.clone());
         // In a task, which removes the add-on also when this call is dropped.
@@ -192,24 +228,25 @@ impl Downloads {
             let mut downloads = std::mem::take(&mut *lock(&this.unwanted));
             downloads.retain(Running::runs);
             // The turn before took this one too, or it is over.
-            if downloads.is_empty() || this.write_addon(&downloads).is_err() {
+            if downloads.is_empty() || bidi.closed() {
                 return;
             }
             let addon = json!({ "extensionData": { "type": "path", "path": this.addon } });
-            let Ok(installed) = bidi.call("webExtension.install", addon, CALL).await else {
-                return;
-            };
-            let until = Instant::now() + STOPS_WITHIN;
-            let goes_on =
-                |download: &Running| download.runs() && this.path(&download.name).exists();
-            while downloads.iter().any(goes_on) && Instant::now() < until {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            if this.write_addon(&downloads).is_ok()
+                && let Ok(installed) = bidi.call("webExtension.install", addon, CALL).await
+            {
+                let until = Instant::now() + STOPS_WITHIN;
+                let goes_on =
+                    |download: &Running| download.runs() && this.path(&download.name).exists();
+                while downloads.iter().any(goes_on) && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let installed = json!({ "extension": installed["extension"] });
+                let _ = bidi.call("webExtension.uninstall", installed, CALL).await;
             }
-            let installed = json!({ "extension": installed["extension"] });
-            let _ = bidi.call("webExtension.uninstall", installed, CALL).await;
+            let _ = std::fs::remove_dir_all(&this.addon);
         });
         let _ = stopping.await;
-        self.staging.discard(&name);
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -217,7 +254,9 @@ impl Downloads {
     }
 
     fn write_addon(&self, downloads: &[Running]) -> std::io::Result<()> {
-        let paths: Vec<_> = downloads.iter().map(|d| self.path(&d.name)).collect();
+        // Another one can have the name by the time it runs.
+        let unwanted = downloads.iter().map(|d| (self.path(&d.name), d.began));
+        let unwanted: Vec<_> = unwanted.collect();
         let manifest = json!({
             "manifest_version": 2,
             "name": "Stop downloads",
@@ -228,14 +267,15 @@ impl Downloads {
         });
         let stop = format!(
             "browser.downloads.search({{ state: 'in_progress' }}).then((all) => {{
-                const unwanted = {};
-                for (const {{ id, filename }} of all) {{
-                    if (unwanted.includes(filename)) browser.downloads.cancel(id);
+                for (const [path, began] of {}) {{
+                    const is = (d) => d.filename === path && Date.parse(d.startTime) === began;
+                    for (const {{ id }} of all.filter(is)) browser.downloads.cancel(id);
                 }}
             }});",
-            json!(paths)
+            json!(unwanted)
         );
-        std::fs::create_dir_all(&self.addon)?;
+        // Not the profile, which can be gone.
+        std::fs::create_dir(&self.addon)?;
         std::fs::write(self.addon.join("manifest.json"), manifest.to_string())?;
         std::fs::write(self.addon.join("stop.js"), stop)
     }
@@ -288,7 +328,6 @@ impl Files {
                 open: Arc::new(AtomicBool::new(true)),
             },
             downloads: HashMap::new(),
-            unwanted: HashSet::new(),
             pickers: HashMap::new(),
             work: JoinSet::new(),
         };
@@ -331,11 +370,10 @@ impl Source {
         page.is_some_and(|page| page.revision == asker.revision)
     }
 
-    /// The origin of the document that asks, and what the password fields of its
-    /// tab held; `None` when a document did not say what they hold now.
-    async fn told(&self, asker: &Asker) -> (String, Option<Vec<String>>) {
+    /// What the documents of the asker's tab say.
+    async fn told(&self, asker: &Asker) -> Told {
         #[derive(Deserialize)]
-        struct Told {
+        struct Document {
             url: String,
             origin: String,
             held: Vec<String>,
@@ -356,34 +394,33 @@ impl Source {
                 run_script(&self.bidi, context, script.clone(), false),
             )
         });
-        let url = url::Url::parse(&asker.url);
-        let mut origin = url.map_or_else(
-            |_| "null".to_owned(),
-            |url| url.origin().ascii_serialization(),
-        );
-        let mut held = Some(Vec::new());
-        for (context, told) in contexts.iter().zip(join_all(read).await) {
-            let Ok(told) = told else {
-                held = None;
-                continue;
+        let mut told = Told {
+            origin: origin_of(&asker.url),
+            held: Vec::new(),
+            all: true,
+        };
+        for (context, read) in contexts.iter().zip(join_all(read).await) {
+            let document = match read {
+                Ok(Ok(document)) => from_page_json::<Document>(&document).ok(),
+                // A frame that went, or a page of Firefox's own, holds nothing.
+                Ok(Err(EngineError::Engine(e))) if !e.starts_with(SCRIPT_FAILED) => continue,
+                _ => None,
             };
-            // A frame that went, or a page of Firefox's own, holds nothing.
-            let Some(told) = told.ok().and_then(|t| from_page_json::<Told>(&t).ok()) else {
+            let Some(document) = document else {
+                told.all = false;
                 continue;
             };
             // Another document can be there by now.
-            if *context == asker.context && told.url == asker.url {
-                origin = told.origin;
+            if *context == asker.context && document.url == asker.url {
+                told.origin = document.origin;
             }
-            if let Some(held) = &mut held {
-                held.extend(told.held);
-            }
+            told.held.extend(document.held);
         }
         // Read last: a report of an edit comes before the answers.
-        if let (Some(held), Some(page)) = (&mut held, lock(&self.tabs).0.get(&asker.top)) {
-            held.extend(page.passwords.values());
+        if let Some(page) = lock(&self.tabs).0.get(&asker.top) {
+            told.held.extend(page.passwords.values());
         }
-        (origin, held)
+        told
     }
 
     async fn on_input(&self, context: &str, input: &str, function: &str) -> Result<Value> {
@@ -409,6 +446,23 @@ impl Source {
     }
 }
 
+struct Told {
+    /// The origin of the document that asks.
+    origin: String,
+    /// What the tab's password fields hold and held, as far as it is known.
+    held: Vec<String>,
+    /// Every document said what its fields hold now.
+    all: bool,
+}
+
+fn origin_of(url: &str) -> String {
+    let url = url::Url::parse(url);
+    url.map_or_else(
+        |_| "null".to_owned(),
+        |url| url.origin().ascii_serialization(),
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Progress {
     Running,
@@ -428,9 +482,13 @@ enum Mode {
 }
 
 #[derive(Clone)]
-struct Running {
-    /// Its file in the staging directory.
+pub(crate) struct Running {
+    id: String,
+    /// Its file in the staging directory while it runs. A complete one has the
+    /// id as its name.
     name: String,
+    /// When it began, in milliseconds since 1970.
+    began: u64,
     progress: watch::Sender<Progress>,
 }
 
@@ -447,10 +505,8 @@ enum Done {
 
 struct Actor {
     ask: Ask,
+    /// By id, until each has ended and its file is gone from here.
     downloads: HashMap<String, Running>,
-    /// Downloads that nobody wants, by id, with their names. They have not
-    /// ended yet.
-    unwanted: HashSet<(String, String)>,
     /// The open pickers: context and input. The first of each is the tab's
     /// context; dropping the second ends it.
     pickers: HashMap<(String, String), (String, oneshot::Sender<()>)>,
@@ -483,7 +539,7 @@ impl Actor {
                     }
                 }
                 Some(done) = self.work.join_next(), if !self.work.is_empty() => match done {
-                    Ok(Done::Download(id)) => self.finished(id),
+                    Ok(Done::Download(id)) => drop(self.downloads.remove(&id)),
                     Ok(Done::Picker(key)) => drop(self.pickers.remove(&key)),
                     Err(_) => break,
                 },
@@ -517,26 +573,27 @@ impl Actor {
     fn event(&mut self, event: FileEvent, mode: Mode) {
         match event {
             FileEvent::Begins {
-                id,
-                name,
+                download,
                 url,
+                user_context,
                 asker,
             } => {
-                if let Some(tab) = self.ask.source.tab(&asker.top) {
-                    self.begins(id, name, url, (tab, asker), mode);
+                let source = &self.ask.source;
+                let of = asker.and_then(|asker| Some((source.tab(&asker.top)?, asker)));
+                let elsewhere = user_context.is_some_and(|id| id != source.user_context);
+                if of.is_some() || !elsewhere {
+                    self.begins(download, url, of, mode);
                 }
             }
             FileEvent::Ends { id, complete } => {
-                let progress = match complete {
+                let Some(download) = self.downloads.get(&id) else {
+                    return;
+                };
+                let kept = complete && self.ask.source.downloads.keep(download).is_ok();
+                download.progress.send_replace(match kept {
                     true => Progress::Complete,
                     false => Progress::Failed,
-                };
-                if let Some(running) = self.downloads.get(&id) {
-                    running.progress.send_replace(progress);
-                }
-                for (_, name) in self.unwanted.extract_if(|(unwanted, _)| *unwanted == id) {
-                    self.ask.source.downloads.staging.discard(&name);
-                }
+                });
             }
             FileEvent::Picker {
                 input,
@@ -570,53 +627,33 @@ impl Actor {
         }
     }
 
-    fn begins(
-        &mut self,
-        id: String,
-        name: String,
-        url: String,
-        (tab, asker): (TabId, Asker),
-        mode: Mode,
-    ) {
+    /// `of` is the page that began it, unless that is gone.
+    fn begins(&mut self, download: Running, url: String, of: Option<(TabId, Asker)>, mode: Mode) {
         let ask = self.ask.clone();
-        if mode != Mode::Allows {
+        if let Some((tab, _)) = of.as_ref().filter(|_| mode != Mode::Allows) {
             let outcome = match *ask.apps.attached().borrow() {
                 AppState::Attached => FileOutcome::Refused,
                 _ => FileOutcome::NoApp,
             };
-            ask.report(&tab, FileActivity::Download, outcome, None);
-            if mode == Mode::Denies {
-                return;
-            }
+            ask.report(tab, FileActivity::Download, outcome, None);
         }
-        let shown = without_number(&name, |name| {
-            self.downloads.values().any(|running| running.name == name)
-        });
-        let moment = ask.apps.moment(&tab);
-        let download = Running {
-            name,
-            progress: watch::Sender::new(Progress::Running),
-        };
-        self.downloads.insert(id.clone(), download.clone());
+        if mode == Mode::Denies {
+            return;
+        }
+        let of = of.filter(|_| mode == Mode::Allows);
+        let of = of.map(|of| (ask.apps.moment(&of.0), of));
+        self.downloads.insert(download.id.clone(), download.clone());
         self.work.spawn(async move {
-            let want = AppWant::Download {
-                url,
-                filename: shown,
+            let wanted = match &of {
+                Some((moment, of)) => ask.download(of, *moment, url, &download).await,
+                None => false,
             };
-            let asked = match mode {
-                Mode::Allows => ask.for_download(&tab, &asker, moment, want).await,
-                _ => None,
-            };
-            ask.download(&tab, asked, download).await;
-            Done::Download(id)
+            if !wanted {
+                let source = &ask.source;
+                source.downloads.end(&source.bidi, &download).await;
+            }
+            Done::Download(download.id)
         });
-    }
-
-    /// The download's job ended, and with it the last use of its file.
-    fn finished(&mut self, id: String) {
-        if let Some(download) = self.downloads.remove(&id).filter(Running::runs) {
-            self.unwanted.insert((id, download.name));
-        }
     }
 }
 
@@ -647,34 +684,42 @@ impl Ask {
         moment: Moment,
         mut want: AppWant,
     ) -> Option<AppDecision> {
-        let (origin, held) = self.source.told(asker).await;
+        let Told { origin, held, all } = self.source.told(asker).await;
         if !self.source.shows(asker) {
             let refused = FileOutcome::Refused;
             self.report(tab, FileActivity::Download, refused, None);
             return None;
         }
         // Either text can hold a password that a busy page did not name.
-        if held.is_none()
-            && let AppWant::Download { url, filename } = &mut want
+        if let AppWant::Download { url, filename } = &mut want
+            && !all
         {
-            url.clone_from(&origin);
+            *url = origin_of(url);
             "download".clone_into(filename);
         }
-        let held = held.unwrap_or_default();
         self.apps.request_since(moment, tab, origin, want, &held)
     }
 
-    async fn download(&self, tab: &TabId, mut asked: Option<AppDecision>, download: Running) {
-        let downloads = &self.source.downloads;
-        let outcome = match &mut asked {
-            Some(asked) => self.outcome(asked, &download).await,
-            None => None,
+    /// Asks about a download of the tab's page, and brings its file to its place.
+    /// Whether an app wanted it.
+    async fn download(
+        &self,
+        (tab, asker): &(TabId, Asker),
+        moment: Moment,
+        url: String,
+        download: &Running,
+    ) -> bool {
+        let filename = download.name.clone();
+        let want = AppWant::Download { url, filename };
+        let Some(mut asked) = self.for_download(tab, asker, moment, want).await else {
+            return false;
         };
-        let Some(outcome) = outcome else {
-            return downloads.stop(&self.source.bidi, download).await;
+        let Some(outcome) = self.outcome(&mut asked, download).await else {
+            return false;
         };
-        downloads.staging.discard(&download.name);
-        self.report(tab, FileActivity::Download, outcome, asked.as_ref());
+        self.source.downloads.staging.discard(&download.id);
+        self.report(tab, FileActivity::Download, outcome, Some(&asked));
+        true
     }
 
     /// `None` for a download that nobody wants, of which the workspace knows.
@@ -699,11 +744,11 @@ impl Ask {
             .await
             .is_ok_and(|progress| *progress == Progress::Complete);
         let (downloads, open) = (self.source.downloads.clone(), self.open.clone());
-        let name = download.name.clone();
+        let id = download.id.clone();
         let saved = complete
             && tokio::task::spawn_blocking(move || {
                 let Downloads { staging, saves, .. } = &*downloads;
-                downloads::save(staging, &name, Path::new(&path.0), replace, &open, saves)
+                downloads::save(staging, &id, Path::new(&path.0), replace, &open, saves)
             })
             .await
             .is_ok_and(|saved| saved.is_ok());
@@ -731,9 +776,8 @@ impl Ask {
             if folders {
                 refuse(None);
             } else {
-                let (origin, held) = self.source.told(asker).await;
+                let Told { origin, held, .. } = self.source.told(asker).await;
                 let want = AppWant::Files { multiple };
-                let held = held.unwrap_or_default();
                 told = true;
                 asked = (self.apps).request_since(moment, tab, origin, want, &held);
             }
@@ -758,47 +802,6 @@ impl Ask {
         };
         if went && !told {
             refuse(None);
-        }
-    }
-}
-
-/// The name a download has without the number that Firefox gives it while
-/// another one has the name: `a(1).txt`, or `a-1.txt`.
-fn without_number(name: &str, taken: impl Fn(&str) -> bool) -> String {
-    for (at, mark) in name.match_indices(['(', '-']) {
-        let rest = &name[at + 1..];
-        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-        let end = match mark {
-            "(" => after.strip_prefix(')'),
-            _ => Some(after),
-        };
-        if let Some(end) = end.filter(|_| after.len() < rest.len()) {
-            let plain = format!("{}{end}", &name[..at]);
-            if taken(&plain) {
-                return plain;
-            }
-        }
-    }
-    name.to_owned()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_number_that_firefox_added_leaves_the_name() {
-        let taken = |name: &str| ["a.txt", "b-2.tar.gz"].contains(&name);
-        for (name, shown) in [
-            ("a-1.txt", "a.txt"),
-            ("a(12).txt", "a.txt"),
-            ("a(1.txt", "a(1.txt"),
-            ("b-2-13.tar.gz", "b-2.tar.gz"),
-            ("c-1.txt", "c-1.txt"),
-            ("a-x.txt", "a-x.txt"),
-            ("a-.txt", "a-.txt"),
-        ] {
-            assert_eq!(without_number(name, taken), shown);
         }
     }
 }

@@ -65,6 +65,8 @@ const MAX_ENTRIES: usize = 1000;
 const MAX_TEXT: usize = 8 << 10;
 /// The BiDi sandbox every page script runs in.
 const SANDBOX: &str = "clast";
+/// How the error of a script that ran and threw begins.
+const SCRIPT_FAILED: &str = "page script failed";
 
 const CALL: Duration = Duration::from_secs(30);
 const LOAD: Duration = Duration::from_secs(60);
@@ -840,7 +842,7 @@ async fn run_script(
             .map(str::to_owned)
             .ok_or_else(|| engine("page script returned no string")),
         _ => Err(engine(format!(
-            "page script failed: {}",
+            "{SCRIPT_FAILED}: {}",
             result["exceptionDetails"]["text"]
                 .as_str()
                 .unwrap_or("unknown exception")

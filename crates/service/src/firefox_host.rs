@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use clast_browser_engine::{
-    Area as EngineArea, Capability, Chord, Context, Dialog, DialogKind as EngineDialogKind, Driven,
-    Engine, EngineError, TabEventKind, TabId, TabInfo,
+    Area as EngineArea, Capability, Chord, Context, DOWNLOAD_STARTED, Dialog,
+    DialogKind as EngineDialogKind, Driven, Engine, EngineError, FileActivity, FileOutcome,
+    TabEventKind, TabId, TabInfo,
 };
 use clast_browser_engine_firefox::{CAPABILITIES, Firefox, FirefoxContext, Status, ensure_firefox};
 use clast_browser_engine_hosted::{HostedContext, holds_its_tab};
@@ -538,17 +539,20 @@ impl Session {
             }
             self.announce_popups(&*self.events.lock().await).await?;
             let name = self.names(|tab| tab.page == page).pop();
-            let Some(request) = question else {
-                // The number names the download of a tab that closed.
-                let name = name.unwrap_or_default();
-                self.events.lock().await.event(&name, event).await?;
-                continue;
-            };
-            let blank = |name: &String| {
+            // The open that began the download tells of it.
+            let opens = name.as_ref().is_some_and(|name| {
                 self.tab(name, |tab| tab.opening) == Some(true)
                     && self.status(name).is_some_and(|status| status.revision == 1)
+            });
+            let Some(request) = question else {
+                if !opens {
+                    // The number names the download of a tab that closed.
+                    let name = name.unwrap_or_default();
+                    self.events.lock().await.event(&name, event).await?;
+                }
+                continue;
             };
-            let Some(name) = name.filter(|name| !blank(name)) else {
+            let Some(name) = name.filter(|_| !opens) else {
                 self.files.answer(request, AppAnswer::Refuse);
                 continue;
             };
@@ -709,6 +713,16 @@ impl Session {
                     let loaded = self.context.navigate(&page, url).await;
                     if matches!(loaded, Ok(()) | Err(EngineError::DialogOpened(_))) {
                         self.tab(&call.tab, |tab| tab.opening = false);
+                    }
+                    if let Err(EngineError::NavigationFailed(why)) = &loaded
+                        && why == DOWNLOAD_STARTED
+                    {
+                        let refused = HostEvent::FileActivity {
+                            activity: FileActivity::Download,
+                            outcome: FileOutcome::Refused,
+                            request: None,
+                        };
+                        let _ = self.events.lock().await.event(&call.tab, refused).await;
                     }
                     loaded?;
                 }
