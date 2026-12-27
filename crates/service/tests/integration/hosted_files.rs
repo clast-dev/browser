@@ -7,8 +7,8 @@ use std::time::Duration;
 use clast_browser_engine_fake::FakeEngine;
 use clast_browser_sdk::host::{Host, HostEvent, HostOp, HostResult, HostSender};
 use clast_browser_sdk::{
-    AppAnswer, AppHost, AppRequestEnd, AppWant, Client, ErrorCode, Event, FileActivity,
-    FileOutcome, Notice, SecretValue, Tab, WorkspaceEngine, WorkspaceOptions,
+    AppAnswer, AppHost, AppRequestEnd, AppWant, Client, Download, DownloadState, ErrorCode, Event,
+    FileActivity, FileOutcome, Notice, SecretValue, Tab, WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::sync::mpsc;
@@ -388,6 +388,10 @@ async fn a_download_that_breaks_off_is_told_once() {
         }
     }
     assert_eq!(words, 41);
+    let downloads = env.agent.list_downloads().await.unwrap();
+    assert_eq!(downloads.len(), 41);
+    let failed = |d: &Download| d.state == DownloadState::Failed && d.path.is_none();
+    assert!(downloads.iter().all(failed), "{downloads:?}");
 }
 
 /// Whichever comes first: a yes always reaches the host, and its end the app.

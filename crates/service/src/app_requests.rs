@@ -595,7 +595,10 @@ impl Registration {
             .map_err(|_| unknown())?;
         let valid = match (&answer, share_path) {
             (AppAnswer::Save { .. }, _) | (_, false) => valid,
-            _ => Err(err(ErrorCode::BadRequest, "only a saved download has a path to share")),
+            _ => Err(err(
+                ErrorCode::BadRequest,
+                "only a saved download has a path to share",
+            )),
         };
         let mut state = lock(&broker.state);
         if !state.apps.contains_key(&self.conn)
@@ -859,13 +862,13 @@ mod tests {
         Broker::revoke(&events, "first");
         let error = first
             .registration
-            .resolve(request, AppAnswer::Refuse)
+            .resolve(request, AppAnswer::Refuse, false)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::UnknownRequest);
         second
             .registration
-            .resolve(request, AppAnswer::Refuse)
+            .resolve(request, AppAnswer::Refuse, false)
             .await
             .unwrap();
         assert_eq!(answer.wait().await, Some(AppAnswer::Refuse));
@@ -930,7 +933,10 @@ mod tests {
             let mut app = Broker::attach(&events, 1, None).unwrap();
             let answer = sink.request(&tab, "null".into(), download(), &[]).unwrap();
             let request = answer.request();
-            app.registration.resolve(request, save()).await.unwrap();
+            app.registration
+                .resolve(request, save(), false)
+                .await
+                .unwrap();
             let done = || {
                 let (kind, outcome) = (FileActivity::Download, FileOutcome::Finished);
                 sink.report(&tab, kind, outcome, Some(request));
@@ -960,6 +966,75 @@ mod tests {
             );
             lock(&events.apps.state).stream = Some(broadcast::channel(EVENT_BUFFER).0);
         }
+    }
+
+    /// The path is shown only of a file that is there, and only when its app
+    /// shares it.
+    #[tokio::test]
+    async fn the_downloads_of_a_workspace_say_what_became_of_each() {
+        let events = Stream::new();
+        let sink = Broker::bind(&events, &Default::default(), 0);
+        let app = Broker::attach(&events, 1, None).unwrap();
+        let tab = TabId("t1".into());
+        let ask = || sink.request(&tab, "null".into(), download(), &[]).unwrap();
+        let last = || {
+            let last = events.apps.downloads().pop().unwrap();
+            (last.state, last.path)
+        };
+        let report = |outcome, request| {
+            sink.report(&tab, FileActivity::Download, outcome, request);
+        };
+        let AppAnswer::Save { path, .. } = save() else {
+            unreachable!()
+        };
+        for shares in [true, false] {
+            let answer = ask();
+            let request = answer.request();
+            assert_eq!(last(), (DownloadState::Asked, None));
+            let resolved = app.registration.resolve(request, save(), shares).await;
+            resolved.unwrap();
+            assert_eq!(last(), (DownloadState::Saving, None));
+            report(FileOutcome::Finished, Some(request));
+            let shown = shares.then(|| path.0.clone());
+            assert_eq!(last(), (DownloadState::Finished, shown));
+        }
+        // It can end with its browser.
+        let answer = ask();
+        let resolved = app.registration.resolve(answer.request(), save(), true);
+        resolved.await.unwrap();
+        events.apps.context_ended();
+        assert_eq!(last(), (DownloadState::Failed, None));
+
+        let sink = Broker::bind(&events, &Default::default(), 0);
+        let ask = || sink.request(&tab, "null".into(), download(), &[]).unwrap();
+        // Only a save has a path.
+        let refuses = ask();
+        let refuse = |shares| {
+            let request = refuses.request();
+            app.registration.resolve(request, AppAnswer::Refuse, shares)
+        };
+        let bad = refuse(true).await.unwrap_err();
+        assert_eq!(bad.code, ErrorCode::BadRequest);
+        refuse(false).await.unwrap();
+        assert_eq!(last(), (DownloadState::Refused, None));
+        let expires = ask();
+        expire(&events, expires.request());
+        assert_eq!(last(), (DownloadState::Timeout, None));
+        let _open = ask();
+        drop(app);
+        assert_eq!(last(), (DownloadState::Refused, None));
+        let refused = sink.request(&tab, "null".into(), download(), &[]);
+        assert!(refused.is_none());
+        assert_eq!(last(), (DownloadState::NoApp, None));
+
+        // The latest stay.
+        for _ in 0..EVENT_BUFFER {
+            sink.request(&tab, "null".into(), download(), &[]);
+        }
+        let ids: Vec<u64> = events.apps.downloads().iter().map(|d| d.id).collect();
+        let first = 8;
+        let latest: Vec<u64> = (first..first + EVENT_BUFFER as u64).collect();
+        assert_eq!(ids, latest);
     }
 
     #[tokio::test]
@@ -1003,17 +1078,27 @@ mod tests {
         let tab = TabId("t1".into());
         let saving = sink.request(&tab, "null".into(), download(), &[]).unwrap();
         let request = saving.request();
-        first.registration.resolve(request, save()).await.unwrap();
+        first
+            .registration
+            .resolve(request, save(), false)
+            .await
+            .unwrap();
         let mut waits = sink.request(&tab, "null".into(), download(), &[]).unwrap();
 
         assert!(matches!(
             first.registration.answer(Op::DetachApp).await,
             Outcome::Ok(Reply::Done)
         ));
-        let late = first.registration.resolve(waits.request(), save()).await;
+        let late = first
+            .registration
+            .resolve(waits.request(), save(), false)
+            .await;
         assert_eq!(late.unwrap_err().code, ErrorCode::UnknownRequest);
         let refuse = AppAnswer::Refuse;
-        let answered = second.registration.resolve(waits.request(), refuse).await;
+        let answered = second
+            .registration
+            .resolve(waits.request(), refuse, false)
+            .await;
         answered.unwrap();
         assert_eq!(waits.wait().await, Some(AppAnswer::Refuse));
 
@@ -1088,7 +1173,7 @@ mod tests {
         assert!(decisions.remove(0).wait().await.is_none());
         let late = attached
             .registration
-            .resolve(request, AppAnswer::Refuse)
+            .resolve(request, AppAnswer::Refuse, false)
             .await
             .unwrap_err();
         assert_eq!(late.code, ErrorCode::UnknownRequest);
@@ -1120,7 +1205,7 @@ mod tests {
             panic!("missing app request");
         };
         app.registration
-            .resolve(request, AppAnswer::Refuse)
+            .resolve(request, AppAnswer::Refuse, false)
             .await
             .unwrap();
         assert_eq!(answer.wait().await, Some(AppAnswer::Refuse));

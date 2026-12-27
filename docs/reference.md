@@ -1069,6 +1069,7 @@ tab=$(clast-browser open http://127.0.0.1:8000/counter.html)
 clast-browser snapshot "$tab"
 clast-browser click "$tab" e1
 clast-browser tabs
+clast-browser downloads                      # what became of each, and its path if shared
 clast-browser close "$tab"
 ```
 
@@ -1815,7 +1816,7 @@ stream ID.
   and `{ kind: "files", multiple }`. The URL, filename and origin hide
   passwords copied from the page. Treat the filename as untrusted display text.
   `by_person` says whether a person had taken the tab over when its page asked.
-- `answer_app_request { request, answer }` and `detach_app` are the only
+- `answer_app_request { request, answer, share_path? }` and `detach_app` are the only
   operations on an attached connection. An answer is `{ kind: "save", path, replace }`,
   `{ kind: "files", paths }` or `{ kind: "refuse" }`. The first valid one
   returns `done`. Paths are absolute on the service's machine.
@@ -1874,7 +1875,25 @@ or `timeout`, `finished` for a saved download, or `failed` for one that
 broke off or could not be saved. The call that caused the activity or the
 tab's next agent call carries the same fields in a `file_activity` notice.
 The CLI and MCP print it.
-Local paths are private to the app's answer.
+
+`list_downloads` returns `downloads { downloads }`, the workspace's latest 64,
+oldest first, and starts no browser. Each has an `id` that grows, the `tab`
+whose page began it, and a `state`: `asked`, `saving`, `finished`, `no_app`,
+`refused`, `timeout`, `cancelled` (its page went first) or `failed`. The list
+goes with the workspace, and a shared-tab grant cannot read it. Use
+`clast-browser downloads`, MCP's `downloads` or the SDK's
+`Client::list_downloads`.
+
+The local path stays with the app unless it shares it: `answer_app_request`
+takes `share_path: true` with a `save`, and the SDK calls that
+`AppHost::save_for_agents`. A `finished` download then has its `path`, on the
+service's machine. No other state shows one. An older service ignores
+`share_path`, saves the file and has no `list_downloads`.
+
+An agent never answers for the app, and none of its calls wait for the answer.
+Without an app a download is refused at once, also in a private test workspace
+(`--unattended`). Saving without an app would need an authorization policy of
+its own, which does not exist.
 
 WebKit differs in three points. A download loads nothing until its answer, so
 a server that waits too long can end it. It leaves nothing to look for when

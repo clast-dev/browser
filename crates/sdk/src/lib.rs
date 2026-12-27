@@ -90,7 +90,9 @@ pub use browser::Browser;
 #[cfg(feature = "compare")]
 pub use capture_store::{CaptureStore, SavedDifference, SavedScreenshot};
 pub use clast_browser_protocol::settings;
-pub use clast_browser_protocol::{AppAnswer, AppRequestEnd, AppWant, FileActivity, FileOutcome};
+pub use clast_browser_protocol::{
+    AppAnswer, AppRequestEnd, AppWant, Download, DownloadState, FileActivity, FileOutcome,
+};
 pub use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,
     SiteBrief,
@@ -1211,6 +1213,16 @@ impl Client {
         }
     }
 
+    /// The workspace's latest downloads, oldest first, each with its tab and
+    /// what became of it. The path is there once the file is, if the app that
+    /// approved it shares it (`AppHost::save_for_agents`).
+    pub async fn list_downloads(&mut self) -> Result<Vec<Download>> {
+        match self.request(Op::ListDownloads).await? {
+            Reply::Downloads { downloads } => Ok(downloads),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Asks the person to come to the tab (#911) and returns the request's
     /// id at once; asking again while it is open returns the same id.
     /// `detail` is at most [`HUMAN_DETAIL_MAX`] characters.
@@ -2174,6 +2186,34 @@ pub fn describe_notice(notice: &Notice) -> String {
         }
         Notice::Unknown => "notice: the service sent a notice this version does not understand; take a snapshot or list tabs to check the state.".to_owned(),
     }
+}
+
+/// The workspace's downloads as text, one on each line. The MCP adapter and the
+/// CLI both print it.
+pub fn describe_downloads(downloads: &[Download]) -> String {
+    if downloads.is_empty() {
+        return "no downloads".to_owned();
+    }
+    let lines = downloads.iter().map(|download| {
+        let Download { id, tab, .. } = download;
+        let state = match (download.state, &download.path) {
+            (DownloadState::Finished, Some(path)) => format!("saved at {path}"),
+            (DownloadState::Finished, None) => "saved; the app did not share where".to_owned(),
+            (state, _) => match state {
+                DownloadState::Asked => "waits for an app's answer",
+                DownloadState::Saving => "approved, not complete yet",
+                DownloadState::NoApp => "refused, because no app was attached",
+                DownloadState::Refused => "refused",
+                DownloadState::Timeout => "refused, because no app answered in time",
+                DownloadState::Cancelled => "cancelled, because its page went",
+                DownloadState::Failed => "failed; no file was saved",
+                _ => "ended",
+            }
+            .to_owned(),
+        };
+        format!("download {id} of tab {tab}: {state}")
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Said when the service's event buffer overflowed, so the agent does not
