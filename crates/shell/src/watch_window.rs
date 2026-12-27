@@ -639,6 +639,7 @@ struct WatchWindow {
     chromium: bool,
     notes: Notes,
     _recording_events: [Subscription; 2],
+    _focus_lost: Subscription,
     send: mpsc::UnboundedSender<Command>,
     /// The watch and drive tasks of `tab`.
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -681,6 +682,10 @@ impl WatchWindow {
                 cx.notify();
             }),
         ];
+        // What had the keys can go, as a reply's field does once it is sent.
+        let focus_lost = cx.on_focus_lost(window, |view: &mut Self, window, cx| {
+            view.focus.focus(window, cx);
+        });
         let mut view = Self {
             focus,
             tab,
@@ -719,6 +724,7 @@ impl WatchWindow {
             chromium: false,
             notes,
             _recording_events: recording_events,
+            _focus_lost: focus_lost,
             send: connection.send.clone(),
             tasks: Vec::new(),
             listener: None,
