@@ -141,7 +141,9 @@ fn found(text: &[Written], starts: bool, password: &[char], part: bool) -> Optio
     let same = |(t, p): &(&Written, &char)| t.0 == **p || (t.0 == '+' && **p == ' ');
     let n = text.iter().zip(password).take_while(same).count();
     let whole = n == password.len();
-    let ended = ends(text.get(n));
+    // `: ` as in an error that says next why the address before it failed.
+    let why = text.get(n).is_some_and(|(c, _)| *c == ':') && ends(text.get(n + 1));
+    let ended = why || ends(text.get(n));
     let hidden = (n >= MIN && (whole || (part && ended))) || (whole && n > 0 && starts && ended);
     hidden.then_some(n)
 }
@@ -384,7 +386,7 @@ impl Projected {
 /// that has one of `passwords`: next to a mark can be the rest of a secret that
 /// only the service knows. With `cut`, also one that can end in the start of
 /// a password.
-pub(super) fn hide_described(described: Described, cut: bool, passwords: &[String]) -> Described {
+pub fn hide_described(described: Described, cut: bool, passwords: &[String]) -> Described {
     let mut hidden = Hidden::default();
     for password in passwords {
         hidden.add(password, MIN_COPIED);
@@ -502,6 +504,10 @@ mod tests {
             (
                 ShownText::Error("cannot open \"http://hunter22.test/#Hunter22\"".into()),
                 "cannot open \"http://[secret].test/#[secret]\"",
+            ),
+            (
+                ShownText::Error("http://a.test/?q=ab: net::ERR_FAILED".into()),
+                "http://a.test/?q=[secret]: net::ERR_FAILED",
             ),
             (
                 ShownText::Error("no element is named hunter22".into()),

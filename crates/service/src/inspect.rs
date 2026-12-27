@@ -134,16 +134,20 @@ fn plain_role(node: &InspectedNode) -> &'static [&'static str] {
 }
 
 /// `found` as a client may see it. `selector` is the one it was found by and
-/// `known` the values the service knows to be secret.
+/// `known` the values the service knows to be secret. With `marked`, a text with
+/// a mark in it already is hidden whole.
 pub(crate) fn reply(
     found: Found,
     role: Option<SelectorCandidate>,
     selector: Option<String>,
-    known: Option<&Redactor>,
+    (known, marked): (Option<&Redactor>, bool),
     nonce: String,
     max_bytes: usize,
 ) -> Inspected {
     let hide = |s: &mut String| {
+        if marked && s.contains(SECRET_MARK) {
+            SECRET_MARK.clone_into(s);
+        }
         if let Some(known) = known {
             known.str(s);
         }
@@ -357,6 +361,20 @@ mod tests {
         }
     }
 
+    /// `Key-Hunter22` is a workflow's secret, and the app hid its end.
+    #[test]
+    fn a_text_in_which_an_app_hid_something_shows_no_rest_of_a_secret() {
+        let html = |marked| {
+            let tree = element("b", &[("id", "Key-[secret]")], "Use Key-[secret]");
+            let known = Redactor::from_values(["Key-Hunter22"].into_iter());
+            let known = (known.as_deref(), marked);
+            reply(found(tree, &[]), None, None, known, "n".into(), 1000).html
+        };
+        assert_eq!(html(true), r#"<b id="[secret]">[secret]</b>"#);
+        // The service's own Chromium: only the page's words can be next to it.
+        assert_eq!(html(false), r#"<b id="Key-[secret]">Use Key-[secret]</b>"#);
+    }
+
     /// A name the page made of a known value, in each place a name shows.
     #[test]
     fn known_values_in_names_are_hidden_however_css_escapes_them() {
@@ -367,7 +385,14 @@ mod tests {
         let mut found = found(tree, &[(InspectedKind::Id, escaped, 1, false)]);
         found.path = vec![format!("b{escaped}")];
         let known = Redactor::from_values([secret].into_iter());
-        let shown = reply(found, None, None, known.as_deref(), "n".into(), 1000);
+        let shown = reply(
+            found,
+            None,
+            None,
+            (known.as_deref(), false),
+            "n".into(),
+            1000,
+        );
         assert_eq!(shown.candidates, []);
         assert_eq!(shown.path, ["b#[secret]"]);
         assert_eq!(shown.html, r#"<b id="[secret]" [secret]="1"></b>"#);
@@ -376,7 +401,14 @@ mod tests {
     fn html(tree: InspectedNode, known: &[&str], max: usize) -> Inspected {
         let known = Redactor::from_values(known.iter().copied());
         let found = found(tree, &[]);
-        reply(found, None, None, known.as_deref(), "n".into(), max)
+        reply(
+            found,
+            None,
+            None,
+            (known.as_deref(), false),
+            "n".into(),
+            max,
+        )
     }
 
     #[test]
@@ -414,7 +446,15 @@ mod tests {
             let mut found = found(element("p", &[], ""), &[]);
             found.url = url.into();
             let known = Redactor::from_values(["Hunter22"].into_iter());
-            reply(found, None, None, known.as_deref(), String::new(), 1000).origin
+            reply(
+                found,
+                None,
+                None,
+                (known.as_deref(), false),
+                String::new(),
+                1000,
+            )
+            .origin
         };
         assert_eq!(origin("https://pay.test/a"), "https://pay.test");
         assert_eq!(origin("https://hunter22.test/a"), "https://[secret].test");
@@ -457,7 +497,14 @@ mod tests {
             unique: false,
             generated: false,
         };
-        let shown = reply(found, Some(role), None, known.as_deref(), "n".into(), 100);
+        let shown = reply(
+            found,
+            Some(role),
+            None,
+            (known.as_deref(), false),
+            "n".into(),
+            100,
+        );
         let order: Vec<_> = shown
             .candidates
             .iter()

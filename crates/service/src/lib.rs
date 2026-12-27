@@ -5286,12 +5286,16 @@ impl Service {
                 })?;
                 let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                 let secrets = &entry.events.tab_secrets;
-                let known = secrets.known(&client_tab(tab.0, epoch), &passwords);
+                let by_app = ws.hidden_by_app(&tab, &[]).await.map_err(fail)?.is_some();
+                let client = client_tab(tab.0, epoch);
+                // Next to what an app hid can be the rest of a workflow's secret.
+                let marked = by_app && secrets.typed(&client).is_some();
+                let known = secrets.known(&client, &passwords);
                 Ok(Reply::Inspected(Box::new(inspect::reply(
                     found,
                     role,
                     selector,
-                    known.as_deref(),
+                    (known.as_deref(), marked),
                     self.nonce.clone(),
                     max as usize,
                 ))))
@@ -5794,9 +5798,12 @@ impl Service {
                 let (real, url) = shown.address(&info.url).await;
                 let hidden = url != real;
                 let page = secrets::page_id(&self.page_key, &real);
-                let dom = match shown.known().await {
-                    Some(known) => entry.anchors.hide(&known, &page, dom),
-                    None => dom,
+                let dom = if hides {
+                    let mut texts = anchors::texts(&dom);
+                    shown.texts(&mut texts).await;
+                    entry.anchors.hide(&page, dom, texts)
+                } else {
+                    dom
                 };
                 let dom = self.untrusted(&url, dom);
                 let mut anchor = ElementAnchor::from_pick(url, dom);
@@ -10492,14 +10499,14 @@ impl<'a> Shown<'a> {
     }
 
     /// Hides it in what the page says.
-    async fn text(&self, text: &mut String) {
+    async fn texts(&self, texts: &mut [String]) {
         if !self.hides {
             return;
         }
         let known = self.known().await;
-        let hidden = held::text(self.ws, &self.tab, known.as_deref(), text);
+        let hidden = held::texts(self.ws, &self.tab, known.as_deref(), texts);
         if hidden.await.is_err() {
-            SECRET_MARK.clone_into(text);
+            texts.iter_mut().for_each(|t| SECRET_MARK.clone_into(t));
         }
     }
 
@@ -10876,7 +10883,7 @@ async fn pinned_texts(shown: &Shown<'_>, pinned: &notes::Pinned) -> [(String, St
     // The engine hid them in the line of a snapshot, not in the picker's
     // anchor.
     if pinned.dom.is_some() {
-        shown.text(&mut label).await;
+        shown.texts(std::slice::from_mut(&mut label)).await;
     }
     [
         shown.address(&pinned.url).await,

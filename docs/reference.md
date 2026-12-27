@@ -3668,8 +3668,10 @@ notice that a tab was loaded again, also as an event, hide the same values in UR
 titles, and so do dialogs, the addresses in notes, the errors of calls on the tab
 and of workflow steps, `inspect`, and the summary of a performance trace on Chromium.
 Element anchors hide them too. While the app is gone, or takes more than 2 seconds
-to answer, a tab in which it hid something shows only the site of its address and
-no title. An app from before it could be asked shows them all. An error of a tab that closed meanwhile keeps its code, and its message says
+to answer, an address shows only its site and a title nothing, unless the app hid
+something in the same text before. An app that starts again does not know what the
+fields held: only such a text is still hidden then. An app from before it could be
+asked shows them all. An error of a tab that closed meanwhile keeps its code, and its message says
 only that the tab closed. The person's app reads its notes with the real
 address, and so does an app that shows and drives tabs for them. A tab that a
 page opened hides what the tab it came from held too. The other events, the

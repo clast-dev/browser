@@ -17,7 +17,7 @@ use clast_browser_engine::{
     TabEvent, TabEventKind, TabId, TabInfo, UploadFile, checking_start,
 };
 use clast_browser_engine_chromium::Mouse;
-use clast_browser_engine_webkit::{hide_address, hide_inspected, hide_shown};
+use clast_browser_engine_webkit::{hide_address, hide_described, hide_inspected, hide_shown};
 use clast_browser_sdk::host::{
     Host, HostCall, HostCalls, HostElementShot, HostEvent, HostFile, HostHeld, HostOp, HostResult,
     HostSender, MouseEvent,
@@ -1007,6 +1007,8 @@ impl Shared {
             },
             HostOp::Describe { r#ref } => {
                 let described = ctx.describe(page, r#ref).await?;
+                let passwords = ctx.typed_passwords(page).await?;
+                let described = hide_described(described, true, &passwords);
                 HostResult::Described {
                     label: described.label,
                     text: described.text,

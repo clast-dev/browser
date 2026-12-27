@@ -83,20 +83,20 @@ pub(crate) async fn error<C: Context>(
     e
 }
 
-/// The same for what a page says. `known` has what the service knows of the
-/// password fields too.
-pub(crate) async fn text<C: Context>(
+/// The same for each of `texts`, which a page says. `known` has what the
+/// service knows of the password fields too.
+pub(crate) async fn texts<C: Context>(
     ws: &C,
     tab: &TabId,
     known: Option<&Redactor>,
-    text: &mut String,
+    texts: &mut [String],
 ) -> Result<()> {
-    let read = [ShownText::Page(text.clone())];
+    let read: Vec<_> = texts.iter().cloned().map(ShownText::Page).collect();
     let by_app = ws.hidden_by_app(tab, &read).await?;
     if let Some(known) = known {
-        known.str(text);
+        texts.iter_mut().for_each(|text| known.str(text));
     }
-    join(&read, by_app, [text]);
+    join(&read, by_app, texts);
     Ok(())
 }
 

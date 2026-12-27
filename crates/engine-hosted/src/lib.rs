@@ -133,6 +133,10 @@ const UPLOAD_CHUNK: usize = 1 << 20;
 /// page, so only one that hangs takes longer, and a list of tabs waits for it.
 const HIDE_WITHIN: Duration = Duration::from_secs(2);
 
+/// How many hidden texts a tab remembers, and the longest one.
+const MAX_HIDDEN: usize = 8;
+const MAX_HIDDEN_BYTES: usize = 8 << 10;
+
 /// How long a host gets to answer a call, and how long a host that missed
 /// a deadline may stay silent before it counts as gone.
 #[derive(Debug, Clone, Copy)]
@@ -479,8 +483,9 @@ struct Tab {
     key_press: Option<u64>,
     /// The tab whose page opened this one, as the host named it (#534).
     opener: Option<TabId>,
-    /// A host hid something in a text about the tab ([`wire::HostOp::HideHeld`]).
-    held: bool,
+    /// The last addresses and titles in which an app hid something, with what
+    /// it left. The next app does not know what to hide in them.
+    hidden: VecDeque<(String, String)>,
 }
 
 impl Tab {
@@ -513,7 +518,7 @@ impl Tab {
             pointer_press: None,
             key_press: None,
             opener: None,
-            held: false,
+            hidden: VecDeque::new(),
         }
     }
 
@@ -529,6 +534,28 @@ impl Tab {
     }
 
     /// Takes in the host's revision; revisions only go forward.
+    /// `texts` as an app last left them, or as `other` has them.
+    fn as_hidden(&self, texts: &[ShownText], other: fn(&ShownText) -> String) -> Vec<String> {
+        let shown = |text| self.was_hidden(text).unwrap_or_else(|| other(text));
+        texts.iter().map(shown).collect()
+    }
+
+    fn was_hidden(&self, text: &ShownText) -> Option<String> {
+        let earlier = self.hidden.iter().find(|(read, _)| read == text.text());
+        earlier.map(|(_, left)| left.clone())
+    }
+
+    fn remember_hidden(&mut self, text: &ShownText, left: &str) {
+        let kept = matches!(text, ShownText::Address(_) | ShownText::Title(_));
+        if !kept || text.text().len() > MAX_HIDDEN_BYTES {
+            return;
+        }
+        self.hidden.retain(|(read, _)| read != text.text());
+        self.hidden.truncate(MAX_HIDDEN - 1);
+        self.hidden
+            .push_front((text.text().to_owned(), left.to_owned()));
+    }
+
     fn adopt(&mut self, host_revision: u64) {
         if host_revision > 0 {
             self.host_revision = self.host_revision.max(host_revision);
@@ -1582,6 +1609,10 @@ async fn silent_host(shared: Arc<Shared>, generation: u64) {
     if silent {
         shared.drop_host(&mut st, generation);
     }
+}
+
+fn as_read(text: &ShownText) -> String {
+    text.text().to_owned()
 }
 
 /// `text` where the app cannot say what of it to hide.
@@ -2894,22 +2925,19 @@ impl Context for HostedContext {
     }
 
     async fn hidden_by_app(&self, tab: &TabId, texts: &[ShownText]) -> Result<Option<Vec<String>>> {
-        let (gone, held) = {
+        {
             let mut st = self.shared.lock();
             if !st.hides_held {
                 return Ok(None);
             }
             let gone = st.host.is_none();
             let tab = st.tab(tab)?;
-            (gone || tab.unopened, tab.held)
-        };
-        let without = |held: bool| match held {
-            true => texts.iter().map(unread).collect(),
-            false => texts.iter().map(|text| text.text().to_owned()).collect(),
-        };
-        // The host that knew is gone, and the tab is listed all the same.
-        if gone {
-            return Ok(Some(without(held)));
+            // No app has had the page, or the one that had it is gone. The tab
+            // is listed all the same.
+            if tab.unopened || gone {
+                let other = if tab.unopened { as_read } else { unread };
+                return Ok(Some(tab.as_hidden(texts, other)));
+            }
         }
         let wire = |text: &ShownText| match text.clone() {
             ShownText::Address(text) => wire::HostText::Address(text),
@@ -2926,12 +2954,18 @@ impl Context for HostedContext {
         match answer {
             Ok(Ok(answer)) => match answer.result {
                 wire::HostResult::Hidden { texts: hidden } if hidden.len() == texts.len() => {
-                    tab.held |= texts.iter().zip(&hidden).any(|(t, h)| t.text() != h);
-                    Ok(Some(hidden))
+                    let shown = texts.iter().zip(hidden).map(|(text, hidden)| {
+                        if hidden == text.text() {
+                            return tab.was_hidden(text).unwrap_or(hidden);
+                        }
+                        tab.remember_hidden(text, &hidden);
+                        hidden
+                    });
+                    Ok(Some(shown.collect()))
                 }
                 other => Err(unexpected(&other)),
             },
-            _ => Ok(Some(without(true))),
+            _ => Ok(Some(tab.as_hidden(texts, unread))),
         }
     }
 
@@ -3387,15 +3421,34 @@ mod tests {
             texts: hidden.clone(),
         };
         host.reply(call.id, 0, wire::HostOutcome::Result(answer));
-        assert_eq!(asking.await.unwrap().unwrap(), Some(hidden));
+        assert_eq!(asking.await.unwrap().unwrap(), Some(hidden.clone()));
 
-        // One that hangs holds a list of tabs up only for a moment.
+        // One that hangs holds a list of tabs up only for a moment. What it hid
+        // before stays as it was.
         let asking = asked(&ctx);
         let _call = host.next_call().await.unwrap();
-        let unread = Some(vec!["https://a.test/[secret]".into(), "[secret]".into()]);
-        assert_eq!(asking.await.unwrap().unwrap(), unread);
+        assert_eq!(asking.await.unwrap().unwrap(), Some(hidden.clone()));
         drop(host);
-        assert_eq!(ctx.hidden_by_app(&tab, &texts).await.unwrap(), unread);
+        let new = [
+            ShownText::Address("https://a.test/#Other".into()),
+            ShownText::Address("https://a.test/".into()),
+            ShownText::Title("Other".into()),
+        ];
+        let unread = ["https://a.test/[secret]", "https://a.test/", "[secret]"];
+        let unread = Some(unread.map(String::from).to_vec());
+        assert_eq!(ctx.hidden_by_app(&tab, &new).await.unwrap(), unread);
+
+        // The next app loads the same address and knows no password.
+        let mut host = ctx.attach("webkit", &names).unwrap();
+        let open = host.next_call().await.unwrap();
+        host.reply(open.id, 1, done());
+        let asking = asked(&ctx);
+        let call = host.next_call().await.unwrap();
+        let answer = wire::HostResult::Hidden {
+            texts: texts.iter().map(|text| text.text().to_owned()).collect(),
+        };
+        host.reply(call.id, 0, wire::HostOutcome::Result(answer));
+        assert_eq!(asking.await.unwrap().unwrap(), Some(hidden));
         let gone = ctx.hidden_by_app(&TabId("t9".into()), &texts).await;
         assert!(matches!(gone, Err(EngineError::UnknownTab(_))), "{gone:?}");
     }

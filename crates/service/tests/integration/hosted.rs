@@ -2053,6 +2053,9 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
         "snapshot",
         "input",
         "dialogs",
+        "pick",
+        "anchor",
+        "anchor_lookup",
         "hide_held",
     ];
     let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "webkit", &caps)
@@ -2083,6 +2086,17 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
                     },
                 }],
                 HostOp::AnswerDialog { .. } => vec![HostEvent::DialogClosed],
+                HostOp::PickStart { .. } => vec![HostEvent::Picked {
+                    r#ref: "e1".into(),
+                    bounds: clast_browser_sdk::Bounds {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 9.0,
+                        height: 9.0,
+                    },
+                    revision: 1,
+                    anchor: Some(FAKE_ANCHOR.replace("Project settings", "Key Hunter22")),
+                }],
                 _ => vec![],
             };
             for event in events {
@@ -2157,16 +2171,24 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
     assert!(!refused.contains("unter22"), "{refused}");
     agent.answer_dialog(&tab, true, None).await.unwrap();
 
+    let mut events = env.client(&grant.token).await.subscribe().await.unwrap();
+    agent.pick_start(&tab).await.unwrap();
+    let picked = next_event(&mut events, |e| matches!(e, Event::Picked { .. })).await;
+    let Event::Picked { r#ref, .. } = picked else {
+        unreachable!()
+    };
+    let anchor = agent.anchors().picked(&tab, &r#ref).await.unwrap();
+    let anchor = serde_json::to_string(&anchor).unwrap();
+    assert!(anchor.contains("Key [secret]"), "{anchor}");
+    assert!(!anchor.contains("Hunter"), "{anchor}");
+
     // The tab outlives the app, which is the only one that knows.
     host.abort();
     let _ = host.await;
-    let left = async {
-        while agent.list_tabs().await.unwrap()[0].url != "https://fixture.test/[secret]" {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let left = tokio::time::timeout(Duration::from_secs(5), left).await;
-    left.expect("the address shows only the site");
+    eventually!("the host is gone", agent.snapshot(&tab).await.is_err());
+    let left = agent.list_tabs().await.unwrap();
+    assert_eq!(left[0].url, SHOWN);
+    assert_eq!(left[0].title.text, "Hello [secret]");
 }
 
 /// #731: a host does not tell what its password fields held, so the journal
