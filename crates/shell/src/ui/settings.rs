@@ -1,10 +1,8 @@
 //! The settings: a list of sections, a search over their rows, and the
 //! controls for `settings.toml`. A window adds what only its system has.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use clast_browser_sdk::settings::{self as service, Key, Setting};
@@ -107,8 +105,8 @@ pub(crate) enum Restart {
 /// The row the person looked for.
 struct Mark {
     target: Target,
-    /// How far the page scrolled to show the row; `None` until it has.
-    shown_at: Rc<Cell<Option<gpui::Pixels>>>,
+    /// The page keeps the row in view, until the person scrolls.
+    follow: bool,
 }
 
 /// The view's parts: the sections ([`Self::nav`]), the search field
@@ -416,7 +414,7 @@ impl SettingsView {
         self.show_section(section, Some(target), cx);
         self.mark = Some(Mark {
             target,
-            shown_at: Rc::default(),
+            follow: target != Target::Section,
         });
         self.focus.focus(window, cx);
     }
@@ -436,9 +434,7 @@ impl SettingsView {
                 .bg(theme::SURFACE_3)
                 .rounded(theme::RADIUS_SM)
                 .child(row)
-                .when(target != Target::Section, |row| {
-                    row.child(self.keep_in_view(mark.shown_at.clone()))
-                })
+                .when(mark.follow, |row| row.child(self.keep_in_view()))
                 .into_any_element()
         } else {
             row.into_any_element()
@@ -446,21 +442,16 @@ impl SettingsView {
     }
 
     /// Fills the marked row and scrolls the page to it, again when what is
-    /// above it grows, until the person scrolls.
-    fn keep_in_view(&self, shown_at: Rc<Cell<Option<gpui::Pixels>>>) -> impl IntoElement + use<> {
+    /// above it grows.
+    fn keep_in_view(&self) -> impl IntoElement + use<> {
         let scroll = self.scroll.clone();
         gpui::canvas(
             move |row, window, cx| {
                 let at = scroll.offset();
-                if shown_at.get().is_some_and(|shown| shown != at.y) {
-                    return;
-                }
                 let above = row.top() - scroll.bounds().top() - at.y;
                 let to = (-above).clamp(-scroll.max_offset().y, px(0.));
-                shown_at.set(Some(at.y));
                 // Less than a point is rounding, and would never settle.
                 if (to - at.y).abs() >= px(1.) {
-                    shown_at.set(Some(to));
                     scroll.set_offset(gpui::point(at.x, to));
                     window.defer(cx, |window, _| window.refresh());
                 }
@@ -687,6 +678,12 @@ impl SettingsView {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .capture_any_mouse_down(cx.listener(|view, _, _, cx| view.clear_mark(cx)))
+            .on_scroll(cx.listener(|view, _, _, cx| {
+                if let Some(mark) = view.mark.as_mut().filter(|mark| mark.follow) {
+                    mark.follow = false;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .max_w(page_width())
@@ -1144,7 +1141,7 @@ pub(crate) fn setting_row(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::{cell::RefCell, rc::Rc};
 
     use clast_browser_sdk::settings::Source;
     use gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, point};
@@ -1582,17 +1579,26 @@ mod tests {
         assert!(after < before - px(200.), "{before:?} {after:?}");
         assert!(top.abs() < px(1.), "{top:?}");
 
-        // A person who scrolled stays where they are.
-        cx.simulate_event(gpui::ScrollEvent {
-            position: point(px(400.), px(100.)),
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(50.))),
-            ..Default::default()
-        });
-        cx.run_until_parked();
-        let there = view.read_with(cx, |view, _| view.scroll.offset().y);
-        assert_eq!(there, after + px(50.));
+        // Nor does a window that had room for the whole page lose the row.
+        let resize = |height, cx: &mut VisualTestContext| {
+            cx.simulate_resize(gpui::size(px(530.), px(height)));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.scroll.offset().y)
+        };
+        assert_eq!(resize(20_000., cx), px(0.));
+        assert_eq!(resize(200., cx), after);
+
+        // A person who scrolled stays where they are, also at the same place.
+        for by in [50., -50.] {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: point(px(400.), px(100.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(by))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        }
         let (_, still) = read(vec![report(&"long ".repeat(400)); 3], cx);
-        assert_eq!(still, there);
+        assert_eq!(still, after);
     }
 
     #[gpui::test]
