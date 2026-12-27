@@ -881,7 +881,6 @@ impl WatchWindow {
     fn end(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
         self.send.send(Command::Stop).ok();
         self.recording.update(cx, RecordingView::stop);
-        self.stop_notes(window, cx);
         self.composer.cancel();
         self.press = None;
         self.prompt = None;
@@ -891,6 +890,7 @@ impl WatchWindow {
         self.after_hand_back = None;
         self.ended = Some(message);
         self.ended_closed = false;
+        self.stop_notes(window, cx);
     }
 
     fn clear_strip_notice(&mut self) {
