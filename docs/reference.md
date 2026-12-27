@@ -1792,8 +1792,8 @@ the tab.
 
 ### Downloads and file pickers
 
-Chromium, and the WebKit workspaces of agents that the Mac app hosts, report
-the `downloads` and `file_picker` capabilities. Their downloads and file
+Chromium, Firefox, and the WebKit workspaces of agents that the Mac app hosts,
+report the `downloads` and `file_picker` capabilities. Their downloads and file
 inputs ask a workspace's attached apps. With no app attached, both are refused
 and the tab stays usable. WebKit then shows an attachment that it can, such as
 a text file, as a page. Folder inputs
@@ -1880,6 +1880,10 @@ WebKit differs in three points. A download loads nothing until its answer, so
 a server that waits too long can end it. It leaves nothing to look for when
 its page went first. And the app that hosts the tabs saves the file, so an
 approved download fails when that app quits.
+
+Firefox leaves nothing to look for either: it reports a download that begins
+after its page went, and the service ends it then. [Its own page](firefox.md#downloads-and-file-pickers)
+names what a file input's page can notice there.
 
 A host that declares `downloads` or `file_picker` first gets `apps_attached
 { attached }`, and again after each change. Only then does it report

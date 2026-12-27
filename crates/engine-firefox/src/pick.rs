@@ -490,6 +490,11 @@ mod tests {
             next_ref: Arc::new(AtomicU64::new(1)),
             changes: Arc::new(Notify::new()),
             mouse: Arc::default(),
+            downloads: Arc::new(
+                crate::files::Downloads::new(tempfile::tempdir().unwrap().path()).unwrap(),
+            ),
+            feeds: Arc::default(),
+            files: Mutex::default(),
             user_context: "u".into(),
             opened: Mutex::new((vec![(tab.clone(), "top".into())], 1)).into(),
         };

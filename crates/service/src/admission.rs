@@ -506,7 +506,8 @@ mod tests {
         let gone = Arc::new(AtomicBool::new(false));
         let flag = gone.clone();
         let exited = move || flag.store(true, Ordering::SeqCst);
-        let (host, output) = launcher.spawn("token", exited).await.unwrap();
+        let runs = Arc::new(tokio::sync::RwLock::new(())).read_owned().await;
+        let (host, output) = launcher.spawn("token", exited, runs).await.unwrap();
         // Its trap is set: ended before that, it would be gone at once.
         let mut ready = String::new();
         let mut output = BufReader::new(output);

@@ -53,7 +53,9 @@ We may download and run the official build. Checked on 2026-11-28:
 - **Unmodified.** The build runs as Mozilla ships it. Only a fresh profile's
   `user.js` changes preferences (no first-run pages, update checks or
   telemetry, and a slow page keeps loading when the machine's network
-  changes), which is ordinary configuration.
+  changes), which is ordinary configuration. The add-on that ends a download
+  ([below](#downloads-and-file-pickers)) is our own, and Firefox runs it as it
+  runs any temporary add-on.
 - **Trademarks.** The
   [Mozilla trademark policy](https://www.mozilla.org/foundation/trademarks/policy/)
   allows naming the unmodified product. It does not allow Mozilla's marks in
@@ -71,8 +73,9 @@ We may download and run the official build. Checked on 2026-11-28:
 
 Open, list and close tabs; navigate; snapshot (also of one element);
 click, type, fill, press and choose a `<select>` option by ref; viewport,
-full-page and element screenshots; console and network logs; page dialogs; a
-person's [watch and takeover](#a-person-at-the-tab) and
+full-page and element screenshots; console and network logs; page dialogs;
+[downloads and file pickers](#downloads-and-file-pickers); a person's
+[watch and takeover](#a-person-at-the-tab) and
 [element pick](reference.md#element-picker), whose element a note or an anchor
 finds again after a load. Every other operation answers `unsupported`.
 
@@ -185,7 +188,45 @@ What differs from Chromium:
   the `dblclick`, but after the handlers of `mouseup` and `click`. As in any
   browser, a page that prevents the `mousedown` gets no word selected, and one
   that prevents the `dblclick` does.
+- Everything Firefox writes is in its profile, one folder in the service's
+  temporary folder. That includes Firefox's own temporary files, such as an
+  add-on it downloads. The profile goes with the workspace and when the service
+  stops. After a `SIGKILL`, the next Firefox start removes it.
 - A page that cannot load shows Firefox's own error page.
+
+## Downloads and file pickers
+
+A page's download or file input asks the workspace's attached apps, as
+[the reference](reference.md#downloads-and-file-pickers) describes. How the
+engine does it:
+
+- Firefox writes every download into the private profile while the question is
+  open. A yes moves the whole file to its place. The profile goes with the
+  workspace.
+- BiDi can refuse downloads only before they begin. To end one after a no, the
+  engine installs a small add-on of its own, which cancels that download, and
+  removes it again. That takes about a tenth of a second. The add-on runs in no
+  page and asks for the `downloads` permission only.
+- Firefox closes the connection of a download that ended when the server sends
+  the next bytes.
+- Firefox dismisses each file picker at once and tells the page `cancel`. A
+  script in each document keeps that event from the page until the app has
+  answered, so a refusal is one `cancel` (`isTrusted` false). For this it wraps
+  `HTMLElement.prototype.click` and `HTMLInputElement.prototype.showPicker`.
+  Two kinds of input still hear the early `cancel`: one in a closed shadow
+  root, and one outside the document that gets its click through
+  `dispatchEvent`. A chosen file arrives there too, but Firefox may have thrown
+  the second kind away by then when the page keeps no reference to it.
+- A choice always replaces the files of the input, and the page hears `change`,
+  also when an app chooses the same file again. Firefox by itself would take
+  another file of the same name and size for the same one and keep the old.
+- The questions leave out what the tab's password fields hold and held. When a
+  document of the tab does not say that within half a second, the app sees only
+  the origin of the download's address, and `download` as its name. When it is
+  the document that asks, its origin is `null` in the question.
+- While an unfinished download has the same name, Firefox numbers the next one,
+  and the app sees `report(1).txt`.
+- A PDF sent as an attachment is saved, not opened.
 
 ## Bumping
 
@@ -196,4 +237,6 @@ Mozilla ships a release every four weeks. Bump the pin with each one:
    `FIREFOX_VERSION`, `FIREFOX_RELEASED` and the hashes in `download.rs` and in this table
    together.
 3. Run `cargo test --locked -p clast-browser-engine-firefox`. Its tests
-   download the new build.
+   download the new build. Then run
+   `cargo test --locked -p clast-browser-service --test firefox`, which also
+   tests how downloads end and what a page hears of a file picker.
