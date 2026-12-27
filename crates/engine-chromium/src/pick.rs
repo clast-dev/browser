@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::cdp::{Cdp, Event};
-use crate::{Tab, str_field};
+use crate::{Tab, Undo, str_field};
 
 /// The isolated world the overlay runs in; the binding exists only there.
 pub const WORLD: &str = "clast-pick";
@@ -65,6 +65,11 @@ fn take_src(id: u64) -> String {
     format!("(() => {{ const p = {k}; delete {k}; return p && p.take(); }})()")
 }
 
+/// Hides the highlight of the pick `id`, or shows it again.
+fn show_src(id: u64, visible: bool) -> String {
+    format!("{}?.show({visible})", key(id))
+}
+
 fn forget_src(id: u64) -> String {
     format!("delete {}", key(id))
 }
@@ -100,6 +105,9 @@ impl crate::Shared {
                 "a pick is already running on this tab".into(),
             ));
         }
+        // A capture under way has no highlight to hide yet.
+        let free = async { Ok(tab.capture.lock().await) };
+        let _capture = self.unless_dialog(&tab, free).await?;
         let pick = NEXT.fetch_add(1, Ordering::Relaxed);
         let revision = tab.revision.get();
         let frame = self.main_frame(&tab).await?;
@@ -273,6 +281,23 @@ impl crate::Shared {
             pressed.store(0, Ordering::Relaxed);
         }
         Ok(true)
+    }
+
+    /// Hides a running pick's highlight until the answer is dropped.
+    pub(crate) async fn hide_highlight(&self, tab: &Tab) -> Result<Option<Undo>> {
+        let Some((pick, context)) = lock(tab).as_ref().map(|p| (p.id, p.context)) else {
+            return Ok(None);
+        };
+        let method = "Runtime.evaluate";
+        let params =
+            |visible| json!({ "expression": show_src(pick, visible), "contextId": context });
+        let shown = Undo::new(&self.cdp, tab, method, params(true));
+        match self.call(tab, method, params(false)).await {
+            // The context disappearing means the highlight went with it.
+            Err(EngineError::Engine(message)) if message.contains("Cannot find context") => {}
+            result => drop(result?),
+        }
+        Ok(Some(shown))
     }
 
     /// A tab about to be unloaded ends its pick first, so the subscriber
@@ -623,7 +648,7 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use crate::{ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome};
-    use clast_browser_engine::{Context, Engine};
+    use clast_browser_engine::{Area, Context, Engine};
     use std::time::Duration;
 
     const PAGE: &str =
@@ -755,6 +780,41 @@ mod tests {
 
         let console = context.console(&tab).await.unwrap();
         assert!(console.entries.is_empty(), "{:?}", console.entries);
+    }
+
+    #[tokio::test]
+    async fn a_capture_leaves_out_the_highlight_that_the_person_still_sees() {
+        let (_chromium, context, tab) = setup().await;
+        let found = context.locate(&tab, "button").await.unwrap().unwrap();
+        let areas = [Area::Element(found.r#ref), Area::Viewport, Area::FullPage];
+        let moved = json!({ "type": "mouseMoved", "x": 20, "y": 18 });
+        input(&context, &tab, "Input.dispatchMouseEvent", moved).await;
+        let shoot = async |area| context.screenshot(&tab, area).await.unwrap().png;
+        let mut clean = Vec::new();
+        for area in &areas {
+            clean.push(shoot(area).await);
+        }
+
+        context.pick_start(&tab).await.unwrap();
+        let moved = json!({ "type": "mouseMoved", "x": 21, "y": 18 });
+        input(&context, &tab, "Input.dispatchMouseEvent", moved).await;
+        let viewport = clean[1].clone();
+        for (area, clean) in areas.iter().zip(&clean) {
+            assert!(shoot(area).await == *clean, "{area:?}");
+            let watched = context.watch_frame(&tab).await.unwrap().png;
+            assert!(watched != viewport, "{area:?}: the highlight is back");
+        }
+        context.pick_cancel(&tab).await.unwrap();
+        assert!(shoot(&Area::Viewport).await == viewport);
+
+        // A pick waits for the capture under way, which would show it.
+        let state = context.tab(&tab).await.unwrap();
+        let capture = state.capture.lock().await;
+        let mut start = std::pin::pin!(context.pick_start(&tab));
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut start).await;
+        assert!(early.is_err() && lock(&state).is_none());
+        drop(capture);
+        start.await.unwrap();
     }
 
     /// A form answers `form.parentNode` with its control of that name (#844).

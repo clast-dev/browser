@@ -214,6 +214,28 @@ impl SettingsView {
         saved
     }
 
+    /// The tint's part of [`Self::save_typed`].
+    pub(super) fn save_typed_tint(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ui) = self.cursor.as_ref().filter(|_| self.is_typed(TINT)) else {
+            return true;
+        };
+        // No field is drawn while the file cannot be read.
+        let (tint, drawn) = (ui.tint.clone(), ui.cursor.is_ok());
+        let text = tint.read(cx).value();
+        if self.edit_cursor(TINT, window, cx, |dir| model::set_tint(dir, &text)) {
+            return true;
+        }
+        let error = self.error(TINT).cloned().unwrap_or_default();
+        if !self.told.insert((TINT, error)) {
+            return true;
+        }
+        self.go_to(Section::AgentCursor, Target::Tint, window, cx);
+        if drawn {
+            tint.update(cx, |input, cx| input.focus(window, cx));
+        }
+        false
+    }
+
     /// Moves the slider for `group.name` by `delta`, as an arrow key on the
     /// focused slider does. Returns whether the view has that slider. For
     /// the native shell checks.
@@ -833,6 +855,34 @@ mod tests {
         assert_eq!(shown_size(&view, cx), largest);
         assert!(view.read_with(cx, |view, _| view.error(TINT).is_some()));
         assert_eq!(tint.read_with(cx, |input, _| input.value()), "blue-ish");
+    }
+
+    #[gpui::test]
+    fn a_typed_tint_is_saved_when_the_window_goes_on(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(OFFER, dir.path(), cx);
+        let tint = view.read_with(cx, |view, _| view.cursor.as_ref().unwrap().tint.clone());
+        let mut leave = |text: &'static str| {
+            tint.update_in(cx, |input, window, cx| {
+                input.set_value("", window, cx);
+                input.insert(text.to_owned(), window, cx);
+            });
+            cx.run_until_parked();
+            [(); 2].map(|()| {
+                let left = view.update_in(cx, |view, window, cx| view.save_typed(window, cx));
+                let focused = cx.update(|window, cx| tint.focus_handle(cx).is_focused(window));
+                let saved = model::cursor_settings(dir.path()).unwrap().colour.tint;
+                (left, focused, saved.to_string())
+            })
+        };
+        let red = "#ff0000".to_owned();
+        assert_eq!(leave("#ff0000")[0], (true, false, red.clone()));
+        // It holds the window back once, at the field.
+        let refused = leave("blue-ish");
+        assert_eq!(refused, [(false, true, red.clone()), (true, true, red)]);
+        assert!(view.read_with(cx, |view, _| {
+            view.error(TINT).is_some() && view.section() == Section::AgentCursor
+        }));
     }
 
     /// A search that leads to a setting under Advanced opens it.

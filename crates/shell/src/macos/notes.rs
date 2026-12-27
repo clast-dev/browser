@@ -12,7 +12,7 @@ use super::popup::Corner;
 use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, focus_chrome, sidebar, theme};
-use crate::ui::notes::{HandoverTarget, HandoverWay, NotesEvent, NotesFacts, NotesView};
+use crate::ui::notes::{HandoverTarget, HandoverWay, NotesEvent, NotesFacts, NotesView, Unsent};
 use crate::ui::viewer::Captures;
 use crate::{Action, Frame, NotesAction, PickerState, TabCommand};
 
@@ -39,11 +39,21 @@ impl NotesPanel {
             .get_or_insert_with(|| cx.subscribe_in(&self.view, window, Shell::notes_event));
     }
 
-    pub(super) fn sync(&self, before: &Frame, frame: &Frame, cx: &mut Context<Shell>) -> bool {
+    /// Whether the tab on show has a new draft, and the unsaved words whose
+    /// note is gone.
+    pub(super) fn sync(
+        &self,
+        before: &Frame,
+        frame: &Frame,
+        cx: &mut Context<Shell>,
+    ) -> (bool, Option<Unsent>) {
+        let unsent = self.view.read(cx).unsent_edit(cx);
         self.view.update(cx, |view, cx| view.set_frame(frame, cx));
-        frame.active().is_some_and(|active| {
+        let kept = self.view.read(cx).edit_focus(cx).is_some();
+        let drafted = frame.active().is_some_and(|active| {
             frame.notes().drafts_on(&active.tab) > before.notes().drafts_on(&active.tab)
-        })
+        });
+        (drafted, unsent.filter(|_| !kept))
     }
 }
 
@@ -184,14 +194,18 @@ impl Shell {
     }
 
     pub(super) fn picker_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = self.notes_tab();
+        // A pick waiting in the window's own tab is not one of the agent's tab
+        // over it.
+        let active = self.notes_tab().filter(|_| self.showing.is_none());
         let picker = active
             .as_ref()
             .and_then(|tab| self.notes_frame().notes().picker(tab));
         let picking = picker.is_some();
+        // A pick under way can always be cancelled.
+        let blocked = self.annotate_blocked().filter(|_| !picking);
         let (picker_label, tooltip) = if picking {
             ("Cancel pick", "Cancel pick (Escape)")
-        } else if let Some(why) = self.annotate_blocked() {
+        } else if let Some(why) = blocked {
             ("Annotate", why)
         } else {
             ("Annotate", "Annotate")
@@ -206,7 +220,7 @@ impl Shell {
                 !self.can_act()
                     || self.recording.recording_local(cx)
                     || active.is_none()
-                    || self.annotate_blocked().is_some()
+                    || blocked.is_some()
                     || self.watching.as_ref().is_some_and(|watch| {
                         self.recording.is_open(cx) || (watch.notes.arming() && !picking)
                     })
@@ -233,6 +247,12 @@ impl Shell {
     }
 
     fn start_pick(&mut self, action: NotesAction, window: &mut Window, cx: &mut Context<Self>) {
+        // The button or the panel may be a draw behind what shows now.
+        if let Some(why) = self.annotate_blocked() {
+            self.error = Some(why.into());
+            cx.notify();
+            return;
+        }
         if !self.act_on_notes(action, cx) {
             return;
         }
@@ -309,10 +329,10 @@ impl Shell {
 mod tests {
     use std::time::Duration;
 
-    use super::super::{Shell, Update, sidebar, start_test_service};
-    use crate::{Frame, NotesFrame};
+    use super::super::{Command, Shell, Update, sidebar, start_test_service};
+    use crate::{Action, Frame, NotesAction, NotesFrame};
     use clast_browser_sdk::{Client, Event, Tab};
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext, Window};
     use tokio::sync::mpsc;
 
     #[gpui::test]
@@ -356,6 +376,46 @@ mod tests {
             window.debug_bounds("note-before-n1").is_some(),
             "its capture"
         );
+    }
+
+    /// #996: the window's own tab can be selected and out of sight.
+    #[gpui::test]
+    fn a_pick_starts_only_in_a_tab_on_screen(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let own = Tab("t1".into());
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.frame.opened(own.clone());
+                shell.frame.tabs.tabs_mut()[0].url = "https://example.com/".into();
+                let mut picks = |shell: &mut Shell, window: &mut Window, cx: &mut _| {
+                    while commands.try_recv().is_ok() {}
+                    shell.start_pick(NotesAction::Annotate(own.clone()), window, cx);
+                    matches!(
+                        commands.try_recv(),
+                        Ok(Command::Browser(Action::Notes(NotesAction::Annotate(tab)))) if tab == own
+                    )
+                };
+                shell.show_home(window, cx);
+                assert!(!picks(shell, window, cx), "behind the start page");
+                assert_eq!(shell.error.as_deref(), shell.annotate_blocked());
+                shell.leave_home(window, cx);
+
+                shell.toggle_history(window, cx);
+                assert!(!picks(shell, window, cx), "behind History");
+                shell.toggle_history(window, cx);
+
+                assert!(picks(shell, window, cx), "on screen");
+
+                shell.frame.tabs.tabs_mut()[0].url = "about:blank".into();
+                assert!(!picks(shell, window, cx), "behind the new-tab page");
+            })
+            .unwrap();
     }
 
     #[gpui::test]

@@ -60,6 +60,8 @@
 		}
 		function follow() {
 			frame = undefined;
+			// The page can take the host out; the next set draws a new one.
+			if (!host.isConnected) return;
 			if (ancestorsChanged) watchTargets();
 			if (raisePending) {
 				raisePending = false;
@@ -67,6 +69,7 @@
 			}
 			for (const marks of layers.values()) {
 				marks.forEach(position);
+				placeBadges(marks);
 			}
 			if (document.getAnimations().some((animation) => animation.playState === 'running')) {
 				schedule();
@@ -214,8 +217,63 @@
 			box.style.top = `${top}px`;
 			box.style.width = `${right - left}px`;
 			box.style.height = `${bottom - top}px`;
+			mark.area = [left, top, bottom];
 		}
 		return visible;
+	}
+
+	// Above its element, or else below it, so that its text stays readable, and
+	// in the first free place there: the badges of a layer never meet while the
+	// viewport has room. Those of another layer may be hidden for a capture.
+	// WebKit's native badges follow this too: `badge_origin` in `markers.rs`.
+	function placeBadges(marks) {
+		const viewport = visualViewport;
+		const start = viewport?.offsetLeft ?? 0;
+		const ceiling = viewport?.offsetTop ?? 0;
+		const end = start + (viewport?.width ?? innerWidth);
+		const floor = ceiling + (viewport?.height ?? innerHeight);
+		const shown = marks.filter(({ box, label }) => label && !box.hidden);
+		// Marks that stay where they are cost nothing while the page animates.
+		const areas = shown.flatMap((mark) => [marks.indexOf(mark), ...mark.area]);
+		const layout = [start, ceiling, end, floor, ...areas].join();
+		if (marks.layout === layout) return;
+		for (const mark of shown) mark.size ??= mark.label.getBoundingClientRect();
+		// Without a box, as when the page hides the host, there is no row to try.
+		if (shown.some(({ size }) => !size.width || !size.height)) {
+			for (const mark of shown) mark.size = undefined;
+			return;
+		}
+		marks.layout = layout;
+		const placed = [];
+		for (const { box, label, area, size } of shown) {
+			const { width, height } = size;
+			const [areaLeft, areaTop, areaBottom] = area;
+			const first = Math.max(start, Math.min(areaLeft, end - width));
+			const rows = [];
+			for (let y = areaTop - height; y >= ceiling; y -= height) rows.push(y);
+			for (let y = areaBottom; y + height <= floor; y += height) rows.push(y);
+			// An element as tall as the viewport leaves only its own room.
+			for (let y = areaTop; y + height <= floor; y += height) rows.push(y);
+			let left = first;
+			let top = areaTop;
+			search: for (const y of rows) {
+				const row = placed.filter((other) => y < other.top + other.height && other.top < y + height);
+				for (const forward of [true, false]) {
+					let x = first;
+					const meets = (other) => x < other.left + other.width && other.left < x + width;
+					for (let other; (other = row.find(meets)); ) {
+						x = forward ? other.left + other.width + 2 : other.left - width - 2;
+					}
+					if (x >= start && x + width <= end) {
+						[left, top] = [x, y];
+						break search;
+					}
+				}
+			}
+			placed.push({ left, top, width, height });
+			label.style.left = `${left - areaLeft - box.clientLeft}px`;
+			label.style.top = `${top - areaTop - box.clientTop}px`;
+		}
 	}
 
 	for (const { box } of state.layers.get(layer) ?? []) box.remove();
@@ -234,19 +292,21 @@
 		const box = document.createElement('div');
 		box.style.cssText = 'position: absolute; box-sizing: border-box; pointer-events: none;';
 		if (outline) box.style.border = '2px solid #1a73e8';
+		let label;
 		if (badge) {
-			const label = document.createElement('span');
+			label = document.createElement('span');
 			label.style.cssText =
-				'position: absolute; top: 0; left: 0; padding: 2px 6px; border-radius: 3px;' +
+				'position: absolute; padding: 2px 6px; border-radius: 3px;' +
 				'background: #ffa500; color: #141414; font: 600 12px system-ui; white-space: pre;';
 			label.textContent = badge;
 			box.append(label);
 		}
 		state.root.append(box);
-		const mark = { node, box };
+		const mark = { node, box, label };
 		marks.push(mark);
 		placement[position(mark) ? 'drawn' : 'hidden'].push(ref);
 	});
+	placeBadges(marks);
 	if (marks.length) state.layers.set(layer, marks);
 	if (!state.layers.size) {
 		state.stop();

@@ -74,6 +74,41 @@ pub enum FileOutcome {
     Unknown,
 }
 
+/// A download of the workspace, as its agents may know it
+/// ([`crate::Op::ListDownloads`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Download {
+    /// Grows with each download of the workspace.
+    pub id: u64,
+    /// The tab whose page began it. It may have closed since.
+    pub tab: String,
+    pub state: DownloadState,
+    /// Where the whole file is, on the service's machine. Only of a finished
+    /// download whose app shared it ([`crate::Op::AnswerAppRequest`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    /// An app is to say whether it may be saved.
+    Asked,
+    /// An app said yes, and the file is not at its place yet.
+    Saving,
+    Finished,
+    /// No app was attached.
+    NoApp,
+    Refused,
+    Timeout,
+    /// Its page went before an app answered.
+    Cancelled,
+    /// It broke off or could not be saved.
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

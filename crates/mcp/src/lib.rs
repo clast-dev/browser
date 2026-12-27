@@ -44,7 +44,7 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{SETUP_ITEM_FORM, SetupItem, describe_test_setup};
 use clast_browser_sdk::{ScriptsQuery, describe_scripts, describe_site_brief};
-use clast_browser_sdk::{describe_accessibility, describe_inspected};
+use clast_browser_sdk::{describe_accessibility, describe_downloads, describe_inspected};
 use clast_browser_sdk::{
     describe_login_fill, describe_site_signin, describe_test_sign_in, login_fill_error,
     site_signin_error,
@@ -718,7 +718,7 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("limit", Kind::Count, false),
         ],
         "site_brief" => &[TAB],
-        "tabs" => &[],
+        "tabs" | "downloads" => &[],
         "certificate_hosts" => &[
             ("add", Kind::Str, false),
             ("remove", Kind::Str, false),
@@ -2285,6 +2285,11 @@ impl Session {
                 ran?;
                 vec![text_item(text)]
             }
+            "downloads" => {
+                let downloads = c.list_downloads().await;
+                main.capture(c);
+                vec![text_item(describe_downloads(&downloads?))]
+            }
             "receipt" => {
                 let receipt = c.automation().receipt(arg("action")).await;
                 main.capture(c);
@@ -2934,9 +2939,10 @@ const HELP_TOPICS: &[&str] = &[
 /// 17 KiB since `emulate_media` (#613), 17.5 KiB since `test_setup` (#618),
 /// 18 KiB since `run_page_script` (#615), 18.5 KiB since
 /// `accessibility` (#626), 19 KiB since `compare_screenshots` (#625),
-/// 19.5 KiB since `request_rules` (#617), 20 KiB since `test_sign_in` (#619).
+/// 19.5 KiB since `request_rules` (#617), 20 KiB since `test_sign_in` (#619),
+/// 20.5 KiB since `downloads` (#620).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 20 * 1024;
+const TOOLS_BUDGET: usize = 41 * 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -3042,6 +3048,7 @@ fn tools() -> Value {
         { "name": "select_option", "description": "Choose a <select> option by value, else by label. Returns the option it then shows.", "inputSchema": tab_ref(json!({ "option": string }), &["tab", "ref", "option"]) },
         { "name": "paste", "description": "Paste text into the focused element, focusing ref first if given. The person's clipboard is untouched.", "inputSchema": tab_ref(json!({ "text": string }), &["tab", "text"]) },
         { "name": "upload", "description": "Set a file input to local files, at most 50 MB each; this server reads them.", "inputSchema": tab_ref(json!({ "paths": { "type": "array", "items": string, "minItems": 1 } }), &["tab", "ref", "paths"]) },
+        { "name": "downloads", "description": "The latest downloads: tab, what became of each, and the path of a saved file if its app shares it. An attached app decides, never you.", "inputSchema": schema(json!({}), &[]) },
         { "name": "answer_dialog", "description": "Accept or dismiss the tab's open JavaScript dialog; text answers a prompt. While one is open, changes answer dialog_open.", "inputSchema": schema(json!({ "tab": tab, "accept": { "type": "boolean" }, "text": string }), &["tab", "accept"]) },
         { "name": "screenshot", "description": "PNG of viewport, full page or element. save returns a path. Element shots can carry a pointer observation.", "inputSchema": tab_ref(json!({ "full_page": { "type": "boolean" }, "save": { "type": "boolean" } }), &["tab"]) },
         { "name": "compare_screenshots", "description": "Compare local PNGs by pixel. See browser_help captures.", "inputSchema": schema(json!({ "before": string, "after": string }), &["before", "after"]) },
