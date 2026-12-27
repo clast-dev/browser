@@ -2966,7 +2966,8 @@ A tab that closes itself (`window.close`) sends no `tab_closed`; the next
 ## Element picker
 
 `pick_start` (SDK: `Client::pick_start`) lets a person point at an element in
-a tab. The page shows a hover highlight; a click picks the element under the
+a tab. The page shows a hover highlight, which an agent's screenshots and the
+captures of notes leave out on Chromium; a click picks the element under the
 pointer and Escape cancels. A disabled control is picked like any element, and
 a click in a frame picks the frame. The call returns
 at once, and the result is one event on the `subscribe` stream:
@@ -3044,6 +3045,10 @@ takes a `ref` from the supplied tab revision, an optional `badge`
 string capped at 32 characters, and an `outline` flag. The reply lists refs
 under `drawn`, `hidden` (connected, with no mark in the viewport), and
 `missing` (no live element). A stale tab revision answers `stale_revision`.
+A badge sits above its element, or below one at the top of the viewport, or
+inside one that fills it. The
+badges of a layer go side by side, 2 pixels apart, and overlap only when the
+viewport has no room left for that.
 
 Setting items replaces only that grant's layer on the tab. An empty set
 or `clear_overlay` removes it. Connections sharing a grant share its layer.
