@@ -20,6 +20,7 @@ test = false
 gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui-component = "=0.10.0"
 gpui-kit-assets = "=0.10.0"
+image = { version = "=0.25.10", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
@@ -54,7 +55,6 @@ url = "=2.5.9"
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-image = { version = "=0.25.10", default-features = false }
 libc.workspace = true
 clast-browser-view.workspace = true
 clast-browser-sdk = { workspace = true, features = ["signin"] }
