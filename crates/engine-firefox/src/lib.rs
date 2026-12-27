@@ -14,6 +14,8 @@
 //! Everything else answers [`EngineError::Unsupported`].
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::{File, TryLockError};
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -300,20 +302,20 @@ impl Firefox {
         let profile = new_profile(&std::env::temp_dir(), tag)?;
         // Firefox leaves files in its temporary folder, such as an add-on it
         // downloaded. This one goes with the profile.
-        let temp = profile.path().join("tmp");
+        let temp = profile.dir.path().join("tmp");
         std::fs::create_dir(&temp).map_err(|e| engine(format!("profile: {e}")))?;
-        let downloads = files::Downloads::new(profile.path())
+        let downloads = files::Downloads::new(profile.dir.path())
             .map_err(|e| engine(format!("download directory: {e}")))?;
         let prefs = format!("{PREFS}{}", downloads.preferences());
-        std::fs::write(profile.path().join("user.js"), prefs)
+        std::fs::write(profile.dir.path().join("user.js"), prefs)
             .map_err(|e| engine(format!("profile: {e}")))?;
-        std::fs::write(profile.path().join("xulstore.json"), window_store())
+        std::fs::write(profile.dir.path().join("xulstore.json"), window_store())
             .map_err(|e| engine(format!("profile: {e}")))?;
         let mut command = Command::new(exe);
         command
             .args(["--headless", "--no-remote", "--remote-debugging-port=0"])
             .arg("--profile")
-            .arg(profile.path())
+            .arg(profile.dir.path())
             .arg("about:blank")
             .env("MOZ_CRASHREPORTER_DISABLE", "1")
             .env("TMPDIR", &temp)
@@ -435,48 +437,99 @@ impl Firefox {
     }
 }
 
-/// Profile directories start with this, then the owning process's id.
+/// Profile directories start with this. What follows is [`LOCKED`], or in a
+/// version that took no lock the owning process's id and a `-`.
 const PROFILE_PREFIX: &str = "clast-firefox-";
 
-/// A fresh profile in `dir`, named after this process. The profile goes when
-/// its [`Firefox`] ends, but a process that exits first (an early return, a
-/// SIGKILL) cannot remove it, so this first removes the profiles in `dir`
-/// whose process is gone.
-fn new_profile(dir: &Path, tag: &str) -> Result<tempfile::TempDir> {
-    sweep_profiles(dir);
-    tempfile::Builder::new()
-        .prefix(&format!("{PROFILE_PREFIX}{}-", std::process::id()))
-        .suffix(tag)
-        .tempdir_in(dir)
-        .map_err(|e| engine(format!("profile: {e}")))
+/// Follows [`PROFILE_PREFIX`] in the name of a profile whose owner holds a
+/// lock on it. Not a process id, so a version that knows no lock leaves the
+/// profile alone.
+const LOCKED: &str = "profile-";
+
+/// A profile directory of this process, removed when dropped.
+struct Profile {
+    dir: tempfile::TempDir,
+    /// Held until `dir` is gone. The system drops it with the process, however
+    /// that ends, and shows it to processes in other PID namespaces.
+    _lock: File,
 }
 
-/// Removes the profiles in `dir` whose owning process no longer runs.
+/// A fresh profile in `dir`. The profile goes when its [`Firefox`] ends, but a
+/// process that exits first (an early return, a SIGKILL) cannot remove it, so
+/// this first removes the profiles in `dir` whose process is gone.
+fn new_profile(dir: &Path, tag: &str) -> Result<Profile> {
+    sweep_profiles(dir);
+    let prefix = format!("{PROFILE_PREFIX}{LOCKED}");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix).suffix(tag);
+    // Another user who can open the profile could lock it.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    loop {
+        let dir = builder
+            .tempdir_in(dir)
+            .map_err(|e| engine(format!("profile: {e}")))?;
+        match lock_profile(dir.path()) {
+            Ok(lock) => return Ok(Profile { dir, _lock: lock }),
+            Err(TryLockError::Error(e)) if e.kind() != ErrorKind::NotFound => {
+                return Err(engine(format!("lock the profile: {e}")));
+            }
+            // Another process's sweep came between the two steps.
+            Err(_) => {}
+        }
+    }
+}
+
+/// Locks the profile `path`, unless it is in use or gone.
+fn lock_profile(path: &Path) -> std::result::Result<File, TryLockError> {
+    let mut options = File::options();
+    options.read(true);
+    // In a folder that others write to, the name can be a link, or a pipe,
+    // which would block.
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    );
+    let lock = options.open(path).map_err(TryLockError::Error)?;
+    lock.try_lock()?;
+    // Who held the lock until now may have removed the profile.
+    std::fs::metadata(path).map_err(TryLockError::Error)?;
+    Ok(lock)
+}
+
+/// Removes the profiles in `dir` that no process uses.
 fn sweep_profiles(dir: &Path) {
     for (owner, profile) in profiles(dir) {
-        if !clast_browser_os::process::exists(owner) {
-            // Another user's profile, or one already removed, stays an error
-            // nobody needs to see.
+        let Ok(_lock) = lock_profile(&profile) else {
+            continue;
+        };
+        if !owner.is_some_and(clast_browser_os::process::exists) {
+            // Another user's profile stays an error nobody needs to see.
             let _ = std::fs::remove_dir_all(profile);
         }
     }
 }
 
-/// The profiles in `dir`, each with the process that owns it.
-fn profiles(dir: &Path) -> Vec<(u32, PathBuf)> {
+/// The profiles in `dir`, each with the process that owns it if its name
+/// tells.
+fn profiles(dir: &Path) -> Vec<(Option<u32>, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let owned = entries.flatten().filter_map(|entry| {
+    let profiles = entries.flatten().filter_map(|entry| {
         let name = entry.file_name();
-        let (pid, _) = name
-            .to_str()?
-            .strip_prefix(PROFILE_PREFIX)?
-            .split_once('-')?;
-        let owner = u32::try_from(pid.parse::<i32>().ok()?).ok()?;
-        (owner > 0).then(|| (owner, entry.path()))
+        let name = name.to_str()?.strip_prefix(PROFILE_PREFIX)?;
+        let owner = if name.starts_with(LOCKED) {
+            None
+        } else {
+            let (pid, _) = name.split_once('-')?;
+            let pid = pid.parse::<i32>().ok().filter(|pid| *pid > 0)?;
+            Some(pid.unsigned_abs())
+        };
+        Some((owner, entry.path()))
     });
-    owned.collect()
+    profiles.collect()
 }
 
 /// How long the Firefox of a process that is gone gets to stop writing to its
@@ -2100,27 +2153,67 @@ mod tests {
         }
     }
 
+    /// Workspaces run Firefox on Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_new_profile_removes_the_profiles_of_ended_processes() {
+    fn a_new_profile_removes_the_profiles_nobody_uses() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ended = std::process::Command::new("true").spawn().unwrap();
-        ended.wait().unwrap();
-        let leaked = dir
-            .path()
-            .join(format!("{PROFILE_PREFIX}{}-abc", ended.id()));
-        let other = dir.path().join("not-a-profile");
-        for path in [&leaked, &other] {
-            std::fs::create_dir(path).unwrap();
+        // No system gives a process so large a number.
+        let (ended, running) = (i32::MAX, std::process::id());
+        let made = |name: String| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
             std::fs::write(path.join("user.js"), PREFS).unwrap();
-        }
+            path
+        };
+        let left = made(format!("{PROFILE_PREFIX}{LOCKED}abc"));
+        let used = made(format!("{PROFILE_PREFIX}{LOCKED}def"));
+        // As a version that takes no lock names them.
+        let old_left = made(format!("{PROFILE_PREFIX}{ended}-abc"));
+        let old_used = made(format!("{PROFILE_PREFIX}{running}-abc"));
+        // In use although this process sees no such process, as in another
+        // PID namespace.
+        let unseen = made(format!("{PROFILE_PREFIX}{ended}-def"));
+        let other = made("not-a-profile".to_owned());
+        // Opening it to read would wait for a writer.
+        let pipe = dir.path().join(format!("{PROFILE_PREFIX}{LOCKED}ghi"));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let _locks = [&used, &unseen].map(|path| lock_profile(path).unwrap());
         let earlier = new_profile(dir.path(), "").unwrap();
 
         let current = new_profile(dir.path(), "").unwrap();
 
-        assert!(!leaked.exists(), "an ended process's profile is removed");
-        assert!(other.exists(), "other directories stay");
-        assert!(earlier.path().exists(), "this process's profiles stay");
-        assert!(current.path().exists());
+        for path in [&left, &old_left] {
+            assert!(!path.exists(), "{path:?} was left by an ended process");
+        }
+        let own = [earlier.dir.path(), current.dir.path()];
+        for path in [&*used, &old_used, &unseen, &other].into_iter().chain(own) {
+            assert!(path.exists(), "{path:?} is not a profile left behind");
+        }
+        for path in own {
+            let mode =
+                std::os::unix::fs::PermissionsExt::mode(&path.metadata().unwrap().permissions());
+            assert_eq!(mode & 0o777, 0o700, "nobody else can lock {path:?}");
+        }
+    }
+
+    /// Sweeps meet profiles that are not locked yet.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn profiles_made_at_the_same_time_all_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let profile = new_profile(dir.path(), "").unwrap();
+                        std::fs::write(profile.dir.path().join("user.js"), PREFS).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
