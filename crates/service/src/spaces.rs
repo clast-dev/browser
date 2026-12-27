@@ -21,9 +21,8 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use crate::hosted::Ctx;
 use crate::{
-    Access, Grant, Service, Stream, WorkspaceEntry, digest, drop_ended_marks, err, identity, lock,
-    pairing, random_hex, secrets, sessions, tab_lifecycle, webkit_host, webkit_unavailable,
-    workspaces,
+    Access, Grant, Service, Stream, WorkspaceEntry, digest, err, identity, lock, pairing,
+    random_hex, secrets, sessions, tab_lifecycle, webkit_host, webkit_unavailable, workspaces,
 };
 
 /// The least time between two saves of one space's tabs: a page that keeps
@@ -663,11 +662,7 @@ impl Service {
         let all = workspaces(&*self.grants.read().await);
         all.iter()
             .filter(|w| w.space.is_some())
-            .find_map(|w| {
-                let ended = w.pairing.revoke(grant).ok()?;
-                drop_ended_marks(w);
-                Some(ended)
-            })
+            .find_map(|w| w.events.revoke(&w.pairing, grant).ok())
             .ok_or_else(|| err(ErrorCode::UnknownJoin, "no grant has that id"))
     }
 }

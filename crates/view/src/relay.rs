@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use clast_browser_engine::shown::hide_in_request;
 use clast_browser_engine::{
     AppAnswer, AppDecision, AppRequests, AppState, AppWant, FileActivity, FileOutcome, TabId,
 };
-use clast_browser_engine_webkit::hide_in_request;
 use clast_browser_sdk::host::{HostEvent, HostSender};
 use tokio::sync::{mpsc, oneshot, watch};
 

@@ -128,10 +128,10 @@ fn body(url: &str, bytes: Vec<u8>, max_bytes: usize, passwords: &[String]) -> Op
     // The control bytes that make `traffic::plain_text` in the service call
     // valid UTF-8 binary, such as silent 16-bit PCM.
     let control = |b: &u8| b.is_ascii_control() && !b"\t\n\r\x0c".contains(b);
-    let url = crate::passwords::hide(url, passwords);
+    let url = clast_browser_engine::shown::hide(url, passwords);
     match String::from_utf8(bytes) {
         Ok(text) if !text.bytes().any(|b| control(&b)) => {
-            let mut text = crate::passwords::hide(&text, passwords);
+            let mut text = clast_browser_engine::shown::hide(&text, passwords);
             let truncated = text.len() > max_bytes;
             if truncated {
                 let mut cut = max_bytes;

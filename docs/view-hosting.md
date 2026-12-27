@@ -119,6 +119,8 @@ service uses the anchor only on the note's own origin.
 
 WebKit draws the badges in a click-through AppKit `NSView` above the
 `WKWebView`'s page content. Only the geometry comes from the isolated world.
+A badge sits above its element, or below one at the top of the view, and
+badges that would overlap go side by side, then into another row.
 Badges sit above page modals and the picker label, ignore overflow clipping
 in inner scrollers and do not account for `pageZoom` or element fullscreen.
 The host clears them on document replacement, including back or forward
@@ -449,7 +451,11 @@ operation to exercise.
   element, as JSON (as `inspected`, without it when nothing matches); the
   service hides credentials in it. With the element's accessible `name`, the
   script also answers whether that name holds a password field's value, which
-  the service is not told. A host whose cookie store is the
+  the service is not told. A host that keeps what password fields held declares
+  `hide_held` and answers `hide_held` (as `hidden`) with the texts of a reply, each
+  as clients may see it: an `address`, a `title`, an `error` or what the `page` says.
+  It answers at once, before the calls that wait for the tab's page, and gives the
+  texts back as they are for a tab it has not opened. A host whose cookie store is the
   workspace's alone declares `site_cookies` and answers `copy_cookies` (as
   `cookies_copied`) and `delete_cookies`. Both name no tab, and the host
   finishes them before it starts a later call. A newly attached host that

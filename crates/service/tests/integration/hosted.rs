@@ -12,13 +12,13 @@ use clast_browser_engine::{AnchorMatch, Context, EngineError, TabEventKind, TabI
 use clast_browser_engine_fake::{FAKE_TITLE, FakeContext, FakeEngine};
 use clast_browser_sdk::host::{
     Host, HostCall, HostCalls, HostDialog, HostEvent, HostFile, HostHeld, HostOp, HostResponseBody,
-    HostResult, HostSender, HostTrafficPoint, ViewState,
+    HostResult, HostSender, HostText, HostTrafficPoint, ViewState,
 };
 use clast_browser_sdk::{
     AnchorLookup, Area, BrowserMode, Client, CloseReason, Compared, Condition, DialogKind,
     DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline,
-    NetworkFilter, NoteImage, NoteStatus, Notice, OverlayItem, ProfileHost, ScriptsQuery,
-    SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Watch, WholeReason,
+    NetworkFilter, NoteClaims, NoteImage, NoteStatus, Notice, OverlayItem, ProfileHost,
+    ScriptsQuery, SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Watch, WholeReason,
     WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
@@ -1338,6 +1338,99 @@ async fn a_plain_share_leaves_earlier_notes_out() {
     assert_eq!(ids, [old, new]);
 }
 
+/// #782: the person learns which sent note no tab agent has, and can send it
+/// to the one that came later.
+#[tokio::test]
+async fn a_note_whose_agent_is_gone_is_unreached_until_it_is_sent_again() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut host = env.client(&env.host_token(&token)).await;
+    let mut window = env.client(&token).await;
+    let url = Some("http://fixture.test/a");
+    let tab = window.open_tab(url).await.unwrap();
+    let events = env.client(&env.host_token(&token)).await;
+    let mut events = events.subscribe().await.unwrap();
+    let mut others = env.client(&token).await.subscribe().await.unwrap();
+    let reach = |e: &Event| *e == Event::SharesChanged;
+
+    let share = host.browser().share_tab(&tab).await.unwrap();
+    let mut first = Client::claim_tab(&env.socket, &share.code).await.unwrap();
+    next_event(&mut events, reach).await;
+    let note = draft(&mut host, &tab, "make it blue").await;
+    assert_eq!(
+        unreached(&mut host).await,
+        [""; 0],
+        "a draft waits for nobody"
+    );
+    host.notes().send_tab_notes(&tab).await.unwrap();
+    assert_eq!(unreached(&mut host).await, [""; 0]);
+
+    host.browser().stop_sharing(&tab).await.unwrap();
+    next_event(&mut events, reach).await;
+    assert!(first.list_tabs().await.is_err());
+    assert_eq!(unreached(&mut host).await, [&*note]);
+
+    let share = host.browser().share_tab(&tab).await.unwrap();
+    let mut pairing = Client::pair(&env.socket).await.unwrap();
+    let grant = pairing.claim_tab_grant(&share.code).await.unwrap();
+    let mut second = env.client(&grant.token).await;
+    next_event(&mut events, reach).await;
+    assert_eq!(second.notes().list_notes(false).await.unwrap(), []);
+    assert_eq!(unreached(&mut host).await, [&*note]);
+    // Watching the tab's notes gives the later agent none it had not got; an
+    // agent of the whole workspace has them all.
+    for (token, left) in [(&grant.token, vec![&*note]), (&token, vec![])] {
+        let watcher = env.client(token).await;
+        let mut claims = NoteClaims::open(watcher, "agent").await.unwrap();
+        claims.claim(&tab).await.unwrap();
+        assert_eq!(unreached(&mut host).await, left);
+        claims.release(&tab).await.unwrap();
+    }
+    // The window's own agent reads it, and only the person is told.
+    let read = window.notes().list_notes(false).await.unwrap();
+    assert!(read[0].note == note && !read[0].unreached);
+    for agent in [&mut window, &mut second] {
+        let refused = agent.notes().send_note_again(&note).await.unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::Forbidden));
+    }
+
+    let before = read[0].request_revision.unwrap();
+    let sent = host.notes().send_note_again(&note).await.unwrap();
+    assert_eq!(sent.request_revision, Some(before + 1));
+    let got = second.notes().list_notes(false).await.unwrap();
+    assert_eq!(got[0].text, "make it blue");
+    assert_eq!(unreached(&mut host).await, [""; 0]);
+    second
+        .notes()
+        .acknowledge_note_at(&note, before + 1)
+        .await
+        .unwrap();
+    let refused = host.notes().send_note_again(&note).await.unwrap_err();
+    assert_eq!(
+        refused.code(),
+        Some(ErrorCode::NoteState),
+        "it was taken on"
+    );
+    let window = host.browser();
+    window.revoke_grant(None, &grant.grant).await.unwrap();
+    next_event(&mut events, reach).await;
+
+    let taken = |e: &Event| {
+        assert_ne!(*e, Event::SharesChanged, "agents learn nothing of shares");
+        let status = NoteStatus::Acknowledged;
+        matches!(e, Event::NoteChanged { status: s, .. } if *s == status)
+    };
+    next_event(&mut others, taken).await;
+}
+
+/// The notes the person is told no tab agent has.
+async fn unreached(host: &mut Client) -> Vec<String> {
+    let notes = host.notes().list_notes(true).await.unwrap();
+    let unreached = notes.into_iter().filter(|n| n.unreached);
+    unreached.map(|n| n.note).collect()
+}
+
 /// #567: a note sent while nobody was there goes with the code too.
 #[tokio::test]
 async fn a_code_hands_over_notes_nobody_took_on() {
@@ -2035,6 +2128,201 @@ async fn what_an_app_hid_stays_hidden_in_every_use_of_its_snapshots() {
         !shown.contains("Hunter") && !shown.contains("zulu"),
         "{shown}"
     );
+}
+
+/// #919: the service asks the app before it shows an address, a title, a
+/// dialog or an error, and goes on using the real address itself.
+#[tokio::test]
+async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
+    const PAGE: &str = "https://fixture.test/#Hunter22";
+    const SHOWN: &str = "https://fixture.test/#[secret]";
+    let env = start().await;
+    let mut owner = env.client(&env.owner).await;
+    let options = WorkspaceOptions::new(WorkspaceEngine::Hosted);
+    let grant = owner.create_workspace_on(options).await.unwrap();
+    let caps = [
+        "open",
+        "navigate",
+        "snapshot",
+        "input",
+        "dialogs",
+        "pick",
+        "anchor",
+        "anchor_lookup",
+        "network",
+        "traffic",
+        "history",
+        "hide_held",
+    ];
+    let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "webkit", &caps)
+        .await
+        .unwrap();
+    let host = tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            let events = match &call.call {
+                HostOp::OpenTab { .. } => vec![
+                    HostEvent::Committed {
+                        url: PAGE.into(),
+                        revision_hint: 1,
+                        can_go_back: false,
+                        can_go_forward: false,
+                        initiator: None,
+                    },
+                    HostEvent::Title {
+                        url: PAGE.into(),
+                        title: "Hello Hunter22".into(),
+                    },
+                ],
+                HostOp::Back => ["https://fixture.test/Hunter22/orders", PAGE]
+                    .map(|url| HostEvent::UrlChanged {
+                        url: url.into(),
+                        can_go_back: None,
+                        can_go_forward: None,
+                    })
+                    .to_vec(),
+                HostOp::Click { .. } => vec![HostEvent::DialogOpened {
+                    dialog: HostDialog {
+                        kind: DialogKind::Prompt,
+                        message: "Is Hunter22 right?".into(),
+                        default_prompt: Some("Hunter22".into()),
+                        url: Some("https://hunter22.test/".into()),
+                    },
+                }],
+                HostOp::AnswerDialog { .. } => vec![HostEvent::DialogClosed],
+                HostOp::PickStart { .. } => vec![HostEvent::Picked {
+                    r#ref: "e1".into(),
+                    bounds: clast_browser_sdk::Bounds {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 9.0,
+                        height: 9.0,
+                    },
+                    revision: 1,
+                    anchor: Some(FAKE_ANCHOR.replace("Project settings", "Key Hunter22")),
+                }],
+                _ => vec![],
+            };
+            for event in events {
+                sender.event(&call.tab, event).await.unwrap();
+            }
+            let result = match call.call {
+                HostOp::HideHeld { texts } => {
+                    let texts = texts.into_iter().map(|text| match text {
+                        HostText::Address(url) => url.replace("hunter22", "[secret]"),
+                        HostText::Title(text) | HostText::Error(text) | HostText::Page(text) => {
+                            text
+                        }
+                    });
+                    let texts = texts.map(|text| text.replace("Hunter22", "[secret]"));
+                    Ok(HostResult::Hidden {
+                        texts: texts.collect(),
+                    })
+                }
+                HostOp::Snapshot { .. } => Ok(HostResult::Snapshot {
+                    held: Some(HostHeld {
+                        token: "1".into(),
+                        url: SHOWN.into(),
+                    }),
+                    url: PAGE.into(),
+                    content: "- button \"Ask\" [ref=e1]\n".into(),
+                }),
+                HostOp::Navigate { url } => Err(error(
+                    ErrorCode::NavigationFailed,
+                    &format!("cannot open {url}"),
+                )),
+                HostOp::Click { .. } => Err(error(ErrorCode::DialogOpen, "a dialog is open")),
+                HostOp::BriefTraffic => Ok(HostResult::BriefTraffic {
+                    entries: Vec::new(),
+                    credential_headers: Default::default(),
+                    now: HostTrafficPoint {
+                        log: 1,
+                        documents: 1,
+                        requests: 0,
+                        messages: 0,
+                    },
+                    dropped: 0,
+                    missed_events: false,
+                }),
+                _ => Ok(HostResult::Done),
+            };
+            sender.reply(call.id, 1, result).await.unwrap();
+        }
+    });
+    let mut agent = env.client(&grant.token).await;
+    let tab = agent.open_tab(Some(PAGE)).await.unwrap();
+    // One of its pages has the password as a word that looks like a route.
+    agent.back(&tab).await.unwrap();
+    let brief = agent.inspect().site_brief(&tab).await.unwrap();
+    assert_eq!(brief.origin.as_deref(), Some("https://fixture.test"));
+    assert_eq!(brief.pages, ["/"], "{brief:?}");
+
+    let info = agent.tab_info(&tab).await.unwrap();
+    assert_eq!(info.url, SHOWN);
+    assert_eq!(info.title.text, "Hello [secret]");
+    let listed = agent.list_tabs().await.unwrap();
+    assert_eq!(listed[0].url, SHOWN);
+    assert_eq!(listed[0].title.text, "Hello [secret]");
+
+    let there = Step::Assert {
+        that: Condition::Url("#Hunter22".into()),
+    };
+    let report = agent.automation().workflow(&tab, [there]).await.unwrap();
+    assert_eq!(report.failed, None, "{report:?}");
+    assert_eq!(report.url.as_deref(), Some(SHOWN));
+    assert_eq!(report.title.unwrap().text, "Hello [secret]");
+
+    let failed = agent.navigate(&tab, "https://b.test/?q=Hunter22").await;
+    let failed = failed.unwrap_err();
+    assert_eq!(failed.code(), Some(ErrorCode::NavigationFailed));
+    let failed = failed.to_string();
+    assert!(
+        failed.contains("cannot open https://b.test/?q=[secret]"),
+        "{failed}"
+    );
+
+    let ask = ref_of(&agent.snapshot(&tab).await.unwrap().content.text);
+    let Err(Error::DialogOpened(dialog)) = agent.click(&tab, &ask).await else {
+        panic!("the click opened a dialog")
+    };
+    assert_eq!(dialog.message.text, "Is [secret] right?");
+    assert_eq!(dialog.message.origin, "https://[secret].test");
+    assert_eq!(dialog.default_prompt.unwrap().text, "[secret]");
+    let refused = agent.click(&tab, &ask).await.unwrap_err().to_string();
+    assert!(refused.contains("Is [secret] right?"), "{refused}");
+    assert!(!refused.contains("unter22"), "{refused}");
+    agent.answer_dialog(&tab, true, None).await.unwrap();
+
+    let mut events = env.client(&grant.token).await.subscribe().await.unwrap();
+    agent.pick_start(&tab).await.unwrap();
+    let picked = next_event(&mut events, |e| matches!(e, Event::Picked { .. })).await;
+    let Event::Picked {
+        r#ref, revision, ..
+    } = picked
+    else {
+        unreachable!()
+    };
+    let mut person = env.client(&grant.host_token).await;
+    let note = person
+        .notes()
+        .create_note(&tab, &r#ref, revision, "Look", false);
+    note.await.unwrap();
+    person.notes().send_tab_notes(&tab).await.unwrap();
+    let notes = format!("{:?}", agent.notes().list_notes(true).await.unwrap());
+    assert!(notes.contains(SHOWN), "{notes}");
+    assert!(!notes.contains("Hunter"), "{notes}");
+
+    let anchor = agent.anchors().picked(&tab, &r#ref).await.unwrap();
+    let anchor = serde_json::to_string(&anchor).unwrap();
+    assert!(anchor.contains("Key [secret]"), "{anchor}");
+    assert!(!anchor.contains("Hunter"), "{anchor}");
+
+    // The tab outlives the app, which is the only one that knows.
+    host.abort();
+    let _ = host.await;
+    eventually!("the host is gone", agent.snapshot(&tab).await.is_err());
+    let left = agent.list_tabs().await.unwrap();
+    assert_eq!(left[0].url, SHOWN);
+    assert_eq!(left[0].title.text, "Hello [secret]");
 }
 
 /// #731: a host does not tell what its password fields held, so the journal

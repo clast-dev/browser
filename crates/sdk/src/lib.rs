@@ -90,7 +90,9 @@ pub use browser::Browser;
 #[cfg(feature = "compare")]
 pub use capture_store::{CaptureStore, SavedDifference, SavedScreenshot};
 pub use clast_browser_protocol::settings;
-pub use clast_browser_protocol::{AppAnswer, AppRequestEnd, AppWant, FileActivity, FileOutcome};
+pub use clast_browser_protocol::{
+    AppAnswer, AppRequestEnd, AppWant, Download, DownloadState, FileActivity, FileOutcome,
+};
 pub use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefField, BriefGap, BriefSource, BriefType,
     SiteBrief,
@@ -632,6 +634,9 @@ pub struct TabSummary {
     /// With the host token: the joined agent that opened the tab or last
     /// acted in it, while its grant lasts.
     pub agent: Option<TabAgent>,
+    /// With the host token: the agents that have the tab from a code, for it
+    /// or for a tab whose page led to it.
+    pub shared_with: Vec<TabAgent>,
     /// The tab whose page opened this one, by a link or `window.open`;
     /// `None` for a tab a client opened.
     pub opener: Option<Tab>,
@@ -1193,6 +1198,7 @@ impl Client {
                     can_go_forward: t.can_go_forward,
                     notes_claimed_by: t.notes_claimed_by,
                     agent: t.agent,
+                    shared_with: t.shared_with,
                     opener: t.opener.map(Tab),
                     crashed: t.crashed,
                 })
@@ -1207,6 +1213,16 @@ impl Client {
     pub async fn usage(&mut self) -> Result<Usage> {
         match self.request(Op::Usage).await? {
             Reply::Usage(usage) => Ok(usage),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The workspace's latest downloads, oldest first, each with its tab and
+    /// what became of it. The path is there once the file is, if the app that
+    /// approved it shares it (`AppHost::save_for_agents`).
+    pub async fn list_downloads(&mut self) -> Result<Vec<Download>> {
+        match self.request(Op::ListDownloads).await? {
+            Reply::Downloads { downloads } => Ok(downloads),
             other => Err(unexpected(other)),
         }
     }
@@ -2176,6 +2192,43 @@ pub fn describe_notice(notice: &Notice) -> String {
     }
 }
 
+/// The workspace's downloads as text, one on each line. The MCP adapter and the
+/// CLI both print it.
+pub fn describe_downloads(downloads: &[Download]) -> String {
+    if downloads.is_empty() {
+        return "no downloads".to_owned();
+    }
+    // Any text of one line stays as it is, and another is quoted: a line that
+    // begins inside a file's name is no download.
+    let one_line = |text: &str| {
+        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        match text.contains(breaks) {
+            true => format!("{text:?}"),
+            false => text.to_owned(),
+        }
+    };
+    let lines = downloads.iter().map(|download| {
+        let (id, tab) = (download.id, one_line(&download.tab));
+        let state = match (download.state, &download.path) {
+            (DownloadState::Finished, Some(path)) => format!("saved at {}", one_line(path)),
+            (DownloadState::Finished, None) => "saved; its path is not shared with you".to_owned(),
+            (state, _) => match state {
+                DownloadState::Asked => "waits for an app's answer",
+                DownloadState::Saving => "approved, not complete yet",
+                DownloadState::NoApp => "refused, because no app was attached",
+                DownloadState::Refused => "refused",
+                DownloadState::Timeout => "refused, because no app answered in time",
+                DownloadState::Cancelled => "cancelled, because its page went",
+                DownloadState::Failed => "broke off or could not be saved",
+                _ => "ended",
+            }
+            .to_owned(),
+        };
+        format!("download {id} of tab {tab}: {state}")
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// Said when the service's event buffer overflowed, so the agent does not
 /// read a gap as silence.
 pub const MISSED_EVENTS: &str = "some events were missed; this list is incomplete";
@@ -2805,6 +2858,29 @@ pub fn site_signin_error(e: Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_files_name_adds_no_line_to_the_downloads() {
+        let saved = |path: &str| {
+            let download = Download {
+                id: 1,
+                tab: "t1".into(),
+                state: DownloadState::Finished,
+                path: Some(path.into()),
+            };
+            describe_downloads(&[download])
+        };
+        for path in ["C:\\a \"b\".txt", "/tmp/ä.txt"] {
+            assert_eq!(
+                saved(path),
+                format!("download 1 of tab t1: saved at {path}")
+            );
+        }
+        assert_eq!(
+            saved("/a\ndownload 2"),
+            "download 1 of tab t1: saved at \"/a\\ndownload 2\""
+        );
+    }
 
     /// #610: what a service from before private workspaces answers becomes
     /// a restart hint; a current service's own refusals pass through.

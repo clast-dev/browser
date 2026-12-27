@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::cdp::{Cdp, Event};
-use crate::{Tab, str_field};
+use crate::{Tab, Undo, str_field};
 
 /// The isolated world the overlay runs in; the binding exists only there.
 pub const WORLD: &str = "clast-pick";
@@ -65,6 +65,11 @@ fn take_src(id: u64) -> String {
     format!("(() => {{ const p = {k}; delete {k}; return p && p.take(); }})()")
 }
 
+/// Hides the highlight of the pick `id`, or shows it again.
+fn show_src(id: u64, visible: bool) -> String {
+    format!("{}?.show({visible})", key(id))
+}
+
 fn forget_src(id: u64) -> String {
     format!("delete {}", key(id))
 }
@@ -100,6 +105,9 @@ impl crate::Shared {
                 "a pick is already running on this tab".into(),
             ));
         }
+        // A capture under way has no highlight to hide yet.
+        let free = async { Ok(tab.capture.lock().await) };
+        let _capture = self.unless_dialog(&tab, free).await?;
         let pick = NEXT.fetch_add(1, Ordering::Relaxed);
         let revision = tab.revision.get();
         let frame = self.main_frame(&tab).await?;
@@ -150,14 +158,13 @@ impl crate::Shared {
             }
             // The install may still run, late (a timed-out call is sent
             // all the same): commands of a session run in order, so this
-            // one removes it.
-            let _ = self
-                .call(
-                    &tab,
-                    "Runtime.evaluate",
-                    json!({ "expression": cancel_src(pick), "contextId": context }),
-                )
-                .await;
+            // one removes it, and one that a dialog holds up goes after it.
+            let cancel = json!({ "expression": cancel_src(pick), "contextId": context });
+            if let Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) =
+                self.call(&tab, "Runtime.evaluate", cancel.clone()).await
+            {
+                self.after_dialog(&tab, "Runtime.evaluate", cancel);
+            }
         }
         started
     }
@@ -173,12 +180,24 @@ impl crate::Shared {
             return Ok(());
         };
         // The overlay reports the cancel itself; the task sends the event.
-        // Under a dialog the page cannot run it: it runs once the dialog is
-        // gone, whoever asked, or the overlay would keep taking input.
+        // Under a dialog the page cannot run it: the pick ends without it, and
+        // the overlay goes once the dialog is gone.
         let cancel = json!({ "expression": cancel_src(pick), "contextId": context });
         match self.call(&tab, "Runtime.evaluate", cancel.clone()).await {
-            Err(EngineError::DialogOpen(_)) => {
-                self.after_dialog(&tab, "Runtime.evaluate", cancel);
+            Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {
+                // The task may stop before it lets go of the element.
+                let release = json!({ "objectGroup": GROUP });
+                self.after_dialog_all(
+                    &tab,
+                    vec![
+                        ("Runtime.evaluate", cancel),
+                        ("Runtime.releaseObjectGroup", release),
+                    ],
+                );
+                let kind = TabEventKind::PickCancelled;
+                if let Some(ended) = finish(&tab, id.clone(), pick, kind, &self.events) {
+                    ended.task.abort();
+                }
                 return Ok(());
             }
             cancelled => cancelled?,
@@ -262,6 +281,23 @@ impl crate::Shared {
             pressed.store(0, Ordering::Relaxed);
         }
         Ok(true)
+    }
+
+    /// Hides a running pick's highlight until the answer is dropped.
+    pub(crate) async fn hide_highlight(&self, tab: &Tab) -> Result<Option<Undo>> {
+        let Some((pick, context)) = lock(tab).as_ref().map(|p| (p.id, p.context)) else {
+            return Ok(None);
+        };
+        let method = "Runtime.evaluate";
+        let params =
+            |visible| json!({ "expression": show_src(pick, visible), "contextId": context });
+        let shown = Undo::new(&self.cdp, tab, method, params(true));
+        match self.call(tab, method, params(false)).await {
+            // The context disappearing means the highlight went with it.
+            Err(EngineError::Engine(message)) if message.contains("Cannot find context") => {}
+            result => drop(result?),
+        }
+        Ok(Some(shown))
     }
 
     /// A tab about to be unloaded ends its pick first, so the subscriber
@@ -369,14 +405,34 @@ async fn wait(
             None
         }
     };
-    // Free for the next pick before the event says this one is over.
-    lock(&tab).take();
-    // As the tab's watcher does: nothing follows the tab's close.
+    finish(
+        &tab,
+        id,
+        pick,
+        kind.unwrap_or(TabEventKind::PickCancelled),
+        &out,
+    );
+}
+
+/// Ends pick `pick` with `kind`, unless something else ended it before: a pick
+/// has one result. The next one waits for the lock, so it cannot start before
+/// this result is sent.
+fn finish(
+    tab: &Tab,
+    id: TabId,
+    pick: u64,
+    kind: TabEventKind,
+    out: &broadcast::Sender<TabEvent>,
+) -> Option<Picking> {
+    let mut slot = lock(tab);
+    let ended = slot.take_if(|p| p.id == pick)?;
+    // As the tab's watcher does: nothing follows the tab's close, which waits
+    // for this lock.
     let open = tab.open.lock().unwrap_or_else(|e| e.into_inner());
     if *open {
-        let kind = kind.unwrap_or(TabEventKind::PickCancelled);
         let _ = out.send(TabEvent { tab: id, kind });
     }
+    Some(ended)
 }
 
 /// The picked element as a ref of the page it was picked on; `None` when
@@ -592,7 +648,7 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use crate::{ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome};
-    use clast_browser_engine::{Context, Engine};
+    use clast_browser_engine::{Area, Context, Engine};
     use std::time::Duration;
 
     const PAGE: &str =
@@ -726,6 +782,41 @@ mod tests {
         assert!(console.entries.is_empty(), "{:?}", console.entries);
     }
 
+    #[tokio::test]
+    async fn a_capture_leaves_out_the_highlight_that_the_person_still_sees() {
+        let (_chromium, context, tab) = setup().await;
+        let found = context.locate(&tab, "button").await.unwrap().unwrap();
+        let areas = [Area::Element(found.r#ref), Area::Viewport, Area::FullPage];
+        let moved = json!({ "type": "mouseMoved", "x": 20, "y": 18 });
+        input(&context, &tab, "Input.dispatchMouseEvent", moved).await;
+        let shoot = async |area| context.screenshot(&tab, area).await.unwrap().png;
+        let mut clean = Vec::new();
+        for area in &areas {
+            clean.push(shoot(area).await);
+        }
+
+        context.pick_start(&tab).await.unwrap();
+        let moved = json!({ "type": "mouseMoved", "x": 21, "y": 18 });
+        input(&context, &tab, "Input.dispatchMouseEvent", moved).await;
+        let viewport = clean[1].clone();
+        for (area, clean) in areas.iter().zip(&clean) {
+            assert!(shoot(area).await == *clean, "{area:?}");
+            let watched = context.watch_frame(&tab).await.unwrap().png;
+            assert!(watched != viewport, "{area:?}: the highlight is back");
+        }
+        context.pick_cancel(&tab).await.unwrap();
+        assert!(shoot(&Area::Viewport).await == viewport);
+
+        // A pick waits for the capture under way, which would show it.
+        let state = context.tab(&tab).await.unwrap();
+        let capture = state.capture.lock().await;
+        let mut start = std::pin::pin!(context.pick_start(&tab));
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut start).await;
+        assert!(early.is_err() && lock(&state).is_none());
+        drop(capture);
+        start.await.unwrap();
+    }
+
     /// A form answers `form.parentNode` with its control of that name (#844).
     /// The layout can move after a click, so the walk may start in any form.
     #[tokio::test]
@@ -822,6 +913,40 @@ mod tests {
             next(&mut events).await,
             TabEventKind::Picked { .. }
         ));
+    }
+
+    /// #904: under a dialog the page cannot report the cancel. What it reports
+    /// later is neither a second result nor the end of the next pick.
+    #[tokio::test]
+    async fn a_pick_cancelled_under_a_dialog_has_one_result() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        let mut results = async |within: u64| {
+            let mut results = Vec::new();
+            let all = async {
+                loop {
+                    results.push(next(&mut events).await);
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(within), all).await;
+            results
+        };
+        context.pick_start(&tab).await.unwrap();
+        eval(&context, &tab, "setTimeout(() => alert('late'), 50); 0").await;
+        let opened = tokio::time::timeout(Duration::from_secs(10), async {
+            while context.dialog(&tab).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        opened.await.expect("the page opens its dialog");
+        context.pick_cancel(&tab).await.unwrap();
+        assert_eq!(results(300).await, [TabEventKind::PickCancelled]);
+
+        context.answer_dialog(&tab, true, None).await.unwrap();
+        context.pick_start(&tab).await.unwrap();
+        assert_eq!(results(500).await, []);
+        let state = context.tab(&tab).await.unwrap();
+        assert!(lock(&state).is_some(), "the next pick goes on");
     }
 
     #[tokio::test]

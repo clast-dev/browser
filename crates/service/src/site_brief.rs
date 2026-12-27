@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use std::{borrow::Cow, cmp::Reverse};
 
 use clast_browser_engine::{
-    BodyContent, BriefRequest, Capability, Context, DynContext, NetworkRequest, ScriptQuery, TabId,
-    TrafficPoint,
+    BodyContent, BriefRequest, Capability, Context, DynContext, NetworkRequest, ScriptQuery,
+    ShownText, TabId, TrafficPoint,
 };
 use clast_browser_protocol::{
     BriefAction, BriefElement, BriefEndpoint, BriefGap as Gap, BriefSource, ElementPlace,
@@ -541,6 +541,9 @@ impl Service {
         let origin = anchor_url.origin();
         read.values.url_credentials(&anchor_url);
         read.site = Some(anchor_url.clone());
+        let site = parse_url(&origin.ascii_serialization());
+        let site = site.into_iter().collect();
+        read.site_withheld = read.without_held(&*ws, &anchor, site).await.is_empty();
         let epoch = entry.binding.lock().await.epoch;
         for (client, before_mix) in &password_tabs {
             if let Some(known) = before_mix {
@@ -594,13 +597,9 @@ impl Service {
             };
             let current_here = current.as_ref().is_some_and(|url| url.origin() == origin);
             read.gap(Gap::PagesOmitted, observed.pages_omitted);
-            for url in observed
-                .pages
-                .iter()
-                .cloned()
-                .chain(current)
-                .filter(|url| url.origin() == origin)
-            {
+            let pages = observed.pages.iter().cloned().chain(current);
+            let pages = pages.filter(|url| url.origin() == origin).collect();
+            for url in read.without_held(&*ws, &tab, pages).await {
                 read.page(url);
             }
             read.candidates(
@@ -688,6 +687,8 @@ struct Read<'a> {
     values: Values,
     known: Vec<Arc<Redactor>>,
     site: Option<Url>,
+    /// Its host is not to be shown.
+    site_withheld: bool,
 }
 
 impl<'a> Read<'a> {
@@ -705,6 +706,7 @@ impl<'a> Read<'a> {
             values: Values::default(),
             known: Vec::new(),
             site: None,
+            site_withheld: false,
         };
         for (cap, gap) in [
             (Capability::RequestDetails, Gap::DetailsUnsupported),
@@ -738,6 +740,33 @@ impl<'a> Read<'a> {
             .await
             .ok()?
             .ok()
+    }
+
+    /// The addresses of `urls` with a path in which the tab's app hides nothing,
+    /// all that the brief shows of them. The app does not tell what its password
+    /// fields held, so the others are left out.
+    async fn without_held<C: Context>(&mut self, ws: &C, tab: &TabId, urls: Vec<Url>) -> Vec<Url> {
+        let path = |url: &Url| {
+            let mut url = url.clone();
+            url.set_query(None);
+            url.set_fragment(None);
+            ShownText::Address(url.into())
+        };
+        let texts: Vec<_> = urls.iter().map(path).collect();
+        let hidden = match self.get(ws.hidden_by_app(tab, &texts), SHORT_READ).await {
+            Some(None) => return urls,
+            Some(Some(hidden)) => hidden,
+            None => Vec::new(),
+        };
+        let all = urls.len();
+        let same = texts
+            .iter()
+            .zip(hidden)
+            .map(|(text, hidden)| text.text() == hidden);
+        let kept = urls.into_iter().zip(same).filter(|(_, same)| *same);
+        let kept: Vec<_> = kept.map(|(url, _)| url).collect();
+        self.gap(Gap::PagesOmitted, (all - kept.len()) as u64);
+        kept
     }
 
     fn page(&mut self, url: Url) {
@@ -1118,10 +1147,10 @@ impl<'a> Read<'a> {
         let mut out = SiteBrief {
             untrusted: true,
             nonce,
-            origin: self
-                .site
-                .as_ref()
-                .map(|url| brief_origin(url, &names, host_known.as_deref(), &mut withheld)),
+            origin: self.site.as_ref().map(|url| match self.site_withheld {
+                true => "[redacted]".to_owned(),
+                false => brief_origin(url, &names, host_known.as_deref(), &mut withheld),
+            }),
             pages: Vec::new(),
             endpoints: Vec::new(),
             actions: Vec::new(),
@@ -2583,6 +2612,24 @@ mod tests {
         let observed = lock(&stream.brief);
         assert_eq!(observed.tabs[0].pages.len(), 1);
         assert_eq!(observed.own_fragments(&Access::Agent).len(), 1);
+    }
+
+    /// Whoever holds the tabs' lock may wait for one whose holder sends an
+    /// event, and so waits for the brief.
+    #[test]
+    fn a_secret_workflow_waits_for_the_tabs_without_the_brief() {
+        let stream = crate::Stream::new();
+        let tabs = std::sync::Mutex::<crate::tab_lifecycle::Tabs>::default();
+        let redactor = Redactor::from_values(["fixturesecret"].into_iter()).unwrap();
+        let held = lock(&tabs);
+        std::thread::scope(|s| {
+            s.spawn(|| stream.brief_secrets(&tabs, &Access::Agent, "t1", &redactor));
+            // Long enough for the thread to wait for the tabs.
+            std::thread::sleep(Duration::from_millis(100));
+            let free = stream.brief.try_lock().is_ok();
+            drop(held);
+            assert!(free, "the brief stayed locked");
+        });
     }
 
     #[test]

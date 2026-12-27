@@ -76,6 +76,7 @@ mod dev_servers;
 mod firefox_files;
 mod firefox_host;
 mod firefox_stats;
+mod held;
 mod history;
 mod holds;
 mod hosted;
@@ -523,6 +524,7 @@ impl<W> Grant<W> {
     fn event_view(&self) -> EventView<'_> {
         EventView {
             host: matches!(self, Self::Workspace(_, Access::Host)),
+            person: matches!(self, Self::Workspace(_, access) if access.writes_for_person()),
             tab: self.tab_scope(),
         }
     }
@@ -566,8 +568,7 @@ impl Drop for ShareHost<'_> {
     fn drop(&mut self) {
         let ended = self.pairing.tab_share_host_gone(self.id);
         if !ended.is_empty() {
-            let events = &self.events;
-            events.marks.drop_ended(&self.pairing, |e| events.send(e));
+            self.events.shares_ended(&self.pairing);
         }
         self.service.forget_tab_tokens(ended);
     }
@@ -956,7 +957,44 @@ impl Stream {
         self.send_marked(event, false);
     }
 
+    /// Takes the marks of `pairing`'s ended grants off the tabs.
+    fn drop_ended_marks(&self, pairing: &pairing::Pairing) {
+        self.marks.drop_ended(pairing, |e| self.send(e));
+    }
+
+    /// The same once shares of tabs ended, which can leave notes that no agent
+    /// has.
+    fn shares_ended(&self, pairing: &pairing::Pairing) {
+        self.drop_ended_marks(pairing);
+        self.send(Event::SharesChanged);
+    }
+
+    /// [`pairing::Pairing::revoke`], which the window hears of at once: a
+    /// caller that hangs up ends only what follows.
+    fn revoke(&self, pairing: &pairing::Pairing, grant: &str) -> Result<Vec<[u8; 32]>, ErrorBody> {
+        let shared = pairing.is_tab_grant(grant);
+        let ended = pairing.revoke(grant)?;
+        if shared {
+            self.shares_ended(pairing);
+        } else {
+            self.drop_ended_marks(pairing);
+        }
+        Ok(ended)
+    }
+
     /// Sends `event`; `person`: a host said the person started this commit.
+    ///
+    /// Takes the brief's lock and others of the stream, and callers hold
+    /// locks of their own: a tab's lease, a request for the person, the
+    /// marks, the notes. Those that nest are taken in this order:
+    ///
+    /// 1. the notes, the marks
+    /// 2. the workspace's tabs
+    /// 3. the leases, the requests for the person, the pairing
+    /// 4. the brief
+    ///
+    /// So nothing is sent while the tabs are locked (a close would take the
+    /// marks), and no other lock is taken under the brief's.
     fn send_marked(&self, mut event: Event, person: bool) {
         lock(&self.brief).event(&event, person);
         self.secrets.event(&mut event);
@@ -976,6 +1014,22 @@ impl Stream {
             self.marks.close(tab);
         }
         let _ = self.sender.send(Recorded { event, exit: None });
+    }
+
+    /// Keeps the values of a secret workflow in `tab` out of its briefs.
+    fn brief_secrets(
+        &self,
+        tabs: &std::sync::Mutex<tab_lifecycle::Tabs>,
+        access: &Access,
+        tab: &str,
+        redactor: &secrets::Redactor,
+    ) {
+        // A close takes the brief's lock after the tab is no longer open,
+        // so it releases what is kept here.
+        let tabs = lock(tabs);
+        if tabs.is_open(tab) {
+            lock(&self.brief).secret_workflow(access, tab, redactor);
+        }
     }
 
     /// Lets the engine events of browser `generation` in.
@@ -2738,7 +2792,7 @@ impl Service {
             let ended = ws.pairing.tab_share_host(id);
             if !ended.is_empty() {
                 // A replacement host ends the old host's shares and marks.
-                drop_ended_marks(&ws);
+                ws.events.shares_ended(&ws.pairing);
             }
             self.forget_tab_tokens(ended);
             ShareHost {
@@ -2973,6 +3027,9 @@ impl Service {
                 let events = w.events.sender.subscribe();
                 if !refused {
                     w.events.claims.register(conn, holder.clone());
+                    if grant.tab_scope().is_none() {
+                        w.events.claims.reads_all(conn);
+                    }
                 }
                 let done = ServerMessage::Response {
                     id,
@@ -3637,7 +3694,7 @@ impl Service {
                     Ok(ws) => ws,
                     Err(e) => return (Err(e), None),
                 };
-                let ended = match ws.pairing.revoke(&grant) {
+                let ended = match ws.events.revoke(&ws.pairing, &grant) {
                     Ok(ended) => ended,
                     Err(e) => return (Err(e), None),
                 };
@@ -4200,6 +4257,14 @@ impl Service {
                 let deleted = test_sign_in::delete(&self.files_dir, &id.0);
                 return (deleted.map(|()| Reply::Done), None);
             }
+            Op::ListDownloads => {
+                let to_agent = !matches!(
+                    access,
+                    Access::Feature(_) | Access::App(_) | Access::Tab { .. }
+                );
+                let downloads = ws.events.apps.downloads(to_agent);
+                return (Ok(Reply::Downloads { downloads }), None);
+            }
             Op::Receipt { action } => {
                 let limits = *lock(&self.receipt_limits);
                 return (ws.receipts.lookup(&action, limits), None);
@@ -4289,11 +4354,15 @@ impl Service {
             return (Err(error(EngineError::UnknownTab(tab))), restarted);
         }
         let mutates = lease::mutates(&op) || matches!(op, Op::RunPageScript { .. });
-        // A dialog refuses every change but its answer, and a tab's close.
+        // A dialog refuses every change but its answer, a tab's close and the
+        // end of a pick, whose holder keeps the others from answering.
         // A workflow is refused whole: it would stop at its first step.
         let refused_by_dialog = (mutates
             || matches!(op, Op::Workflow { .. } | Op::RunSaved { .. }))
-            && !matches!(op, Op::AnswerDialog { .. } | Op::CloseTab { .. })
+            && !matches!(
+                op,
+                Op::AnswerDialog { .. } | Op::CloseTab { .. } | Op::PickCancel { .. }
+            )
             && caps.contains(&Capability::Dialogs);
         let closes = matches!(op, Op::CloseTab { .. });
         let mut person_closes = None;
@@ -4541,10 +4610,11 @@ impl Service {
             && let Some(tab) = engine_tab(client, epoch)
         {
             let known = ws.events.tab_secrets.typed(client);
-            match context.typed_passwords(&TabId(tab)).await {
-                Ok(passwords) => secrets::hide_address(&passwords, known.as_deref(), url),
-                // Closed since: its address says nothing now.
-                Err(_) => reload = None,
+            let tab = TabId(tab);
+            let hidden = held::address(&*context, &tab, known.as_deref(), url);
+            // Closed since: its address says nothing now.
+            if hidden.await.is_err() {
+                reload = None;
             }
         }
         let reloaded = page
@@ -4688,24 +4758,11 @@ impl Service {
             // A workflow step that opened one failed there, and says why.
             Failure::Refused(dialog) | Failure::Opened(dialog) => dialog,
         };
-        let known = match shown {
-            Some(shown) => shown.known().await,
-            None => None,
-        };
-        self.dialog_refusal(dialog, known.as_deref())
-    }
-
-    /// [`ErrorCode::DialogOpen`] naming the dialog, its text marked as the
-    /// page's, without the values of `known`.
-    fn dialog_refusal(
-        &self,
-        dialog: clast_browser_engine::Dialog,
-        known: Option<&secrets::Redactor>,
-    ) -> ErrorBody {
+        // It names the dialog, its text marked as the page's.
         let kind = dialog.kind.name();
         let mut view = wire_dialog(dialog, &self.nonce);
-        if let Some(known) = known {
-            known.dialog(&mut view);
+        if let Some(shown) = shown {
+            shown.dialog(&mut view).await;
         }
         let mut message =
             format!("a {kind} dialog is open in this tab; answer it with answer_dialog\n");
@@ -4797,12 +4854,8 @@ impl Service {
                 let _ordered = entry.events.tab_secrets.recording.lock().await;
                 let running = entry.events.tab_secrets.run(&client, r)?;
                 if caps.contains(&Capability::Traffic) {
-                    // A close takes the brief's lock after the tab is no
-                    // longer open, so it releases what is kept here.
-                    let mut brief = lock(&entry.events.brief);
-                    if lock(&entry.tabs).is_open(&client) {
-                        brief.secret_workflow(access, &client, r);
-                    }
+                    let tabs = &entry.tabs;
+                    entry.events.brief_secrets(tabs, access, &client, r);
                 }
                 Some(running)
             }
@@ -4891,12 +4944,10 @@ impl Service {
         if Self::hides_passwords(entry, access)
             && let Some(i) = &mut info
         {
-            match ws.typed_passwords(&tab).await {
-                Ok(passwords) => {
-                    let known = entry.events.tab_secrets.typed(&client);
-                    secrets::hide_page(&passwords, known.as_deref(), &mut i.url, &mut i.title);
-                }
-                Err(_) => info = None,
+            let known = entry.events.tab_secrets.typed(&client);
+            let hidden = held::page(&**ws, &tab, known.as_deref(), &mut i.url, &mut i.title);
+            if hidden.await.is_err() {
+                info = None;
             }
         }
         let evidence = self.capture(entry, ws, epoch, &tab, redactor.clone()).await;
@@ -4960,6 +5011,7 @@ impl Service {
             | Op::AttachProfile
             | Op::AttachApp { .. }
             | Op::AnswerAppRequest { .. }
+            | Op::ListDownloads
             | Op::DetachApp
             | Op::JournalList
             | Op::JournalShow { .. }
@@ -5010,8 +5062,8 @@ impl Service {
                 let tab = TabId(tab);
                 let mut info = ws.tab_info(&tab).await.map_err(fail)?;
                 if hides {
-                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
-                    secrets::hide_page(&passwords, None, &mut info.url, &mut info.title);
+                    let hidden = held::page(&**ws, &tab, None, &mut info.url, &mut info.title);
+                    hidden.await.map_err(fail)?;
                 }
                 Ok(Reply::TabInfo {
                     title: self.untrusted(&info.url, info.title),
@@ -5023,17 +5075,21 @@ impl Service {
                 })
             }
             Op::ListTabs => {
-                let mut tabs = Vec::new();
-                for (tab, mut info) in ws.list_tabs().await.map_err(fail)? {
-                    if Self::hides_passwords(entry, access) {
+                let hides = Self::hides_passwords(entry, access);
+                let listed = ws.list_tabs().await.map_err(fail)?.into_iter();
+                // At once: an app is asked about each.
+                let shown = futures_util::future::join_all(listed.map(async |(tab, mut info)| {
+                    let (url, title) = (&mut info.url, &mut info.title);
+                    if hides && held::page(&**ws, &tab, None, url, title).await.is_err() {
                         // One that closed meanwhile is not listed.
-                        let Ok(passwords) = ws.typed_passwords(&tab).await else {
-                            continue;
-                        };
-                        secrets::hide_page(&passwords, None, &mut info.url, &mut info.title);
+                        return None;
                     }
-                    tabs.push(self.tab_entry(entry, epoch, tab, info));
-                }
+                    Some((tab, info))
+                }));
+                let entries = shown.await.into_iter().flatten();
+                let mut tabs: Vec<_> = entries
+                    .map(|(tab, info)| self.tab_entry(entry, epoch, tab, info))
+                    .collect();
                 mark_crashed(&**ws, &mut tabs).await;
                 Ok(Reply::Tabs { tabs })
             }
@@ -5295,12 +5351,16 @@ impl Service {
                 })?;
                 let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                 let secrets = &entry.events.tab_secrets;
-                let known = secrets.known(&client_tab(tab.0, epoch), &passwords);
+                let client = client_tab(tab.0.clone(), epoch);
+                // Next to what an app hid can be the rest of a workflow's secret.
+                let marked = secrets.typed(&client).is_some()
+                    && ws.hidden_by_app(&tab, &[]).await.map_err(fail)?.is_some();
+                let known = secrets.known(&client, &passwords);
                 Ok(Reply::Inspected(Box::new(inspect::reply(
                     found,
                     role,
                     selector,
-                    known.as_deref(),
+                    (known.as_deref(), marked),
                     self.nonce.clone(),
                     max as usize,
                 ))))
@@ -5345,8 +5405,8 @@ impl Service {
                 // this is the readback's origin.
                 let mut url = ws.tab_info(&tab).await.map_err(fail)?.url;
                 if Self::hides_passwords(entry, access) {
-                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
-                    secrets::hide_address(&passwords, None, &mut url);
+                    let hidden = held::address(&**ws, &tab, None, &mut url);
+                    hidden.await.map_err(fail)?;
                 }
                 let value = ws.fill(&tab, &r#ref, &text).await.map_err(fail)?;
                 Ok(Reply::Filled {
@@ -5369,8 +5429,8 @@ impl Service {
                 // Read before the change, as for a fill.
                 let mut url = ws.tab_info(&tab).await.map_err(fail)?.url;
                 if Self::hides_passwords(entry, access) {
-                    let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
-                    secrets::hide_address(&passwords, None, &mut url);
+                    let hidden = held::address(&**ws, &tab, None, &mut url);
+                    hidden.await.map_err(fail)?;
                 }
                 let selected = ws
                     .select_option(&tab, &r#ref, &option)
@@ -5803,9 +5863,12 @@ impl Service {
                 let (real, url) = shown.address(&info.url).await;
                 let hidden = url != real;
                 let page = secrets::page_id(&self.page_key, &real);
-                let dom = match shown.known().await {
-                    Some(known) => entry.anchors.hide(&known, &page, dom),
-                    None => dom,
+                let dom = if hides {
+                    let mut texts = anchors::texts(&dom);
+                    shown.texts(&mut texts).await;
+                    entry.anchors.hide(&page, dom, texts)
+                } else {
+                    dom
                 };
                 let dom = self.untrusted(&url, dom);
                 let mut anchor = ElementAnchor::from_pick(url, dom);
@@ -6069,6 +6132,7 @@ impl Service {
                     text,
                     pick: None,
                     status: NoteStatus::Draft,
+                    unreached: false,
                     screenshot,
                     answer: None,
                 };
@@ -6113,8 +6177,27 @@ impl Service {
                         entry.events.send(Event::NoteLocked { note });
                     }
                 }
-                let notes = store.list(epoch, drafts, access.writes_for_person(), reaches);
+                let mut notes = store.list(epoch, drafts, access.writes_for_person(), reaches);
+                if access.writes_for_person() {
+                    let shares = entry.pairing.shared_tabs();
+                    store.mark_unreached(&mut notes, |tab, sent| {
+                        entry.events.claims.held_by_joined(tab)
+                            || shares.iter().any(|(_, share)| {
+                                sent.reaches(share.notes_after)
+                                    && lock(&entry.tabs).within(share, tab)
+                            })
+                    });
+                }
                 Ok(store.answer_with_all(notes, hides))
+            }
+            Op::NoteSendAgain { note } => {
+                if !access.writes_for_person() {
+                    return Err(forbidden("only the person sends a note again").into());
+                }
+                let mut store = lock(&entry.notes);
+                let note = store.send_again(epoch, &note)?;
+                entry.events.send(note_changed(&note));
+                Ok(store.answer_with(note, hides))
             }
             Op::NoteEdit {
                 note,
@@ -7187,6 +7270,7 @@ impl Service {
             can_go_back: info.can_go_back,
             can_go_forward: info.can_go_forward,
             agent: None,
+            shared_with: Vec::new(),
             opener: info.opener.map(|opener| opener.0),
             crashed: false,
         }
@@ -7632,9 +7716,7 @@ impl Service {
                 // The shared tab's descendants lose the agent's mark too.
                 // Marks lock before the tab lifecycle lock held here.
                 let (stream, shares) = (stream.clone(), shares.clone());
-                tokio::spawn(async move {
-                    stream.marks.drop_ended(&shares, |e| stream.send(e));
-                });
+                tokio::spawn(async move { stream.shares_ended(&shares) });
             }
         }));
         WorkspaceEntry {
@@ -8389,7 +8471,7 @@ impl Service {
             return;
         }
         // Before the first wait: a caller that hangs up there ends this call.
-        drop_ended_marks(ws);
+        ws.events.drop_ended_marks(&ws.pairing);
         let overlays = {
             let mut grants = self.grants.write().await;
             digests
@@ -9150,10 +9232,25 @@ impl Service {
         if w.session.is_closed() {
             return Err(invalid());
         }
-        let (mut share, handover, approval) = w
-            .pairing
-            .claim_tab(&code, || self.mint_grant())
-            .ok_or_else(invalid)?;
+        let claimed = {
+            // Whoever lists the notes sees the grant with its notes or not at
+            // all. Announced under the lock, as `NoteSend` does.
+            let mut store = lock(&w.notes);
+            let mut sent = Vec::new();
+            let hand_over = |handover: &notes::Handover| {
+                let (before, handed) = store.hand_over(handover);
+                sent = handed;
+                before
+            };
+            let claimed = (w.pairing).claim_tab(&code, || self.mint_grant(), hand_over);
+            // Not in `hand_over`: it runs under the pairing lock, and a send
+            // takes one that is held while others wait for that.
+            for note in &sent {
+                w.events.send(note_changed(note));
+            }
+            claimed
+        };
+        let (share, approval) = claimed.ok_or_else(invalid)?;
         let pairing::Approval {
             grant,
             token,
@@ -9163,15 +9260,7 @@ impl Service {
         // The window marks the shared tab with its agent from the claim on,
         // in place of whichever agent acted there before.
         mark_tab(&w, &share.root, &grant, marks::Use::Acted);
-        {
-            // Announced under the lock, as `NoteSend` does.
-            let mut store = lock(&w.notes);
-            let (before, sent) = store.hand_over(&handover);
-            share.notes_after = before;
-            for note in &sent {
-                w.events.send(note_changed(note));
-            }
-        }
+        w.events.send(Event::SharesChanged);
         grants.insert(
             digest,
             Grant::Workspace(
@@ -9225,7 +9314,7 @@ impl Service {
             Op::StopSharing { tab } => {
                 self.forget_tab_tokens(ws.pairing.stop_sharing(&canonical_tab(tab)));
                 // The window's row loses the agent's mark at once.
-                drop_ended_marks(ws);
+                ws.events.shares_ended(&ws.pairing);
                 Ok(Reply::Done)
             }
             Op::SetJoinable { title, profile } => {
@@ -9306,7 +9395,7 @@ impl Service {
                 Ok(Reply::Grants { grants })
             }
             Op::RevokeGrant { grant, .. } => {
-                let mut revoked = ws.pairing.revoke(grant);
+                let mut revoked = ws.events.revoke(&ws.pairing, grant);
                 if revoked.is_err() && !ws.service_host {
                     revoked = self.revoke_in_spaces(grant).await;
                 }
@@ -9408,11 +9497,16 @@ impl TabScope<'_> {
 
 struct EventView<'a> {
     host: bool,
+    /// The person's window, or an app of theirs.
+    person: bool,
     tab: Option<TabScope<'a>>,
 }
 
 impl EventView<'_> {
     fn filter(&self, mut event: Event) -> Option<Event> {
+        if event == Event::SharesChanged {
+            return self.person.then_some(event);
+        }
         if let Some(scope) = &self.tab {
             let tab = match &mut event {
                 Event::NoteChanged { note, .. } => {
@@ -10497,54 +10591,45 @@ impl<'a> Shown<'a> {
         }
         // First: a close of the tab takes them with it.
         let typed = self.entry.events.tab_secrets.typed(&self.client);
-        let passwords = self.ws.typed_passwords(&self.tab).await;
-        hidden_error(e, passwords, typed.as_deref())
+        held::error(self.ws, &self.tab, typed.as_deref(), e).await
+    }
+
+    /// Hides it in what the page says.
+    async fn texts(&self, texts: &mut [String]) {
+        if !self.hides {
+            return;
+        }
+        let known = self.known().await;
+        let hidden = held::texts(self.ws, &self.tab, known.as_deref(), texts);
+        if hidden.await.is_err() {
+            texts.iter_mut().for_each(|t| SECRET_MARK.clone_into(t));
+        }
+    }
+
+    /// Hides it in a dialog of the tab.
+    async fn dialog(&self, dialog: &mut Dialog) {
+        if !self.hides {
+            return;
+        }
+        let known = self.known().await;
+        let hidden = held::dialog(self.ws, &self.tab, known.as_deref(), dialog);
+        if hidden.await.is_err() {
+            secrets::Redactor::everything().dialog(dialog);
+        }
     }
 
     /// An address of the tab, with the one [`Op::TabInfo`] would answer.
     async fn address(&self, url: &str) -> (String, String) {
         let mut shown = url.to_owned();
         if self.hides {
-            match self.ws.typed_passwords(&self.tab).await {
-                Ok(passwords) => {
-                    let typed = self.entry.events.tab_secrets.typed(&self.client);
-                    secrets::hide_address(&passwords, typed.as_deref(), &mut shown);
-                }
-                Err(_) => SECRET_MARK.clone_into(&mut shown),
+            let typed = self.entry.events.tab_secrets.typed(&self.client);
+            let hidden = held::address(self.ws, &self.tab, typed.as_deref(), &mut shown);
+            if hidden.await.is_err() {
+                SECRET_MARK.clone_into(&mut shown);
             }
         }
         (url.to_owned(), shown)
     }
-}
-
-/// The error `e` of a call on a tab, which can name an address or an element of
-/// the page, without the values of `known` and what the tab's password fields
-/// held. When that is not known, why is all the error says next to its code.
-pub(crate) fn hidden_error(
-    mut e: ErrorBody,
-    passwords: clast_browser_engine::Result<Vec<String>>,
-    known: Option<&secrets::Redactor>,
-) -> ErrorBody {
-    // The service's and the browser's own words.
-    if matches!(
-        e.code,
-        ErrorCode::UnknownTab
-            | ErrorCode::TabClosed
-            | ErrorCode::BrowserCrashed
-            | ErrorCode::PageCrashed
-            | ErrorCode::HostUnavailable
-            | ErrorCode::UnderHumanControl
-            | ErrorCode::StaleRef
-            | ErrorCode::UnknownRef
-    ) {
-        return e;
-    }
-    match passwords {
-        Ok(passwords) => secrets::hide_error(&passwords, known, &mut e),
-        Err(EngineError::UnknownTab(_)) => e.message = "the tab closed during the call".into(),
-        Err(gone) => e.message = error(gone).message,
-    }
-    e
 }
 
 /// Hides in a reply what the password fields of its tab, `shown`, held. Each
@@ -10552,10 +10637,8 @@ pub(crate) fn hidden_error(
 async fn hide_held(shown: Option<&Shown<'_>>, reply: &mut Reply) {
     match reply {
         Reply::DialogOpen { dialog } => {
-            if let Some(shown) = shown
-                && let Some(known) = shown.known().await
-            {
-                known.dialog(dialog);
+            if let Some(shown) = shown {
+                shown.dialog(dialog).await;
             }
         }
         // Hidden where the reply is made: before it is cut to a size or
@@ -10619,6 +10702,7 @@ async fn hide_held(shown: Option<&Shown<'_>>, reply: &mut Reply) {
         | Reply::CertificateHosts(_)
         | Reply::TestSetup(_)
         | Reply::TestSignIn(_)
+        | Reply::Downloads { .. }
         | Reply::Accessibility(_)
         | Reply::Recording(_)
         | Reply::Usage(_)
@@ -10768,6 +10852,7 @@ fn named_note(op: &Op) -> Option<&str> {
         | Op::NoteAnswerAt { note, .. }
         | Op::NoteResolve { note }
         | Op::NoteReopen { note }
+        | Op::NoteSendAgain { note }
         | Op::NoteImage { note, .. }
         | Op::NoteRoundImage { note, .. } => Some(note),
         _ => None,
@@ -10895,10 +10980,8 @@ async fn pinned_texts(shown: &Shown<'_>, pinned: &notes::Pinned) -> [(String, St
     let mut label = element.text.clone();
     // The engine hid them in the line of a snapshot, not in the picker's
     // anchor.
-    if pinned.dom.is_some()
-        && let Some(known) = shown.known().await
-    {
-        known.str(&mut label);
+    if pinned.dom.is_some() {
+        shown.texts(std::slice::from_mut(&mut label)).await;
     }
     [
         shown.address(&pinned.url).await,
@@ -11062,8 +11145,12 @@ fn client_tabs(reply: Reply, epoch: u32, workspace: &str) -> Reply {
 /// tab; agents learn nothing of each other's grants.
 fn marked<C>(ws: &WorkspaceEntry<C>, access: &Access, mut reply: Reply) -> Reply {
     if let (Access::Host, Reply::Tabs { tabs }) = (access, &mut reply) {
+        let shares = ws.pairing.shared_tabs();
         for t in tabs {
             t.agent = ws.events.marks.of(&t.tab, &ws.pairing);
+            let scope = lock(&ws.tabs);
+            let has = shares.iter().filter(|(_, s)| scope.within(s, &t.tab));
+            t.shared_with = has.map(|(agent, _)| agent.clone()).collect();
         }
     }
     if let (Access::Tab { share, .. }, Reply::Tabs { tabs }) = (access, &mut reply) {
@@ -11088,12 +11175,6 @@ fn mark_tab<C>(ws: &WorkspaceEntry<C>, tab: &str, grant: &str, how: marks::Use) 
     let publish = |e| ws.events.send(e);
     let marks = &ws.events.marks;
     marks.set(tab, (grant, how), &ws.pairing, open, publish);
-}
-
-/// Takes the marks of `ws`'s ended grants off its tabs.
-fn drop_ended_marks<C>(ws: &WorkspaceEntry<C>) {
-    let publish = |e| ws.events.send(e);
-    ws.events.marks.drop_ended(&ws.pairing, publish);
 }
 
 /// Longest page-controlled URL kept in a buffered event, as the engine
@@ -11402,6 +11483,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::AttachProfile
         | Op::AttachApp { .. }
         | Op::AnswerAppRequest { .. }
+        | Op::ListDownloads
         | Op::DetachApp
         | Op::JournalList
         | Op::JournalShow { .. }
@@ -11440,6 +11522,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteAnswer { .. }
         | Op::NoteResolve { .. }
         | Op::NoteReopen { .. }
+        | Op::NoteSendAgain { .. }
         | Op::NoteImage { .. }
         | Op::ListJoinable
         | Op::OpenBrowser
@@ -11521,6 +11604,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }
         | Op::NoteReopen { .. }
+        | Op::NoteSendAgain { .. }
         | Op::NoteImage { .. }
         | Op::NoteClaims { .. } => None,
         Op::CreateWorkspace { .. }
@@ -11536,6 +11620,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::AttachProfile
         | Op::AttachApp { .. }
         | Op::AnswerAppRequest { .. }
+        | Op::ListDownloads
         | Op::DetachApp
         | Op::JournalList
         | Op::JournalShow { .. }
@@ -11638,6 +11723,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::RevokeSiteSignin { .. }
         | Op::Receipt { .. } => return None,
         Op::RequestSiteSignin { .. } => Capability::SiteCookies,
+        Op::ListDownloads => Capability::Downloads,
         Op::SaveTestSignIn { .. } | Op::RestoreTestSignIn { .. } | Op::DeleteTestSignIn { .. } => {
             Capability::TestSignIn
         }
@@ -11685,6 +11771,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }
         | Op::NoteReopen { .. }
+        | Op::NoteSendAgain { .. }
         | Op::NoteImage { .. } => return None,
         Op::NoteCreate { .. } => Capability::Snapshot,
         Op::NotePick { .. } | Op::NoteAnswer { .. } | Op::NoteAnswerAt { .. } => {

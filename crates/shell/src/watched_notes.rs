@@ -22,6 +22,13 @@ const GRANT_NAME: &str = "Clast Browser notes";
 /// How long an Add waits for the pick of the click before it.
 pub(crate) const PICK_WAIT: Duration = Duration::from_secs(2);
 
+/// What a click that a dialog of the page refuses tells the person.
+const DIALOG_OPEN: &str =
+    "The page opened a dialog. Cancel the pick, so that the agent can answer it.";
+
+/// How long a window that left holds the tab for its outline to go.
+const CLEAR_WAIT: Duration = Duration::from_secs(1);
+
 pub enum Command {
     Act(NotesAction),
     /// The person's pointer over the page while they annotate.
@@ -89,32 +96,39 @@ pub async fn run<T: Send>(
     };
     let served = async {
         let mut notes = Annotator::connect(&app, &workspace, tab).await?;
-        if !send(notes.session.frame(), None, Done::Other).await {
-            return Ok(());
-        }
-        loop {
-            let work = tokio::select! {
-                command = commands.recv() => match command {
-                    Some(command) => coalesce(command, &mut commands),
-                    // The window is done with the tab.
-                    None => return Ok(()),
-                },
-                event = notes.session.recv() => vec![Work::Event(event?)],
-            };
-            for work in work {
-                let done = Done::of(&work);
-                let input = matches!(work, Work::Command(Command::Input(_)));
-                let error = notes.work(work).await?;
-                // A pointer move alone changes nothing the window draws.
-                let moved = std::mem::take(&mut notes.moved);
-                if input && error.is_none() && !moved {
-                    continue;
-                }
-                if !send(notes.session.frame(), error, done).await {
-                    return Ok(());
+        let served = async {
+            if !send(notes.session.frame(), None, Done::Other).await {
+                return Ok(());
+            }
+            loop {
+                let work = tokio::select! {
+                    command = commands.recv() => match command {
+                        Some(command) => coalesce(command, &mut commands),
+                        // The window is done with the tab.
+                        None => return Ok(()),
+                    },
+                    event = notes.session.recv() => vec![Work::Event(event?)],
+                };
+                for work in work {
+                    let done = Done::of(&work);
+                    let input = matches!(work, Work::Command(Command::Input(_)));
+                    let error = notes.work(work).await?;
+                    // A pointer move alone changes nothing the window draws.
+                    let moved = std::mem::take(&mut notes.moved);
+                    if input && error.is_none() && !moved {
+                        continue;
+                    }
+                    if !send(notes.session.frame(), error, done).await {
+                        return Ok(());
+                    }
                 }
             }
         }
+        .await;
+        // The tab stays held until this ends.
+        let cleared = notes.session.clear_outline(&notes.tab);
+        let _ = tokio::time::timeout(CLEAR_WAIT, cleared).await;
+        served
     }
     .await;
     let served: Result<()> = served;
@@ -209,7 +223,21 @@ impl Annotator {
     async fn work(&mut self, work: Work) -> Result<Option<String>> {
         let done = match work {
             Work::Command(Command::Act(action)) => self.act(action).await,
-            Work::Command(Command::Input(input)) => self.input(input).await,
+            Work::Command(Command::Input(input)) => {
+                let click = matches!(input, DriveInput::Click { .. });
+                match self.input(input).await {
+                    // The refusal is written for an agent. A click that does
+                    // nothing says why, and a move or a scroll does not.
+                    Err(error) if error.code() == Some(ErrorCode::DialogOpen) => match click {
+                        true => Err(Error::Service(ErrorBody {
+                            code: ErrorCode::DialogOpen,
+                            message: DIALOG_OPEN.into(),
+                        })),
+                        false => Ok(()),
+                    },
+                    driven => driven,
+                }
+            }
             Work::Event(SessionEvent::Browser(event)) => self.apply(&event).await,
             Work::Event(_) => Ok(()),
         };

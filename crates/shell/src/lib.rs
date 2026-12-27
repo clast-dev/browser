@@ -373,7 +373,11 @@ impl Session {
                 self.markers.host_changed();
                 self.refresh_notes().await;
             }
-            Event::NoteChanged { .. } | Event::NoteLocked { .. } => self.refresh_notes().await,
+            // Who has a tab, or its notes, decides which notes nobody has.
+            Event::NoteChanged { .. }
+            | Event::NoteLocked { .. }
+            | Event::NotesClaimed { .. }
+            | Event::SharesChanged => self.refresh_notes().await,
             Event::TabClosed { tab } => {
                 self.notes.closed(tab);
                 self.markers.set_asleep(&Tab(tab.clone()), false);
@@ -381,10 +385,12 @@ impl Session {
             }
             Event::TabOpened { .. } => self.schedule_markers(),
             // Markers follow the active page's document, and an element
-            // they point at leaving it. A pick outlines its element.
+            // they point at leaving it. A pick outlines its element. Under a
+            // dialog a window that leaves takes all of them away.
             Event::NavigationCommitted { tab, .. }
             | Event::UrlChanged { tab, .. }
             | Event::NoteAnchorLost { tab }
+            | Event::DialogClosed { tab }
             | Event::Picked { tab, .. }
             | Event::PickCancelled { tab }
             | Event::LoadState {
@@ -470,6 +476,8 @@ pub const PERSONAL_COPIED: &str = "Copied for an agent. Paste it into the agent 
     It can act here with your sign-ins.";
 pub const PERSONAL_SHARED: &str = "An agent has this tab and can act with your sign-ins. \
     Right-click the tab to take control or stop sharing.";
+pub const PERSONAL_SHARED_MORE: &str = "Several agents have this tab and can act with your \
+    sign-ins. Right-click the tab to take control or stop sharing.";
 pub const PERSONAL_CRASHED: &str = "This page crashed. Choose Reload to load it again.";
 pub const PERSONAL_ANNOTATED: &str = "The agent waits while you annotate.";
 pub const PERSONAL_HELD: &str = "You have control and the agent waits. \
@@ -492,17 +500,32 @@ pub fn reads_notes(
     holder: Option<&str>,
 ) -> bool {
     let acts = |grant: &str| row.agent.as_ref().is_some_and(|agent| agent.grant == grant);
+    let shared = |grant: &str| row.shared_with.iter().any(|agent| agent.grant == grant);
     holder.is_some()
         || shares_tab(grants, &row.tab)
-        || grants.iter().filter(|grant| !grant.own_space).any(|grant| {
-            grant.connected
-                && match grant.role {
-                    clast_browser_sdk::JoinRole::Agent => true,
-                    // It holds the tab that opened this one.
-                    clast_browser_sdk::JoinRole::Tab => acts(&grant.grant),
-                    _ => false,
-                }
-        })
+        || joined(grants)
+        // It holds the tab that opened this one. An older service tells only
+        // once it acts here.
+        || grants.iter().any(|grant| shared(&grant.grant))
+        || connected(grants, clast_browser_sdk::JoinRole::Tab).any(|grant| acts(&grant.grant))
+}
+
+/// Whether an agent that joined the window is connected: it reads the notes of
+/// every tab, also those sent before it came.
+pub fn joined(grants: &[clast_browser_sdk::GrantEntry]) -> bool {
+    connected(grants, clast_browser_sdk::JoinRole::Agent)
+        .next()
+        .is_some()
+}
+
+fn connected(
+    grants: &[clast_browser_sdk::GrantEntry],
+    role: clast_browser_sdk::JoinRole,
+) -> impl Iterator<Item = &clast_browser_sdk::GrantEntry> {
+    let here = move |grant: &&clast_browser_sdk::GrantEntry| {
+        !grant.own_space && grant.connected && grant.role == role
+    };
+    grants.iter().filter(here)
 }
 
 /// `copied`, the notice of a copied code, with what becomes of the `notes`
@@ -800,6 +823,10 @@ mod tests {
             &row(Some("g1")),
             None
         ));
+        // Another agent acted there last.
+        let mut opened = row(Some("g2"));
+        opened.shared_with = row(Some("g1")).agent.into_iter().collect();
+        assert!(reads_notes(&[tab_grant("t2", false)], &opened, None));
     }
 
     #[test]

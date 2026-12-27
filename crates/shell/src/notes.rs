@@ -55,6 +55,8 @@ pub enum NotesAction {
     },
     Resolve(String),
     Reopen(String),
+    /// A sent note that no agent has goes to those the tab has now.
+    SendAgain(String),
     /// Show a note's element: scroll to it and outline it while the note
     /// stays open. `None` closes the open note.
     Open(Option<String>),
@@ -455,7 +457,7 @@ impl NotesFrame {
     }
 
     /// Adds a pick of the element at `bounds` on `tab`.
-    #[cfg(all(test, any(target_os = "linux", windows)))]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
     pub(crate) fn pick_for_test(&mut self, tab: &Tab, bounds: clast_browser_sdk::Bounds) {
         let annotation = self.annotations.entry(tab.0.clone()).or_default();
         annotation.picks += 1;
@@ -1024,8 +1026,8 @@ impl Session {
         let requests = self.tabs.requests();
         if repick.picking {
             if let Err(error) = requests.pick_cancel(&repick.tab).await {
-                // It still runs, as under a dialog: the person can cancel it
-                // again, and what they pick has a place to go.
+                // It still runs: the person can cancel it again, and what they
+                // pick has a place to go.
                 self.notes.repick = Some(repick);
                 return Err(error);
             }
@@ -1277,6 +1279,9 @@ impl Session {
             }
             NotesAction::Reopen(id) => {
                 self.tabs.requests().notes().reopen_note(&id).await?;
+            }
+            NotesAction::SendAgain(id) => {
+                self.tabs.requests().notes().send_note_again(&id).await?;
             }
         }
         self.refresh_notes().await;
@@ -1531,6 +1536,23 @@ impl Session {
         self.start_markers();
     }
 
+    /// Takes the outline of an unfinished note off the page when the window
+    /// leaves the tab. The badges can be another window's too, and stay, but
+    /// under a dialog only an empty set gets through.
+    pub(super) async fn clear_outline(&mut self, tab: &Tab) {
+        self.markers.jobs.shutdown().await;
+        if !self.markers.outlined.contains(&tab.0) {
+            return;
+        }
+        let ids = self.notes.marker_ids(tab);
+        let requests = self.tabs.requests();
+        if let Err(error) = requests.notes().set_note_markers(tab, &ids).await
+            && error.code() == Some(ErrorCode::DialogOpen)
+        {
+            let _ = requests.notes().set_note_markers(tab, &[]).await;
+        }
+    }
+
     pub(super) fn start_markers(&mut self) {
         if !self.markers.ready() {
             return;
@@ -1695,6 +1717,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status: NoteStatus::Draft,
             screenshot: false,
             answer: None,
@@ -1794,6 +1817,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status: NoteStatus::Resolved,
             screenshot: true,
             answer: None,
@@ -2082,6 +2106,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status: NoteStatus::Answered,
             screenshot: false,
             answer: Some(answer.clone()),
@@ -2155,6 +2180,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status,
             screenshot: false,
             answer: None,

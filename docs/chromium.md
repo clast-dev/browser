@@ -115,7 +115,11 @@ size, its form input and its sign-ins.
 - Annotating gives no agent access. Your notes stay on this Mac until you
   choose **Send** while an agent has the tab, or hand the tab over with **Copy
   for Agent** in the Notes panel. **Send** reaches every agent that has the
-  tab, a code only the agent that claims it. A closed tab's notes move to **Other tabs**.
+  tab, a code only the agent that claims it. A sent note
+  that is still waiting says **No agent has this** once its agent lost the tab.
+  **Copy for Agent** hands it over again. An agent that got the tab without it
+  has it after **Send again** on its card, which reaches every agent that has
+  the tab. A closed tab's notes move to **Other tabs**.
   All go once the last tab that you shared or annotated closes, or the app or
   the service quits.
 - The agent that claims the code reaches this tab and the tabs its pages
@@ -131,7 +135,7 @@ size, its form input and its sign-ins.
   size. It can go to `http` and `https` addresses only, as you can from the
   address field, so files and Chromium's own settings pages stay out of reach.
 - Two agents can have one tab: one through its own code, the other because its
-  tab opened it. **Take control** pauses both.
+  tab opened it. The tab's row shows both, and **Take control** pauses both.
 - A tab in an isolated session cannot be shared or annotated.
 
 The Chromium runtime can also run on Unix without the Mac window.

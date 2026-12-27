@@ -1069,6 +1069,7 @@ tab=$(clast-browser open http://127.0.0.1:8000/counter.html)
 clast-browser snapshot "$tab"
 clast-browser click "$tab" e1
 clast-browser tabs
+clast-browser downloads                      # what became of each, and its path if shared
 clast-browser close "$tab"
 ```
 
@@ -1767,7 +1768,8 @@ While a dialog is open on a tab, every other change to it, from any
 connection, answers `dialog_open` before anything runs: `navigate`, `back`,
 `forward`, `reload`, `stop`, `click`, `type`, `press`, `fill`,
 `select_option`, `paste`, `pointer` (every gesture), `key_down`, `key_up`,
-`pick_start`, `pick_cancel` and workflows. Only `answer_dialog` and closing the tab pass. On Chromium
+`pick_start` and workflows. Only `answer_dialog`, `pick_cancel` and closing the
+tab pass. On Chromium
 the page is blocked, so reads that need it (`snapshot`, `screenshot`,
 `response_body`, `scripts`, a workflow's `wait` and `assert`) fail at once with
 `dialog_open` instead of hanging; tab info, the tab list, console and
@@ -1815,7 +1817,7 @@ stream ID.
   and `{ kind: "files", multiple }`. The URL, filename and origin hide
   passwords copied from the page. Treat the filename as untrusted display text.
   `by_person` says whether a person had taken the tab over when its page asked.
-- `answer_app_request { request, answer }` and `detach_app` are the only
+- `answer_app_request { request, answer, share_path? }` and `detach_app` are the only
   operations on an attached connection. An answer is `{ kind: "save", path, replace }`,
   `{ kind: "files", paths }` or `{ kind: "refuse" }`. The first valid one
   returns `done`. Paths are absolute on the service's machine.
@@ -1874,7 +1876,27 @@ or `timeout`, `finished` for a saved download, or `failed` for one that
 broke off or could not be saved. The call that caused the activity or the
 tab's next agent call carries the same fields in a `file_activity` notice.
 The CLI and MCP print it.
-Local paths are private to the app's answer.
+
+`list_downloads` returns `downloads { downloads }`, the workspace's latest 64,
+oldest first, and starts no browser. Each has an `id` that grows, the `tab`
+whose page began it, and a `state`: `asked`, `saving`, `finished`, `no_app`,
+`refused`, `timeout`, `cancelled` (its page went first) or `failed`. A download
+is listed once the browser reports it, a moment after the click. The list
+goes with the workspace, and a shared-tab grant cannot read it. Use
+`clast-browser downloads`, MCP's `downloads` or the SDK's
+`Client::list_downloads`.
+
+The local path stays with the app unless it shares it: `answer_app_request`
+takes `share_path: true` with a `save`, and the SDK calls that
+`AppHost::save_for_agents`. A `finished` download then has its `path`, on the
+service's machine. No other state shows one, and neither does the list that a
+feature or app grant reads. An older service ignores `share_path`, saves the
+file and has no `list_downloads`.
+
+An agent never answers for the app, and none of its calls wait for the answer.
+Without an app a download is refused at once, also in a private test workspace
+(`--unattended`). Saving without an app would need an authorization policy of
+its own, which does not exist.
 
 WebKit differs in three points. A download loads nothing until its answer, so
 a server that waits too long can end it. It leaves nothing to look for when
@@ -2929,6 +2951,8 @@ requests. Events come in order, from the subscribe on:
   in flight at the crash, the next call or the idle check notices it.
 - `note_changed`: a note was sent or changed status (see [Notes](#notes)),
   with its `tab`. Creating a draft sends nothing.
+- `shares_changed`, to the person's clients only: an agent came to a shared tab or
+  lost it (see [An agent in a shared tab](#an-agent-in-a-shared-tab)).
 
 Events never cross workspaces. Tab ids are the ones the client uses (`t1@1`
 after a restart), and the stream outlasts restarts and crashes.
@@ -2945,7 +2969,8 @@ A tab that closes itself (`window.close`) sends no `tab_closed`; the next
 ## Element picker
 
 `pick_start` (SDK: `Client::pick_start`) lets a person point at an element in
-a tab. The page shows a hover highlight; a click picks the element under the
+a tab. The page shows a hover highlight, which an agent's screenshots and the
+captures of notes leave out on Chromium; a click picks the element under the
 pointer and Escape cancels. A disabled control is picked like any element, and
 a click in a frame picks the frame. The call returns
 at once, and the result is one event on the `subscribe` stream:
@@ -2957,6 +2982,9 @@ at once, and the result is one event on the `subscribe` stream:
 - `pick_cancelled`: Escape, `pick_cancel` (a no-op when no pick runs), a
   navigation, an element that could not be named, or a hosted WebKit view
   sleeping or losing its host.
+
+`pick_cancel` also ends a pick while the page has a dialog open. The overlay
+then goes with the dialog, before any later input.
 
 One pick per tab: another start answers `busy`. The overlay is one
 engine-neutral script (`crates/engine/src/picker.js`) in a closed shadow root,
@@ -3023,6 +3051,10 @@ takes a `ref` from the supplied tab revision, an optional `badge`
 string capped at 32 characters, and an `outline` flag. The reply lists refs
 under `drawn`, `hidden` (connected, with no mark in the viewport), and
 `missing` (no live element). A stale tab revision answers `stale_revision`.
+A badge sits above its element, or below one at the top of the viewport, or
+inside one that fills it. The
+badges of a layer go side by side, 2 pixels apart, and overlap only when the
+viewport has no room left for that.
 
 Setting items replaces only that grant's layer on the tab. An empty set
 or `clear_overlay` removes it. Connections sharing a grant share its layer.
@@ -3656,17 +3688,23 @@ as the label `Password` is also the start of `Password1`. The journal hides the 
 On WebKit the Mac app hides them itself and does not tell them to the service,
 which only learns that they changed, for [`since`](#only-what-changed), and how the
 page's address may be shown. Events still give the service the page's real address
-and title, which can hold a copy. A text of a WebKit snapshot that is cut off at 256
+and title, which can hold a copy, so it asks the app how to show each before a reply
+has it. A text of a WebKit snapshot that is cut off at 256
 characters does not end in the start of one either. With a workflow's secrets, and
 in the journal, a name, value or description there with a hidden password in it is
 hidden whole, and so is what follows the origin of an address with one.
 A workflow's `text` conditions, and saved steps that find an element by role and
 name, look in the snapshot, so they do not find such a value; `url` conditions
-use the tab's real address. On Chromium, tab info, tab lists, workflow reports and the notice
-that a tab was loaded again, also as an event, hide the same values in URLs and
-titles, and so do dialogs, the summary of a performance trace, the addresses
-in notes, and the errors of calls on the tab and of workflow steps. Element
-anchors hide them on WebKit too. An error of a tab that closed meanwhile keeps its code, and its message says
+use the tab's real address. On Chromium and hosted WebKit, and for a personal
+Chromium tab that the Mac app shares, tab info, tab lists, workflow reports and the
+notice that a tab was loaded again, also as an event, hide the same values in URLs and
+titles, and so do dialogs, the addresses in notes, the errors of calls on the tab
+and of workflow steps, `inspect`, and the summary of a performance trace on Chromium.
+Element anchors hide them too. While the app is gone, or takes more than 2 seconds
+to answer, an address shows only its site and a title nothing, unless the app hid
+something in the same text before. An app that starts again does not know what the
+fields held: only such a text is still hidden then. An app from before it could be
+asked shows them all. An error of a tab that closed meanwhile keeps its code, and its message says
 only that the tab closed. The person's app reads its notes with the real
 address, and so does an app that shows and drives tabs for them. A tab that a
 page opened hides what the tab it came from held too. The other events, the
@@ -3880,6 +3918,19 @@ A tab grant reaches the notes that came with its code and what the person sends
 on its tabs after the claim, edits, replies and reopened notes included. Other
 notes sent there before stay out of its reach, with their captures and history.
 
+To the person's clients, the window and an app's grant, `note_list` marks an
+open note `unreached` when no tab grant reaches it: the agent it went to is
+gone, or the one there now came later. A note on a tab whose notes an agent of
+the whole workspace claimed is never marked. An agent that joined the window
+reads a marked one all the same. `shares_changed` on their event stream says that a tab grant came or
+ended, so that they read the notes again. `note_send_again{note}` (SDK:
+`send_note_again`) sends an open note to every agent that has its tab now, with
+a new request revision.
+
+For the host token, `list_tabs` gives each tab `shared_with`: every agent that
+has it from a code, for the tab or for one whose page led to it, first to last.
+`shares_changed` says to read that again too.
+
 An agent claims a code with the MCP tool `claim_shared_tab{code}`, which
 replaces the server's workspace with the tab grant for every later call and
 returns the notes waiting on the tab, or
@@ -3940,7 +3991,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `watch`, `watch_clip`, `takeover`, `hand_back`, `drive`, `drive_end`, `watched_dialog` | Forbidden. |
 | `set_overlay`, `clear_overlay` | Forbidden. |
 | `note_ack`, `note_ack_at`, `note_answer`, `note_answer_at`, `note_image`, `note_round_image`, `note_pick_image`, `note_claims`, `note_claim`, `note_release` | Allowed for the notes in its reach. |
-| `note_create`, `note_send`, `note_edit`, `note_pick`, `note_pick_discard`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `set_note_markers` | Forbidden. |
+| `note_create`, `note_send`, `note_edit`, `note_pick`, `note_pick_discard`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `note_send_again`, `set_note_markers` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `attach_app`, `answer_app_request`, `detach_app` | Forbidden. The subscription can report path-free file activity for the shared tabs. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |

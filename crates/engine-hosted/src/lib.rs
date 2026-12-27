@@ -25,10 +25,10 @@ use clast_browser_engine::{
     HeldKey, InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding,
     LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
     RequestDetails, RequestStep, ResponseBody, Result, Screenshot, SelectedOption, SentBody,
-    StartCheck, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
+    ShownText, StartCheck, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
     TabObserver, TabStats, Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
 };
-use clast_browser_protocol as wire;
+use clast_browser_protocol::{self as wire, SECRET_MARK};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 mod cookies;
@@ -128,6 +128,14 @@ const DECLARABLE: &[Capability] = &[
 /// Bytes of a file per [`wire::HostOp::UploadChunk`], before base64: well
 /// inside the host connection's 64 MiB message.
 const UPLOAD_CHUNK: usize = 1 << 20;
+
+/// How long a host gets to hide passwords in what a reply says. It asks no
+/// page, so only one that hangs takes longer, and a list of tabs waits for it.
+const HIDE_WITHIN: Duration = Duration::from_secs(2);
+
+/// How many hidden texts a tab remembers, and the longest one.
+const MAX_HIDDEN: usize = 8;
+const MAX_HIDDEN_BYTES: usize = 8 << 10;
 
 /// How long a host gets to answer a call, and how long a host that missed
 /// a deadline may stay silent before it counts as gone.
@@ -475,6 +483,12 @@ struct Tab {
     key_press: Option<u64>,
     /// The tab whose page opened this one, as the host named it (#534).
     opener: Option<TabId>,
+    /// The last addresses and titles in which an app hid something, with what
+    /// it left, and the number of its connection. The next app does not know what
+    /// to hide in them.
+    hidden: VecDeque<(String, String, u64)>,
+    /// An app has shown a page in it, not only a saved address.
+    shown: bool,
 }
 
 impl Tab {
@@ -507,6 +521,8 @@ impl Tab {
             pointer_press: None,
             key_press: None,
             opener: None,
+            hidden: VecDeque::new(),
+            shown: false,
         }
     }
 
@@ -519,6 +535,52 @@ impl Tab {
             can_go_forward: self.can_go_forward,
             opener: self.opener.clone(),
         }
+    }
+
+    /// `texts` as an app last left them, or as `other` has them.
+    fn as_hidden(&self, texts: &[ShownText], other: fn(&ShownText) -> String) -> Vec<String> {
+        let shown = |text| self.was_hidden(text).unwrap_or_else(|| other(text));
+        texts.iter().map(shown).collect()
+    }
+
+    fn was_hidden(&self, text: &ShownText) -> Option<String> {
+        let mut earlier = self.hidden.iter();
+        let earlier = earlier.find(|(read, ..)| read == text.text())?;
+        Some(earlier.1.clone())
+    }
+
+    /// What of `text` to show, of which the app of connection `generation` left
+    /// `left`. Another app before it may have known of other passwords.
+    fn join_hidden(&mut self, text: &ShownText, left: String, generation: u64) -> String {
+        let at = self
+            .hidden
+            .iter()
+            .position(|(read, ..)| read == text.text());
+        let (left, generation) = match at.and_then(|at| self.hidden.remove(at)) {
+            Some((_, earlier, of)) if left == text.text() || left == earlier => (earlier, of),
+            // Each knows of what the other left, also in the site.
+            Some((_, earlier, of)) if of != generation => {
+                let site = |left: &str| match text {
+                    ShownText::Address(_) => unread(&ShownText::Address(left.to_owned())),
+                    _ => SECRET_MARK.to_owned(),
+                };
+                let (one, other) = (site(&earlier), site(&left));
+                let shown = if one == other {
+                    one
+                } else {
+                    SECRET_MARK.to_owned()
+                };
+                (shown, of)
+            }
+            _ => (left, generation),
+        };
+        let kept = matches!(text, ShownText::Address(_) | ShownText::Title(_));
+        if kept && left != text.text() && text.text().len() <= MAX_HIDDEN_BYTES {
+            self.hidden.truncate(MAX_HIDDEN - 1);
+            let read = text.text().to_owned();
+            self.hidden.push_front((read, left.clone(), generation));
+        }
+        left
     }
 
     /// Takes in the host's revision; revisions only go forward.
@@ -593,6 +655,8 @@ struct Host {
 #[derive(Default)]
 struct State {
     tabs: Vec<(TabId, Tab)>,
+    /// The last host declared `hide_held`: it keeps what password fields held.
+    hides_held: bool,
     /// A tab a new host cannot load stays, to be tried again.
     keeps_tabs: bool,
     next_tab: u64,
@@ -830,6 +894,7 @@ impl HostedContext {
         let pointer_hold = declared.iter().any(|n| n == "pointer_hold");
         let freeze = declared.iter().any(|n| n == "freeze");
         let tab_order = declared.iter().any(|n| n == "tab_order");
+        st.hides_held = declared.iter().any(|n| n == "hide_held");
         let gone = Arc::new(Notify::new());
         let answered = Arc::new(Notify::new());
         st.host = Some(Host {
@@ -1574,6 +1639,44 @@ async fn silent_host(shared: Arc<Shared>, generation: u64) {
     }
 }
 
+fn as_read(text: &ShownText) -> String {
+    text.text().to_owned()
+}
+
+/// `text` where the app cannot say what of it to hide: only the site of an
+/// address, also of one without a scheme, as a browser names a page that has no
+/// title.
+fn unread(text: &ShownText) -> String {
+    let ShownText::Address(url) = text else {
+        return SECRET_MARK.to_owned();
+    };
+    if url == "about:blank" {
+        return url.clone();
+    }
+    // Only a scheme goes before it: a `data:` address can have one inside.
+    let scheme = |at: &usize| {
+        url[..*at]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let start = url.find("://").filter(scheme).map_or(0, |at| at + 3);
+    let end = url[start..].find(['/', '?', '#']);
+    let end = end.map_or(url.len(), |at| start + at);
+    let login = url[start..end]
+        .rfind('@')
+        .map_or(start, |at| start + at + 1);
+    // One such as `data:` has no site, only a port can follow a `:`.
+    let port = |(_, port): (&str, &str)| port.bytes().all(|b| b.is_ascii_digit());
+    if start == 0 && !url[..end].split_once(':').is_none_or(port) {
+        return SECRET_MARK.to_owned();
+    }
+    let site = format!("{}{}", &url[..start], &url[login..end]);
+    match &url[end..] {
+        path @ ("" | "/") => format!("{site}{path}"),
+        _ => format!("{site}/{SECRET_MARK}"),
+    }
+}
+
 /// The dialog the host reported, opened in the document at `url`.
 fn dialog_of(d: wire::HostDialog, url: &str) -> Dialog {
     Dialog {
@@ -1598,7 +1701,7 @@ fn unavailable(why: &str) -> EngineError {
 fn needed(op: &wire::HostOp) -> Capability {
     use wire::HostOp as O;
     match op {
-        O::OpenTab { .. } | O::CloseTab | O::Wake => Capability::Open,
+        O::OpenTab { .. } | O::CloseTab | O::Wake | O::HideHeld { .. } => Capability::Open,
         O::Navigate { .. } => Capability::Navigate,
         O::SetViewport { .. } => Capability::SetViewport,
         O::Back | O::Forward | O::Reload | O::Stop => Capability::History,
@@ -2073,6 +2176,7 @@ impl HostSession {
                 initiator,
             } => {
                 t.url = url.clone();
+                t.shown = true;
                 t.adopt(revision_hint);
                 // A dialog cannot outlive its document.
                 t.dialog = None;
@@ -2102,6 +2206,7 @@ impl HostSession {
             }
             H::Title { url, title } => {
                 t.title = title.clone();
+                t.shown = true;
                 Some(TabEventKind::TitleChanged { url, title })
             }
             H::LoadState { state } => {
@@ -2869,6 +2974,41 @@ impl Context for HostedContext {
         }
     }
 
+    async fn hidden_by_app(&self, tab: &TabId, texts: &[ShownText]) -> Result<Option<Vec<String>>> {
+        {
+            let mut st = self.shared.lock();
+            if !st.hides_held {
+                return Ok(None);
+            }
+            let gone = st.host.is_none();
+            let tab = st.tab(tab)?;
+            // No app has had the page, or the one that had it is gone. The tab
+            // is listed all the same.
+            if tab.unopened || gone {
+                let other = if tab.shown { unread } else { as_read };
+                return Ok(Some(tab.as_hidden(texts, other)));
+            }
+        }
+        let op = wire::HostOp::HideHeld {
+            texts: texts.to_vec(),
+        };
+        let answer = tokio::time::timeout(HIDE_WITHIN, self.call(tab, op)).await;
+        let mut st = self.shared.lock();
+        let generation = st.host.as_ref().map_or(0, |host| host.generation);
+        let tab = st.tab(tab)?;
+        match answer {
+            Ok(Ok(answer)) => match answer.result {
+                wire::HostResult::Hidden { texts: hidden } if hidden.len() == texts.len() => {
+                    let shown = texts.iter().zip(hidden);
+                    let shown = shown.map(|(text, left)| tab.join_hidden(text, left, generation));
+                    Ok(Some(shown.collect()))
+                }
+                other => Err(unexpected(&other)),
+            },
+            _ => Ok(Some(tab.as_hidden(texts, unread))),
+        }
+    }
+
     async fn traffic_point(&self, tab: &TabId) -> Result<TrafficPoint> {
         match self.call(tab, wire::HostOp::TrafficPoint).await?.result {
             wire::HostResult::TrafficPoint { point } => Ok(point_from_wire(point)),
@@ -3273,6 +3413,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn without_the_app_an_address_shows_only_its_site() {
+        for (url, shown) in [
+            ("https://a.test/", "https://a.test/"),
+            ("https://a.test", "https://a.test"),
+            ("https://a.test:8080/x", "https://a.test:8080/[secret]"),
+            ("https://me:Hunter22@a.test/", "https://a.test/"),
+            ("a.test/#Hunter22", "a.test/[secret]"),
+            ("a.test:8080/x", "a.test:8080/[secret]"),
+            ("about:blank", "about:blank"),
+            ("about:blank#pin", "[secret]"),
+            ("data:text/plain,https://Hunter22.test/", "[secret]"),
+            ("data:text/html,Hunter22", "[secret]"),
+            ("data:,Hunter.22", "[secret]"),
+        ] {
+            assert_eq!(unread(&ShownText::Address(url.into())), shown, "{url}");
+        }
+    }
+
     /// A context with host `session` attached and one open tab.
     async fn with_tab(timing: Timing) -> (Arc<HostedContext>, HostSession, TabId) {
         let ctx = Arc::new(HostedContext::new(timing));
@@ -3287,6 +3446,100 @@ mod tests {
         session.reply(call.id, 1, done());
         let tab = opening.await.unwrap().unwrap();
         (ctx, session, tab)
+    }
+
+    /// #919: the app is asked, without a page of its own to wait for. Without it a
+    /// tab stays listed, and tells no more than while the app was there.
+    #[tokio::test]
+    async fn an_app_that_keeps_passwords_hides_them_in_each_text() {
+        let (ctx, first, tab) = with_tab(Timing::default()).await;
+        let texts = [
+            ShownText::Address("https://a.test/#Hunter22".into()),
+            ShownText::Title("Hunter22".into()),
+        ];
+        assert_eq!(ctx.hidden_by_app(&tab, &texts).await.unwrap(), None);
+        drop(first);
+
+        let names = ["open", "hide_held"].map(String::from);
+        let mut host = ctx.attach("webkit", &names).unwrap();
+        let asked = |ctx: &Arc<HostedContext>| {
+            let (ctx, tab, texts) = (ctx.clone(), tab.clone(), texts.clone());
+            tokio::spawn(async move { ctx.hidden_by_app(&tab, &texts).await })
+        };
+        let open = host.next_call().await.unwrap();
+        let title = wire::HostEvent::Title {
+            url: "https://a.test/#Hunter22".into(),
+            title: "Hunter22".into(),
+        };
+        host.event(&open.tab, title);
+        host.reply(open.id, 1, done());
+
+        let asking = asked(&ctx);
+        let call = host.next_call().await.unwrap();
+        let wire::HostOp::HideHeld { texts: sent } = &call.call else {
+            panic!("{:?}", call.call)
+        };
+        assert_eq!(sent[1], wire::HostText::Title("Hunter22".into()));
+        let hidden = vec!["https://a.test/#[secret]".to_owned(), "[secret]".into()];
+        let answer = wire::HostResult::Hidden {
+            texts: hidden.clone(),
+        };
+        host.reply(call.id, 0, wire::HostOutcome::Result(answer));
+        assert_eq!(asking.await.unwrap().unwrap(), Some(hidden.clone()));
+
+        // One that hangs holds a list of tabs up only for a moment. What it hid
+        // before stays as it was.
+        let asking = asked(&ctx);
+        let _call = host.next_call().await.unwrap();
+        assert_eq!(asking.await.unwrap().unwrap(), Some(hidden.clone()));
+        drop(host);
+        let new = [
+            ShownText::Address("https://a.test/#Other".into()),
+            ShownText::Address("https://a.test/".into()),
+            ShownText::Title("Other".into()),
+        ];
+        let unread = ["https://a.test/[secret]", "https://a.test/", "[secret]"];
+        let unread = Some(unread.map(String::from).to_vec());
+        assert_eq!(ctx.hidden_by_app(&tab, &new).await.unwrap(), unread);
+
+        // The next app loads the same address and knows no password, and then only
+        // another one. The rest of the first one never shows.
+        let mut host = ctx.attach("webkit", &names).unwrap();
+        let open = host.next_call().await.unwrap();
+        host.reply(open.id, 1, done());
+        let read = ["https://a.test/#Hunter22", "Hunter22"].map(String::from);
+        let other = ["https://a.test/#Hunter[secret]", "Hunter[secret]"].map(String::from);
+        let unsure = ["https://a.test/[secret]", "[secret]"].map(String::from);
+        for (left, shown) in [
+            (&read, &hidden[..]),
+            (&other, &unsure),
+            (&other, &unsure),
+            (&read, &unsure),
+        ] {
+            let asking = asked(&ctx);
+            let call = host.next_call().await.unwrap();
+            let texts = left.to_vec();
+            let answer = wire::HostOutcome::Result(wire::HostResult::Hidden { texts });
+            host.reply(call.id, 0, answer);
+            assert_eq!(asking.await.unwrap().unwrap().unwrap(), shown);
+        }
+        {
+            let mut st = ctx.shared.lock();
+            let kept = st.tab(&tab).unwrap();
+            let site = ShownText::Address("https://alpha.test/#Bravo".into());
+            for (left, by, shown) in [
+                (
+                    "https://[secret].test/#Bravo",
+                    1,
+                    "https://[secret].test/#Bravo",
+                ),
+                ("https://alpha.test/#[secret]", 2, "[secret]"),
+            ] {
+                assert_eq!(kept.join_hidden(&site, left.into(), by), shown);
+            }
+        }
+        let gone = ctx.hidden_by_app(&TabId("t9".into()), &texts).await;
+        assert!(matches!(gone, Err(EngineError::UnknownTab(_))), "{gone:?}");
     }
 
     #[tokio::test]

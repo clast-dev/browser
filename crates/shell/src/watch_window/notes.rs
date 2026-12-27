@@ -285,6 +285,19 @@ impl WatchWindow {
         }
     }
 
+    /// A reply whose pick ended under a dialog waited for its place. It gets
+    /// the keys unless the person has gone on elsewhere.
+    pub(super) fn reply_after_dialog(&mut self, window: &mut Window, cx: &mut App) {
+        if self.annotating() {
+            return;
+        }
+        if self.focus.is_focused(window) {
+            self.focus_reply(window, cx);
+        } else {
+            self.notes.back_to_reply = false;
+        }
+    }
+
     /// `field` is gone: an open capture gives its keys to the window instead.
     fn field_gone(&mut self, field: &FocusHandle) {
         if let Some(viewer) = &mut self.notes.viewer
@@ -393,22 +406,7 @@ impl WatchWindow {
 
     /// Escape and Cancel end the pick, and the words of its note go.
     pub(super) fn cancel_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.control.dialog.is_none() {
-            self.act_on_notes(NotesAction::Discard(self.tab.clone()), window, cx);
-            return;
-        }
-        // The service ends no pick under a dialog (#904). Hanging up does,
-        // and frees the tab.
-        self.notes.listener = None;
-        self.notes.adding = None;
-        if let Some(editor) = &mut self.notes.editor {
-            editor.settle(true, cx);
-        }
-        self.notes_ended(None, window, cx);
-        self.notes.error = None;
-        if self.notes.shown {
-            self.start_notes(window, cx);
-        }
+        self.act_on_notes(NotesAction::Discard(self.tab.clone()), window, cx);
     }
 
     /// Escape in the panel ends a pick, but no note that has its editor.
@@ -455,11 +453,6 @@ impl WatchWindow {
                 self.start_pick(action.clone(), window, cx);
             }
             NotesEvent::Act(NotesAction::Discard(_)) => self.cancel_pick(window, cx),
-            NotesEvent::Act(NotesAction::DropPick)
-                if self.annotating() && self.control.dialog.is_some() =>
-            {
-                self.cancel_pick(window, cx);
-            }
             NotesEvent::Act(action) => {
                 let sent = self.act_on_notes(action.clone(), window, cx);
                 if matches!(
@@ -708,6 +701,7 @@ impl WatchWindow {
                 can_act: self.ended.is_none(),
                 repick_blocked: self.annotate_blocked(cx),
                 agent: true,
+                joined: true,
                 stays_on_tab: true,
                 scroll: Some(self.notes.scroll.clone()),
                 fills: true,
@@ -1155,6 +1149,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status: NoteStatus::Answered,
             screenshot: png,
             answer: None,
@@ -1626,6 +1621,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_reply_whose_pick_ended_under_a_dialog_gets_the_keys_after_it(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = picking_for_a_reply(420., 400., cx);
+        ask(&view, cx);
+        cx.simulate_keystrokes("escape");
+        assert!(matches!(sent.act(), Some(NotesAction::Discard(_))));
+        update(&view, &answered(false), None, Done::Annotate, cx);
+        assert!(
+            cx.debug_bounds("note-field").is_none(),
+            "the dialog is there"
+        );
+        view.update_in(cx, |view, window, cx| {
+            view.control_changed(super::super::Control::default(), window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_input("er");
+        assert_eq!(reply(&view, cx), "Darker");
+    }
+
+    #[gpui::test]
     fn the_last_answers_of_an_ended_worker_count(cx: &mut TestAppContext) {
         let (view, mut sent, cx) = noted(960., 650., 100, cx);
         let (updates, updated) = mpsc::channel(2);
@@ -1756,7 +1771,8 @@ mod tests {
                 continue;
             }
             click(cx, "cancel-note");
-            assert!(sent.notes.is_closed(), "the service still has the pick");
+            assert!(matches!(sent.act(), Some(NotesAction::Discard(_))));
+            update(&view, &blank(), None, Done::Other, cx);
             view.read_with(cx, |view, cx| {
                 assert!(!view.annotating() && view.notes.unsent(cx).is_none());
                 assert_eq!(view.dialog_advice(cx), "Take control to answer.");

@@ -12,7 +12,7 @@ use super::popup::Corner;
 use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, focus_chrome, sidebar, theme};
-use crate::ui::notes::{HandoverTarget, HandoverWay, NotesEvent, NotesFacts, NotesView};
+use crate::ui::notes::{HandoverTarget, HandoverWay, NotesEvent, NotesFacts, NotesView, Unsent};
 use crate::ui::viewer::Captures;
 use crate::{Action, Frame, NotesAction, PickerState, TabCommand};
 
@@ -39,11 +39,21 @@ impl NotesPanel {
             .get_or_insert_with(|| cx.subscribe_in(&self.view, window, Shell::notes_event));
     }
 
-    pub(super) fn sync(&self, before: &Frame, frame: &Frame, cx: &mut Context<Shell>) -> bool {
+    /// Whether the tab on show has a new draft, and the unsaved words whose
+    /// note is gone.
+    pub(super) fn sync(
+        &self,
+        before: &Frame,
+        frame: &Frame,
+        cx: &mut Context<Shell>,
+    ) -> (bool, Option<Unsent>) {
+        let unsent = self.view.read(cx).unsent_edit(cx);
         self.view.update(cx, |view, cx| view.set_frame(frame, cx));
-        frame.active().is_some_and(|active| {
+        let kept = self.view.read(cx).edit_focus(cx).is_some();
+        let drafted = frame.active().is_some_and(|active| {
             frame.notes().drafts_on(&active.tab) > before.notes().drafts_on(&active.tab)
-        })
+        });
+        (drafted, unsent.filter(|_| !kept))
     }
 }
 
@@ -84,6 +94,8 @@ impl Shell {
                 Some(tab) => self.personal.access(tab).is_some(),
                 None => !own || active.is_none_or(|row| self.has_note_agent(&row.tab)),
             },
+            // A watched tab is its agent's own, and nobody joins the person's.
+            joined: personal.is_none() && (!own || self.has_joined_agent()),
             shareable: own || personal.is_some(),
             conn: self.share_conn(),
             stays_on_tab: !own,
@@ -319,7 +331,8 @@ impl Shell {
 mod tests {
     use std::time::Duration;
 
-    use super::super::{Command, Shell, Update, sidebar, start_test_service};
+    use super::super::{Command, Shell, Update, start_test_service};
+    use crate::ui::tabs::tab_tooltip;
     use crate::{Action, Frame, NotesAction, NotesFrame};
     use clast_browser_sdk::{Client, Event, Tab};
     use gpui::{TestAppContext, VisualTestContext, Window};
@@ -474,7 +487,7 @@ mod tests {
                     let notes = shell.frame().notes();
                     assert_eq!(notes.holder(&first), holder);
                     assert_eq!(
-                        sidebar::tab_tooltip(claimed, notes.holder(&first), &"Page".into(), false),
+                        tab_tooltip(claimed, notes.holder(&first), &"Page".into(), false),
                         tooltip
                     );
                     assert!(tabs.iter().any(|row| row.tab == second));

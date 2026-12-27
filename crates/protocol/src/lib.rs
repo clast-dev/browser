@@ -27,7 +27,9 @@ pub use accessibility::{
 };
 pub use capability::Capability;
 mod app_requests;
-pub use app_requests::{AppAnswer, AppRequestEnd, AppWant, FileActivity, FileOutcome};
+pub use app_requests::{
+    AppAnswer, AppRequestEnd, AppWant, Download, DownloadState, FileActivity, FileOutcome,
+};
 pub use certificate_hosts::{CertificateHosts, MAX_CERTIFICATE_HOSTS};
 pub use request_rules::{
     MAX_REQUEST_RULES, MAX_RULE_BODY, MAX_RULE_HEADER_VALUE, MAX_RULE_HEADERS, MAX_RULE_URL,
@@ -919,6 +921,15 @@ pub enum HostOp {
     AppsAttached {
         attached: bool,
     },
+    /// `texts` about the tab, which the service is about to show; answers
+    /// [`HostResult::Hidden`] with each as clients may see it, without what the
+    /// tab's password fields held. The host does not tell those. It answers at
+    /// once, also while the tab loads or has a dialog open, and for a tab it has
+    /// not opened yet with the texts as they are: `unknown_tab` would close
+    /// the tab. Hosts that declare `hide_held`.
+    HideHeld {
+        texts: Vec<HostText>,
+    },
     /// The answer to the host's own request of that number
     /// ([`HostEvent::AppRequested`]), `refuse` also when nobody gave one.
     /// Names no tab. A request that is over takes none.
@@ -1085,6 +1096,28 @@ pub struct HostHeld {
     pub url: String,
 }
 
+/// A text of [`HostOp::HideHeld`]. The kind says how the passwords in it are
+/// told from other text.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "text", rename_all = "snake_case")]
+pub enum HostText {
+    /// The address of a page, or its host.
+    Address(String),
+    Title(String),
+    /// Why a call failed, in which an address can be.
+    Error(String),
+    /// What a page says, as in a dialog or of the element a note is about.
+    Page(String),
+}
+
+impl HostText {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Address(text) | Self::Title(text) | Self::Error(text) | Self::Page(text) => text,
+        }
+    }
+}
+
 /// Page text is plain here; the service marks it untrusted for clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1195,6 +1228,10 @@ pub enum HostResult {
     Inspected {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inspected: Option<String>,
+    },
+    /// Answers [`HostOp::HideHeld`]: its texts, in order.
+    Hidden {
+        texts: Vec<String>,
     },
     /// Answers [`HostOp::Fill`]: the value the field then holds, empty for a
     /// password field.
@@ -1539,6 +1576,10 @@ pub enum Event {
     NoteLocked {
         note: String,
     },
+    /// The person's clients only: an agent got a tab from a code or lost it,
+    /// so [`Note::unreached`] and [`TabEntry::shared_with`] may have changed.
+    /// Older clients read this as [`Event::Unknown`].
+    SharesChanged,
     /// Host subscribers only: an agent asks to join under `name`, which it
     /// chose itself. Answer with [`Op::AnswerJoin`].
     JoinRequested {
@@ -2667,7 +2708,14 @@ pub enum Op {
     AnswerAppRequest {
         request: u64,
         answer: AppAnswer,
+        /// The workspace's agents may read where the download was saved
+        /// ([`Op::ListDownloads`]). Only with [`AppAnswer::Save`]. An older
+        /// service shares nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        share_path: bool,
     },
+    /// The workspace's latest downloads, oldest first. Starts no browser.
+    ListDownloads,
     /// This connection answers no more requests. It stays open and hears how
     /// approved downloads end ([`Event::AppDownloadEnded`]). Without another
     /// app the workspace's open requests are refused.
@@ -2782,6 +2830,12 @@ pub enum Op {
     /// The person rejects the answer: the note is `open` again and keeps
     /// its last answer.
     NoteReopen {
+        note: String,
+    },
+    /// The person's clients only: sends an `open` note once more, to every
+    /// agent that has its tab now, as for one that is [`Note::unreached`]. It
+    /// gets a new request revision and sends [`Event::NoteChanged`].
+    NoteSendAgain {
         note: String,
     },
     /// A note's PNG as a [`Reply::Screenshot`]: the one taken when it was
@@ -3721,6 +3775,12 @@ pub struct Note {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick: Option<NotePick>,
     pub status: NoteStatus,
+    /// It is `open`, and no agent that has its tab from a code can read it:
+    /// the one it went to lost the tab, or the one there now came later. An
+    /// agent that joined the workspace reads it all the same. Only
+    /// [`Op::NoteList`] tells, and only the person's clients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreached: bool,
     /// A PNG of the element was kept when it was pinned
     /// ([`NoteImage::Pinned`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -5172,6 +5232,10 @@ pub enum Reply {
     RequestDetails(Box<RequestDetails>),
     Scripts(Box<PageScripts>),
     CertificateHosts(CertificateHosts),
+    /// Answers [`Op::ListDownloads`].
+    Downloads {
+        downloads: Vec<Download>,
+    },
     PageScript(PageScriptResult),
     TestSetup(TestSetup),
     RequestRules(RequestRules),
@@ -6031,6 +6095,12 @@ pub struct TabEntry {
     /// grant lasts. Only the host token's listing carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<TabAgent>,
+    /// The agents that have the tab from a code, for it or for a tab whose
+    /// page led to it, in the order they claimed. Only the host token's
+    /// listing carries them, and [`Event::SharesChanged`] says to read it
+    /// again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<TabAgent>,
     /// The tab whose page opened this one (a `target="_blank"` link or
     /// `window.open`); absent for a tab a client opened, and from services
     /// before #534.
@@ -8539,6 +8609,15 @@ mod tests {
             })
             .unwrap(),
             r#"{"kind":"notes_claimed","tab":"t1"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Event::SharesChanged).unwrap(),
+            r#"{"kind":"shares_changed"}"#
+        );
+        let again = Op::NoteSendAgain { note: "n1".into() };
+        assert_eq!(
+            serde_json::to_string(&again).unwrap(),
+            r#"{"op":"note_send_again","note":"n1"}"#
         );
         let newer: NoteStatus = serde_json::from_str(r#""archived""#).unwrap();
         assert_eq!(newer, NoteStatus::Unknown);

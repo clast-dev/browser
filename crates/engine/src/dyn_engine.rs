@@ -362,6 +362,10 @@ macro_rules! context_methods {
         request: &$a str,
         since: Option<TrafficPoint>
     ) -> Result<Messages>;
+    fn hidden_by_app(
+        tab: &$a TabId,
+        texts: &$a [ShownText]
+    ) -> Result<Option<Vec<String>>>;
     fn typed_passwords(tab: &$a TabId) -> Result<Vec<String>>;
     fn trace_start(tab: &$a TabId) -> Result<()>;
     fn trace_stop(tab: &$a TabId, out: &$a Path) -> Result<TraceSummary>;

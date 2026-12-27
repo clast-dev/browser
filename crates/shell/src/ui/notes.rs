@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
 use gpui::{
-    AnyView, App, AppContext as _, Bounds, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable as _, Image, ImageFormat, ObjectFit, Pixels, Point, ScrollHandle, SharedString,
-    Stateful, StyledImage as _, Subscription, Window, div, img, point, prelude::*, px,
+    AnyView, App, AppContext as _, Bounds, Context, Div, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable as _, Image, ImageFormat, ObjectFit, Pixels, Point, ScrollHandle,
+    SharedString, Stateful, StyledImage as _, Subscription, Window, div, img, point, prelude::*,
+    px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -30,7 +31,10 @@ pub(crate) struct NotesFacts {
     pub shown: Option<Tab>,
     pub can_act: bool,
     pub repick_blocked: Option<&'static str>,
+    /// An agent would get a note sent on the tab.
     pub agent: bool,
+    /// So would one that reads the notes of every tab, whenever they were sent.
+    pub joined: bool,
     pub shareable: bool,
     pub conn: Option<u64>,
     pub stays_on_tab: bool,
@@ -100,6 +104,16 @@ pub(crate) struct NotesView {
 struct Composer {
     editor: Entity<TextareaState>,
     _events: Subscription,
+}
+
+/// Words in the panel that were not saved or sent.
+pub(crate) struct Unsent {
+    /// The address of the page their note is on.
+    pub page: String,
+    pub text: SharedString,
+    pub reply: bool,
+    /// The service has not answered yet whether it took them.
+    pub pending: bool,
 }
 
 struct NoteEdit {
@@ -273,6 +287,11 @@ impl NotesView {
         }
     }
 
+    /// The note was sent, and no agent of now can read it (#782).
+    fn unread(&self, note: &Note) -> bool {
+        note.status == NoteStatus::Open && note.unreached && !self.facts.joined
+    }
+
     /// The window supplies these when laying out the panel and toolbar.
     pub(crate) fn set_facts(&mut self, facts: NotesFacts) {
         self.facts = facts;
@@ -280,7 +299,7 @@ impl NotesView {
 
     fn hinted(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         text: impl Into<SharedString>,
         child: impl IntoElement,
     ) -> Stateful<Div> {
@@ -309,15 +328,9 @@ impl NotesView {
     }
 
     pub(crate) fn replying_to(&self) -> Option<&Note> {
-        let edit = self
-            .edit
-            .as_ref()
-            .filter(|edit| edit.kind == EditorKind::Reply)?;
-        self.frame
-            .notes()
-            .items()
-            .iter()
-            .find(|note| note.note == edit.note)
+        let edit = self.edit.as_ref()?;
+        self.edited_note()
+            .filter(|_| edit.kind == EditorKind::Reply)
     }
 
     fn repick_blocked(&self, note: &Note) -> Option<&'static str> {
@@ -358,14 +371,29 @@ impl NotesView {
         }
     }
 
+    fn edited_note(&self) -> Option<&Note> {
+        let edit = self.edit.as_ref()?;
+        let mut notes = self.frame.notes().items().iter();
+        notes.find(|note| note.note == edit.note)
+    }
+
     /// What the person wrote in the panel and has not sent or saved.
     pub(crate) fn unsent(&self, cx: &App) -> Option<SharedString> {
-        let edit = self.edit.as_ref()?;
+        self.unsent_edit(cx).map(|unsent| unsent.text)
+    }
+
+    /// The same, with what it was for.
+    pub(crate) fn unsent_edit(&self, cx: &App) -> Option<Unsent> {
+        let (edit, note) = (self.edit.as_ref()?, self.edited_note()?);
         let text = edit.input.editor.read(cx).value();
-        let notes = self.frame.notes().items();
-        let saved = edit.kind == EditorKind::Edit
-            && (notes.iter()).any(|note| note.note == edit.note && note.text == *text);
-        (!text.trim().is_empty() && !saved).then_some(text)
+        let reply = edit.kind == EditorKind::Reply;
+        let saved = !reply && note.text == *text;
+        (!text.trim().is_empty() && !saved).then(|| Unsent {
+            page: note.url.clone(),
+            text,
+            reply,
+            pending: edit.pending,
+        })
     }
 
     /// After a pick, give the reply's field the keys back when laying out the page.
@@ -719,16 +747,23 @@ impl NotesView {
         let editor = match kind {
             EditorKind::Edit => {
                 let text = note.text.clone();
-                cx.new(|cx| TextareaState::new(window, cx).default_value(text))
+                let end = text.len();
+                cx.new(|cx| {
+                    let mut editor = TextareaState::new(window, cx).default_value(text);
+                    editor.set_selected_range(end..end, cx);
+                    editor
+                })
             }
             EditorKind::Reply => {
                 cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a reply…"))
             }
         };
-        let events = cx.subscribe(&editor, |_, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
+        let events = cx.subscribe(&editor, |view, _, event, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter {
+                secondary: true, ..
+            } => view.confirm_note_edit(cx),
+            _ => {}
         });
         let field = editor.focus_handle(cx);
         self.edit = Some(NoteEdit {
@@ -744,6 +779,39 @@ impl NotesView {
         });
         cx.emit(NotesEvent::FocusField(field));
         cx.notify();
+    }
+
+    /// The window can send what is in the editor.
+    fn can_submit(&self, edit: &NoteEdit, cx: &App) -> bool {
+        let repick = self.frame.notes().repick(&edit.note);
+        self.facts.can_act
+            && !edit.pending
+            // Sent now, a reply would go without what is being picked.
+            && !repick.is_some_and(|repick| repick.picking)
+            && !edit.input.editor.read(cx).value().trim().is_empty()
+    }
+
+    /// The reply's pick is on another page than its note.
+    fn picked_elsewhere(&self, note: &Note) -> bool {
+        let repick = self.frame.notes().repick(&note.note);
+        repick
+            .and_then(|repick| repick.picked.as_ref())
+            .is_some_and(|picked| !clast_browser_sdk::same_page(&picked.url, &note.url))
+    }
+
+    /// Does what the editor's first button does, if it can be used now.
+    fn confirm_note_edit(&mut self, cx: &mut Context<Self>) {
+        let (Some(edit), Some(note)) = (&self.edit, self.edited_note()) else {
+            return;
+        };
+        let changed = edit.kind.revision(note) != Some(edit.revision);
+        let ready = match edit.kind {
+            EditorKind::Edit => note.request_revision.is_some(),
+            EditorKind::Reply => changed || !self.picked_elsewhere(note),
+        };
+        if ready && self.can_submit(edit, cx) {
+            self.submit_note_edit(changed, cx);
+        }
     }
 
     fn submit_note_edit(&mut self, follow_up: bool, cx: &mut Context<Self>) {
@@ -784,15 +852,8 @@ impl NotesView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let stale = EditorKind::Reply.revision(note) != Some(edit.revision);
-        let repick = self.frame.notes().repick(&note.note);
-        // Sent now, the reply would go without what is being picked.
-        let disabled = !self.facts.can_act
-            || edit.pending
-            || repick.is_some_and(|repick| repick.picking)
-            || edit.input.editor.read(cx).value().trim().is_empty();
-        let elsewhere = repick
-            .and_then(|repick| repick.picked.as_ref())
-            .is_some_and(|picked| !clast_browser_sdk::same_page(&picked.url, &note.url));
+        let disabled = !self.can_submit(edit, cx);
+        let elsewhere = self.picked_elsewhere(note);
         div()
             .flex()
             .flex_col()
@@ -993,10 +1054,7 @@ impl NotesView {
             }
             _ => "This note changed while you were editing. You can keep your changes in a private follow-up.",
         });
-        let disabled = !self.facts.can_act
-            || edit.pending
-            || note.request_revision.is_none()
-            || edit.input.editor.read(cx).value().trim().is_empty();
+        let disabled = !self.can_submit(edit, cx) || note.request_revision.is_none();
         div()
             .flex()
             .flex_col()
@@ -1278,8 +1336,33 @@ impl NotesView {
             })
     }
 
+    /// For a note the tab's agent does not have: it was sent to an earlier one.
+    fn send_again(&self, note: &Note, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = note.note.clone();
+        let button = SharedString::from(format!("note-send-again-{id}"));
+        self.hinted(
+            SharedString::from(format!("{button}-hint")),
+            "To every agent that has this tab",
+            Button::new(button.clone())
+                .debug_selector(|| button.to_string())
+                .accessibility_id(button)
+                .small()
+                .outline()
+                .label("Send again")
+                .disabled(!self.facts.can_act)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
+                    view.act(NotesAction::SendAgain(id.clone()), cx);
+                })),
+        )
+    }
+
     fn note_card(&self, note: &Note, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let status = note_status(note.status);
+        let unread = self.unread(note);
+        let status = match unread {
+            true => "No agent has this",
+            false => note_status(note.status),
+        };
         let theme = cx.theme().clone();
         let id = note.note.clone();
         let edit = self.edit.as_ref().filter(|edit| edit.note == id);
@@ -1308,12 +1391,8 @@ impl NotesView {
         let open = (!opened).then(|| id.clone());
         let go_to = id.clone();
         // A watch stays on its tab.
-        let reachable = !self.facts.stays_on_tab
-            || self
-                .facts
-                .shown
-                .as_ref()
-                .is_some_and(|tab| tab.0 == note.tab);
+        let shown = (self.facts.shown.as_ref()).is_some_and(|tab| tab.0 == note.tab);
+        let reachable = !self.facts.stays_on_tab || shown;
         let tab = Tab(note.tab.clone());
         div()
             .id(SharedString::from(format!("note-{id}")))
@@ -1533,6 +1612,11 @@ impl NotesView {
             .when(
                 matches!(note.status, NoteStatus::Answered | NoteStatus::Resolved),
                 |card| card.child(self.reviewed_note_actions(note, cx)),
+            )
+            // Without an agent, the panel's own button hands the note over.
+            .when(
+                unread && self.facts.agent && shown && edit.is_none(),
+                |card| card.child(self.send_again(note, cx)),
             )
             .when_some(
                 edit.filter(|edit| edit.kind == EditorKind::Reply),
@@ -1840,6 +1924,7 @@ mod tests {
             linked_to: None,
             pick: None,
             legacy_locked: false,
+            unreached: false,
             status,
             screenshot: pin.is_some(),
             answer: None,
@@ -1929,6 +2014,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_sent_note_no_agent_has_offers_to_send_it_again(cx: &mut TestAppContext) {
+        let mut frame = frame(NoteStatus::Open, None);
+        let (view, events, mut window) = panel(cx, &frame, true);
+        let button = "note-send-again-n1";
+        assert!(window.debug_bounds(button).is_none(), "an agent has it");
+        let mut note = frame.notes().items()[0].clone();
+        note.unreached = true;
+        frame.notes = NotesFrame::for_panel_test(vec![note], None);
+        // With an agent on the tab, one that joined the window, and nobody.
+        for (agent, joined, unread) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            window.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    show(view, &frame, cx);
+                    (view.facts.agent, view.facts.joined) = (agent, joined);
+                    assert_eq!(view.unread(&frame.notes().items()[0]), unread);
+                })
+            });
+            window.run_until_parked();
+            let offered = window.debug_bounds(button).is_some();
+            assert_eq!(offered, unread && agent);
+            if offered {
+                click(&mut window, button);
+                assert!(matches!(
+                    events.borrow().as_slice(),
+                    [NotesEvent::Act(NotesAction::SendAgain(id))] if id == "n1"
+                ));
+            }
+        }
+    }
+
+    #[gpui::test]
     fn send_and_its_menu_ask_the_window_to_hand_over_the_tab(cx: &mut TestAppContext) {
         let (_, events, mut window) = panel(cx, &frame(NoteStatus::Draft, None), true);
         click(&mut window, "send-notes");
@@ -2015,9 +2135,68 @@ mod tests {
         assert_eq!(unsent(&mut window), None);
         click(&mut window, "note-edit-n1");
         assert_eq!(unsent(&mut window), None, "as it was saved");
-        window.simulate_input("New: ");
-        let words = unsent(&mut window).unwrap();
-        assert!(words.contains("New: ") && words.contains("Original text"));
+        window.simulate_input(", but new");
+        assert_eq!(
+            unsent(&mut window).as_deref(),
+            Some("Original text, but new"),
+            "typed at the end"
+        );
+    }
+
+    #[gpui::test]
+    fn the_enter_shortcut_saves_an_edit_and_sends_a_reply(cx: &mut TestAppContext) {
+        let press = |window: &mut VisualTestContext, words: &str| {
+            window.simulate_input(words);
+            window.simulate_keystrokes("secondary-enter");
+            window.run_until_parked();
+        };
+        let mut frame = frame(NoteStatus::Draft, None);
+        let (view, events, mut window) = panel(cx, &frame, false);
+        click(&mut window, "note-edit-n1");
+        press(&mut window, "!");
+        assert!(matches!(
+            events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::Edit { text, .. })) if text == "Original text!"
+        ));
+
+        // The note changed meanwhile: the button keeps the words in a draft.
+        let mut note = frame.notes().items()[0].clone();
+        note.request_revision = Some(2);
+        frame.notes = NotesFrame::for_panel_test(vec![note.clone()], None);
+        cx.update(|cx| view.update(cx, |view, cx| view.set_frame(&frame, cx)));
+        press(&mut window, "!");
+        assert!(matches!(
+            events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::FollowUp { text, .. })) if text == "Original text!!"
+        ));
+
+        note.status = NoteStatus::Answered;
+        frame.notes = NotesFrame::for_panel_test(vec![note.clone()], None);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.finish_edit(None, cx);
+                view.set_frame(&frame, cx);
+            })
+        });
+        window.run_until_parked();
+        click(&mut window, "note-reply-n1");
+        let heard = events.borrow().len();
+        press(&mut window, "");
+        assert_eq!(events.borrow().len(), heard, "nothing to send");
+        press(&mut window, "Darker");
+        assert!(matches!(
+            &events.borrow()[heard..],
+            [NotesEvent::Act(NotesAction::Reply { text, .. })] if text == "Darker"
+        ));
+
+        note.request_revision = Some(3);
+        frame.notes = NotesFrame::for_panel_test(vec![note], None);
+        cx.update(|cx| view.update(cx, |view, cx| view.set_frame(&frame, cx)));
+        press(&mut window, "!");
+        assert!(matches!(
+            &events.borrow()[heard + 1..],
+            [NotesEvent::Act(NotesAction::FollowUp { text, .. })] if text == "Darker!"
+        ));
     }
 
     #[test]

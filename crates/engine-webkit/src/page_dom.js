@@ -382,7 +382,13 @@
 				if (!shown) {
 					hidden.push(note);
 				} else {
-					badges.push([note, (area[0] - offsetX) * scale, (area[1] - offsetY) * scale]);
+					const [left, top, , bottom] = area;
+					badges.push([
+						note,
+						(left - offsetX) * scale,
+						(top - offsetY) * scale,
+						(bottom - offsetY) * scale
+					]);
 				}
 			}
 			return JSON.stringify({ generation, hidden, badges, outline });

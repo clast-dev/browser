@@ -68,8 +68,8 @@ pub struct AppKitHost {
 }
 
 /// What the views send themselves rather than through the engine: pointer
-/// input and holds, and showing a tab.
-const HOST_PROVIDED: &[&str] = &["pointer", "pointer_hold", "select_tab"];
+/// input and holds, showing a tab, and what the tab's password fields held.
+const HOST_PROVIDED: &[&str] = &["pointer", "pointer_hold", "select_tab", "hide_held"];
 
 /// The hello's capabilities: every operation the WebKit engine implements,
 /// since the views forward those to it, plus [`HOST_PROVIDED`],
@@ -770,9 +770,15 @@ mod tests {
             .map(|n| declared_capability(n).unwrap())
             .collect();
         assert_eq!(from_engine, WebKitEngine::available_capabilities());
-        for name in HOST_PROVIDED.iter().filter(|n| **n != "pointer_hold") {
+        for name in HOST_PROVIDED
+            .iter()
+            .filter(|n| !["pointer_hold", "hide_held"].contains(n))
+        {
             assert!(declared_capability(name).is_some(), "{name}");
         }
-        assert!(declared.contains(&"select_option"), "{declared:?}");
+        // Without it the service shows what the page copied of a password.
+        for name in ["select_option", "hide_held"] {
+            assert!(declared.contains(&name), "{declared:?}");
+        }
     }
 }

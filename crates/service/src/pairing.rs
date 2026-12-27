@@ -11,6 +11,9 @@
 //! connection has held the grant for a while or after a day; "always for
 //! this project" lets a later request reporting the same project join with
 //! no prompt.
+//!
+//! No event is sent under the lock, for the order `Stream::send_marked`
+//! names: what a change ends is collected under it and announced after.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -66,12 +69,38 @@ struct State {
     focused_unix_ms: Option<u64>,
     next_request: u64,
     pending: HashMap<u64, Pending>,
+    /// Requests [`Pairing::ask`] is announcing. One that ends meanwhile
+    /// leaves its end here, for `ask` to announce after the request.
+    announcing: HashMap<u64, Option<JoinEnd>>,
     grants: HashMap<String, Issued>,
     share_host: Option<u64>,
     shares: HashMap<[u8; 32], Share>,
     /// Host connections subscribed to the workspace's events: the only
     /// ones that see a request.
     host_subscribers: usize,
+}
+
+impl State {
+    /// The event that says `request` ended, for the caller to send once it
+    /// released the lock. `None` when [`Pairing::ask`] sends it.
+    fn ended(&mut self, request: u64, reason: JoinEnd) -> Option<Event> {
+        if let Some(end) = self.announcing.get_mut(&request) {
+            *end = Some(reason);
+            return None;
+        }
+        Some(Event::JoinEnded { request, reason })
+    }
+
+    /// Ends every pending request with `host_gone` and returns the events
+    /// that say so, as [`State::ended`] does.
+    fn end_all(&mut self) -> Vec<Event> {
+        let pending = std::mem::take(&mut self.pending);
+        let ended = pending.into_iter().filter_map(|(request, pending)| {
+            let _ = pending.answer.send(Answer::HostGone);
+            self.ended(request, JoinEnd::HostGone)
+        });
+        ended.collect()
+    }
 }
 
 struct Share {
@@ -114,7 +143,7 @@ struct Issued {
     /// Issued under the profile rule: in a window already on the profile.
     profile: bool,
     digest: [u8; 32],
-    tab: Option<String>,
+    tab: Option<SharedTab>,
     revoked: watch::Sender<bool>,
     /// Wall-clock times: a Mac's monotonic clock stops while it sleeps,
     /// and "this time" counts the hours the person lived through.
@@ -150,6 +179,20 @@ impl Issued {
             idle_since: Some(now),
             changed: watch::channel(()).0,
         }
+    }
+
+    /// How a tab shows this grant's agent.
+    fn tab_agent(&self, id: &str) -> TabAgent {
+        TabAgent {
+            grant: id.to_owned(),
+            name: self.who.name.clone(),
+            mark: self.mark.clone(),
+        }
+    }
+
+    /// The tab its code was for, of a tab grant.
+    fn root(&self) -> Option<&str> {
+        self.tab.as_ref().map(|share| share.root.as_str())
     }
 
     /// Whether it is an "always" approval that covers `who`'s request.
@@ -259,16 +302,26 @@ impl Pairing {
         send: &dyn Fn(Event),
     ) -> Vec<[u8; 32]> {
         let mut st = self.state();
+        let mut unanswered = Vec::new();
         match title {
             Some(title) => st.advert = Some((conn, title)),
             None => {
                 st.advert = None;
-                end_all(&mut st, send);
+                unanswered = st.end_all();
             }
         }
-        if !profile {
-            return Vec::new();
-        }
+        let ended = match profile {
+            true => Self::end_before_profile(&mut st),
+            false => Vec::new(),
+        };
+        drop(st);
+        unanswered.into_iter().for_each(send);
+        ended
+    }
+
+    /// Marks the window as one on the person's profile and ends the grants
+    /// not issued under that rule.
+    fn end_before_profile(st: &mut State) -> Vec<[u8; 32]> {
         st.profile = true;
         let ended: Vec<String> = st
             .grants
@@ -296,7 +349,9 @@ impl Pairing {
         let mut st = self.state();
         if st.advert.as_ref().is_some_and(|(c, _)| *c == conn) {
             st.advert = None;
-            end_all(&mut st, send);
+            let ended = st.end_all();
+            drop(st);
+            ended.into_iter().for_each(send);
         }
     }
 
@@ -330,6 +385,8 @@ impl Pairing {
             answer,
         };
         st.pending.insert(request, entry);
+        st.announcing.insert(request, None);
+        drop(st);
         send(Event::JoinRequested {
             request,
             name: who.name,
@@ -337,6 +394,10 @@ impl Pairing {
             own_space: who.own_space,
             role: who.role,
         });
+        let ended = self.state().announcing.remove(&request).flatten();
+        if let Some(reason) = ended {
+            send(Event::JoinEnded { request, reason });
+        }
         Ok(Waiting {
             pairing: self,
             send,
@@ -507,8 +568,9 @@ impl Pairing {
                 Ok(()) => JoinEnd::Denied,
                 Err(_) => JoinEnd::RequesterGone,
             };
+            let ended = st.ended(request, reason);
             drop(st);
-            send(Event::JoinEnded { request, reason });
+            ended.into_iter().for_each(send);
             return Ok(false);
         };
         let profile = st.profile;
@@ -527,13 +589,14 @@ impl Pairing {
             let issued = Issued::new(&st.grants, who, scope, profile, digest);
             st.grants.insert(grant, issued);
         }
-        drop(st);
         let reason = if taken {
             JoinEnd::Allowed
         } else {
             JoinEnd::RequesterGone
         };
-        send(Event::JoinEnded { request, reason });
+        let ended = st.ended(request, reason);
+        drop(st);
+        ended.into_iter().for_each(send);
         Ok(recorded)
     }
 
@@ -567,7 +630,7 @@ impl Pairing {
             ));
         }
         let tab = scope.root.as_str();
-        if st.grants.values().any(|g| g.tab.as_deref() == Some(tab)) {
+        if st.grants.values().any(|g| g.root() == Some(tab)) {
             return Err(body(ErrorCode::Busy, "this tab is already shared"));
         }
         st.shares
@@ -593,17 +656,21 @@ impl Pairing {
     }
 
     /// Consumes the approval and records the grant under the same lock as
-    /// a replacement, stop, tab close, or host disconnect.
+    /// a replacement, stop, tab close, or host disconnect. `hand_over` sends the
+    /// code's notes and tells what the grant has none of
+    /// ([`SharedTab::notes_after`]), before anyone can see the grant.
     pub(crate) fn claim_tab(
         &self,
         digest: &[u8; 32],
         mint: impl FnOnce() -> Approval,
-    ) -> Option<(SharedTab, Handover, Approval)> {
+        hand_over: impl FnOnce(&Handover) -> u64,
+    ) -> Option<(SharedTab, Approval)> {
         let mut st = self.state();
-        let share = st.shares.remove(digest)?;
+        let mut share = st.shares.remove(digest)?;
         if !share.live() {
             return None;
         }
+        share.scope.notes_after = hand_over(&share.notes);
         let approval = mint();
         let who = Requester {
             name: "Shared tab agent".into(),
@@ -612,9 +679,26 @@ impl Pairing {
             role: JoinRole::Tab,
         };
         let mut issued = Issued::new(&st.grants, who, None, false, approval.digest);
-        issued.tab = Some(share.scope.root.clone());
+        issued.tab = Some(share.scope.clone());
         st.grants.insert(approval.grant.clone(), issued);
-        Some((share.scope, share.notes, approval))
+        Some((share.scope, approval))
+    }
+
+    /// Whether grant `id` is that of a shared tab's agent.
+    pub(crate) fn is_tab_grant(&self, id: &str) -> bool {
+        let st = self.state();
+        st.grants.get(id).is_some_and(|g| g.tab.is_some())
+    }
+
+    /// The agents that claimed a tab, first to last, and what each has.
+    pub(crate) fn shared_tabs(&self) -> Vec<(TabAgent, SharedTab)> {
+        let st = self.state();
+        let mut claimed: Vec<_> = (st.grants.iter())
+            .filter_map(|(id, g)| Some((g.issued_at, g.tab_agent(id), g.tab.clone()?)))
+            .collect();
+        claimed.sort_by_key(|(at, ..)| *at);
+        let claimed = claimed.into_iter();
+        claimed.map(|(_, agent, share)| (agent, share)).collect()
     }
 
     pub(crate) fn stop_sharing(&self, tab: &str) -> Vec<[u8; 32]> {
@@ -699,11 +783,7 @@ impl Pairing {
 
     /// How a tab shows the agent of grant `id`, while it exists.
     pub(crate) fn tab_agent(&self, id: &str) -> Option<TabAgent> {
-        self.state().grants.get(id).map(|g| TabAgent {
-            grant: id.to_owned(),
-            name: g.who.name.clone(),
-            mark: g.mark.clone(),
-        })
+        self.state().grants.get(id).map(|g| g.tab_agent(id))
     }
 
     pub(crate) fn grants(&self) -> Vec<GrantEntry> {
@@ -719,7 +799,7 @@ impl Pairing {
                 own_space: false,
                 mark: Some(g.mark.clone()),
                 role: g.who.role,
-                tab: g.tab.clone(),
+                tab: g.root().map(str::to_owned),
                 connected: g.held > 0,
             })
             .collect();
@@ -776,7 +856,7 @@ fn end_tab_shares(st: &mut State, tab: Option<&str>) -> Vec<[u8; 32]> {
     st.shares.retain(|_, share| !matches(&share.scope.root));
     let mut ended = Vec::new();
     st.grants.retain(|_, grant| {
-        if grant.tab.as_deref().is_some_and(matches) {
+        if grant.root().is_some_and(matches) {
             grant.revoked.send_replace(true);
             ended.push(grant.digest);
             false
@@ -799,18 +879,10 @@ impl Drop for HostWatch<'_> {
         let mut st = self.pairing.state();
         st.host_subscribers -= 1;
         if st.host_subscribers == 0 {
-            end_all(&mut st, self.send);
+            let ended = st.end_all();
+            drop(st);
+            ended.into_iter().for_each(self.send);
         }
-    }
-}
-
-fn end_all(st: &mut State, send: &dyn Fn(Event)) {
-    for (request, pending) in st.pending.drain() {
-        let _ = pending.answer.send(Answer::HostGone);
-        send(Event::JoinEnded {
-            request,
-            reason: JoinEnd::HostGone,
-        });
     }
 }
 
@@ -1171,6 +1243,84 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// Every end of a request is announced once, after the request, and
+    /// never under the lock.
+    #[test]
+    fn events_are_sent_after_the_lock_is_released() {
+        let pairing = Pairing::default();
+        let events = Mutex::new(Vec::new());
+        let send = |e| {
+            assert!(
+                pairing.state.try_lock().is_ok(),
+                "sent under the lock: {e:?}"
+            );
+            events.lock().unwrap().push(e);
+        };
+        let advertise = || pairing.set_advert(1, Some("w".into()), false, &send);
+        let ends = |request, reason| {
+            let sent = std::mem::take(&mut *events.lock().unwrap());
+            assert!(matches!(sent[0], Event::JoinRequested { request: r, .. } if r == request));
+            assert_eq!(sent[1..], [Event::JoinEnded { request, reason }]);
+        };
+        advertise();
+
+        // The last host subscriber goes.
+        let host = pairing.host_subscribed(&send);
+        let mut waiting = pairing.ask(agent(), &send).unwrap();
+        drop(host);
+        ends(waiting.request, JoinEnd::HostGone);
+        assert!(matches!(waiting.answer.try_recv(), Ok(Answer::HostGone)));
+
+        let _host = pairing.host_subscribed(&send);
+        let waiting = pairing.ask(agent(), &send).unwrap();
+        pairing.set_advert(1, None, true, &send);
+        ends(waiting.request, JoinEnd::HostGone);
+
+        advertise();
+        let waiting = pairing.ask(agent(), &send).unwrap();
+        pairing.closed(1, &send);
+        ends(waiting.request, JoinEnd::HostGone);
+
+        advertise();
+        for (approval, reason) in [
+            (None, JoinEnd::Denied),
+            (Some(approval("g1")), JoinEnd::Allowed),
+        ] {
+            let waiting = pairing.ask(agent(), &send).unwrap();
+            pairing
+                .answer(waiting.request, approval, None, None, &send)
+                .unwrap();
+            ends(waiting.request, reason);
+        }
+        let waiting = pairing.ask(agent(), &send).unwrap();
+        assert!(pairing.expire(waiting.request, &send));
+        ends(waiting.request, JoinEnd::Timeout);
+    }
+
+    /// A request that ends while it is still being announced: the host
+    /// hears of it first, then of its end.
+    #[test]
+    fn an_end_waits_for_its_request_to_be_announced() {
+        let pairing = Pairing::default();
+        let events = Mutex::new(Vec::new());
+        let keep = |e| events.lock().unwrap().push(e);
+        let send = |e| {
+            if matches!(e, Event::JoinRequested { .. }) {
+                pairing.closed(1, &keep);
+            }
+            keep(e);
+        };
+        pairing.set_advert(1, Some("w".into()), false, &keep);
+        let _host = pairing.host_subscribed(&keep);
+        let waiting = pairing.ask(agent(), &send).unwrap();
+        let request = waiting.request;
+        drop(waiting);
+        let events = events.lock().unwrap();
+        assert!(matches!(events[0], Event::JoinRequested { .. }));
+        let reason = JoinEnd::HostGone;
+        assert_eq!(events[1..], [Event::JoinEnded { request, reason }]);
     }
 
     /// An approval that lands as the requester's time runs out stands: the
