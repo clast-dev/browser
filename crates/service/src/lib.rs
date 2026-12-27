@@ -73,6 +73,7 @@ mod claims;
 pub mod daemon;
 mod decoded;
 mod dev_servers;
+mod firefox_files;
 mod firefox_host;
 mod firefox_stats;
 mod history;
