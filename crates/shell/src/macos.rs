@@ -5364,6 +5364,52 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn home_opens_a_clicked_site_and_starts_over_without_a_mark(cx: &mut gpui::TestAppContext) {
+        use clast_browser_sdk::{DevServer, DevServerProject};
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.connected = true;
+                shell.frame.dev_servers = DevServers::Available(vec![DevServerProject {
+                    project: None,
+                    servers: vec![DevServer {
+                        label: "Orchard".into(),
+                        url: "http://localhost:3000/".into(),
+                        up: true,
+                        reported_worktree: None,
+                    }],
+                }]);
+                shell.show_home(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                assert!(shell.home_key("down", window, cx));
+                assert!(shell.selected_site(cx).is_some());
+                shell.show_home(window, cx);
+                assert_eq!(shell.selected_site(cx), None);
+            });
+        });
+        cx.run_until_parked();
+        let site = cx.debug_bounds("home-url-0").unwrap().center();
+        cx.simulate_click(site, gpui::Modifiers::none());
+        let mut opened = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let Command::Browser(Action::Tab(TabCommand::Open(url))) = command {
+                opened.push(url);
+            }
+        }
+        assert_eq!(opened, [Some("http://localhost:3000/".into())]);
+    }
+
+    #[gpui::test]
     fn home_reopens_in_list_mode_and_submits_once_to_chromium(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let dir = tempfile::tempdir().unwrap();
@@ -5453,6 +5499,7 @@ mod tests {
                     shell.selected_site(cx).as_deref(),
                     Some("http://localhost:3001/")
                 );
+                shell.focus.focus(window, cx);
                 choose_list(shell, cx);
             })
             .unwrap();
