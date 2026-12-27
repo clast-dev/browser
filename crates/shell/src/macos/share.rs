@@ -98,7 +98,12 @@ pub(super) fn start(
             let reply = tokio::select! {
                 command = received.recv() => match command {
                     None => return,
-                    Some(command) => run(&socket, &token, &mut host, command).await,
+                    Some(command) => {
+                        let reply = run(&socket, &token, &mut host, command).await;
+                        // The notes already say who lost the tab.
+                        read.reset_immediately();
+                        reply
+                    }
                 },
                 Ok(()) = watched.changed() => {
                     reported = None;
@@ -409,5 +414,50 @@ impl Shell {
             eprintln!("clast-browser-shell: cannot record the share warning: {error}");
         }
         SHARE_WARNING
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use clast_browser_engine_fake::FakeEngine;
+    use clast_browser_sdk::JoinRole;
+    use clast_browser_service::Service;
+
+    use super::*;
+
+    /// Else the panel offers to send a note to an agent that is gone.
+    #[tokio::test]
+    async fn stop_sharing_reads_the_agents_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("browser.sock");
+        let (service, owner) = Service::new(FakeEngine, dir.path().join("files"));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(service.serve(listener));
+        let mut owner = Client::connect(&socket, &owner).await.unwrap();
+        let grant = owner.create_workspace().await.unwrap();
+        let id = grant.workspace;
+        let browser = owner.browser();
+        let issued = browser.issue_grant(&id, "agent", JoinRole::Feature);
+        let agent = issued.await.unwrap();
+
+        let (updates, mut received) = mpsc::channel(8);
+        let (sharing, _worker) = start(socket, grant.host_token, updates);
+        let mut agents = async || loop {
+            if let Some(Update::Share(_, ShareReply::Agents(agents))) = received.recv().await {
+                return agents.len();
+            }
+        };
+        sharing.watching.send_replace(true);
+        assert_eq!(agents().await, 1);
+        let read = Instant::now();
+        let browser = owner.browser();
+        browser.revoke_grant(Some(&id), &agent.grant).await.unwrap();
+        // Refused, as this workspace has no app: only the read counts.
+        let stop = ShareCommand::Stop(Tab("t1".into()));
+        sharing.commands.send(stop).await.unwrap();
+        assert_eq!(agents().await, 0);
+        assert!(read.elapsed() < AGENTS_EVERY / 2);
     }
 }
