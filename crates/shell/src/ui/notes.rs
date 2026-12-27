@@ -386,7 +386,6 @@ impl NotesView {
     }
 
     /// Brings the field of the edit into view.
-    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn reveal_edit(&mut self, cx: &mut Context<Self>) {
         let shown = self.shown_tab().map(|entry| entry.tab.clone());
         self.open_edit_group(shown.as_ref());
