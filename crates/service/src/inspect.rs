@@ -203,6 +203,9 @@ pub(crate) fn reply(
     if let Some(known) = known.and_then(Redactor::for_host) {
         known.str(&mut origin);
     }
+    if marked && origin.contains(SECRET_MARK) {
+        SECRET_MARK.clone_into(&mut origin);
+    }
     Inspected {
         origin,
         nonce,
@@ -368,7 +371,16 @@ mod tests {
             let tree = element("b", &[("id", "Key-[secret]")], "Use Key-[secret]");
             let known = Redactor::from_values(["Key-Hunter22"].into_iter());
             let known = (known.as_deref(), marked);
-            reply(found(tree, &[]), None, None, known, "n".into(), 1000).html
+            let mut found = found(tree, &[]);
+            found.url = "https://key-[secret].test/".into();
+            let shown = reply(found, None, None, known, "n".into(), 1000);
+            let origin = if marked {
+                "[secret]"
+            } else {
+                "https://key-[secret].test"
+            };
+            assert_eq!(shown.origin, origin);
+            shown.html
         };
         assert_eq!(html(true), r#"<b id="[secret]">[secret]</b>"#);
         // The service's own Chromium: only the page's words can be next to it.

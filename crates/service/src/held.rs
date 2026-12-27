@@ -94,6 +94,10 @@ pub(crate) async fn texts<C: Context>(
     let read: Vec<_> = texts.iter().cloned().map(ShownText::Page).collect();
     let by_app = ws.hidden_by_app(tab, &read).await?;
     if let Some(known) = known {
+        // An app hides in an anchor before the service has it. Next to its mark
+        // can be the rest of a value.
+        let marked = |text: &&mut String| by_app.is_some() && text.contains(SECRET_MARK);
+        (texts.iter_mut().filter(marked)).for_each(|text| SECRET_MARK.clone_into(text));
         texts.iter_mut().for_each(|text| known.str(text));
     }
     join(&read, by_app, texts);

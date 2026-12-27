@@ -244,8 +244,12 @@ pub fn hide_inspected(mut found: Inspected, passwords: &[String]) -> Inspected {
 
 fn hide_node(node: &mut InspectedNode, show: &impl Fn(&str) -> String) {
     node.tag = show(&node.tag);
-    for (name, value) in &mut node.attributes {
-        (*name, *value) = (show(name), show(value));
+    let names: Vec<_> = node.attributes.iter().map(|(name, _)| show(name)).collect();
+    // The service tells a credential by the name of its attribute.
+    let told = (names.iter().zip(&node.attributes)).all(|(shown, (name, _))| shown == name);
+    for ((name, value), shown) in node.attributes.iter_mut().zip(names) {
+        *name = shown;
+        *value = if told { show(value) } else { MARK.to_owned() };
     }
     for child in &mut node.children {
         match child {
@@ -305,7 +309,8 @@ fn hide_written(text: &str, passwords: &[String], part: bool) -> String {
             if let Some(n) = longest {
                 hidden.push(read[at].1.start..read[at + n - 1].1.end);
             }
-            at += longest.unwrap_or(1);
+            // Another can start inside it, and end later.
+            at += 1;
         }
         let next = decode(&read);
         if next.len() == read.len() {
@@ -486,7 +491,7 @@ mod tests {
 
     #[test]
     fn a_reply_about_a_tab_shows_no_password() {
-        let held = ["Hunter22", "Password1", "ab"].map(str::to_owned);
+        let held = ["Hunter22", "Password1", "ab", "22Bravo"].map(str::to_owned);
         for (text, shown) in [
             (
                 ShownText::Address("https://hunter22.a.test/Password?q=Hunter%322&k=ab".into()),
@@ -499,6 +504,7 @@ mod tests {
             ),
             (ShownText::Title("Hunter22: ab c".into()), "[secret]: ab c"),
             (ShownText::Title("ab".into()), "[secret]"),
+            (ShownText::Title("Hunter22Bravo!".into()), "[secret]!"),
             // A label is also the start of a password.
             (ShownText::Title("Password".into()), "Password"),
             (
@@ -548,6 +554,17 @@ mod tests {
         let shown = shown.to_json();
         assert!(!shown.contains("unter"), "{shown}");
         assert_eq!(shown.matches("[secret]").count(), 5, "{shown}");
+
+        // Without its name, the service would not take the token for one.
+        let token = [("name", "csrf-token"), ("content", "Zx81kk")];
+        let mut meta = InspectedNode {
+            tag: "meta".into(),
+            attributes: token.map(|(n, v)| (n.into(), v.into())).to_vec(),
+            children: vec![],
+            omitted: 0,
+        };
+        hide_node(&mut meta, &|text| hide(text, &["name".to_owned()]));
+        assert!(meta.attributes.iter().all(|(_, value)| value == MARK));
     }
 
     #[test]

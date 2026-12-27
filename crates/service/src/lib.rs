@@ -5286,10 +5286,10 @@ impl Service {
                 })?;
                 let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
                 let secrets = &entry.events.tab_secrets;
-                let by_app = ws.hidden_by_app(&tab, &[]).await.map_err(fail)?.is_some();
-                let client = client_tab(tab.0, epoch);
+                let client = client_tab(tab.0.clone(), epoch);
                 // Next to what an app hid can be the rest of a workflow's secret.
-                let marked = by_app && secrets.typed(&client).is_some();
+                let marked = secrets.typed(&client).is_some()
+                    && ws.hidden_by_app(&tab, &[]).await.map_err(fail)?.is_some();
                 let known = secrets.known(&client, &passwords);
                 Ok(Reply::Inspected(Box::new(inspect::reply(
                     found,
