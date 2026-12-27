@@ -518,7 +518,7 @@ impl Shell {
         self.reset_address_edit(cx);
         self.history = None;
         self.settings = None;
-        self.notes.visible &= watch.notes.tab.is_some();
+        self.notes_visible &= watch.notes.tab.is_some();
         self.watch_note_agents();
         self.show_activity(false, cx);
         self.watching = Some(watch);

@@ -9,6 +9,7 @@
 //! talks to the service, and decides what opens, closes and goes where.
 
 pub(crate) mod history;
+pub(crate) mod notes;
 pub(crate) mod pairing;
 pub(crate) mod recording;
 pub(crate) mod sessions;

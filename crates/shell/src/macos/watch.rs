@@ -905,7 +905,7 @@ impl Shell {
                 cursor: PageCursor::Arrow,
                 _stop: stop,
             });
-            if self.notes.visible {
+            if self.notes_visible {
                 self.start_watched_notes(cx);
             }
         }

@@ -263,7 +263,7 @@ impl Shell {
     ) -> gpui::Bounds<gpui::Pixels> {
         if self
             .notes_tab()
-            .and_then(|tab| self.notes_ui().editors.get(&tab.0))
+            .and_then(|tab| self.note_editors().get(&tab.0))
             .is_some_and(|editor| editor.docked)
         {
             let strip = gpui::px((card_size().1 + 16.) as f32);
@@ -284,14 +284,14 @@ impl Shell {
         let active = self
             .notes_tab()
             .filter(|_| !covered && !self.recording.recording_local(cx));
-        for (id, editor) in &self.notes_ui().editors {
+        for (id, editor) in self.note_editors() {
             if active.as_ref().is_none_or(|t| t.0 != *id) {
                 editor.card.setHidden(true);
             }
         }
         if watched {
             // Tab ids repeat between workspaces.
-            for editor in self.notes.editors.values() {
+            for editor in self.note_editors.values() {
                 editor.card.setHidden(true);
             }
         }
@@ -304,15 +304,14 @@ impl Shell {
         };
         let (picks, moves) = (annotation.picks, annotation.moves());
         let target = notes.target(tab).cloned();
-        if target.is_none() && !self.notes_ui().editors.contains_key(&tab.0) {
+        if target.is_none() && !self.note_editors().contains_key(&tab.0) {
             return;
         }
         let moved = notes.target_moved(tab);
         let css = self.shown_frame().and_then(|frame| frame.css_size);
         let host = self.page.host.clone().filter(|_| !watched);
         let editor = self
-            .notes_ui_mut()
-            .editors
+            .note_editors_mut()
             .entry(tab.0.clone())
             .or_insert_with(|| Composer::new(chrome, tab.clone(), cx));
         let changed = editor.target != target;
