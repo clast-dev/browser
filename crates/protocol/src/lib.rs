@@ -1541,6 +1541,10 @@ pub enum Event {
     NoteLocked {
         note: String,
     },
+    /// The person's clients only: an agent got a tab from a code or lost it,
+    /// so [`Note::unreached`] may have changed. Older clients read this as
+    /// [`Event::Unknown`].
+    SharesChanged,
     /// Host subscribers only: an agent asks to join under `name`, which it
     /// chose itself. Answer with [`Op::AnswerJoin`].
     JoinRequested {
@@ -2793,6 +2797,12 @@ pub enum Op {
     NoteReopen {
         note: String,
     },
+    /// The person's clients only: sends an `open` note once more, to every
+    /// agent that has its tab now, as for one that is [`Note::unreached`]. It
+    /// gets a new request revision and sends [`Event::NoteChanged`].
+    NoteSendAgain {
+        note: String,
+    },
     /// A note's PNG as a [`Reply::Screenshot`]: the one taken when it was
     /// pinned, or its answer's capture.
     NoteImage {
@@ -3730,6 +3740,12 @@ pub struct Note {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick: Option<NotePick>,
     pub status: NoteStatus,
+    /// It is `open`, and no agent that has its tab from a code can read it:
+    /// the one it went to lost the tab, or the one there now came later. An
+    /// agent that joined the workspace reads it all the same. Only
+    /// [`Op::NoteList`] tells, and only the person's clients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreached: bool,
     /// A PNG of the element was kept when it was pinned
     /// ([`NoteImage::Pinned`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -8552,6 +8568,15 @@ mod tests {
             })
             .unwrap(),
             r#"{"kind":"notes_claimed","tab":"t1"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Event::SharesChanged).unwrap(),
+            r#"{"kind":"shares_changed"}"#
+        );
+        let again = Op::NoteSendAgain { note: "n1".into() };
+        assert_eq!(
+            serde_json::to_string(&again).unwrap(),
+            r#"{"op":"note_send_again","note":"n1"}"#
         );
         let newer: NoteStatus = serde_json::from_str(r#""archived""#).unwrap();
         assert_eq!(newer, NoteStatus::Unknown);

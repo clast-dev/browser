@@ -523,6 +523,7 @@ impl<W> Grant<W> {
     fn event_view(&self) -> EventView<'_> {
         EventView {
             host: matches!(self, Self::Workspace(_, Access::Host)),
+            person: matches!(self, Self::Workspace(_, access) if access.writes_for_person()),
             tab: self.tab_scope(),
         }
     }
@@ -566,8 +567,7 @@ impl Drop for ShareHost<'_> {
     fn drop(&mut self) {
         let ended = self.pairing.tab_share_host_gone(self.id);
         if !ended.is_empty() {
-            let events = &self.events;
-            events.marks.drop_ended(&self.pairing, |e| events.send(e));
+            self.events.shares_ended(&self.pairing);
         }
         self.service.forget_tab_tokens(ended);
     }
@@ -956,7 +956,44 @@ impl Stream {
         self.send_marked(event, false);
     }
 
+    /// Takes the marks of `pairing`'s ended grants off the tabs.
+    fn drop_ended_marks(&self, pairing: &pairing::Pairing) {
+        self.marks.drop_ended(pairing, |e| self.send(e));
+    }
+
+    /// The same once shares of tabs ended, which can leave notes that no agent
+    /// has.
+    fn shares_ended(&self, pairing: &pairing::Pairing) {
+        self.drop_ended_marks(pairing);
+        self.send(Event::SharesChanged);
+    }
+
+    /// [`pairing::Pairing::revoke`], which the window hears of at once: a
+    /// caller that hangs up ends only what follows.
+    fn revoke(&self, pairing: &pairing::Pairing, grant: &str) -> Result<Vec<[u8; 32]>, ErrorBody> {
+        let shared = pairing.is_tab_grant(grant);
+        let ended = pairing.revoke(grant)?;
+        if shared {
+            self.shares_ended(pairing);
+        } else {
+            self.drop_ended_marks(pairing);
+        }
+        Ok(ended)
+    }
+
     /// Sends `event`; `person`: a host said the person started this commit.
+    ///
+    /// Takes the brief's lock and others of the stream, and callers hold
+    /// locks of their own: a tab's lease, a request for the person, the
+    /// marks, the notes. Those that nest are taken in this order:
+    ///
+    /// 1. the notes, the marks
+    /// 2. the workspace's tabs
+    /// 3. the leases, the requests for the person, the pairing
+    /// 4. the brief
+    ///
+    /// So nothing is sent while the tabs are locked (a close would take the
+    /// marks), and no other lock is taken under the brief's.
     fn send_marked(&self, mut event: Event, person: bool) {
         lock(&self.brief).event(&event, person);
         self.secrets.event(&mut event);
@@ -976,6 +1013,22 @@ impl Stream {
             self.marks.close(tab);
         }
         let _ = self.sender.send(Recorded { event, exit: None });
+    }
+
+    /// Keeps the values of a secret workflow in `tab` out of its briefs.
+    fn brief_secrets(
+        &self,
+        tabs: &std::sync::Mutex<tab_lifecycle::Tabs>,
+        access: &Access,
+        tab: &str,
+        redactor: &secrets::Redactor,
+    ) {
+        // A close takes the brief's lock after the tab is no longer open,
+        // so it releases what is kept here.
+        let tabs = lock(tabs);
+        if tabs.is_open(tab) {
+            lock(&self.brief).secret_workflow(access, tab, redactor);
+        }
     }
 
     /// Lets the engine events of browser `generation` in.
@@ -2738,7 +2791,7 @@ impl Service {
             let ended = ws.pairing.tab_share_host(id);
             if !ended.is_empty() {
                 // A replacement host ends the old host's shares and marks.
-                drop_ended_marks(&ws);
+                ws.events.shares_ended(&ws.pairing);
             }
             self.forget_tab_tokens(ended);
             ShareHost {
@@ -2973,6 +3026,9 @@ impl Service {
                 let events = w.events.sender.subscribe();
                 if !refused {
                     w.events.claims.register(conn, holder.clone());
+                    if grant.tab_scope().is_none() {
+                        w.events.claims.reads_all(conn);
+                    }
                 }
                 let done = ServerMessage::Response {
                     id,
@@ -3637,7 +3693,7 @@ impl Service {
                     Ok(ws) => ws,
                     Err(e) => return (Err(e), None),
                 };
-                let ended = match ws.pairing.revoke(&grant) {
+                let ended = match ws.events.revoke(&ws.pairing, &grant) {
                     Ok(ended) => ended,
                     Err(e) => return (Err(e), None),
                 };
@@ -4809,12 +4865,8 @@ impl Service {
                 let _ordered = entry.events.tab_secrets.recording.lock().await;
                 let running = entry.events.tab_secrets.run(&client, r)?;
                 if caps.contains(&Capability::Traffic) {
-                    // A close takes the brief's lock after the tab is no
-                    // longer open, so it releases what is kept here.
-                    let mut brief = lock(&entry.events.brief);
-                    if lock(&entry.tabs).is_open(&client) {
-                        brief.secret_workflow(access, &client, r);
-                    }
+                    let tabs = &entry.tabs;
+                    entry.events.brief_secrets(tabs, access, &client, r);
                 }
                 Some(running)
             }
@@ -6082,6 +6134,7 @@ impl Service {
                     text,
                     pick: None,
                     status: NoteStatus::Draft,
+                    unreached: false,
                     screenshot,
                     answer: None,
                 };
@@ -6126,8 +6179,27 @@ impl Service {
                         entry.events.send(Event::NoteLocked { note });
                     }
                 }
-                let notes = store.list(epoch, drafts, access.writes_for_person(), reaches);
+                let mut notes = store.list(epoch, drafts, access.writes_for_person(), reaches);
+                if access.writes_for_person() {
+                    let shares = entry.pairing.shared_tabs();
+                    store.mark_unreached(&mut notes, |tab, sent| {
+                        entry.events.claims.held_by_joined(tab)
+                            || shares.iter().any(|share| {
+                                sent.reaches(share.notes_after)
+                                    && lock(&entry.tabs).within(share, tab)
+                            })
+                    });
+                }
                 Ok(store.answer_with_all(notes, hides))
+            }
+            Op::NoteSendAgain { note } => {
+                if !access.writes_for_person() {
+                    return Err(forbidden("only the person sends a note again").into());
+                }
+                let mut store = lock(&entry.notes);
+                let note = store.send_again(epoch, &note)?;
+                entry.events.send(note_changed(&note));
+                Ok(store.answer_with(note, hides))
             }
             Op::NoteEdit {
                 note,
@@ -7645,9 +7717,7 @@ impl Service {
                 // The shared tab's descendants lose the agent's mark too.
                 // Marks lock before the tab lifecycle lock held here.
                 let (stream, shares) = (stream.clone(), shares.clone());
-                tokio::spawn(async move {
-                    stream.marks.drop_ended(&shares, |e| stream.send(e));
-                });
+                tokio::spawn(async move { stream.shares_ended(&shares) });
             }
         }));
         WorkspaceEntry {
@@ -8402,7 +8472,7 @@ impl Service {
             return;
         }
         // Before the first wait: a caller that hangs up there ends this call.
-        drop_ended_marks(ws);
+        ws.events.drop_ended_marks(&ws.pairing);
         let overlays = {
             let mut grants = self.grants.write().await;
             digests
@@ -9163,10 +9233,25 @@ impl Service {
         if w.session.is_closed() {
             return Err(invalid());
         }
-        let (mut share, handover, approval) = w
-            .pairing
-            .claim_tab(&code, || self.mint_grant())
-            .ok_or_else(invalid)?;
+        let claimed = {
+            // Whoever lists the notes sees the grant with its notes or not at
+            // all. Announced under the lock, as `NoteSend` does.
+            let mut store = lock(&w.notes);
+            let mut sent = Vec::new();
+            let hand_over = |handover: &notes::Handover| {
+                let (before, handed) = store.hand_over(handover);
+                sent = handed;
+                before
+            };
+            let claimed = (w.pairing).claim_tab(&code, || self.mint_grant(), hand_over);
+            // Not in `hand_over`: it runs under the pairing lock, and a send
+            // takes one that is held while others wait for that.
+            for note in &sent {
+                w.events.send(note_changed(note));
+            }
+            claimed
+        };
+        let (share, approval) = claimed.ok_or_else(invalid)?;
         let pairing::Approval {
             grant,
             token,
@@ -9176,15 +9261,7 @@ impl Service {
         // The window marks the shared tab with its agent from the claim on,
         // in place of whichever agent acted there before.
         mark_tab(&w, &share.root, &grant, marks::Use::Acted);
-        {
-            // Announced under the lock, as `NoteSend` does.
-            let mut store = lock(&w.notes);
-            let (before, sent) = store.hand_over(&handover);
-            share.notes_after = before;
-            for note in &sent {
-                w.events.send(note_changed(note));
-            }
-        }
+        w.events.send(Event::SharesChanged);
         grants.insert(
             digest,
             Grant::Workspace(
@@ -9238,7 +9315,7 @@ impl Service {
             Op::StopSharing { tab } => {
                 self.forget_tab_tokens(ws.pairing.stop_sharing(&canonical_tab(tab)));
                 // The window's row loses the agent's mark at once.
-                drop_ended_marks(ws);
+                ws.events.shares_ended(&ws.pairing);
                 Ok(Reply::Done)
             }
             Op::SetJoinable { title, profile } => {
@@ -9319,7 +9396,7 @@ impl Service {
                 Ok(Reply::Grants { grants })
             }
             Op::RevokeGrant { grant, .. } => {
-                let mut revoked = ws.pairing.revoke(grant);
+                let mut revoked = ws.events.revoke(&ws.pairing, grant);
                 if revoked.is_err() && !ws.service_host {
                     revoked = self.revoke_in_spaces(grant).await;
                 }
@@ -9421,11 +9498,16 @@ impl TabScope<'_> {
 
 struct EventView<'a> {
     host: bool,
+    /// The person's window, or an app of theirs.
+    person: bool,
     tab: Option<TabScope<'a>>,
 }
 
 impl EventView<'_> {
     fn filter(&self, mut event: Event) -> Option<Event> {
+        if event == Event::SharesChanged {
+            return self.person.then_some(event);
+        }
         if let Some(scope) = &self.tab {
             let tab = match &mut event {
                 Event::NoteChanged { note, .. } => {
@@ -10782,6 +10864,7 @@ fn named_note(op: &Op) -> Option<&str> {
         | Op::NoteAnswerAt { note, .. }
         | Op::NoteResolve { note }
         | Op::NoteReopen { note }
+        | Op::NoteSendAgain { note }
         | Op::NoteImage { note, .. }
         | Op::NoteRoundImage { note, .. } => Some(note),
         _ => None,
@@ -11102,12 +11185,6 @@ fn mark_tab<C>(ws: &WorkspaceEntry<C>, tab: &str, grant: &str, how: marks::Use) 
     let publish = |e| ws.events.send(e);
     let marks = &ws.events.marks;
     marks.set(tab, (grant, how), &ws.pairing, open, publish);
-}
-
-/// Takes the marks of `ws`'s ended grants off its tabs.
-fn drop_ended_marks<C>(ws: &WorkspaceEntry<C>) {
-    let publish = |e| ws.events.send(e);
-    ws.events.marks.drop_ended(&ws.pairing, publish);
 }
 
 /// Longest page-controlled URL kept in a buffered event, as the engine
@@ -11455,6 +11532,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteAnswer { .. }
         | Op::NoteResolve { .. }
         | Op::NoteReopen { .. }
+        | Op::NoteSendAgain { .. }
         | Op::NoteImage { .. }
         | Op::ListJoinable
         | Op::OpenBrowser
@@ -11536,6 +11614,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }
         | Op::NoteReopen { .. }
+        | Op::NoteSendAgain { .. }
         | Op::NoteImage { .. }
         | Op::NoteClaims { .. } => None,
         Op::CreateWorkspace { .. }
@@ -11702,6 +11781,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }
         | Op::NoteReopen { .. }
+        | Op::NoteSendAgain { .. }
         | Op::NoteImage { .. } => return None,
         Op::NoteCreate { .. } => Capability::Snapshot,
         Op::NotePick { .. } | Op::NoteAnswer { .. } | Op::NoteAnswerAt { .. } => {

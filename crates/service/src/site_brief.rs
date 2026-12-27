@@ -2585,6 +2585,24 @@ mod tests {
         assert_eq!(observed.own_fragments(&Access::Agent).len(), 1);
     }
 
+    /// Whoever holds the tabs' lock may wait for one whose holder sends an
+    /// event, and so waits for the brief.
+    #[test]
+    fn a_secret_workflow_waits_for_the_tabs_without_the_brief() {
+        let stream = crate::Stream::new();
+        let tabs = std::sync::Mutex::<crate::tab_lifecycle::Tabs>::default();
+        let redactor = Redactor::from_values(["fixturesecret"].into_iter()).unwrap();
+        let held = lock(&tabs);
+        std::thread::scope(|s| {
+            s.spawn(|| stream.brief_secrets(&tabs, &Access::Agent, "t1", &redactor));
+            // Long enough for the thread to wait for the tabs.
+            std::thread::sleep(Duration::from_millis(100));
+            let free = stream.brief.try_lock().is_ok();
+            drop(held);
+            assert!(free, "the brief stayed locked");
+        });
+    }
+
     #[test]
     fn site_brief_keeps_fragments_past_the_held_tabs_and_marks_cut_urls() {
         let mut observed = Observations::default();
