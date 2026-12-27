@@ -295,8 +295,9 @@ enum Notice {
     Strip,
     Recording,
     RightClick,
-    /// It says what the tab is doing and goes when that ends.
-    State,
+    Ended,
+    /// It goes by itself once the person has control.
+    Waiting,
 }
 
 /// The tasks and channels that watch and drive one tab.
@@ -611,6 +612,8 @@ struct WatchWindow {
     error_closed: bool,
     /// The person closed the notice that there is no right-click.
     right_click_closed: bool,
+    /// The person closed the notice of `ended`.
+    ended_closed: bool,
     /// The tab to watch once the hand back on its way succeeded.
     after_hand_back: Option<String>,
     strip_scroll: ScrollHandle,
@@ -689,6 +692,7 @@ impl WatchWindow {
             strip_notice: None,
             error_closed: false,
             right_click_closed: false,
+            ended_closed: false,
             hand_back_offer: None,
             after_hand_back: None,
             strip_scroll: ScrollHandle::new(),
@@ -852,6 +856,7 @@ impl WatchWindow {
         self.clear_strip_notice();
         self.after_hand_back = None;
         self.ended = Some(message);
+        self.ended_closed = false;
     }
 
     fn clear_strip_notice(&mut self) {
@@ -864,11 +869,12 @@ impl WatchWindow {
     fn notice(&self) -> Option<(Notice, &str)> {
         if let Some(ended) = &self.ended {
             let tabs = self.tabs.as_deref().unwrap_or_default();
-            // What the person just tried after the watch ended.
-            let text = self
-                .strip_notice
-                .unwrap_or_else(|| strip::ended_notice(tabs, &self.tab.0, ended));
-            return Some((Notice::State, text));
+            // What the person just tried after the watch ended goes first.
+            return match self.strip_notice {
+                Some(text) => Some((Notice::Strip, text)),
+                None if self.ended_closed => None,
+                None => Some((Notice::Ended, strip::ended_notice(tabs, &self.tab.0, ended))),
+            };
         }
         let error = self.control.error.as_deref();
         let right_click = self.control.right_click_notice
@@ -880,7 +886,7 @@ impl WatchWindow {
             (Notice::Strip, self.strip_notice),
             (Notice::Recording, self.recording_error.as_deref()),
             (
-                Notice::State,
+                Notice::Waiting,
                 matches!(self.pending, Some(Pending::TakeControl))
                     .then_some("Waiting for the agent's current action to finish."),
             ),
@@ -900,7 +906,8 @@ impl WatchWindow {
             Notice::Strip => self.clear_strip_notice(),
             Notice::Recording => self.recording_error = None,
             Notice::RightClick => self.right_click_closed = true,
-            Notice::State => {}
+            Notice::Ended => self.ended_closed = true,
+            Notice::Waiting => {}
         }
         cx.notify();
     }
@@ -1958,11 +1965,14 @@ impl Render for WatchWindow {
                             .whitespace_normal()
                             .child(message.clone()),
                     )
-                    .children((notice != Notice::State).then(|| {
+                    .children((notice != Notice::Waiting).then(|| {
                         // A press closes no notice that came in place of the
                         // one it began on.
                         let asked = self.control.transition;
-                        let id = SharedString::from(format!("close-notice-{asked}-{message}"));
+                        let target = self.hand_back_offer.as_ref().map(|tab| &tab.id);
+                        let id = SharedString::from(format!(
+                            "close-notice-{asked}-{target:?}-{message}"
+                        ));
                         let close = Button::new(id)
                             .ghost()
                             .xsmall()
@@ -2564,6 +2574,43 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("close-notice").is_none());
         assert!(room(cx) > theme::ui(60.), "{:?}", room(cx));
+    }
+
+    #[gpui::test]
+    fn an_ended_watch_can_give_a_clip_the_room_of_its_notices(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        view.update(cx, |view, cx| {
+            view.end("The tab was closed.".into(), cx);
+            view.strip_notice = Some(UNSAVED_CLIP);
+            let shown = |view: &WatchWindow| view.notice().map(|(notice, _)| notice);
+            assert_eq!(shown(view), Some(Notice::Strip));
+            view.close_notice(Notice::Strip, cx);
+            assert_eq!(shown(view), Some(Notice::Ended));
+            view.close_notice(Notice::Ended, cx);
+            assert_eq!(shown(view), None);
+            view.end("The browser service stopped.".into(), cx);
+            assert_eq!(shown(view), Some(Notice::Ended), "another watch ended");
+        });
+    }
+
+    #[gpui::test]
+    fn a_press_on_an_old_offer_leaves_the_new_one(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        let offer = |cx: &mut VisualTestContext, id: &str| {
+            view.update_in(cx, |view, window, cx| {
+                view.update_control(asked(true), window);
+                view.strip_notice = Some("Hand back control before watching another tab.");
+                view.hand_back_offer = Some(StripTab::new(id, "Another tab", ""));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        offer(cx, "t2");
+        let at = cx.debug_bounds("close-notice").unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        offer(cx, "t3");
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        view.update(cx, |view, _| assert!(view.hand_back_offer.is_some()));
     }
 
     #[gpui::test]
