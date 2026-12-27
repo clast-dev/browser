@@ -4,11 +4,12 @@
 //! - [`local`]: the connection between a client and the service. A Unix
 //!   socket, on Windows a named pipe.
 //! - [`files`]: files and directories only this user can open.
-//! - [`downloads`]: a place for a browser's unfinished downloads, and the way
-//!   to where the person wants them.
+//! - `downloads`, with the feature of that name: a place for a browser's
+//!   unfinished downloads, and the way to where the person wants them.
 //! - [`process`]: starting a process that outlives this one, and whether one
 //!   runs.
 
+#[cfg(feature = "downloads")]
 pub mod downloads;
 pub mod files;
 pub mod local;

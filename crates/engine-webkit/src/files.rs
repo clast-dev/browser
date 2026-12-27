@@ -16,20 +16,19 @@ use clast_browser_engine::{
 };
 use clast_browser_os::downloads::{self, Saves, Staging};
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_foundation::{
     NSArray, NSData, NSError, NSHTTPURLResponse, NSString, NSURL, NSURLResponse,
 };
 use objc2_web_kit::{
-    WKContentWorld, WKDownload, WKDownloadDelegate, WKFrameInfo, WKNavigationResponse,
+    WKContentWorld, WKDownload, WKDownloadDelegate, WKErrorCode, WKFrameInfo, WKNavigationResponse,
     WKNavigationResponsePolicy, WKWebView,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 
 use crate::lifecycle::{self, dispatch};
-use crate::page::script_callback;
 
 type Place = RcBlock<dyn Fn(*mut NSURL)>;
 type Chosen = RcBlock<dyn Fn(*mut NSArray<NSURL>)>;
@@ -446,7 +445,7 @@ pub(super) fn pick(
         }
         // SAFETY: WebKit hands over a live frame on the main thread.
         let origin = unsafe { frame_origin(frame) };
-        asker.ask(origin, AppWant::Files { multiple })
+        asker.ask(Some(origin), AppWant::Files { multiple })
     });
     let (Some(asker), Some(mut decision)) = (asker, decision) else {
         chosen.call((null_mut(),));
@@ -518,14 +517,21 @@ fn look_at_frame(key: u64, first: bool) {
         true => format!("globalThis.__clastPicker = '{key}'"),
         false => "String(globalThis.__clastPicker)".into(),
     };
-    let looked = script_callback(move |mark| {
-        if mark.ok().is_some_and(|mark| mark == key.to_string()) {
+    let looked = RcBlock::new(move |mark: *mut AnyObject, error: *mut NSError| {
+        // SAFETY: WebKit supplies live objects for the duration of this block.
+        let (mark, error) = unsafe { (mark.as_ref(), error.as_ref()) };
+        let mark = mark.and_then(|mark| mark.downcast_ref::<NSString>());
+        if mark.is_some_and(|mark| mark.to_string() == key.to_string()) {
             return;
         }
+        let gone =
+            error.is_some_and(|error| error.code() == WKErrorCode::JavaScriptInvalidFrameTarget.0);
         let ended = REQUESTS.with_borrow_mut(|requests| {
             // A frame that takes no script cannot be followed.
-            if first && let Some(request) = requests.get_mut(&key) {
-                if let Waiting::Picker { frame, .. } = &mut request.waiting {
+            if first && !gone {
+                if let Some(Waiting::Picker { frame, .. }) =
+                    requests.get_mut(&key).map(|request| &mut request.waiting)
+                {
                     *frame = None;
                 }
                 return None;
@@ -547,20 +553,24 @@ fn look_at_frame(key: u64, first: bool) {
     }
 }
 
-/// The origin of the frame that began `download`, where WebKit says so.
+/// The origin of the inner frame that began `download`, where WebKit names
+/// it. The page itself is known by its address.
 fn origin_of_download(download: &WKDownload) -> Option<String> {
     if !download.respondsToSelector(sel!(originatingFrame)) {
         return None;
     }
     // SAFETY: checked above, on the main thread.
-    unsafe { frame_origin(&download.originatingFrame()) }
+    unsafe {
+        let frame = download.originatingFrame();
+        (!frame.isMainFrame()).then(|| frame_origin(&frame))
+    }
 }
 
-/// `None` for a frame without a site of its own.
+/// `null` for a frame without a site of its own.
 ///
 /// # Safety
 /// On the main thread, with a live frame.
-unsafe fn frame_origin(frame: &WKFrameInfo) -> Option<String> {
+unsafe fn frame_origin(frame: &WKFrameInfo) -> String {
     // SAFETY: the caller's promise.
     let (scheme, host, port) = unsafe {
         let origin = frame.securityOrigin();
@@ -568,12 +578,12 @@ unsafe fn frame_origin(frame: &WKFrameInfo) -> Option<String> {
     };
     let (scheme, host) = (scheme.to_string(), host.to_string());
     if host.is_empty() {
-        return None;
+        return "null".into();
     }
-    Some(match port {
+    match port {
         0 => format!("{scheme}://{host}"),
         port => format!("{scheme}://{host}:{port}"),
-    })
+    }
 }
 
 fn origin_of(url: &str) -> String {
