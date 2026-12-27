@@ -85,9 +85,13 @@ impl State {
     }
 
     fn cancel(&mut self, tab: Option<&str>) -> Vec<Pending> {
+        self.cancel_matching(|pending| tab.is_none_or(|tab| tab == pending.tab))
+    }
+
+    fn cancel_matching(&mut self, matches: impl Fn(&Pending) -> bool) -> Vec<Pending> {
         let cancelled: Vec<_> = self
             .pending
-            .extract_if(|_, pending| tab.is_none_or(|tab| tab == pending.tab))
+            .extract_if(|_, pending| matches(pending))
             .collect();
         for (request, pending) in &cancelled {
             pending.timer.abort();
@@ -117,6 +121,14 @@ impl Broker {
         let mut state = lock(&self.state);
         state.context = None;
         state.cancel(None);
+    }
+
+    /// An agent put files in an input of `tab`: its file pickers need no
+    /// answer any more.
+    pub(super) fn uploaded(&self, tab: &str) {
+        lock(&self.state).cancel_matching(|pending| {
+            pending.tab == tab && pending.want.activity() == FileActivity::FilePicker
+        });
     }
 
     pub(super) fn close(&self) {
@@ -329,15 +341,26 @@ impl AppRequests for Sink {
         }
     }
 
-    fn report(&self, tab: &TabId, activity: FileActivity, outcome: FileOutcome, _: Option<u64>) {
-        if self.current(&lock(&self.events.apps.state)) {
-            Broker::publish(
-                &self.events,
-                client_tab(tab.0.clone(), self.epoch),
-                activity,
-                outcome,
-            );
+    fn report(
+        &self,
+        tab: &TabId,
+        activity: FileActivity,
+        outcome: FileOutcome,
+        request: Option<u64>,
+    ) {
+        let state = lock(&self.events.apps.state);
+        if !self.current(&state) {
+            return;
         }
+        if let Some(request) = request.filter(|_| activity == FileActivity::Download) {
+            state.send(Event::AppDownloadEnded {
+                request,
+                saved: outcome == FileOutcome::Finished,
+            });
+        }
+        drop(state);
+        let tab = client_tab(tab.0.clone(), self.epoch);
+        Broker::publish(&self.events, tab, activity, outcome);
     }
 }
 

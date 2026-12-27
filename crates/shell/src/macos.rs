@@ -184,6 +184,8 @@ enum Update {
     LoginForm(Tab, LoginForm),
     /// The page of one of the window's own tabs wants to save or read files.
     File(FileEvent, FileAnswers),
+    /// The same of a tab of the agent's session with this id.
+    AgentFile(String, FileEvent, watch::ToSession),
     WorkspaceRejected(&'static str, Option<oneshot::Sender<()>>),
     Disconnected(String),
     /// The service's effective settings; `None` when it did not answer.
@@ -1868,7 +1870,12 @@ impl Shell {
                 return;
             }
             Update::File(event, answers) => {
-                self.page_file(true, event, answers, window, cx);
+                let answers = personal::Answers::Page(answers);
+                self.page_file(Kind::Window, event, answers, window, cx);
+                return;
+            }
+            Update::AgentFile(session, event, task) => {
+                self.agent_file(session, event, task, window, cx);
                 return;
             }
             Update::Sessions(list) => {

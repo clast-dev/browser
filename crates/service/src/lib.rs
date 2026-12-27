@@ -5385,8 +5385,10 @@ impl Service {
                     .input_gate(conn, &client_tab(tab.clone(), epoch))
                     .await?;
                 let files = entry.uploads.files(conn, &uploads)?;
+                let asked = client_tab(tab.clone(), epoch);
                 // A failed call leaves them staged, for a retry.
                 ws.upload(&TabId(tab), &r#ref, &files).await.map_err(fail)?;
+                entry.events.apps.uploaded(&asked);
                 // Ours first, so only bytes an engine still holds stay counted.
                 drop(files);
                 entry.uploads.remove(&uploads);

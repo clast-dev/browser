@@ -79,6 +79,22 @@ question takes no disk space, and a server that waits too long can end it.
 Closing the window or restarting the browser service stops it. A WebKit tab
 from **Open in Other Engine** cannot save or choose files yet.
 
+While you watch an agent's Chromium tab, the line above the page asks for
+every tab of that session. The differences:
+
+- An answer is due within two minutes. After that the page gets a no.
+- When you stop watching, open questions get a no. A download you said yes to
+  goes on, and the window still tells you how it went.
+- A question ends when its tab goes on to another page.
+- A page that asks for a file opens the system's panel only after you took the
+  tab with a click. When an agent's click asked, the agent can still upload a
+  file itself, which takes the question away.
+- The agent is told whether a download was saved or refused, and that you
+  refused a file. It never learns the path.
+
+While nobody watches, the session's downloads and file pickers are refused at
+once. An agent's WebKit tab that the app shows cannot save or choose files yet.
+
 ### When the service reaches a personal tab
 
 The service knows none of these tabs until you right-click one in the

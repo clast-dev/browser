@@ -4,6 +4,7 @@
 mod files;
 pub(super) mod share;
 
+pub(super) use self::files::Answers;
 use self::share::{Access, Command as ShareCommand, Relays, ShareReply, Shared};
 use super::*;
 use crate::{PERSONAL_COPIED, share_notice, share_text};
@@ -408,10 +409,18 @@ impl Ui {
         owner.map(|(owner, _)| owner.clone())
     }
 
-    /// Whether the page of a tab waits for the person's answer: one of the
-    /// window's own, if the first is true.
-    pub(super) fn asks(&self, place: (bool, &Tab)) -> bool {
-        self.files.asks(place)
+    /// The window answers for the agent's session `session` until the first
+    /// is dropped. The second starts the task for it, unless one still runs.
+    pub(super) fn watch_files(
+        &mut self,
+        session: &str,
+    ) -> (watch::WatchedFiles, Option<watch::FilesStart>) {
+        self.files.watch(session)
+    }
+
+    /// Whether the page of a tab waits for the person's answer.
+    pub(super) fn asks(&self, kind: &Kind, tab: &Tab) -> bool {
+        self.files.asks(kind, tab)
     }
 
     /// What an agent has of `tab`, shared itself or opened by a shared one.
@@ -606,7 +615,9 @@ impl Shell {
                 }
             }
             Reply::Tab(change) => self.personal_changed(change, window, cx),
-            Reply::File(event, answers) => self.page_file(false, event, answers, window, cx),
+            Reply::File(event, answers) => {
+                self.page_file(Kind::Personal, event, Answers::Page(answers), window, cx)
+            }
             Reply::Share(tab, reply) => self.personal_share(tab, reply, cx),
             Reply::Lent(id) => {
                 self.personal.workspaces.insert(id.clone());

@@ -1655,6 +1655,13 @@ pub enum Event {
         request: u64,
         reason: AppRequestEnd,
     },
+    /// A download the app was asked about is over: it is where the answer
+    /// put it, or it failed. Only on a connection registered with
+    /// [`Op::AttachApp`]. Older clients read this as [`Event::Unknown`].
+    AppDownloadEnded {
+        request: u64,
+        saved: bool,
+    },
     /// A download or picker was refused, or an approved download finished.
     FileActivity {
         tab: String,

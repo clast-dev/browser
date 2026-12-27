@@ -42,7 +42,8 @@ impl AppHost {
         }
     }
 
-    /// The next [`Event::AppRequested`] or [`Event::AppRequestEnded`].
+    /// The next [`Event::AppRequested`], [`Event::AppRequestEnded`] or
+    /// [`Event::AppDownloadEnded`].
     /// Cancellation safe.
     pub async fn next(&mut self) -> Result<Option<Event>> {
         if let Some(event) = self.events.pop_front() {

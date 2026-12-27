@@ -42,7 +42,7 @@ async fn request(app: &mut AppHost) -> (u64, String, String, AppWant) {
                 want,
                 ..
             } => return (request, tab, origin, want),
-            Event::AppRequestEnded { .. } => {}
+            Event::AppRequestEnded { .. } | Event::AppDownloadEnded { .. } => {}
             other => panic!("unexpected app event: {other:?}"),
         }
     }
@@ -233,6 +233,12 @@ async fn chromium_saves_a_blob_and_cleans_refused_downloads() {
         assert!(
             matches!(next(&mut app).await, Event::AppRequestEnded { request, .. } if request == id)
         );
+        // The app hears what became of a download it wanted.
+        if outcome != FileOutcome::Refused {
+            let saved = outcome == FileOutcome::Finished;
+            let ended = Event::AppDownloadEnded { request: id, saved };
+            assert_eq!(next(&mut app).await, ended);
+        }
     }
     click(&mut agent, &tab, "Download a file").await;
     request(&mut app).await;
@@ -579,6 +585,42 @@ async fn chromium_tells_the_agent_about_a_download_that_fails_before_the_answer(
         }
     );
     until(|| staged_files(service.state.path()).is_empty()).await;
+}
+
+#[tokio::test]
+async fn chromium_stops_asking_for_files_once_the_agent_uploads_them() {
+    let (service, (base, _, _)) = (Service::start().await, fixture().await);
+    let Workspace {
+        mut agent, mut app, ..
+    } = workspace(&service.socket, &service.owner_token()).await;
+    let page = format!("{base}/file-activity.html");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    click(&mut agent, &tab, "Download a file").await;
+    let (download, ..) = request(&mut app).await;
+    click(&mut agent, &tab, "Pick a file").await;
+    let (picker, ..) = request(&mut app).await;
+
+    let file = UploadSource {
+        name: "agent.txt".into(),
+        mime: "text/plain".into(),
+        bytes: b"Text from the agent".to_vec(),
+    };
+    let input = ref_of(
+        &agent.snapshot(&tab).await.unwrap().content.text,
+        "Pick a file",
+    );
+    agent.upload(&tab, &input, &[file]).await.unwrap();
+    assert_eq!(
+        next(&mut app).await,
+        Event::AppRequestEnded {
+            request: picker,
+            reason: AppRequestEnd::Cancelled,
+        }
+    );
+    // The page keeps the agent's file and hears of no cancel.
+    let text = snapshot_with(&mut agent, &tab, "Text from the agent").await;
+    assert!(!text.contains("Picker cancelled"), "{text}");
+    app.answer(download, AppAnswer::Refuse).await.unwrap();
 }
 
 #[tokio::test]

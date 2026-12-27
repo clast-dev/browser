@@ -61,6 +61,12 @@ impl FileAnswers {
 /// Tells the requests of every window's desks apart.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// An id for a [`FileRequest`] that comes from elsewhere, such as an agent's
+/// session, which no request of a desk has.
+pub fn next_file_request() -> u64 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) struct Desk {
     events: mpsc::UnboundedSender<FileEvent>,
     state: Mutex<State>,

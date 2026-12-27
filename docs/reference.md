@@ -1825,7 +1825,11 @@ stream ID.
   last app disconnecting cancels it. A picker also ends when its frame goes
   or loads another document. Revoking a grant cancels open requests
   only when it removes the last app. The workspace sees a refusal in
-  either case where the last app goes away.
+  either case where the last app goes away. An agent's `upload` to a tab
+  cancels the tab's open pickers, and the workspace sees no refusal.
+- `app_download_ended { request, saved }` follows once a download is over:
+  it is at the path of the answer, or it failed. Every attached app gets it.
+  A service from before this event sends nothing.
 
 A download needs an open tab. Both `open_tab` and `navigate` say the address
 started a download and return `navigation_failed`. Of those two calls,
