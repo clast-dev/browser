@@ -1451,7 +1451,6 @@ mod tests {
     fn a_field_stays_inside_its_card(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (view, cx) = open(OFFER, dir.path(), cx);
-        cx.update(|_, cx| theme::set_interface_size(150, cx));
         for section in Section::ALL {
             view.update(cx, |view, cx| view.open(section, cx));
             let fields: Vec<_> = view.read_with(cx, |view, _| {
@@ -1462,9 +1461,12 @@ mod tests {
             for key in fields {
                 let selector: &'static str = format!("field-{}", key.name()).leak();
                 cx.simulate_resize(gpui::size(px(1000.), px(900.)));
-                cx.run_until_parked();
-                let wide = cx.debug_bounds(selector).expect(selector);
-                assert_eq!(wide.size.width, theme::ui(CONTROL_WIDTH), "{selector}");
+                for percent in [100, 150] {
+                    cx.update(|_, cx| theme::set_interface_size(percent, cx));
+                    cx.run_until_parked();
+                    let wide = cx.debug_bounds(selector).expect(selector);
+                    assert_eq!(wide.size.width, theme::ui(CONTROL_WIDTH), "{selector}");
+                }
 
                 // The room the page has in the smallest window of Linux and
                 // Windows, beside this window's list of 200 points.
