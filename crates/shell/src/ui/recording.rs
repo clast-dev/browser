@@ -259,8 +259,11 @@ impl RecordingView {
 impl Render for RecordingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A low window keeps the room for the buttons and the page.
-        let room = window.viewport_size().height * 0.5 - theme::ui(80.);
+        let size = window.viewport_size();
+        let room = size.height * 0.5 - theme::ui(80.);
         let picture = theme::ui(128.).min(room);
+        // In a small window the live picture would push Stop to a second row.
+        let previews = size.width.max(size.height) >= theme::ui(400.);
         div()
             .debug_selector(|| "recording-bar".to_owned())
             .flex_none()
@@ -282,7 +285,7 @@ impl Render for RecordingView {
                     .when(self.is_recording(), |status| status.truncate())
                     .child(self.status.clone()),
             )
-            .when_some(self.preview.clone(), |bar, preview| {
+            .when_some(self.preview.clone().filter(|_| previews), |bar, preview| {
                 bar.child(
                     img(preview)
                         .w(theme::ui(88.))
@@ -296,6 +299,7 @@ impl Render for RecordingView {
                 })
                 .child(
                     Button::new("stop-clip")
+                        .debug_selector(|| "stop-clip".to_owned())
                         .small()
                         .label(if self.picking { "Cancel" } else { "Stop" })
                         .on_click(cx.listener(|view, _, _, cx| view.stop(cx))),
@@ -419,6 +423,28 @@ mod tests {
         assert!(window.read(|cx| view.read(cx).test_state().2), "it plays");
         let bar = window.debug_bounds("recording-bar").unwrap();
         assert!(bar.size.height <= gpui::px(110.), "{bar:?}");
+    }
+
+    #[gpui::test]
+    fn a_recording_takes_one_row_of_the_smallest_window(cx: &mut TestAppContext) {
+        let (view, _, window) = open(cx);
+        window.simulate_resize(gpui::size(gpui::px(420.), gpui::px(260.)));
+        let _recorder = begin(&view, true, window);
+        view.update(window, |view, cx| {
+            view.show(Progress::Status("Recording · 60 s / 60 s".into()), cx);
+            let png = clip().frames().next().unwrap().0.to_vec();
+            let png = Image::from_bytes(ImageFormat::Png, png);
+            view.preview = Some(png.to_image_data(cx.svg_renderer()).unwrap());
+        });
+        for percent in crate::INTERFACE_SIZES {
+            window.update(|_, cx| theme::set_interface_size(percent, cx));
+            window.run_until_parked();
+            let bar = window.debug_bounds("recording-bar").unwrap();
+            let stop = window.debug_bounds("stop-clip").unwrap();
+            assert!(bar.size.height <= theme::ui(48.), "{percent}%: {bar:?}");
+            assert!(stop.right() <= gpui::px(420.), "{percent}%: {stop:?}");
+        }
+        window.update(|_, cx| theme::set_interface_size(100, cx));
     }
 
     #[gpui::test]
