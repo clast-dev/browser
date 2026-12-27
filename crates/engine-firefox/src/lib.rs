@@ -450,10 +450,8 @@ const LOCKED: &str = "profile-";
 struct Profile {
     dir: tempfile::TempDir,
     /// Held until `dir` is gone. The system drops it with the process, however
-    /// that ends, and shows it to processes in other PID namespaces. `None` on
-    /// a file system that cannot lock a directory: no sweep gets a lock there
-    /// either, so none removes the profile.
-    _lock: Option<File>,
+    /// that ends, and shows it to processes in other PID namespaces.
+    _lock: File,
 }
 
 /// A fresh profile in `dir`. The profile goes when its [`Firefox`] ends, but a
@@ -461,25 +459,39 @@ struct Profile {
 /// this first removes the profiles in `dir` whose process is gone.
 fn new_profile(dir: &Path, tag: &str) -> Result<Profile> {
     sweep_profiles(dir);
+    let prefix = format!("{PROFILE_PREFIX}{LOCKED}");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix).suffix(tag);
+    // Another user who can open the profile could lock it.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
     loop {
-        let dir = tempfile::Builder::new()
-            .prefix(&format!("{PROFILE_PREFIX}{LOCKED}"))
-            .suffix(tag)
+        let dir = builder
             .tempdir_in(dir)
             .map_err(|e| engine(format!("profile: {e}")))?;
-        let lock = match lock_profile(dir.path()) {
-            Ok(lock) => Some(lock),
-            Err(TryLockError::Error(e)) if e.kind() != ErrorKind::NotFound => None,
+        match lock_profile(dir.path()) {
+            Ok(lock) => return Ok(Profile { dir, _lock: lock }),
+            Err(TryLockError::Error(e)) if e.kind() != ErrorKind::NotFound => {
+                return Err(engine(format!("lock the profile: {e}")));
+            }
             // Another process's sweep came between the two steps.
-            Err(_) => continue,
-        };
-        return Ok(Profile { dir, _lock: lock });
+            Err(_) => {}
+        }
     }
 }
 
 /// Locks the profile `path`, unless it is in use or gone.
 fn lock_profile(path: &Path) -> std::result::Result<File, TryLockError> {
-    let lock = File::open(path).map_err(TryLockError::Error)?;
+    let mut options = File::options();
+    options.read(true);
+    // In a folder that others write to, the name can be a link, or a pipe,
+    // which would block.
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    );
+    let lock = options.open(path).map_err(TryLockError::Error)?;
     lock.try_lock()?;
     // Who held the lock until now may have removed the profile.
     std::fs::metadata(path).map_err(TryLockError::Error)?;
@@ -515,11 +527,7 @@ fn profiles(dir: &Path) -> Vec<(Option<u32>, PathBuf)> {
             let pid = pid.parse::<i32>().ok().filter(|pid| *pid > 0)?;
             Some(pid.unsigned_abs())
         };
-        // Opening anything else, such as a pipe, can block.
-        entry
-            .file_type()
-            .is_ok_and(|kind| kind.is_dir())
-            .then(|| (owner, entry.path()))
+        Some((owner, entry.path()))
     });
     profiles.collect()
 }
@@ -2145,14 +2153,13 @@ mod tests {
         }
     }
 
-    /// Only Firefox on Linux is supported, and Windows locks no directory.
-    #[cfg(unix)]
+    /// Workspaces run Firefox on Linux only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_new_profile_removes_the_profiles_nobody_uses() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ended = std::process::Command::new("true").spawn().unwrap();
-        ended.wait().unwrap();
-        let (ended, running) = (ended.id(), std::process::id());
+        // No system gives a process so large a number.
+        let (ended, running) = (i32::MAX, std::process::id());
         let made = |name: String| {
             let path = dir.path().join(name);
             std::fs::create_dir(&path).unwrap();
@@ -2168,6 +2175,10 @@ mod tests {
         // PID namespace.
         let unseen = made(format!("{PROFILE_PREFIX}{ended}-def"));
         let other = made("not-a-profile".to_owned());
+        // Opening it to read would wait for a writer.
+        let pipe = dir.path().join(format!("{PROFILE_PREFIX}{LOCKED}ghi"));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
         let _locks = [&used, &unseen].map(|path| lock_profile(path).unwrap());
         let earlier = new_profile(dir.path(), "").unwrap();
 
@@ -2180,10 +2191,15 @@ mod tests {
         for path in [&*used, &old_used, &unseen, &other].into_iter().chain(own) {
             assert!(path.exists(), "{path:?} is not a profile left behind");
         }
+        for path in own {
+            let mode =
+                std::os::unix::fs::PermissionsExt::mode(&path.metadata().unwrap().permissions());
+            assert_eq!(mode & 0o777, 0o700, "nobody else can lock {path:?}");
+        }
     }
 
     /// Sweeps meet profiles that are not locked yet.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn profiles_made_at_the_same_time_all_stay() {
         let dir = tempfile::tempdir().unwrap();

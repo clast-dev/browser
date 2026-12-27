@@ -1886,11 +1886,9 @@ async fn a_starting_firefox_leaves_a_profile_that_is_in_use() {
     let service = Service::in_temp(temp.path(), &[]).await;
     let _first = service.firefox_workspace().await;
     let running = profile_of(service.hosts()[0]);
-    let mut ended = Command::new("true").spawn().unwrap();
-    ended.wait().unwrap();
-    let unseen = temp
-        .path()
-        .join(format!("clast-firefox-{}-abc", ended.id()));
+    // No system gives a process so large a number.
+    let unseen = format!("clast-firefox-{}-abc", i32::MAX);
+    let unseen = temp.path().join(unseen);
     let left = temp.path().join("clast-firefox-profile-abc");
     for profile in [&unseen, &left] {
         std::fs::create_dir(profile).unwrap();
