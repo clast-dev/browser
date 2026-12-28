@@ -2273,6 +2273,320 @@ async fn a_group_card_pages_through_separate_notes(
     println!("ok a_group_card_pages_through_separate_notes");
 }
 
+async fn link_sent_notes_in_the_panel(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let content = native.contentView().unwrap();
+    let size = content.bounds().size;
+    let previous_page = mounted(cx, window).unwrap();
+    let page_width = previous_page.frame().size.width;
+    native.setContentSize(NSSize::new(size.width.max(1000.), size.height.max(740.)));
+    let (token, previous) = cx.read_entity(shell, |shell, _| {
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            shell.frame().active().unwrap().tab.clone(),
+        )
+    });
+    let url = fixtures.url("note-group.html");
+    let agent_socket = socket.clone();
+    let agent_token = token.clone();
+    let (mut agent, tab, sent) = runtime
+        .spawn(async move {
+            let mut agent = Client::connect(&agent_socket, &agent_token).await.unwrap();
+            let tab = agent.open_tab(Some(&url)).await.unwrap();
+            agent.select_tab(&tab).await.unwrap();
+            let snap = agent.snapshot(&tab).await.unwrap();
+            for (name, words) in [
+                ("Save", "Make Save taller"),
+                ("Archive", "Align Archive with Save"),
+                ("Save", "Keep the Save label"),
+            ] {
+                let target = snapshot_ref(&snap, &format!("button \"{name}\""));
+                agent
+                    .notes()
+                    .create_note(&tab, target, snap.revision, words, true)
+                    .await
+                    .unwrap();
+            }
+            let sent = agent.notes().send_tab_notes(&tab).await.unwrap();
+            (agent, tab, sent)
+        })
+        .await
+        .unwrap();
+    let [save, archive, separate]: [_; 3] = sent.try_into().unwrap();
+    wait_for(cx, "the linking tab shows three waiting notes", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let frame = shell.frame();
+            let waiting = frame
+                .notes()
+                .items()
+                .iter()
+                .filter(|note| note.tab == tab.0 && note.status == NoteStatus::Open)
+                .count();
+            (frame.active()?.tab == tab && waiting == 3).then_some(())
+        })
+    })
+    .await;
+    let panel_was_hidden = wait_for(cx, "Notes is available on the linking tab", |_| {
+        buttons::find_button(&content, true, &|title| {
+            title == "Show notes" || title == "Hide notes"
+        })
+        .map(|_| buttons::find_button(&content, true, &|title| title == "Show notes").is_some())
+    })
+    .await;
+    if panel_was_hidden {
+        recording_clip::click_button(cx, window, &chrome, "Show notes").await;
+    }
+    recording_clip::click_button_id(cx, window, &chrome, &format!("note-link-{}", archive.note))
+        .await;
+    recording_clip::click_button(
+        cx,
+        window,
+        &chrome,
+        &format!("Link {}, Save button", separate.note),
+    )
+    .await;
+    capture_note_state(cx, &native, "note-link-choosing").await;
+
+    if std::env::var_os("CLAST_SHELL_CAPTURE_DIR").is_some() {
+        let wide = content.bounds().size;
+        // The panel takes up to 42% of the page row inside the sidebar and insets.
+        native.setContentSize(NSSize::new(
+            SIDEBAR_WIDTH + 2. * PAGE_INSET + 600.,
+            wide.height,
+        ));
+        capture_note_state(cx, &native, "note-link-narrow").await;
+        native.setContentSize(wide);
+    }
+    wait_for_next_frame(cx, window).await;
+    let confirm = wait_for(cx, "Link 2 notes takes a click", |_| {
+        buttons::find_button(&content, true, &|title| title == "Link 2 notes")
+    })
+    .await;
+    let id = separate.note.clone();
+    // Let the service resolve the note before the window can consume the event.
+    // Deliver the click against the last drawn chooser to exercise the refusal.
+    agent = runtime.block_on(async move {
+        tokio::time::timeout(Duration::from_secs(5), agent.notes().resolve_note(&id))
+            .await
+            .unwrap()
+            .unwrap();
+        agent
+    });
+    recording_clip::click_screen_frame(&chrome, confirm);
+    let refusal = format!(
+        "note {} is resolved; only notes awaiting an answer can be linked",
+        separate.note
+    );
+    wait_for(cx, "the service refusal stays in the chooser", |_| {
+        (has_label(&content, &refusal) && has_label(&content, "1 selected")).then_some(())
+    })
+    .await;
+    capture_note_state(cx, &native, "note-link-refused").await;
+    recording_clip::click_button(
+        cx,
+        window,
+        &chrome,
+        &format!("Link {}, Save button", save.note),
+    )
+    .await;
+    recording_clip::click_button_id(cx, window, &chrome, "notes-link-confirm").await;
+    let opened = |cx: &mut AsyncApp, id: &str| {
+        cx.read_entity(shell, |shell, _| {
+            (shell.frame().notes().opened() == Some(id)).then_some(())
+        })
+    };
+    wait_for(cx, "the new group opens on the starting member", |cx| {
+        (opened(cx, &archive.note).is_some()
+            && has_label(&content, &format!("{}, open", save.note)))
+        .then_some(())
+    })
+    .await;
+    let members = [&save, &archive].map(|note| {
+        serde_json::json!({"note": note.note, "request_revision": note.request_revision.unwrap()})
+    });
+    let fix_tab = tab.clone();
+    let separate_id = separate.note.clone();
+    agent = runtime
+        .spawn(async move {
+            agent.notes().reopen_note(&separate_id).await.unwrap();
+            let snap = agent.snapshot(&fix_tab).await.unwrap();
+            agent
+                .click(&fix_tab, snapshot_ref(&snap, "button \"Fix heights\""))
+                .await
+                .unwrap();
+            answer_linked_notes(socket, token, members).await;
+            agent
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "both linked members have answers and pictures", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let notes = shell.frame().notes();
+            [&save, &archive]
+                .iter()
+                .all(|member| {
+                    notes.pinned_capture(&member.note).is_some()
+                        && notes.capture(&member.note).is_some()
+                        && notes.items().iter().any(|note| {
+                            note.note == member.note
+                                && note.text == member.text
+                                && note
+                                    .answer
+                                    .as_ref()
+                                    .is_some_and(|answer| answer.text == "The heights match now.")
+                        })
+                })
+                .then_some(())
+        })
+    })
+    .await;
+    let picture_shown = |id: &str| {
+        ["before", "after"].into_iter().all(|kind| {
+            buttons::find_button_by(&content, false, true, &|value| {
+                value == format!("note-{kind}-{id}")
+            })
+            .is_some()
+        })
+    };
+    wait_for(cx, "the starting member shows both pictures", |_| {
+        picture_shown(&archive.note).then_some(())
+    })
+    .await;
+    capture_note_state(cx, &native, "note-link-card").await;
+    recording_clip::click_button_id(cx, window, &chrome, &format!("note-member-{}", save.note))
+        .await;
+    wait_for(cx, "the Save member shows its own pictures", |cx| {
+        (opened(cx, &save.note).is_some()
+            && picture_shown(&save.note)
+            && !picture_shown(&archive.note))
+        .then_some(())
+    })
+    .await;
+    recording_clip::click_button_id(cx, window, &chrome, &format!("note-unlink-{}", save.note))
+        .await;
+    wait_for(
+        cx,
+        "unlinking dissolves the group and keeps both answers",
+        |cx| {
+            cx.read_entity(shell, |shell, _| {
+                let notes = shell.frame().notes();
+                [&save, &archive, &separate]
+                    .iter()
+                    .all(|member| {
+                        notes.items().iter().any(|note| {
+                            note.note == member.note
+                                && note.group.is_none()
+                                && note.status
+                                    == if member.note == separate.note {
+                                        NoteStatus::Open
+                                    } else {
+                                        NoteStatus::Answered
+                                    }
+                        })
+                    })
+                    .then_some(())
+            })
+        },
+    )
+    .await;
+    if panel_was_hidden {
+        recording_clip::click_button(cx, window, &chrome, "Hide notes").await;
+    }
+    let return_to = previous.clone();
+    runtime
+        .spawn(async move {
+            agent.select_tab(&return_to).await.unwrap();
+            agent.close_tab(&tab).await.unwrap();
+        })
+        .await
+        .unwrap();
+    native.setContentSize(size);
+    wait_for(
+        cx,
+        "the linking fixture closes and the previous tab returns",
+        |cx| {
+            let active = cx.read_entity(shell, |shell, _| {
+                shell.frame().active().map(|tab| tab.tab.clone())
+            });
+            (active.as_ref() == Some(&previous)
+                && content.bounds().size == size
+                && mounted(cx, window).as_ref() == Some(&previous_page)
+                && (previous_page.frame().size.width - page_width).abs() < 1.)
+                .then_some(())
+        },
+    )
+    .await;
+    println!("ok link_sent_notes_in_the_panel");
+}
+
+async fn answer_linked_notes(socket: PathBuf, token: String, members: [serde_json::Value; 2]) {
+    use serde_json::{Value, json};
+    use std::process::Stdio;
+
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--notes-mcp")
+        .env_clear()
+        .env("CLAST_BROWSER_SOCKET", socket)
+        .env("CLAST_BROWSER_TOKEN", token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    for (id, method, params) in [
+        (
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "page-view", "version": "0"}}),
+        ),
+        (
+            2,
+            "tools/call",
+            json!({"name": "note_ack", "arguments": {"notes": members}}),
+        ),
+        (
+            3,
+            "tools/call",
+            json!({"name": "note_answer", "arguments": {"notes": members, "text": "The heights match now."}}),
+        ),
+    ] {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(15), output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["id"], id, "{result}");
+        assert!(
+            result["error"].is_null() && result["result"]["isError"] != true,
+            "{result}"
+        );
+        if id == 1 {
+            input
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+        }
+    }
+}
+
 async fn note_captures_open_in_the_viewer(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -4665,6 +4979,10 @@ async fn check_shell_page(
         native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
         return;
     }
+    if std::env::var_os("CLAST_TEST_NOTE_LINK_ONLY").is_some() {
+        link_sent_notes_in_the_panel(cx, window, &shell, &fixtures, socket, runtime).await;
+        return;
+    }
     let (token, tab) = cx.update(|cx| {
         let shell = shell.read(cx);
         (
@@ -5162,6 +5480,7 @@ async fn check_shell_page(
         runtime,
     )
     .await;
+    link_sent_notes_in_the_panel(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
     a_sign_in_offers_to_save_the_login(cx, window, &shell, &fixtures, socket.clone(), runtime)
         .await;

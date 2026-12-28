@@ -50,6 +50,7 @@ pub enum Done {
     Annotate,
     /// An edit, a reply or a follow-up.
     Edit,
+    Group,
     Add,
     /// All of them, and the last update.
     Ended,
@@ -60,6 +61,7 @@ impl Done {
         match work {
             Work::Command(Command::Act(action)) if action.picks() => Self::Annotate,
             Work::Command(Command::Act(action)) if action.submits_edit() => Self::Edit,
+            Work::Command(Command::Act(action)) if action.changes_group() => Self::Group,
             Work::Command(Command::Act(NotesAction::Queue { .. })) => Self::Add,
             _ => Self::Other,
         }

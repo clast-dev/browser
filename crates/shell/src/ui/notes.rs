@@ -22,6 +22,9 @@ use super::theme;
 use crate::notes::RoundCapture;
 use crate::{Frame, NotesAction, TabRow};
 
+mod linking;
+use linking::LinkChoice;
+
 /// Builds the hint a window wants to show beside the page.
 pub(crate) type NotesHint = fn(&str, &mut Window, &mut App) -> AnyView;
 
@@ -99,6 +102,12 @@ pub(crate) struct NotesView {
     picked: HashMap<(String, u64), AnswerImage>,
     /// The reply's pick is over: its field gets the keys back.
     refocus: bool,
+    link_choice: Option<LinkChoice>,
+    link_focus: Option<FocusHandle>,
+    restore_link_focus: bool,
+    /// The panel's shown tab when the service call was sent, including no tab.
+    group_pending: Option<Option<Tab>>,
+    group_error: Option<String>,
 }
 
 struct Composer {
@@ -284,6 +293,11 @@ impl NotesView {
             round_images: HashMap::new(),
             picked: HashMap::new(),
             refocus: false,
+            link_choice: None,
+            link_focus: None,
+            restore_link_focus: false,
+            group_pending: None,
+            group_error: None,
         }
     }
 
@@ -294,6 +308,10 @@ impl NotesView {
 
     /// The window supplies these when laying out the panel and toolbar.
     pub(crate) fn set_facts(&mut self, facts: NotesFacts) {
+        if self.facts.shown != facts.shown {
+            self.link_choice = None;
+            self.group_error = None;
+        }
         self.facts = facts;
     }
 
@@ -545,7 +563,10 @@ impl NotesView {
         self.frame = next.clone();
         if left {
             self.open_edit_group(tab(next).as_ref());
+            self.link_choice = None;
+            self.group_error = None;
         }
+        self.prune_link_choice();
         cx.notify();
     }
 
@@ -582,30 +603,52 @@ impl NotesView {
             .flex_col()
             .border_l_1()
             .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    // In a narrow window the buttons go below the title.
-                    .flex_wrap()
-                    .gap_2()
-                    .justify_between()
-                    .items_center()
-                    .p_3()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(div().font_semibold().child("Notes"))
-                    .child(self.send_buttons(handover, cx)),
-            )
-            .when_some(notes.unavailable().map(str::to_owned), |panel, error| {
-                panel.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .child(error),
-                )
+            .when_some(self.link_focus.as_ref(), |panel, focus| {
+                panel.track_focus(focus).tab_group()
             })
+            .when(self.link_choice.is_some(), |panel| {
+                panel.on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" && view.cancel_link(cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+            })
+            .map(|panel| {
+                if let Some(choice) = &self.link_choice {
+                    panel.child(self.link_bar(choice, cx))
+                } else {
+                    panel.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .justify_between()
+                            .items_center()
+                            .p_3()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(div().font_semibold().child("Notes"))
+                            .child(self.send_buttons(handover, cx)),
+                    )
+                }
+            })
+            .when_some(
+                self.group_error.as_deref().or(notes.unavailable()),
+                |panel, error| {
+                    panel.child(
+                        wrapping_label()
+                            .id("notes-group-error")
+                            .role(gpui::Role::Label)
+                            .aria_label(error.to_owned())
+                            .debug_selector(|| "notes-group-error".into())
+                            .px_3()
+                            .py_2()
+                            .text_sm()
+                            .text_color(theme.danger)
+                            .child(error.to_owned()),
+                    )
+                },
+            )
             .child(
                 div()
                     .id("notes-list")
@@ -618,18 +661,27 @@ impl NotesView {
                     .p_3()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .when_some(active.map(|(_, title)| title), |list, title| {
-                        list.child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(title),
-                        )
-                    })
-                    .when(on_tab.is_empty(), |list| {
+                    .when_else(
+                        self.link_choice.is_some(),
+                        |list| list.gap_2(),
+                        |list| list.gap_3(),
+                    )
+                    .when_some(
+                        active
+                            .map(|(_, title)| title)
+                            .filter(|_| self.link_choice.is_none()),
+                        |list, title| {
+                            list.child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(title),
+                            )
+                        },
+                    )
+                    .when(on_tab.is_empty() && self.link_choice.is_none(), |list| {
                         list.child(
                             div()
                                 .text_sm()
@@ -713,7 +765,6 @@ impl NotesView {
             .pt_2()
             .border_t_1()
             .border_color(cx.theme().border)
-            .cursor_pointer()
             .text_xs()
             .font_semibold()
             .text_color(cx.theme().muted_foreground)
@@ -723,10 +774,14 @@ impl NotesView {
                 IconName::ChevronRight
             })
             .child(label)
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.others = !view.others;
-                cx.notify();
-            }))
+            .when(self.link_choice.is_none(), |header| {
+                header
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.others = !view.others;
+                        cx.notify();
+                    }))
+            })
     }
 
     fn begin_note_edit(
@@ -1557,6 +1612,9 @@ impl NotesView {
     }
 
     fn note_card(&self, note: &Note, members: &[&Note], cx: &mut Context<Self>) -> Stateful<Div> {
+        if let Some(choice) = &self.link_choice {
+            return self.link_card(note, members, choice, cx);
+        }
         let unread = self.unread(note);
         let status = match unread {
             true => "No agent has this",
@@ -1680,7 +1738,8 @@ impl NotesView {
                                     view.begin_note_edit(&edit_id, EditorKind::Edit, window, cx);
                                 })),
                         )
-                    }),
+                    })
+                    .children(self.group_actions(note, !members.is_empty(), cx)),
             )
             .child(
                 div()
@@ -2041,7 +2100,13 @@ impl NotesView {
 }
 
 impl Render for NotesView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.restore_link_focus)
+            && let Some(focus) = &self.link_focus
+            && focus.contains_focused(window, cx)
+        {
+            focus.focus(window, cx);
+        }
         self.panel(cx)
     }
 }
@@ -2211,6 +2276,9 @@ mod tests {
                         NotesEvent::Act(action) if action.submits_edit() => {
                             view.update(cx, |view, cx| view.edit_dispatched(dispatch, cx));
                         }
+                        NotesEvent::Act(action) if action.changes_group() => {
+                            view.update(cx, |view, cx| view.group_dispatched(dispatch, cx));
+                        }
                         _ => {}
                     }
                     heard.borrow_mut().push(event.clone());
@@ -2301,6 +2369,222 @@ mod tests {
             .collect();
         frame.notes = NotesFrame::for_panel_test(notes, None);
         frame
+    }
+
+    fn separate(statuses: &[NoteStatus]) -> Frame {
+        let mut frame = grouped(statuses);
+        let mut notes = frame.notes().items().to_vec();
+        for note in &mut notes {
+            note.group = None;
+        }
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        frame
+    }
+
+    #[gpui::test]
+    fn link_choosing_replaces_actions_and_escape_restores_them(cx: &mut TestAppContext) {
+        let frame = separate(&[
+            NoteStatus::Open,
+            NoteStatus::Acknowledged,
+            NoteStatus::Draft,
+        ]);
+        let (_, events, mut window) = panel(cx, &frame, true);
+        assert!(window.debug_bounds("note-link-n2").is_some());
+        assert!(window.debug_bounds("note-link-n3").is_none());
+        click(&mut window, "note-link-n1");
+        assert!(window.debug_bounds("note-choose-n1").is_some());
+        assert!(window.debug_bounds("note-choose-n2").is_some());
+        assert!(window.debug_bounds("note-choose-n3").is_none());
+        assert!(window.debug_bounds("note-edit-n1").is_none());
+        click(&mut window, "notes-link-confirm");
+        assert!(
+            !events
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, NotesEvent::Act(_)))
+        );
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        assert!(window.debug_bounds("notes-link-confirm").is_none());
+        assert!(window.debug_bounds("note-edit-n1").is_some());
+    }
+
+    #[gpui::test]
+    fn linking_only_offers_notes_on_the_page_that_wait_for_an_answer(cx: &mut TestAppContext) {
+        let mut frame = separate(&[
+            NoteStatus::Open,
+            NoteStatus::Open,
+            NoteStatus::Open,
+            NoteStatus::Resolved,
+        ]);
+        let mut notes = frame.notes().items().to_vec();
+        notes[1].url = "https://example.test/other".into();
+        notes[2].tab = "t2".into();
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        let (_, _, mut window) = panel(cx, &frame, true);
+        assert!(window.debug_bounds("note-link-n1").is_none());
+        click(&mut window, "notes-other-tabs");
+        assert!(window.debug_bounds("note-link-n3").is_none());
+    }
+
+    #[gpui::test]
+    fn a_group_is_one_choice_and_a_second_group_has_a_visible_reason(cx: &mut TestAppContext) {
+        let mut frame = grouped(&[NoteStatus::Open; 5]);
+        let mut notes = frame.notes().items().to_vec();
+        notes[2].group = Some("n3".into());
+        notes[3].group = Some("n3".into());
+        notes[4].group = None;
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        let (_, events, mut window) = panel(cx, &frame, true);
+        click(&mut window, "note-link-n1");
+        assert!(window.debug_bounds("note-member-n2").is_none());
+        assert!(window.debug_bounds("note-choose-n2").is_none());
+        assert!(window.debug_bounds("notes-link-group-reason").is_some());
+        click(&mut window, "note-choose-n3");
+        click(&mut window, "note-card-n5");
+        click(&mut window, "notes-link-confirm");
+        assert!(matches!(events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::Link { notes, open }))
+                if notes == &["n1", "n5"] && open == "n1"
+        ));
+    }
+
+    #[gpui::test]
+    fn the_chooser_keeps_eligible_choices_through_a_refusal_and_ends_on_tab_change(
+        cx: &mut TestAppContext,
+    ) {
+        let mut frame = separate(&[NoteStatus::Open; 5]);
+        let (view, events, mut window) = panel(cx, &frame, true);
+        click(&mut window, "note-link-n1");
+        click(&mut window, "note-choose-n2");
+        click(&mut window, "note-choose-n3");
+        click(&mut window, "note-choose-n4");
+        click(&mut window, "note-choose-n5");
+        click(&mut window, "notes-link-confirm");
+        let mut notes = frame.notes().items().to_vec();
+        notes[1].status = NoteStatus::Answered;
+        notes[3].url = "https://example.test/other".into();
+        notes.pop();
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                show(view, &frame, cx);
+                view.finish_group(Some("Note n2 was answered.".into()), cx);
+            })
+        });
+        window.run_until_parked();
+        assert!(window.debug_bounds("notes-group-error").is_some());
+        for choice in ["note-choose-n2", "note-choose-n4", "note-choose-n5"] {
+            assert!(window.debug_bounds(choice).is_none());
+        }
+        assert_eq!(
+            events
+                .borrow()
+                .iter()
+                .filter(|event| matches!(event, NotesEvent::Act(_)))
+                .count(),
+            1,
+        );
+        click(&mut window, "notes-link-confirm");
+        assert!(matches!(events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::Link { notes, open }))
+                if notes == &["n1", "n3"] && open == "n1"
+        ));
+        frame.tabs.select(&Tab("t2".into()));
+        cx.update(|cx| view.update(cx, |view, cx| show(view, &frame, cx)));
+        window.run_until_parked();
+        assert!(window.debug_bounds("notes-link-confirm").is_none());
+        assert!(window.debug_bounds("notes-group-error").is_none());
+    }
+
+    #[gpui::test]
+    fn each_paged_member_can_be_unlinked_at_any_status(cx: &mut TestAppContext) {
+        for status in [
+            NoteStatus::Draft,
+            NoteStatus::Open,
+            NoteStatus::Acknowledged,
+            NoteStatus::Answered,
+            NoteStatus::Resolved,
+        ] {
+            let mut frame = grouped(&[NoteStatus::Open, status]);
+            frame.notes.open(Some("n2".into()));
+            let (_, events, mut window) = panel(cx, &frame, true);
+            assert!(window.debug_bounds("note-unlink-n1").is_none());
+            click(&mut window, "note-unlink-n2");
+            assert!(matches!(events.borrow().as_slice(),
+                [NotesEvent::Act(NotesAction::Unlink(id))] if id == "n2"
+            ));
+        }
+    }
+
+    #[gpui::test]
+    fn tab_and_space_choose_cards(cx: &mut TestAppContext) {
+        let frame = separate(&[NoteStatus::Open, NoteStatus::Open]);
+        let (view, events, mut window) = panel(cx, &frame, true);
+        click(&mut window, "note-link-n1");
+        // Cancel is the first tab stop, followed by the two checkboxes.
+        // Link stays disabled until the second checkbox is chosen.
+        window.simulate_keystrokes("tab tab tab");
+        window.simulate_keystrokes("space");
+        window.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        window.run_until_parked();
+        click(&mut window, "notes-link-confirm");
+        assert!(matches!(events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::Link { notes, open }))
+                if notes == &["n1", "n2"] && open == "n1"
+        ));
+        cx.update(|cx| view.update(cx, |view, cx| view.finish_group(None, cx)));
+        window.run_until_parked();
+        window.update(|window, cx| assert!(window.focused(cx).is_some()));
+    }
+
+    #[gpui::test]
+    fn link_confirmation_fits_at_252_pixels_and_at_150_percent(cx: &mut TestAppContext) {
+        let frame = separate(&[NoteStatus::Open, NoteStatus::Open]);
+        let (view, _, mut window) = panel(cx, &frame, true);
+        window.simulate_resize(gpui::size(px(600.), px(260.)));
+        window.run_until_parked();
+        click(&mut window, "note-link-n1");
+        let contains_controls = |window: &mut VisualTestContext, width: f32| {
+            let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(width), px(260.)));
+            for selector in ["notes-link-cancel", "notes-link-confirm"] {
+                let button = window.debug_bounds(selector).expect(selector);
+                assert_eq!(button.intersect(&bounds), button, "{selector} at {width}px");
+            }
+        };
+        contains_controls(&mut window, 252.);
+        window.update(|window, cx| {
+            theme::set_interface_size(150, cx);
+            window.set_rem_size(cx.theme().font_size);
+            view.update(cx, |view, cx| {
+                view.facts.fills = true;
+                cx.notify();
+            });
+        });
+        window.simulate_resize(gpui::size(px(420.), px(260.)));
+        window.run_until_parked();
+        contains_controls(&mut window, 420.);
+        window.update(|_, cx| theme::set_interface_size(100, cx));
+    }
+
+    #[gpui::test]
+    fn linked_members_with_different_words_save_only_the_shown_note(cx: &mut TestAppContext) {
+        let mut frame = grouped(&[NoteStatus::Open; 2]);
+        let mut notes = frame.notes().items().to_vec();
+        notes[1].text = "Second request".into();
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        frame.notes.open(Some("n2".into()));
+        let (_, events, mut window) = panel(cx, &frame, true);
+        click(&mut window, "note-edit-n2");
+        window.simulate_input(" again");
+        assert!(window.debug_bounds("note-save-one").is_none());
+        click(&mut window, "note-save");
+        assert!(matches!(events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::Edit { note, text, .. }))
+                if note == "n2" && text == "Second request again"
+        ));
     }
 
     #[gpui::test]

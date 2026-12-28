@@ -3423,6 +3423,19 @@ element missing (!).
 It also counts answers without a picture. Each member's button opens its own
 evidence and actions. The shown member has a blue border and semibold text.
 
+On the current page, choose **Link…** on a sent note awaiting an answer.
+Choose the other notes and select **Link 2 notes** (the number follows your
+choices). An existing group counts as one choice, and you can extend one
+group at a time. Use Tab and Space to choose with the keyboard. **Cancel**
+or Escape leaves the notes as they were. A service refusal appears above
+the list, where you can adjust your choices and try again.
+
+The group opens on the member you started from. Page through the group to
+see each member's request, answer and pictures. An edit offers **Save for all**
+only when more than one editable member has the same words. Choose **Unlink**
+on the shown member to remove it from the group at any status. When one
+member remains, both notes appear separately.
+
 MCP `notes` shows the current request and earlier rounds in chronological
 order. Use the current `request_revision` to acknowledge or answer. All
 rounds share the original pin capture (`note_image` with `image: "pinned"`).

@@ -497,6 +497,8 @@ impl WatchWindow {
                 let sent = self.act_on_notes(action.clone(), window, cx);
                 if action.submits_edit() {
                     view.update(cx, |view, cx| view.edit_dispatched(sent, cx));
+                } else if action.changes_group() {
+                    view.update(cx, |view, cx| view.group_dispatched(sent, cx));
                 }
             }
             NotesEvent::Handover(target, HandoverWay::Send) => {
@@ -520,7 +522,11 @@ impl WatchWindow {
     ) {
         let watched_notes::Update { frame, error, done } = update;
         // The page's own words can follow in later lines.
-        let error = error.and_then(|error| Some(error.lines().next()?.to_owned()));
+        let error = if done == Done::Group {
+            error
+        } else {
+            error.and_then(|error| error.lines().next().map(str::to_owned))
+        };
         if done == Done::Ended {
             self.notes_ended(error, window, cx);
             return;
@@ -553,6 +559,8 @@ impl WatchWindow {
             let kept = view.edit_focus(cx).is_some();
             if done == Done::Edit {
                 view.finish_edit(error.clone(), cx);
+            } else if done == Done::Group {
+                view.finish_group(error.clone(), cx);
             }
             let gone = field.filter(|_| view.edit_focus(cx).is_none());
             let picked = view.take_reply_focus(cx).is_some();
@@ -564,7 +572,7 @@ impl WatchWindow {
             self.field_gone(&field);
         }
         self.notes.frame = frame;
-        if done != Done::Edit && refused {
+        if !matches!(done, Done::Edit | Done::Group) && refused {
             self.notes.error = error;
         }
         self.show_target(window, cx);
@@ -586,6 +594,7 @@ impl WatchWindow {
         notes.view.update(cx, |view, cx| {
             view.set_frame(&notes.frame, cx);
             view.release_edit(failed, cx);
+            view.end_group_request(cx);
         });
         if error.is_some() {
             notes.error = error;
@@ -1966,6 +1975,39 @@ mod tests {
         cx.simulate_keystrokes("backspace ctrl-v");
         assert!(sent.page.try_recv().is_err(), "the page got a key");
         assert_eq!(reply(&view, cx), "H");
+    }
+
+    #[gpui::test]
+    fn note_linking_fits_a_small_watch_window_at_150_percent(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(420., 260., 150, cx);
+        let mut frame = answered(false);
+        let mut first = frame.notes().items()[0].clone();
+        first.status = NoteStatus::Open;
+        first.url = frame.active().unwrap().url.clone();
+        first.answer = None;
+        let second = Note {
+            note: "n2".into(),
+            ..first.clone()
+        };
+        frame.notes = NotesFrame::for_panel_test(vec![first, second], None);
+        update(&view, &frame, None, Done::Other, cx);
+        click(cx, "toggle-notes");
+        click(cx, "note-link-n1");
+        let screen = gpui::Bounds::new(point(px(0.), px(0.)), size(px(420.), px(260.)));
+        for selector in ["notes-link-cancel", "notes-link-confirm", "note-choose-n1"] {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            assert_eq!(bounds.intersect(&screen), bounds, "{selector}");
+        }
+        cx.simulate_keystrokes("tab tab tab");
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        cx.run_until_parked();
+        click(cx, "notes-link-confirm");
+        assert!(matches!(sent.act(), Some(NotesAction::Link { notes, open })
+            if notes == ["n1", "n2"] && open == "n1"));
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
     }
 
     #[gpui::test]
