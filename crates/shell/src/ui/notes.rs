@@ -604,8 +604,9 @@ impl NotesView {
             .border_l_1()
             .border_color(theme.border)
             .when_some(self.link_focus.as_ref(), |panel, focus| {
-                panel.track_focus(focus).tab_group()
+                panel.track_focus(focus)
             })
+            .when(self.link_choice.is_some(), |panel| panel.tab_group())
             .when(self.link_choice.is_some(), |panel| {
                 panel.on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" && view.cancel_link(cx) {
@@ -1689,15 +1690,17 @@ impl NotesView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_2()
+                    .gap_x_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    // Long states wrap, so that they never push Edit out.
+                    // Long states wrap, and the actions go below them when
+                    // both do not fit.
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(theme::ui(110.))
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -1708,7 +1711,11 @@ impl NotesView {
                                     .text_color(theme.foreground)
                                     .child(id.clone()),
                             )
-                            .child(wrapping_label().child(status))
+                            .child(
+                                wrapping_label()
+                                    .debug_selector(|| format!("note-status-{id}"))
+                                    .child(status),
+                            )
                             .when_some(note.round.filter(|round| *round > 1), |row, round| {
                                 row.child(wrapping_label().child(format!("Round {round}")))
                             })
@@ -2099,10 +2106,10 @@ impl NotesView {
 
 impl Render for NotesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.restore_link_focus)
-            && let Some(focus) = &self.link_focus
-            && focus.contains_focused(window, cx)
-        {
+        // Drawn from the start: a first Link by keyboard gives it the keys
+        // while the button that had them goes.
+        let focus = self.link_focus.get_or_insert_with(|| cx.focus_handle());
+        if std::mem::take(&mut self.restore_link_focus) && focus.contains_focused(window, cx) {
             focus.focus(window, cx);
         }
         self.panel(cx)
@@ -2573,6 +2580,24 @@ mod tests {
         cx.update(|cx| view.update(cx, |view, cx| view.finish_group(None, cx)));
         window.run_until_parked();
         window.update(|window, cx| assert!(window.focused(cx).is_some()));
+    }
+
+    #[gpui::test]
+    fn a_cards_actions_leave_its_status_whole_in_a_narrow_panel(cx: &mut TestAppContext) {
+        let mut frame = grouped(&[NoteStatus::Open; 3]);
+        let mut notes = frame.notes().items().to_vec();
+        notes[2].group = None;
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        let (_, _, mut window) = panel(cx, &frame, true);
+        window.simulate_resize(gpui::size(px(600.), px(500.)));
+        window.run_until_parked();
+        let status = window.debug_bounds("note-status-n1").unwrap();
+        assert!(status.size.height < px(24.), "{status:?}");
+        for action in ["note-edit-n1", "note-link-n1", "note-unlink-n1"] {
+            let button = window.debug_bounds(action).unwrap();
+            assert!(!button.intersects(&status), "{action}");
+            assert!(button.right() <= px(252.), "{action} at {button:?}");
+        }
     }
 
     #[gpui::test]

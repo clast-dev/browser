@@ -71,7 +71,7 @@ impl NotesView {
         cx.emit(NotesEvent::FocusField(focus.clone()));
     }
 
-    pub(super) fn cancel_link(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn cancel_link(&mut self, cx: &mut Context<Self>) -> bool {
         if self.group_pending.is_some() || self.link_choice.take().is_none() {
             return false;
         }

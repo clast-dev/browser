@@ -178,6 +178,11 @@ impl Notes {
         self.viewer.is_some() || (self.focus.iter()).any(|focus| focus.contains_focused(window, cx))
     }
 
+    /// Ends choosing notes to link, wherever the keys are in the window.
+    pub(super) fn cancel_link(&self, cx: &mut App) -> bool {
+        self.view.update(cx, |view, cx| view.cancel_link(cx))
+    }
+
     fn unsent(&self, cx: &App) -> Option<&'static str> {
         let editor = self.editor.as_ref();
         let writing = self.adding.is_some()
@@ -1977,9 +1982,54 @@ mod tests {
         assert_eq!(reply(&view, cx), "H");
     }
 
+    /// The first Link in a window: nothing of the chooser was drawn before.
     #[gpui::test]
-    fn note_linking_fits_a_small_watch_window_at_150_percent(cx: &mut TestAppContext) {
-        let (view, mut sent, cx) = noted(420., 260., 150, cx);
+    fn the_first_link_by_keyboard_goes_on_by_keyboard(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        let frame = two_waiting();
+        update(&view, &frame, None, Done::Other, cx);
+        click(cx, "toggle-notes");
+        let press = |cx: &mut VisualTestContext, key: &'static str| {
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+            });
+            cx.run_until_parked();
+        };
+        view.update_in(cx, |view, window, cx| view.notes.focus[0].focus(window, cx));
+        cx.run_until_parked();
+        // The send button, then Edit and Link of the first card.
+        for _ in 0..3 {
+            press(cx, "tab");
+        }
+        press(cx, "enter");
+        assert!(cx.debug_bounds("notes-link-confirm").is_some());
+        assert!(sent.page.try_recv().is_err(), "the page got a key");
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.notes.has_keys(window, cx), "the panel lost the keys");
+        });
+        for key in ["tab", "tab", "tab", "space"] {
+            press(cx, key);
+        }
+        click(cx, "notes-link-confirm");
+        assert!(matches!(sent.act(), Some(NotesAction::Link { notes, .. }) if notes.len() == 2));
+    }
+
+    #[gpui::test]
+    fn escape_ends_choosing_with_the_keys_outside_the_panel(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        update(&view, &two_waiting(), None, Done::Other, cx);
+        click(cx, "toggle-notes");
+        click(cx, "note-link-n1");
+        view.update_in(cx, |view, window, cx| view.focus.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notes-link-confirm").is_none());
+        assert!(sent.page.try_recv().is_err(), "the page got a key");
+    }
+
+    fn two_waiting() -> Frame {
         let mut frame = answered(false);
         let mut first = frame.notes().items()[0].clone();
         first.status = NoteStatus::Open;
@@ -1990,6 +2040,13 @@ mod tests {
             ..first.clone()
         };
         frame.notes = NotesFrame::for_panel_test(vec![first, second], None);
+        frame
+    }
+
+    #[gpui::test]
+    fn note_linking_fits_a_small_watch_window_at_150_percent(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(420., 260., 150, cx);
+        let frame = two_waiting();
         update(&view, &frame, None, Done::Other, cx);
         click(cx, "toggle-notes");
         click(cx, "note-link-n1");

@@ -2447,6 +2447,13 @@ impl Render for WatchWindow {
                 if view.notes.has_keys(window, cx) {
                     return;
                 }
+                if event.keystroke.key == "escape"
+                    && !view.control.driving
+                    && view.notes.cancel_link(cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if view.annotating() && event.keystroke.key == "escape" {
                     cx.stop_propagation();
                     view.cancel_pick(window, cx);
