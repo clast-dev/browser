@@ -911,6 +911,133 @@ async fn a_reply_is_sent_with_what_the_page_showed_at_its_pick() {
 
 /// #352: the person annotates an agent's Chromium tab they watch.
 #[tokio::test]
+async fn watched_chromium_links_waiting_notes_and_unlinks_an_answered_member() {
+    let url = format!("{}/notes", fixtures(Arc::new(SlowPage::default())).await);
+    let (_daemon, endpoint) = daemon::start().await;
+    let mut owner = endpoint.driver().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap();
+    let target = snap
+        .content
+        .text
+        .lines()
+        .find(|line| line.contains("Remove target"))
+        .unwrap()
+        .split_once("[ref=")
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    let (commands, received) = mpsc::unbounded_channel();
+    let (updates, mut shown) = mpsc::channel(64);
+    let worker = tokio::spawn(watched_notes::run(
+        endpoint.clone(),
+        grant.workspace,
+        tab.clone(),
+        received,
+        updates,
+        |update| update,
+    ));
+    let receive = async |shown: &mut mpsc::Receiver<watched_notes::Update>,
+                         ready: &dyn Fn(&watched_notes::Update) -> bool| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = shown.recv().await.expect("the watch still runs");
+                assert_ne!(update.done, Done::Ended, "{:?}", update.error);
+                if ready(&update) {
+                    break update;
+                }
+            }
+        })
+        .await
+        .expect("the watched notes update")
+    };
+    receive(&mut shown, &|update| update.frame.active().is_some()).await;
+    for words in ["Change the label", "Keep the width"] {
+        agent
+            .notes()
+            .create_note(&tab, target, snap.revision, words, false)
+            .await
+            .unwrap();
+    }
+    let sent = agent.notes().send_tab_notes(&tab).await.unwrap();
+    receive(&mut shown, &|update| {
+        update.frame.notes().items().len() == 2
+    })
+    .await;
+    let [first, second]: [_; 2] = sent.try_into().unwrap();
+    let group_update = |action| commands.send(NotesCommand::Act(action)).unwrap();
+    let link = || NotesAction::Link {
+        notes: vec![first.note.clone(), second.note.clone()],
+        open: second.note.clone(),
+    };
+    group_update(link());
+    let linked = receive(&mut shown, &|update| update.done == Done::Group).await;
+    assert_eq!(linked.error, None);
+    assert_eq!(linked.frame.notes().opened(), Some(second.note.as_str()));
+    assert!(
+        linked
+            .frame
+            .notes()
+            .items()
+            .iter()
+            .all(|note| note.group.as_ref() == Some(&first.note))
+    );
+
+    let revision = second.request_revision.unwrap();
+    agent
+        .notes()
+        .acknowledge_note_at(&second.note, revision)
+        .await
+        .unwrap();
+    agent
+        .notes()
+        .answer_note_at(&second.note, revision, "Done")
+        .await
+        .unwrap();
+    group_update(link());
+    let refused = receive(&mut shown, &|update| update.done == Done::Group).await;
+    assert_eq!(
+        refused.error.as_deref(),
+        Some(
+            format!(
+                "note {} is answered; only notes awaiting an answer can be linked",
+                second.note
+            )
+            .as_str()
+        )
+    );
+    group_update(NotesAction::Unlink(second.note.clone()));
+    let unlinked = receive(&mut shown, &|update| update.done == Done::Group).await;
+    assert_eq!(unlinked.error, None);
+    assert!(
+        unlinked
+            .frame
+            .notes()
+            .items()
+            .iter()
+            .all(|note| note.group.is_none())
+    );
+    assert!(unlinked.frame.notes().items().iter().any(|note| {
+        note.note == second.note
+            && note
+                .answer
+                .as_ref()
+                .is_some_and(|answer| answer.text == "Done")
+    }));
+    drop(commands);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_watched_tab_is_annotated_moved_and_undone_before_the_agent_hears_of_it() {
     let url = format!("{}/notes", fixtures(Arc::new(SlowPage::default())).await);
     let (_daemon, endpoint) = daemon::start().await;
