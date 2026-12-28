@@ -1019,8 +1019,9 @@ impl WatchWindow {
     /// The driver stops waiting for a page that takes long to come, which then
     /// still has the size of a new tab. A resize on its way brings the size.
     fn size_first_page(&mut self, css: [f64; 2]) {
-        let sized = self.link.own.is_some() && self.layout.is_none();
-        let Some(size) = self.laid_out.filter(|_| sized) else {
+        let Some(own) = &self.link.own else { return };
+        own.shows();
+        let Some(size) = self.laid_out.filter(|_| self.layout.is_none()) else {
             return;
         };
         if own::page_sides([size.width, size.height].map(f64::from)) != css {

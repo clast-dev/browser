@@ -177,7 +177,8 @@ pub(super) struct Workspace {
 }
 
 /// The address the person entered last for a tab, until the tab was sent
-/// there. The window and the tab's driver share it.
+/// there, and whether the tab showed a page. The window and the tab's driver
+/// share it.
 #[derive(Clone, Default)]
 pub(super) struct Unsent(Arc<Mutex<Address>>);
 
@@ -188,6 +189,8 @@ struct Address {
     sending: bool,
     /// The window let go of the tab: the driver sends it nowhere any more.
     left: bool,
+    /// The window has a picture of the tab.
+    shown: bool,
 }
 
 impl Unsent {
@@ -207,6 +210,11 @@ impl Unsent {
         address.left = true;
         let url = address.url.take()?;
         Some((url, address.sending))
+    }
+
+    /// The window has a picture of the tab.
+    pub fn shows(&self) {
+        self.address().shown = true;
     }
 
     /// False once the window let go of the tab.
@@ -948,6 +956,8 @@ pub(super) struct OwnDriver {
     tab: Tab,
     /// The size the page is still to get.
     owed: Option<[f64; 2]>,
+    /// When to try again after a try that took too long.
+    owed_after: Option<Instant>,
     pressed: bool,
     unsent: Unsent,
 }
@@ -960,6 +970,7 @@ impl OwnDriver {
             person,
             tab,
             owed: None,
+            owed_after: None,
             pressed: false,
             unsent,
         }
@@ -976,7 +987,8 @@ impl OwnDriver {
     /// Gives the page the size it is owed, but not under a held button or a
     /// dialog. The service sizes a tab only while nobody drives it.
     async fn settle_size(&mut self) {
-        if self.pressed || self.reach() != Reach::Open {
+        let too_soon = self.owed_after.is_some_and(|after| Instant::now() < after);
+        if self.pressed || self.reach() != Reach::Open || too_soon {
             return;
         }
         let Some(size) = self.owed.take() else { return };
@@ -989,14 +1001,21 @@ impl OwnDriver {
         if driving && self.drive.take().await.is_err() {
             self.hang_up();
         }
-        // Soon it is free again. Any other answer stays the same.
-        if let Ok(Err(error)) = resized
-            && matches!(
+        let again = match &resized {
+            // Soon it is free again. Any other answer stays the same.
+            Ok(Err(error)) => matches!(
                 error.code(),
                 Some(ErrorCode::UnderHumanControl | ErrorCode::DialogOpen)
-            )
-        {
+            ),
+            // A page that never showed would keep the tab busy for good. The
+            // window asks again once it has a picture.
+            Err(_) => self.unsent.address().shown,
+            Ok(Ok(())) => false,
+        };
+        if again {
             self.owed = Some(size);
+            // What the person sends has its turn in between.
+            self.owed_after = resized.is_err().then(|| Instant::now() + RELEASED_WITHIN);
         }
     }
 }
@@ -1061,6 +1080,7 @@ impl Drive for OwnDriver {
     /// over.
     async fn lay_out(&mut self, size: [f64; 2], _: f64) -> bool {
         self.owed = Some(size);
+        self.owed_after = None;
         self.settle_size().await;
         true
     }
@@ -1781,6 +1801,61 @@ pub(super) mod tests {
                 while watched.shot().await.unwrap().css_size != Some([700., 560.]) {}
             });
             sized.await.expect("the page in the size of its area");
+        }
+
+        /// A page that is busy for longer than the driver waits for its size.
+        #[tokio::test]
+        async fn a_page_that_shows_gets_its_size_once_it_is_not_busy() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let tab = frame.active().unwrap().tab.clone();
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            for shows in [false, true] {
+                let unsent = Unsent::default();
+                if shows {
+                    unsent.shows();
+                }
+                let (person, id) = (endpoint.clone(), id.clone());
+                let mut driver = OwnDriver::new(person, id, tab.clone(), unsent);
+                driver.take().await.unwrap();
+                let busy = serve_web(
+                    "<script>document.title = location.search; onload = () => setTimeout(() => {\
+                     const end = Date.now() + 5000; while (Date.now() < end); }, 500)</script>",
+                );
+                let title = format!("?{shows}");
+                let url = format!("{busy}{title}");
+                driver.load(DriveInput::Navigate { url }).await.unwrap();
+                let opened = async {
+                    loop {
+                        driver.watched(true).await.unwrap();
+                        let told = worker.told.try_recv();
+                        if let Ok(Told::Changed(frame)) = told
+                            && frame.active().is_some_and(|row| row.title == title)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                timeout(Duration::from_secs(10), opened).await.expect("it");
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let size = [700. + f64::from(u8::from(shows)), 500.];
+                driver.lay_out(size, 1.).await;
+                assert_eq!(driver.owed, shows.then_some(size));
+                let settled = async {
+                    while driver.owed.is_some() {
+                        driver.watched(true).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                };
+                timeout(Duration::from_secs(20), settled).await.expect("it");
+                let mut watched =
+                    Watched::new(endpoint.clone(), worker.workspace.id.clone(), tab.clone());
+                let css = watched.shot().await.unwrap().css_size;
+                assert_eq!(css == Some(size), shows, "{css:?}");
+                assert!(driver.driving());
+            }
         }
 
         /// The window takes no keys for a page before it hears that it is open.
