@@ -1205,8 +1205,10 @@ mod tests {
     impl Render for Screen {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let (waiting, scroll) = self.0.update(cx, |view, cx| {
-                let page = view.layout == Layout::Page;
-                let waiting = page.then(|| view.waiting(cx)).unwrap_or_default();
+                let waiting = match view.layout {
+                    Layout::Page => view.waiting(cx),
+                    Layout::Section => Vec::new(),
+                };
                 (waiting, view.scroll.clone())
             });
             let list = div()
