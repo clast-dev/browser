@@ -1295,7 +1295,7 @@ pub(super) mod tests {
                         extend: false,
                     };
                     driver.send(click).await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                     while let Ok(told) = worker.told.try_recv() {
                         if let Told::Changed(frame) = told
                             && let Some(new) = frame.tabs().iter().find(|row| row.tab != opener)
@@ -1307,12 +1307,13 @@ pub(super) mod tests {
             });
             let tab = tab.await.expect("the link's tab");
             drop(driver);
-            tokio::time::sleep(Duration::from_millis(500)).await;
 
             let mut driver = OwnDriver::new(person, id, tab.clone(), hold());
-            driver.take().await.unwrap();
-            // As the window does: it sizes the page, polls it and shows its frames.
+            let asked = Instant::now();
             driver.lay_out([700., 560.], 1.).await;
+            eprintln!("sized after {:?}, owed {:?}", asked.elapsed(), driver.owed);
+            driver.take().await.unwrap();
+            eprintln!("taken after {:?}", asked.elapsed());
             let mut watched = clast_browser_kit::tab_control::sdk::Watched::new(
                 worker.workspace.endpoint.clone(),
                 worker.workspace.id.clone(),
@@ -1328,6 +1329,10 @@ pub(super) mod tests {
                 }
             });
             let hover = tokio::spawn(async move {
+                for _ in 0..10 {
+                    driver.watched(true).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
                 for step in 0..20 {
                     let (x, y, pressed) = (60. + f64::from(step), 60., false);
                     let asked = Instant::now();
@@ -1336,7 +1341,7 @@ pub(super) mod tests {
                     driver.watched(true).await.unwrap();
                 }
             });
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(4000)).await;
             eprintln!("hover over: {}", hover.is_finished());
             hover.abort();
             frames.abort();
