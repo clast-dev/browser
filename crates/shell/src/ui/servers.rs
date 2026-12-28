@@ -473,8 +473,13 @@ impl ServersView {
         if of.is_some_and(|id| !servers.read(cx).is_open(id)) {
             self.close_form(cx);
         }
+        // Where the keys are, and whether something above that changes its
+        // height by itself.
+        let at = of.or(self.chosen.as_ref().map(|chosen| chosen.server.0));
+        let (mut above, mut moved) = (at.is_some(), false);
         let known: Vec<_> = servers.read(cx).entries.iter().map(|e| e.id).collect();
         for (place, id) in known.into_iter().enumerate() {
+            above &= at != Some(id);
             if self.sections.get(place).is_none_or(|s| s.id != id) {
                 let section = self.section(id, cx);
                 self.sections.insert(place, section);
@@ -503,7 +508,10 @@ impl ServersView {
                 let refused = &mut self.sections[place].refused;
                 refused.take_if(|refused| !refused.of_list);
             }
+            let open = entry.server.open;
             let sessions = self.sections[place].sessions.clone();
+            let rows = |view: &SessionsView| view.list().map(<[_]>::len);
+            let had = rows(sessions.read(cx));
             sessions.update(cx, |view, cx| match list {
                 Some((list, nothing)) => {
                     view.nothing = nothing.into();
@@ -511,6 +519,11 @@ impl ServersView {
                 }
                 None => view.disconnect(cx),
             });
+            let changed = answered != before || rows(sessions.read(cx)) != had;
+            moved |= above && open && changed;
+        }
+        if moved {
+            self.show_again(cx);
         }
         cx.notify();
     }

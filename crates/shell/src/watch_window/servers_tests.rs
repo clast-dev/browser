@@ -483,29 +483,26 @@ fn no_input_follows_the_last_picture(cx: &mut TestAppContext) {
     person.take_control();
     let watched = person.watched();
     one.lose_pictures();
-    let mut clicks = 0;
-    let ended = |person: &mut Person| watched.read_with(person.cx, |view, _| view.ended.is_some());
-    while !ended(&mut person) {
-        assert!(clicks < 1000, "the window does not say that it is lost");
-        let wait = async { tokio::time::sleep(Duration::from_millis(20)).await };
-        person.runtime.block_on(wait);
-        // The last one comes after the end and before the window hears of it.
-        clicks += 1;
-        let x = f64::from(clicks);
-        watched.update(person.cx, |view, _| {
-            view.input(DriveInput::Click {
-                x,
-                y: 10.,
-                count: 1,
-                extend: false,
-            });
-        });
-        person.cx.run_until_parked();
+    let wait = |person: &Person, ms| {
+        (person.runtime).block_on(async { tokio::time::sleep(Duration::from_millis(ms)).await });
+    };
+    // Its first task reads the pictures.
+    let ended =
+        |person: &Person| watched.read_with(person.cx, |view, _| view.tasks[0].is_finished());
+    let started = Instant::now();
+    while !ended(&person) {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        wait(&person, 20);
     }
+    // The window is busy and has not heard of it yet.
+    watched.update(person.cx, |view, _| view.input(CLICK));
+    wait(&person, 200);
+    person.until("the window says so", |person| {
+        watched.read_with(person.cx, |view, _| view.ended.is_some())
+    });
     person.until("the agent has its tab back", |_| !one.held_by_the_person());
     let driven = one.browser.driven();
-    let last = format!("drive_click t1 {clicks},10 1");
-    assert!(!driven.contains(&last), "{last} in {driven:?}");
+    assert!(driven.is_empty(), "{driven:?}");
 }
 
 /// The service restarts, or the name leads elsewhere by now: another session

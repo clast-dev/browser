@@ -438,6 +438,7 @@ impl Link {
                 tab.clone(),
                 self.svg.clone(),
                 frames,
+                drives.abort_handle(),
             )),
             drives,
         ];
@@ -526,12 +527,15 @@ enum Feed {
     Ended(String),
 }
 
+/// Reads the tab's pictures. After the last one nothing of the person's
+/// reaches the tab: `driver` ends before the window even hears of it.
 async fn read_frames(
     endpoint: AnyEndpoint,
     session: String,
     tab: Tab,
     svg: SvgRenderer,
     updates: watch::Sender<Feed>,
+    driver: tokio::task::AbortHandle,
 ) {
     let mut watch = Watched::new(endpoint, session, tab).waiting_for_dialogs();
     let mut bad = 0;
@@ -569,6 +573,7 @@ async fn read_frames(
             }
         }
     };
+    driver.abort();
     updates.send(Feed::Ended(message)).ok();
 }
 

@@ -663,7 +663,13 @@ impl SessionsView {
                                 .ghost()
                                 .xsmall()
                                 .label("Undo")
-                                .on_click(cx.listener(|view, _, _, cx| view.undo_last(cx))),
+                                .on_click(cx.listener(|view, click: &ClickEvent, _, cx| {
+                                    // The second of a double click would be
+                                    // on the next line.
+                                    if click.click_count() <= 1 {
+                                        view.undo_last(cx);
+                                    }
+                                })),
                         ),
                 ),
         )
@@ -678,7 +684,12 @@ impl SessionsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let answer = |delete: bool| {
-            cx.listener(move |view: &mut Self, _: &ClickEvent, _, cx| {
+            cx.listener(move |view: &mut Self, click: &ClickEvent, _, cx| {
+                // The second of a double click would answer the next question,
+                // about another space.
+                if click.click_count() > 1 {
+                    return;
+                }
                 let change = view.delete_space(delete, cx);
                 view.ask(change, cx);
             })

@@ -308,8 +308,9 @@ impl HomeWindow {
                 }
                 self.message = message;
                 let before = std::mem::replace(&mut self.connection, connection);
-                if self.view.read(cx).list().is_none() && sessions.is_some() {
-                    // They push the servers down.
+                let rows = |list: Option<&[SessionInfo]>| list.map(<[_]>::len);
+                if rows(self.view.read(cx).list()) != rows(sessions.as_deref()) {
+                    // The servers under them move.
                     self.servers.update(cx, |view, cx| view.show_again(cx));
                 }
                 self.view.update(cx, |view, cx| {
@@ -1228,24 +1229,79 @@ mod tests {
         assert!(kept()[1].open, "the page has the keys again");
     }
 
-    /// This computer's service answers last.
+    /// What is above it answers last.
     #[gpui::test]
-    fn the_chosen_session_of_a_server_stays_in_view(cx: &mut TestAppContext) {
+    fn what_the_keys_chose_on_a_server_stays_in_view(cx: &mut TestAppContext) {
         let (home, _state, _asked, cx) = open_with(["devbox", "buildbox"], cx);
         cx.simulate_resize(size(px(420.), px(260.)));
-        press(cx, "down down down");
-        let list = |cx: &mut VisualTestContext, listing| {
-            home.update(cx, |home, cx| home.take(Update::Listed(2, listing), cx));
-            cx.run_until_parked();
-            let at = cx.debug_bounds("session-there").unwrap();
+        let in_view = |cx: &mut VisualTestContext, row: &'static str| {
+            let at = cx.debug_bounds(row).unwrap();
             let page = home.read_with(cx, |home, _| home.scroll.bounds());
             assert!(
                 at.top() >= page.top() && at.bottom() <= page.bottom(),
-                "{at:?} in {page:?}"
+                "{row}: {at:?} in {page:?}"
             );
         };
+        let list = |cx: &mut VisualTestContext, listing| {
+            home.update(cx, |home, cx| home.take(Update::Listed(2, listing), cx));
+            cx.run_until_parked();
+        };
+        let many = || (0..20).map(|n| session(&format!("w{n}"), "active", None));
+        press(cx, "down down down");
         list(cx, Err(NOT_RUNNING.into()));
-        let many = (0..20).map(|n| session(&format!("w{n}"), "active", None));
-        list(cx, Ok(many.collect()));
+        in_view(cx, "session-there");
+        list(cx, Ok(many().collect()));
+        in_view(cx, "session-there");
+
+        press(cx, "down");
+        in_view(cx, "server-buildbox");
+        answer(&home, many().collect(), cx);
+        in_view(cx, "server-buildbox");
+        answer(&home, Vec::new(), cx);
+        in_view(cx, "server-buildbox");
+        press(cx, "p");
+        answer(&home, many().collect(), cx);
+        in_view(cx, "server-form");
+    }
+
+    /// The next question or Undo comes to where the pointer is.
+    #[gpui::test]
+    fn a_double_click_answers_for_one_computer_alone(cx: &mut TestAppContext) {
+        let (home, _state, mut asked, cx) = open_with(["devbox", "buildbox"], cx);
+        let space = |id| session(id, "active", Some("/src/shop"));
+        home.update(cx, |home, cx| {
+            home.take(Update::Listed(1, Ok(vec![space("w1")])), cx);
+        });
+        answer(&home, vec![space("there")], cx);
+        press(cx, "down");
+        press(cx, "delete");
+        press(cx, "down down");
+        press(cx, "delete");
+        let second = |cx: &mut VisualTestContext, on: &'static str| {
+            let position = cx.debug_bounds(on).unwrap().center();
+            cx.simulate_event(gpui::MouseDownEvent {
+                position,
+                click_count: 2,
+                ..Default::default()
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                position,
+                click_count: 2,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+        let there = |cx: &mut VisualTestContext| {
+            home.read_with(cx, |home, cx| {
+                home.servers.read(cx).views().next().unwrap().clone()
+            })
+        };
+        click(cx, "confirm-delete-space");
+        second(cx, "confirm-delete-space");
+        let asks = home.read_with(cx, |home, cx| home.view.read(cx).deleting().is_some());
+        assert!(asks && asked.try_recv().is_err());
+        second(cx, "undo-end");
+        let there = there(cx);
+        assert!(there.read_with(cx, |view, _| view.undo_until().is_some()));
     }
 }
