@@ -159,7 +159,11 @@ jobs:
       # Warm the shared cache before the Firefox host's attach timer starts.
       - name: Pinned Firefox
         timeout-minutes: 10
-        run: cargo test --locked --test firefox a_dialog_never_hangs_the_tab -- --exact
+        shell: bash
+        run: |
+          cargo test --locked --test firefox contexts_keep_their_own_tabs_and_a_killed_browser_says_so -- --exact \
+            | tee "$RUNNER_TEMP/firefox-warmup.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/firefox-warmup.log"
 
       # Reuse the workspace test build and daemon binary compiled above.
       - name: Build and test
