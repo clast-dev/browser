@@ -478,7 +478,8 @@ impl Shell {
     }
 
     fn usage_footer(&self) -> impl IntoElement {
-        let mut totals = self.frame.usage().cloned();
+        // The last frame stays after the connection, its tabs do not.
+        let mut totals = self.frame.usage().filter(|_| self.connected).cloned();
         if let Some(usage) = &mut totals {
             usage.loaded_tabs += self.personal.tabs.len() as u64;
         }
@@ -503,6 +504,7 @@ impl Shell {
                 footer
                     .child(
                         div()
+                            .debug_selector(|| "usage-dot".to_owned())
                             .size(theme::ui(6.))
                             .flex_shrink_0()
                             .rounded_full()
