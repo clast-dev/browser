@@ -2930,9 +2930,12 @@ requests. Events come in order, from the subscribe on:
   opens a dialog at once is a listed tab whose dialog can be answered; other
   engines may still miss a first page's navigation events. In Chromium and
   WebKit, `list_tabs` names the tab that opened it in `opener`; Firefox
-  leaves `opener` out for now. In Chromium and WebKit a page opens a tab only
+  leaves `opener` out for now. In Chromium it also says `opened_behind` for a
+  tab that belongs behind the shown one: Ctrl or ⌘ was held, or the middle
+  button was used, and Shift was not held. In Chromium and WebKit a page opens a tab only
   from a click or key press, one per input; others are closed unlisted
-  (Chromium) or never open (WebKit).
+  (Chromium) or never open (WebKit). In Chromium that includes the tab a link
+  opens for a click with Ctrl, Shift or ⌘ held or with the middle button.
 - `popup_refused`: the page in this tab tried to open a tab that was refused
   (no click or key press allowed it, the input already opened one, or there
   was no room) and closed. Only Chromium sends it; Firefox and WebKit do not
@@ -3170,7 +3173,15 @@ the shell sends it after its first gesture, so that gesture lands on the
 layout of the frame it was aimed at. `move`, `up`, `wheel` and `scale` only
 continue a drive: from a connection that does not drive the tab (evicted by
 another driver, handed back) they are refused and never take it; a `down`, a
-`click` or a key takes it. `back` and `forward`, the history buttons of a
+`click` or a key takes it. An optional `press` beside `input` (SDK:
+`Browser::drive_press`) says how a press differs from a plain left one: `mod`
+(⌘ on macOS, Ctrl elsewhere) and `shift` for the keys held with a `down`, an
+`up` or a `click`, and `middle` for a `click` of the middle button. The page's
+mouse events carry the keys; no key goes down in the page, so none stays down
+after a hand back. Only Chromium tabs of the service take it. Other tabs, and
+a service older than the field, press plainly, and `middle` is refused there or
+would be a left click: send it only when `watched_dialog` answers
+`middle_click`. `back` and `forward`, the history buttons of a
 mouse, take it too and do not wait for the page; with no history that way they
 are refused with `navigation_failed` and take nothing. `navigate` and `reload`
 take the tab and do not wait for the page either. `navigate` opens only `http`

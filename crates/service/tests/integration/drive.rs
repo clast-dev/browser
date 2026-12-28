@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine_fake::{DrivingEngine, FAKE_JPEG, FAKE_PNG, KeyLog};
 use clast_browser_sdk::{
-    Client, DriveInput, ErrorCode, Event, FrameFormat, Gesture, Origin, Popup, Subscription, Tab,
-    Unit, Watch, WatchFrame,
+    Client, DriveInput, ErrorCode, Event, FrameFormat, Gesture, Origin, Popup, Press, Subscription,
+    Tab, Unit, Watch, WatchFrame,
 };
 use clast_browser_service::Service;
 
@@ -1724,4 +1724,67 @@ async fn a_later_driver_picks_from_no_popup_an_earlier_one_left() {
             env.log()
         );
     }
+}
+
+/// #1050: the engine gets the button and the keys of a press, and nothing of
+/// them is left for the agent.
+#[tokio::test]
+async fn a_press_tells_the_engine_its_button_and_keys() {
+    let env = start().await;
+    let (session, tab) = (&env.session, &env.tab);
+    let mut driver = env.owner().await;
+    let browser = driver.browser();
+    let state = browser.watched_dialog(session, tab).await.unwrap();
+    assert!(state.middle_click);
+
+    let held = Press {
+        platform: true,
+        shift: true,
+        ..Press::default()
+    };
+    let middle = Press {
+        middle: true,
+        ..Press::default()
+    };
+    let down = |x| DriveInput::Down {
+        x,
+        y: 2.0,
+        count: 1,
+    };
+    let up = DriveInput::Up {
+        x: 1.0,
+        y: 2.0,
+        count: 1,
+    };
+    // The middle button clicks, and only that.
+    let refused = driver
+        .browser()
+        .drive_press(session, tab, down(1.0), middle);
+    assert_eq!(code(refused.await), Some(ErrorCode::BadRequest));
+    assert!(env.lines("drive_").is_empty());
+
+    for (input, press) in [
+        (down(1.0), held),
+        // Not while the left button is down.
+        (click(5.0, 5.0), middle),
+        (up, held),
+        (click(3.0, 4.0), middle),
+        (click(3.0, 4.0), Press::default()),
+    ] {
+        let sent = driver.browser().drive_press(session, tab, input, press);
+        sent.await.unwrap();
+    }
+    driver.browser().drive_end(session, tab).await.unwrap();
+    assert_eq!(
+        env.lines("drive_"),
+        [
+            "drive_press t1 mod shift",
+            "drive_down t1 1,2 1",
+            "drive_press t1 mod shift",
+            "drive_up t1 1,2 1",
+            "drive_press t1 middle",
+            "drive_click t1 3,4 1",
+            "drive_click t1 3,4 1",
+        ]
+    );
 }
