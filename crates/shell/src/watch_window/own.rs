@@ -714,6 +714,11 @@ async fn act(session: &mut Session, command: &TabCommand) -> Result<(), ActionEr
     }
 }
 
+/// The size of a page shown in `area`.
+pub(super) fn page_sides(area: [f64; 2]) -> [f64; 2] {
+    area.map(|side| side.clamp(*SIDES.start(), *SIDES.end()).round())
+}
+
 /// Drives one of these tabs. Its page gets the size of the page area, where an
 /// agent's tab keeps the size its agent works in.
 pub(super) struct OwnDriver {
@@ -739,9 +744,9 @@ impl OwnDriver {
         }
     }
 
-    async fn resize(&self, [width, height]: [f64; 2]) -> Result<(), Error> {
-        let side = |side: f64| side.clamp(*SIDES.start(), *SIDES.end()).round() as u32;
-        let viewport = Viewport::new(side(width), side(height), 1.0);
+    async fn resize(&self, area: [f64; 2]) -> Result<(), Error> {
+        let [width, height] = page_sides(area).map(|side| side as u32);
+        let viewport = Viewport::new(width, height, 1.0);
         let token = self.person.person_token().await?;
         let mut client = Client::connect(&self.person.socket, &token).await?;
         client.set_viewport(&self.tab, Some(viewport)).await
@@ -1358,22 +1363,15 @@ pub(super) mod tests {
             assert!(again.is_err(), "one request");
         }
 
-        /// A tab that a page opened, whose server then had no page for it. The
-        /// browser never answers the first picture of it that the window asks
-        /// for.
-        #[tokio::test]
-        async fn a_tab_that_never_showed_a_page_closes_at_once() {
-            let (_daemon, endpoint) = daemon::start().await;
-            let mut worker = Worker::start(&endpoint).await;
+        /// The tab that the link of a page opens, for which the server has what
+        /// `path` says.
+        async fn follow_link(worker: &mut Worker, path: &str) -> Tab {
             let frame = worker.act(TabCommand::Open(None)).await;
             let opener = frame.active().unwrap().tab.clone();
             let Workspace { id, endpoint } = worker.workspace.clone();
-            let driver = |tab: &Tab| {
-                OwnDriver::new(endpoint.clone(), id.clone(), tab.clone(), Unsent::default())
-            };
-            let mut opening = driver(&opener);
+            let mut opening = OwnDriver::new(endpoint, id, opener.clone(), Unsent::default());
             opening.take().await.unwrap();
-            let url = serve_link();
+            let url = format!("{}?{path}", serve_link());
             opening.load(DriveInput::Navigate { url }).await.unwrap();
             let tab = timeout(Duration::from_secs(10), async {
                 loop {
@@ -1395,13 +1393,54 @@ pub(super) mod tests {
                     }
                 }
             });
-            let tab = tab.await.expect("the link's tab");
-            drop(opening);
+            tab.await.expect("the link's tab")
+        }
+
+        /// A page that comes after the window gave up on its size, and after
+        /// the time a watch tries for its first picture (#1084).
+        #[tokio::test]
+        async fn a_slow_page_in_a_new_tab_shows_and_then_gets_its_size() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let tab = follow_link(&mut worker, "/late").await;
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            let mut watched = Watched::new(endpoint.clone(), id.clone(), tab.clone());
+            let shown = tokio::spawn(async move {
+                let first = watched.shot().await;
+                (watched, first)
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut driver = OwnDriver::new(endpoint, id, tab, Unsent::default());
+            driver.lay_out([700., 560.], 1.).await;
+            driver.take().await.unwrap();
+            assert!(!shown.is_finished(), "the page is not there yet");
+            let first = timeout(Duration::from_secs(20), shown).await;
+            let (mut watched, first) = first.expect("a picture").unwrap();
+            let first = first.unwrap();
+            assert!(first.url.unwrap().ends_with("/late"));
+            // As the window does then.
+            driver.lay_out([700., 560.], 1.).await;
+            let sized = timeout(Duration::from_secs(10), async {
+                while watched.shot().await.unwrap().css_size != Some([700., 560.]) {}
+            });
+            sized.await.expect("the page in the size of its area");
+        }
+
+        /// A tab that a page opened, whose server then had no page for it. The
+        /// browser never answers the first picture of it that the window asks
+        /// for.
+        #[tokio::test]
+        async fn a_tab_that_never_showed_a_page_closes_at_once() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let tab = follow_link(&mut worker, "/none").await;
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            let mut driver =
+                OwnDriver::new(endpoint.clone(), id.clone(), tab.clone(), Unsent::default());
 
             let mut watched = Watched::new(endpoint.clone(), id.clone(), tab.clone());
             let shown = tokio::spawn(async move { watched.shot().await.map(drop) });
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let mut driver = driver(&tab);
             let (took, taken) = tokio::sync::oneshot::channel();
             let used = tokio::spawn(async move {
                 driver.lay_out([700., 560.], 1.).await;
@@ -1427,8 +1466,9 @@ pub(super) mod tests {
             assert!(asked.elapsed() < Duration::from_secs(1));
         }
 
-        /// The address of a page that is one link to a new tab, for which the
-        /// server has no page.
+        /// The address of a page that is one link to a new tab, for the path in
+        /// its query. The server has no page at `/none`, and is slow to send
+        /// the one at `/late`.
         fn serve_link() -> String {
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", server.local_addr().unwrap());
@@ -1438,6 +1478,9 @@ pub(super) mod tests {
                     let mut head = BufReader::new(&asked).lines().map_while(Result::ok);
                     let first = head.next().unwrap_or_default();
                     head.take_while(|line| !line.is_empty()).for_each(drop);
+                    if first.contains(" /late ") {
+                        std::thread::sleep(Duration::from_secs(7));
+                    }
                     if first.contains(" /none ") {
                         write!(
                             asked,
@@ -1447,7 +1490,9 @@ pub(super) mod tests {
                         continue;
                     }
                     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
-                    let page = "<a href=/none target=_blank style=position:fixed;inset:0>go</a>";
+                    let path = first.split(['?', ' ']).nth(2).unwrap_or_default();
+                    let page =
+                        format!("<a href={path} target=_blank style=position:fixed;inset:0>go</a>");
                     write!(asked, "{head}\r\n\r\n{page}").ok();
                 }
             });

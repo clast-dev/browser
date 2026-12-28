@@ -957,6 +957,17 @@ impl WatchWindow {
         });
     }
 
+    /// The driver stops waiting for a page that takes long to come, which then
+    /// still has the size of a new tab.
+    fn size_first_page(&mut self, css: [f64; 2]) {
+        let Some(size) = self.laid_out.filter(|_| self.link.own.is_some()) else {
+            return;
+        };
+        if own::page_sides([size.width, size.height].map(f64::from)) != css {
+            self.lay_out(size);
+        }
+    }
+
     /// Which browser it is. And a notification and the command line
     /// know only the session's id, while the list marks the session by when it
     /// was made, too.
@@ -1044,8 +1055,12 @@ impl WatchWindow {
                             match frame {
                                 Feed::Waiting => {}
                                 Feed::Frame(frame) => {
-                                    if let Some(previous) = view.frame.replace(frame) {
-                                        cx.drop_image(previous.image, Some(window));
+                                    let css = frame.css;
+                                    match view.frame.replace(frame) {
+                                        Some(previous) => {
+                                            cx.drop_image(previous.image, Some(window));
+                                        }
+                                        None => view.size_first_page(css),
                                     }
                                     view.close_popup_of_another_document();
                                 }
@@ -2990,6 +3005,54 @@ mod tests {
             .unwrap(),
         });
         control
+    }
+
+    /// The driver gave up on the size of a page that took long to come (#1084).
+    #[gpui::test]
+    fn an_own_page_that_comes_in_another_size_is_sized_again(cx: &mut TestAppContext) {
+        let image = empty_page(cx);
+        let (view, cx) = watching(cx);
+        let mut views = |own: bool, css: [f64; 2]| {
+            let (frames, feed) = watch::channel(Feed::Waiting);
+            let (send, mut sent) = mpsc::unbounded_channel();
+            let connection = Connection {
+                send,
+                frames: feed,
+                control: watch::channel(Control::default()).1,
+                copies: mpsc::unbounded_channel().1,
+                tasks: Vec::new(),
+            };
+            view.update_in(cx, |view, window, cx| {
+                view.link.own = own.then(own::Unsent::default);
+                view.frame = None;
+                view.laid_out = Some(size(px(700.4), px(560.)));
+                view.attach(connection, window, cx);
+            });
+            let frame = |css| {
+                Feed::Frame(Frame {
+                    image: image.clone(),
+                    css,
+                    revision: 1,
+                    url: String::new(),
+                })
+            };
+            for css in [css, [640., 480.]] {
+                frames.send(frame(css)).unwrap();
+                cx.run_until_parked();
+            }
+            let mut views = 0;
+            while let Ok(command) = sent.try_recv() {
+                views += usize::from(matches!(command, Command::View { .. }));
+            }
+            views
+        };
+        assert_eq!(views(true, [1280., 720.]), 1, "only the first picture");
+        assert_eq!(views(true, [700., 560.]), 0, "it has its size");
+        assert_eq!(
+            views(false, [1280., 720.]),
+            0,
+            "an agent's tab keeps its size"
+        );
     }
 
     #[gpui::test]

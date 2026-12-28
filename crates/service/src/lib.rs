@@ -2081,12 +2081,25 @@ impl Service {
             first: None,
         };
         // A window starts to watch a tab as it sends it somewhere, and the
-        // engine has no picture of a page between documents.
-        let started = tokio::time::Instant::now();
+        // engine has no picture of a page between documents. One try can last
+        // until a slow page comes, and fail then: each page gets its own time.
+        let mut failing: Option<(Option<u64>, tokio::time::Instant)> = None;
         let mut wait = FIRST_FRAME_RETRY;
         let first = loop {
             match self.watch_frame(&watching, conn).await {
-                Err(e) if e.code == ErrorCode::Engine && started.elapsed() < FIRST_FRAME_WITHIN => {
+                Err(e) if e.code == ErrorCode::Engine => {
+                    let page = page_revision(&watching).await;
+                    let since = match failing {
+                        Some((same, since)) if same == page => since,
+                        _ => {
+                            wait = FIRST_FRAME_RETRY;
+                            tokio::time::Instant::now()
+                        }
+                    };
+                    if since.elapsed() >= FIRST_FRAME_WITHIN {
+                        return Err(e);
+                    }
+                    failing = Some((page, since));
                     tokio::time::sleep(wait).await;
                     wait = (wait * 2).min(FIRST_FRAME_RETRY_MAX);
                 }
@@ -10158,8 +10171,9 @@ async fn send(write: &mut WriteHalf, msg: &ServerMessage) -> std::io::Result<()>
     write.write_all(&json_line(msg)?).await
 }
 
-/// How long the start of a watch tries for its first frame while the engine
-/// has none, and the wait before the second try, which doubles up to a limit.
+/// How long the start of a watch tries again for its first frame while the
+/// engine has none of the tab's page, and the wait before the second try, which
+/// doubles up to a limit.
 const FIRST_FRAME_WITHIN: Duration = Duration::from_secs(5);
 const FIRST_FRAME_RETRY: Duration = Duration::from_millis(20);
 const FIRST_FRAME_RETRY_MAX: Duration = Duration::from_millis(320);
@@ -10264,6 +10278,12 @@ impl WatchFrame {
 /// the tab is gone.
 async fn watched_tab<C: Context>(watching: &Watching<Ctx<C>>) -> Option<(Arc<Ctx<C>>, TabId)> {
     live_tab(&watching.entry, &canonical_tab(&watching.tab)).await
+}
+
+/// Which page the watched tab has now, if the engine can tell.
+async fn page_revision<C: Context>(watching: &Watching<Ctx<C>>) -> Option<u64> {
+    let (ws, tab) = watched_tab(watching).await?;
+    Some(ws.tab_info(&tab).await.ok()?.revision)
 }
 
 impl<C> Drop for Watching<C> {
