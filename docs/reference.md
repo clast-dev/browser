@@ -2937,7 +2937,9 @@ requests. Events come in order, from the subscribe on:
   button was used, and Shift was not held. In Chromium and WebKit a page opens a tab only
   from a click or key press, one per input; others are closed unlisted
   (Chromium) or never open (WebKit). In Chromium that includes the tab a link
-  opens for a click with Ctrl, Shift or ⌘ held or with the middle button.
+  opens for a click with Ctrl, Shift or ⌘ held or with the middle button. A click
+in a Firefox tab opens one tab at most too, also when a script makes more clicks
+of it.
 - `popup_refused`: the page in this tab tried to open a tab that was refused
   (no click or key press allowed it, the input already opened one, or there
   was no room) and closed. Only Chromium sends it; Firefox and WebKit do not
@@ -3188,14 +3190,16 @@ another driver, handed back) they are refused and never take it; a `down`, a
 (⌘ on macOS, Ctrl elsewhere) and `shift` for the keys held with a `down`, an
 `up` or a `click`, and `middle` for a `click` of the middle button. The page's
 mouse events carry the keys; no key goes down in the page, so none stays down
-after a hand back. Only Chromium tabs of the service take it. Other tabs, and
-a service older than the field, press plainly, and `middle` is refused there or
-would be a left click: send it only when `watched_dialog` answers
-`middle_click`. With a `text` of one character, `key` says that one key typed
-it without an input method, with `shift` if that was held: a Chromium page
-gets that key press instead of inserted text, so its `keydown` handler can take
-it, and it changes no field that has no focus. A key's `code` and `keyCode` are
-those of a US keyboard, or empty and 0 for a character it lacks. Firefox gets
+after a hand back. Chromium and Firefox tabs of the service take it (the
+`drive_press` capability). Other tabs, and a service older than the field, press
+plainly, and `middle` is refused there or would be a left click: send it only
+when `watched_dialog` answers `middle_click`. In Firefox on Linux the middle
+button in a text field also pastes what was last selected in that session's
+tabs, as Firefox does there. With a `text` of one character, `key` says that one
+key typed it without an input method, with `shift` if that was held: a Chromium
+page gets that key press instead of inserted text, so its `keydown` handler can
+take it, and it changes no field that has no focus. A key's `code` and `keyCode`
+are those of a US keyboard, or empty and 0 for a character it lacks. Firefox gets
 all text as key presses. `back` and `forward`, the history buttons of a
 mouse, take it too and do not wait for the page; with no history that way they
 are refused with `navigation_failed` and take nothing. `navigate` and `reload`

@@ -1,0 +1,46 @@
+<!doctype html>
+<title>none</title>
+<style>
+    body { margin: 0; font: 20px monospace; }
+    body > * { display: block; height: 40px; margin: 0; }
+</style>
+<body>
+    <a href="?link">a link to a page</a>
+    <button onclick="window.open('?own')">a button that opens one</button>
+    <a href="?both" onclick="window.open('?own')">a link and a button in one</a>
+    <a href="?scripted" onclick="click_more(event)">a link with more clicks</a>
+    <a href="?stopped" onclick="event.stopPropagation()">a link that stops the click</a>
+    <a href="?prevented" onclick="event.preventDefault()">a link that prevents it</a>
+    <p>alpha bravo charlie delta</p>
+    <svg width="300" height="40"><a href="?drawn"><rect width="300" height="40" /></a></svg>
+    <a href="?nested" onclick="nest(event)">a link that clicks another one</a>
+    <a href="?early" onclick="this.href = '?late'">a link that changes with the click</a>
+    <script>
+        // A page that a click opened says what opened it, and whether its window
+        // shows it. The first one lists the clicks and keys it got.
+        const opened = location.search.slice(1);
+        const got = [];
+        if (opened) document.title = `${opened} ${document.visibilityState}`;
+        else for (const type of ['mousedown', 'mouseup', 'click', 'auxclick', 'keydown', 'keyup']) {
+            addEventListener(type, (event) => {
+                const held = `${event.ctrlKey ? '+ctrl' : ''}${event.shiftKey ? '+shift' : ''}`;
+                got.push(type + held);
+                document.title = got.join(' ');
+            }, true);
+        }
+        function nest(event) {
+            if (!event.isTrusted) return;
+            const init = { bubbles: true, cancelable: true, ctrlKey: true };
+            document.querySelector('a').dispatchEvent(new MouseEvent('click', init));
+        }
+        function click_more(event) {
+            if (!event.isTrusted) return;
+            event.preventDefault();
+            for (const type of ['click', 'auxclick', 'click']) {
+                const button = type === 'click' ? 0 : 1;
+                const init = { bubbles: true, cancelable: true, ctrlKey: true, button };
+                event.target.dispatchEvent(new MouseEvent(type, init));
+            }
+        }
+    </script>
+</body>
