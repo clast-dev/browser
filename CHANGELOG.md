@@ -125,6 +125,8 @@ this repository existed; its full history is in `git log`.
   appear there too, unused until you enable them.
 - Settings → Agent cursor previews the cursor on four sample pages, where it
   types, fills, clicks, moves and drags. Moving a slider shows what it changes.
+- Add a server beside Browser sessions to see its agents' sessions, watch a
+  tab there and take control of it, over your own SSH setup.
 - `Clast Browser.app` (`scripts/mac-app.sh`): a dark GPUI shell with tabs in a
   resizable sidebar, live pages in hosted WebKit views, a docked Web Inspector,
   sleeping tabs behind a last-look screenshot, and a glass agent cursor.

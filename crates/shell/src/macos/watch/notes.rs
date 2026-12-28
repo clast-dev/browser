@@ -374,6 +374,9 @@ impl Shell {
                 || self.history_open();
             return covered.then_some(COVERED);
         };
+        if watch.server.is_some() {
+            return Some("Annotate does not work in a tab on a server");
+        }
         let held = if watch.personal {
             let access = self.personal.access(&watch.tab);
             access.is_some_and(|access| access.held)
@@ -384,9 +387,10 @@ impl Shell {
     }
 
     /// Whether the toolbar offers notes for what the window shows: not for an
-    /// isolated session, which the service never hears of.
+    /// isolated session, which the service never hears of, and not for a
+    /// server's tab, whose service would keep them.
     pub(in crate::macos) fn takes_notes(&self) -> bool {
-        self.personal_tab().is_none() || self.watched_notes().is_some()
+        self.watching.is_none() || self.watched_notes().is_some()
     }
 
     pub(in crate::macos) fn act_on_notes(

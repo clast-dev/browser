@@ -191,6 +191,8 @@ struct FakeTab {
     seen: Option<u64>,
     /// The tab waits for another page.
     opening: bool,
+    /// Its connection ends a while after the person took it.
+    loses: bool,
 }
 
 impl FakeTab {
@@ -267,6 +269,14 @@ fn take(asked: bool) -> Command {
 impl Drive for FakeTab {
     fn driving(&self) -> bool {
         self.own || self.connected
+    }
+
+    async fn lost(&self) -> String {
+        if !self.loses || !self.connected {
+            return std::future::pending().await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        "lost".into()
     }
 
     fn taken_by_input(&self) -> bool {
@@ -793,6 +803,25 @@ async fn the_display_density_reaches_the_tab_once_the_next_gesture_is_over() {
             Call::Send(key("a")),
         ]
     );
+}
+
+/// The frames can come over another connection, which still is one.
+#[tokio::test(start_paused = true)]
+async fn a_person_who_only_looks_on_hears_that_the_tab_is_no_longer_theirs() {
+    let mut tab = FakeTab {
+        loses: true,
+        ..FakeTab::default()
+    };
+    let window = FakeWindow::default();
+    let (queue, mut queued) = mpsc::unbounded_channel();
+    queue.send(input(key("a"))).unwrap();
+    let mut control = Control::default();
+    let run = control.run(&mut tab, &window, &mut queued);
+    let waited = tokio::time::timeout(Duration::from_secs(9), run).await;
+    assert!(waited.is_err(), "the loop goes on");
+    assert_eq!(tab.calls.last(), Some(&Call::HangUp));
+    let told = Update::DriveFailed("lost".into());
+    assert_eq!(window.updates(), [Update::Driving, told], "once");
 }
 
 #[tokio::test(start_paused = true)]

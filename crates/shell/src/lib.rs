@@ -24,6 +24,8 @@ pub mod login;
 mod macos;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod recording;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod servers;
 pub mod sessions;
 pub mod settings;
 pub mod settings_search;

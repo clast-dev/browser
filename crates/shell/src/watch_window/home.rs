@@ -210,8 +210,8 @@ impl HomeWindow {
             view
         });
         let events = cx.subscribe_in(&view, window, |home, _, event, window, cx| match event {
-            // Only a section has the header that toggles it.
-            SessionsEvent::Toggle => {}
+            // Only a section has the header with these.
+            SessionsEvent::Toggle | SessionsEvent::AddServer => {}
             SessionsEvent::Watch { session, tab, .. } => home.watch(session, tab, window, cx),
             SessionsEvent::Ask(change) => {
                 home.refused = None;

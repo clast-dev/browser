@@ -23,6 +23,10 @@ use crate::sessions::{self, Change, Ended, Groups, Row, SessionKey, UNDO_FOR, un
 /// The most the open section takes from a sidebar.
 pub(crate) const SECTION_HEIGHT: f32 = 220.;
 
+/// How much faster than the tabs above it a section shrinks where the
+/// sidebar is too low for both: only then do the tabs.
+pub(crate) const GIVES_WAY: f32 = 1000.;
+
 /// What the person asked the view's window for.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SessionsEvent {
@@ -37,6 +41,8 @@ pub(crate) enum SessionsEvent {
     /// Ask the service for this. The view already shows it as done;
     /// [`SessionsView::failed`] takes it back.
     Ask(Change),
+    /// Ask the person for a server to add.
+    AddServer,
 }
 
 /// How much room the window gives the view.
@@ -73,6 +79,9 @@ pub(crate) struct SessionsView {
     /// The ends the service is asked to take back, in the order it answers,
     /// and until when Undo can: offered again when it refuses.
     undoing: Vec<(String, u64)>,
+    /// Which sessions the four above are about: theirs is only the id, which
+    /// a restarted service gives to another.
+    marked: Vec<SessionKey>,
     /// The session the keys chose on a page.
     pub selected: Option<SessionKey>,
     scroll: ScrollHandle,
@@ -90,6 +99,11 @@ pub(crate) struct SessionsView {
     /// The most the open section's list takes.
     pub max_height: Pixels,
     pub hint: Hint,
+    /// Whose sessions these are, when the view is a server's
+    /// ([`super::servers`]): that draws the header, and scrolls the list.
+    pub server: Option<SharedString>,
+    /// What the list says without a session.
+    pub nothing: SharedString,
 }
 
 impl EventEmitter<SessionsEvent> for SessionsView {}
@@ -105,6 +119,7 @@ impl SessionsView {
             deleting: None,
             reviving: Vec::new(),
             undoing: Vec::new(),
+            marked: Vec::new(),
             selected: None,
             scroll: ScrollHandle::new(),
             open: false,
@@ -120,6 +135,12 @@ impl SessionsView {
                 };
                 Tooltip::element(hint).build(window, cx)
             }),
+            server: None,
+            nothing: match layout {
+                Layout::Page => "No sessions yet. An agent's session shows here once it starts.",
+                Layout::Section => "No sessions",
+            }
+            .into(),
         }
     }
 
@@ -135,6 +156,7 @@ impl SessionsView {
     pub fn set_list(&mut self, list: Option<Vec<SessionInfo>>, cx: &mut Context<Self>) {
         let before = self.selected_place(cx);
         self.list = list;
+        self.forget_replaced();
         self.expire();
         // The chosen session stays in view when the order changes.
         let place = self.selected_place(cx);
@@ -142,6 +164,42 @@ impl SessionsView {
             self.show_place(place);
         }
         cx.notify();
+    }
+
+    /// The session a change to `id` is about.
+    pub fn key(&self, id: &str) -> Option<SessionKey> {
+        let marked = self.marked.iter().find(|marked| marked.id == id);
+        marked.cloned().or_else(|| self.listed_key(id))
+    }
+
+    fn listed_key(&self, id: &str) -> Option<SessionKey> {
+        let session = self.listed().iter().find(|session| session.id == id)?;
+        Some(SessionKey {
+            id: session.id.clone(),
+            created_ms: session.created_ms,
+        })
+    }
+
+    fn mark(&mut self, id: &str) {
+        if let Some(listed) = self.listed_key(id) {
+            self.marked.retain(|marked| marked.id != id);
+            self.marked.push(listed);
+        }
+    }
+
+    /// Forgets what was asked of a session whose id another one has now.
+    fn forget_replaced(&mut self) {
+        let list = self.list.as_deref().unwrap_or_default();
+        let replaced = |marked: &SessionKey| {
+            let other = |s: &SessionInfo| s.id == marked.id && s.created_ms != marked.created_ms;
+            list.iter().any(other)
+        };
+        for SessionKey { id, .. } in self.marked.extract_if(.., |marked| replaced(marked)) {
+            self.ended.undo(&id, unix_ms());
+            self.deleting.take_if(|deleting| *deleting == id);
+            self.reviving.retain(|reviving| *reviving != id);
+            self.undoing.retain(|(undone, _)| *undone != id);
+        }
     }
 
     /// Takes the service's stats, read at this time, or that it gave none.
@@ -160,6 +218,7 @@ impl SessionsView {
         self.deleting = None;
         self.reviving.clear();
         self.undoing.clear();
+        self.marked.clear();
         cx.notify();
     }
 
@@ -188,6 +247,14 @@ impl SessionsView {
             sessions::add_stats(&mut groups, stats);
         }
         sessions::add_backstage(&mut groups, self.listed(), |id| (self.backstage)(cx, id));
+        if self.server.is_some() {
+            // A space shows in the app that hosts it, and this one hosts none
+            // of a server's.
+            let rows = groups.active.iter_mut().chain(&mut groups.settled);
+            for row in rows.filter(|row| row.space) {
+                row.watchable.clear();
+            }
+        }
         if self.layout == Layout::Page {
             sessions::add_settled(&mut groups, self.listed());
             for rows in [&mut groups.active, &mut groups.settled] {
@@ -202,6 +269,7 @@ impl SessionsView {
     #[must_use]
     pub fn end(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Change> {
         if self.is_space(id) {
+            self.mark(id);
             self.deleting = Some(id.to_owned());
             cx.notify();
             return None;
@@ -222,6 +290,7 @@ impl SessionsView {
     }
 
     fn hide(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.mark(id);
         self.ended.end(id, unix_ms());
         cx.spawn(async move |view, cx| {
             cx.background_executor().timer(UNDO_FOR).await;
@@ -237,6 +306,13 @@ impl SessionsView {
     fn expire(&mut self) {
         let listed = self.list.as_deref().unwrap_or_default();
         self.ended.expire(unix_ms(), listed);
+        let ended = self.ended.hidden();
+        self.marked.retain(|SessionKey { id, .. }| {
+            ended.contains(id)
+                || self.deleting.as_ref() == Some(id)
+                || self.reviving.contains(id)
+                || self.undoing.iter().any(|(undone, _)| undone == id)
+        });
     }
 
     /// Takes the last end back. A page also takes back one it did not ask
@@ -265,6 +341,7 @@ impl SessionsView {
         {
             return None;
         }
+        self.mark(id);
         // Its row offers Undo again by itself when the service refuses.
         self.undoing.push((id.to_owned(), 0));
         Some(Change::CancelEnd(id.to_owned()))
@@ -281,6 +358,7 @@ impl SessionsView {
         if self.reviving.iter().any(|reviving| reviving == id) {
             return None;
         }
+        self.mark(id);
         self.reviving.push(id.to_owned());
         Some(Change::Revive(id.to_owned()))
     }
@@ -337,6 +415,11 @@ impl SessionsView {
             tab: Tab(tab.to_owned()),
             banner: sessions::watch_banner(row),
         });
+    }
+
+    /// How many sessions there are, in words.
+    pub fn summary(&self, cx: &App) -> String {
+        sessions::summary(&self.groups(cx))
     }
 
     /// What a click on `row` does, unless its session is gone: a list that
@@ -507,6 +590,22 @@ impl SessionsView {
                     .truncate()
                     .text_right()
                     .child(summary),
+            )
+            .child(
+                self.hinted(
+                    "add-server-hint".into(),
+                    "Add a server",
+                    Button::new("add-server")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .accessibility_label("Add a server")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            // Not the header's click too.
+                            cx.stop_propagation();
+                            cx.emit(SessionsEvent::AddServer);
+                        })),
+                ),
             )
     }
 
@@ -896,14 +995,29 @@ impl Render for SessionsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.layout == Layout::Page;
         let groups = self.groups(cx);
-        let header = (!page).then(|| self.header(&groups, cx));
+        let header = (!page && self.server.is_none()).then(|| self.header(&groups, cx));
         let section = div()
             .id("sessions")
+            .when(self.server.is_none(), |section| {
+                section.debug_selector(|| "sessions-section".to_owned())
+            })
             .flex()
             .flex_col()
             .map(|section| match page {
                 true => section.size_full(),
-                false => section.flex_shrink_0(),
+                // A server's list scrolls with the other servers.
+                false if self.server.is_some() => section.flex_shrink_0(),
+                false => {
+                    // Its header stays, and what waits for the person's answer.
+                    let kept = match (self.deleting(), self.ended.latest(unix_ms())) {
+                        _ if !self.open => 28.,
+                        (Some(_), _) => 150.,
+                        (None, Some(_)) => 56.,
+                        (None, None) => 28.,
+                    };
+                    let section = section.flex_shrink(GIVES_WAY).overflow_hidden();
+                    section.min_h(theme::ui(kept))
+                }
             })
             .children(header);
         if !page && !self.open {
@@ -914,10 +1028,6 @@ impl Render for SessionsView {
             .or_else(|| groups.settled.iter().find(asked).map(|row| (row, false)))
             .map(|(row, working)| self.delete_confirmation(row, working, cx));
         let empty = groups.active.is_empty() && groups.settled.is_empty();
-        let nothing = match page {
-            true => "No sessions yet. An agent's session shows here once it starts.",
-            false => "No sessions",
-        };
         let list = div()
             .id("sessions-list")
             .flex()
@@ -932,7 +1042,7 @@ impl Render for SessionsView {
                         .py(theme::ui(4.))
                         .text_size(theme::ui(theme::TEXT_XS))
                         .text_color(theme::FG_3)
-                        .child(nothing),
+                        .child(self.nothing.clone()),
                 )
             })
             .when(!empty, |list| {
@@ -948,7 +1058,7 @@ impl Render for SessionsView {
                 .child(scrollbar(self.scroll.clone()))
                 .into_any_element(),
             false => list
-                .max_h(self.max_height)
+                .when(self.server.is_none(), |list| list.max_h(self.max_height))
                 .px(theme::ui(6.))
                 .pb(theme::ui(4.))
                 .into_any_element(),
@@ -1336,6 +1446,46 @@ mod tests {
             events.take(),
             [SessionsEvent::Ask(Change::End("w1".into()))]
         );
+    }
+
+    /// The connection to a server can break and come back between two lists.
+    #[gpui::test]
+    fn nothing_asked_of_a_session_passes_to_another_that_got_its_id(cx: &mut TestAppContext) {
+        let first = session("w1", "settled", &["t1"], &[]);
+        let made = |created_ms, space: Option<&str>| SessionInfo {
+            created_ms,
+            space: space.map(Into::into),
+            ..first.clone()
+        };
+        let (view, _, window) = open(Layout::Section, Vec::new(), cx);
+        view.update(window, |view, cx| {
+            let made_at = |view: &SessionsView| view.key("w1").map(|key| key.created_ms);
+
+            view.set_list(Some(vec![made(1, None)]), cx);
+            view.end("w1", cx).unwrap();
+            view.set_list(Some(Vec::new()), cx);
+            assert_eq!(made_at(view), Some(1), "Undo is still about it");
+            view.set_list(Some(vec![made(2, None)]), cx);
+            assert_eq!(view.undo(cx), None);
+            assert!(view.ended.hidden().is_empty(), "the other one shows");
+            assert_eq!(made_at(view), Some(2));
+
+            view.end("w1", cx).unwrap();
+            view.undo(cx).unwrap();
+            view.set_list(Some(vec![made(3, None)]), cx);
+            view.failed(&Change::CancelEnd("w1".into()), cx);
+            assert!(view.ended.hidden().is_empty(), "nor does a late refusal");
+
+            view.revive("w1").unwrap();
+            assert_eq!(view.revive("w1"), None);
+            view.set_list(Some(vec![made(4, Some("/src/shop"))]), cx);
+            assert!(view.revive("w1").is_some());
+
+            assert_eq!(view.end("w1", cx), None);
+            assert_eq!(view.deleting(), Some("w1"));
+            view.set_list(Some(vec![made(5, Some("/src/shop"))]), cx);
+            assert_eq!(view.delete_space(true, cx), None);
+        });
     }
 
     #[gpui::test]
