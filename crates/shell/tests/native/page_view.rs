@@ -2353,7 +2353,7 @@ async fn link_sent_notes_in_the_panel(
         cx,
         window,
         &chrome,
-        &format!("Link {}, Save button", separate.note),
+        &format!("Link {}, Save button: Keep the Save label", separate.note),
     )
     .await;
     capture_note_state(cx, &native, "note-link-choosing").await;

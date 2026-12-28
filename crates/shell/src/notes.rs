@@ -2097,11 +2097,11 @@ impl Session {
 fn group_refusal(error: Error) -> Error {
     match error {
         Error::Service(mut body)
-            if matches!(body.code, ErrorCode::Unsupported | ErrorCode::Forbidden)
+            if body.code == ErrorCode::Unsupported
                 || (body.code == ErrorCode::BadRequest
                     && body.message == "unknown or malformed operation") =>
         {
-            body.message = "This service cannot link notes yet.".into();
+            body.message = "This service cannot link or unlink notes yet.".into();
             Error::Service(body)
         }
         error => error,
@@ -2120,17 +2120,17 @@ mod tests {
             (
                 ErrorCode::BadRequest,
                 "unknown or malformed operation",
-                "This service cannot link notes yet.",
+                "This service cannot link or unlink notes yet.",
             ),
             (
                 ErrorCode::Unsupported,
                 "unsupported operation",
-                "This service cannot link notes yet.",
+                "This service cannot link or unlink notes yet.",
             ),
             (
                 ErrorCode::Forbidden,
                 "only the person changes note groups in this workspace",
-                "This service cannot link notes yet.",
+                "only the person changes note groups in this workspace",
             ),
             (
                 ErrorCode::WrongPage,

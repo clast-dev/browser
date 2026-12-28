@@ -3434,7 +3434,8 @@ The group opens on the member you started from. Page through the group to
 see each member's request, answer and pictures. An edit offers **Save for all**
 only when more than one editable member has the same words. Choose **Unlink**
 on the shown member to remove it from the group at any status. When one
-member remains, both notes appear separately.
+member remains, both notes appear separately. Only a note that waits for an
+answer can be linked again.
 
 MCP `notes` shows the current request and earlier rounds in chronological
 order. Use the current `request_revision` to acknowledge or answer. All

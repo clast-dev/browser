@@ -53,10 +53,6 @@ impl NotesView {
         {
             return;
         }
-        let focus = self
-            .link_focus
-            .get_or_insert_with(|| cx.focus_handle())
-            .clone();
         self.link_choice = Some(LinkChoice {
             start: id.to_owned(),
             selected: vec![id.to_owned()],
@@ -65,8 +61,14 @@ impl NotesView {
             scroll.set_offset(point(px(0.), px(0.)));
         }
         self.group_error = None;
-        cx.emit(NotesEvent::FocusField(focus));
+        self.focus_panel(cx);
         cx.notify();
+    }
+
+    /// The button that was used goes, and the keys stay in the panel.
+    fn focus_panel(&mut self, cx: &mut Context<Self>) {
+        let focus = self.link_focus.get_or_insert_with(|| cx.focus_handle());
+        cx.emit(NotesEvent::FocusField(focus.clone()));
     }
 
     pub(super) fn cancel_link(&mut self, cx: &mut Context<Self>) -> bool {
@@ -207,6 +209,9 @@ impl NotesView {
                     .debug_selector(|| button.to_string())
                     .small()
                     .ghost()
+                    .when(action == "link", |button| {
+                        button.accessibility_label(format!("Link {id}…"))
+                    })
                     .label(label)
                     .disabled(blocked)
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -214,6 +219,7 @@ impl NotesView {
                         if action == "link" {
                             view.start_link(&id, cx);
                         } else {
+                            view.focus_panel(cx);
                             view.act(NotesAction::Unlink(id.clone()), cx);
                         }
                     }))
@@ -285,7 +291,7 @@ impl NotesView {
         let button = candidate.map(|note| {
             let id = note.note.clone();
             let selector = SharedString::from(format!("note-choose-{id}"));
-            let label = link_label(note);
+            let label = link_label(note, members.len());
             div().debug_selector(|| selector.to_string()).child(
                 Checkbox::new(selector)
                     .small()
@@ -370,11 +376,12 @@ fn element_label(note: &Note) -> Option<String> {
     named.or_else(|| (!element.is_empty()).then(|| element.to_owned()))
 }
 
-fn link_label(note: &Note) -> String {
-    match element_label(note) {
-        Some(element) => format!("Link {}, {element}", note.note),
-        None => format!("Link {}", note.note),
-    }
+/// A checkbox by itself, for who cannot see its card.
+fn link_label(note: &Note, group: usize) -> String {
+    let element = element_label(note).map(|element| format!(", {element}"));
+    let group = (group > 1).then(|| format!(", group of {group} notes"));
+    let (element, group) = (element.unwrap_or_default(), group.unwrap_or_default());
+    format!("Link {}{element}{group}: {}", note.note, note.text)
 }
 
 /// A service's refusal starts in lower case, as part of a longer line.

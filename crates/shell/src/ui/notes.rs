@@ -2502,6 +2502,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_link_whose_answer_is_late_or_never_comes_blocks_nothing(cx: &mut TestAppContext) {
+        for ended in [true, false] {
+            let mut frame = separate(&[NoteStatus::Open; 2]);
+            let (view, events, mut window) = panel(cx, &frame, true);
+            click(&mut window, "note-link-n1");
+            click(&mut window, "note-choose-n2");
+            click(&mut window, "notes-link-confirm");
+            let sent = events.borrow().len();
+            click(&mut window, "notes-link-confirm");
+            assert_eq!(events.borrow().len(), sent, "one request at a time");
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    if ended {
+                        view.end_group_request(cx);
+                    } else {
+                        frame.tabs.select(&Tab("t2".into()));
+                        show(view, &frame, cx);
+                        view.finish_group(Some("Too late.".into()), cx);
+                        frame.tabs.select(&Tab("t1".into()));
+                        show(view, &frame, cx);
+                    }
+                })
+            });
+            window.run_until_parked();
+            assert!(window.debug_bounds("notes-group-error").is_none());
+            click(&mut window, "note-link-n1");
+            assert!(window.debug_bounds("notes-link-confirm").is_some());
+        }
+    }
+
+    #[gpui::test]
     fn each_paged_member_can_be_unlinked_at_any_status(cx: &mut TestAppContext) {
         for status in [
             NoteStatus::Draft,
@@ -2516,7 +2547,7 @@ mod tests {
             assert!(window.debug_bounds("note-unlink-n1").is_none());
             click(&mut window, "note-unlink-n2");
             assert!(matches!(events.borrow().as_slice(),
-                [NotesEvent::Act(NotesAction::Unlink(id))] if id == "n2"
+                [NotesEvent::FocusField(_), NotesEvent::Act(NotesAction::Unlink(id))] if id == "n2"
             ));
         }
     }
