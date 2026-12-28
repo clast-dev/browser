@@ -791,6 +791,9 @@ impl WatchWindow {
             link.tasks
                 .spawn(poll_tabs(link.service(), link.session.clone(), listed));
         }
+        // GPUI forgets the sequence too.
+        cx.observe_window_activation(window, |view, _, _| view.in_sequence = false)
+            .detach();
         let connection = link.open(&tab);
         let notes = Notes::new(false, window, cx);
         let recording = cx.new(|_| RecordingView::default());
@@ -2955,9 +2958,22 @@ fn typed(stroke: &Keystroke, windows: bool) -> Option<String> {
 /// is there to compose one. GPUI marks no text for some of these, as for the
 /// Compose key.
 fn in_sequence(stroke: &Keystroke) -> bool {
+    // Of the number pad.
+    const SIGNS: [&str; 7] = [
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+        "decimal",
+        "separator",
+        "equal",
+    ];
     let key = stroke.key.as_str();
-    let composes = key == "multi_key" || key.starts_with("dead_") || key.chars().count() == 1;
-    composes && stroke.key_char.is_none() && stroke.modifiers.is_subset_of(&Modifiers::shift())
+    let composes = key == "multi_key" || key.starts_with("dead_");
+    let types = key.chars().count() == 1 || is_space(stroke) || SIGNS.contains(&key);
+    (composes || types)
+        && stroke.key_char.is_none()
+        && stroke.modifiers.is_subset_of(&Modifiers::shift())
 }
 
 fn key_input(stroke: &Keystroke) -> Option<KeyInput> {
@@ -3680,26 +3696,35 @@ mod tests {
         assert_eq!(inputs(cx), [text("e", true, false)], "the next one");
 
         // The Compose key, then a letter that GPUI names by what they type.
-        let compose = Keystroke {
-            key: "multi_key".into(),
-            ..Keystroke::default()
+        let compose = |cx: &mut VisualTestContext| {
+            // `dispatch_keystroke` would type the key's name.
+            let pressed = gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: Keystroke {
+                    key: "multi_key".into(),
+                    ..Keystroke::default()
+                },
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.update(|window, cx| window.dispatch_event(pressed, cx));
         };
+        compose(cx);
+        assert_eq!(inputs(cx), []);
         let accented = Keystroke {
             key: "eacute".into(),
             ..stroke("e", "é")
         };
-        // `dispatch_keystroke` would type the key's name.
-        let compose = gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
-            keystroke: compose,
-            is_held: false,
-            prefer_character_input: false,
-        });
-        cx.update(|window, cx| window.dispatch_event(compose, cx));
-        assert_eq!(inputs(cx), []);
-        for key in [false, true] {
-            cx.update(|window, cx| window.dispatch_keystroke(accented.clone(), cx));
-            assert_eq!(inputs(cx), [text("é", key, false)], "of a key: {key}");
-        }
+        cx.update(|window, cx| window.dispatch_keystroke(accented, cx));
+        assert_eq!(inputs(cx), [text("é", false, false)]);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("e", "e"), cx));
+        assert_eq!(inputs(cx), [text("e", true, false)], "the next one");
+        // Another window had the keys before the sequence ended.
+        compose(cx);
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        inputs(cx);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("e", "e"), cx));
+        assert_eq!(inputs(cx), [text("e", true, false)], "after the window");
 
         // The input method ends what it composed in another tab.
         for left in [true, false] {
@@ -3730,9 +3755,12 @@ mod tests {
             (stroke("multi_key", None, none), true),
             (stroke("dead_currency", None, none), true),
             (stroke("'", None, none), true),
+            (stroke("space", None, none), true),
+            (stroke("divide", None, none), true),
             (stroke("'", Some("'"), none), false),
             (stroke("c", None, Modifiers::control()), false),
             (stroke("left", None, none), false),
+            (stroke("enter", None, none), false),
         ] {
             assert_eq!(in_sequence(&stroke), goes_on, "{stroke:?}");
         }
