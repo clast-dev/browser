@@ -707,6 +707,9 @@ struct WatchWindow {
     middle_down: bool,
     composer: Composer,
     composing_in: Composition,
+    /// The last key only started or went on with a sequence, such as that of
+    /// the Compose key, which types something at its end.
+    in_sequence: bool,
     prompt: Option<Prompt>,
     dialog_input: DialogInput,
     /// Scrolls a dialog's message, or the whole dialog in a low page area.
@@ -818,6 +821,7 @@ impl WatchWindow {
             middle_down: false,
             composer: Composer::default(),
             composing_in: Composition::default(),
+            in_sequence: false,
             prompt: None,
             dialog_input: DialogInput::default(),
             message_scroll: ScrollHandle::new(),
@@ -2756,13 +2760,20 @@ impl Render for WatchWindow {
                 if event.prefer_character_input {
                     return;
                 }
-                // The input method's while it composes, and a focused
-                // button's of the window.
-                let types = view.composer.marked().is_empty() && view.focus.is_focused(window);
+                let after_sequence =
+                    std::mem::replace(&mut view.in_sequence, in_sequence(&event.keystroke));
+                // The input method's while it composes, or ends what it
+                // composed for another field, and a focused button's of the
+                // window.
+                let types = view.composer.marked().is_empty()
+                    && !view.composing_in.left_behind(view.field())
+                    && view.focus.is_focused(window);
                 if is_space(&event.keystroke) && !types {
                     return;
                 }
-                if types && let Some(text) = typed(&event.keystroke, cfg!(windows)) {
+                if types
+                    && !after_sequence
+                    && let Some(text) = typed(&event.keystroke, cfg!(windows)) {
                     // GPUI leaves Shift out of a sign's keystroke.
                     let shift = event.keystroke.modifiers.shift || window.modifiers().shift;
                     let key = Press {
@@ -2938,6 +2949,15 @@ fn typed(stroke: &Keystroke, windows: bool) -> Option<String> {
     let own = !windows || text.to_lowercase() == stroke.key.to_lowercase();
     (one && own && !is_space(stroke) && stroke.modifiers.is_subset_of(&Modifiers::shift()))
         .then(|| text.clone())
+}
+
+/// Whether the key types nothing yet, though it has a character of its own or
+/// is there to compose one. GPUI marks no text for some of these, as for the
+/// Compose key.
+fn in_sequence(stroke: &Keystroke) -> bool {
+    let key = stroke.key.as_str();
+    let composes = key == "multi_key" || key.starts_with("dead_") || key.chars().count() == 1;
+    composes && stroke.key_char.is_none() && stroke.modifiers.is_subset_of(&Modifiers::shift())
 }
 
 fn key_input(stroke: &Keystroke) -> Option<KeyInput> {
@@ -3631,6 +3651,7 @@ mod tests {
             };
             (DriveInput::Text { text: text.into() }, press)
         };
+        let key = |key: &str| (DriveInput::Key { key: key.into() }, Press::default());
         let stroke = |stroke: &'static str, types: &str| Keystroke {
             key_char: Some(types.into()),
             ..Keystroke::parse(stroke).unwrap()
@@ -3657,6 +3678,64 @@ mod tests {
         assert_eq!(inputs(cx), [text("é", false, false)]);
         cx.update(|window, cx| window.dispatch_keystroke(stroke("e", "e"), cx));
         assert_eq!(inputs(cx), [text("e", true, false)], "the next one");
+
+        // The Compose key, then a letter that GPUI names by what they type.
+        let compose = Keystroke {
+            key: "multi_key".into(),
+            ..Keystroke::default()
+        };
+        let accented = Keystroke {
+            key: "eacute".into(),
+            ..stroke("e", "é")
+        };
+        // `dispatch_keystroke` would type the key's name.
+        let compose = gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+            keystroke: compose,
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.update(|window, cx| window.dispatch_event(compose, cx));
+        assert_eq!(inputs(cx), []);
+        for key in [false, true] {
+            cx.update(|window, cx| window.dispatch_keystroke(accented.clone(), cx));
+            assert_eq!(inputs(cx), [text("é", key, false)], "of a key: {key}");
+        }
+
+        // The input method ends what it composed in another tab.
+        for left in [true, false] {
+            for (typed, input) in [("x", text("x", true, false)), (" ", key("Space"))] {
+                view.update(cx, |view, _| {
+                    if left {
+                        view.composing_in.composed(Some(Field::Page), true);
+                        view.composing_in.switch_tab();
+                    }
+                });
+                let key = if typed == " " { "space" } else { typed };
+                cx.update(|window, cx| window.dispatch_keystroke(stroke(key, typed), cx));
+                let went = inputs(cx);
+                assert_eq!(went, if left { vec![] } else { vec![input] }, "{typed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_without_its_character_goes_on_with_a_sequence() {
+        let stroke = |key: &str, types: Option<&str>, modifiers| Keystroke {
+            key: key.into(),
+            key_char: types.map(Into::into),
+            modifiers,
+        };
+        let none = Modifiers::none();
+        for (stroke, goes_on) in [
+            (stroke("multi_key", None, none), true),
+            (stroke("dead_currency", None, none), true),
+            (stroke("'", None, none), true),
+            (stroke("'", Some("'"), none), false),
+            (stroke("c", None, Modifiers::control()), false),
+            (stroke("left", None, none), false),
+        ] {
+            assert_eq!(in_sequence(&stroke), goes_on, "{stroke:?}");
+        }
     }
 
     #[test]
