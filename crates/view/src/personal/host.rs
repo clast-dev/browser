@@ -12,7 +12,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::token;
 use clast_browser_engine::shown::traffic::{
-    hide_body, hide_brief, hide_details, hide_message, hide_request,
+    OVERLAP, hide_body, hide_brief, hide_details, hide_message, hide_request,
 };
 use clast_browser_engine::shown::{hide_address, hide_described, hide_inspected, hide_shown};
 use clast_browser_engine::{
@@ -991,15 +991,10 @@ impl Shared {
             }
             HostOp::ResponseBody { request, max_bytes } => {
                 let max = usize::try_from(*max_bytes).unwrap_or(usize::MAX);
-                // Whole: a cut can go through a password.
-                let body = ctx.response_body(page, request, usize::MAX).await?;
+                let read = max.saturating_add(OVERLAP);
+                let body = ctx.response_body(page, request, read).await?;
                 let passwords = ctx.typed_passwords(page).await?;
-                // There can be megabytes of it.
-                let hiding = tokio::task::spawn_blocking(move || hide_body(body, max, &passwords));
-                let shown = hiding
-                    .await
-                    .map_err(|e| EngineError::Engine(format!("reading the body: {e}")))?;
-                let body = shown.ok_or_else(|| {
+                let body = hide_body(body, max, &passwords).ok_or_else(|| {
                     let why = "it holds a typed password";
                     EngineError::Engine(format!("body of {request} is not available: {why}"))
                 })?;
