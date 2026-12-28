@@ -2583,11 +2583,7 @@ impl Render for WatchWindow {
                     .truncate()
                     .text_sm()
                     .line_height(theme::ui(16.))
-                    // Tab stays in the page now: this is the way out of it.
-                    .child(match status == holder(true) {
-                        true => format!("{status} · {CONTROL_KEYS} hands back").into(),
-                        false => SharedString::from(status),
-                    })
+                    .child(way_out(status))
                     .into_any_element()
             }))
             // The strip under it marks the watched tab.
@@ -2755,8 +2751,14 @@ impl Render for WatchWindow {
                     view.cancel_pick(window, cx);
                     return;
                 }
-                // From a button of the window, only its own shortcuts work.
+                // From a button of the window, only the window's own shortcuts
+                // work, and Escape for what is open over the page.
+                let closes = event.keystroke.key == "escape"
+                    && (view.control.dialog.is_some()
+                        || view.popup.is_some()
+                        || view.control.opening);
                 if !view.page_takes_keys(window)
+                    && !closes
                     && !(view.can_drive() && address::shortcut(&event.keystroke).is_some())
                 {
                     return;
@@ -2921,6 +2923,15 @@ fn holder(driving: bool) -> &'static str {
     }
 }
 
+/// `status`, with the keys that hand back while Tab stays in the page.
+fn way_out(status: &'static str) -> SharedString {
+    if status == holder(true) {
+        format!("{status} · {CONTROL_KEYS} hands back").into()
+    } else {
+        status.into()
+    }
+}
+
 /// The icon for who has control and what it says, with `status` when that
 /// tells of something else.
 fn status_mark(driving: bool, status: &str) -> (IconName, SharedString) {
@@ -2931,7 +2942,7 @@ fn status_mark(driving: bool, status: &str) -> (IconName, SharedString) {
         IconName::Bot
     };
     if status == holder {
-        (icon, holder.into())
+        (icon, way_out(holder))
     } else {
         (icon, format!("{holder}. {status}").into())
     }
@@ -3158,7 +3169,8 @@ mod tests {
     #[test]
     fn the_icon_names_who_has_control_whatever_the_tab_does() {
         let text = |driving, status| status_mark(driving, status).1;
-        assert_eq!(text(true, "Human control"), "Human control");
+        let driving = "Human control · Ctrl+Alt+H hands back";
+        assert_eq!(text(true, "Human control"), driving);
         assert_eq!(text(false, "Agent control"), "Agent control");
         let opening = text(true, "Opening the page…");
         assert_eq!(opening, "Human control. Opening the page…");

@@ -768,10 +768,16 @@ impl NotesView {
                     })
                     .capture_any_mouse_down(cx.listener(
                         |view, press: &gpui::MouseDownEvent, _, _| {
-                            view.pressed.set(press.button == gpui::MouseButton::Left);
+                            if press.button == gpui::MouseButton::Left {
+                                view.pressed.set(true);
+                            }
                         },
                     ))
-                    .capture_any_mouse_up(cx.listener(|view, _, _, _| view.pressed.set(false)))
+                    .capture_any_mouse_up(cx.listener(|view, press: &gpui::MouseUpEvent, _, _| {
+                        if press.button == gpui::MouseButton::Left {
+                            view.pressed.set(false);
+                        }
+                    }))
                     .on_mouse_up_out(
                         gpui::MouseButton::Left,
                         cx.listener(|view, _, _, _| view.pressed.set(false)),

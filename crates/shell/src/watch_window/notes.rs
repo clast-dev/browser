@@ -2226,6 +2226,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn escape_from_a_button_answers_a_dialog_of_the_page(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        drive(&view, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.focus.focus(window, cx);
+            window.focus_next(cx);
+            assert!(!view.focus.is_focused(window) && !view.notes.has_keys(window, cx));
+            view.update_control(asked(true), window);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let started = std::time::Instant::now();
+        while !view.read_with(cx, |view, _| view.can_answer()) {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        while sent.page.try_recv().is_ok() {}
+        press_keys(cx, "escape");
+        let answer = sent.page.try_recv();
+        assert!(matches!(
+            answer,
+            Ok(PageCommand::Answer { accept: false, .. })
+        ));
+    }
+
+    #[gpui::test]
     fn tab_comes_back_to_a_pick(cx: &mut TestAppContext) {
         let (view, mut sent, cx) = noted(960., 650., 100, cx);
         click(cx, "annotate");
