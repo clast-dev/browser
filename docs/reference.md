@@ -327,9 +327,9 @@ for session in server.list_sessions().await? {
 The app keeps the servers you add in `<state-dir>/shell-servers.json`. It
 asks each for its sessions every 5 seconds, and one that fails less often, up
 to once a minute. After a sign-in that failed it waits 30 minutes, unless you
-choose **Try again** or open the list. It has one connection per server for all
-windows, and one more while you control a tab. It never hosts a workspace or
-your profile there.
+choose **Try again**, open the list or connect with a tab you watch there. It
+has one connection per server for all windows, and one more while you control a
+tab. It never hosts a workspace or your profile there.
 
 ### Settings
 

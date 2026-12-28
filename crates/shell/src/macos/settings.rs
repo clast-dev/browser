@@ -123,6 +123,7 @@ impl Shell {
 
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_some() {
+            self.try_failed_servers(cx);
             cx.notify();
             return;
         }

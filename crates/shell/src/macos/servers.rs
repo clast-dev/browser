@@ -102,10 +102,11 @@ pub(super) struct FormKeys {
 }
 
 impl Shell {
-    /// Asks each server that failed now, if the person opened the list.
+    /// Asks each server that failed now, if the list shows.
     pub(super) fn try_failed_servers(&self, cx: &App) {
         if let Some(servers) = &self.servers
             && !self.sidebar_collapsed
+            && !self.settings_open()
         {
             servers.view.read(cx).servers().read(cx).try_failed();
         }
@@ -797,6 +798,67 @@ mod tests {
         view.update(cx, |view, cx| view.close_form(cx));
         cx.run_until_parked();
         assert!(address(cx) && !page(cx));
+    }
+
+    /// An `ssh` could ask the person for a key at any other time.
+    #[gpui::test]
+    fn a_list_that_shows_again_asks_the_servers_that_failed(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::ui::init);
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        let here = tempfile::tempdir().unwrap();
+        let name = here.path().join("server").display().to_string();
+        crate::servers::change(here.path(), |servers| {
+            servers.push(Server::new(&name));
+            Ok(())
+        })
+        .unwrap();
+        // Leaves a line beside the server's name for each start.
+        fn refuses(server: &Server) -> Result<RemoteEndpoint, String> {
+            let script = r#"
+                while [ "$1" != -- ]; do shift; done
+                echo >> "$2.log"
+                echo 'debug1: SSH2_MSG_SERVICE_ACCEPT received' >&2
+                exit 255"#;
+            let endpoint = server.endpoint()?;
+            Ok(endpoint.with_ssh("/bin/sh", ["-c", script, "ssh"]))
+        }
+        let (dir, tasks) = (Some(here.path().to_owned()), runtime.handle().clone());
+        let servers = cx.new(|cx| Servers::new(dir.clone(), tasks, refuses, cx));
+        let (actions, _commands) = mpsc::channel(32);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, None);
+            shell.preferences = dir;
+            shell.servers = Some(ServersUi::on(servers.clone(), window, cx));
+            shell
+        });
+        let log = format!("{name}.log");
+        let starts = || std::fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+        let failed = |cx: &mut TestAppContext| {
+            servers.read_with(cx, |servers, _| servers.answers().contains("sign_in: true"))
+        };
+        until(&runtime, cx, "the server refuses", |cx| failed(cx));
+        assert_eq!(starts(), 1);
+
+        type Act = fn(&mut Shell, &mut Window, &mut Context<Shell>);
+        let sidebar: Act = |shell, _, cx| shell.toggle_sidebar(cx);
+        let settings: Act = |shell, window, cx| shell.toggle_settings(window, cx);
+        for (act, times, what) in [
+            (sidebar, 1, "the sidebar is hidden"),
+            (sidebar, 2, "the sidebar shows"),
+            (settings, 2, "Settings cover the list"),
+            (sidebar, 2, "the sidebar is hidden in Settings"),
+            (sidebar, 2, "the sidebar shows in Settings"),
+            (settings, 3, "Settings are closed"),
+        ] {
+            window.update(cx, act).unwrap();
+            let acted = Instant::now();
+            until(&runtime, cx, what, |_| {
+                starts() == times && acted.elapsed() > Duration::from_millis(500)
+            });
+        }
     }
 
     /// Setting another login up changes nothing for the open connection.
