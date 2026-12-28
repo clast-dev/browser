@@ -831,7 +831,8 @@ pub struct Shell {
     /// workspace, whose ids the new one reuses.
     restarting: bool,
     error: Option<String>,
-    /// The last error about a watched tab, and the server it is on.
+    /// The last error about a watched tab, and the server it is on, or about
+    /// something else that the person asked of a server.
     watch_error: Option<(Option<ServerId>, String)>,
     notice: Option<String>,
     /// Copy for Agent's worker on the current connection (#565).
@@ -1389,6 +1390,7 @@ impl Shell {
             self.show_restart(Restart::Idle, cx);
         }
         self.connected = false;
+        self.retry_workspace = None;
         self.sessions.waking = None;
         self.sessions
             .view
@@ -2424,6 +2426,20 @@ impl Shell {
         }
     }
 
+    /// The connection waits for it while the workspace is another window's.
+    fn fresh_workspace_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.retry_workspace.as_ref()?;
+        let button = Button::new("open-fresh-workspace")
+            .ml_3()
+            .label("Open Fresh Hosted Workspace")
+            .on_click(cx.listener(|shell, _, _, cx| shell.open_fresh_workspace(cx)));
+        Some(
+            div()
+                .debug_selector(|| "open-fresh-workspace".to_owned())
+                .child(button),
+        )
+    }
+
     fn open_fresh_workspace(&mut self, cx: &mut Context<Self>) {
         if let Some(retry) = self.retry_workspace.take() {
             self.error = retry
@@ -2828,16 +2844,7 @@ impl Render for Shell {
                                 .text_color(theme.danger)
                                 .bg(theme.muted)
                                 .child(error)
-                                .when(self.retry_workspace.is_some(), |banner| {
-                                    banner.child(
-                                        Button::new("open-fresh-workspace")
-                                            .ml_3()
-                                            .label("Open Fresh Hosted Workspace")
-                                            .on_click(cx.listener(|shell, _, _, cx| {
-                                                shell.open_fresh_workspace(cx);
-                                            })),
-                                    )
-                                }),
+                                .children(self.fresh_workspace_button(cx)),
                         )
                     })
                     .children(self.lost_notes(cx))
@@ -2954,7 +2961,10 @@ impl Render for Shell {
                                 .py_2()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("Connecting to browser service…"),
+                                .child("Connecting to browser service…")
+                                // Another message can have taken the place of
+                                // the one that this answers.
+                                .children(self.fresh_workspace_button(cx)),
                         )
                     })
                     .child(
@@ -4285,22 +4295,32 @@ mod tests {
     #[gpui::test]
     fn rejected_workspace_can_request_a_fresh_one(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
-        let window = cx.add_window(|window, cx| {
+        let (shell, cx) = cx.add_window_view(|window, cx| {
             let (actions, _) = mpsc::channel(1);
             let (_, updates) = mpsc::channel(1);
             Shell::new(window, cx, actions, updates, None)
         });
         let (retry, mut requested) = oneshot::channel();
-        window
-            .update(cx, |shell, window, cx| {
-                let reason = "Another Clast Browser window is using this workspace.";
+        let reason = "Another Clast Browser window is using this workspace.";
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
                 shell.update(Update::WorkspaceRejected(reason, Some(retry)), window, cx);
                 assert_eq!(shell.error.as_deref(), Some(reason));
-                shell.open_fresh_workspace(cx);
-                assert!(shell.error.is_none());
-                assert_eq!(requested.try_recv(), Ok(()));
-            })
-            .unwrap();
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("open-fresh-workspace").is_some());
+        // As after a message about a server's tab that is over.
+        shell.update(cx, |shell, cx| {
+            shell.error = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("open-fresh-workspace").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::none());
+        assert!(cx.read(|cx| shell.read(cx).error.is_none()));
+        assert_eq!(requested.try_recv(), Ok(()));
+        assert!(cx.debug_bounds("open-fresh-workspace").is_none());
     }
 
     #[test]

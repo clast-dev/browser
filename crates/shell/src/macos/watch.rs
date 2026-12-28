@@ -938,7 +938,11 @@ impl Shell {
         };
         let tasks = servers.view.read(cx).tasks(cx);
         tasks.spawn(start.run(on.endpoint.clone(), self.server_updates.clone()));
-        self.error = None;
+        // What went wrong with the tab before is over. What the window says
+        // about this computer's service is not.
+        if let Some((before, _)) = self.watch_error {
+            self.forget_watch_error(before);
+        }
         cx.notify();
         true
     }

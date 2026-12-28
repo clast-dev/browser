@@ -57,6 +57,7 @@ impl ServersUi {
                 }
             }
             ServersEvent::Failed(why) => {
+                shell.watch_error = Some((None, why.clone()));
                 shell.error = Some(why.clone());
                 cx.notify();
             }
@@ -493,6 +494,8 @@ mod tests {
             .unwrap();
         cx.update_entity(&view, |view, cx| view.watch(1, cx));
         cx.run_until_parked();
+        let error = window.update(cx, |shell, _, _| shell.error.clone());
+        assert_eq!(error.unwrap().as_deref(), Some("stopped"), "it still is");
         let click = DriveInput::Click {
             x: 10.,
             y: 10.,
