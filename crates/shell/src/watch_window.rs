@@ -14,15 +14,15 @@ use std::{
 
 use clast_browser_sdk::{
     AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode,
-    FrameFormat, RemoteEndpoint, Tab,
+    FrameFormat, Press, RemoteEndpoint, Tab,
 };
 use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Img,
-    Keystroke, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
-    RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, Subscription, SvgRenderer, Task,
-    UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, img,
-    point, prelude::*, px, relative, rgb, size,
+    Keystroke, Modifiers, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Pixels, Point, RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, Subscription,
+    SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions,
+    canvas, div, img, point, prelude::*, px, relative, rgb, size,
 };
 use gpui_component::{
     Disableable as _, Icon, Root, Sizable as _,
@@ -36,6 +36,7 @@ use tokio::time::timeout;
 
 mod address;
 mod background;
+mod files;
 mod history;
 mod home;
 mod notes;
@@ -63,7 +64,7 @@ use crate::instance::{Claim, Request, claim};
 use crate::recording::{self, Source};
 use crate::sessions::{SessionKey, canonical};
 use crate::ui::recording::{RecordingFailed, RecordingView};
-use crate::ui::servers::{Chosen, ServerId, ServerTab, Servers};
+use crate::ui::servers::{Chosen, ServerId, ServerTab, Servers, app_servers};
 use crate::ui::settings::agents::agent_apps;
 use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar, theme};
 use crate::watched_input::dialogs::{
@@ -195,12 +196,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     }
                     if let Some(launches) = launches {
+                        let servers = app_servers(endpoint.state_dir.clone(), tasks.clone(), cx);
                         let background = Background {
                             endpoint,
                             tasks,
                             svg,
                             window: window.into(),
                             requests: Vec::new(),
+                            servers,
+                            waiting: None,
                         };
                         background.start(launches, cx);
                     }
@@ -319,6 +323,14 @@ struct Link {
     svg: SvgRenderer,
 }
 
+/// What an alert opens.
+enum Target {
+    Tab(Box<Link>, Tab),
+    /// The list of sessions with this marked, for a request whose tab cannot
+    /// be watched from here.
+    Server(Chosen),
+}
+
 /// The server of a watched session.
 struct OnServer {
     id: ServerId,
@@ -338,6 +350,7 @@ enum Notice {
     Recording,
     Notes,
     RightClick,
+    MiddleClick,
     Ended,
     /// It goes by itself once the person has control.
     Waiting,
@@ -376,6 +389,15 @@ impl Link {
             tasks,
             svg,
         }
+    }
+
+    fn same_session(&self, other: &Self) -> bool {
+        let server = |link: &Self| link.server.as_ref().map(|on| on.id);
+        // On this computer the time may not be known yet.
+        let known = self.created_ms.zip(other.created_ms);
+        server(self) == server(other)
+            && self.session == other.session
+            && known.is_none_or(|(one, other)| one == other)
     }
 
     /// The service that has the session.
@@ -701,6 +723,8 @@ struct WatchWindow {
     control: Control,
     pending: Option<Pending>,
     press: Option<LeftPress>,
+    /// The middle button went down on the page and is not up yet.
+    middle_down: bool,
     composer: Composer,
     composing_in: Composition,
     prompt: Option<Prompt>,
@@ -727,6 +751,8 @@ struct WatchWindow {
     error_closed: bool,
     /// The person closed the notice that there is no right-click.
     right_click_closed: bool,
+    /// The person clicked the middle button in a tab that takes none.
+    middle_click_notice: bool,
     /// The person closed the notice of `ended`.
     ended_closed: bool,
     /// The tab to watch once the hand back on its way succeeded.
@@ -809,6 +835,7 @@ impl WatchWindow {
             control: Control::default(),
             pending: None,
             press: None,
+            middle_down: false,
             composer: Composer::default(),
             composing_in: Composition::default(),
             prompt: None,
@@ -824,6 +851,7 @@ impl WatchWindow {
             strip_notice: None,
             error_closed: false,
             right_click_closed: false,
+            middle_click_notice: false,
             ended_closed: false,
             hand_back_offer: None,
             after_hand_back: None,
@@ -1206,6 +1234,11 @@ impl WatchWindow {
                 Notice::RightClick,
                 right_click.then_some("Update the browser service to enable right-click."),
             ),
+            (
+                Notice::MiddleClick,
+                self.middle_click_notice
+                    .then_some("The middle button does not work in this tab."),
+            ),
         ]
         .into_iter()
         .find_map(|(notice, text)| Some((notice, text?)))
@@ -1219,6 +1252,7 @@ impl WatchWindow {
             Notice::Recording => self.recording_error = None,
             Notice::Notes => self.notes.error = None,
             Notice::RightClick => self.right_click_closed = true,
+            Notice::MiddleClick => self.middle_click_notice = false,
             Notice::Ended => self.ended_closed = true,
             Notice::Waiting => {}
         }
@@ -1278,23 +1312,16 @@ impl WatchWindow {
         }
     }
 
-    /// Watches `target`, a tab of a session on this computer, or goes back to
-    /// the list of sessions. Like a switch to another tab, it never hands
-    /// control back by itself. Nor does it drop a clip the person has yet to
-    /// save, or what they write in a note.
-    fn leave_for(
-        &mut self,
-        target: Option<(String, Tab)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let watched = target.as_ref().is_some_and(|(session, tab)| {
-            self.link.server.is_none()
-                && *session == self.link.session
-                && *tab == self.tab
-                && self.ended.is_none()
-        });
-        if watched {
+    /// Shows `target`, or goes back to the list of sessions where it was left.
+    /// Like a switch to another tab, it never hands control back by itself.
+    /// Nor does it drop a clip the person has yet to save, or what they write
+    /// in a note.
+    fn leave_for(&mut self, target: Option<Target>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Target::Tab(link, tab)) = &target
+            && self.link.same_session(link)
+            && *tab == self.tab
+            && self.ended.is_none()
+        {
             return;
         }
         self.hand_back_offer = None;
@@ -1308,27 +1335,21 @@ impl WatchWindow {
                 self.detach(window, cx);
                 self.recording
                     .update(cx, |recording, cx| recording.discard(window, cx));
+                let chosen = match target {
+                    Some(Target::Tab(link, tab)) => {
+                        replace_view(window, cx, |window, cx| {
+                            WatchWindow::new(*link, tab, window, cx)
+                        });
+                        return;
+                    }
+                    Some(Target::Server(chosen)) => Some(Selected::There(chosen)),
+                    None => self.link.left(),
+                };
                 let home = self.link.home.clone();
                 let (tasks, svg) = (self.link.tasks.clone(), self.link.svg.clone());
-                if let Some((session, tab)) = target {
-                    let link = Link {
-                        home,
-                        server: None,
-                        session,
-                        created_ms: None,
-                        own: None,
-                        tasks,
-                        svg,
-                    };
-                    replace_view(window, cx, |window, cx| {
-                        WatchWindow::new(link, tab, window, cx)
-                    });
-                } else {
-                    let left = self.link.left();
-                    replace_view(window, cx, |window, cx| {
-                        HomeWindow::new(home, tasks, svg, left, window, cx)
-                    });
-                }
+                replace_view(window, cx, |window, cx| {
+                    HomeWindow::new(home, tasks, svg, chosen, window, cx)
+                });
                 return;
             }
         };
@@ -1597,6 +1618,7 @@ impl WatchWindow {
         }
         if !control.driving || changed {
             self.press = None;
+            self.middle_down = false;
             self.composer.cancel();
         }
         self.prompt = prompt_for(
@@ -1619,6 +1641,10 @@ impl WatchWindow {
     }
 
     fn input(&self, input: DriveInput) {
+        self.input_with(input, Press::default());
+    }
+
+    fn input_with(&self, input: DriveInput, press: Press) {
         // A release ends a press from before the load; the loop holds it.
         let release = matches!(input, DriveInput::Up { .. }) && self.can_drive();
         if self.can_reach_page() || release {
@@ -1627,7 +1653,11 @@ impl WatchWindow {
             {
                 self.input_revision.set(frame.revision);
             }
-            self.send.send(Command::Input(input)).ok();
+            let command = match press.is_plain() {
+                true => Command::Input(input),
+                false => Command::Press(input, press),
+            };
+            self.send.send(command).ok();
         }
     }
 
@@ -1642,15 +1672,16 @@ impl WatchWindow {
         }
     }
 
-    fn release(&mut self, position: Point<Pixels>) {
+    fn release(&mut self, position: Point<Pixels>, held: Modifiers) {
         if let Some(press) = self.press.take()
             && let Some([x, y]) = self.at(position, true)
         {
-            self.input(DriveInput::Up {
+            let up = DriveInput::Up {
                 x,
                 y,
                 count: press.count,
-            });
+            };
+            self.input_with(up, held_keys(held));
             // Not on the press: the page moves when the notice goes, and the
             // release would land elsewhere.
             self.address_bar.clear_error();
@@ -1660,11 +1691,38 @@ impl WatchWindow {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent) {
+        let clicks = event.button == MouseButton::Middle && std::mem::take(&mut self.middle_down);
         if event.button == MouseButton::Left {
-            self.release(event.position);
+            self.release(event.position, event.modifiers);
         } else if let Some(press) = &mut self.press {
             // GPUI now reports no button, even if left is still held.
             press.other_button_released = true;
+        } else if clicks {
+            self.middle_click(event);
+        }
+    }
+
+    /// A click of the middle button, once it is up.
+    fn middle_click(&mut self, event: &MouseUpEvent) {
+        let Some([x, y]) = self.at(event.position, false) else {
+            return;
+        };
+        if !self.can_reach_page() {
+            return;
+        }
+        self.middle_click_notice = !self.control.middle_click;
+        if self.control.middle_click {
+            let click = DriveInput::Click {
+                x,
+                y,
+                count: 1,
+                extend: false,
+            };
+            let press = Press {
+                middle: true,
+                ..held_keys(event.modifiers)
+            };
+            self.input_with(click, press);
         }
     }
 
@@ -2118,7 +2176,8 @@ impl WatchWindow {
                             other_button_released: false,
                         });
                         view.focus.focus(window, cx);
-                        view.input(DriveInput::Down { x, y, count });
+                        let down = DriveInput::Down { x, y, count };
+                        view.input_with(down, held_keys(event.modifiers));
                     } else if view.link.own.is_some() {
                         view.focus.focus(window, cx);
                         view.take_own();
@@ -2136,6 +2195,18 @@ impl WatchWindow {
                         view.focus.focus(window, cx);
                         view.right_click_closed = false;
                         view.input(DriveInput::RightClick { x, y });
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                    view.middle_down = view.can_reach_page()
+                        && view.press.is_none()
+                        && view.at(event.position, false).is_some();
+                    if view.middle_down {
+                        view.stop_editing_address(cx);
+                        view.focus.focus(window, cx);
                     }
                 }),
             )
@@ -2203,9 +2274,14 @@ impl WatchWindow {
                         }
                         let mouse_up = view.clone();
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Capture && mouse_up.read(cx).press.is_some()
+                            let state = mouse_up.read(cx);
+                            if phase == DispatchPhase::Capture
+                                && (state.press.is_some() || state.middle_down)
                             {
-                                mouse_up.update(cx, |state, _| state.mouse_up(event));
+                                mouse_up.update(cx, |state, cx| {
+                                    state.mouse_up(event);
+                                    cx.notify();
+                                });
                             }
                         });
                         let exit = view.clone();
@@ -2228,7 +2304,8 @@ impl WatchWindow {
                                 return;
                             };
                             if press.lost(event.pressed_button) {
-                                view.update(cx, |state, _| state.release(event.position));
+                                let (at, held) = (event.position, event.modifiers);
+                                view.update(cx, |state, _| state.release(at, held));
                             } else if let Some([x, y]) = state.at(event.position, true) {
                                 state.input(DriveInput::Move {
                                     x,
@@ -2861,6 +2938,16 @@ fn wheel_delta(delta: ScrollDelta, css: [f64; 2]) -> [f64; 2] {
     }
 }
 
+/// The keys held with a press that its page hears of. AltGr counts as Ctrl
+/// and Alt on Windows, and is neither.
+fn held_keys(held: Modifiers) -> Press {
+    Press {
+        middle: false,
+        platform: held.control && !held.alt,
+        shift: held.shift,
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum KeyInput {
     Drive(DriveInput),
@@ -3285,6 +3372,117 @@ mod tests {
         assert!(cx.debug_bounds("close-notice").is_none());
         cx.simulate_mouse_down(page, MouseButton::Right, Modifiers::none());
         assert!(cx.debug_bounds("close-notice").is_some());
+    }
+
+    /// A driven tab over the whole window, and what the window sends it.
+    fn driven(
+        middle_click: bool,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<WatchWindow>,
+        mpsc::UnboundedReceiver<Command>,
+        &mut VisualTestContext,
+    ) {
+        let image = empty_page(cx);
+        let (view, cx) = watching(cx);
+        let (send, sent) = mpsc::unbounded_channel();
+        view.update_in(cx, |view, window, cx| {
+            view.send = send;
+            let mut control = Control::default();
+            control.driving = true;
+            control.middle_click = middle_click;
+            view.update_control(control, window);
+            view.frame = Some(Frame {
+                image,
+                css: [1280., 720.],
+                revision: 1,
+                url: String::new(),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (view, sent, cx)
+    }
+
+    #[gpui::test]
+    fn a_press_goes_to_the_page_with_its_keys_and_button(cx: &mut TestAppContext) {
+        let (_, mut sent, cx) = driven(true, cx);
+        let mut presses = || {
+            let commands = std::iter::from_fn(|| sent.try_recv().ok());
+            let presses = commands.filter_map(|command| match command {
+                Command::Input(DriveInput::Down { .. } | DriveInput::Up { .. }) => {
+                    Some(Press::default())
+                }
+                Command::Press(_, press) => Some(press),
+                _ => None,
+            });
+            presses.collect::<Vec<_>>()
+        };
+        let page = point(px(210.), px(230.));
+        let control = Modifiers::control();
+        let alt_gr = Modifiers {
+            alt: true,
+            ..control
+        };
+        let press = |middle, platform, shift| Press {
+            middle,
+            platform,
+            shift,
+        };
+        for (held, left) in [
+            (Modifiers::none(), press(false, false, false)),
+            (control, press(false, true, false)),
+            (Modifiers::shift(), press(false, false, true)),
+            (Modifiers::control_shift(), press(false, true, true)),
+            (alt_gr, press(false, false, false)),
+        ] {
+            cx.simulate_click(page, held);
+            assert_eq!(presses(), [left, left], "{held:?}");
+
+            let middle = Press {
+                middle: true,
+                ..left
+            };
+            cx.simulate_mouse_down(page, MouseButton::Middle, held);
+            assert_eq!(presses(), [], "not before it is up");
+            cx.simulate_mouse_up(page, MouseButton::Middle, held);
+            assert_eq!(presses(), [middle], "{held:?}");
+        }
+        // Up while the left button is still down: no click, and the drag goes on.
+        cx.simulate_mouse_down(page, MouseButton::Middle, Modifiers::none());
+        cx.simulate_mouse_down(page, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(page, MouseButton::Middle, Modifiers::none());
+        assert_eq!(presses(), [Press::default()]);
+        // As Wayland reports a move then.
+        cx.simulate_mouse_move(point(px(220.), px(230.)), None, Modifiers::none());
+        assert_eq!(presses(), [], "the left button is still down");
+        cx.simulate_mouse_up(page, MouseButton::Left, Modifiers::none());
+        assert_eq!(presses(), [Press::default()]);
+        // It goes up outside the page.
+        cx.simulate_mouse_down(page, MouseButton::Middle, Modifiers::none());
+        cx.simulate_mouse_up(
+            point(px(5.), px(5.)),
+            MouseButton::Middle,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(page, MouseButton::Middle, Modifiers::none());
+        assert_eq!(presses(), []);
+    }
+
+    #[gpui::test]
+    fn a_tab_without_the_middle_button_says_so(cx: &mut TestAppContext) {
+        let (_, mut sent, cx) = driven(false, cx);
+        let page = point(px(210.), px(230.));
+        for _ in 0..2 {
+            cx.simulate_mouse_down(page, MouseButton::Middle, Modifiers::none());
+            cx.simulate_mouse_up(page, MouseButton::Middle, Modifiers::none());
+            let close = cx.debug_bounds("close-notice").expect("a notice");
+            cx.simulate_click(close.center(), Modifiers::none());
+            assert!(cx.debug_bounds("close-notice").is_none());
+        }
+        let clicks = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter(|command| matches!(command, Command::Press(..)));
+        assert_eq!(clicks.count(), 0);
     }
 
     #[test]

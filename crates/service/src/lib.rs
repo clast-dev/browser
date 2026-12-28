@@ -46,7 +46,7 @@ use clast_browser_protocol::{
     Contributor, LoadTimings, LongTask, Recording, SecretValue, TraceSummary,
 };
 use clast_browser_protocol::{
-    DriveInput, ElementShot, FrameFormat, Gesture, InputPath, Origin, Unit,
+    DriveInput, ElementShot, FrameFormat, Gesture, InputPath, Origin, Press, Unit,
 };
 use clast_browser_protocol::{
     Event, EvidenceHandle, EvidenceKind, Extracted, FailedStep, Target, WorkflowReport,
@@ -5339,7 +5339,7 @@ impl Service {
                 let mut tabs: Vec<_> = entries
                     .map(|(tab, info)| self.tab_entry(entry, epoch, tab, info))
                     .collect();
-                mark_crashed(&**ws, &mut tabs).await;
+                mark_state(&**ws, &mut tabs).await;
                 Ok(Reply::Tabs { tabs })
             }
             Op::Usage => {
@@ -6333,11 +6333,17 @@ impl Service {
                 Ok(Reply::Done)
             }
             Op::Drive {
-                tab, input, popups, ..
+                tab,
+                input,
+                popups,
+                press,
+                ..
             } => {
                 let asked = dispatched.came.unwrap_or_else(Instant::now);
-                Box::pin(self.drive(entry, ws, epoch, conn, tab, &input, popups, access, asked))
-                    .await
+                Box::pin(self.drive(
+                    entry, ws, epoch, conn, tab, &input, press, popups, access, asked,
+                ))
+                .await
             }
             Op::WatchedDialog { tab, answer, .. } => {
                 let driven = Driven {
@@ -6685,6 +6691,7 @@ impl Service {
         conn: u64,
         tab: String,
         input: &DriveInput,
+        press: Press,
         popups: bool,
         access: &Access,
         asked: Instant,
@@ -6692,6 +6699,13 @@ impl Service {
         use clast_browser_engine::DriveInput as D;
 
         let input = drive_input(input)?;
+        if press.middle && !matches!(input, D::Click { .. }) {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "only a click takes the middle button",
+            )
+            .into());
+        }
         let client = client_tab(tab.clone(), epoch);
         let driven = Driven {
             session: entry.id.clone(),
@@ -6814,7 +6828,8 @@ impl Service {
             D::Text(_) => Some(false),
             _ => None,
         };
-        if matches!(input, D::RightClick { .. }) && lock(&state.open).pressed.is_some() {
+        let other_button = matches!(input, D::RightClick { .. }) || press.middle;
+        if other_button && lock(&state.open).pressed.is_some() {
             return Ok(Reply::Done);
         }
         // A pick reaches only the popup this drive's last press opened: not
@@ -6842,10 +6857,12 @@ impl Service {
             lock(&state.open).popup = None;
         }
         let hover = matches!(input, D::Move { pressed: false, .. });
-        let reply = match popups {
-            true => ws.drive_popups(&TabId(tab), &input).await,
-            false => ws.drive(&TabId(tab), &input).await,
+        let press = clast_browser_engine::Press {
+            middle: press.middle,
+            platform: press.platform,
+            shift: press.shift,
         };
+        let reply = ws.drive_press(&TabId(tab), &input, press, popups).await;
         if let Ok(clast_browser_engine::Driven::Popup(popup)) = &reply {
             lock(&state.open).popup = Some(popup.id());
         }
@@ -6916,6 +6933,7 @@ impl Service {
                 dialog: current().await?,
                 driving: false,
                 right_click: true,
+                middle_click: entry.hosted.is_none(),
                 opening: ws.opening(tab).await.map_err(fail)?,
                 loading: ws.loading(tab).await.map_err(fail)?,
             });
@@ -6965,6 +6983,7 @@ impl Service {
             dialog,
             driving,
             right_click: true,
+            middle_click: entry.hosted.is_none(),
             opening: ws.opening(tab).await.map_err(fail)?,
             loading: ws.loading(tab).await.map_err(fail)?,
         })
@@ -7536,6 +7555,7 @@ impl Service {
             shared_with: Vec::new(),
             opener: info.opener.map(|opener| opener.0),
             crashed: false,
+            opened_behind: false,
         }
     }
 
@@ -7569,9 +7589,9 @@ impl Service {
             .map(|(tab, info)| self.tab_entry(ws, epoch, tab, info))
             .collect();
         if let Some(h) = &ws.hosted {
-            mark_crashed(&**h, &mut tabs).await;
+            mark_state(&**h, &mut tabs).await;
         } else if let Some(context) = context {
-            mark_crashed(&*context, &mut tabs).await;
+            mark_state(&*context, &mut tabs).await;
         }
         Ok(client_tabs(Reply::Tabs { tabs }, epoch, &ws.id))
     }
@@ -9957,10 +9977,11 @@ fn agent_called<C>(grant: &Grant<C>) {
 
 /// Says of each listed tab whether its page crashed. One closed meanwhile
 /// has no page that could have.
-async fn mark_crashed(context: &impl Context, tabs: &mut [TabEntry]) {
+async fn mark_state(context: &impl Context, tabs: &mut [TabEntry]) {
     for entry in tabs {
         let tab = TabId(entry.tab.clone());
         entry.crashed = context.crashed(&tab).await.unwrap_or(false);
+        entry.opened_behind = context.opened_behind(&tab).await.unwrap_or(false);
     }
 }
 
