@@ -2947,9 +2947,9 @@ of it.
   (no click or key press allowed it, the input already opened one, or there
   was no room). Chromium and WebKit send it; Firefox does not yet. In WebKit it
   comes for `window.open` and for a second window of one input, but not for a
-  link or form that a script follows without a click. There, a page that tries
-  many times in a row gets fewer events than attempts, and the Mac app and the
-  service must both be new enough to know the event.
+  link or form that a script follows without a click. There, a tab sends at most
+  five a second, and the Mac app and the service must both be new enough to
+  know the event.
 - `file_activity`: a download or picker was refused or timed out, or an
   approved download finished or failed. See [Downloads and file pickers](#downloads-and-file-pickers).
 - `tab_closed`.

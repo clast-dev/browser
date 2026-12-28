@@ -14,10 +14,11 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use clast_browser_engine::{
-    Dialog, DialogKind, EVENT_BUFFER, EngineError, Result, TabEvent, TabEventKind, TabId,
+    Dialog, DialogKind, EngineError, Result, TabEvent, TabEventKind, TabId,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
@@ -82,7 +83,14 @@ pub(crate) struct DialogState {
     closed: Cell<bool>,
     /// WebKit asked about a window since the page last called `window.open`.
     asked: Cell<bool>,
+    /// When the second began in which so many refused windows were reported.
+    reported: Cell<Option<(Instant, u32)>>,
 }
+
+/// How many refused windows of a tab are reported in a second. A page can try
+/// without end, and each report takes a place of another event in the streams
+/// up to the agent.
+const REFUSED_PER_SECOND: u32 = 5;
 
 define_class!(
     // SAFETY: NSObject permits subclassing. WebKit calls its UI delegate on
@@ -260,6 +268,7 @@ impl DialogDelegate {
             pending: RefCell::default(),
             closed: Cell::new(false),
             asked: Cell::new(false),
+            reported: Cell::new(None),
         });
         // SAFETY: the allocated NSObject is initialized exactly once.
         unsafe { msg_send![super(this), init] }
@@ -373,14 +382,17 @@ impl DialogDelegate {
         }
     }
 
-    /// Nothing follows the end of a tab. A page can be refused any number of
-    /// windows in a row: they fill half the stream at most, so that no dialog
-    /// or pick is lost to them.
+    /// Up to [`REFUSED_PER_SECOND`], and nothing after the end of the tab.
     fn report_refused(&self) {
         let state = self.ivars();
-        let events = state.events.upgrade();
-        let room = events.is_some_and(|events| events.len() < EVENT_BUFFER / 2);
-        if room && !state.closed.get() {
+        let now = Instant::now();
+        let (since, count) = state
+            .reported
+            .get()
+            .filter(|(since, _)| now.duration_since(*since) < Duration::from_secs(1))
+            .unwrap_or((now, 0));
+        if count < REFUSED_PER_SECOND && !state.closed.get() {
+            state.reported.set(Some((since, count + 1)));
             self.emit(TabEventKind::PopupRefused);
         }
     }
