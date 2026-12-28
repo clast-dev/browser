@@ -2512,6 +2512,13 @@ impl Render for WatchWindow {
                 if event.prefer_character_input {
                     return;
                 }
+                // The input method's while it composes, and a focused
+                // button's of the window.
+                if event.keystroke.key == "space"
+                    && !(view.composer.marked().is_empty() && view.focus.is_focused(window))
+                {
+                    return;
+                }
                 match key_input(&event.keystroke) {
                     Some(KeyInput::Drive(input)) => view.input(input),
                     Some(KeyInput::Copy { cut }) => {
@@ -2664,6 +2671,12 @@ fn key_input(stroke: &Keystroke) -> Option<KeyInput> {
         };
         name.eq_ignore_ascii_case(&stroke.key)
     });
+    // With a dead key before it, Space types an accent.
+    let types_space = stroke.key_char.as_deref() == Some(" ")
+        && modifiers.is_subset_of(&gpui::Modifiers::shift());
+    if key == Some("Space") && !types_space {
+        return None;
+    }
     let letter = modifiers.control
         && stroke.key.len() == 1
         && stroke.key.as_bytes()[0].is_ascii_alphabetic();
@@ -3129,6 +3142,54 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[gpui::test]
+    fn space_is_a_key_of_the_page_unless_an_input_method_composes(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        let (send, mut sent) = mpsc::unbounded_channel();
+        view.update_in(cx, |view, window, cx| {
+            view.chromium = true;
+            view.send = send;
+            let mut control = Control::default();
+            control.driving = true;
+            view.update_control(control, window);
+            view.focus.focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let mut inputs = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let mut inputs = Vec::new();
+            while let Ok(command) = sent.try_recv() {
+                if let Command::Input(input) = command {
+                    inputs.push(input);
+                }
+            }
+            inputs
+        };
+        let key = |key: &str| DriveInput::Key { key: key.into() };
+        let text = |text: &str| DriveInput::Text { text: text.into() };
+        let stroke = |stroke: &'static str, types: &str| Keystroke {
+            key_char: Some(types.into()),
+            ..Keystroke::parse(stroke).unwrap()
+        };
+        inputs(cx);
+        for (pressed, input) in [
+            (stroke("space", " "), key("Space")),
+            (stroke("shift-space", " "), key("Shift+Space")),
+            // A dead key came before it.
+            (stroke("space", "´"), text("´")),
+        ] {
+            cx.update(|window, cx| window.dispatch_keystroke(pressed.clone(), cx));
+            assert_eq!(inputs(cx), [input], "{pressed:?}");
+        }
+        view.update_in(cx, |view, window, cx| {
+            view.replace_and_mark_text_in_range(None, "に", None, window, cx);
+        });
+        inputs(cx);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("space", " "), cx));
+        assert_eq!(inputs(cx), [text(" ")], "the input method's");
     }
 
     #[test]

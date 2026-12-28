@@ -419,6 +419,73 @@ async fn text_goes_in_whole_into_a_text_field() {
     assert!(!events.contains("t:keydown"), "{events}");
 }
 
+/// #1064: a person's Space acts on what has the focus, as in any browser.
+#[tokio::test]
+async fn space_presses_what_has_the_focus_and_types_in_a_text_field() {
+    let (_chromium, context, tab) = open().await;
+    let page = "data:text/html,<body style='margin:0;height:9000px'>\
+        <input id='text' value='a' aria-label='Text'><button id='button'>Go</button>\
+        <input id='check' type='checkbox'><input id='file' type='file'>\
+        <p id='log' style='position:fixed;top:60px'>log:</p>\
+        <p id='scroll' style='position:fixed;top:200px'>scroll:0</p><script>\
+        addEventListener('scroll', () => document.getElementById('scroll').textContent =\
+        'scroll:' %2B Math.round(scrollY));\
+        for (const type of ['click', 'keydown', 'keyup', 'input'])\
+        document.addEventListener(type, e => document.getElementById('log').textContent %2B=\
+        ' ' %2B (e.target.id || 'page') %2B ':' %2B type);\
+        document.getElementById('text').focus();\
+        </script>";
+    context.navigate(&tab, page).await.unwrap();
+    let press = async |key: &str| {
+        let pressed = DriveInput::Key(key.parse().unwrap());
+        let driven = context.drive_popups(&tab, &pressed).await.unwrap();
+        assert_eq!(driven, Driven::Done, "{key}");
+    };
+    press("End").await;
+    press("Space").await;
+    let events = log(&context, &tab).await;
+    assert!(
+        events.ends_with("text:keydown text:input text:keyup"),
+        "{events}"
+    );
+    let snapshot = context.snapshot(&tab).await.unwrap().text;
+    assert!(snapshot.contains("\"a \""), "{snapshot}");
+    for control in ["button", "check", "file"] {
+        press("Tab").await;
+        press("Space").await;
+        let events = log(&context, &tab).await;
+        let clicks = events.matches(&format!("{control}:click")).count();
+        assert_eq!(clicks, 1, "{control}: {events}");
+    }
+    let events = log(&context, &tab).await;
+    assert_eq!(events.matches("text:input").count(), 1, "{events}");
+
+    let scrolled = async || line(&context, &tab, "scroll").await.parse::<i64>().unwrap();
+    // Nothing there takes the focus.
+    click(&context, &tab, [600.0, 500.0]).await;
+    press("Space").await;
+    let mut down = 0;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = scrolled().await;
+        if now > 0 && now == down {
+            break;
+        }
+        down = now;
+    }
+    assert!(down > 100, "Space scrolls down: {down}");
+    press("Shift+Space").await;
+    let mut up = down;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        up = scrolled().await;
+        if up == 0 {
+            break;
+        }
+    }
+    assert_eq!(up, 0, "Shift+Space scrolls back");
+}
+
 #[tokio::test]
 async fn a_click_on_a_color_input_answers_its_picker_and_colors_set_it() {
     let (_chromium, context, tab) = open().await;
@@ -492,16 +559,19 @@ async fn return_or_space_on_a_focused_color_input_answers_its_picker() {
 }
 
 /// The keys that open a focused select's menu, out of sight like a press's
-/// (the arrows on a Mac, Return elsewhere), answer it too; on every
-/// platform the arrows do, and other keys open nothing.
+/// (Space, and the arrows on a Mac, Return elsewhere), answer it too; on
+/// every platform the arrows do, and other keys open nothing.
 #[tokio::test]
 async fn an_arrow_on_a_focused_select_answers_its_menu() {
     let (_chromium, context, tab) = open().await;
     click(&context, &tab, [100.0, 35.0]).await;
     let (opening, other): (&[&str], &str) = if cfg!(target_os = "macos") {
-        (&["ArrowDown", "ArrowUp", "Alt+ArrowDown"], "Enter")
+        (&["ArrowDown", "ArrowUp", "Alt+ArrowDown", "Space"], "Enter")
     } else {
-        (&["ArrowDown", "ArrowUp", "Alt+ArrowDown", "Enter"], "Tab")
+        (
+            &["ArrowDown", "ArrowUp", "Alt+ArrowDown", "Enter", "Space"],
+            "Tab",
+        )
     };
     for &key in opening {
         let pressed = DriveInput::Key(key.parse().unwrap());
