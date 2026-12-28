@@ -10982,8 +10982,8 @@ async fn set_note_markers<C: Context>(
         _ => None,
     };
     let replace = || async {
-        let (revision, mut markers, elsewhere) = if kept.is_empty() && picked.is_none() {
-            (None, Vec::new(), Vec::new())
+        let (revision, markers, elsewhere, groups) = if kept.is_empty() && picked.is_none() {
+            (None, Vec::new(), Vec::new(), Vec::new())
         } else {
             let snapshot = ws.snapshot(&tab).await?;
             let mut targets = kept.clone();
@@ -11005,6 +11005,8 @@ async fn set_note_markers<C: Context>(
                     });
                 }
             }
+            markers.sort_by_key(|marker| ids.iter().position(|id| id == &marker.note));
+            let (mut markers, groups) = merge_note_markers(markers, outline.as_ref());
             // A pick from an earlier page outlines nothing.
             if let Some((r#ref, revision, others)) = picked
                 && revision == snapshot.revision
@@ -11029,17 +11031,12 @@ async fn set_note_markers<C: Context>(
                 }
                 markers.extend(selection);
             }
-            (Some(snapshot.revision), markers, elsewhere)
+            (Some(snapshot.revision), markers, elsewhere, groups)
         };
-        if let Some(MarkerOutline::Note { note, reveal }) = &outline
-            && let Some(marker) = markers.iter_mut().find(|marker| &marker.note == note)
-        {
-            marker.outline = true;
-            marker.reveal = *reveal;
-        }
-        Ok((ws.set_markers(&tab, revision, &markers).await?, elsewhere))
+        let placement = ws.set_markers(&tab, revision, &markers).await?;
+        Ok((placement, elsewhere, groups))
     };
-    let (placement, elsewhere) = match replace().await {
+    let (mut placement, elsewhere, groups) = match replace().await {
         Err(EngineError::StaleRevision(_)) => replace().await,
         result => result,
     }
@@ -11049,7 +11046,18 @@ async fn set_note_markers<C: Context>(
         hidden: Vec::new(),
         missing: Vec::new(),
         elsewhere: Vec::new(),
+        together: Vec::new(),
     };
+    for (badge, members) in groups {
+        if placement.drawn.contains(&badge) {
+            placement.drawn.extend(members.iter().cloned());
+        } else if placement.hidden.contains(&badge) {
+            placement.hidden.extend(members.iter().cloned());
+        } else {
+            continue;
+        }
+        markers.together.push(members);
+    }
     for id in ids {
         if elsewhere.contains(&id) {
             markers.elsewhere.push(id);
@@ -11062,6 +11070,50 @@ async fn set_note_markers<C: Context>(
         }
     }
     Ok(Reply::NoteMarkers(markers))
+}
+
+/// Refs name live elements. Both marker engines report placement by badge text.
+fn merge_note_markers(
+    markers: Vec<clast_browser_engine::MarkerTarget>,
+    outline: Option<&MarkerOutline>,
+) -> (
+    Vec<clast_browser_engine::MarkerTarget>,
+    Vec<(String, Vec<String>)>,
+) {
+    let mut refs = HashMap::new();
+    let mut by_element: Vec<(clast_browser_engine::MarkerTarget, Vec<String>)> = Vec::new();
+    for mut marker in markers {
+        let opened =
+            matches!(outline, Some(MarkerOutline::Note { note, .. }) if note == &marker.note);
+        if let Some(MarkerOutline::Note { reveal, .. }) = outline.filter(|_| opened) {
+            marker.outline = true;
+            marker.reveal = *reveal;
+        }
+        let index = *refs.entry(marker.r#ref.clone()).or_insert(by_element.len());
+        if let Some((target, members)) = by_element.get_mut(index) {
+            if opened {
+                members.insert(0, marker.note.clone());
+                *target = marker;
+            } else {
+                members.push(marker.note);
+            }
+        } else {
+            let id = marker.note.clone();
+            by_element.push((marker, vec![id]));
+        }
+    }
+    let mut groups = Vec::new();
+    let markers = by_element
+        .into_iter()
+        .map(|(mut marker, members)| {
+            if members.len() > 1 {
+                marker.note = format!("{} +{}", marker.note, members.len() - 1);
+                groups.push((marker.note.clone(), members));
+            }
+            marker
+        })
+        .collect();
+    (markers, groups)
 }
 
 /// The element a picked note's DOM anchor names in the tab's current
