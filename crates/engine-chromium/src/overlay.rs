@@ -2,14 +2,16 @@
 //! feature grant, and one for the person's note markers.
 
 use clast_browser_engine::{
-    EngineError, MarkerPlacement, MarkerTarget, OverlayItem, OverlayPlacement, Result,
+    EngineError, MarkerPlacement, MarkerTarget, OverlayItem, OverlayPlacement, Result, TabId,
     overlay_expression,
 };
 use serde_json::json;
+use std::sync::Arc;
 use tokio::sync::MutexGuard;
 
 use crate::frames::Element;
-use crate::{CONNECTED_CHECK, Deferred, Shared, Tab, Undo};
+use crate::note_watch::Round;
+use crate::{Deferred, Shared, Tab, Undo};
 
 /// The note markers' layer. The service names the others by number.
 const NOTES: &str = "notes";
@@ -153,12 +155,15 @@ impl Shared {
         }
     }
 
-    /// Replaces the note markers. The caller holds the tab's busy lock.
+    /// Replaces the note markers. With `unresolved`, a note has no marker as
+    /// its element is not in the page. The caller holds the tab's busy lock.
     pub(crate) async fn place_notes(
         &self,
-        tab: &Tab,
+        id: &TabId,
+        tab: &Arc<Tab>,
         revision: Option<u64>,
         markers: &[MarkerTarget],
+        unresolved: bool,
     ) -> Result<MarkerPlacement> {
         let mut drawn = tab.notes_drawn.lock().await;
         // Also for an empty set: it may answer for a page that is gone.
@@ -170,9 +175,13 @@ impl Shared {
                 self.remove_overlay(tab, NOTES, world).await?;
             }
             *drawn = None;
-            return Ok(MarkerPlacement::default());
+            if !unresolved {
+                self.forget_notes(tab);
+                return Ok(MarkerPlacement::default());
+            }
         }
         let revision = revision.ok_or_else(stale)?;
+        let world = self.isolated_world(tab).await?;
         for marker in markers.iter().filter(|marker| marker.reveal) {
             if let Ok(element) = self.page_element(tab, &marker.r#ref).await {
                 // An element without a box cannot scroll. It counts as hidden.
@@ -189,11 +198,14 @@ impl Shared {
             })
             .collect();
         // Set first: the page may draw them even if its answer is lost.
-        *drawn = Some(Drawn {
-            revision,
-            world: self.isolated_world(tab).await?,
-        });
-        let placed = self.place_overlay(tab, NOTES, revision, &items).await?;
+        let placed = if items.is_empty() {
+            OverlayPlacement::default()
+        } else {
+            *drawn = Some(Drawn { revision, world });
+            self.place_overlay(tab, NOTES, revision, &items).await?
+        };
+        let mut awaited = unresolved;
+        let mut round = Round::new();
         let mut placement = MarkerPlacement::default();
         for marker in markers.iter().filter(|marker| !marker.note.is_empty()) {
             if placed.drawn.contains(&marker.r#ref) {
@@ -201,7 +213,8 @@ impl Shared {
                 continue;
             }
             let hidden = placed.hidden.contains(&marker.r#ref) || {
-                let framed = self.connected_in_frame(tab, &marker.r#ref).await;
+                let framed = self.connected_in_frame(tab, &marker.r#ref, &mut round);
+                let framed = framed.await;
                 // The page can go meanwhile, which also fails the check.
                 if tab.revision.get() != revision {
                     return Err(stale());
@@ -211,30 +224,21 @@ impl Shared {
             if hidden {
                 placement.hidden.push(marker.note.clone());
             }
+            awaited |= !hidden;
         }
+        self.watch_notes(id, tab, world, round, awaited).await?;
         Ok(placement)
     }
 
     /// Whether `r` is still in a frame's document, where no overlay draws.
-    async fn connected_in_frame(&self, tab: &Tab, r: &str) -> Result<bool> {
+    /// Then `round` follows it there.
+    async fn connected_in_frame(&self, tab: &Tab, r: &str, round: &mut Round) -> Result<bool> {
         let element = match self.element(tab, r).await {
             Ok(element) if element.frame.is_some() => element,
             Ok(_) | Err(EngineError::UnknownRef(_) | EngineError::StaleRef(_)) => return Ok(false),
             Err(error) => return Err(error),
         };
-        let group = "clast-overlay-frame";
-        let connected = async {
-            let object = self.isolated_element(tab, r, &element, group).await?;
-            self.on_isolated(tab, &object, CONNECTED_CHECK, json!([]))
-                .await
-        }
-        .await;
-        self.release(tab, &element, group).await;
-        match connected {
-            Ok(connected) => Ok(connected == "connected"),
-            Err(EngineError::StaleRef(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        self.watch_framed_note(tab, r, &element, round).await
     }
 
     /// Settles the note markers for a capture: hidden unless it is for the

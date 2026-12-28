@@ -2960,8 +2960,10 @@ requests. Events come in order, from the subscribe on:
   caused it.
 - `picked` and `pick_cancelled`: the result of a pick, see below.
 - `note_anchor_lost`: an element the tab's note markers point at left the
-  document without a navigation (macOS WebKit only). Call `set_note_markers`
-  again to learn whether its note is now missing.
+  document without a navigation. In Chromium it also comes, at most once a
+  second, when the page changed while a note was `missing`, as its element may
+  be back. Call `set_note_markers` again to learn which notes are missing now.
+  Firefox has no markers and sends none.
 - `browser_exited`: the browser exited while idle, or crashed (`crashed`).
   Every tab is gone, and no tab event of that browser follows; a notice of
   a call that was already running may still come. An idle exit is
@@ -3476,8 +3478,7 @@ layer of their own. A watch and Chromium recordings show them. Screenshots,
 note captures included, leave them out: while one is taken, the badges can
 blink in a recording or in the watch of a tab you control. A page script can see
 that an overlay exists but not read it. A note inside a frame counts as
-`hidden`. Chromium sends no `note_anchor_lost`, so set the markers again
-after the page changed. Firefox answers `unsupported`.
+`hidden`. Firefox answers `unsupported`.
 
 An agent can claim a tab's notes. `NoteClaims::open(client, holder)` turns a
 connection into that agent's claims (`holder` names it to the person) and

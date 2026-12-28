@@ -76,6 +76,14 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                            document.querySelector('output').textContent = `Clicks: ${++clicks}`;
                          });
                      </script>"
+                } else if request.starts_with("GET /comes-late ") {
+                    "<main></main>
+                     <button onclick=\"document.querySelector('main').textContent = ''\">Remove target</button>
+                     <script>
+                       setTimeout(() => {
+                         document.querySelector('main').innerHTML = '<button>Confirm purchase</button>';
+                       }, 1500);
+                     </script>"
                 } else if request.starts_with("GET /disabled ") {
                     "<style>button { position: absolute; top: 0; width: 100px; height: 36px }</style>
                      <button>First</button><button disabled style='left: 100px'>Disabled</button>
@@ -1211,6 +1219,90 @@ async fn a_watched_tabs_note_is_sent_read_and_resolved() {
     see(&|frame| status(frame, NoteStatus::Resolved)).await;
     let listed = agent.notes().list_notes(true).await.unwrap();
     assert_eq!(listed[0].status, NoteStatus::Resolved);
+}
+
+async fn page_text(agent: &mut Client, tab: &Tab) -> String {
+    agent.snapshot(tab).await.unwrap().content.text
+}
+
+/// #1058: a note says that its element is missing as soon as the page removes
+/// it, and stops once the page has it again. Nobody clicks for either.
+#[tokio::test]
+async fn a_watched_tabs_note_follows_its_element_out_of_the_page_and_back() {
+    let base = fixtures(Arc::new(SlowPage::default())).await;
+    let (_daemon, endpoint) = daemon::start().await;
+    let mut owner = endpoint.driver().await.unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&endpoint.socket, &grant.token)
+        .await
+        .unwrap();
+    let url = format!("{base}/comes-late");
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let there = timeout(Duration::from_secs(10), async {
+        while !page_text(&mut agent, &tab).await.contains("Confirm") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    there.await.unwrap();
+    let (commands, received) = mpsc::unbounded_channel();
+    let (updates, mut shown) = mpsc::channel(64);
+    tokio::spawn(watched_notes::run(
+        endpoint.clone(),
+        grant.workspace.clone(),
+        tab.clone(),
+        received,
+        updates,
+        |update| update,
+    ));
+    let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
+    let mut see = async |ready: &dyn Fn(&Frame) -> bool| {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = shown.recv().await.expect("the notes still run");
+                if ready(&update.frame) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the notes changed in time")
+    };
+    let missing = |frame: &Frame, is| {
+        let note = frame.notes().items().first();
+        note.is_some_and(|note| frame.notes().missing(note) == is)
+    };
+
+    act(NotesAction::Annotate(tab.clone()));
+    let click = DriveInput::Click {
+        x: 40.0,
+        y: 18.0,
+        count: 1,
+        extend: false,
+    };
+    commands.send(NotesCommand::Input(click)).ok().unwrap();
+    see(&|frame| matches!(frame.notes().picker(&tab), Some(PickerState::Picked { .. }))).await;
+    act(NotesAction::Queue {
+        tab: tab.clone(),
+        text: "Make it green".into(),
+    });
+    act(NotesAction::Send(tab.clone()));
+    let open = |frame: &Frame| {
+        let note = frame.notes().items().first();
+        note.is_some_and(|note| note.status == NoteStatus::Open)
+    };
+    see(&|frame| open(frame) && missing(frame, false)).await;
+
+    let page = page_text(&mut agent, &tab).await;
+    let remove = page.split("\"Remove target\" [ref=").nth(1).unwrap();
+    let remove = remove.split(']').next().unwrap();
+    agent.click(&tab, remove).await.unwrap();
+    see(&|frame| missing(frame, true)).await;
+    // The page has loaded long before it has the element.
+    agent.reload(&tab).await.unwrap();
+    see(&|frame| missing(frame, false)).await;
 }
 
 /// #541: Add right after a click pins the note where the person clicked, and
