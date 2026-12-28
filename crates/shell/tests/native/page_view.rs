@@ -4805,18 +4805,24 @@ async fn stop_sharing_takes_only_that_agents_pointer(
                 .await
                 .unwrap();
         }
+        let has_agent = |cx: &mut AsyncApp| {
+            cx.read_entity(shell, |shell, _| {
+                let mut rows = shell.frame().tabs().iter();
+                rows.any(|row| row.tab == root && row.agent.is_some())
+            })
+        };
+        wait_for(cx, "the shared tab's agent", |cx| {
+            has_agent(cx).then_some(())
+        })
+        .await;
         type_into_next_menu(&native, &[("s", 1)], "Stop Sharing");
         right_click_row(cx, window, row);
         wait_for(cx, "the shared tab to lose its agent", |cx| {
-            cx.read_entity(shell, |shell, _| {
-                let mut rows = shell.frame().tabs().iter();
-                let row = rows.find(|row| row.tab == root)?;
-                row.agent.is_none().then_some(())
-            })
+            (!has_agent(cx)).then_some(())
         })
         .await;
-        // The app takes the service's calls in order: this one came after
-        // the end of the grant.
+        // The service tells the app of the grant's end before the row's
+        // change, and the app takes its calls in order: this one came later.
         let tab = root.clone();
         other = runtime
             .spawn(async move {

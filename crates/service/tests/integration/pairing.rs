@@ -2272,8 +2272,15 @@ async fn a_host_call_names_its_grant_until_the_host_hears_that_it_ended() {
     assert_eq!(listed.agent, None);
     host.browser().stop_sharing(&tab).await.unwrap();
     assert!(running.await.unwrap().is_err());
-    let ended = HostOp::GrantEnded { grant: id };
-    while calls.next_call().await.unwrap().unwrap().call != ended {}
+    let ended = async |calls: &mut HostCalls, grant: String| {
+        let ended = HostOp::GrantEnded { grant };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while calls.next_call().await.unwrap().unwrap().call != ended {}
+        })
+        .await
+        .expect("the host hears that the grant ended");
+    };
+    ended(&mut calls, id).await;
 
     let going = tab.clone();
     let running = tokio::spawn(async move { other.navigate(&going, "http://b.test/").await });
@@ -2282,6 +2289,23 @@ async fn a_host_call_names_its_grant_until_the_host_hears_that_it_ended() {
     assert_eq!(call.grant, None, "a workspace token is no grant");
     send.reply(call.id, 1, Ok(HostResult::Done)).await.unwrap();
     running.await.unwrap().unwrap();
+
+    // A feature marks no tab, but the host draws its pointer all the same.
+    let mut owner = env.client(&env.owner).await;
+    let issued = owner
+        .browser()
+        .issue_grant(&grant.workspace, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let mut feature = env.client(&issued.token).await;
+    let running = tokio::spawn(async move { feature.navigate(&tab, "http://c.test/").await });
+    let call = calls.next_call().await.unwrap().unwrap();
+    assert_eq!(call.grant.as_ref(), Some(&issued.grant));
+    send.reply(call.id, 1, Ok(HostResult::Done)).await.unwrap();
+    running.await.unwrap().unwrap();
+    let revoked = host.browser().revoke_grant(None, &issued.grant).await;
+    revoked.unwrap();
+    ended(&mut calls, issued.grant).await;
 }
 
 /// #782: a tab lists every agent that has it from a code, whoever acted last,

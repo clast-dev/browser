@@ -74,8 +74,8 @@ impl Marks {
     }
 
     /// `grant` is about to make a call. False when it ended since the call
-    /// was let in: [`Marks::drop_ended`] may have run by now, and does not
-    /// name it.
+    /// was let in: [`Marks::ended_callers`] may have run by now, and does
+    /// not name it.
     pub(crate) fn calls(&self, grant: &str, pairing: &Pairing) -> bool {
         let mut callers = lock(&self.callers);
         if callers.contains(grant) {
@@ -88,9 +88,15 @@ impl Marks {
         live
     }
 
-    /// Takes the marks of grants that ended off their tabs. Names each ended
-    /// grant that made a call, once.
-    pub(crate) fn drop_ended(&self, pairing: &Pairing, publish: impl Fn(Event)) -> Vec<String> {
+    /// The grants that made a call and have ended, each once.
+    pub(crate) fn ended_callers(&self, pairing: &Pairing) -> Vec<String> {
+        lock(&self.callers)
+            .extract_if(|grant| pairing.tab_agent(grant).is_none())
+            .collect()
+    }
+
+    /// Takes the marks of grants that ended off their tabs.
+    pub(crate) fn drop_ended(&self, pairing: &Pairing, publish: impl Fn(Event)) {
         lock(&self.tabs).retain(|tab, grant| {
             let live = pairing.tab_agent(grant).is_some();
             if !live {
@@ -98,9 +104,6 @@ impl Marks {
             }
             live
         });
-        lock(&self.callers)
-            .extract_if(|grant| pairing.tab_agent(grant).is_none())
-            .collect()
     }
 }
 
@@ -171,8 +174,8 @@ mod tests {
         }
         pairing.revoke("b").unwrap();
         pairing.revoke("c").unwrap();
-        assert_eq!(marks.drop_ended(&pairing, |_| ()), ["b"]);
-        assert_eq!(marks.drop_ended(&pairing, |_| ()), [""; 0]);
+        assert_eq!(marks.ended_callers(&pairing), ["b"]);
+        assert_eq!(marks.ended_callers(&pairing), [""; 0]);
         // A call let in just before its grant ended starts after the cleanup.
         assert!(!marks.calls("c", &pairing));
     }

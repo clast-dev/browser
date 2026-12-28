@@ -552,7 +552,8 @@ pub enum ServerMessage {
     /// clock, which no clock step moves, so time in the socket counts even
     /// when the wall clock steps back; absent when the service has no such
     /// clock. A host skips a call once any of the three bounds passes, except
-    /// queued [overlay cleanup](HostOp::ClearOverlay).
+    /// queued [overlay cleanup](HostOp::ClearOverlay) and
+    /// [the end of a grant](HostOp::GrantEnded).
     /// `revision` is the page revision
     /// the caller expects, in the host's own numbering: the host answers
     /// [`ErrorCode::StaleRevision`] instead of acting on a newer page.

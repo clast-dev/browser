@@ -481,12 +481,19 @@ impl Access {
     /// none for the workspace's own token.
     fn client(&self) -> Option<&str> {
         match self {
+            Self::Host => Some("host"),
+            _ => self.grant(),
+        }
+    }
+
+    /// The pairing grant it was given.
+    fn grant(&self) -> Option<&str> {
+        match self {
             Self::Paired(grant)
             | Self::Feature(grant)
             | Self::App(grant)
             | Self::Tab { grant, .. } => Some(grant),
-            Self::Host => Some("host"),
-            Self::Agent | Self::Resumed | Self::Owner => None,
+            Self::Agent | Self::Resumed | Self::Host | Self::Owner => None,
         }
     }
 
@@ -1003,9 +1010,11 @@ impl Stream {
 
     /// Takes the marks of `pairing`'s ended grants off the tabs.
     fn drop_ended_marks(&self, pairing: &pairing::Pairing) {
-        for grant in self.marks.drop_ended(pairing, |e| self.send(e)) {
+        // First, so that whoever sees a mark go finds the pointer gone too.
+        for grant in self.marks.ended_callers(pairing) {
             self.grant_ended(grant);
         }
+        self.marks.drop_ended(pairing, |e| self.send(e));
     }
 
     /// Tells the app that hosts the tabs, if one does.
@@ -4703,11 +4712,8 @@ impl Service {
             };
             return (restored, restarted);
         }
-        let agent = match access {
-            Access::Paired(grant) | Access::Tab { grant, .. } => Some(grant.clone()),
-            _ => None,
-        };
-        if let Some(grant) = &agent
+        let grant = access.grant().map(str::to_owned);
+        if let Some(grant) = &grant
             && !ws.events.marks.calls(grant, &ws.pairing)
         {
             ws.events.grant_ended(grant.clone());
@@ -4823,7 +4829,7 @@ impl Service {
             }
             result
         });
-        let (result, mut reload) = clast_browser_engine::acting_for(agent, running).await;
+        let (result, mut reload) = clast_browser_engine::acting_for(grant, running).await;
         if let Some((tab, grant)) = acts
             && receipts::acted(&result, steps.as_deref())
         {
