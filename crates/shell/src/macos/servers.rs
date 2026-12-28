@@ -1,0 +1,559 @@
+//! The servers under the sidebar's Browser sessions (#893): the shared view,
+//! and what it needs from the window.
+//!
+//! For a server the app only looks and helps. It hosts no workspace and no
+//! profile there, and offers it no login, note, file or recording.
+
+use std::rc::Rc;
+
+use gpui::{Context, Entity, Subscription, Window, prelude::*};
+
+use super::sidebar_hint::{self, Place};
+use super::{Installed, Shell};
+use crate::ui::servers::{ServersEvent, ServersView, app_servers};
+use crate::ui::sessions::SECTION_HEIGHT;
+
+pub(super) struct ServersUi {
+    pub(super) view: Entity<ServersView>,
+    _events: Subscription,
+}
+
+impl ServersUi {
+    /// `None` in a test's window, which has no runtime to connect on.
+    pub(super) fn new(
+        dir: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) -> Option<Self> {
+        let tasks = cx.try_global::<Installed>()?.0.clone();
+        let servers = app_servers(dir, tasks, cx);
+        Some(Self::on(servers, window, cx))
+    }
+
+    fn on(
+        servers: Entity<crate::ui::servers::Servers>,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) -> Self {
+        let hint = Rc::new(
+            |text: &str,
+             face: crate::ui::sessions::Face,
+             window: &mut Window,
+             cx: &mut gpui::App| {
+                sidebar_hint::build(text, face, Place::Pointer, window, cx)
+            },
+        );
+        let view = cx.new(|cx| ServersView::new(servers, hint, cx));
+        let events = cx.subscribe_in(&view, window, |shell, _, event, window, cx| match event {
+            ServersEvent::Watch(tab) => {
+                // It would cover the page.
+                shell.leave_history(window, cx);
+                shell.watch_server_tab(tab, cx);
+            }
+            ServersEvent::Removed(server) => {
+                let on = |on: &super::watch::OnServer| on.id == *server;
+                if shell.watched_server().is_some_and(on) {
+                    shell.stop_watching(cx);
+                }
+            }
+            ServersEvent::Failed(why) => {
+                shell.watch_error = Some((None, why.clone()));
+                shell.error = Some(why.clone());
+                cx.notify();
+            }
+            ServersEvent::TryAgain(server) => {
+                shell.forget_watch_error(Some(*server));
+                cx.notify();
+            }
+            ServersEvent::Closed => shell.take_keys(window, cx),
+        });
+        Self {
+            view,
+            _events: events,
+        }
+    }
+}
+
+impl Shell {
+    pub(super) fn add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(servers) = &self.servers {
+            let view = servers.view.clone();
+            view.update(cx, |view, cx| view.open_form(window, cx));
+        }
+    }
+
+    /// The servers, under the window's own sessions.
+    pub(super) fn servers_section(&self, cx: &mut Context<Self>) -> Option<Entity<ServersView>> {
+        let view = &self.servers.as_ref()?.view;
+        if view.read(cx).is_empty(cx) {
+            return None;
+        }
+        let watched = self.watching.as_ref().and_then(|watch| {
+            let server = watch.server.as_ref()?;
+            Some((server.id, watch.session.clone(), watch.tab.clone()))
+        });
+        // Room for two servers.
+        let max_height = self.section_height(1.5 * SECTION_HEIGHT);
+        let place = Place::Sidebar(self.sidebar_width());
+        view.update(cx, |view, _| {
+            view.watched = watched;
+            view.max_height = max_height;
+            view.hint = Rc::new(move |text, face, window, cx| {
+                sidebar_hint::build(text, face, place, window, cx)
+            });
+        });
+        Some(view.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use clast_browser_engine_fake::{DrivingEngine, KeyLog};
+    use clast_browser_sdk::{
+        BridgeOptions, Client, DriveInput, Endpoint, ErrorCode, RemoteEndpoint, SessionState, Tab,
+    };
+    use gpui::TestAppContext;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::sync::{Notify, mpsc, oneshot, watch};
+
+    use super::super::watch::{DriveCommand, WatchStart, WatchUpdate};
+    use super::super::{Command, Update, start_test_service_with};
+    use super::*;
+    use crate::servers::{Answer, Asked, Server, change_sessions, follow};
+    use crate::sessions::{Change, SessionKey};
+    use crate::ui::servers::Servers;
+
+    /// A machine with a service of its own and an agent with a tab.
+    struct Machine {
+        dir: tempfile::TempDir,
+        runtime: tokio::runtime::Runtime,
+        agent: Client,
+        session: String,
+        tab: Tab,
+        /// What came over "SSH", by the name of the operation.
+        asked: Arc<Mutex<BTreeSet<String>>>,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = DrivingEngine(KeyLog::default());
+            let (runtime, _, endpoint) = start_test_service_with(dir.path(), engine);
+            let asked = Arc::<Mutex<BTreeSet<String>>>::default();
+            let (agent, session, tab) = runtime.block_on(async {
+                let near = tokio::net::UnixListener::bind(dir.path().join("ssh")).unwrap();
+                tokio::spawn(sshd(near, endpoint.clone(), asked.clone()));
+                let mut owner = endpoint.journal().await.unwrap();
+                let grant = owner.create_workspace().await.unwrap();
+                let mut agent = Client::connect(&endpoint.socket, &grant.token)
+                    .await
+                    .unwrap();
+                let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+                (agent, grant.workspace, tab)
+            });
+            Self {
+                dir,
+                runtime,
+                agent,
+                session,
+                tab,
+                asked,
+            }
+        }
+
+        fn name(&self) -> String {
+            self.dir.path().join("ssh").display().to_string()
+        }
+
+        fn held_by_the_person(&mut self) -> bool {
+            match self.runtime.block_on(self.agent.reload(&self.tab)) {
+                Ok(()) => false,
+                Err(error) if error.code() == Some(ErrorCode::UnderHumanControl) => true,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    /// Runs the bridge for each connection, as `ssh` does on the server.
+    async fn sshd(
+        near: tokio::net::UnixListener,
+        endpoint: Endpoint,
+        asked: Arc<Mutex<BTreeSet<String>>>,
+    ) {
+        loop {
+            let (stream, _) = near.accept().await.unwrap();
+            let (endpoint, asked) = (endpoint.clone(), asked.clone());
+            tokio::spawn(async move {
+                let (read, write) = stream.into_split();
+                let (mut on, input) = tokio::io::duplex(1 << 16);
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let said: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        if let Some(op) = said["op"]["op"].as_str() {
+                            asked.lock().unwrap().insert(op.to_owned());
+                        }
+                        if on.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                let options = BridgeOptions {
+                    silence_limit: None,
+                    newest_picture: true,
+                };
+                let _ = endpoint.bridge(input, write, options).await;
+            });
+        }
+    }
+
+    /// `ssh` to a [`Machine`], whose name is its socket. A file beside it
+    /// has the login that is set up.
+    fn ssh(server: &Server) -> Result<RemoteEndpoint, String> {
+        let connects = r#"
+            [ "$1" = -G ] && exec cat "$3.login"
+            while [ "$1" != -- ]; do shift; done
+            exec /usr/bin/nc -U "$2""#;
+        Ok(server
+            .endpoint()?
+            .with_ssh("/bin/sh", ["-c", connects, "ssh"]))
+    }
+
+    /// The window's scheduler wants every wake on its own thread, so the
+    /// window's side of the connections runs only in here.
+    fn until(
+        runtime: &tokio::runtime::Runtime,
+        cx: &mut TestAppContext,
+        what: &str,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        let started = Instant::now();
+        loop {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+        }
+    }
+
+    /// The sessions here and the servers give way to the tabs and Settings, but
+    /// only as far as the window is low.
+    #[gpui::test]
+    fn the_sidebar_shows_tabs_and_settings_above_and_below_the_servers(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::ui::init);
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        let here = tempfile::tempdir().unwrap();
+        crate::servers::change(here.path(), |servers| {
+            servers.extend(["/nowhere/one", "/nowhere/two"].map(Server::new));
+            Ok(())
+        })
+        .unwrap();
+        let (dir, tasks) = (Some(here.path().to_owned()), runtime.handle().clone());
+        let servers = cx.new(|cx| Servers::new(dir, tasks, ssh, cx));
+        let (actions, _commands) = mpsc::channel(8);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, None);
+            shell.connected = true;
+            shell.sessions.open = true;
+            shell.servers = Some(ServersUi::on(servers, window, cx));
+            shell
+        });
+        let mut frame = crate::Frame::default();
+        for tab in ["a", "b", "c"] {
+            frame.opened(Tab(tab.into()));
+        }
+        let session = |id: usize| {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("w{id}"), "created_ms": 0, "agents": 0, "tabs": 1,
+                "provenance": "explicit", "state": "active",
+            }))
+            .unwrap()
+        };
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.update(Update::Changed(frame), window, cx);
+                let sessions = (1..=6).map(session).collect();
+                shell.update(Update::Sessions(Some(sessions)), window, cx);
+            });
+        });
+        until(&runtime, cx, "the servers cannot be reached", |cx| {
+            cx.read(|cx| {
+                let servers = shell.read(cx).servers.as_ref().unwrap();
+                servers.view.read(cx).failed(cx) == 2
+            })
+        });
+        for (height, whole) in [(560., false), (1000., true)] {
+            cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(height)));
+            cx.run_until_parked();
+            let mut bounds = |name| cx.debug_bounds(name).expect(name);
+            let servers = bounds("servers");
+            let settings = bounds("settings-entry");
+            assert!(settings.bottom() <= gpui::px(height), "{settings:?}");
+            assert!(servers.bottom() <= settings.top(), "{servers:?}");
+            assert!(bounds("tab-c").bottom() <= bounds("sessions-section").top());
+            // The last one's.
+            let failure = bounds("server-failure");
+            assert_eq!(failure.bottom() <= servers.bottom(), whole, "{failure:?}");
+        }
+        // With no room for the tabs either, Settings and the headers stay.
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(230.)));
+        cx.run_until_parked();
+        let settings = cx.debug_bounds("settings-entry").unwrap();
+        let sessions = cx.debug_bounds("sessions-section").unwrap();
+        assert!(settings.bottom() <= gpui::px(230.), "{settings:?}");
+        assert!(sessions.size.height >= gpui::px(28.), "{sessions:?}");
+        // So do Undo and the form that the person has open.
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(330.)));
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.end_session("w1".into(), cx);
+                shell.add_server(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let mut bounds = |name| cx.debug_bounds(name).expect(name);
+        let (sessions, servers) = (bounds("sessions-section"), bounds("servers"));
+        assert!(bounds("undo-end").bottom() <= sessions.bottom());
+        assert!(servers.size.height >= gpui::px(60.), "{servers:?}");
+        assert!(bounds("settings-entry").bottom() <= gpui::px(330.));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(1000.)));
+        cx.run_until_parked();
+
+        // Try again ends what was said about a tab on that server, and nothing
+        // that was said since or about another.
+        let servers = shell.read_with(cx, |shell, _| shell.servers.as_ref().unwrap().view.clone());
+        let [first, last] = servers.read_with(cx, |servers, _| [0, 1].map(|at| servers.id(at)));
+        let lost = |shell: &mut Shell| {
+            shell.watch_error = Some((Some(last), "lost".into()));
+            shell.error = Some("lost".into());
+        };
+        shell.update(cx, |shell, _| {
+            lost(shell);
+            shell.forget_watch_error(Some(first));
+            shell.forget_watch_error(None);
+            assert_eq!(shell.error.as_deref(), Some("lost"));
+            shell.error = Some("no workspace".into());
+            shell.forget_watch_error(Some(last));
+            assert_eq!(shell.error.as_deref(), Some("no workspace"));
+            lost(shell);
+        });
+        let again = cx.debug_bounds("try-server").unwrap().center();
+        cx.simulate_click(again, gpui::Modifiers::none());
+        assert_eq!(shell.read_with(cx, |shell, _| shell.error.clone()), None);
+    }
+
+    /// Setting another login up changes nothing for the open connection.
+    #[test]
+    fn the_login_is_the_one_that_the_connection_was_made_with() {
+        let machine = Machine::new();
+        let file = format!("{}.login", machine.name());
+        let endpoint = ssh(&Server::new(&machine.name())).unwrap();
+        machine.runtime.block_on(async {
+            let (again, (answers, mut answered)) = (Arc::new(Notify::new()), watch::channel(None));
+            std::fs::write(&file, "user alice\n").unwrap();
+            tokio::spawn(follow(endpoint, again.clone(), answers));
+            for setup in ["user bob\n", "user carol\n"] {
+                let answer = tokio::time::timeout(Duration::from_secs(20), answered.changed());
+                answer.await.expect("an answer").unwrap();
+                match &*answered.borrow_and_update() {
+                    Some(Answer::Sessions { login, .. }) => {
+                        assert_eq!(login.as_deref(), Some("alice"));
+                    }
+                    other => panic!("{other:?}"),
+                }
+                std::fs::write(&file, setup).unwrap();
+                again.notify_one();
+            }
+        });
+    }
+
+    /// An Undo clicked right after End comes after it, and none of them, nor a
+    /// watch, is about a session that got the id since it was listed.
+    #[test]
+    fn changes_come_in_turn_and_only_to_the_session_that_was_listed() {
+        let machine = Machine::new();
+        let endpoint = ssh(&Server::new(&machine.name())).unwrap();
+        machine.runtime.block_on(async {
+            let listed = endpoint.list_sessions().await.unwrap().remove(0);
+            let key = |created_ms| SessionKey {
+                id: listed.id.clone(),
+                created_ms,
+            };
+            let (now, before) = (key(listed.created_ms), key(listed.created_ms - 1));
+            let (changes, asked) = mpsc::unbounded_channel();
+            tokio::spawn(change_sessions(endpoint.clone(), Arc::default(), asked));
+            let ask = |session: &SessionKey, change: fn(String) -> Change| {
+                let (done, answer) = oneshot::channel();
+                let asked = Asked {
+                    session: session.clone(),
+                    change: change(session.id.clone()),
+                    done,
+                };
+                changes.send(asked).ok().unwrap();
+                async move { answer.await.unwrap() }
+            };
+            let state = async || endpoint.list_sessions().await.unwrap()[0].state;
+
+            let (end, undo) = (ask(&now, Change::End), ask(&now, Change::CancelEnd));
+            assert_eq!((end.await, undo.await), (Ok(()), Ok(())));
+            assert_eq!(state().await, SessionState::Active);
+
+            assert_eq!(ask(&before, Change::End).await, Ok(()), "it is gone");
+            assert!(ask(&before, Change::CancelEnd).await.is_err());
+            assert_eq!(state().await, SessionState::Active, "the new one goes on");
+
+            let (updates, mut told) = mpsc::channel(8);
+            let (_stop, stop) = oneshot::channel();
+            let (_drive, drive) = mpsc::unbounded_channel();
+            let start = WatchStart {
+                session: before.id.clone(),
+                tab: machine.tab.clone(),
+                slot: Arc::default(),
+                stop,
+                drive,
+                files: None,
+            };
+            let there = endpoint.for_session(&before.id, before.created_ms);
+            tokio::spawn(start.run(there, updates));
+            match told.recv().await {
+                Some(Update::Watch(_, WatchUpdate::Ended(why))) => {
+                    assert_eq!(why, "The watched session ended.");
+                }
+                _ => panic!("nothing of the new session shows"),
+            }
+        });
+    }
+
+    /// Two servers and this computer have the same session and tab ids. The
+    /// person's input reaches the tab they see, and a server hears nothing
+    /// but what a viewer asks.
+    #[gpui::test]
+    fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::ui::init);
+        let here = tempfile::tempdir().unwrap();
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        let (mut one, mut two) = (Machine::new(), Machine::new());
+        assert_eq!((&one.session, &one.tab), (&two.session, &two.tab));
+        let kept = [&one, &two].map(|machine| Server::new(&machine.name()));
+        let state: &Path = here.path();
+        crate::servers::change(state, |servers| {
+            servers.extend(kept);
+            Ok(())
+        })
+        .unwrap();
+
+        let (dir, tasks) = (Some(state.to_owned()), runtime.handle().clone());
+        let servers = cx.new(|cx| Servers::new(dir, tasks, ssh, cx));
+        let (actions, mut commands) = mpsc::channel(32);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, None);
+            shell.connected = true;
+            shell.servers = Some(ServersUi::on(servers, window, cx));
+            shell
+        });
+        let view = window
+            .update(cx, |shell, _, _| {
+                shell.servers.as_ref().unwrap().view.clone()
+            })
+            .unwrap();
+        until(&runtime, cx, "both servers list their session", |cx| {
+            cx.read(|cx| view.read(cx).listed(cx)) == [1, 1]
+        });
+
+        // This computer's tab of the same name is another one.
+        let banner = "Watching".to_owned();
+        let (session, tab) = (two.session.clone(), two.tab.clone());
+        window
+            .update(cx, |shell, _, cx| shell.watch_tab(session, tab, banner, cx))
+            .unwrap();
+        let mut asked_here = || {
+            let asked = std::iter::from_fn(|| commands.try_recv().ok());
+            asked.filter(|c| matches!(c, Command::Watch(_))).count()
+        };
+        assert_eq!(asked_here(), 1);
+        // This computer's service is not needed for one on a server.
+        window
+            .update(cx, |shell, window, cx| {
+                shell.update(Update::Disconnected("stopped".into()), window, cx);
+                assert!(shell.watched().is_none());
+            })
+            .unwrap();
+        cx.update_entity(&view, |view, cx| view.watch(1, cx));
+        cx.run_until_parked();
+        let error = window.update(cx, |shell, _, _| shell.error.clone());
+        assert_eq!(error.unwrap().as_deref(), Some("stopped"), "it still is");
+        let click = DriveInput::Click {
+            x: 10.,
+            y: 10.,
+            count: 1,
+            extend: false,
+        };
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.watched_here().is_none());
+                assert!(!shell.takes_notes());
+                assert!(!shell.records(shell.watching.as_ref().unwrap(), cx));
+                let drive = shell.watch_drive().unwrap();
+                drive.send(DriveCommand::Input(click)).unwrap();
+            })
+            .unwrap();
+        until(&runtime, cx, "the person takes the tab", |cx| {
+            window.update(cx, |shell, _, _| shell.driving()).unwrap()
+        });
+        assert_eq!(asked_here(), 0);
+        // Its service comes back and goes again, with another tab each time.
+        window
+            .update(cx, |shell, window, cx| {
+                let mut frame = crate::Frame::default();
+                frame.opened(Tab("new".into()));
+                let ready = Update::Ready(frame, None, None, None);
+                shell.update(ready, window, cx);
+                assert!(shell.driving());
+                shell.update(Update::Disconnected("stopped".into()), window, cx);
+                assert!(shell.driving());
+                // One without a tab, which shows Home once the watch stops.
+                let ready = Update::Ready(crate::Frame::default(), None, None, None);
+                shell.update(ready, window, cx);
+                assert!(shell.driving() && shell.home.is_some());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(two.held_by_the_person());
+        assert!(!one.held_by_the_person(), "of the other server");
+
+        // The person takes the server off the list: the agent has its tab.
+        cx.update_entity(&view, |view, cx| view.take_off(1, cx));
+        cx.run_until_parked();
+        assert!(
+            window
+                .update(cx, |shell, _, _| shell.watched().is_none())
+                .unwrap()
+        );
+        until(&runtime, cx, "the agent has its tab back", |_| {
+            !two.held_by_the_person()
+        });
+
+        let asked = two.asked.lock().unwrap();
+        // `get_browser_app` only keeps the connection alive.
+        let viewer = ["drive", "get_browser_app", "list_sessions", "watch"];
+        assert!(asked.contains("drive"), "{asked:?}");
+        assert!(
+            asked.iter().all(|op| viewer.contains(&op.as_str())),
+            "{asked:?}"
+        );
+    }
+}
