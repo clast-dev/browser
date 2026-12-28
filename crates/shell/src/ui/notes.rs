@@ -566,6 +566,9 @@ impl NotesView {
             self.link_choice = None;
             self.group_error = None;
         }
+        if self.picking() {
+            self.link_choice = None;
+        }
         self.prune_link_choice();
         cx.notify();
     }
@@ -604,9 +607,13 @@ impl NotesView {
             .border_l_1()
             .border_color(theme.border)
             .when_some(self.link_focus.as_ref(), |panel, focus| {
-                panel.track_focus(focus)
+                match self.link_choice {
+                    Some(_) => panel.track_focus(focus).tab_group(),
+                    // Without size, so that no click in the panel takes the
+                    // keys from a pick on the page.
+                    None => panel.child(div().size_0().track_focus(focus)),
+                }
             })
-            .when(self.link_choice.is_some(), |panel| panel.tab_group())
             .when(self.link_choice.is_some(), |panel| {
                 panel.on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" && view.cancel_link(cx) {
@@ -2527,6 +2534,7 @@ mod tests {
                         frame.tabs.select(&Tab("t2".into()));
                         show(view, &frame, cx);
                         view.finish_group(Some("Too late.".into()), cx);
+                        assert_eq!(view.group_error, None, "it is about the other tab");
                         frame.tabs.select(&Tab("t1".into()));
                         show(view, &frame, cx);
                     }
@@ -2537,6 +2545,32 @@ mod tests {
             click(&mut window, "note-link-n1");
             assert!(window.debug_bounds("notes-link-confirm").is_some());
         }
+    }
+
+    #[gpui::test]
+    fn a_pick_on_the_page_ends_choosing_and_keeps_the_keys(cx: &mut TestAppContext) {
+        let mut frame = separate(&[NoteStatus::Open; 2]);
+        let (view, _, mut window) = panel(cx, &frame, true);
+        click(&mut window, "note-link-n1");
+        let bounds = clast_browser_sdk::Bounds {
+            x: 0.,
+            y: 0.,
+            width: 10.,
+            height: 10.,
+        };
+        frame.notes.pick_for_test(&Tab("t1".into()), bounds, false);
+        cx.update(|cx| view.update(cx, |view, cx| show(view, &frame, cx)));
+        window.run_until_parked();
+        assert!(window.debug_bounds("notes-link-confirm").is_none());
+        let page = window.update(|window, cx| {
+            let page = cx.focus_handle();
+            page.focus(window, cx);
+            page
+        });
+        click(&mut window, "note-status-n1");
+        window.update(|window, _| assert!(page.is_focused(window), "a card took the keys"));
+        click(&mut window, "note-link-n1");
+        assert!(window.debug_bounds("notes-link-confirm").is_none());
     }
 
     #[gpui::test]

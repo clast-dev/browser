@@ -2002,8 +2002,8 @@ mod tests {
         };
         view.update_in(cx, |view, window, cx| view.notes.focus[0].focus(window, cx));
         cx.run_until_parked();
-        // The send button, then Edit and Link of the first card.
-        for _ in 0..3 {
+        // Edit and Link of the first card: with no draft, Send is no stop.
+        for _ in 0..2 {
             press(cx, "tab");
         }
         press(cx, "enter");

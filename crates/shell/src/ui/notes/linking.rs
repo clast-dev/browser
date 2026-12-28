@@ -14,6 +14,13 @@ impl NotesView {
             && matches!(note.status, NoteStatus::Open | NoteStatus::Acknowledged)
     }
 
+    /// The person picks an element, and the page needs the keys.
+    pub(super) fn picking(&self) -> bool {
+        let notes = self.frame.notes();
+        self.shown_tab()
+            .is_some_and(|tab| notes.picker(&tab.tab).is_some())
+    }
+
     fn can_start_link(&self, note: &Note) -> bool {
         self.link_candidate(note)
             && self.frame.notes().items().iter().any(|other| {
@@ -42,6 +49,7 @@ impl NotesView {
 
     fn start_link(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.edit.is_some()
+            || self.picking()
             || self.group_pending.is_some()
             || !self.facts.can_act
             || !self
@@ -213,7 +221,7 @@ impl NotesView {
                         button.accessibility_label(format!("Link {id}…"))
                     })
                     .label(label)
-                    .disabled(blocked)
+                    .disabled(blocked || (action == "link" && self.picking()))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         cx.stop_propagation();
                         if action == "link" {

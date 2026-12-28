@@ -3427,7 +3427,9 @@ On the current page, choose **Link…** on a sent note awaiting an answer.
 Choose the other notes and select **Link 2 notes** (the number follows your
 choices). An existing group counts as one choice, and you can extend one
 group at a time. Use Tab and Space to choose with the keyboard. **Cancel**
-or Escape leaves the notes as they were. A service refusal appears above
+or Escape leaves the notes as they were, and so does **Annotate**. In the
+Linux and Windows window Escape does so wherever the keys are, unless you
+control the page. A service refusal appears above
 the list, where you can adjust your choices and try again.
 
 The group opens on the member you started from. Page through the group to
