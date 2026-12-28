@@ -152,7 +152,7 @@ pub use clast_browser_protocol::{
     CookieSameSite, LoginField, SigninEntry, SigninKind, SigninScope, SiteCookie, TestSignIn,
 };
 pub use clast_browser_protocol::{
-    DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE, Popup, PopupOption,
+    DRIVE_KEYS, DriveInput, FrameFormat, MAX_DRIVE_SCALE, Popup, PopupOption, Press,
 };
 pub use clast_browser_protocol::{DevServer, DevServerProject};
 pub use clast_browser_protocol::{
@@ -323,6 +323,9 @@ pub struct WatchedDialogState {
     /// The service accepts the right-click input on the wire. An engine
     /// without Drive support still refuses it with `Unsupported`.
     pub right_click: bool,
+    /// The tab takes the middle button of [`Press`]. False from an older
+    /// service, which would press the left one.
+    pub middle_click: bool,
     /// The tab is loading another page that has not replaced this one yet:
     /// input to this one, and what is sent after it, waits until then.
     /// False from a service that does not say.
@@ -642,6 +645,9 @@ pub struct TabSummary {
     pub opener: Option<Tab>,
     /// As [`TabInfo::crashed`].
     pub crashed: bool,
+    /// A page opened it for a press or key that asks for a tab behind the
+    /// shown one: with ⌘ or Ctrl held or the middle button, without Shift.
+    pub opened_behind: bool,
 }
 
 /// Which requests `Inspector::network` returns; the default is all of them.
@@ -1201,6 +1207,7 @@ impl Client {
                     shared_with: t.shared_with,
                     opener: t.opener.map(Tab),
                     crashed: t.crashed,
+                    opened_behind: t.opened_behind,
                 })
                 .collect()),
             other => Err(unexpected(other)),

@@ -15,10 +15,10 @@ use clast_browser_engine::{
     ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DriveInput, Driven,
     FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located, LoginBinding,
     MarkerPlacement, MarkerTarget, MediaFeatures, Messages, NetworkRequest, OverlayItem,
-    OverlayPlacement, PageScriptValue, PageScripts, PageSnapshot, PointFrame, Pointer, Recorded,
-    Recording, RequestDetails, RequestRules, ResponseBody, Result, Screenshot, ScriptQuery,
-    SelectedOption, ShownText, SignInState, TabEvent, TabId, TabInfo, TabObserver, TabStats,
-    TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
+    OverlayPlacement, PageScriptValue, PageScripts, PageSnapshot, PointFrame, Pointer, Press,
+    Recorded, Recording, RequestDetails, RequestRules, ResponseBody, Result, Screenshot,
+    ScriptQuery, SelectedOption, ShownText, SignInState, TabEvent, TabId, TabInfo, TabObserver,
+    TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -110,6 +110,7 @@ impl<C: Context> Context for Ctx<C> {
         opening(tab: &TabId) -> bool;
         loading(tab: &TabId) -> bool;
         crashed(tab: &TabId) -> bool;
+        opened_behind(tab: &TabId) -> bool;
         answer_identified_dialog(tab: &TabId, id: u64, accept: bool, text: Option<&str>) -> ();
         key_down(tab: &TabId, key: &HeldKey) -> ();
         key_up(tab: &TabId, key: &HeldKey) -> ();
@@ -168,6 +169,7 @@ impl<C: Context> Context for Ctx<C> {
         drive(tab: &TabId, input: &DriveInput) -> Driven;
         undo(tab: &TabId, input: &DriveInput) -> Driven;
         drive_popups(tab: &TabId, input: &DriveInput) -> Driven;
+        drive_press(tab: &TabId, input: &DriveInput, press: Press, popups: bool) -> Driven;
         frames(tab: &TabId) -> FrameStream;
         changes(tab: &TabId) -> Changes;
         viewport(tab: &TabId) -> [f64; 2];

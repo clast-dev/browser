@@ -9,11 +9,11 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc as std_mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clast_browser_engine::passwords::{self, Passwords};
 use clast_browser_engine::request_rules::Rules;
-use clast_browser_engine::{Dialog, DialogKind, replace_lone_surrogates};
+use clast_browser_engine::{CONTROL, Dialog, DialogKind, META, SHIFT, replace_lone_surrogates};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -261,6 +261,7 @@ struct Tracked {
     /// The session ended.
     detached: bool,
     intercept_picker: bool,
+    gesture: Gesture,
 }
 
 /// The page that `session` belongs to: its own session, or that of one of
@@ -292,6 +293,119 @@ pub struct Shown {
 
 const ATTACHED: &str = "Target.attachedToTarget";
 
+/// A link sends its page somewhere, for a click with keys held or the middle
+/// button to a new tab or window. Chromium names no opener for that one, and
+/// does it for a click that a script made too.
+pub(crate) const LINK_OPENS: &str = "Page.frameRequestedNavigation";
+
+/// How long after a press or key a page may still open a tab for it, as in
+/// Chromium.
+const GESTURE_LASTS: Duration = Duration::from_secs(5);
+
+/// The modifiers of an input command.
+fn held_with(params: &Value) -> u8 {
+    params["modifiers"].as_u64().unwrap_or_default() as u8
+}
+
+/// Whether the input asks a link for another tab, as Ctrl+click does.
+fn asks_for_tab(params: &Value) -> bool {
+    let platform = if cfg!(target_os = "macos") {
+        META
+    } else {
+        CONTROL
+    };
+    held_with(params) & platform != 0 || params["button"] == "middle"
+}
+
+/// What an input command has to do with the tab of a link
+/// ([`crate::Shared::press_turn`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Press {
+    /// Ends a click or key that may open one without naming an opener, with
+    /// this command.
+    Opens(&'static str),
+    /// Begins another one.
+    Begins,
+    Neither,
+}
+
+impl Press {
+    pub fn of(method: &str, params: &Value) -> Self {
+        let opens = asks_for_tab(params) || held_with(params) & SHIFT != 0;
+        let (mouse, key) = ("Input.dispatchMouseEvent", "Input.dispatchKeyEvent");
+        match params["type"].as_str() {
+            Some("mouseReleased") if opens && method == mouse => Self::Opens(mouse),
+            Some("keyUp") if opens && method == key && params["key"] == "Enter" => Self::Opens(key),
+            Some("mousePressed") if method == mouse => Self::Begins,
+            Some("rawKeyDown" | "keyDown") if method == key => Self::Begins,
+            _ => Self::Neither,
+        }
+    }
+}
+
+/// The last press or key in a page, which lets it open one tab. Chromium
+/// counts that for `window.open` only.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum Gesture {
+    #[default]
+    None,
+    /// When it came, and whether its tab stays behind the shown one.
+    Fresh(Instant, bool),
+    /// When a link used it up.
+    Linked(Instant),
+}
+
+impl Gesture {
+    /// Takes in the command, if it is input. A release goes with its press.
+    fn sent(&mut self, method: &str, params: &Value) {
+        let modifier = matches!(
+            params["key"].as_str(),
+            Some("Alt" | "Control" | "Meta" | "Shift")
+        );
+        let behind = asks_for_tab(params) && held_with(params) & SHIFT == 0;
+        *self = match (method, params["type"].as_str(), *self) {
+            ("Input.dispatchMouseEvent", Some("mousePressed"), _) => {
+                Self::Fresh(Instant::now(), behind)
+            }
+            ("Input.dispatchKeyEvent", Some("rawKeyDown" | "keyDown"), _) if !modifier => {
+                Self::Fresh(Instant::now(), behind)
+            }
+            // The keys held then are the click's.
+            ("Input.dispatchMouseEvent", Some("mouseReleased"), Self::Fresh(..)) => {
+                Self::Fresh(Instant::now(), behind)
+            }
+            ("Input.dispatchKeyEvent", Some("char" | "keyUp"), Self::Fresh(_, behind))
+                if !modifier =>
+            {
+                Self::Fresh(Instant::now(), behind)
+            }
+            ("Input.dispatchMouseEvent" | "Input.dispatchKeyEvent", _, same) => same,
+            // Text, say, for which Chromium allows a popup of its own.
+            (_, _, Self::Linked(_)) => Self::None,
+            (_, _, same) => same,
+        };
+    }
+
+    /// Whether a link had the tab that the last press or key allows.
+    fn is_linked(&self) -> bool {
+        matches!(self, Self::Linked(at) if at.elapsed() < GESTURE_LASTS)
+    }
+
+    /// Uses it up for a tab; whether that one stays behind. `None` when the
+    /// page may open none.
+    fn take(&mut self, link: bool) -> Option<bool> {
+        let (at, behind) = match *self {
+            Self::Fresh(at, behind) => (at, behind),
+            _ => return None,
+        };
+        *self = match link {
+            true => Self::Linked(Instant::now()),
+            false => Self::None,
+        };
+        (at.elapsed() < GESTURE_LASTS).then_some(behind)
+    }
+}
+
 /// The writing end of the pipe.
 struct Commands {
     next_id: AtomicU64,
@@ -316,17 +430,11 @@ impl Commands {
         let _ = self.out.send(bytes);
     }
 
-    /// Whether somebody took the page in `params` that waits to be resumed.
-    fn held_page(&self, params: &Value) -> bool {
+    /// Whether somebody took `event`: a page that waits to be resumed, or a
+    /// link that asks for a page.
+    fn held_page(&self, event: &Event) -> bool {
         let mut takers = lock(&self.held_pages);
-        takers.retain(|taker| {
-            let event = Event {
-                session: None,
-                method: ATTACHED.to_owned(),
-                params: params.clone(),
-            };
-            taker.send(event).is_ok()
-        });
+        takers.retain(|taker| taker.send(event.clone()).is_ok());
         !takers.is_empty()
     }
 
@@ -428,6 +536,13 @@ impl Cdp {
         on_late: Option<Late>,
         timeout: Duration,
     ) -> Reply {
+        // Before it is sent, so that the reader finds it.
+        if let Some(session) = session
+            && method.starts_with("Input.")
+            && let Some(page) = page_of(&mut lock(&self.revisions), session)
+        {
+            page.gesture.sent(method, &params);
+        }
         let id = self.commands.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(s) = session {
@@ -568,6 +683,14 @@ impl Cdp {
         receive
     }
 
+    /// The sessions of the page behind `session` and of its frames.
+    pub fn page_sessions(&self, session: &str) -> Vec<String> {
+        let tracked = lock(&self.revisions);
+        let frames = tracked.get(session).into_iter();
+        let frames = frames.flat_map(|page| page.frames.values().cloned());
+        std::iter::once(session.to_owned()).chain(frames).collect()
+    }
+
     pub(super) fn frame_owner(&self, session: &str) -> Option<String> {
         lock(&self.revisions)
             .values()
@@ -620,6 +743,7 @@ impl Cdp {
             replaced: HashMap::new(),
             detached: false,
             intercept_picker: false,
+            gesture: Gesture::None,
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
@@ -1321,6 +1445,7 @@ fn read_loop(
 ) {
     let mut buf = Vec::new();
     let mut next_dialog = 0;
+    let mut next_link = 0_u64;
     let mut workers = HashSet::new();
     loop {
         buf.clear();
@@ -1370,7 +1495,7 @@ fn read_loop(
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let params = msg
+            let mut params = msg
                 .get_mut("params")
                 .map(Value::take)
                 .unwrap_or(Value::Null);
@@ -1380,9 +1505,49 @@ fn read_loop(
             if session.is_none()
                 && method == ATTACHED
                 && params["waitingForDebugger"] == true
-                && (commands.upgrade()).is_some_and(|commands| commands.held_page(&params))
+                && let Some(commands) = commands.upgrade()
             {
+                let event = Event {
+                    session: None,
+                    method: method.clone(),
+                    params: params.clone(),
+                };
+                if commands.held_page(&event) {
+                    continue;
+                }
+            }
+            if method == LINK_OPENS {
+                let new = matches!(params["disposition"].as_str(), Some("newTab" | "newWindow"));
+                let asks = session.as_ref().filter(|_| new).and_then(|session| {
+                    let mut tracked = lock(&revisions);
+                    let page = page_of(&mut tracked, session)?;
+                    let behind = page.gesture.take(true);
+                    Some(Event {
+                        session: Some(page.session.clone()),
+                        method: method.clone(),
+                        params: json!({
+                            "userGesture": behind.is_some(), "behind": behind, "link": next_link,
+                        }),
+                    })
+                });
+                if let (Some(asks), Some(commands)) = (asks, commands.upgrade()) {
+                    if asks.params["userGesture"] == true {
+                        params["link"] = json!(next_link);
+                        commands.file_event(session.as_deref(), &method, &params);
+                    }
+                    commands.held_page(&asks);
+                    next_link += 1;
+                }
                 continue;
+            }
+            if method == "Page.windowOpen"
+                && params["userGesture"] == true
+                && let Some(session) = &session
+                // One of a frame with its own session is no tab.
+                && let Some(page) = lock(&revisions).get_mut(session)
+            {
+                params["userGesture"] = json!(!page.gesture.is_linked());
+                params["behind"] = json!(page.gesture.take(false));
             }
             // Recorded before any state below changes, so a caller that saw
             // the change finds the event in the tab's log.
@@ -2166,6 +2331,83 @@ pub(crate) mod tests {
             revisions: Arc::default(),
         };
         (cdp, sent, events)
+    }
+
+    #[test]
+    fn a_press_or_key_lets_a_page_open_one_tab() {
+        let mouse = |kind: &str, button: &str, held: u8| {
+            let params = json!({ "type": kind, "button": button, "modifiers": held });
+            ("Input.dispatchMouseEvent", params)
+        };
+        let key = |kind: &str, held: u8| {
+            let params = json!({ "type": kind, "modifiers": held });
+            ("Input.dispatchKeyEvent", params)
+        };
+        let platform = if cfg!(target_os = "macos") {
+            META
+        } else {
+            CONTROL
+        };
+        for (press, release, behind) in [
+            (
+                mouse("mousePressed", "left", 0),
+                mouse("mouseReleased", "left", 0),
+                false,
+            ),
+            // The keys at the release are the click's.
+            (
+                mouse("mousePressed", "left", 0),
+                mouse("mouseReleased", "left", platform),
+                true,
+            ),
+            (
+                mouse("mousePressed", "middle", 0),
+                mouse("mouseReleased", "middle", 0),
+                true,
+            ),
+            (
+                mouse("mousePressed", "middle", SHIFT),
+                mouse("mouseReleased", "middle", SHIFT),
+                false,
+            ),
+            (key("rawKeyDown", platform), key("char", platform), true),
+        ] {
+            let mut gesture = Gesture::default();
+            gesture.sent(release.0, &release.1);
+            assert_eq!(gesture.take(true), None, "a release alone is none");
+            gesture.sent(press.0, &press.1);
+            gesture.sent(release.0, &release.1);
+            assert_eq!(gesture.take(true), Some(behind), "{press:?}");
+            assert_eq!(gesture.take(true), None, "one tab");
+            // The press opened one already.
+            gesture.sent(press.0, &press.1);
+            assert!(gesture.take(false).is_some());
+            gesture.sent(release.0, &release.1);
+            assert_eq!(gesture.take(true), None, "{release:?}");
+        }
+        let mut old = Gesture::Fresh(Instant::now() - GESTURE_LASTS, false);
+        old.sent("Input.dispatchMouseEvent", &json!({ "type": "mouseMoved" }));
+        assert_eq!(old.take(true), None);
+
+        // The held key comes up, and another goes down, before the link asks.
+        let click = mouse("mousePressed", "left", platform);
+        let held = |kind: &str, name: &str| {
+            let params = json!({ "type": kind, "key": name, "modifiers": 0 });
+            ("Input.dispatchKeyEvent", params)
+        };
+        let mut gesture = Gesture::default();
+        for (method, params) in [
+            click,
+            held("keyUp", "Control"),
+            held("keyUp", "Meta"),
+            held("rawKeyDown", "Shift"),
+        ] {
+            gesture.sent(method, &params);
+        }
+        assert_eq!(gesture.take(true), Some(true));
+        assert!(gesture.is_linked());
+        gesture.sent("Input.insertText", &json!({ "text": "a" }));
+        assert!(!gesture.is_linked(), "typing allows a popup of its own");
     }
 
     /// #617: whatever becomes of its tab or its answer, a request the

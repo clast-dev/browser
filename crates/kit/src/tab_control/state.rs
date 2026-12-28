@@ -27,6 +27,8 @@ pub struct State {
     pub driving: bool,
     /// The service takes a right-click.
     pub right_click: bool,
+    /// The tab takes a click of the middle button.
+    pub middle_click: bool,
     /// The person right-clicked a tab whose service takes none.
     pub right_click_notice: bool,
     pub cursor: PageCursor,
@@ -91,6 +93,7 @@ impl State {
     fn update_dialog(&mut self, next: WatchedDialogState) {
         self.driving = next.driving;
         self.right_click = next.right_click;
+        self.middle_click = next.middle_click;
         // A page asking whether to leave is not left yet.
         self.opening = next.driving && next.opening && next.dialog.is_none();
         self.loading = next.driving && next.loading && next.dialog.is_none();
