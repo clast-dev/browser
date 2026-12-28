@@ -6170,6 +6170,7 @@ impl Service {
                 revision,
                 text,
                 screenshot,
+                group,
             } => {
                 // The text is checked first, as `note_create` does.
                 check_text(&text)?;
@@ -6187,6 +6188,7 @@ impl Service {
                     history: vec![],
                     round: None,
                     linked_to: None,
+                    group,
                     request_revision: None,
                     legacy_locked: false,
                     tab: client_tab(tab.clone(), epoch),

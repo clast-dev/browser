@@ -2730,6 +2730,10 @@ pub enum Op {
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         screenshot: bool,
+        /// A draft on the same page to group this one with ([`Note::group`]).
+        /// An older service ignores it, and the reply then has no group.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
     },
     /// Sends every draft, or only the drafts on `tab`: they become `open`
     /// and each sends [`Event::NoteChanged`]. Replies with the notes it sent.
@@ -3754,6 +3758,11 @@ pub struct Note {
     /// A separate draft or request created from this other note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_to: Option<String>,
+    /// The first note of its group, also on that note itself: the person
+    /// asks one thing about several elements. Each member keeps its own
+    /// revision, status and answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// Version of the person's request, independent of the page revision.
     /// Absent on daemons that cannot enforce conditional edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8512,6 +8521,7 @@ mod tests {
             revision: 2,
             text: "bigger".into(),
             screenshot: false,
+            group: None,
         };
         let line = serde_json::to_string(&create).unwrap();
         assert_eq!(

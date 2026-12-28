@@ -3,8 +3,8 @@
 //! notes leave the SDK (#535).
 
 use crate::{
-    Client, MarkerOutline, Note, NoteClaims, NoteImage, NoteMarkers, NotePick, Op, Reply, Result,
-    Screenshot, StreamTransport, Tab, unexpected,
+    Client, Error, MarkerOutline, Note, NoteClaims, NoteImage, NoteMarkers, NotePick, NoteStatus,
+    Op, Reply, Result, Screenshot, StreamTransport, Tab, unexpected,
 };
 
 impl Client {
@@ -49,12 +49,41 @@ impl Notes<'_> {
         text: &str,
         screenshot: bool,
     ) -> Result<Note> {
+        self.create(tab, r, revision, text, screenshot, None).await
+    }
+
+    /// Like [`Notes::create_note`], in one group with the draft `first` on
+    /// the same page: one request about several elements ([`Note::group`]).
+    /// An older service pins it without a group.
+    pub async fn create_grouped_note(
+        self,
+        first: &str,
+        tab: &Tab,
+        r: &str,
+        revision: u64,
+        text: &str,
+        screenshot: bool,
+    ) -> Result<Note> {
+        self.create(tab, r, revision, text, screenshot, Some(first))
+            .await
+    }
+
+    async fn create(
+        self,
+        tab: &Tab,
+        r: &str,
+        revision: u64,
+        text: &str,
+        screenshot: bool,
+        group: Option<&str>,
+    ) -> Result<Note> {
         self.note(Op::NoteCreate {
             tab: tab.0.clone(),
             r#ref: r.to_owned(),
             revision,
             text: text.to_owned(),
             screenshot,
+            group: group.map(str::to_owned),
         })
         .await
     }
@@ -173,6 +202,48 @@ impl Notes<'_> {
             text: text.into(),
         })
         .await
+    }
+
+    /// [`Notes::acknowledge_note_at`] for each `(note, request_revision)`.
+    /// One the service refuses does not stop the others. Fails as a whole
+    /// only when the connection does.
+    pub async fn acknowledge_notes_at(self, notes: &[(String, u64)]) -> Result<Vec<Result<Note>>> {
+        let mut results = Vec::new();
+        for (note, revision) in notes {
+            let taken = Notes(self.0).acknowledge_note_at(note, *revision).await;
+            results.push(refused_alone(taken)?);
+        }
+        Ok(results)
+    }
+
+    /// [`Notes::answer_note_at`] with one text for each `(note,
+    /// request_revision)`, one capture after the other. One the service
+    /// refuses does not stop the others. A note that already has this answer
+    /// to this request keeps it, so a call that failed in part can be
+    /// repeated.
+    pub async fn answer_notes_at(
+        self,
+        notes: &[(String, u64)],
+        text: &str,
+    ) -> Result<Vec<Result<Note>>> {
+        let before = Notes(self.0).list_notes(false).await?;
+        let mut results = Vec::new();
+        for (note, revision) in notes {
+            let answered = before.iter().find(|n| {
+                n.note == *note
+                    && n.request_revision == Some(*revision)
+                    && n.status == NoteStatus::Answered
+                    && n.answer.as_ref().is_some_and(|a| a.text == text)
+            });
+            results.push(match answered {
+                Some(kept) => Ok(kept.clone()),
+                None => {
+                    let answer = Notes(self.0).answer_note_at(note, *revision, text).await;
+                    refused_alone(answer)?
+                }
+            });
+        }
+        Ok(results)
     }
 
     /// Shows this set of notes on the tab. Pass an empty slice to clear it.
@@ -298,5 +369,14 @@ impl Notes<'_> {
             Reply::Notes { notes } => Ok(notes),
             other => Err(unexpected(other)),
         }
+    }
+}
+
+/// Keeps what the service refused as one note's result; any other error ends
+/// the call.
+fn refused_alone(result: Result<Note>) -> Result<Result<Note>> {
+    match result {
+        Err(e) if !matches!(e, Error::Service(_)) => Err(e),
+        result => Ok(result),
     }
 }

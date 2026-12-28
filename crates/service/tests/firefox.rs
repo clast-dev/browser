@@ -448,6 +448,63 @@ async fn firefox_notes_keep_the_original_element_image_after_an_answer() {
     );
 }
 
+/// #358: a group on explicit refs is answered in parts, each member with its
+/// own picture.
+#[tokio::test]
+async fn a_group_of_firefox_notes_is_answered_in_parts() {
+    use clast_browser_sdk::{NoteImage, NoteStatus};
+
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let tab = ws
+        .open_tab(Some(&format!("{base}/note-group.html")))
+        .await
+        .unwrap();
+    let page = ws.snapshot(&tab).await.unwrap();
+    let at = |name: &str| ref_of(&page.content.text, &format!("button \"{name}\""));
+    let (revision, words) = (page.revision, "Same height");
+    let first = ws
+        .notes()
+        .create_note(&tab, &at("Save"), revision, words, true)
+        .await
+        .unwrap()
+        .note;
+    for name in ["Archive", "Delete"] {
+        ws.notes()
+            .create_grouped_note(&first, &tab, &at(name), revision, words, true)
+            .await
+            .unwrap();
+    }
+    let sent = ws.notes().send_tab_notes(&tab).await.unwrap();
+    assert!(sent.iter().all(|n| n.group.as_ref() == Some(&first)));
+    let mut asked: Vec<_> = (sent.into_iter())
+        .map(|n| (n.note, n.request_revision.unwrap()))
+        .collect();
+    ws.notes()
+        .edit_note(&asked[1].0, asked[1].1, "Same height, and grey")
+        .await
+        .unwrap();
+    let taken = ws.notes().acknowledge_notes_at(&asked).await.unwrap();
+    let codes: Vec<_> = (taken.iter())
+        .map(|t| t.as_ref().err().and_then(|e| e.code()))
+        .collect();
+    assert_eq!(codes, [None, Some(ErrorCode::NoteState), None]);
+    let partly = ws.notes().answer_notes_at(&asked, "Done").await.unwrap();
+    assert!(partly[0].is_ok() && partly[1].is_err() && partly[2].is_ok());
+
+    asked[1].1 += 1;
+    ws.notes().acknowledge_notes_at(&asked[1..2]).await.unwrap();
+    let all = ws.notes().answer_notes_at(&asked, "Done").await.unwrap();
+    for (n, before) in all.iter().zip(&partly) {
+        let n = n.as_ref().unwrap();
+        assert_eq!(n.status, NoteStatus::Answered);
+        assert!(!n.answer.as_ref().unwrap().element_missing);
+        assert!(before.as_ref().map_or(true, |before| before == n));
+        let shot = ws.notes().note_image(&n.note, NoteImage::Answer).await;
+        assert!(shot.unwrap().png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}
+
 /// The owner at the tab picks what no snapshot numbers, for a note on it. A
 /// client that leaves ends its pick.
 #[tokio::test]

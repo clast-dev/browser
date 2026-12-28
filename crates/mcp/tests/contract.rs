@@ -4288,6 +4288,215 @@ async fn a_note_goes_from_the_person_to_the_agent_and_back() {
     );
 }
 
+/// #358: one request about three elements reads as one, and one answer covers
+/// the members it names. A member that changed or whose capture fails stays
+/// open to a second try, which leaves the others' answers alone.
+#[tokio::test]
+async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
+    use clast_browser_sdk::{Client, NoteImage, NoteStatus};
+    let (browser, base) = (browser().await, fixtures().await);
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let socket = browser.state.path().join("browser.sock");
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut agent = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_SOCKET", &socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+
+    let url = format!("{base}/note-group.html");
+    let tab = person.open_tab(Some(&url)).await.unwrap();
+    let snap = person.snapshot(&tab).await.unwrap();
+    let at = |name: &str| ref_of(&snap.content.text, &format!("button \"{name}\""));
+    let words = "Give these the same height";
+    let save = person
+        .notes()
+        .create_note(&tab, &at("Save"), snap.revision, words, true)
+        .await
+        .unwrap()
+        .note;
+    let mut ids = vec![save.clone()];
+    for name in ["Archive", "Delete"] {
+        let note = person
+            .notes()
+            .create_grouped_note(&save, &tab, &at(name), snap.revision, words, true)
+            .await
+            .unwrap();
+        assert_eq!(note.group.as_ref(), Some(&save));
+        ids.push(note.note);
+    }
+    let [save, archive, delete] = <[String; 3]>::try_from(ids).unwrap();
+    person.notes().send_notes().await.unwrap();
+    let private = person
+        .notes()
+        .create_note(&tab, &at("Archive"), snap.revision, "Rename it", false)
+        .await
+        .unwrap();
+
+    let listed = agent.ok("notes", json!({})).await;
+    assert_eq!(listed.matches(words).count(), 1, "{listed}");
+    assert!(
+        listed.contains(&format!("group {save}: 3 notes")),
+        "{listed}"
+    );
+    assert!(!listed.contains("Rename it"), "{listed}");
+    for (id, name) in [(&save, "Save"), (&archive, "Archive"), (&delete, "Delete")] {
+        let element = format!("{id}: - button \"{name}\"");
+        assert!(listed.contains(&element), "{listed}");
+        assert!(
+            listed.contains(&format!("{id} (open) request_revision 2")),
+            "{listed}"
+        );
+    }
+
+    // The person changes one before the agent takes them on.
+    person
+        .notes()
+        .edit_note(&archive, 2, "Also make this one grey")
+        .await
+        .unwrap();
+    let at_two = json!([
+        { "note": save, "request_revision": 2 },
+        { "note": archive, "request_revision": 2 },
+        { "note": delete, "request_revision": 2 },
+    ]);
+    let taken = agent.ok("note_ack", json!({ "notes": at_two })).await;
+    assert!(
+        taken.starts_with(&format!(
+            "acknowledged {save}, {delete}\n{archive} not acknowledged: note_state: "
+        )),
+        "{taken}"
+    );
+    let listed = agent.ok("notes", json!({})).await;
+    assert_eq!(listed.matches(words).count(), 1, "{listed}");
+    let own = format!("for {archive} the person wrote: Also make this one grey");
+    assert!(listed.contains(&own), "{listed}");
+    agent
+        .ok(
+            "note_ack",
+            json!({ "notes": [{ "note": archive, "request_revision": 3 }] }),
+        )
+        .await;
+
+    let press = async |person: &mut Client, name: &str| {
+        let snap = person.snapshot(&tab).await.unwrap();
+        let button = ref_of(&snap.content.text, &format!("button \"{name}\""));
+        person.click(&tab, &button).await.unwrap();
+    };
+    press(&mut person, "Fix heights").await;
+    press(&mut person, "Collapse it").await;
+    let one = json!([{ "note": delete, "request_revision": 2 }]);
+    let text = "All are 44 px high now";
+    let answered = agent
+        .ok("note_answer", json!({ "notes": one, "text": text }))
+        .await;
+    assert_eq!(answered, format!("answered {delete}"));
+    let rest = json!([
+        { "note": save, "request_revision": 2 },
+        { "note": archive, "request_revision": 3 },
+        { "note": delete, "request_revision": 2 },
+    ]);
+    let partly = agent
+        .ok("note_answer", json!({ "notes": rest, "text": text }))
+        .await;
+    assert!(
+        partly.starts_with(&format!(
+            "answered {save}, {delete}\n{archive} not answered: "
+        )),
+        "{partly}"
+    );
+    let before = person.notes().list_notes(true).await.unwrap();
+    let status = |id: &str| before.iter().find(|n| n.note == id).unwrap().status;
+    assert_eq!(status(&archive), NoteStatus::Acknowledged);
+    assert_eq!(status(&save), NoteStatus::Answered);
+
+    press(&mut person, "Expand it").await;
+    // Something to tell a second capture of the answered ones by.
+    person.reload(&tab).await.unwrap();
+    let all = agent
+        .ok("note_answer", json!({ "notes": rest, "text": text }))
+        .await;
+    assert_eq!(all, format!("answered {save}, {archive}, {delete}"));
+    let after = person.notes().list_notes(true).await.unwrap();
+    for note in &after {
+        if note.note == private.note {
+            assert_eq!(
+                (note.status, &note.text),
+                (NoteStatus::Draft, &private.text)
+            );
+            assert_eq!(note.group, None);
+            continue;
+        }
+        assert_eq!(
+            note.status,
+            NoteStatus::Answered,
+            "the reviewer resolves it"
+        );
+        assert!(note.history.is_empty(), "{note:?}");
+        let answer = note.answer.as_ref().unwrap();
+        assert!(answer.screenshot && !answer.element_missing, "{answer:?}");
+        for image in [NoteImage::Pinned, NoteImage::Answer] {
+            let shot = person.notes().note_image(&note.note, image).await.unwrap();
+            assert!(!shot.png.is_empty());
+        }
+        if note.note != archive {
+            let earlier = before.iter().find(|n| n.note == note.note).unwrap();
+            assert_eq!(note, earlier, "an answered member keeps its answer");
+        }
+    }
+
+    let listed = agent.ok("notes", json!({})).await;
+    assert_eq!(listed.matches(text).count(), 1, "{listed}");
+    let request = person
+        .notes()
+        .reply_note(&delete, 2, "Still too low")
+        .await
+        .unwrap();
+    assert_eq!(request.group.as_ref(), Some(&save));
+    let listed = agent.ok("notes", json!({})).await;
+    assert!(listed.contains("; earlier rounds: 1"), "{listed}");
+    let alone = agent.ok("notes", json!({ "note": delete })).await;
+    assert!(alone.contains("earlier rounds (oldest first)"), "{alone}");
+    assert!(
+        alone.contains(words) && !alone.contains(&archive),
+        "{alone}"
+    );
+
+    for (args, why) in [
+        (json!({ "text": "x" }), "give note or notes"),
+        (
+            json!({ "note": save, "notes": rest, "text": "x" }),
+            "give note or notes",
+        ),
+        (
+            json!({ "notes": [], "text": "x" }),
+            "argument notes must be",
+        ),
+        (
+            json!({ "notes": [{ "note": save }], "text": "x" }),
+            "argument notes must be",
+        ),
+    ] {
+        let err = agent.err("note_answer", args).await;
+        assert!(err.contains(why), "{err}");
+    }
+    let old = json!([{ "note": save, "request_revision": 1 }]);
+    let err = agent
+        .err("note_answer", json!({ "notes": old, "text": "x" }))
+        .await;
+    assert!(
+        err.starts_with(&format!("{save} not answered: note_state: ")),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn note_tools_require_acknowledgement_of_the_current_request() {
     let state = tempfile::tempdir().unwrap();
