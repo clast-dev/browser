@@ -276,6 +276,7 @@ async fn host(
     let mut names: Vec<&str> = CAPABILITIES.iter().map(|c| c.name()).collect();
     // [`Lanes`]: the service keeps a change that would wait here.
     names.push("tab_order");
+    names.push("pick_extend");
     if freeze_after.is_some() {
         names.push("freeze");
     }

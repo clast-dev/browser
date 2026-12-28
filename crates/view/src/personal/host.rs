@@ -183,7 +183,7 @@ impl TabHost {
         let capabilities: Vec<&str> = CAPABILITIES
             .iter()
             .map(|c| c.name())
-            .chain(["pointer_hold", "hide_held"])
+            .chain(["pointer_hold", "hide_held", "pick_extend"])
             .collect();
         let (calls, sender) = Host::connect(socket, token, "chromium", &capabilities).await?;
         let shared = Arc::new(Shared {

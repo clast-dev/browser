@@ -243,7 +243,9 @@ impl Picker {
         let state = self.ivars();
         let mut keys = state.keys.borrow_mut();
         let code = event.keyCode();
-        if event.isARepeat() && keys.contains(&code) {
+        // Held arrows walk on. What the pick ended with is over.
+        let walks = state.active.get().is_some() && (123..=126).contains(&code);
+        if event.isARepeat() && keys.contains(&code) && !walks {
             return true;
         }
         keys.remove(&code);
