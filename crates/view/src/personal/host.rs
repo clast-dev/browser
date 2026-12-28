@@ -12,7 +12,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::token;
 use clast_browser_engine::shown::traffic::{
-    OVERLAP, hide_body, hide_brief, hide_details, hide_message, hide_request,
+    hide_body, hide_brief, hide_details, hide_message, hide_request, overlap,
 };
 use clast_browser_engine::shown::{hide_address, hide_described, hide_inspected, hide_shown};
 use clast_browser_engine::{
@@ -991,7 +991,7 @@ impl Shared {
             }
             HostOp::ResponseBody { request, max_bytes } => {
                 let max = usize::try_from(*max_bytes).unwrap_or(usize::MAX);
-                let read = max.saturating_add(OVERLAP);
+                let read = max.saturating_add(overlap(&ctx.typed_passwords(page).await?));
                 let body = ctx.response_body(page, request, read).await?;
                 let passwords = ctx.typed_passwords(page).await?;
                 let body = hide_body(body, max, &passwords).ok_or_else(|| {

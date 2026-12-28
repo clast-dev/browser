@@ -8,11 +8,11 @@ use crate::{
 };
 
 /// How much of a body to read past what is wanted, so that a password across that
-/// limit is whole: as many bytes as the longest value [`WATCH`] reports has
-/// characters.
-///
-/// [`WATCH`]: crate::passwords::WATCH
-pub const OVERLAP: usize = 64 << 10;
+/// limit is whole: a byte of one takes up to 14 when it is escaped in JSON and
+/// then percent-encoded as often as [`hide`] decodes.
+pub fn overlap(passwords: &[String]) -> usize {
+    14 * passwords.iter().map(String::len).max().unwrap_or(0)
+}
 
 pub fn hide_message(message: &mut ConsoleMessage, passwords: &[String]) {
     message.text = hide(&message.text, passwords);
@@ -77,7 +77,7 @@ pub fn hide_brief(brief: &mut BriefTraffic, passwords: &[String]) {
     }
 }
 
-/// `body`, whole or read to [`OVERLAP`] past `max_bytes`, as the service gets it:
+/// `body`, whole or read to [`overlap`] past `max_bytes`, as the service gets it:
 /// text when it is text, binary otherwise, at most `max_bytes` of it, and neither
 /// with a password. `None` for binary bytes that hold one, which cannot be hidden.
 pub fn hide_body(
@@ -102,14 +102,19 @@ pub fn hide_body(
             String::from_utf8(bytes).map_err(|e| e.into_bytes())
         }
     };
+    // The end of a cut body may be a part of a password, and hiding others can
+    // bring it below the limit.
+    let unsure = if body.truncated {
+        overlap(passwords)
+    } else {
+        0
+    };
+    let end = |len: usize| max_bytes.min(len.saturating_sub(unsure));
     let (content, cut) = match text {
         Ok(text) => {
             let mut text = hide(&text, passwords);
             let cut = text.len() > max_bytes;
-            // Hiding can bring the end of a cut text, which may be a part of a
-            // password, below the limit.
-            let unsure = if body.truncated { OVERLAP } else { 0 };
-            let mut end = max_bytes.min(text.len().saturating_sub(unsure));
+            let mut end = end(text.len());
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
@@ -127,7 +132,7 @@ pub fn hide_body(
                 return None;
             }
             let cut = bytes.len() > max_bytes;
-            bytes.truncate(max_bytes);
+            bytes.truncate(end(bytes.len()));
             (BodyContent::Binary(bytes), cut)
         }
     };
@@ -239,7 +244,7 @@ mod tests {
         assert!(cut.truncated);
         assert_eq!(text(cut), "a [s");
         // Nor does the end of a longer body show a part of one.
-        let filler = "x".repeat(OVERLAP);
+        let filler = "x".repeat(overlap(&passwords));
         for content in [
             BodyContent::Text(format!("a hunter2-secret {filler} hunter2-s%")),
             BodyContent::Binary(
@@ -255,12 +260,22 @@ mod tests {
                 content,
                 truncated: true,
             };
-            let shown = hide_body(cut, OVERLAP, &passwords).unwrap();
+            let shown = hide_body(cut, 1 << 10, &passwords).unwrap();
             assert!(shown.truncated);
             let shown = text(shown);
             assert!(shown.starts_with("a [secret] x"), "{}", &shown[..20]);
             assert!(!shown.contains("hunter2"), "{}", shown.len());
         }
+        let cut = ResponseBody {
+            url: "http://a/".into(),
+            content: BodyContent::Binary([b"\0", filler.as_bytes(), b"hunter2-s"].concat()),
+            truncated: true,
+        };
+        let BodyContent::Binary(shown) = hide_body(cut, 1 << 10, &passwords).unwrap().content
+        else {
+            panic!("text")
+        };
+        assert!(!shown.ends_with(b"hunter2-s"), "{}", shown.len());
         // Binary bytes cannot be hidden, so they are not returned.
         let bytes = b"\0\0hunter2-secret\0";
         assert!(body("http://a/", bytes, 1 << 10, &passwords).is_none());
