@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use clast_browser_sdk::{Endpoint, Error, SessionInfo};
-use gpui::{ActivationPolicy, App, Context, QuitMode};
+use gpui::{ActivationPolicy, App, Context, QuitMode, Subscription};
 use gpui_component::Root;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -31,7 +31,8 @@ use crate::alerts::{
 };
 use crate::instance::Request;
 use crate::sessions::POLL_EVERY;
-use crate::status::menu_lines;
+use crate::status::{menu_lines, server_lines};
+use crate::ui::servers::app_servers;
 
 enum Event {
     /// A later launch's request.
@@ -56,6 +57,8 @@ enum Event {
         allow: bool,
     },
     Notify(NotifyEvent),
+    /// What the servers in the list say, each time one of them answered.
+    Servers(alerts::Servers),
 }
 
 struct Ivars {
@@ -355,6 +358,9 @@ pub fn run_app(
     // one and brings back a request that ended.
     let mut polling = false;
     let mut lines = menu_lines(Some(&[]));
+    let mut there = Vec::new();
+    // The servers of the list are asked with or without a window.
+    let mut servers = watch_servers(cx, None);
     let mut joins: Vec<Alert> = Vec::new();
     let mut signins: Vec<Alert> = Vec::new();
 
@@ -371,6 +377,7 @@ pub fn run_app(
                 Event::Poll if polling => {}
                 Event::Poll => {
                     super::profile::keep(&runtime, endpoint());
+                    servers = cx.update(|cx| watch_servers(cx, servers.take()));
                     polling = true;
                     let events = events.clone();
                     let endpoint = endpoint();
@@ -391,12 +398,21 @@ pub fn run_app(
                 Event::Sessions(sessions) => {
                     polling = false;
                     lines = menu_lines(sessions.as_deref());
-                    bar.fill(mtm, &lines, &joins);
+                    bar.fill(mtm, &[&lines[..], &there].concat(), &joins);
                     // A service that did not answer ends nothing.
                     if let Some(sessions) = sessions {
                         let steps = alerts.update(&sessions);
                         cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
                     }
+                }
+                Event::Servers(heard) => {
+                    let new = server_lines(&heard);
+                    if new != there {
+                        there = new;
+                        bar.fill(mtm, &[&lines[..], &there].concat(), &joins);
+                    }
+                    let steps = alerts.update_servers(&heard);
+                    cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
                 }
                 Event::Notify(NotifyEvent::Permission(permission)) => {
                     if let Permission::Unavailable(why) = &permission {
@@ -416,7 +432,7 @@ pub fn run_app(
                         steps.extend(alerts.deliver(join.clone()));
                     }
                     joins = waiting;
-                    bar.fill(mtm, &lines, &joins);
+                    bar.fill(mtm, &[&lines[..], &there].concat(), &joins);
                     cx.update(|cx| apply(cx, steps, notifier.as_ref().ok()));
                 }
                 Event::Signins(waiting) => {
@@ -450,14 +466,33 @@ pub fn run_app(
                     }
                 }
                 Event::Notify(NotifyEvent::Clicked(id)) => {
-                    if let Some((session, target)) = alerts::notification_target(&id) {
-                        cx.update(|cx| open_request(cx, session.to_owned(), target));
-                    }
+                    cx.update(|cx| open_alert(cx, &id));
                 }
             }
         }
     })
     .detach();
+}
+
+/// Reports what the app's servers say, unless `watched` already does. The
+/// list is known once this computer's service is.
+fn watch_servers(cx: &mut App, watched: Option<Subscription>) -> Option<Subscription> {
+    if watched.is_some() {
+        return watched;
+    }
+    let Shared {
+        runtime,
+        endpoint,
+        events,
+    } = cx.global::<Shared>();
+    let (runtime, events) = (runtime.clone(), events.clone());
+    let dir = endpoint().ok()?.state_dir;
+    let servers = app_servers(dir, runtime, cx);
+    let report = move |heard| events.send(Event::Servers(heard)).ok();
+    report(servers.read(cx).heard());
+    Some(cx.observe(&servers, move |servers, cx| {
+        report(servers.read(cx).heard());
+    }))
 }
 
 /// Alerts shown in the window when notifications are unavailable.
@@ -523,13 +558,15 @@ fn apply(cx: &mut App, steps: Vec<Step>, notifier: Option<&Notifier>) {
 
 /// The person clicked a notification: bring a window forward, which the
 /// click allows, and show what the request is about.
-fn open_request(cx: &mut App, session: String, target: alerts::Target) {
+fn open_alert(cx: &mut App, id: &str) {
     handle(cx, Request::Open { activate: true });
     // The window that just came forward shows the join or sign-in prompt.
-    if matches!(target, alerts::Target::Join { .. } | alerts::Target::Signin) {
+    if let Some((_, alerts::Target::Join { .. } | alerts::Target::Signin)) =
+        alerts::notification_target(id)
+    {
         return;
     }
-    with_shell(cx, |shell, cx| shell.reveal_request(session, target, cx));
+    with_shell(cx, |shell, cx| shell.reveal_alert(id, cx));
 }
 
 /// The alert asking the person to approve `request`.

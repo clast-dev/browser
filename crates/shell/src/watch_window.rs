@@ -64,7 +64,7 @@ use crate::instance::{Claim, Request, claim};
 use crate::recording::{self, Source};
 use crate::sessions::{SessionKey, canonical};
 use crate::ui::recording::{RecordingFailed, RecordingView};
-use crate::ui::servers::{Chosen, ServerId, ServerTab, Servers};
+use crate::ui::servers::{Chosen, ServerId, ServerTab, Servers, app_servers};
 use crate::ui::settings::agents::agent_apps;
 use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar, theme};
 use crate::watched_input::dialogs::{
@@ -196,12 +196,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     }
                     if let Some(launches) = launches {
+                        let servers = app_servers(endpoint.state_dir.clone(), tasks.clone(), cx);
                         let background = Background {
                             endpoint,
                             tasks,
                             svg,
                             window: window.into(),
                             requests: Vec::new(),
+                            servers,
+                            waiting: None,
                         };
                         background.start(launches, cx);
                     }
@@ -320,6 +323,14 @@ struct Link {
     svg: SvgRenderer,
 }
 
+/// What an alert opens.
+enum Target {
+    Tab(Box<Link>, Tab),
+    /// The list of sessions with this marked, for a request whose tab cannot
+    /// be watched from here.
+    Server(Chosen),
+}
+
 /// The server of a watched session.
 struct OnServer {
     id: ServerId,
@@ -378,6 +389,15 @@ impl Link {
             tasks,
             svg,
         }
+    }
+
+    fn same_session(&self, other: &Self) -> bool {
+        let server = |link: &Self| link.server.as_ref().map(|on| on.id);
+        // On this computer the time may not be known yet.
+        let known = self.created_ms.zip(other.created_ms);
+        server(self) == server(other)
+            && self.session == other.session
+            && known.is_none_or(|(one, other)| one == other)
     }
 
     /// The service that has the session.
@@ -1261,23 +1281,16 @@ impl WatchWindow {
         }
     }
 
-    /// Watches `target`, a tab of a session on this computer, or goes back to
-    /// the list of sessions. Like a switch to another tab, it never hands
-    /// control back by itself. Nor does it drop a clip the person has yet to
-    /// save, or what they write in a note.
-    fn leave_for(
-        &mut self,
-        target: Option<(String, Tab)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let watched = target.as_ref().is_some_and(|(session, tab)| {
-            self.link.server.is_none()
-                && *session == self.link.session
-                && *tab == self.tab
-                && self.ended.is_none()
-        });
-        if watched {
+    /// Shows `target`, or goes back to the list of sessions where it was left.
+    /// Like a switch to another tab, it never hands control back by itself.
+    /// Nor does it drop a clip the person has yet to save, or what they write
+    /// in a note.
+    fn leave_for(&mut self, target: Option<Target>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Target::Tab(link, tab)) = &target
+            && self.link.same_session(link)
+            && *tab == self.tab
+            && self.ended.is_none()
+        {
             return;
         }
         self.hand_back_offer = None;
@@ -1291,27 +1304,21 @@ impl WatchWindow {
                 self.detach(window, cx);
                 self.recording
                     .update(cx, |recording, cx| recording.discard(window, cx));
+                let chosen = match target {
+                    Some(Target::Tab(link, tab)) => {
+                        replace_view(window, cx, |window, cx| {
+                            WatchWindow::new(*link, tab, window, cx)
+                        });
+                        return;
+                    }
+                    Some(Target::Server(chosen)) => Some(Selected::There(chosen)),
+                    None => self.link.left(),
+                };
                 let home = self.link.home.clone();
                 let (tasks, svg) = (self.link.tasks.clone(), self.link.svg.clone());
-                if let Some((session, tab)) = target {
-                    let link = Link {
-                        home,
-                        server: None,
-                        session,
-                        created_ms: None,
-                        own: false,
-                        tasks,
-                        svg,
-                    };
-                    replace_view(window, cx, |window, cx| {
-                        WatchWindow::new(link, tab, window, cx)
-                    });
-                } else {
-                    let left = self.link.left();
-                    replace_view(window, cx, |window, cx| {
-                        HomeWindow::new(home, tasks, svg, left, window, cx)
-                    });
-                }
+                replace_view(window, cx, |window, cx| {
+                    HomeWindow::new(home, tasks, svg, chosen, window, cx)
+                });
                 return;
             }
         };

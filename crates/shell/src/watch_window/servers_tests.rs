@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine_fake::{DrivingEngine, KeyLog};
 use clast_browser_sdk::{
-    BridgeOptions, Client, DriveInput, Endpoint, ErrorCode, RemoteEndpoint, Tab,
+    BridgeOptions, Client, DriveInput, Endpoint, ErrorCode, HumanReason, RemoteEndpoint, Tab,
 };
 use clast_browser_service::Service;
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
@@ -18,8 +18,10 @@ use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
+use super::background::Background;
 use super::home::{HomeWindow, Selected};
-use super::{Command, Notice, WatchWindow, shown};
+use super::{Command, Link, Notice, Target, WatchWindow, shown};
+use crate::alerts::{self, Alerts, Permission, Step};
 use crate::servers::Server;
 use crate::ui::servers::{Servers, set_app_servers};
 
@@ -389,7 +391,16 @@ fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
     });
 
     // A notification is about the tab of the same name here.
-    let same = (two.browser.session.clone(), two.browser.tab.clone());
+    let link = Link {
+        home: here.browser.endpoint.clone(),
+        server: None,
+        session: two.browser.session.clone(),
+        created_ms: None,
+        own: false,
+        tasks: person.runtime.handle().clone(),
+        svg: person.cx.update(|_, cx| cx.svg_renderer()),
+    };
+    let same = Target::Tab(link.into(), two.browser.tab.clone());
     watched.update_in(person.cx, |view, window, cx| {
         view.leave_for(Some(same), window, cx);
     });
@@ -426,6 +437,137 @@ fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
     assert!(asked.contains("drive"), "{asked:?}");
     let other: Vec<_> = (asked.iter().filter(|op| !viewer.contains(&op.as_str()))).collect();
     assert!(other.is_empty(), "{other:?}");
+}
+
+/// The agents on two servers and here ask with the same ids. Each alert comes
+/// once and opens the tab it is about, with a window or without one.
+#[gpui::test]
+fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
+    let (mut one, mut two) = (Machine::new("one"), Machine::new("two"));
+    let mut here = Machine::new("here");
+    let requests = [&mut one, &mut two, &mut here].map(|machine| {
+        let Browser { agent, tab, .. } = &mut machine.browser;
+        let asked = agent.request_human(tab, HumanReason::Login, None);
+        machine.runtime.block_on(asked).unwrap()
+    });
+    assert!(requests.iter().all(|request| *request == requests[0]));
+    let mut person = Person::new(&[&one, &two], here.browser.endpoint.clone(), cx);
+    let answers = |person: &mut Person, which: [bool; 2]| {
+        person.until("the servers answer, or do not", |person| {
+            let heard = person.servers.read_with(person.cx, |s, _| s.heard());
+            heard.iter().map(|(_, said)| said.is_some()).eq(which)
+        });
+        person.servers.read_with(person.cx, |s, _| s.heard())
+    };
+    let mut told = Alerts::new(Permission::Granted);
+    let heard = answers(&mut person, [true, true]);
+    let ids: Vec<_> = (told.update_servers(&heard).into_iter())
+        .map(|step| match step {
+            Step::Notify(alert) => alert.id(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+
+    // Nothing is said again after the connection is lost.
+    one.lead(None);
+    let heard = answers(&mut person, [false, true]);
+    assert_eq!(told.update_servers(&heard), []);
+    one.lead(Some(one.browser.endpoint.clone()));
+    person.servers.update(person.cx, |servers, cx| {
+        servers.ask_again(servers.id_of(&one.name).unwrap(), cx);
+    });
+    let heard = answers(&mut person, [true, true]);
+    assert_eq!(told.update_servers(&heard), []);
+
+    let sessions = here.runtime.block_on(here.browser.endpoint.list_sessions());
+    let requests = alerts::open_requests(&sessions.unwrap());
+    let on_here = requests[0].id();
+    let mut background = Background {
+        endpoint: here.browser.endpoint.clone(),
+        tasks: person.runtime.handle().clone(),
+        svg: person.cx.update(|_, cx| cx.svg_renderer()),
+        window: person.cx.windows()[0],
+        requests,
+        servers: person.servers.clone(),
+        waiting: None,
+    };
+    // Opened before the server answered: the list shows until it does, and
+    // stays when the person went on to something there.
+    for goes_on in [Some("up"), Some("enter"), None] {
+        person.servers.update(person.cx, |servers, cx| {
+            servers.ask_again(servers.id_of(&two.name).unwrap(), cx);
+        });
+        let app: &mut TestAppContext = person.cx;
+        app.update(|cx| background.show(Some(&ids[1]), cx));
+        app.run_until_parked();
+        app.update(|cx| background.follow(cx));
+        let home = person.home();
+        if let Some(key) = goes_on {
+            person.press(key);
+        }
+        answers(&mut person, [true, true]);
+        let app: &mut TestAppContext = person.cx;
+        app.update(|cx| background.follow(cx));
+        app.run_until_parked();
+        if goes_on.is_some() {
+            assert_eq!(person.home(), home);
+            continue;
+        }
+        let watched = person.watched();
+        watched.read_with(person.cx, |view, _| {
+            assert_eq!(view.link.server.as_ref().unwrap().name, two.name);
+        });
+    }
+    let mut open = |person: &mut Person, id: &str| {
+        // Not from inside the window, which `VisualTestContext::update` is.
+        let app: &mut TestAppContext = person.cx;
+        app.update(|cx| background.show(Some(id), cx));
+        person.cx.run_until_parked();
+        let window = person.cx.windows()[0];
+        let shown = window.update(person.cx, |root, _, cx| {
+            let view = shown::<WatchWindow>(root, cx).expect("a watched tab");
+            let view = view.read(cx);
+            let server = view.link.server.as_ref().map(|on| on.name.clone());
+            (server, view.tab.clone())
+        });
+        shown.unwrap()
+    };
+    let tab = one.browser.tab.clone();
+    let mut check = |person: &mut Person| {
+        for (id, name) in [
+            (&ids[1], Some(&two.name)),
+            (&ids[0], Some(&one.name)),
+            (&on_here, None),
+        ] {
+            let at = (name.cloned(), tab.clone());
+            assert_eq!(open(person, id), at);
+            assert_eq!(open(person, id), at, "again");
+        }
+    };
+    check(&mut person);
+    for id in [&ids[1], &on_here, &ids[0]] {
+        person.cx.windows()[0]
+            .update(person.cx, |_, window, _| window.remove_window())
+            .unwrap();
+        person.cx.run_until_parked();
+        assert!(person.cx.windows().is_empty());
+        let (server, _) = open(&mut person, id);
+        let own = [&one.name, &two.name]
+            .into_iter()
+            .find(|name| id.contains(*name));
+        assert_eq!(server.as_ref(), own);
+    }
+
+    // The person takes a server off the list.
+    person.servers.update(person.cx, |servers, cx| {
+        let id = servers.id_of(&one.name).unwrap();
+        servers.take_off(id, cx);
+    });
+    let heard = person.servers.read_with(person.cx, |s, _| s.heard());
+    let steps = told.update_servers(&heard);
+    assert_eq!(steps, [Step::Withdraw(ids[0].clone())]);
 }
 
 /// This computer's service is stopped all the while.

@@ -342,6 +342,11 @@ impl HomeWindow {
         chosen.map(Selected::There).or_else(here)
     }
 
+    /// Whether the person did nothing since the list opened on `server`.
+    pub(super) fn rests_on(&self, server: &Chosen, cx: &gpui::App) -> bool {
+        self.servers.read(cx).rests_on(server, cx)
+    }
+
     fn choose(&self, selected: Option<Selected>, cx: &mut Context<Self>) {
         let (here, there) = match selected {
             Some(Selected::Here(session)) => (Some(session), None),
