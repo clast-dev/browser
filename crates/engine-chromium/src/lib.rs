@@ -5147,6 +5147,8 @@ struct Opens {
     next: u64,
     /// The popups to open behind the shown tab.
     behind: HashSet<String>,
+    /// The ones that a link opened, for which Chromium names no opener.
+    linked: HashSet<String>,
     /// Each `Page.windowOpen`: its number, the opener's session, and
     /// whether a click or key allowed it, and then behind the shown tab.
     opens: Vec<(u64, String, Option<bool>, Instant)>,
@@ -5325,6 +5327,7 @@ impl Opens {
             if allowed == Some(true) {
                 self.behind.insert(target.clone());
             }
+            self.linked.insert(target.clone());
             self.created.push((n, target, opener, at, decided));
         }
         !self.links.is_empty() || !self.lone_paused.is_empty()
@@ -5362,6 +5365,7 @@ impl Opens {
     fn settle(&mut self, target: &str) {
         self.created.retain(|(_, created, ..)| created != target);
         self.behind.remove(target);
+        self.linked.remove(target);
         self.paused.remove(target);
     }
 
@@ -5738,6 +5742,11 @@ impl ChromiumContext {
                 // opened it, must not be the tab that makes room.
                 Some(opener) => match self.admit(Duration::ZERO).await {
                     Ok(admission) => {
+                        if let Some(files) = self.files.get()
+                            && opens.linked.contains(&target)
+                        {
+                            files.linked(&target, &opener);
+                        }
                         match self
                             .register_target(
                                 target.clone(),

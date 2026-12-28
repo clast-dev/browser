@@ -42,6 +42,7 @@ pub(super) fn intercept_picker() -> (&'static str, Value) {
 
 pub(super) struct Files {
     roots: Arc<Mutex<HashMap<String, Root>>>,
+    links: Links,
     apps: Arc<dyn AppRequests>,
     ready: watch::Receiver<bool>,
     open: Arc<AtomicBool>,
@@ -50,6 +51,10 @@ pub(super) struct Files {
     // Dropping the context ends the receiver in the actor.
     _lifetime: watch::Sender<()>,
 }
+
+/// The targets that a click on a link opened with no opener, each with the tab
+/// that has the link.
+type Links = Arc<Mutex<HashMap<String, TabId>>>;
 
 #[derive(Clone)]
 struct Root {
@@ -100,6 +105,7 @@ impl Files {
         apps: Arc<dyn AppRequests>,
     ) -> Self {
         let roots = Arc::default();
+        let links = Links::default();
         let open = Arc::new(AtomicBool::new(true));
         let active = Arc::default();
         let closes = Arc::default();
@@ -115,6 +121,8 @@ impl Files {
             roots: Arc::clone(&roots),
             documents: HashMap::new(),
             popups: HashMap::new(),
+            links: Arc::clone(&links),
+            clicked: HashMap::new(),
             seen: VecDeque::new(),
             downloads: HashMap::new(),
             pickers: HashSet::new(),
@@ -129,6 +137,7 @@ impl Files {
         tokio::spawn(actor.run(events, ending, ready));
         Self {
             roots,
+            links,
             apps,
             ready: setup,
             open,
@@ -157,6 +166,12 @@ impl Files {
                 shown,
             },
         );
+    }
+
+    /// A click on a link in `tab` opened `target`. To be called before the page
+    /// there may run.
+    pub(super) fn linked(&self, target: &str, tab: &TabId) {
+        lock(&self.links).insert(target.to_owned(), tab.clone());
     }
 
     pub(super) fn opening(&self, session: &str, opening: bool) {
@@ -212,6 +227,10 @@ struct Actor {
     /// Downloads can leave an opener through a target that never shows a
     /// page. Until it commits, the requester is the opener's frame.
     popups: HashMap<String, Source>,
+    /// The same for a target that a link opened: Chromium names no opener.
+    links: Links,
+    /// The document of each tab in which a link was last clicked for a tab.
+    clicked: HashMap<TabId, Source>,
     seen: VecDeque<String>,
     downloads: HashMap<String, watch::Sender<Progress>>,
     pickers: HashSet<(String, u64)>,
@@ -482,6 +501,14 @@ impl Actor {
             ("Target.targetDestroyed", None) => {
                 if let Some(target) = p["targetId"].as_str() {
                     self.popups.remove(target);
+                    lock(&self.links).remove(target);
+                }
+            }
+            (crate::cdp::LINK_OPENS, Some(session)) => {
+                let frame = p["frameId"].as_str().and_then(|frame| self.frame(frame));
+                let from = frame.map(|frame| frame.source.clone());
+                if let Some(from) = from.or_else(|| self.session(session)) {
+                    self.clicked.insert(from.tab.clone(), from);
                 }
             }
             ("Page.fileChooserOpened", Some(session)) => self.picker(session, p),
@@ -599,6 +626,7 @@ impl Actor {
             self.apps.cancel(Some(&root.tab));
             // Nothing would cancel a request made for this tab from now on.
             self.popups.retain(|_, from| from.tab != root.tab);
+            self.clicked.remove(&root.tab);
             self.documents
                 .retain(|_, doc| doc.frame.source.tab != root.tab);
             if remove {
@@ -682,7 +710,10 @@ impl Actor {
         let document = frame.and_then(|frame| self.frame(frame));
         let opener = frame
             .filter(|_| root.as_ref().is_none_or(|root| !root.shown))
-            .and_then(|frame| self.popups.get(frame));
+            .and_then(|frame| {
+                let link = || self.clicked.get(lock(&self.links).get(frame)?);
+                self.popups.get(frame).or_else(link)
+            });
         let from = if let Some(from) = opener {
             Some(from.clone())
         } else if let Some(root) = &root {
@@ -1187,6 +1218,8 @@ mod tests {
             roots: Arc::default(),
             documents: HashMap::new(),
             popups: HashMap::new(),
+            links: Arc::default(),
+            clicked: HashMap::new(),
             seen: VecDeque::new(),
             downloads: HashMap::new(),
             pickers: HashSet::new(),
@@ -1251,6 +1284,28 @@ mod tests {
         commit(&mut actor, "SA", "A", "https://two.test");
         target(&mut actor, "Target.targetInfoChanged");
         assert_eq!(download(&mut actor, &app), asked("t1", "https://one.test"));
+    }
+
+    /// Chromium names no opener for the tab of a Ctrl+click.
+    #[test]
+    fn a_download_from_a_clicked_link_counts_as_the_document_with_the_link() {
+        for gone in [false, true] {
+            let (mut actor, app) = opened(false);
+            actor.popups.clear();
+            let link = json!({ "frameId": "A", "disposition": "newTab" });
+            send(&mut actor, Some("SA"), crate::cdp::LINK_OPENS, link);
+            lock(&actor.links).insert("B".into(), TabId("t1".into()));
+            // The page with the link moves on before the download begins.
+            commit(&mut actor, "SA", "A", "https://two.test");
+            if gone {
+                send(&mut actor, Some("SA"), "Inspector.detached", json!({}));
+            }
+            let (tab, origin) = match gone {
+                true => ("t2", "null"),
+                false => ("t1", "https://one.test"),
+            };
+            assert_eq!(download(&mut actor, &app), asked(tab, origin));
+        }
     }
 
     #[test]

@@ -1517,17 +1517,20 @@ fn read_loop(
             }
             if method == LINK_OPENS {
                 let new = matches!(params["disposition"].as_str(), Some("newTab" | "newWindow"));
-                let asks = session.filter(|_| new).and_then(|session| {
+                let asks = session.as_ref().filter(|_| new).and_then(|session| {
                     let mut tracked = lock(&revisions);
-                    let page = page_of(&mut tracked, &session)?;
+                    let page = page_of(&mut tracked, session)?;
                     let behind = page.gesture.take(true);
                     Some(Event {
                         session: Some(page.session.clone()),
-                        method,
+                        method: method.clone(),
                         params: json!({ "userGesture": behind.is_some(), "behind": behind }),
                     })
                 });
                 if let (Some(asks), Some(commands)) = (asks, commands.upgrade()) {
+                    if asks.params["userGesture"] == true {
+                        commands.file_event(session.as_deref(), &method, &params);
+                    }
                     commands.held_page(&asks);
                 }
                 continue;
