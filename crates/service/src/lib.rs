@@ -11272,60 +11272,59 @@ async fn set_note_markers<C: Context>(
         _ => None,
     };
     let replace = || async {
-        let (revision, markers, unresolved, elsewhere, groups) =
-            if kept.is_empty() && picked.is_none() {
-                (None, Vec::new(), false, Vec::new(), Vec::new())
-            } else {
-                let snapshot = ws.snapshot(&tab).await?;
-                let mut targets = kept.clone();
-                for (_, anchor) in &mut targets {
-                    anchor.check_ref(ws, &tab, &snapshot).await;
+        let mut unresolved = false;
+        let (revision, markers, elsewhere, groups) = if kept.is_empty() && picked.is_none() {
+            (None, Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let snapshot = ws.snapshot(&tab).await?;
+            let mut targets = kept.clone();
+            for (_, anchor) in &mut targets {
+                anchor.check_ref(ws, &tab, &snapshot).await;
+            }
+            let notes::Markers {
+                mut markers,
+                by_dom,
+                elsewhere,
+            } = notes::markers(&snapshot, &targets);
+            for (note, dom) in by_dom {
+                if let Some(r#ref) = find_anchor(ws, &tab, dom).await? {
+                    let note = note.to_owned();
+                    markers.push(clast_browser_engine::MarkerTarget {
+                        note,
+                        r#ref,
+                        ..Default::default()
+                    });
                 }
-                let notes::Markers {
-                    mut markers,
-                    by_dom,
-                    elsewhere,
-                } = notes::markers(&snapshot, &targets);
-                for (note, dom) in by_dom {
-                    if let Some(r#ref) = find_anchor(ws, &tab, dom).await? {
-                        let note = note.to_owned();
-                        markers.push(clast_browser_engine::MarkerTarget {
-                            note,
-                            r#ref,
-                            ..Default::default()
-                        });
+            }
+            unresolved = markers.len() + elsewhere.len() < kept.len();
+            markers.sort_by_key(|marker| ids.iter().position(|id| id == &marker.note));
+            let (mut markers, groups) = merge_note_markers(markers, outline.as_ref());
+            // A pick from an earlier page outlines nothing.
+            if let Some((r#ref, revision, others)) = picked
+                && revision == snapshot.revision
+            {
+                let mut selection = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for (index, r#ref) in others.iter().chain([r#ref]).enumerate() {
+                    if !seen.insert(r#ref) || !ws.has_picked_ref(&tab, r#ref, revision).await? {
+                        selection.clear();
+                        break;
                     }
+                    selection.push(clast_browser_engine::MarkerTarget {
+                        note: if others.is_empty() {
+                            String::new()
+                        } else {
+                            (index + 1).to_string()
+                        },
+                        r#ref: r#ref.clone(),
+                        outline: true,
+                        ..Default::default()
+                    });
                 }
-                let unresolved = markers.len() + elsewhere.len() < kept.len();
-                markers.sort_by_key(|marker| ids.iter().position(|id| id == &marker.note));
-                let (mut markers, groups) = merge_note_markers(markers, outline.as_ref());
-                // A pick from an earlier page outlines nothing.
-                if let Some((r#ref, revision, others)) = picked
-                    && revision == snapshot.revision
-                {
-                    let mut selection = Vec::new();
-                    let mut seen = std::collections::HashSet::new();
-                    for (index, r#ref) in others.iter().chain([r#ref]).enumerate() {
-                        if !seen.insert(r#ref) || !ws.has_picked_ref(&tab, r#ref, revision).await? {
-                            selection.clear();
-                            break;
-                        }
-                        selection.push(clast_browser_engine::MarkerTarget {
-                            note: if others.is_empty() {
-                                String::new()
-                            } else {
-                                (index + 1).to_string()
-                            },
-                            r#ref: r#ref.clone(),
-                            outline: true,
-                            ..Default::default()
-                        });
-                    }
-                    markers.extend(selection);
-                }
-                let revision = Some(snapshot.revision);
-                (revision, markers, unresolved, elsewhere, groups)
-            };
+                markers.extend(selection);
+            }
+            (Some(snapshot.revision), markers, elsewhere, groups)
+        };
         let placement = ws
             .set_note_markers(&tab, revision, &markers, unresolved)
             .await?;
