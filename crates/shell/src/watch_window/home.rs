@@ -308,11 +308,6 @@ impl HomeWindow {
                 }
                 self.message = message;
                 let before = std::mem::replace(&mut self.connection, connection);
-                let rows = |list: Option<&[SessionInfo]>| list.map(<[_]>::len);
-                if rows(self.view.read(cx).list()) != rows(sessions.as_deref()) {
-                    // The servers under them move.
-                    self.servers.update(cx, |view, cx| view.show_again(cx));
-                }
                 self.view.update(cx, |view, cx| {
                     // Stats read while the first one opened stay.
                     if before != 0 && before != connection {
@@ -436,6 +431,8 @@ impl HomeWindow {
             "h" if control => self.show_history(true, window, cx),
             "u" if control => self.show_usage(window, cx),
             "z" if control => self.undo_last(cx),
+            // A click elsewhere took the keys from it.
+            "escape" => servers.update(cx, |view, cx| view.close_form(cx)),
             "enter" | "space" if event.is_held => return,
             "delete" | "r" | "p" if event.is_held || modifiers.modified() => return,
             "enter" | "space" if there => servers.update(cx, |view, cx| view.open_chosen(cx)),
@@ -570,7 +567,11 @@ impl Render for HomeWindow {
         let button = |id: &'static str, label: &'static str| {
             Button::new(id).ghost().small().label(label).flex_shrink_0()
         };
-        let mut waiting = self.view.update(cx, |view, cx| view.waiting(cx));
+        let among_servers = !self.servers.read(cx).is_empty(cx);
+        let mut waiting = self.view.update(cx, |view, cx| {
+            view.among_servers = among_servers;
+            view.waiting(cx)
+        });
         waiting.extend(self.servers.update(cx, |view, cx| view.waiting(cx)));
         let refused = self.refused.as_ref();
         let refused = refused.map(|error| line(error).text_color(theme::NEGATIVE));
@@ -1261,19 +1262,43 @@ mod tests {
         let kept = || crate::servers::load(state.path()).unwrap();
         assert_eq!(kept()[1].browser.as_deref(), Some("/opt/x"));
 
-        servers.update(cx, |servers, cx| {
-            let failed = Failure {
-                short: "not installed",
-                message: "It has no clast-browser.".into(),
-                needs_path: true,
-            };
-            servers.answer(1, Answer::Failed(failed), cx);
-        });
-        cx.run_until_parked();
+        let fail = |cx: &mut VisualTestContext| {
+            servers.update(cx, |servers, cx| {
+                let failed = Failure {
+                    short: "not installed",
+                    message: "It has no clast-browser.".into(),
+                    needs_path: true,
+                };
+                servers.answer(1, Answer::Failed(failed), cx);
+            });
+            cx.run_until_parked();
+        };
+        fail(cx);
+        let form = |cx: &mut VisualTestContext| cx.debug_bounds("server-form").is_some();
+        let elsewhere = |cx: &mut VisualTestContext| {
+            let bottom = home.read_with(cx, |home, _| home.scroll.bounds().bottom());
+            cx.simulate_click(point(px(20.), bottom - px(4.)), Modifiers::none());
+            cx.run_until_parked();
+        };
         press(cx, "p");
-        assert!(cx.debug_bounds("server-form").is_some());
+        cx.simulate_input("/new");
+        elsewhere(cx);
+        press(cx, "p");
+        cx.simulate_input("er");
+        let text = home.read_with(cx, |home, cx| home.servers.read(cx).typed(cx));
+        assert_eq!(text.as_deref(), Some("/opt/x/newer"));
+        elsewhere(cx);
+        press(cx, "escape");
+        assert!(!form(cx));
+        press(cx, "p");
+        cx.simulate_input("/y");
+        press(cx, "enter");
+        assert_eq!(kept()[1].browser.as_deref(), Some("/opt/x/y"));
+        fail(cx);
+        press(cx, "p");
+        assert!(form(cx));
         click(cx, "server-devbox");
-        assert!(cx.debug_bounds("server-form").is_none());
+        assert!(!form(cx));
         press(cx, "space");
         assert!(kept()[1].open, "the page has the keys again");
     }
@@ -1301,6 +1326,26 @@ mod tests {
         in_view(cx, "session-there");
         list(cx, Ok(many().collect()));
         in_view(cx, "session-there");
+        // As many rows, and each is higher.
+        let taller = || {
+            many().map(|session| SessionInfo {
+                open_tabs: ["t1", "t2", "t3"].map(str::to_owned).to_vec(),
+                ..session
+            })
+        };
+        list(cx, Ok(taller().collect()));
+        in_view(cx, "session-there");
+
+        // The person looks at something else.
+        let offset =
+            |cx: &mut VisualTestContext| home.read_with(cx, |home, _| home.scroll.offset());
+        home.update(cx, |home, cx| {
+            home.scroll.set_offset(point(px(0.), px(-100.)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        list(cx, Ok(many().collect()));
+        assert_eq!(offset(cx).y, px(-100.));
 
         press(cx, "down");
         in_view(cx, "server-buildbox");

@@ -1,7 +1,6 @@
 //! The agents' sessions, Active and Settled, with their tabs to watch, End,
 //! Undo and Revive.
 
-use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -18,7 +17,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{reveal, theme};
+use super::{InView, reveal, theme};
 use crate::sessions::{self, Change, Ended, Groups, Row, SessionKey, UNDO_FOR, unix_ms};
 
 /// The most the open section takes from a sidebar.
@@ -86,8 +85,8 @@ pub(crate) struct SessionsView {
     marked: Vec<SessionKey>,
     /// The session the keys chose on a page.
     pub selected: Option<SessionKey>,
-    /// The next drawing brings the chosen session into view.
-    reveal: Rc<Cell<bool>>,
+    /// Keeps the chosen session in view.
+    reveal: Rc<InView>,
 
     // The window sets these before it draws the view.
     /// Whether the section is open; a page always is.
@@ -109,6 +108,8 @@ pub(crate) struct SessionsView {
     /// Whose sessions these are, when the view is a server's
     /// ([`super::servers`]): that draws the header, and scrolls the list.
     pub server: Option<SharedString>,
+    /// Whether these are this computer's and the page has servers, too.
+    pub among_servers: bool,
     /// What the list says without a session.
     pub nothing: SharedString,
 }
@@ -145,6 +146,7 @@ impl SessionsView {
                 Tooltip::element(hint).build(window, cx)
             }),
             server: None,
+            among_servers: false,
             nothing: match layout {
                 Layout::Page => "No sessions yet. An agent's session shows here once it starts.",
                 Layout::Section => "No sessions",
@@ -170,7 +172,7 @@ impl SessionsView {
         // The chosen session stays in view when the order changes.
         let place = self.selected_place(cx);
         if place.is_some() && place != before {
-            self.reveal.set(true);
+            self.reveal.want(true);
         }
         cx.notify();
     }
@@ -468,9 +470,14 @@ impl SessionsView {
 
     /// Chooses this session, or none.
     pub fn choose(&mut self, session: Option<SessionKey>, cx: &mut Context<Self>) {
-        self.reveal.set(session.is_some());
+        self.reveal.want(session.is_some());
         self.selected = session;
         cx.notify();
+    }
+
+    /// The chosen session may move out of view now.
+    pub fn let_go(&self) {
+        self.reveal.let_go();
     }
 
     /// How many sessions the service is about to end.
@@ -623,9 +630,13 @@ impl SessionsView {
             )
     }
 
-    /// The server, for what a page shows apart from its name.
-    fn on_server(&self) -> Option<&SharedString> {
-        (self.server.as_ref()).filter(|_| self.layout == Layout::Page)
+    /// Which computer it is, for what a page shows apart from its name.
+    fn computer(&self) -> Option<&str> {
+        match self.layout {
+            Layout::Page if self.among_servers => Some("this computer"),
+            Layout::Page => self.server.as_deref(),
+            Layout::Section => None,
+        }
     }
 
     fn undo_line(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -634,8 +645,8 @@ impl SessionsView {
         } else {
             "Session ended"
         };
-        let ended = match self.on_server() {
-            Some(server) => format!("{ended} on {server}"),
+        let ended = match self.computer() {
+            Some(computer) => format!("{ended} on {computer}"),
             None => ended.to_owned(),
         };
         Some(
@@ -713,7 +724,7 @@ impl SessionsView {
             .bg(theme::SURFACE_3)
             .text_size(theme::ui(theme::TEXT_XS))
             .text_color(theme::FG)
-            .children(self.on_server().map(|server| format!("On {server}")))
+            .children(self.computer().map(|computer| format!("On {computer}")))
             .child(sessions::delete_warning(row, working))
             .child(
                 div()

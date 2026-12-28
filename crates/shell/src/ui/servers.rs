@@ -5,7 +5,6 @@
 //! therefore has a [`SessionsView`] of its own, and everything the views ask
 //! for names the server it is for.
 
-use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -27,7 +26,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use super::sessions::{
     GIVES_WAY, Hint, Layout, SECTION_HEIGHT, SessionsEvent, SessionsView, neighbor,
 };
-use super::{reveal, theme};
+use super::{InView, reveal, theme};
 use crate::servers::{self, Answer, Asked, Device, Failure, Server};
 use crate::sessions::{Change, SessionKey};
 
@@ -375,8 +374,8 @@ pub(crate) struct ServersView {
     scroll: ScrollHandle,
     /// On a page.
     chosen: Option<Chosen>,
-    /// The next drawing brings the chosen server or the form into view.
-    reveal: Rc<Cell<bool>>,
+    /// Keeps the chosen server or the form in view.
+    reveal: Rc<InView>,
     _servers: Subscription,
 
     // The window sets these before it draws the view.
@@ -474,13 +473,8 @@ impl ServersView {
         if of.is_some_and(|id| !servers.read(cx).is_open(id)) {
             self.close_form(cx);
         }
-        // Where the keys are, and whether something above that changes its
-        // height by itself.
-        let at = of.or(self.chosen.as_ref().map(|chosen| chosen.server.0));
-        let (mut above, mut moved) = (at.is_some(), false);
         let known: Vec<_> = servers.read(cx).entries.iter().map(|e| e.id).collect();
         for (place, id) in known.into_iter().enumerate() {
-            above &= at != Some(id);
             if self.sections.get(place).is_none_or(|s| s.id != id) {
                 let section = self.section(id, cx);
                 self.sections.insert(place, section);
@@ -502,17 +496,14 @@ impl ServersView {
             let before = std::mem::replace(&mut self.sections[place].answered, answered);
             if answered && !before && self.has_chosen(id) {
                 // The keys are at its name: what it says shows under that.
-                self.reveal.set(true);
+                self.reveal.want(true);
             }
             if matches!(entry.answer, Some(Answer::Failed(_))) {
                 // That says why nothing works there now.
                 let refused = &mut self.sections[place].refused;
                 refused.take_if(|refused| !refused.of_list);
             }
-            let open = entry.server.open;
             let sessions = self.sections[place].sessions.clone();
-            let rows = |view: &SessionsView| view.list().map(<[_]>::len);
-            let had = rows(sessions.read(cx));
             sessions.update(cx, |view, cx| match list {
                 Some((list, nothing)) => {
                     view.nothing = nothing.into();
@@ -520,11 +511,6 @@ impl ServersView {
                 }
                 None => view.disconnect(cx),
             });
-            let changed = answered != before || rows(sessions.read(cx)) != had;
-            moved |= above && open && changed;
-        }
-        if moved {
-            self.show_again(cx);
         }
         cx.notify();
     }
@@ -705,20 +691,8 @@ impl ServersView {
                 .update(cx, |view, cx| view.choose(session, cx));
         }
         self.reveal
-            .set(chosen.as_ref().is_some_and(|c| c.session.is_none()));
+            .want(chosen.as_ref().is_some_and(|c| c.session.is_none()));
         self.chosen = chosen;
-        cx.notify();
-    }
-
-    /// Brings the open form, or else what the keys chose, back into view once
-    /// what is above it took another height.
-    pub fn show_again(&self, cx: &mut Context<Self>) {
-        match self.target(cx) {
-            Some((_, Some(sessions))) if self.form.is_none() => {
-                sessions.update(cx, |view, cx| view.choose(view.selected.clone(), cx));
-            }
-            _ => self.reveal.set(true),
-        }
         cx.notify();
     }
 
@@ -815,6 +789,11 @@ impl ServersView {
     }
 
     fn toggle(&mut self, id: u64, cx: &mut Context<Self>) {
+        // The person looks at this one now, not at what the keys chose.
+        self.reveal.let_go();
+        for section in &self.sections {
+            section.sessions.read(cx).let_go();
+        }
         let servers = self.servers.clone();
         let done = servers.update(cx, |servers, cx| servers.toggle(id, cx));
         self.kept(id, done, cx);
@@ -855,7 +834,7 @@ impl ServersView {
             let _ = view.update(cx, |view, cx| {
                 if let Some(form) = &mut view.form {
                     form.devices = devices;
-                    view.reveal.set(true);
+                    view.reveal.want(true);
                     cx.notify();
                 }
             });
@@ -875,6 +854,12 @@ impl ServersView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal.want(true);
+        cx.notify();
+        if let Some(form) = self.form.as_ref().filter(|form| form.of == of) {
+            // It is open and only lost the keys.
+            return form.input.update(cx, |input, cx| input.focus(window, cx));
+        }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let events = cx.subscribe_in(&input, window, |view, _, event, _, cx| match event {
             InputEvent::PressEnter { .. } => view.submit(cx),
@@ -895,7 +880,7 @@ impl ServersView {
             _events: events,
             _devices: None,
         });
-        self.reveal.set(true);
+        self.reveal.want(true);
         cx.notify();
     }
 
@@ -962,10 +947,12 @@ impl ServersView {
         }
     }
 
-    fn close_form(&mut self, cx: &mut Context<Self>) {
-        self.form = None;
-        cx.emit(ServersEvent::Closed);
-        cx.notify();
+    /// Closes the form, if one is open, and gives the keys back.
+    pub fn close_form(&mut self, cx: &mut Context<Self>) {
+        if self.form.take().is_some() {
+            cx.emit(ServersEvent::Closed);
+            cx.notify();
+        }
     }
 
     /// Where the connections to the servers run.
@@ -984,6 +971,13 @@ impl ServersView {
     pub fn listed(&self, cx: &App) -> Vec<usize> {
         let listed = |s: &Section| s.sessions.read(cx).list().map_or(0, <[_]>::len);
         self.sections.iter().map(listed).collect()
+    }
+
+    /// What the form has in its field, for the windows' tests.
+    #[cfg(test)]
+    pub fn typed(&self, cx: &App) -> Option<SharedString> {
+        let form = self.form.as_ref()?;
+        Some(form.input.read(cx).value())
     }
 
     #[cfg(test)]
@@ -1354,8 +1348,8 @@ impl Render for ServersView {
                     // With what the server says. The form comes into view
                     // with the same mark.
                     .when(self.has_chosen(section.id) && self.form.is_none(), |part| {
-                        let (page, wanted) = (self.scroll.clone(), self.reveal.clone());
-                        part.relative().child(reveal(page, wanted, Pixels::ZERO))
+                        let (page, kept) = (self.scroll.clone(), self.reveal.clone());
+                        part.relative().child(reveal(page, kept, Pixels::ZERO))
                     })
                     .child(header)
                     .children(form)
@@ -1516,8 +1510,8 @@ mod tests {
             assert_eq!(window.read(|cx| error(view.read(cx))).as_deref(), Some(why));
             window.simulate_input("x");
             assert_eq!(window.read(|cx| error(view.read(cx))), None);
+            window.simulate_keystrokes("escape");
         }
-        window.simulate_keystrokes("escape");
         assert!(window.read(|cx| view.read(cx).form.is_none()));
         assert_eq!(names(&view, window), ["devbox"]);
         assert_eq!(servers::load(dir.path()), Ok(vec![Server::new("devbox")]));
@@ -1670,6 +1664,17 @@ mod tests {
         window.run_until_parked();
         let kept = servers::load(dir.path()).unwrap();
         assert_eq!(kept[0].browser.as_deref(), Some("~/bin/clast-browser"));
+        let changed = |events: &Events| {
+            assert!(
+                matches!(
+                    events.take()[..],
+                    [ServersEvent::Closed, ServersEvent::Removed(_)]
+                        | [ServersEvent::Removed(_), ServersEvent::Closed]
+                ),
+                "nothing of the old connection shows any longer"
+            );
+        };
+        changed(&events);
         // There is something else, whatever the server says of it.
         answer(&view, 0, failure(false), window);
         click(window, "server-path");
@@ -1678,15 +1683,7 @@ mod tests {
         window.run_until_parked();
         let kept = servers::load(dir.path()).unwrap();
         assert_eq!(kept[0].browser.as_deref(), Some("~/bin/clast-browser2"));
-        events.borrow_mut().truncate(2);
-        assert!(
-            matches!(
-                events.take()[..],
-                [ServersEvent::Closed, ServersEvent::Removed(_)]
-                    | [ServersEvent::Removed(_), ServersEvent::Closed]
-            ),
-            "nothing of the old connection shows any longer"
-        );
+        changed(&events);
     }
 
     /// It shows only in the app that hosts it, on the server.
