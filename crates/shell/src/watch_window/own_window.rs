@@ -207,12 +207,17 @@ impl OwnWindow {
         let row = own.frame().active().cloned();
         let shown = row.as_ref().map(|row| row.tab.clone());
         let blank = row.as_ref().is_some_and(|row| row.url == "about:blank");
+        let mut rows = own.frame().tabs().iter();
+        let at = rows.position(|row| Some(&row.tab) == shown.as_ref());
         let switched = shown != self.shown;
         if switched {
             self.leave_page(window, cx);
             self.leaving = Leaving::No;
             self.error = None;
             self.shown = shown;
+            if let Some(at) = at {
+                self.tabs.read(cx).scroll_to_item(at);
+            }
         }
         self.leaving = match (self.leaving, &row) {
             (Leaving::Asked | Leaving::Loading, Some(row)) if blank && row.loading => {
@@ -1315,7 +1320,7 @@ mod tests {
         window.answer(TabCommand::Open(None), Some("No room."));
         assert!(window.cx.debug_bounds("notice").is_some());
         window.change(|frame| arrive(frame, "t1", "about:blank"));
-        assert!(!window.has_page(), "a later tab goes nowhere by itself");
+        assert_eq!(window.loads(), 0, "a later tab goes nowhere by itself");
     }
 
     #[gpui::test]
@@ -1628,12 +1633,35 @@ mod tests {
             arrive(frame, "t1", "about:blank");
             frame.tabs.select(&Tab("t1".into()));
         });
-        assert!(!window.has_page() && !window.page_has_keys());
-        window.change(|frame| frame.tabs.tab_mut("t1").unwrap().loading = true);
-        assert!(window.has_page(), "it has nothing to start from");
+        for loading in [true, false] {
+            window.change(|frame| frame.tabs.tab_mut("t1").unwrap().loading = loading);
+            assert!(!window.shows_home(), "the page may have written into it");
+            assert!(window.has_page() && window.page_has_keys());
+        }
         window.change(|frame| arrive(frame, "t1", TWO));
         assert!(window.page_has_keys());
         assert_eq!(window.address(), TWO);
+    }
+
+    #[gpui::test]
+    fn the_shown_tab_is_in_view_in_a_long_list(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE; 40]);
+        let mut in_view = |keys, row| {
+            window.cx.simulate_keystrokes(keys);
+            for command in window.asked.commands() {
+                let TabCommand::Select(tab) = command else {
+                    panic!("{command:?}");
+                };
+                window.change(|frame| assert!(frame.tabs.select(&tab)));
+            }
+            let bounds = window.cx.debug_bounds(row).unwrap();
+            assert!(
+                bounds.top() > gpui::px(0.) && bounds.bottom() < gpui::px(650.),
+                "{row}"
+            );
+        };
+        in_view("ctrl-shift-tab", "tab-t39");
+        in_view("ctrl-tab", "tab-t0");
     }
 
     #[gpui::test]

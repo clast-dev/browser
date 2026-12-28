@@ -266,14 +266,14 @@ impl OwnTabs {
         self.opening > 0
     }
 
-    /// Whether the start page is in the shown tab, or there is no tab. A tab
-    /// that a page opened loads something from its first moment.
+    /// Whether the start page is in the shown tab, or there is no tab. A blank
+    /// tab that a page opened can have what that page wrote into it.
     pub fn starts_blank(&self) -> bool {
         let Some(row) = self.frame.active() else {
             return true;
         };
         let by_person = self.is_opening() || self.opened.contains(&row.tab.0);
-        row.url == "about:blank" && (by_person || !row.loading)
+        row.url == "about:blank" && by_person
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -741,6 +741,9 @@ impl OwnTabs {
             endpoint: self.endpoint.clone(),
         });
         self.change(change, cx);
+        let tabs = self.frame.tabs().iter();
+        self.opened.extend(tabs.map(|row| row.tab.0.clone()));
+        cx.notify();
         tests::Asked(asked)
     }
 
