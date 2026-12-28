@@ -316,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_scan_of_the_default_range_is_quick_and_lists_both_families() {
+    async fn a_scan_of_the_default_range_waits_for_no_closed_port_and_lists_both_families() {
         let discovery = Discovery {
             routes: None,
             ports: parse_ports(Key::PortRange.default_text()).unwrap(),
@@ -336,24 +336,17 @@ mod tests {
                 break (v4, v6, held);
             }
         };
-        // The quickest of a few: a busy machine can hold up any one.
-        let mut quickest = Duration::MAX;
-        for _ in 0..3 {
-            let started = Instant::now();
-            let list = discovery.list(&[]).await;
-            quickest = quickest.min(started.elapsed());
-            for server in [&v4, &v6] {
-                let url = format!("http://{}", server.local_addr().unwrap());
-                let mut listed = list.iter().flat_map(|project| &project.servers);
-                assert!(listed.any(|entry| entry.url == url), "{url}: {list:?}");
-            }
+        let started = Instant::now();
+        let list = discovery.list(&[]).await;
+        let took = started.elapsed();
+        for server in [v4, v6] {
+            let url = format!("http://{}", server.local_addr().unwrap());
+            let mut listed = list.iter().flat_map(|project| &project.servers);
+            assert!(listed.any(|entry| entry.url == url), "{url}: {list:?}");
         }
-        println!("a scan of the default range took {quickest:?}");
-        // Only Windows can make closed ports slow.
-        assert!(
-            !cfg!(windows) || quickest < Duration::from_secs(2),
-            "{quickest:?}"
-        );
+        // Under a second alone, and about two beside the other tests. Closed
+        // ports that use up their timeouts make it 27.
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
     struct PortEngine([u16; 1]);

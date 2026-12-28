@@ -392,6 +392,8 @@ try {
     Await "site $($site.Port) is served" { Test-Connection $site.Ip -TcpPort $site.Port -Quiet } | Out-Null
     Check "nobody else has port $($site.Port)" (-not $servers[-1].HasExited) 'the server ended'
   }
+  # Wide enough to show every server without scrolling.
+  [void][Desk]::SetWindowPos($script:window, 0, 10, 10, 1000, 700, 4)
   foreach ($site in $sites) {
     [Desk]::Press(0x11, 0x54)
     # The longest a scan may take. The capture shows what is listed by then.
@@ -405,6 +407,7 @@ try {
     [Desk]::Press(0x11, 0x57)
     Await 'Ctrl+W closes its tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
   }
+  [void][Desk]::SetWindowPos($script:window, 0, 40, 40, 720, 520, 4)
   ClickAt 26 21
   Start-Sleep 1
   Capture 'own-left'
