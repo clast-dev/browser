@@ -1,6 +1,7 @@
 //! The agents' sessions, Active and Settled, with their tabs to watch, End,
 //! Undo and Revive.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{scrollbar, theme};
+use super::{reveal, theme};
 use crate::sessions::{self, Change, Ended, Groups, Row, SessionKey, UNDO_FOR, unix_ms};
 
 /// The most the open section takes from a sidebar.
@@ -50,8 +51,9 @@ pub(crate) enum SessionsEvent {
 pub(crate) enum Layout {
     /// A section of a sidebar that opens under its header.
     Section,
-    /// A screen of its own. It says what an agent asks for, and a click on a
-    /// row or a key watches its tab.
+    /// A part of a screen that the window scrolls. It says what an agent asks
+    /// for, and a click on a row or a key watches its tab. The window draws
+    /// [`SessionsView::waiting`] where it stays in view.
     Page,
 }
 
@@ -84,7 +86,8 @@ pub(crate) struct SessionsView {
     marked: Vec<SessionKey>,
     /// The session the keys chose on a page.
     pub selected: Option<SessionKey>,
-    scroll: ScrollHandle,
+    /// The next drawing brings the chosen session into view.
+    reveal: Rc<Cell<bool>>,
 
     // The window sets these before it draws the view.
     /// Whether the section is open; a page always is.
@@ -98,6 +101,10 @@ pub(crate) struct SessionsView {
     pub backstage: fn(&App, &str) -> bool,
     /// The most the open section's list takes.
     pub max_height: Pixels,
+    /// What scrolls the list: on a page the window's own.
+    pub scroll: ScrollHandle,
+    /// The height of what names the sessions, above a page's part.
+    pub above: Pixels,
     pub hint: Hint,
     /// Whose sessions these are, when the view is a server's
     /// ([`super::servers`]): that draws the header, and scrolls the list.
@@ -121,12 +128,14 @@ impl SessionsView {
             undoing: Vec::new(),
             marked: Vec::new(),
             selected: None,
-            scroll: ScrollHandle::new(),
+            reveal: Rc::default(),
             open: false,
             acts: false,
             watched: None,
             backstage: |_, _| false,
             max_height: theme::ui(SECTION_HEIGHT),
+            scroll: ScrollHandle::new(),
+            above: Pixels::ZERO,
             hint: Rc::new(|text, _, window, cx| {
                 let text = SharedString::from(text.to_owned());
                 // Wrapped, so that it fits the smallest window.
@@ -160,8 +169,8 @@ impl SessionsView {
         self.expire();
         // The chosen session stays in view when the order changes.
         let place = self.selected_place(cx);
-        if place != before {
-            self.show_place(place);
+        if place.is_some() && place != before {
+            self.reveal.set(true);
         }
         cx.notify();
     }
@@ -452,27 +461,27 @@ impl SessionsView {
         rows(&groups).position(|row| self.is_selected(row))
     }
 
-    /// Brings the row at `place` into view. A heading stands before each
-    /// group's rows.
-    fn show_place(&self, place: Option<usize>) {
-        if let Some(place) = place {
-            let groups = sessions::groups(self.listed(), unix_ms(), &self.ended.hidden());
-            let headings = if place < groups.active.len() { 1 } else { 2 };
-            self.scroll.scroll_to_item(place + headings);
-        }
+    /// The sessions the keys can choose, in the order the view lists them.
+    pub fn stops(&self, cx: &App) -> Vec<SessionKey> {
+        rows(&self.groups(cx)).map(Row::key).collect()
     }
 
-    /// Chooses the next or the previous session, around the ends.
-    pub fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let groups = self.groups(cx);
-        let rows: Vec<_> = rows(&groups).collect();
-        let at = rows.iter().position(|row| self.is_selected(row));
-        let Some(place) = neighbor(rows.len(), at, forward) else {
-            return;
-        };
-        self.selected = Some(rows[place].key());
-        self.show_place(Some(place));
+    /// Chooses this session, or none.
+    pub fn choose(&mut self, session: Option<SessionKey>, cx: &mut Context<Self>) {
+        self.reveal.set(session.is_some());
+        self.selected = session;
         cx.notify();
+    }
+
+    /// How many sessions the service is about to end.
+    pub fn ending(&self) -> usize {
+        let ending = |s: &&SessionInfo| s.state == SessionState::Ending;
+        self.listed().iter().filter(ending).count()
+    }
+
+    /// Until when Undo takes back the session that was ended last here.
+    pub fn undo_until(&self) -> Option<u64> {
+        self.ended.latest_until(unix_ms())
     }
 
     /// Ends the chosen session, as its button does.
@@ -615,6 +624,12 @@ impl SessionsView {
         } else {
             "Session ended"
         };
+        // A page's line is not under the server's name.
+        let on = (self.server.as_ref()).filter(|_| self.layout == Layout::Page);
+        let ended = match on {
+            Some(server) => format!("{ended} on {server}"),
+            None => ended.to_owned(),
+        };
         Some(
             div()
                 .id("sessions-undo")
@@ -630,15 +645,18 @@ impl SessionsView {
                 }))
                 .text_size(theme::ui(theme::TEXT_XS))
                 .text_color(theme::FG_2)
-                .child(ended)
+                .child(div().min_w_0().truncate().child(ended))
                 .child(
-                    div().debug_selector(|| "undo-end".to_owned()).child(
-                        Button::new("undo-end")
-                            .ghost()
-                            .xsmall()
-                            .label("Undo")
-                            .on_click(cx.listener(|view, _, _, cx| view.undo_last(cx))),
-                    ),
+                    div()
+                        .flex_shrink_0()
+                        .debug_selector(|| "undo-end".to_owned())
+                        .child(
+                            Button::new("undo-end")
+                                .ghost()
+                                .xsmall()
+                                .label("Undo")
+                                .on_click(cx.listener(|view, _, _, cx| view.undo_last(cx))),
+                        ),
                 ),
         )
     }
@@ -698,8 +716,22 @@ impl SessionsView {
             )
     }
 
-    /// The group's heading and its rows, each a child of the list, so that
-    /// the list can scroll to one.
+    /// What waits for the person's answer: Undo, and the question before a
+    /// space is deleted. They stand above the list, which a long one would
+    /// scroll out of sight.
+    pub fn waiting(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let groups = self.groups(cx);
+        let asked = |row: &&Row| self.deleting() == Some(row.id.as_str());
+        let confirmation = (groups.active.iter().find(asked).map(|row| (row, true)))
+            .or_else(|| groups.settled.iter().find(asked).map(|row| (row, false)))
+            .map(|(row, working)| self.delete_confirmation(row, working, cx));
+        let undo = self.undo_line(cx).map(IntoElement::into_any_element);
+        undo.into_iter()
+            .chain(confirmation.map(IntoElement::into_any_element))
+            .collect()
+    }
+
+    /// The group's heading and its rows.
     fn group(
         &self,
         title: &'static str,
@@ -707,17 +739,17 @@ impl SessionsView {
         settled: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        // An empty group keeps its place for `show_place`.
-        let heading = div().when(!rows.is_empty(), |heading| {
-            heading
-                .px(theme::ui(4.))
-                .pt(theme::ui(4.))
-                .text_size(theme::ui(theme::TEXT_XS))
-                .text_color(theme::FG_3)
-                .child(format!("{title} · {}", rows.len()))
-        });
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let heading = div()
+            .px(theme::ui(4.))
+            .pt(theme::ui(4.))
+            .text_size(theme::ui(theme::TEXT_XS))
+            .text_color(theme::FG_3)
+            .child(format!("{title} · {}", rows.len()));
         std::iter::once(heading.into_any_element())
-            .chain(rows.iter().map(|row| {
+            .chain(rows.iter().enumerate().map(|(place, row)| {
                 let page = self.layout == Layout::Page;
                 // On a page the row itself watches a session's only tab.
                 let tabs = row.watchable.len() > usize::from(page);
@@ -728,7 +760,7 @@ impl SessionsView {
                     .flex()
                     .flex_col()
                     .flex_shrink_0()
-                    .when(page, |card| self.card(card, row))
+                    .when(page, |card| self.card(card, row, place == 0))
                     .child(self.row(row, settled, cx))
                     .when(tabs, |group| group.child(self.watch_buttons(row, cx)))
                     .into_any_element()
@@ -738,9 +770,18 @@ impl SessionsView {
 
     /// A page's row as a card, which stands out while its agent asks for the
     /// person or the keys chose it.
-    fn card(&self, card: Stateful<Div>, row: &Row) -> Stateful<Div> {
+    fn card(&self, card: Stateful<Div>, row: &Row, first: bool) -> Stateful<Div> {
         let chosen = self.is_selected(row);
-        card.rounded(theme::RADIUS_SM)
+        // The first one brings what names it into view.
+        let above = match first {
+            true => theme::ui(36.) + self.above,
+            false => theme::ui(6.),
+        };
+        card.relative()
+            .when(chosen, |card| {
+                card.child(reveal(self.scroll.clone(), self.reveal.clone(), above))
+            })
+            .rounded(theme::RADIUS_SM)
             .border_1()
             .border_color(match (row.needs_you, chosen) {
                 (true, _) => theme::WARNING,
@@ -1004,7 +1045,7 @@ impl Render for SessionsView {
             .flex()
             .flex_col()
             .map(|section| match page {
-                true => section.size_full(),
+                true => section.flex_shrink_0(),
                 // A server's list scrolls with the other servers.
                 false if self.server.is_some() => section.flex_shrink_0(),
                 false => {
@@ -1023,18 +1064,16 @@ impl Render for SessionsView {
         if !page && !self.open {
             return section;
         }
-        let asked = |row: &&Row| self.deleting() == Some(row.id.as_str());
-        let confirmation = (groups.active.iter().find(asked).map(|row| (row, true)))
-            .or_else(|| groups.settled.iter().find(asked).map(|row| (row, false)))
-            .map(|(row, working)| self.delete_confirmation(row, working, cx));
+        let waiting = match page {
+            true => Vec::new(),
+            false => self.waiting(cx),
+        };
         let empty = groups.active.is_empty() && groups.settled.is_empty();
         let list = div()
             .id("sessions-list")
             .flex()
             .flex_col()
             .gap(theme::ui(if page { 6. } else { 2. }))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
             .when(empty, |list| {
                 list.child(
                     div()
@@ -1050,22 +1089,17 @@ impl Render for SessionsView {
                     .children(self.group("Settled", &groups.settled, true, cx))
             });
         let list = match page {
-            true => div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(list.size_full().p(theme::ui(8.)))
-                .child(scrollbar(self.scroll.clone()))
-                .into_any_element(),
+            true => list.p(theme::ui(8.)).into_any_element(),
             false => list
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
                 .when(self.server.is_none(), |list| list.max_h(self.max_height))
                 .px(theme::ui(6.))
                 .pb(theme::ui(4.))
                 .into_any_element(),
         };
         section
-            .children(self.undo_line(cx))
-            .children(confirmation)
+            .children(waiting)
             .child(list)
             .children(self.stats_footer())
     }
@@ -1078,7 +1112,7 @@ fn rows(groups: &Groups) -> impl Iterator<Item = &Row> {
 
 /// The place of `len` the keys go to from `at`: the next or the previous one,
 /// around the ends.
-fn neighbor(len: usize, at: Option<usize>, forward: bool) -> Option<usize> {
+pub(crate) fn neighbor(len: usize, at: Option<usize>, forward: bool) -> Option<usize> {
     let last = len.checked_sub(1)?;
     Some(match (at, forward) {
         (Some(at), true) if at < last => at + 1,
@@ -1155,6 +1189,42 @@ mod tests {
 
     type Events = Rc<RefCell<Vec<SessionsEvent>>>;
 
+    /// Chooses the next session, as the window's keys do.
+    fn step(view: &mut SessionsView, forward: bool, cx: &mut Context<SessionsView>) {
+        let stops = view.stops(cx);
+        let at = stops
+            .iter()
+            .position(|stop| Some(stop) == view.selected.as_ref());
+        let next = neighbor(stops.len(), at, forward).map(|place| stops[place].clone());
+        view.choose(next, cx);
+    }
+
+    /// What a window with a page draws around the view.
+    struct Screen(Entity<SessionsView>);
+
+    impl Render for Screen {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (waiting, scroll) = self.0.update(cx, |view, cx| {
+                let page = view.layout == Layout::Page;
+                let waiting = page.then(|| view.waiting(cx)).unwrap_or_default();
+                (waiting, view.scroll.clone())
+            });
+            let list = div()
+                .id("page")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .child(self.0.clone());
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(waiting)
+                .child(list)
+        }
+    }
+
     fn open(
         layout: Layout,
         list: Vec<SessionInfo>,
@@ -1176,7 +1246,8 @@ mod tests {
             })
             .detach();
             opened = Some(view.clone());
-            Root::new(view, window, cx)
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
         });
         window.run_until_parked();
         (opened.unwrap(), events, window)
@@ -1277,16 +1348,16 @@ mod tests {
             session("w3", "settled", &["t1"], &[]),
         ];
         let (view, events, window) = open(Layout::Page, list, cx);
-        let mut step = |forward, chosen: &str| {
+        let mut press = |forward, chosen: &str| {
             view.update(window, |view, cx| {
-                view.step(forward, cx);
+                step(view, forward, cx);
                 assert_eq!(view.selected, Some(key(chosen)));
             });
         };
-        step(false, "w3");
-        step(true, "w1");
-        step(false, "w3");
-        step(false, "w2");
+        press(false, "w3");
+        press(true, "w1");
+        press(false, "w3");
+        press(false, "w2");
         view.update(window, |view, cx| {
             // It has no tab, and is not settled.
             view.watch_selected(cx);
@@ -1294,7 +1365,7 @@ mod tests {
             view.end_selected(cx);
             view.selected = Some(key("gone"));
             view.end_selected(cx);
-            view.step(true, cx);
+            step(view, true, cx);
             assert_eq!(view.selected, Some(key("w1")));
             view.selected = Some(key("w3"));
             view.revive_selected(cx);
@@ -1396,7 +1467,7 @@ mod tests {
         let at = window.debug_bounds("end-w1-hint").unwrap().center();
         let old = Instant::now();
         view.update(window, |view, cx| {
-            view.step(true, cx);
+            step(view, true, cx);
             assert_eq!(view.selected, Some(key("w1")));
             view.disconnect(cx);
             view.set_list(Some(vec![later]), cx);
@@ -1560,7 +1631,7 @@ mod tests {
             row.top() >= gpui::px(0.) && row.bottom() <= gpui::px(260.)
         };
         assert!(!in_view(window));
-        view.update(window, |view, cx| view.step(false, cx));
+        view.update(window, |view, cx| step(view, false, cx));
         window.run_until_parked();
         assert!(in_view(window), "the keys bring it into view");
         view.update(window, |view, cx| view.set_list(Some(list("w30")), cx));

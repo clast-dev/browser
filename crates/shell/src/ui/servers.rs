@@ -5,7 +5,9 @@
 //! therefore has a [`SessionsView`] of its own, and everything the views ask
 //! for names the server it is for.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use clast_browser_sdk::{RemoteEndpoint, Tab};
@@ -22,8 +24,10 @@ use gpui_kit_assets::IconName;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use super::sessions::{GIVES_WAY, Hint, Layout, SECTION_HEIGHT, SessionsEvent, SessionsView};
-use super::theme;
+use super::sessions::{
+    GIVES_WAY, Hint, Layout, SECTION_HEIGHT, SessionsEvent, SessionsView, neighbor,
+};
+use super::{reveal, theme};
 use crate::servers::{self, Answer, Asked, Device, Failure, Server};
 use crate::sessions::{Change, SessionKey};
 
@@ -55,6 +59,9 @@ struct Entry {
     _answers: Task<()>,
 }
 
+/// The height of a server's name on a page.
+const PAGE_HEADER: f32 = 36.;
+
 struct AppServers(Entity<Servers>);
 
 impl gpui::Global for AppServers {}
@@ -70,7 +77,42 @@ pub(crate) fn app_servers(dir: Option<PathBuf>, tasks: Handle, cx: &mut App) -> 
     servers
 }
 
+/// Takes these for the app's, for the windows' tests.
+#[cfg(test)]
+pub(crate) fn set_app_servers(servers: Entity<Servers>, cx: &mut App) {
+    cx.set_global(AppServers(servers));
+}
+
 impl Servers {
+    /// Has the server at `place` answer this, for the windows' tests.
+    #[cfg(test)]
+    pub(crate) fn answer(&mut self, place: usize, answer: Answer, cx: &mut Context<Self>) {
+        self.entries[place].answer = Some(answer);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn id_of(&self, name: &str) -> Option<ServerId> {
+        let entry = self.entries.iter().find(|e| e.server.name == name)?;
+        Some(ServerId(entry.id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn answers(&self) -> String {
+        let answers = self.entries.iter().map(|e| (&e.server.name, &e.answer));
+        format!("{:?}", answers.collect::<Vec<_>>())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_off(&mut self, server: ServerId, cx: &mut Context<Self>) {
+        self.remove(server.0, cx).unwrap();
+    }
+
+    /// Whether the server is still in the list.
+    pub(crate) fn has(&self, server: ServerId) -> bool {
+        self.entry(server.0).is_some()
+    }
+
     pub(crate) fn new(
         dir: Option<PathBuf>,
         tasks: Handle,
@@ -286,7 +328,8 @@ pub(crate) enum ServersEvent {
     Watch(Box<ServerTab>),
     /// The server is gone from the list: nothing of it shows any longer.
     Removed(ServerId),
-    /// Something did not work, in words for the person.
+    /// Something did not work, in words for the person. A page says it itself
+    /// ([`ServersView::waiting`]).
     Failed(String),
     /// The person asks a server that failed again: what went wrong on it is
     /// over.
@@ -311,11 +354,24 @@ pub(crate) struct ServerTab {
     pub banner: String,
 }
 
+/// What the keys chose on a page: a server, or one of its sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Chosen {
+    pub server: ServerId,
+    pub session: Option<SessionKey>,
+}
+
 pub(crate) struct ServersView {
+    layout: Layout,
     servers: Entity<Servers>,
     sections: Vec<Section>,
     form: Option<Form>,
+    /// What scrolls the servers: on a page the window's own.
     scroll: ScrollHandle,
+    /// On a page.
+    chosen: Option<Chosen>,
+    /// The next drawing brings the chosen server or the form into view.
+    reveal: Rc<Cell<bool>>,
     _servers: Subscription,
 
     // The window sets these before it draws the view.
@@ -330,7 +386,17 @@ pub(crate) struct ServersView {
 struct Section {
     id: u64,
     sessions: Entity<SessionsView>,
+    /// Whether the server answered since it was added or asked again.
+    answered: bool,
+    /// Why the last change on this server did not happen, for a page.
+    refused: Option<Refused>,
     _events: Subscription,
+}
+
+struct Refused {
+    why: SharedString,
+    /// The list of servers could not be kept.
+    of_list: bool,
 }
 
 /// The open form: a new server's, or that of the path on the server `of`.
@@ -347,12 +413,38 @@ impl EventEmitter<ServersEvent> for ServersView {}
 
 impl ServersView {
     pub fn new(servers: Entity<Servers>, hint: Hint, cx: &mut Context<Self>) -> Self {
+        let scroll = ScrollHandle::new();
+        Self::laid_out(Layout::Section, servers, hint, scroll, None, cx)
+    }
+
+    /// For a page that `scroll` scrolls, with `chosen` marked.
+    pub fn for_page(
+        servers: Entity<Servers>,
+        hint: Hint,
+        scroll: ScrollHandle,
+        chosen: Option<Chosen>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::laid_out(Layout::Page, servers, hint, scroll, chosen, cx)
+    }
+
+    fn laid_out(
+        layout: Layout,
+        servers: Entity<Servers>,
+        hint: Hint,
+        scroll: ScrollHandle,
+        chosen: Option<Chosen>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let changed = cx.observe(&servers, |view, _, cx| view.sync(cx));
         let mut view = Self {
+            layout,
             servers,
             sections: Vec::new(),
             form: None,
-            scroll: ScrollHandle::new(),
+            scroll,
+            chosen,
+            reveal: Rc::default(),
             _servers: changed,
             watched: None,
             max_height: theme::ui(SECTION_HEIGHT),
@@ -396,6 +488,17 @@ impl ServersView {
                 }
                 _ => None,
             };
+            let answered = entry.answer.is_some();
+            let before = std::mem::replace(&mut self.sections[place].answered, answered);
+            if answered && !before && self.has_chosen(id) {
+                // The keys are at its name: what it says shows under that.
+                self.reveal.set(true);
+            }
+            if matches!(entry.answer, Some(Answer::Failed(_))) {
+                // That says why nothing works there now.
+                let refused = &mut self.sections[place].refused;
+                refused.take_if(|refused| !refused.of_list);
+            }
             let sessions = self.sections[place].sessions.clone();
             sessions.update(cx, |view, cx| match list {
                 Some((list, nothing)) => {
@@ -410,8 +513,14 @@ impl ServersView {
 
     fn section(&self, id: u64, cx: &mut Context<Self>) -> Section {
         let name = (self.servers.read(cx).entry(id)).map(|entry| entry.server.name.clone());
+        let chosen = self.chosen.as_ref().filter(|chosen| chosen.server.0 == id);
         let sessions = cx.new(|_| {
-            let mut view = SessionsView::new(Layout::Section);
+            let mut view = SessionsView::new(self.layout);
+            view.selected = chosen.and_then(|chosen| chosen.session.clone());
+            view.above = theme::ui(PAGE_HEADER);
+            if self.layout == Layout::Page {
+                view.scroll = self.scroll.clone();
+            }
             view.server = name.map(Into::into);
             view.open = true;
             // It lists sessions only while the server answers.
@@ -445,21 +554,28 @@ impl ServersView {
         Section {
             id,
             sessions,
+            answered: false,
+            refused: None,
             _events: events,
         }
     }
 
+    fn section_mut(&mut self, id: u64) -> Option<&mut Section> {
+        self.sections.iter_mut().find(|section| section.id == id)
+    }
+
     fn ask(&mut self, id: u64, change: Change, cx: &mut Context<Self>) {
-        let Some(section) = self.sections.iter().find(|s| s.id == id) else {
+        let Some(section) = self.section_mut(id) else {
             return;
         };
-        let session = section.sessions.read(cx).key(change.session());
+        section.refused = None;
+        let sessions = section.sessions.clone();
+        let session = sessions.read(cx).key(change.session());
         let servers = self.servers.read(cx);
         let asked = (session.clone()).and_then(|session| servers.ask(id, session, change.clone()));
         let Some(asked) = asked else {
-            let sessions = section.sessions.clone();
             sessions.update(cx, |sessions, cx| sessions.failed(&change, cx));
-            return self.report(Err("The session is gone.".into()), cx);
+            return self.refuse(id, "The session is gone.".into(), false, cx);
         };
         cx.spawn(async move |view, cx| {
             let done = asked.await;
@@ -473,16 +589,204 @@ impl ServersView {
                     Ok(()) => sessions.done(&change),
                     Err(_) => sessions.failed(&change, cx),
                 });
-                view.report(done, cx);
+                if let Err(why) = done {
+                    view.refuse(id, why, false, cx);
+                }
             });
         })
         .detach();
     }
 
-    fn report(&self, done: Result<(), String>, cx: &mut Context<Self>) {
-        if let Err(why) = done {
+    /// Says why something on the server did not happen.
+    fn refuse(&mut self, id: u64, why: String, of_list: bool, cx: &mut Context<Self>) {
+        if self.layout == Layout::Section {
             cx.emit(ServersEvent::Failed(why));
+        } else if let Some(section) = self.section_mut(id) {
+            let why = why.into();
+            section.refused = Some(Refused { why, of_list });
+            cx.notify();
         }
+    }
+
+    /// What came of keeping a change to the list. Once one is kept, that an
+    /// earlier one was not is over.
+    fn kept(&mut self, id: u64, done: Result<(), String>, cx: &mut Context<Self>) {
+        if let Some(section) = self.section_mut(id) {
+            section.refused.take_if(|refused| refused.of_list);
+        }
+        if let Err(why) = done {
+            self.refuse(id, why, true, cx);
+        }
+    }
+
+    /// What waits for the person's answer on a page, and why their last
+    /// change on a server did not happen. The window keeps it in view.
+    pub fn waiting(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut waiting = Vec::new();
+        for section in &self.sections {
+            if let (Some(Refused { why, .. }), Some(entry)) =
+                (&section.refused, self.servers.read(cx).entry(section.id))
+            {
+                let refused = div()
+                    .debug_selector(|| "server-refused".to_owned())
+                    .px(theme::ui(12.))
+                    .py(theme::ui(8.))
+                    .text_color(theme::NEGATIVE)
+                    .child(format!("{}: {why}", entry.server.name));
+                waiting.push(refused.into_any_element());
+            }
+            waiting.extend(section.sessions.update(cx, |view, cx| view.waiting(cx)));
+        }
+        waiting
+    }
+
+    /// What the keys can choose, in the order it shows: each server, then its
+    /// sessions.
+    pub fn stops(&self, cx: &App) -> Vec<Chosen> {
+        let servers = self.servers.read(cx);
+        let mut stops = Vec::new();
+        for section in &self.sections {
+            let server = ServerId(section.id);
+            let stop = |session| Chosen { server, session };
+            stops.push(stop(None));
+            if servers.entry(section.id).is_some_and(|e| e.server.open) {
+                let sessions = section.sessions.read(cx).stops(cx).into_iter();
+                stops.extend(sessions.map(|session| stop(Some(session))));
+            }
+        }
+        stops
+    }
+
+    /// Whether the keys are at this server itself.
+    fn has_chosen(&self, id: u64) -> bool {
+        let chosen = self.chosen.as_ref();
+        chosen.is_some_and(|chosen| chosen.server.0 == id && chosen.session.is_none())
+    }
+
+    pub fn chosen(&self) -> Option<&Chosen> {
+        self.chosen.as_ref()
+    }
+
+    /// Chooses this server or session, or none.
+    pub fn choose(&mut self, chosen: Option<Chosen>, cx: &mut Context<Self>) {
+        for section in &self.sections {
+            let here = chosen.as_ref().filter(|c| c.server.0 == section.id);
+            let session = here.and_then(|chosen| chosen.session.clone());
+            section
+                .sessions
+                .update(cx, |view, cx| view.choose(session, cx));
+        }
+        self.reveal
+            .set(chosen.as_ref().is_some_and(|c| c.session.is_none()));
+        self.chosen = chosen;
+        cx.notify();
+    }
+
+    /// The chosen server itself, or the view of the chosen session.
+    fn target(&self) -> Option<(u64, Option<Entity<SessionsView>>)> {
+        let chosen = self.chosen.as_ref()?;
+        let section = self.sections.iter().find(|s| s.id == chosen.server.0)?;
+        let sessions = chosen.session.is_some().then(|| section.sessions.clone());
+        Some((section.id, sessions))
+    }
+
+    /// Shows or folds the chosen server, or watches the chosen session's tab.
+    pub fn open_chosen(&mut self, cx: &mut Context<Self>) {
+        match self.target() {
+            Some((id, None)) => self.toggle(id, cx),
+            Some((_, Some(sessions))) => sessions.update(cx, |view, cx| view.watch_selected(cx)),
+            None => {}
+        }
+    }
+
+    /// Takes the chosen server off the list, or ends the chosen session.
+    pub fn end_chosen(&mut self, cx: &mut Context<Self>) {
+        match self.target() {
+            Some((id, None)) => {
+                let place = self.sections.iter().position(|s| s.id == id);
+                self.remove(id, cx);
+                if self.servers.read(cx).entry(id).is_some() {
+                    return;
+                }
+                // The keys go on from where it was.
+                let servers = self.servers.read(cx).entries.iter().map(|e| ServerId(e.id));
+                let servers: Vec<_> = servers.collect();
+                let at = place.unwrap_or_default().min(servers.len().max(1) - 1);
+                self.sync(cx);
+                let next = servers.get(at).map(|server| Chosen {
+                    server: *server,
+                    session: None,
+                });
+                self.choose(next, cx);
+            }
+            Some((_, Some(sessions))) => sessions.update(cx, |view, cx| view.end_selected(cx)),
+            None => {}
+        }
+    }
+
+    /// Asks the chosen server again if it failed, or revives the chosen
+    /// session if it is settled.
+    pub fn retry_chosen(&mut self, cx: &mut Context<Self>) {
+        match self.target() {
+            Some((id, None)) if self.failure_of(id, cx).is_some() => self.try_again(id, cx),
+            Some((_, Some(sessions))) => sessions.update(cx, |view, cx| view.revive_selected(cx)),
+            _ => {}
+        }
+    }
+
+    /// Asks where `clast-browser` is on the chosen server, if it needs that.
+    pub fn name_path_of_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, None)) = self.target()
+            && self.failure_of(id, cx).is_some_and(|f| f.needs_path)
+        {
+            self.open_path_form(id, window, cx);
+        }
+    }
+
+    /// The failure that shows under the server's name.
+    fn failure_of<'a>(&self, id: u64, cx: &'a App) -> Option<&'a Failure> {
+        let entry = self.servers.read(cx).entry(id)?;
+        match &entry.answer {
+            Some(Answer::Failed(failure)) if entry.server.open => Some(failure),
+            _ => None,
+        }
+    }
+
+    /// The sessions of each server.
+    pub fn views(&self) -> impl Iterator<Item = &Entity<SessionsView>> {
+        self.sections.iter().map(|section| &section.sessions)
+    }
+
+    fn toggle(&mut self, id: u64, cx: &mut Context<Self>) {
+        let servers = self.servers.clone();
+        let done = servers.update(cx, |servers, cx| servers.toggle(id, cx));
+        self.kept(id, done, cx);
+    }
+
+    fn remove(&mut self, id: u64, cx: &mut Context<Self>) {
+        let servers = self.servers.clone();
+        let done = servers.update(cx, |servers, cx| servers.remove(id, cx));
+        self.kept(id, done, cx);
+    }
+
+    fn try_again(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.servers
+            .update(cx, |servers, cx| servers.try_again(id, cx));
+        cx.emit(ServersEvent::TryAgain(ServerId(id)));
+    }
+
+    fn open_path_form(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_form(Some(id), "~/.local/bin/clast-browser", window, cx);
+    }
+
+    /// Whether the person has the form open, which has the keys then.
+    pub fn is_asking(&self) -> bool {
+        self.form.is_some()
+    }
+
+    /// The servers this shows.
+    pub fn servers(&self) -> &Entity<Servers> {
+        &self.servers
     }
 
     /// Asks the person for a server to add.
@@ -494,6 +798,7 @@ impl ServersView {
             let _ = view.update(cx, |view, cx| {
                 if let Some(form) = &mut view.form {
                     form.devices = devices;
+                    view.reveal.set(true);
                     cx.notify();
                 }
             });
@@ -501,7 +806,9 @@ impl ServersView {
         if let Some(form) = &mut self.form {
             form._devices = Some(devices);
         }
-        self.scroll.scroll_to_item(0);
+        if self.layout == Layout::Section {
+            self.scroll.scroll_to_item(0);
+        }
     }
 
     fn show_form(
@@ -526,7 +833,22 @@ impl ServersView {
             _events: events,
             _devices: None,
         });
+        self.reveal.set(true);
         cx.notify();
+    }
+
+    /// Puts the next or the previous device into the field.
+    fn step_device(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else {
+            return;
+        };
+        let name = form.input.read(cx).value();
+        let at = (form.devices.iter()).position(|device| device.name == *name);
+        if let Some(place) = neighbor(form.devices.len(), at, forward) {
+            let name = form.devices[place].name.clone();
+            (form.input).update(cx, |input, cx| input.set_value(name, window, cx));
+            cx.notify();
+        }
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -542,6 +864,21 @@ impl ServersView {
             (Err(why), Some(form)) => {
                 form.error = Some(why);
                 cx.notify();
+            }
+            _ if self.layout == Layout::Page => {
+                self.close_form(cx);
+                // A server that got another path is a new one in its place.
+                let place = match of {
+                    Some(id) => self.sections.iter().position(|s| s.id == id),
+                    None => self.servers.read(cx).entries.len().checked_sub(1),
+                };
+                self.sync(cx);
+                let server = place.and_then(|place| self.sections.get(place));
+                let chosen = server.map(|section| Chosen {
+                    server: ServerId(section.id),
+                    session: None,
+                });
+                self.choose(chosen, cx);
             }
             _ => {
                 self.close_form(cx);
@@ -595,7 +932,8 @@ impl ServersView {
     #[cfg(test)]
     pub fn watch(&self, place: usize, cx: &mut Context<Self>) {
         self.sections[place].sessions.update(cx, |sessions, cx| {
-            sessions.step(true, cx);
+            let first = sessions.stops(cx).into_iter().next();
+            sessions.choose(first, cx);
             sessions.watch_selected(cx);
         });
     }
@@ -619,6 +957,8 @@ impl ServersView {
             Some(_) => ("Where clast-browser is on the server.", "Look there"),
             None => ("Connects with your SSH setup.", "Add"),
         };
+        let named = form.input.read(cx).value();
+        let page = self.layout == Layout::Page;
         let devices = form.devices.iter().map(|device| {
             let picked = SharedString::from(device.name.clone());
             let system = match device.online {
@@ -634,6 +974,7 @@ impl ServersView {
                 .px(theme::ui(4.))
                 .py(theme::ui(3.))
                 .rounded(theme::RADIUS_SM)
+                .when(*device.name == *named, |row| row.bg(theme::SURFACE_3))
                 .cursor_pointer()
                 .hover(|row| row.bg(theme::SURFACE_3))
                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -671,11 +1012,21 @@ impl ServersView {
             .p(theme::ui(8.))
             .rounded(theme::RADIUS_SM)
             .bg(theme::SURFACE_2)
-            .capture_key_down(cx.listener(|view, key: &KeyDownEvent, _, cx| {
-                if key.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    view.close_form(cx);
+            .when(page, |form| {
+                form.relative().child(reveal(
+                    self.scroll.clone(),
+                    self.reveal.clone(),
+                    Pixels::ZERO,
+                ))
+            })
+            .capture_key_down(cx.listener(|view, key: &KeyDownEvent, window, cx| {
+                match key.keystroke.key.as_str() {
+                    "escape" => view.close_form(cx),
+                    "down" => view.step_device(true, window, cx),
+                    "up" => view.step_device(false, window, cx),
+                    _ => return,
                 }
+                cx.stop_propagation();
             }))
             .child(
                 Input::new(&form.input)
@@ -738,33 +1089,50 @@ impl ServersView {
             Some(Answer::Failed(failure)) => (failure.short.to_owned(), theme::WARNING),
             // Its row says so once it shows.
             Some(Answer::Sessions { .. }) if asks && !open => ("needs you".into(), theme::INFO),
-            Some(Answer::Sessions { .. }) => (sessions.summary(cx), theme::FG_3),
+            Some(Answer::Sessions { .. }) => {
+                let summary = match self.layout {
+                    Layout::Section => sessions.summary(cx),
+                    // There is room for words, and the groups under the name
+                    // say how many they are.
+                    Layout::Page if open => String::new(),
+                    Layout::Page => {
+                        let groups = sessions.groups(cx);
+                        let (active, settled) = (groups.active.len(), groups.settled.len());
+                        format!("{active} active · {settled} settled")
+                    }
+                };
+                (summary, theme::FG_3)
+            }
         };
         let hint = self.hint.clone();
-        let remove = SharedString::from(format!("Remove {name}. Its sessions go on."));
+        let page = self.layout == Layout::Page;
+        let key = if page { " (Delete)" } else { "" };
+        let remove = SharedString::from(format!("Remove {name}{key}. Its sessions go on."));
+        let chosen = self.has_chosen(id);
         div()
             .id(SharedString::from(format!("server-{id}")))
             .debug_selector(|| format!("server-{name}"))
-            .h(theme::ui(28.))
+            .h(theme::ui(if page { PAGE_HEADER } else { 28. }))
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap_1()
             .pl(theme::ui(10.))
             .pr(theme::ui(9.))
-            .border_t_1()
             .border_color(theme::LINE)
+            .map(|header| match (page, chosen) {
+                (false, _) | (true, false) => header.border_t_1(),
+                (true, true) => header.border_1().border_color(theme::FG_2),
+            })
+            .when(chosen, |header| header.bg(theme::SURFACE_3))
             .text_size(theme::ui(theme::TEXT_XS))
             .text_color(theme::FG_3)
             .whitespace_nowrap()
             .overflow_hidden()
-            .hover(|header| header.bg(theme::SURFACE))
-            .on_click(cx.listener(move |view, _, _, cx| {
-                let done = view
-                    .servers
-                    .update(cx, |servers, cx| servers.toggle(id, cx));
-                view.report(done, cx);
-            }))
+            .when(!chosen, |header| {
+                header.hover(|header| header.bg(theme::SURFACE))
+            })
+            .on_click(cx.listener(move |view, _, _, cx| view.toggle(id, cx)))
             .child(
                 Icon::new(match open {
                     true => IconName::ChevronDown,
@@ -778,6 +1146,10 @@ impl ServersView {
                     .min_w_0()
                     .truncate()
                     .text_color(theme::FG_2)
+                    .when(page, |name| {
+                        name.text_size(theme::ui(theme::TEXT_SM))
+                            .text_color(theme::FG)
+                    })
                     .child(name.clone()),
             )
             .child(div().flex_shrink_0().text_color(color).child(summary))
@@ -806,10 +1178,7 @@ impl ServersView {
                                     if click.click_count() > 1 {
                                         return;
                                     }
-                                    let servers = view.servers.clone();
-                                    let done =
-                                        servers.update(cx, |servers, cx| servers.remove(id, cx));
-                                    view.report(done, cx);
+                                    view.remove(id, cx);
                                 })),
                         ),
                 )
@@ -826,7 +1195,10 @@ impl ServersView {
             .gap(theme::ui(4.))
             .px(theme::ui(10.))
             .pb(theme::ui(6.))
-            .text_size(theme::ui(theme::TEXT_XS))
+            .text_size(theme::ui(match self.layout {
+                Layout::Page => theme::TEXT_SM,
+                Layout::Section => theme::TEXT_XS,
+            }))
             .text_color(theme::FG_2)
             .child(failure.message.clone())
             .child(
@@ -839,11 +1211,9 @@ impl ServersView {
                                 .outline()
                                 .xsmall()
                                 .label("Try again")
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.servers
-                                        .update(cx, |servers, cx| servers.try_again(id, cx));
-                                    cx.emit(ServersEvent::TryAgain(ServerId(id)));
-                                })),
+                                .on_click(
+                                    cx.listener(move |view, _, _, cx| view.try_again(id, cx)),
+                                ),
                         ),
                     )
                     .when(needs_path, |buttons| {
@@ -854,8 +1224,7 @@ impl ServersView {
                                     .xsmall()
                                     .label("Name its path…")
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        let example = "~/.local/bin/clast-browser";
-                                        view.show_form(Some(id), example, window, cx);
+                                        view.open_path_form(id, window, cx);
                                     })),
                             ),
                         )
@@ -907,6 +1276,12 @@ impl Render for ServersView {
                     .flex()
                     .flex_col()
                     .flex_shrink_0()
+                    // With what the server says. The form comes into view
+                    // with the same mark.
+                    .when(self.has_chosen(section.id) && self.form.is_none(), |part| {
+                        let (page, wanted) = (self.scroll.clone(), self.reveal.clone());
+                        part.relative().child(reveal(page, wanted, Pixels::ZERO))
+                    })
                     .child(header)
                     .children(body)
                     .into_any_element(),
@@ -917,12 +1292,16 @@ impl Render for ServersView {
             .debug_selector(|| "servers".to_owned())
             .flex()
             .flex_col()
-            .flex_shrink(GIVES_WAY)
-            // The field of the form that the person fills in.
-            .when(self.form.is_some(), |servers| servers.min_h(theme::ui(60.)))
-            .max_h(self.max_height)
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .map(|servers| match self.layout {
+                Layout::Page => servers.flex_shrink_0(),
+                Layout::Section => servers
+                    .flex_shrink(GIVES_WAY)
+                    // The field of the form that the person fills in.
+                    .when(self.form.is_some(), |servers| servers.min_h(theme::ui(60.)))
+                    .max_h(self.max_height)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll),
+            })
             .children(parts)
     }
 }
@@ -1000,10 +1379,7 @@ mod tests {
         window: &mut VisualTestContext,
     ) {
         view.update(window, |view, cx| {
-            view.servers.update(cx, |servers, cx| {
-                servers.entries[place].answer = Some(answer);
-                cx.notify();
-            });
+            (view.servers).update(cx, |servers, cx| servers.answer(place, answer, cx));
         });
         window.run_until_parked();
     }

@@ -22,6 +22,9 @@ pub(crate) mod theme;
 pub(crate) mod usage;
 pub(crate) mod viewer;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
     App, Bounds, Edges, IntoElement, KeyBinding, NoAction, Pixels, ScrollHandle, SharedString,
     Styled as _, Window, canvas, fill, point, px, rgb, size,
@@ -115,6 +118,43 @@ pub(crate) fn scrollbar(scroll: ScrollHandle) -> impl IntoElement {
     .right(px(2.))
     .h_full()
     .w(px(4.))
+}
+
+/// Scrolls `page` by as little as brings the element it is drawn over into
+/// view, when `wanted`, and what is `above` it if there is room for both. An
+/// element that is higher than the page shows from its top. Unlike [`ScrollHandle::scroll_to_item`]
+/// it takes any element in the page, which has to be `relative`.
+pub(crate) fn reveal(
+    page: ScrollHandle,
+    wanted: Rc<Cell<bool>>,
+    above: Pixels,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            if !wanted.replace(false) {
+                return;
+            }
+            // An element's border is around what is laid over it.
+            let bounds = bounds.dilate(px(1.));
+            let (view, offset) = (page.bounds(), page.offset());
+            let fits = bounds.size.height + above <= view.size.height;
+            let top = bounds.top() - if fits { above } else { px(0.) };
+            let down = (bounds.bottom() - view.bottom()).min(top - view.top());
+            let by = if top < view.top() {
+                top - view.top()
+            } else {
+                down.max(px(0.))
+            };
+            if by != px(0.) {
+                page.set_offset(point(offset.x, offset.y - by));
+                // This drawing has the offset from before.
+                window.defer(cx, |window, _| window.refresh());
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// Sets the component library up in the shell's colors. Call it once, before
