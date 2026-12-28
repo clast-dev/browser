@@ -1561,6 +1561,7 @@ impl HostedContext {
                 middle: press.middle,
                 platform: press.platform,
                 shift: press.shift,
+                key: press.key,
             },
         };
         match self.page_call(tab, op).await?.result {
@@ -4185,6 +4186,7 @@ mod tests {
                     middle: press.middle,
                     platform: press.platform,
                     shift: press.shift,
+                    key: press.key,
                 };
                 let plain = wire::Press::default();
                 assert_eq!(sent, if declares { wanted } else { plain });

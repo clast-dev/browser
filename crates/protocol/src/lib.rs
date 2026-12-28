@@ -4544,8 +4544,9 @@ pub enum Gesture {
 }
 
 /// How a person's press in a tab they drive ([`Op::Drive`]) differs from a
-/// plain one of the left button. The page's mouse events carry the keys as
-/// held; no key goes down in the page, so none can stay down there.
+/// plain one of the left button, or their text from inserted one. The page's
+/// mouse events carry the keys as held; no key goes down in the page, so none
+/// can stay down there.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Press {
     /// The middle button, only with [`DriveInput::Click`] and only for a tab
@@ -4558,9 +4559,14 @@ pub struct Press {
     /// An engine that cannot say so presses plainly.
     #[serde(default, rename = "mod", skip_serializing_if = "std::ops::Not::not")]
     pub platform: bool,
-    /// Shift, as `mod`.
+    /// Shift, as `mod`, and with `key`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shift: bool,
+    /// One key typed the one character of a [`DriveInput::Text`], without an
+    /// input method: the page gets that key press, which it can handle or
+    /// cancel. An older service, and an engine that cannot, inserts the text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key: bool,
 }
 
 impl Press {
@@ -6934,6 +6940,35 @@ mod tests {
         assert_eq!(sent, plain);
         assert_eq!(
             serde_json::from_value::<Op>(plain).unwrap(),
+            drive(Press::default())
+        );
+    }
+
+    /// #1073: a service from before `key` reads the same text and inserts it.
+    #[test]
+    fn a_typed_character_is_text_to_an_older_service() {
+        let drive = |press| Op::Drive {
+            session: "s".into(),
+            tab: "t1".into(),
+            input: DriveInput::Text { text: "x".into() },
+            popups: false,
+            press,
+        };
+        let key = Press {
+            key: true,
+            ..Press::default()
+        };
+        let mut typed = serde_json::to_value(drive(key)).unwrap();
+        assert_eq!(typed["press"], serde_json::json!({ "key": true }));
+        assert_eq!(
+            serde_json::from_value::<Op>(typed.clone()).unwrap(),
+            drive(key)
+        );
+        // What it does not know it leaves out, beside the input and in `press`.
+        typed["press"] = serde_json::json!({ "later": true });
+        typed["later"] = serde_json::json!({ "key": true });
+        assert_eq!(
+            serde_json::from_value::<Op>(typed).unwrap(),
             drive(Press::default())
         );
     }

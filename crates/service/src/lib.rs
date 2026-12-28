@@ -6694,6 +6694,14 @@ impl Service {
             )
             .into());
         }
+        let one_key = |text: &str| text.parse::<char>().is_ok_and(|c| !c.is_control());
+        if press.key && !matches!(&input, D::Text(text) if one_key(text)) {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "a key types only a text of one character",
+            )
+            .into());
+        }
         let client = client_tab(tab.clone(), epoch);
         let driven = Driven {
             session: entry.id.clone(),
@@ -10748,6 +10756,7 @@ fn engine_press(press: Press) -> clast_browser_engine::Press {
         middle: press.middle,
         platform: press.platform,
         shift: press.shift,
+        key: press.key,
     }
 }
 

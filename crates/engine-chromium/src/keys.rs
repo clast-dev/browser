@@ -14,6 +14,32 @@ const MODIFIERS: &[(u8, &str, &str, u32)] = &[
     (SHIFT, "Shift", "ShiftLeft", 16),
 ];
 
+/// The keys of the signs on a US keyboard: what each types without and with
+/// Shift, its DOM code and its Windows key code.
+const SIGNS: &[(&str, &str, u32)] = &[
+    ("0)", "Digit0", 48),
+    ("1!", "Digit1", 49),
+    ("2@", "Digit2", 50),
+    ("3#", "Digit3", 51),
+    ("4$", "Digit4", 52),
+    ("5%", "Digit5", 53),
+    ("6^", "Digit6", 54),
+    ("7&", "Digit7", 55),
+    ("8*", "Digit8", 56),
+    ("9(", "Digit9", 57),
+    (";:", "Semicolon", 186),
+    ("=+", "Equal", 187),
+    (",<", "Comma", 188),
+    ("-_", "Minus", 189),
+    (".>", "Period", 190),
+    ("/?", "Slash", 191),
+    ("`~", "Backquote", 192),
+    ("[{", "BracketLeft", 219),
+    ("\\|", "Backslash", 220),
+    ("]}", "BracketRight", 221),
+    ("'\"", "Quote", 222),
+];
+
 /// macOS editing commands by modifiers and code, after Chromium's own
 /// key bindings. Typing keys (Enter, Tab) are left out: their text does it.
 const MAC_COMMANDS: &[(u8, &str, &str)] = &[
@@ -136,6 +162,29 @@ pub(crate) fn events(chord: &Chord, macos: bool, held: u8) -> Vec<Value> {
     out
 }
 
+/// The `Input.dispatchKeyEvent` parameters of the key that types `c`, with
+/// Shift held if `shift`. Its place is the one on a US keyboard, as for a
+/// [`Chord`]; a character that has none there names no place.
+pub(crate) fn typing(c: char, shift: bool) -> Vec<Value> {
+    let sign = SIGNS.iter().find(|sign| sign.0.contains(c));
+    let upper = c.to_ascii_uppercase();
+    let (code, key_code) = match c {
+        ' ' => ("Space".to_owned(), 32),
+        _ if c.is_ascii_alphabetic() => (format!("Key{upper}"), upper as u32),
+        _ => sign.map_or_else(Default::default, |sign| (sign.1.to_owned(), sign.2)),
+    };
+    let event = |kind| {
+        json!({
+            "type": kind, "modifiers": if shift { SHIFT } else { 0 },
+            "key": c, "code": code, "windowsVirtualKeyCode": key_code,
+        })
+    };
+    let mut press = event("keyDown");
+    press["text"] = json!(c);
+    press["unmodifiedText"] = json!(c);
+    vec![press, event("keyUp")]
+}
+
 /// Names the macOS editing command a key down with these modifiers runs.
 fn add_command(event: &mut Value, macos: bool, modifiers: u8, code: &str) {
     if macos
@@ -212,6 +261,37 @@ mod tests {
         let linux = events_of("Mod+A", false);
         assert_eq!(linux[0]["key"], "Control");
         assert!(linux[1].get("commands").is_none());
+    }
+
+    #[test]
+    fn a_typed_character_names_its_key() {
+        for (c, code, key_code) in [
+            ('a', "KeyA", 65),
+            // Caps Lock types it without Shift.
+            ('A', "KeyA", 65),
+            ('7', "Digit7", 55),
+            ('&', "Digit7", 55),
+            ('?', "Slash", 191),
+            // Its ASCII code is the key code of Delete.
+            ('.', "Period", 190),
+            ('"', "Quote", 222),
+            (' ', "Space", 32),
+            ('ä', "", 0),
+            ('ж', "", 0),
+        ] {
+            let [press, release] = &typing(c, false)[..] else {
+                panic!("a press and a release");
+            };
+            assert_eq!(press["text"], json!(c));
+            for (event, kind) in [(press, "keyDown"), (release, "keyUp")] {
+                assert_eq!(event["type"], kind);
+                assert_eq!(event["key"], json!(c));
+                assert_eq!(event["code"], code, "{c}");
+                assert_eq!(event["windowsVirtualKeyCode"], key_code, "{c}");
+                assert_eq!(event["modifiers"], 0);
+            }
+        }
+        assert_eq!(typing('?', true)[0]["modifiers"], SHIFT);
     }
 
     #[test]

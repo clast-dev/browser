@@ -1546,6 +1546,7 @@ const PLAIN: Press = Press {
     middle: false,
     platform: false,
     shift: false,
+    key: false,
 };
 const CTRL: Press = Press {
     platform: true,
@@ -1712,6 +1713,13 @@ async fn a_page_hears_the_keys_held_with_a_press_and_no_key_of_their_own() {
     heard.push("mousedown+ctrl mouseup+ctrl click+ctrl");
     click_with(&context, &tab, text(3.0), MIDDLE).await;
     heard.push("mousedown mouseup auxclick");
+    let typed = Press { key: true, ..SHIFT };
+    let letter = DriveInput::Text("A".into());
+    context
+        .drive_press(&tab, &letter, typed, true)
+        .await
+        .unwrap();
+    heard.push("keydown keyup");
     // The middle button found no key down, nor does an agent's click.
     let shot = context.snapshot(&tab).await.unwrap().text;
     let button = ref_of(&shot, "button");
