@@ -356,6 +356,10 @@ impl WatchWindow {
     }
 
     pub(super) fn start_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Notes stay on the computer that has the project.
+        let Some(endpoint) = self.link.here().cloned() else {
+            return;
+        };
         let running = self.notes.commands.as_ref();
         if self.ended.is_some() || running.is_some_and(|commands| !commands.is_closed()) {
             return;
@@ -372,7 +376,7 @@ impl WatchWindow {
         let (commands, received) = mpsc::unbounded_channel();
         let (updates, updated) = mpsc::channel(64);
         let worker = watched_notes::run(
-            self.link.endpoint.clone(),
+            endpoint,
             self.link.session.clone(),
             self.tab.clone(),
             received,

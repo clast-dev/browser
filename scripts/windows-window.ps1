@@ -14,6 +14,13 @@ $shell = Join-Path $repo "target/$Build/clast-browser-shell.exe"
 $out = New-Item -ItemType Directory -Force (Join-Path $repo 'target/windows-window')
 $state = Join-Path $env:TEMP "clast-window-$PID"
 $port = 8731
+# A page with a file field and a file to save, on a port of their own.
+$filesPort = 8732
+# Short, so that the question about it has one line.
+$note = "$([guid]::NewGuid().ToString('N').Substring(0, 8)).bin"
+$files = Join-Path $env:TEMP "clast-files-$note"
+$downloads = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
+$saved = Join-Path $downloads $note
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing.Primitives, System.Drawing.Common, System.Runtime.InteropServices, System.Threading.Thread, System.Collections, System.Private.Windows.GdiPlus, System.Private.Windows.Core @'
@@ -31,6 +38,7 @@ public static class Desk {
   [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr m);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetMenuString(IntPtr m, uint i, StringBuilder t, int n, uint f);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadKeyboardLayout(string id, uint f);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
@@ -230,12 +238,17 @@ function CloseWindow {
   Check 'the app stays without a window' (-not $app.HasExited) ''
 }
 
-$server = $app = $null
+$server = $fileServer = $app = $null
 $servers = @()
 try {
   [void][Desk]::SetProcessDPIAware()
   $env:CLAST_BROWSER_STATE_DIR = $state
   $server = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $port, '--bind', '127.0.0.1', '--directory', "`"$(Join-Path $repo 'fixtures')`""
+  New-Item -ItemType Directory $files | Out-Null
+  Set-Content "$files/$note" 'apple'
+  Set-Content "$files/pick.html" '<title>Pick a file</title><input type=file onchange="files[0].text().then(text => document.title = `Got ${text.trim()}`)">'
+  $fileServer = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $filesPort, '--bind', '127.0.0.1', '--directory', "`"$files`""
+  Await 'the files are served' { Test-Connection 127.0.0.1 -TcpPort $filesPort -Quiet } | Out-Null
   Await 'the fixture is served' { Test-Connection 127.0.0.1 -TcpPort $port -Quiet } | Out-Null
   $env:CLAST_BROWSER_TOKEN = (Browser workspace) -replace '.*='
   $tab = Browser open "http://127.0.0.1:$port/linux-watch.html"
@@ -395,6 +408,37 @@ try {
   Capture 'own-page'
   $seen = Browser tabs
   Check 'the agent lists its own tab only' (([regex]::Matches($seen, 'linux-watch\.html')).Count -eq 1) $seen
+  # The address of a file asks where to put it. Save is the card's last button.
+  [Desk]::Press(0x11, 0x4C)
+  TypeAddress "127.0.0.1:$filesPort/$note"
+  [Desk]::Press(0x0D)
+  Start-Sleep 3
+  Capture 'own-download-asks'
+  $size = [Box]::new(); [void][Desk]::GetClientRect($script:window, [ref]$size)
+  ClickAt ($size.R - 38) 98
+  Await 'Save puts the download in Downloads' { (Get-Content $saved -ErrorAction SilentlyContinue) -eq 'apple' } | Out-Null
+  Start-Sleep 1
+  Capture 'own-download-saved'
+  # A file field opens the system's dialog, which takes a path as typed.
+  [Desk]::Press(0x11, 0x4C)
+  TypeAddress "127.0.0.1:$filesPort/pick.html"
+  [Desk]::Press(0x0D)
+  Await 'the page with a file field shows' { $app.Refresh(); $app.MainWindowTitle -match '^Pick a file' } | Out-Null
+  Start-Sleep 1
+  [Desk]::Press(0x09); [Desk]::Press(0x0D)
+  # In front, since only then it takes keys.
+  Await 'the file dialog opens' {
+    $dialog = [Desk]::FindWindow('#32770', [NullString]::Value)
+    $dialog -ne [IntPtr]::Zero -and [Desk]::GetForegroundWindow() -eq $dialog
+  } 60 | Out-Null
+  Start-Sleep 2
+  Set-Clipboard (Resolve-Path "$files/$note").Path
+  [Desk]::Press(0x11, 0x56)
+  Start-Sleep 1
+  Capture 'own-file-dialog'
+  [Desk]::Press(0x0D)
+  Await 'the page gets the chosen file' { $app.Refresh(); $app.MainWindowTitle -match '^Got apple' } | Out-Null
+  Capture 'own-file-chosen'
   [Desk]::Press(0x11, 0x57)
   Await 'Ctrl+W closes the tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' -and -not (FindPage) } | Out-Null
   Capture 'own-closed'
@@ -500,7 +544,7 @@ try {
   Check 'the icon went with it' (-not (Icon)) (Icon)
 } finally {
   if (Test-Path "$out/shell.log") { Get-Content "$out/shell.log" }
-  foreach ($process in @($app, $server) + $servers) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
+  foreach ($process in @($app, $server, $fileServer) + $servers) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
   # The service of this run, which the first call started.
   Get-CimInstance Win32_Process -Filter "Name='clast-browser.exe'" |
     Where-Object { $_.CommandLine -like "*$state*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
@@ -510,6 +554,7 @@ try {
     Copy-Item "$state/service.log" "$out/service.log"
     Get-Content "$state/service.log" -Tail 40
   }
+  Remove-Item $files, $saved -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item $state, "$state-links", "$state-site-*" -Recurse -Force -ErrorAction SilentlyContinue
 }
 # The refused call above left its own exit code.

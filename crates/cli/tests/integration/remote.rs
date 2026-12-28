@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use clast_browser_kit::tab_control::sdk::{Driver, Watched};
-use clast_browser_kit::tab_control::{Command, CopyDone, Frame, Screen, Update, Window, run};
+use clast_browser_kit::tab_control::sdk::{DialogDriver, Driver, Watched};
+use clast_browser_kit::tab_control::{
+    Command, CopyDone, Frame, Screen, Update, Window, drive, run,
+};
 use clast_browser_os::local;
 use clast_browser_sdk::{Error, ErrorCode, RemoteEndpoint, RemoteFailure};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -89,6 +91,7 @@ struct Person {
     copied: Mutex<Vec<String>>,
     failed: Mutex<Vec<String>>,
     driving: Mutex<bool>,
+    looked: Mutex<usize>,
 }
 
 impl Screen for Person {
@@ -103,6 +106,7 @@ impl Window for Person {
         match update {
             Update::DriveFailed(why) | Update::Ended(why) => self.failed.lock().unwrap().push(why),
             Update::Driving => *self.driving.lock().unwrap() = true,
+            Update::Watched(_) => *self.looked.lock().unwrap() += 1,
             _ => {}
         }
         true
@@ -291,6 +295,71 @@ async fn the_person_hears_that_the_connection_they_drive_over_is_lost() {
         ended = helping => panic!("{ended:?}"),
         () = story => {}
     }
+}
+
+/// A window that shows the tab's dialogs reads them the whole time.
+#[tokio::test]
+async fn a_window_that_shows_dialogs_has_its_own_connection_only_to_drive() {
+    let mut server = server().await;
+    let ssh = Ssh::new();
+    let remote = ssh.to(&server.state);
+    remote.list_sessions().await.unwrap();
+    let person = Person::default();
+    let (session, tab) = (server.session.clone(), server.tab.clone());
+    let mut driver = DialogDriver::new(remote, session, tab);
+    let (commands, mut queued) = mpsc::unbounded_channel();
+    let helping = drive(&mut driver, &person, &mut queued);
+    let server = tokio::sync::Mutex::new(&mut server);
+    let controlled = async |wanted| under_control(*server.lock().await).await == wanted;
+    let story = async {
+        until("a look at the tab", async || {
+            *person.looked.lock().unwrap() > 1
+        })
+        .await;
+        assert_eq!(ssh.starts().len(), 1, "it shares the one of the calls");
+        for starts in [2, 3] {
+            commands.send(Command::TakeControl).unwrap();
+            until("taking the tab", async || controlled(true).await).await;
+            assert_eq!(ssh.starts().len(), starts);
+            commands.send(Command::HandBack).unwrap();
+            until("the hand back", async || controlled(false).await).await;
+        }
+        let looked = *person.looked.lock().unwrap();
+        until("another look", async || {
+            *person.looked.lock().unwrap() > looked + 1
+        })
+        .await;
+        assert_eq!(ssh.starts().len(), 3);
+    };
+    tokio::select! {
+        _ = helping => panic!("the window stays"),
+        () = story => {}
+    }
+    assert!(person.failed.lock().unwrap().is_empty());
+}
+
+/// The window asks several times a second, and each try starts an `ssh`.
+#[tokio::test]
+async fn a_server_that_cannot_be_reached_is_not_tried_with_every_look() {
+    let ssh = Ssh::new();
+    let person = Person::default();
+    let tab = clast_browser_sdk::Tab("t1".into());
+    let mut driver = DialogDriver::new(says(&ssh, "no route", 255), "w1".into(), tab);
+    let (_commands, mut queued) = mpsc::unbounded_channel();
+    let helping = drive(&mut driver, &person, &mut queued);
+    let story = until("hearing of it again and again", async || {
+        person.failed.lock().unwrap().len() > 3
+    });
+    tokio::select! {
+        _ = helping => panic!("the window stays"),
+        () = story => {}
+    }
+    let failed = person.failed.lock().unwrap();
+    assert!(
+        failed.iter().all(|why| why.contains("no route")),
+        "{failed:?}"
+    );
+    assert_eq!(ssh.starts().len(), 1);
 }
 
 async fn refused(remote: &RemoteEndpoint) -> (RemoteFailure, String) {
