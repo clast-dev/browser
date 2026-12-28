@@ -3123,6 +3123,9 @@ If there are none, the bar closes and the window says why. See the [engine limit
 
 ## Takeover
 
+In the window on Linux and Windows, Ctrl+Alt+H takes the watched tab and gives
+it back. The page never gets these keys.
+
 A person takes a tab from the agents with `takeover` (SDK: `Browser::take_over`)
 and gives it back with `hand_back`. Only a connection with the workspace's
 host token may take a tab; an agent token or grant gets `forbidden`, so an
@@ -3307,6 +3310,10 @@ read, answer and resolve notes. In an agent's WebKit tab, which only the Mac
 app shows, **Annotate** is off and its tooltip says so. On Linux and Windows, going back to the session
 list or to another tab waits until you add, send or cancel what you are
 writing; closing the window drops it.
+
+Tab and Shift+Tab go through the panel, also out of the field you write in, and
+the list scrolls along. Escape closes an edit or a reply without new words. With
+new words it closes nothing and says how to save or cancel them.
 
 While writing a note, Shift-click adds or removes elements. The page numbers
 the selection in order and the editor sits by the last element. A plain click
