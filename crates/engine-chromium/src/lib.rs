@@ -3967,21 +3967,35 @@ impl Shared {
     }
 
     /// Gives up once the caller is `gone`, unless Chromium has the size by
-    /// then: a screenshot of a page that never shows can keep it waiting.
+    /// then: a page that is stuck, or a screenshot of one that never shows,
+    /// can keep it waiting.
     async fn override_viewport(
         &self,
         tab: &Tab,
         explicit: Option<Viewport>,
         gone: impl Future<Output = ()>,
     ) -> Result<()> {
-        let mut sizing = tab.sizing.lock().await;
-        if sizing.explicit == explicit && !sizing.unsure {
+        let ready = async {
+            let mut sizing = tab.sizing.lock().await;
+            if sizing.explicit == explicit && !sizing.unsure {
+                return Ok(None);
+            }
+            if sizing.explicit.is_none() && !sizing.unsure {
+                let [width, height, ..] = self.viewport_sample(tab).await?;
+                sizing.initial_css = [width, height];
+            }
+            Ok(Some((sizing, tab.capture.lock().await)))
+        };
+        let ready = tokio::select! {
+            biased;
+            ready = ready => ready?,
+            () = gone => {
+                return Err(EngineError::Engine("nobody waits for the viewport".into()));
+            }
+        };
+        let Some((mut sizing, capture)) = ready else {
             return Ok(());
-        }
-        if sizing.explicit.is_none() && !sizing.unsure {
-            let [width, height, ..] = self.viewport_sample(tab).await?;
-            sizing.initial_css = [width, height];
-        }
+        };
         let scaled = explicit
             .map(|view| Scaled {
                 css: [f64::from(view.width), f64::from(view.height)],
@@ -3993,13 +4007,6 @@ impl Shared {
             .map(|scaled| scaled.css)
             .or(view)
             .unwrap_or(sizing.initial_css);
-        let capture = tokio::select! {
-            biased;
-            capture = tab.capture.lock() => capture,
-            () = gone => {
-                return Err(EngineError::Engine("nobody waits for the viewport".into()));
-            }
-        };
         sizing.unsure = true;
         self.set_density_in(&capture, tab, scaled, false).await?;
         drop(capture);

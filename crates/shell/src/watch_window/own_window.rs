@@ -234,6 +234,15 @@ impl OwnWindow {
             first = self.own.update(cx, |own, _| own.first_address.take());
             first = first.filter(|_| tab.is_some() && *tab == self.shown);
         }
+        // Another load of this tab ends the one it was left with.
+        let back = (self.shown.clone().filter(|_| switched))
+            .and_then(|tab| self.own.update(cx, |own, _| own.take_back(&tab)));
+        if let Some(url) = back.filter(|_| first.is_none()) {
+            self.address.update(cx, |view, cx| {
+                view.sync(&url, true, true, window, cx);
+            });
+            first = Some(url);
+        }
         self.sync_title(row.as_ref(), window);
         let url = row.as_ref().map_or("", |row| match row.url.as_str() {
             "about:blank" => "",
@@ -309,12 +318,13 @@ impl OwnWindow {
         }
         if let Some(page) = self.page.take() {
             let (tab, unsent) = page.update(cx, |page, cx| {
-                page.detach(window, cx);
-                (page.tab.clone(), page.take_unsent())
+                (page.tab.clone(), page.leave_own(window, cx))
             });
-            let unsent = unsent.filter(|_| !self.own.read(cx).is_closing(&tab));
-            if let Some(url) = unsent {
-                self.own.update(cx, |own, _| own.send_off(tab, url));
+            if let Some((url, driver)) = unsent {
+                self.own.update(cx, |own, _| match own.is_closing(&tab) {
+                    true => driver.iter().for_each(|driver| driver.abort()),
+                    false => own.send_off(tab, url, driver),
+                });
             }
         }
     }
@@ -334,10 +344,7 @@ impl OwnWindow {
             server: None,
             session: workspace.id.clone(),
             created_ms: None,
-            own: Some(own::Hold {
-                unsent: own::Unsent::default(),
-                departing: own.departing(),
-            }),
+            own: Some(own::Unsent::default()),
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         };
@@ -1284,24 +1291,37 @@ mod tests {
 
     #[gpui::test]
     fn a_tab_left_before_its_address_went_out_is_sent_off(cx: &mut TestAppContext) {
+        const THREE: &str = "https://three.test/";
         let mut window = open(cx, &[ONE, TWO]);
+        let select = |window: &mut Opened, id: &str| {
+            window.change(|frame| assert!(frame.tabs.select(&Tab(id.into()))));
+        };
         let departing = |window: &mut Opened| {
-            (window.view).read_with(window.cx, |view, cx| {
-                *view.own.read(cx).departing().borrow()
-            })
+            (window.view).read_with(window.cx, |view, cx| view.own.read(cx).departing())
         };
         // No task runs here, so nothing that is sent goes out.
-        window.enter("three.test");
-        window.cx.simulate_keystrokes("enter ctrl-t");
-        assert_eq!(departing(&mut window), 1);
-        window.open_arrives("t2");
-        window.change(|frame| {
-            frame.tabs.select(&Tab("t1".into()));
-        });
-        assert_eq!(departing(&mut window), 1, "nothing was entered for it");
-        window.enter("four.test");
+        window.enter(THREE);
+        window.cx.simulate_keystrokes("enter");
+        select(&mut window, "t1");
+        assert_eq!(departing(&mut window), ["t0"]);
+        select(&mut window, "t0");
+        assert!(departing(&mut window).is_empty(), "its page sends it there");
+        assert_eq!(window.address(), THREE);
+        assert_eq!(window.loads(), 1);
+        select(&mut window, "t1");
+        assert_eq!(departing(&mut window), ["t0"], "it still did not go");
+
+        window.enter(THREE);
         window.cx.simulate_keystrokes("enter ctrl-w");
-        assert_eq!(departing(&mut window), 1, "a tab that closes goes nowhere");
+        assert_eq!(
+            departing(&mut window),
+            ["t0"],
+            "a tab that closes goes nowhere"
+        );
+        let close = TabCommand::Close(Tab("t0".into()));
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        own.update(window.cx, |own, cx| own.control(close, cx));
+        assert!(departing(&mut window).is_empty());
     }
 
     #[gpui::test]

@@ -314,7 +314,7 @@ struct Link {
     created_ms: Option<u64>,
     /// The person's own tabs: the endpoint acts for them in the session, and
     /// no agent has these.
-    own: Option<own::Hold>,
+    own: Option<own::Unsent>,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
 }
@@ -420,8 +420,8 @@ impl Link {
         };
         // Dropped with its task, the driver's connection hands the tab back.
         let drives = match self.own.clone() {
-            Some(hold) => self.tasks.spawn(drive(
-                OwnDriver::new(self.home.clone(), session, tab.clone(), hold),
+            Some(unsent) => self.tasks.spawn(drive(
+                OwnDriver::new(self.home.clone(), session, tab.clone(), unsent),
                 receive,
                 window,
             )),
@@ -898,17 +898,30 @@ impl WatchWindow {
         self.compose(Composer::unmark, cx);
         self.close_popup(cx);
         self.address_bar.clear_error();
-        if let Some(own) = &self.link.own {
-            own.unsent.note(&input);
+        if let Some(unsent) = &self.link.own {
+            unsent.note(&input);
         }
         self.send_load(input);
         cx.notify();
     }
 
-    /// Where an own tab that is let go of still has to go.
-    fn take_unsent(&self) -> Option<String> {
-        let own = self.link.own.as_ref().filter(|_| self.ended.is_none())?;
-        own.unsent.take()
+    /// Lets go of an own tab. Where it still has to go, and the task that is
+    /// sending it there, if one is.
+    fn leave_own(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Option<tokio::task::JoinHandle<()>>)> {
+        let unsent = self.link.own.as_ref().and_then(own::Unsent::leave);
+        let unsent = unsent.filter(|_| self.ended.is_none());
+        // The driver is the last of the tasks. It ends with that load, since
+        // nobody hears of it any more.
+        let driver = match &unsent {
+            Some((_, true)) => self.tasks.pop(),
+            _ => None,
+        };
+        self.detach(window, cx);
+        unsent.map(|(url, _)| (url, driver))
     }
 
     /// Gives an own tab's page the size of its area.
