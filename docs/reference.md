@@ -2441,8 +2441,9 @@ after a workflow fails.
 
 On Chromium and hosted WebKit, what the tab's password fields held (the last 256
 values) reads `[secret]`, as in [replies about traffic](#credentials-in-replies).
-On WebKit the Mac app hides it, so it never reaches the service. On Chromium, a
-session made with `--show-revealed-passwords` shows it.
+On WebKit, and in a personal Chromium tab that it shares, the Mac app hides it, so
+it never reaches the service. A session with its own Chromium made with
+`--show-revealed-passwords` shows it.
 
 Hosted WebKit records the same messages with a script that wraps the page's
 `console`, because WebKit gives an app no access to it. This has limits:
@@ -2802,12 +2803,13 @@ read `[redacted]`:
 
 Values the service knows read `[secret]`: workflow secrets, and on Chromium and
 hosted WebKit what the tab's password fields held (the last 256 values), also
-URL- or JSON-encoded. The Mac app hides the latter itself: they never reach the
-service. While one was being typed, it is hidden from its fourth character
-on. A password of 1 to 3 characters is hidden only where it is a whole string or
-parameter. On Chromium, a copy in the host of a URL is hidden too, in lowercase
-and with letters outside ASCII encoded (`xn--…`), as browsers write hosts. Such a
-password has to be one or more whole labels of the host.
+URL- or JSON-encoded. On WebKit, and in a personal Chromium tab that it shares, the
+Mac app hides the latter itself: they never reach the service. While one was being
+typed, it is hidden from its fourth character on. A password of 1 to 3 characters
+is hidden only where it is a whole string or parameter. In a session's own
+Chromium, a copy in the host of a URL is hidden too, in lowercase and with letters
+outside ASCII encoded (`xn--…`), as browsers write hosts. Such a password has to be
+one or more whole labels of the host.
 `network`'s filters match what is shown, and `search` skips a match that touches a
 hidden value, so neither can be used to guess one. Sizes and positions stay those
 of the original, so they can tell how long a hidden value is.
