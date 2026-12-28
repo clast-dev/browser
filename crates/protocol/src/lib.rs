@@ -6175,6 +6175,10 @@ pub struct TabEntry {
     /// that need the page fail with [`ErrorCode::PageCrashed`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub crashed: bool,
+    /// A page opened this tab for a press or key that asks for one behind the
+    /// shown tab: with ⌘ or Ctrl held or the middle button, without Shift.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opened_behind: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

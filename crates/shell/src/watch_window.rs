@@ -7,7 +7,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -49,7 +49,7 @@ use address::{AddressBar, Shortcut};
 use background::Background;
 use home::HomeWindow;
 use notes::Notes;
-use own::{OpensBehind, OwnDriver};
+use own::OwnDriver;
 use strip::StripTab;
 
 use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
@@ -640,9 +640,6 @@ struct WatchWindow {
     right_click_closed: bool,
     /// The person clicked the middle button in a tab that takes none.
     middle_click_notice: bool,
-    /// Whether a tab that the person's last press or key opens stays behind the
-    /// shown one, for their own tabs.
-    opens_behind: Option<OpensBehind>,
     /// The person closed the notice of `ended`.
     ended_closed: bool,
     /// The tab to watch once the hand back on its way succeeded.
@@ -699,7 +696,6 @@ impl WatchWindow {
             ));
         }
         let connection = link.open(&tab);
-        let opens_behind = link.own.then(|| own::opens_behind(cx)).flatten();
         let notes = Notes::new(false, window, cx);
         let recording = cx.new(|_| RecordingView::default());
         let recording_events = [
@@ -743,7 +739,6 @@ impl WatchWindow {
             error_closed: false,
             right_click_closed: false,
             middle_click_notice: false,
-            opens_behind,
             ended_closed: false,
             hand_back_offer: None,
             after_hand_back: None,
@@ -1470,9 +1465,6 @@ impl WatchWindow {
             {
                 self.input_revision.set(frame.revision);
             }
-            if let (Some(behind), Some(opens)) = (&self.opens_behind, opens_behind(&input, press)) {
-                behind.store(opens, Ordering::Release);
-            }
             let command = match press.is_plain() {
                 true => Command::Input(input),
                 false => Command::Press(input, press),
@@ -1511,13 +1503,14 @@ impl WatchWindow {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent) {
+        let clicks = event.button == MouseButton::Middle && std::mem::take(&mut self.middle_down);
         if event.button == MouseButton::Left {
             self.release(event.position, event.modifiers);
-        } else if event.button == MouseButton::Middle && std::mem::take(&mut self.middle_down) {
-            self.middle_click(event);
         } else if let Some(press) = &mut self.press {
             // GPUI now reports no button, even if left is still held.
             press.other_button_released = true;
+        } else if clicks {
+            self.middle_click(event);
         }
     }
 
@@ -1526,7 +1519,7 @@ impl WatchWindow {
         let Some([x, y]) = self.at(event.position, false) else {
             return;
         };
-        if self.press.is_some() || !self.can_reach_page() {
+        if !self.can_reach_page() {
             return;
         }
         self.middle_click_notice = !self.control.middle_click;
@@ -2728,18 +2721,6 @@ fn held_keys(held: Modifiers) -> Press {
     }
 }
 
-/// Whether a tab that `input` opens stays behind the shown one, as in a
-/// browser. `None` for input that opens none.
-fn opens_behind(input: &DriveInput, press: Press) -> Option<bool> {
-    match input {
-        DriveInput::Down { .. } | DriveInput::Up { .. } | DriveInput::Click { .. } => {
-            Some((press.middle || press.platform) && !press.shift)
-        }
-        DriveInput::Key { key } => Some(key.contains("Mod+") && !key.contains("Shift+")),
-        _ => None,
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum KeyInput {
     Drive(DriveInput),
@@ -3111,7 +3092,6 @@ mod tests {
         let (send, sent) = mpsc::unbounded_channel();
         view.update_in(cx, |view, window, cx| {
             view.send = send;
-            view.opens_behind = Some(OpensBehind::default());
             let mut control = Control::default();
             control.driving = true;
             control.middle_click = middle_click;
@@ -3130,7 +3110,7 @@ mod tests {
 
     #[gpui::test]
     fn a_press_goes_to_the_page_with_its_keys_and_button(cx: &mut TestAppContext) {
-        let (view, mut sent, cx) = driven(true, cx);
+        let (_, mut sent, cx) = driven(true, cx);
         let mut presses = || {
             let commands = std::iter::from_fn(|| sent.try_recv().ok());
             let presses = commands.filter_map(|command| match command {
@@ -3153,22 +3133,15 @@ mod tests {
             platform,
             shift,
         };
-        for (held, left, behind) in [
-            (Modifiers::none(), press(false, false, false), false),
-            (control, press(false, true, false), true),
-            (Modifiers::shift(), press(false, false, true), false),
-            (Modifiers::control_shift(), press(false, true, true), false),
-            (alt_gr, press(false, false, false), false),
+        for (held, left) in [
+            (Modifiers::none(), press(false, false, false)),
+            (control, press(false, true, false)),
+            (Modifiers::shift(), press(false, false, true)),
+            (Modifiers::control_shift(), press(false, true, true)),
+            (alt_gr, press(false, false, false)),
         ] {
-            let opens_behind = |cx: &mut VisualTestContext| {
-                view.read_with(cx, |view, _| {
-                    let behind = view.opens_behind.as_ref().unwrap();
-                    behind.load(Ordering::Acquire)
-                })
-            };
             cx.simulate_click(page, held);
             assert_eq!(presses(), [left, left], "{held:?}");
-            assert_eq!(opens_behind(cx), behind, "{held:?}");
 
             let middle = Press {
                 middle: true,
@@ -3178,8 +3151,17 @@ mod tests {
             assert_eq!(presses(), [], "not before it is up");
             cx.simulate_mouse_up(page, MouseButton::Middle, held);
             assert_eq!(presses(), [middle], "{held:?}");
-            assert_eq!(opens_behind(cx), !held.shift, "{held:?}");
         }
+        // Up while the left button is still down: no click, and the drag goes on.
+        cx.simulate_mouse_down(page, MouseButton::Middle, Modifiers::none());
+        cx.simulate_mouse_down(page, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(page, MouseButton::Middle, Modifiers::none());
+        assert_eq!(presses(), [Press::default()]);
+        // As Wayland reports a move then.
+        cx.simulate_mouse_move(point(px(220.), px(230.)), None, Modifiers::none());
+        assert_eq!(presses(), [], "the left button is still down");
+        cx.simulate_mouse_up(page, MouseButton::Left, Modifiers::none());
+        assert_eq!(presses(), [Press::default()]);
         // It goes up outside the page.
         cx.simulate_mouse_down(page, MouseButton::Middle, Modifiers::none());
         cx.simulate_mouse_up(

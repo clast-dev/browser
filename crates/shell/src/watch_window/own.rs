@@ -6,8 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use clast_browser_kit::tab_control::sdk::DialogDriver;
@@ -163,18 +162,7 @@ pub(super) struct Workspace {
     pub endpoint: Endpoint,
 }
 
-/// Whether a tab that a page opens stays behind the shown one: the person's
-/// last press or key asked for that. The window says so before it sends the
-/// press.
-pub(super) type OpensBehind = Arc<AtomicBool>;
-
-pub(super) fn opens_behind(cx: &App) -> Option<OpensBehind> {
-    let own = cx.try_global::<Shared>()?;
-    Some(own.0.read(cx).opens_behind.clone())
-}
-
 pub(super) struct OwnTabs {
-    opens_behind: OpensBehind,
     endpoint: Endpoint,
     tasks: tokio::runtime::Handle,
     frame: Frame,
@@ -218,7 +206,6 @@ pub(super) fn own_tabs(
         })
         .detach();
         OwnTabs {
-            opens_behind: OpensBehind::default(),
             // A token in the environment is for one agent's workspace.
             endpoint: Endpoint {
                 token: None,
@@ -308,10 +295,9 @@ impl OwnTabs {
         let (tell, mut told) = mpsc::unbounded_channel();
         let running = WORKERS.subscribe();
         let endpoint = self.endpoint.clone();
-        let behind = self.opens_behind.clone();
         self.tasks.spawn(async move {
             let _running = running;
-            if let Err(why) = start(endpoint, asked, &tell, &behind).await {
+            if let Err(why) = start(endpoint, asked, &tell).await {
                 tell.send(Told::Ended(why)).ok();
             }
         });
@@ -403,7 +389,6 @@ async fn start(
     endpoint: Endpoint,
     asked: mpsc::UnboundedReceiver<Ask>,
     tell: &mpsc::UnboundedSender<Told>,
-    behind: &AtomicBool,
 ) -> Result<(), String> {
     tokio::select! {
         () = tell.closed() => return Ok(()),
@@ -413,7 +398,7 @@ async fn start(
                 .map_err(|error| failure(&error, &endpoint))?;
         }
     }
-    serve(endpoint, asked, tell, behind).await
+    serve(endpoint, asked, tell).await
 }
 
 /// Makes the workspace, carries out what the window asks and ends the
@@ -422,7 +407,6 @@ async fn serve(
     endpoint: Endpoint,
     asked: mpsc::UnboundedReceiver<Ask>,
     tell: &mpsc::UnboundedSender<Told>,
-    behind: &AtomicBool,
 ) -> Result<(), String> {
     let mut kept = match &endpoint.state_dir {
         Some(dir) => Kept::take_soon(dir).await,
@@ -440,7 +424,7 @@ async fn serve(
     tell.send(Told::Ready(own.id.clone(), person.clone())).ok();
     let ran = tokio::select! {
         () = tell.closed() => Ok(()),
-        ran = run(&person, asked, tell, behind) => ran,
+        ran = run(&person, asked, tell) => ran,
     };
     match &mut kept {
         Some(kept) => kept.end(&endpoint).await,
@@ -487,7 +471,6 @@ async fn run(
     person: &Endpoint,
     mut asked: mpsc::UnboundedReceiver<Ask>,
     tell: &mpsc::UnboundedSender<Told>,
-    behind: &AtomicBool,
 ) -> Result<(), ActionError> {
     let mut session = Session::connect(person).await?;
     session.refresh_dev_servers();
@@ -526,15 +509,30 @@ async fn run(
                     _ => None,
                 };
                 let by_page = by_page
-                    .filter(|tab| session.tabs().get(tab).is_none())
-                    .filter(|_| !behind.load(Ordering::Acquire));
+                    .filter(|tab| session.tabs().get(tab).is_none());
                 session.apply_event(&event).await?;
-                if let Some(tab) = by_page {
+                if let Some(tab) = by_page
+                    && !opened_behind(person, &tab).await
+                {
                     refusal(act(&mut session, &TabCommand::Select(tab)).await)?;
                 }
             }
         }
     }
+}
+
+/// Whether the person asked for `tab` behind the shown one. One that the
+/// service no longer lists has no page to show either way.
+async fn opened_behind(person: &Endpoint, tab: &Tab) -> bool {
+    let listed = async {
+        let token = person.person_token().await?;
+        let mut client = Client::connect(&person.socket, &token).await?;
+        client.list_tabs().await
+    };
+    let Ok(Ok(tabs)) = timeout(RELEASED_WITHIN, listed).await else {
+        return false;
+    };
+    tabs.iter().any(|row| row.tab == *tab && row.opened_behind)
 }
 
 /// Chromium shows a page of its own for one that did not load.
@@ -864,7 +862,6 @@ pub(super) mod tests {
             told: UnboundedReceiver<Told>,
             workspace: Workspace,
             running: tokio::task::JoinHandle<Result<(), String>>,
-            behind: OpensBehind,
         }
 
         impl Worker {
@@ -872,10 +869,7 @@ pub(super) mod tests {
                 let (asks, asked) = mpsc::unbounded_channel();
                 let (tell, mut told) = mpsc::unbounded_channel();
                 let service = endpoint.clone();
-                let behind = OpensBehind::default();
-                let opens = behind.clone();
-                let running =
-                    tokio::spawn(async move { serve(service, asked, &tell, &opens).await });
+                let running = tokio::spawn(async move { serve(service, asked, &tell).await });
                 let Some(Told::Ready(id, endpoint)) = told.recv().await else {
                     panic!("no workspace");
                 };
@@ -884,7 +878,6 @@ pub(super) mod tests {
                     told,
                     workspace: Workspace { id, endpoint },
                     running,
-                    behind,
                 }
             }
 
@@ -1145,9 +1138,13 @@ pub(super) mod tests {
                 (3, press(true, false, false), true),
                 (4, press(false, false, true), false),
             ] {
-                // The window says so before each press.
-                worker.behind.store(behind, Ordering::Release);
                 driver.send_press(click.clone(), press).await.unwrap();
+                // A later press, before the worker heard of the tab, is no
+                // reason to show it.
+                if behind {
+                    let away = DriveInput::RightClick { x: 5., y: 5. };
+                    driver.send(away).await.unwrap();
+                }
                 while frame.tabs().len() < tabs {
                     next(&mut frame).await;
                 }

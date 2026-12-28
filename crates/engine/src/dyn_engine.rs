@@ -287,6 +287,7 @@ macro_rules! context_methods {
     fn opening(tab: &$a TabId) -> Result<bool>;
     fn loading(tab: &$a TabId) -> Result<bool>;
     fn crashed(tab: &$a TabId) -> Result<bool>;
+    fn opened_behind(tab: &$a TabId) -> Result<bool>;
     fn identified_dialog(tab: &$a TabId) -> Result<Option<(u64, Dialog)>>;
     fn answer_identified_dialog(
         tab: &$a TabId,

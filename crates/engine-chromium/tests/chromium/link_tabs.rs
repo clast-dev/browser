@@ -101,16 +101,26 @@ async fn read(context: &ChromiumContext, tab: &TabId, script: &str) -> String {
     }
 }
 
-/// The tabs there are once each page that was opened is one or is gone.
-async fn tabs(chromium: &Chromium, context: &ChromiumContext) -> Vec<TabId> {
-    // The renderer asks for a page a moment after the input is answered.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    context.settle_popups().await.unwrap();
-    let listed = context.list_tabs().await.unwrap();
-    // The browser starts with a blank page, which is no tab.
-    let pages = chromium.page_count().await.unwrap() - 1;
-    assert_eq!(pages, listed.len(), "a page that is no tab");
-    listed.into_iter().map(|(tab, _)| tab).collect()
+/// The tabs there are once each page that was opened is one or is gone, and
+/// at least `count`: a page can come after the input is answered.
+async fn tabs(chromium: &Chromium, context: &ChromiumContext, count: usize) -> Vec<TabId> {
+    let mut pages = 0;
+    for _ in 0..250 {
+        context.settle_popups().await.unwrap();
+        let listed = context.list_tabs().await.unwrap();
+        // The browser starts with a blank page, which is no tab.
+        pages = chromium.page_count().await.unwrap() - 1;
+        if listed.len() >= count && pages == listed.len() {
+            return listed.into_iter().map(|(tab, _)| tab).collect();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no {count} tabs, or a page that is none of the {pages} there are");
+}
+
+/// Waits as long as a page that nothing should open would take.
+async fn a_moment() {
+    tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
 #[tokio::test]
@@ -127,12 +137,14 @@ async fn a_link_opens_a_tab_for_a_click_with_keys_or_the_middle_button() {
     ] {
         let clicked = context.drive_press(&opener, &click(at), press, true).await;
         clicked.unwrap();
-        let tabs = tabs(&chromium, &context).await;
         known += 1;
+        let tabs = tabs(&chromium, &context, known).await;
         assert_eq!(tabs.len(), known, "{press:?} at {at:?}");
         let made = tabs.last().unwrap();
         let info = context.tab_info(made).await.unwrap();
         assert_eq!(info.opener.as_ref(), Some(&opener));
+        let behind = context.opened_behind(made).await.unwrap();
+        assert_eq!(behind, press != SHIFT, "{press:?}");
         let shown = async {
             while context.tab_info(made).await.unwrap().title != "next" {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -192,15 +204,68 @@ async fn a_script_opens_no_tab_with_a_click_of_its_own() {
     };
     let fakes = "for (let i = 0; i < TIMES; i++) press({ ctrlKey: true, metaKey: true }); ''";
     read(&context, &opener, &fakes.replace("TIMES", "1")).await;
-    assert_eq!(tabs(&chromium, &context).await.len(), 1);
+    a_moment().await;
+    assert_eq!(tabs(&chromium, &context, 1).await.len(), 1);
     assert_eq!(refused(), 1);
 
     // One press lets it open one tab, as with `window.open`.
     let words = click([40., 112.]);
     context.drive(&opener, &words).await.unwrap();
     read(&context, &opener, &fakes.replace("TIMES", "2")).await;
-    assert_eq!(tabs(&chromium, &context).await.len(), 2);
-    assert_eq!(refused(), 1);
+    a_moment().await;
+    assert_eq!(tabs(&chromium, &context, 2).await.len(), 2);
+    assert_eq!(refused(), 1, "the second one");
+}
+
+/// The popup of the press and the link's own page.
+#[tokio::test]
+async fn one_click_opens_one_tab_whichever_way_the_page_asks() {
+    let (chromium, context, opener) = start().await;
+    let presses = [
+        "link.addEventListener('mousedown', () => open('/popup'), { once: true }); ''",
+        "link.addEventListener('click', () => setTimeout(() => open('/popup'), 50), \
+            { once: true }); ''",
+    ];
+    for (at, script) in presses.into_iter().enumerate() {
+        read(&context, &opener, script).await;
+        for input in [
+            DriveInput::Down { at: LINK, count: 1 },
+            DriveInput::Up { at: LINK, count: 1 },
+        ] {
+            let sent = context.drive_press(&opener, &input, PLATFORM, true).await;
+            sent.unwrap();
+        }
+        a_moment().await;
+        let tabs = tabs(&chromium, &context, at + 2).await;
+        assert_eq!(tabs.len(), at + 2, "{script}");
+        let made = tabs.last().unwrap();
+        assert!(context.opened_behind(made).await.unwrap(), "{script}");
+    }
+}
+
+/// They share the browser, which tells each of them of every link.
+#[tokio::test]
+async fn a_link_in_one_context_takes_nothing_from_the_next_one_in_another() {
+    let (chromium, first, opener) = start().await;
+    let second = chromium.create_context().await.unwrap();
+    let url = first.tab_info(&opener).await.unwrap().url;
+    let other = second.open_tab(Some(&url)).await.unwrap();
+    for count in 2..5 {
+        for (context, opener) in [(&first, &opener), (&second, &other)] {
+            let link = click(LINK);
+            let clicked = context.drive_press(opener, &link, PLATFORM, true);
+            clicked.await.unwrap();
+        }
+        for context in [&first, &second] {
+            let listed = async {
+                while context.list_tabs().await.unwrap().len() < count {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let listed = tokio::time::timeout(Duration::from_secs(5), listed);
+            listed.await.expect("a tab in each context");
+        }
+    }
 }
 
 #[tokio::test]
@@ -214,7 +279,7 @@ async fn a_tab_of_ones_own_is_no_links_tab() {
         );
         clicked.unwrap();
         let own = own.unwrap();
-        let listed = tabs(&chromium, &context).await;
+        let listed = tabs(&chromium, &context, 3).await;
         assert!(listed.contains(&own));
         assert_eq!(context.tab_info(&own).await.unwrap().opener, None);
         let made: Vec<_> = (listed.iter())
@@ -241,5 +306,5 @@ async fn an_agents_key_held_with_a_click_opens_a_tab_too() {
     let link = context.locate(&opener, "#link").await.unwrap().unwrap();
     context.click(&opener, &link.r#ref).await.unwrap();
     context.key_up(&opener, &held).await.unwrap();
-    assert_eq!(tabs(&chromium, &context).await.len(), 2);
+    assert_eq!(tabs(&chromium, &context, 2).await.len(), 2);
 }

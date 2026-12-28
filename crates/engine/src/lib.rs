@@ -2169,6 +2169,14 @@ pub trait Context: Send + Sync + 'static {
         async { Ok(false) }
     }
 
+    /// Whether a page opened the tab for a press or key that asks for a tab
+    /// behind the shown one: with [`Press::platform`] or the middle button,
+    /// and without Shift. An engine that does not know says it did not.
+    fn opened_behind(&self, tab: &TabId) -> impl Future<Output = Result<bool>> + Send {
+        let _ = tab;
+        async { Ok(false) }
+    }
+
     /// The open dialog and its identity for a watched-tab driver.
     fn identified_dialog(
         &self,

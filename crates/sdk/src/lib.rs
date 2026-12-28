@@ -645,6 +645,9 @@ pub struct TabSummary {
     pub opener: Option<Tab>,
     /// As [`TabInfo::crashed`].
     pub crashed: bool,
+    /// A page opened it for a press or key that asks for a tab behind the
+    /// shown one: with ⌘ or Ctrl held or the middle button, without Shift.
+    pub opened_behind: bool,
 }
 
 /// Which requests `Inspector::network` returns; the default is all of them.
@@ -1204,6 +1207,7 @@ impl Client {
                     shared_with: t.shared_with,
                     opener: t.opener.map(Tab),
                     crashed: t.crashed,
+                    opened_behind: t.opened_behind,
                 })
                 .collect()),
             other => Err(unexpected(other)),

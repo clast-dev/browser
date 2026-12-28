@@ -5157,7 +5157,7 @@ impl Service {
                 let mut tabs: Vec<_> = entries
                     .map(|(tab, info)| self.tab_entry(entry, epoch, tab, info))
                     .collect();
-                mark_crashed(&**ws, &mut tabs).await;
+                mark_state(&**ws, &mut tabs).await;
                 Ok(Reply::Tabs { tabs })
             }
             Op::Usage => {
@@ -7363,6 +7363,7 @@ impl Service {
             shared_with: Vec::new(),
             opener: info.opener.map(|opener| opener.0),
             crashed: false,
+            opened_behind: false,
         }
     }
 
@@ -7396,9 +7397,9 @@ impl Service {
             .map(|(tab, info)| self.tab_entry(ws, epoch, tab, info))
             .collect();
         if let Some(h) = &ws.hosted {
-            mark_crashed(&**h, &mut tabs).await;
+            mark_state(&**h, &mut tabs).await;
         } else if let Some(context) = context {
-            mark_crashed(&*context, &mut tabs).await;
+            mark_state(&*context, &mut tabs).await;
         }
         Ok(client_tabs(Reply::Tabs { tabs }, epoch, &ws.id))
     }
@@ -9693,10 +9694,11 @@ fn agent_called<C>(grant: &Grant<C>) {
 
 /// Says of each listed tab whether its page crashed. One closed meanwhile
 /// has no page that could have.
-async fn mark_crashed(context: &impl Context, tabs: &mut [TabEntry]) {
+async fn mark_state(context: &impl Context, tabs: &mut [TabEntry]) {
     for entry in tabs {
         let tab = TabId(entry.tab.clone());
         entry.crashed = context.crashed(&tab).await.unwrap_or(false);
+        entry.opened_behind = context.opened_behind(&tab).await.unwrap_or(false);
     }
 }
 

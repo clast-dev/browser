@@ -2927,7 +2927,9 @@ requests. Events come in order, from the subscribe on:
   opens a dialog at once is a listed tab whose dialog can be answered; other
   engines may still miss a first page's navigation events. In Chromium and
   WebKit, `list_tabs` names the tab that opened it in `opener`; Firefox
-  leaves `opener` out for now. In Chromium and WebKit a page opens a tab only
+  leaves `opener` out for now. In Chromium it also says `opened_behind` for a
+  tab that belongs behind the shown one: Ctrl or ⌘ was held, or the middle
+  button was used, and Shift was not held. In Chromium and WebKit a page opens a tab only
   from a click or key press, one per input; others are closed unlisted
   (Chromium) or never open (WebKit). In Chromium that includes the tab a link
   opens for a click with Ctrl, Shift or ⌘ held or with the middle button.

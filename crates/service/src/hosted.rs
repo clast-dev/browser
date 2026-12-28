@@ -110,6 +110,7 @@ impl<C: Context> Context for Ctx<C> {
         opening(tab: &TabId) -> bool;
         loading(tab: &TabId) -> bool;
         crashed(tab: &TabId) -> bool;
+        opened_behind(tab: &TabId) -> bool;
         answer_identified_dialog(tab: &TabId, id: u64, accept: bool, text: Option<&str>) -> ();
         key_down(tab: &TabId, key: &HeldKey) -> ();
         key_up(tab: &TabId, key: &HeldKey) -> ();

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_engine::passwords::{self, Passwords};
 use clast_browser_engine::request_rules::Rules;
-use clast_browser_engine::{Dialog, DialogKind, replace_lone_surrogates};
+use clast_browser_engine::{CONTROL, Dialog, DialogKind, META, SHIFT, replace_lone_surrogates};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -261,14 +261,7 @@ struct Tracked {
     /// The session ended.
     detached: bool,
     intercept_picker: bool,
-    /// The last press or key, until the page opened a tab for it.
-    gesture: Option<Instant>,
-}
-
-impl Tracked {
-    fn take_gesture(&mut self) -> bool {
-        (self.gesture.take()).is_some_and(|at| at.elapsed() < GESTURE_LASTS)
-    }
+    gesture: Gesture,
 }
 
 /// The page that `session` belongs to: its own session, or that of one of
@@ -309,14 +302,49 @@ pub(crate) const LINK_OPENS: &str = "Page.frameRequestedNavigation";
 /// Chromium.
 const GESTURE_LASTS: Duration = Duration::from_secs(5);
 
-/// Whether the command is input that lets a page open a tab.
-fn is_gesture(method: &str, params: &Value) -> bool {
-    match (method, params["type"].as_str()) {
-        ("Input.dispatchMouseEvent", Some(kind)) => {
-            matches!(kind, "mousePressed" | "mouseReleased")
+/// The last press or key in a page, which lets it open one tab. Chromium
+/// counts that for `window.open` only.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum Gesture {
+    #[default]
+    None,
+    /// When it came, and whether its tab stays behind the shown one.
+    Fresh(Instant, bool),
+    /// A link used it up.
+    Linked,
+}
+
+impl Gesture {
+    /// Takes in the command, if it is input. A release goes with its press.
+    fn sent(&mut self, method: &str, params: &Value) {
+        let presses = match (method, params["type"].as_str()) {
+            ("Input.dispatchMouseEvent", Some("mousePressed"))
+            | ("Input.dispatchKeyEvent", Some("rawKeyDown" | "keyDown")) => true,
+            ("Input.dispatchMouseEvent", Some("mouseReleased"))
+            | ("Input.dispatchKeyEvent", Some("char" | "keyUp")) => false,
+            _ => return,
+        };
+        if presses || matches!(self, Self::Fresh(..)) {
+            let held = params["modifiers"].as_u64().unwrap_or_default() as u8;
+            let platform = if cfg!(target_os = "macos") {
+                META
+            } else {
+                CONTROL
+            };
+            let behind = held & platform != 0 || params["button"] == "middle";
+            *self = Self::Fresh(Instant::now(), behind && held & SHIFT == 0);
         }
-        ("Input.dispatchKeyEvent", Some(kind)) => kind != "keyUp",
-        _ => false,
+    }
+
+    /// Uses it up for a tab; whether that one stays behind. `None` when the
+    /// page may open none.
+    fn take(&mut self, link: bool) -> Option<bool> {
+        let (at, behind) = match *self {
+            Self::Fresh(at, behind) => (at, behind),
+            _ => return None,
+        };
+        *self = if link { Self::Linked } else { Self::None };
+        (at.elapsed() < GESTURE_LASTS).then_some(behind)
     }
 }
 
@@ -452,10 +480,10 @@ impl Cdp {
     ) -> Reply {
         // Before it is sent, so that the reader finds it.
         if let Some(session) = session
-            && is_gesture(method, &params)
+            && method.starts_with("Input.")
             && let Some(page) = page_of(&mut lock(&self.revisions), session)
         {
-            page.gesture = Some(Instant::now());
+            page.gesture.sent(method, &params);
         }
         let id = self.commands.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = json!({ "id": id, "method": method, "params": params });
@@ -649,7 +677,7 @@ impl Cdp {
             replaced: HashMap::new(),
             detached: false,
             intercept_picker: false,
-            gesture: None,
+            gesture: Gesture::None,
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
@@ -1385,7 +1413,7 @@ fn read_loop(
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let params = msg
+            let mut params = msg
                 .get_mut("params")
                 .map(Value::take)
                 .unwrap_or(Value::Null);
@@ -1411,16 +1439,25 @@ fn read_loop(
                 let asks = session.filter(|_| new).and_then(|session| {
                     let mut tracked = lock(&revisions);
                     let page = page_of(&mut tracked, &session)?;
+                    let behind = page.gesture.take(true);
                     Some(Event {
                         session: Some(page.session.clone()),
                         method,
-                        params: json!({ "userGesture": page.take_gesture() }),
+                        params: json!({ "userGesture": behind.is_some(), "behind": behind }),
                     })
                 });
                 if let (Some(asks), Some(commands)) = (asks, commands.upgrade()) {
                     commands.held_page(&asks);
                 }
                 continue;
+            }
+            if method == "Page.windowOpen"
+                && params["userGesture"] == true
+                && let Some(session) = &session
+                && let Some(page) = page_of(&mut lock(&revisions), session)
+            {
+                params["userGesture"] = json!(page.gesture != Gesture::Linked);
+                params["behind"] = json!(page.gesture.take(false));
             }
             // Recorded before any state below changes, so a caller that saw
             // the change finds the event in the tab's log.
@@ -2204,6 +2241,63 @@ pub(crate) mod tests {
             revisions: Arc::default(),
         };
         (cdp, sent, events)
+    }
+
+    #[test]
+    fn a_press_or_key_lets_a_page_open_one_tab() {
+        let mouse = |kind: &str, button: &str, held: u8| {
+            let params = json!({ "type": kind, "button": button, "modifiers": held });
+            ("Input.dispatchMouseEvent", params)
+        };
+        let key = |kind: &str, held: u8| {
+            let params = json!({ "type": kind, "modifiers": held });
+            ("Input.dispatchKeyEvent", params)
+        };
+        let platform = if cfg!(target_os = "macos") {
+            META
+        } else {
+            CONTROL
+        };
+        for (press, release, behind) in [
+            (
+                mouse("mousePressed", "left", 0),
+                mouse("mouseReleased", "left", 0),
+                false,
+            ),
+            // The keys at the release are the click's.
+            (
+                mouse("mousePressed", "left", 0),
+                mouse("mouseReleased", "left", platform),
+                true,
+            ),
+            (
+                mouse("mousePressed", "middle", 0),
+                mouse("mouseReleased", "middle", 0),
+                true,
+            ),
+            (
+                mouse("mousePressed", "middle", SHIFT),
+                mouse("mouseReleased", "middle", SHIFT),
+                false,
+            ),
+            (key("rawKeyDown", platform), key("char", platform), true),
+        ] {
+            let mut gesture = Gesture::default();
+            gesture.sent(release.0, &release.1);
+            assert_eq!(gesture.take(true), None, "a release alone is none");
+            gesture.sent(press.0, &press.1);
+            gesture.sent(release.0, &release.1);
+            assert_eq!(gesture.take(true), Some(behind), "{press:?}");
+            assert_eq!(gesture.take(true), None, "one tab");
+            // The press opened one already.
+            gesture.sent(press.0, &press.1);
+            assert!(gesture.take(false).is_some());
+            gesture.sent(release.0, &release.1);
+            assert_eq!(gesture.take(true), None, "{release:?}");
+        }
+        let mut old = Gesture::Fresh(Instant::now() - GESTURE_LASTS, false);
+        old.sent("Input.dispatchMouseEvent", &json!({ "type": "mouseMoved" }));
+        assert_eq!(old.take(true), None);
     }
 
     /// #617: whatever becomes of its tab or its answer, a request the
