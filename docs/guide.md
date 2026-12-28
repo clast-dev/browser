@@ -95,9 +95,22 @@ agents. Your tabs stay open meanwhile.
 | Save a download or choose a file | A card at the top right of the page asks. **Save** puts the file in your Downloads folder, under a new name if the name is taken, and **Save As…** lets you choose where it goes. A page that asks for a file opens the system's dialog in the tab you see. For another tab, choose **Choose File…** on the card. |
 | Use the keyboard | Ctrl+T and Ctrl+W open and close a tab, Ctrl+Tab and Ctrl+Shift+Tab switch. Ctrl+L goes to the address, Alt+Left and Alt+Right through the history, and F5 or Ctrl+R reloads. |
 
-Your tabs and their sign-ins last until you quit the app or the service stops.
-So does a download that still runs. You cannot annotate their pages or hand
-them to an agent yet.
+Your tabs last until you quit the app or the service stops. So does a download
+that still runs. What you signed in to stays: a site knows you again the next
+time you open it. As in other browsers, a site that asks to be remembered only
+until the browser closes forgets you. If Chromium itself is killed, the last
+half minute can be lost.
+
+Cookies and site data are in the `your-tabs` folder of the
+[state directory](reference.md#use-it-from-an-agent), `~/.local/state/clast-browser`
+on Linux and `%LOCALAPPDATA%\clast-browser\state` on Windows. Only your account
+can open the folder, and no agent's session uses it. The cookies in it are not
+protected by a password. To sign out everywhere and clear this data, quit the
+app and delete `your-tabs` once its browser is gone, usually after 10 seconds.
+On Linux `pgrep -f your-tabs` prints nothing then. Windows says that a file is
+in use until then: try again a moment later.
+
+You cannot annotate the pages of your tabs or hand them to an agent yet.
 
 An answer about a file is due within two minutes. After that the download is
 not saved, or the page gets no file. A question ends when its page goes on to

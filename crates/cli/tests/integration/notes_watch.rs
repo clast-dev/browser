@@ -160,6 +160,33 @@ async fn watch_prints_the_open_notes_then_each_note_sent() {
     assert!(child.try_wait().unwrap().is_none(), "it keeps running");
 }
 
+/// Each line can wake an agent, and it reads the notes before it answers.
+#[tokio::test]
+async fn linking_notes_prints_nothing() {
+    let (_dir, state) = state_dir();
+    let _daemon = Daemon::start(&state);
+    let grant = owner(&state).await.create_workspace().await.unwrap();
+    let mut person = Client::connect(state.join("browser.sock"), &grant.host_token)
+        .await
+        .unwrap();
+    let tab = person
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+    let ids = [send(&mut person, &tab).await, send(&mut person, &tab).await];
+    let env = [("CLAST_BROWSER_TOKEN", grant.token.as_str())];
+    let (_child, mut lines) = watch(&state, &env, &[]);
+    for id in &ids {
+        let open = line(&mut lines, Duration::from_secs(10)).await;
+        assert!(open.starts_with(&format!("note\t{id}\t")), "{open}");
+    }
+    person.notes().link_notes(&ids).await.unwrap();
+    // Events come in order, so a line for the link would be first.
+    let next = send(&mut person, &tab).await;
+    let request = line(&mut lines, Duration::from_secs(10)).await;
+    assert!(request.starts_with(&format!("note\t{next}\t")), "{request}");
+}
+
 #[tokio::test]
 async fn once_exits_on_the_first_note() {
     let (_dir, state) = state_dir();

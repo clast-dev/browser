@@ -178,6 +178,36 @@ pub fn is_private_dir(dir: &Path) -> io::Result<bool> {
     Ok(is_own_dir(dir)? && mode & 0o077 == 0)
 }
 
+/// Opens the empty file `path`, made for this user, for one holder: `None`
+/// while there is another. A process started with the open file holds it too,
+/// also when this one is gone.
+#[cfg(unix)]
+pub fn open_alone(path: &Path) -> io::Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true).private();
+    let file = options.open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// As on Unix. A lock would go with the process that took it, so the open
+/// file itself refuses others.
+#[cfg(windows)]
+pub fn open_alone(path: &Path) -> io::Result<Option<File>> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    match options.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(windows)]
 impl Private for OpenOptions {
     fn private(&mut self) -> &mut Self {
@@ -251,6 +281,19 @@ pub fn is_private_dir(dir: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_opened_alone_has_one_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let held = open_alone(&path).unwrap().expect("nobody has it");
+        assert!(open_alone(&path).unwrap().is_none());
+        let shared = held.try_clone().unwrap();
+        drop(held);
+        assert!(open_alone(&path).unwrap().is_none(), "one is still open");
+        drop(shared);
+        assert!(open_alone(&path).unwrap().is_some());
+    }
 
     #[test]
     fn a_private_dir_is_made_once_and_is_ours() {

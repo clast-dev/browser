@@ -14,6 +14,8 @@
 //! it, and the answer is flagged `element_missing` when nothing or several
 //! elements match.
 
+use std::collections::{HashMap, HashSet};
+
 use clast_browser_protocol::{
     CaptureGeometry, ErrorBody, ErrorCode, Note, NoteAnswer, NoteCapture, NoteCaptureTarget,
     NoteImage, NotePick, NoteRound, NoteStatus, Reply, Untrusted,
@@ -244,8 +246,9 @@ struct Entry {
     /// One slot per round, including the current one. Reopening never
     /// duplicates the previous PNG, even when its answer stays visible.
     captures: Vec<Option<Png>>,
-    /// Bumped by every change, so an answer whose capture outlived one
-    /// does not overwrite it.
+    /// Answer text by round. The stored Note keeps only the answer metadata.
+    answers: Vec<Option<std::sync::Arc<str>>>,
+    /// Bumped by changes that invalidate an in-flight answer capture.
     version: u64,
     /// Connections that received this revision without a precondition.
     legacy_readers: std::collections::HashSet<u64>,
@@ -256,8 +259,32 @@ struct Entry {
 }
 
 impl Entry {
+    fn answer_text(&self, round: Option<u64>) -> Option<&str> {
+        let index = usize::try_from(round?.checked_sub(1)?).ok()?;
+        self.answers.get(index)?.as_deref()
+    }
+
+    fn snapshot(&self) -> Note {
+        let mut note = self.note.clone();
+        let earlier = note
+            .history
+            .iter_mut()
+            .filter_map(|round| round.answer.as_mut());
+        for answer in earlier.chain(note.answer.iter_mut()) {
+            answer.text = self
+                .answer_text(answer.round)
+                .expect("stored answer text")
+                .into();
+        }
+        note
+    }
+
+    fn visible_to(&self, host: bool) -> bool {
+        host || !self.host_draft
+    }
+
     fn check_draft_access(&self, host: bool) -> Result<(), ErrorBody> {
-        if self.host_draft && !host {
+        if !self.visible_to(host) {
             return Err(unknown(&self.note.note));
         }
         Ok(())
@@ -294,6 +321,7 @@ impl Entry {
             answer,
         });
         self.captures.push(None);
+        self.answers.push(None);
         self.note.round = Some(round + 1);
         if let Some(text) = text {
             self.note.text = text;
@@ -413,6 +441,54 @@ pub(crate) struct Target {
     version: u64,
 }
 
+pub(crate) type GroupIds = HashMap<String, String>;
+
+/// The membership a group change had on either side of the mutation, without
+/// note contents. A subscriber can read it after another mutation has run.
+pub(crate) struct GroupChange {
+    pub(crate) tab: String,
+    members: Vec<GroupMember>,
+}
+
+struct GroupMember {
+    id: String,
+    before: Option<String>,
+    group: Option<String>,
+    sent: Sent,
+}
+
+impl GroupChange {
+    /// Compare the readable members as well as the id the reader sees.
+    pub(crate) fn affects(&self, reaches: impl Fn(&str, Sent) -> bool) -> bool {
+        fn project<'a>(groups: HashMap<&'a str, Vec<&'a str>>) -> HashMap<&'a str, Vec<&'a str>> {
+            groups
+                .into_iter()
+                .filter(|(_, members)| members.len() >= 2)
+                .map(|(key, members)| {
+                    let shown = if members.contains(&key) {
+                        key
+                    } else {
+                        members[0]
+                    };
+                    (shown, members)
+                })
+                .collect()
+        }
+
+        let mut before: HashMap<_, Vec<_>> = HashMap::new();
+        let mut after: HashMap<_, Vec<_>> = HashMap::new();
+        for member in self.members.iter().filter(|m| reaches(&m.id, m.sent)) {
+            if let Some(key) = member.before.as_deref() {
+                before.entry(key).or_default().push(member.id.as_str());
+            }
+            if let Some(key) = member.group.as_deref() {
+                after.entry(key).or_default().push(member.id.as_str());
+            }
+        }
+        project(before) != project(after)
+    }
+}
+
 impl Notes {
     /// Forgets the notes of an older context.
     fn at(&mut self, epoch: u32) {
@@ -475,6 +551,7 @@ impl Notes {
             host_draft,
             sent: Sent::default(),
             captures: vec![None],
+            answers: vec![None],
             version: 0,
             legacy_readers: Default::default(),
             hidden: Vec::new(),
@@ -507,6 +584,152 @@ impl Notes {
             });
         }
         Ok(e.note.group.clone().unwrap_or_else(|| id.to_owned()))
+    }
+
+    pub(crate) fn link(
+        &mut self,
+        epoch: u32,
+        ids: &[String],
+    ) -> Result<(Vec<Note>, bool), ErrorBody> {
+        if ids.len() > MAX_NOTES {
+            return Err(ErrorBody {
+                code: ErrorCode::NoteLimit,
+                message: "too many note IDs for one link".into(),
+            });
+        }
+        let named: std::collections::HashSet<_> = ids.iter().collect();
+        if named.len() < 2 {
+            return Err(ErrorBody {
+                code: ErrorCode::BadRequest,
+                message: "link at least two distinct notes".into(),
+            });
+        }
+        self.at(epoch);
+        let mut page = None;
+        let mut group = None;
+        for id in ids {
+            let e = self
+                .items
+                .iter()
+                .find(|e| e.note.note == *id)
+                .ok_or_else(|| unknown(id))?;
+            if !matches!(e.note.status, NoteStatus::Open | NoteStatus::Acknowledged) {
+                let status = status_name(e.note.status);
+                return Err(ErrorBody {
+                    code: ErrorCode::NoteState,
+                    message: format!(
+                        "note {id} is {status}; only notes awaiting an answer can be linked"
+                    ),
+                });
+            }
+            let (tab, url) = *page.get_or_insert((&e.tab, &e.note.url));
+            if &e.tab != tab || !clast_browser_protocol::same_page(&e.note.url, url) {
+                return Err(ErrorBody {
+                    code: ErrorCode::WrongPage,
+                    message: format!("note {id} is on another tab or page"),
+                });
+            }
+            if let Some(its) = &e.note.group
+                && *group.get_or_insert(its) != its
+            {
+                return Err(ErrorBody {
+                    code: ErrorCode::NoteState,
+                    message: format!("note {id} belongs to another group"),
+                });
+            }
+        }
+        let group = group.cloned().unwrap_or_else(|| {
+            self.items
+                .iter()
+                .find(|e| named.contains(&e.note.note))
+                .expect("all named notes exist")
+                .note
+                .note
+                .clone()
+        });
+        let mut changed = false;
+        let notes = self
+            .items
+            .iter_mut()
+            .filter_map(|e| {
+                if e.note.group.as_ref() != Some(&group) {
+                    if !named.contains(&e.note.note) {
+                        return None;
+                    }
+                    e.note.group = Some(group.clone());
+                    changed = true;
+                }
+                Some(e.snapshot())
+            })
+            .collect();
+        Ok((notes, changed))
+    }
+
+    pub(crate) fn unlink(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        host: bool,
+    ) -> Result<(Vec<Note>, bool), ErrorBody> {
+        let e = self.entry(epoch, id)?;
+        e.check_draft_access(host)?;
+        let Some(group) = e.note.group.take() else {
+            return Ok((vec![e.snapshot()], false));
+        };
+        let mut remaining = self
+            .items
+            .iter()
+            .filter(|e| e.note.group.as_ref() == Some(&group));
+        let first = remaining.next().expect("a group had at least two notes");
+        let kept = remaining.next().map(|_| {
+            if group == id {
+                first.note.note.clone()
+            } else {
+                group.clone()
+            }
+        });
+        let notes = self
+            .items
+            .iter_mut()
+            .filter_map(|e| {
+                if e.note.group.as_ref() == Some(&group) {
+                    e.note.group.clone_from(&kept);
+                } else if e.note.note != id {
+                    return None;
+                }
+                Some(e.snapshot())
+            })
+            .collect();
+        Ok((notes, true))
+    }
+
+    pub(crate) fn group_ids(&mut self, epoch: u32) -> GroupIds {
+        self.at(epoch);
+        self.items
+            .iter()
+            .filter_map(|e| Some((e.note.note.clone(), e.note.group.clone()?)))
+            .collect()
+    }
+
+    pub(crate) fn group_change(&self, mut before: GroupIds, affected: &[Note]) -> GroupChange {
+        let tab = affected
+            .first()
+            .expect("a changed group has members")
+            .tab
+            .clone();
+        let affected: HashSet<_> = affected.iter().map(|n| n.note.as_str()).collect();
+        let members = self
+            .items
+            .iter()
+            .filter(|e| e.visible_to(false) && affected.contains(e.note.note.as_str()))
+            .map(|e| GroupMember {
+                id: e.note.note.clone(),
+                before: before.remove(&e.note.note),
+                group: e.note.group.clone(),
+                sent: e.sent,
+            })
+            .collect();
+        GroupChange { tab, members }
     }
 
     /// Has [`Self::hide`] show the second text of a pair for the first in the
@@ -572,7 +795,7 @@ impl Notes {
                 e.host_draft = false;
                 e.sent = sent;
                 e.advance_request();
-                e.note.clone()
+                e.snapshot()
             })
             .collect()
     }
@@ -627,6 +850,15 @@ impl Notes {
             .map(|e| e.note.tab.as_str())
     }
 
+    /// What a grant can read now on a tab, for filtering a queued group change.
+    pub(crate) fn sent_ids_on(&self, tab: &str, sends: u64) -> HashSet<&str> {
+        self.items
+            .iter()
+            .filter(|e| e.note.tab == tab && e.visible_to(false) && e.sent.reaches(sends))
+            .map(|e| e.note.note.as_str())
+            .collect()
+    }
+
     /// `reaches` as for [`Self::deliver_legacy`].
     pub(crate) fn list(
         &mut self,
@@ -640,9 +872,44 @@ impl Notes {
             .iter()
             .filter(|e| reaches(&e.note.tab, e.sent))
             .filter(|e| drafts || e.note.status != NoteStatus::Draft)
-            .filter(|e| host || !e.host_draft)
-            .map(|e| e.note.clone())
+            .filter(|e| e.visible_to(host))
+            .map(|e| {
+                let mut note = e.snapshot();
+                self.project_group(
+                    &mut note,
+                    |n, sent| (drafts || n.status != NoteStatus::Draft) && reaches(&n.tab, sent),
+                    host,
+                );
+                note
+            })
             .collect()
+    }
+
+    /// Keep a group id only when the reader can see the note it names.
+    pub(crate) fn project_group(
+        &self,
+        note: &mut Note,
+        reads: impl Fn(&Note, Sent) -> bool,
+        host: bool,
+    ) {
+        let Some(group) = &note.group else { return };
+        let mut visible = self.items.iter().filter(|e| {
+            e.note.group.as_ref() == Some(group) && e.visible_to(host) && reads(&e.note, e.sent)
+        });
+        let first = visible.next();
+        note.group = match (first, visible.next()) {
+            (Some(first), Some(second)) => {
+                if first.note.note == *group
+                    || second.note.note == *group
+                    || visible.any(|e| e.note.note == *group)
+                {
+                    Some(group.clone())
+                } else {
+                    Some(first.note.note.clone())
+                }
+            }
+            _ => None,
+        };
     }
 
     /// Tells the person which of `notes`, as listed, are open while no shared
@@ -661,7 +928,7 @@ impl Notes {
         check(&e.note, &[NoteStatus::Open], NoteStatus::Open)?;
         e.sent.at = sends;
         e.advance_request();
-        let note = e.note.clone();
+        let note = e.snapshot();
         self.sends = sends;
         Ok(note)
     }
@@ -727,7 +994,7 @@ impl Notes {
             e.advance_request();
         }
         let publish = changed && e.note.status == NoteStatus::Open;
-        let note = e.note.clone();
+        let note = e.snapshot();
         if publish {
             self.sent_again(epoch, id)?;
         }
@@ -850,7 +1117,7 @@ impl Notes {
             self.shows(&new, pick.hidden);
             let e = self.entry(epoch, &new)?;
             e.note.linked_to = Some(id.to_owned());
-            return Ok(e.note.clone());
+            return Ok(e.snapshot());
         }
         note.linked_to = Some(id.to_owned());
         let place = (e.element.clone(), e.dom.clone());
@@ -898,7 +1165,7 @@ impl Notes {
             hidden = std::mem::take(&mut pick.hidden);
             e.picks.push(pick);
         }
-        let note = e.note.clone();
+        let note = e.snapshot();
         self.shows(id, hidden);
         self.sent_again(epoch, id)?;
         Ok(note)
@@ -938,7 +1205,7 @@ impl Notes {
     ) -> Result<(Note, bool), ErrorBody> {
         let e = self.entry(epoch, id)?;
         if e.note.status == to && to == NoteStatus::Acknowledged {
-            return Ok((e.note.clone(), false));
+            return Ok((e.snapshot(), false));
         }
         check(&e.note, from, to)?;
         if to == NoteStatus::Open {
@@ -947,7 +1214,7 @@ impl Notes {
             e.note.status = to;
             e.version += 1;
         }
-        let note = e.note.clone();
+        let note = e.snapshot();
         if to == NoteStatus::Open {
             self.sent_again(epoch, id)?;
         }
@@ -994,8 +1261,8 @@ impl Notes {
             .note
             .answer
             .as_ref()
-            .is_some_and(|a| a.text == text && !a.element_missing);
-        (e.note.status == NoteStatus::Answered && same).then(|| e.note.clone())
+            .is_some_and(|a| !a.element_missing && e.answer_text(a.round) == Some(text));
+        (e.note.status == NoteStatus::Answered && same).then(|| e.snapshot())
     }
 
     /// `person` as `host` for [`Self::list`].
@@ -1026,7 +1293,16 @@ impl Notes {
         mut answer: NoteAnswer,
         png: Png,
     ) -> Result<Note, ErrorBody> {
+        self.at(epoch);
         let total = self.bytes();
+        let text = std::mem::take(&mut answer.text);
+        let shared = self
+            .items
+            .iter()
+            .flat_map(|e| e.answers.iter().flatten())
+            .find(|kept| kept.as_ref() == text)
+            .cloned()
+            .unwrap_or_else(|| text.into());
         let e = self.entry(epoch, id)?;
         if e.version != target.version {
             return Err(ErrorBody {
@@ -1041,10 +1317,11 @@ impl Notes {
         answer.round = e.note.round;
         answer.screenshot = total - old + png.bytes.len() <= MAX_IMAGE_BYTES;
         *slot = answer.screenshot.then_some(png);
+        *e.answers.last_mut().expect("current round") = Some(shared);
         e.note.answer = Some(answer);
         e.note.status = NoteStatus::Answered;
         e.version += 1;
-        Ok(e.note.clone())
+        Ok(e.snapshot())
     }
 
     pub(crate) fn round_image(
@@ -1139,6 +1416,17 @@ fn check(note: &Note, from: &[NoteStatus], to: NoteStatus) -> Result<(), ErrorBo
             status(to)
         ),
     })
+}
+
+fn status_name(status: NoteStatus) -> &'static str {
+    match status {
+        NoteStatus::Draft => "draft",
+        NoteStatus::Open => "open",
+        NoteStatus::Acknowledged => "acknowledged",
+        NoteStatus::Answered => "answered",
+        NoteStatus::Resolved => "resolved",
+        NoteStatus::Unknown => "unknown",
+    }
 }
 
 fn limit() -> ErrorBody {
@@ -1601,6 +1889,192 @@ mod tests {
                 geometry: None,
             },
         }
+    }
+
+    #[test]
+    fn answer_text_is_shared_across_members_and_survives_a_new_round() {
+        let mut notes = Notes::default();
+        let first = draft(&mut notes, 0).note;
+        let second = draft(&mut notes, 0).note;
+        notes.send(0, None, true);
+        notes.link(0, &[first.clone(), second.clone()]).unwrap();
+        for id in [&first, &second] {
+            notes.acknowledge(0, id, Some(2)).unwrap();
+            let target = notes.target(0, id, Some(2)).unwrap();
+            notes
+                .answer(0, id, &target, answer(1), png([1], 1))
+                .unwrap();
+        }
+        let text = |e: &Entry| e.answers[0].as_ref().unwrap().clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &text(&notes.items[0]),
+            &text(&notes.items[1])
+        ));
+        let next = notes
+            .reply(0, &first, 2, "a follow-up".into(), None, 1)
+            .unwrap();
+        assert_eq!(next.history[0].answer.as_ref().unwrap().text, "bigger now");
+        let other = notes.answered(0, &second, Some(2), "bigger now").unwrap();
+        assert_eq!(other.answer.unwrap().text, "bigger now");
+    }
+
+    #[test]
+    fn a_sent_link_rejects_the_first_invalid_member_without_changing_any() {
+        let make = |notes: &mut Notes, tab: &str, url: &str| {
+            let mut note = draft(notes, 0);
+            note.tab = tab.into();
+            note.url = url.into();
+            let entry = notes.entry(0, &note.note).unwrap();
+            entry.tab = note.tab.clone();
+            entry.note.url.clone_from(&note.url);
+            note.note
+        };
+        let mut notes = Notes::default();
+        let first = make(&mut notes, "t1", "http://a/settings?view=one#form");
+        let same = make(&mut notes, "t1", "http://a/settings?view=one&utm_source=x");
+        let other_tab = make(&mut notes, "t2", "http://a/settings?view=one");
+        let other_page = make(&mut notes, "t1", "http://a/settings?view=two");
+        let answered = make(&mut notes, "t1", "http://a/settings?view=one");
+        let resolved = make(&mut notes, "t1", "http://a/settings?view=one");
+        notes.send(0, None, true);
+        let private = make(&mut notes, "t1", "http://a/settings?view=one");
+        notes.acknowledge(0, &answered, Some(2)).unwrap();
+        let target = notes.target(0, &answered, Some(2)).unwrap();
+        notes
+            .answer(0, &answered, &target, answer(1), png([1], 1))
+            .unwrap();
+        notes
+            .step(0, &resolved, &[NoteStatus::Open], NoteStatus::Resolved)
+            .unwrap();
+
+        for (invalid, code, why) in [
+            ("n999", ErrorCode::UnknownNote, "workspace"),
+            (&private, ErrorCode::NoteState, "draft"),
+            (&answered, ErrorCode::NoteState, "answered"),
+            (&resolved, ErrorCode::NoteState, "resolved"),
+            (&other_tab, ErrorCode::WrongPage, "tab"),
+            (&other_page, ErrorCode::WrongPage, "page"),
+        ] {
+            let error = notes
+                .link(
+                    0,
+                    &[first.clone(), same.clone(), invalid.into(), "n998".into()],
+                )
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            assert!(
+                error.message.contains(invalid) && error.message.contains(why),
+                "{error:?}"
+            );
+            assert!(
+                notes
+                    .list(0, true, true, |_, _| true)
+                    .iter()
+                    .all(|n| n.group.is_none())
+            );
+        }
+        for too_few in [
+            vec![],
+            vec![first.clone()],
+            vec![first.clone(), first.clone()],
+        ] {
+            assert_eq!(
+                notes.link(0, &too_few).unwrap_err().code,
+                ErrorCode::BadRequest
+            );
+        }
+        let (linked, changed) = notes
+            .link(0, &[same, first.clone(), first.clone()])
+            .unwrap();
+        assert!(changed);
+        assert!(
+            linked
+                .iter()
+                .all(|note| note.group.as_ref() == Some(&first))
+        );
+    }
+
+    #[test]
+    fn a_link_caps_the_number_of_ids_before_deduplicating() {
+        let mut notes = Notes::default();
+        let first = draft(&mut notes, 0).note;
+        let second = draft(&mut notes, 0).note;
+        notes.send(0, None, true);
+        let mut too_many = vec![first; MAX_NOTES];
+        too_many.push(second);
+        assert_eq!(
+            notes.link(0, &too_many).unwrap_err().code,
+            ErrorCode::NoteLimit
+        );
+    }
+
+    #[test]
+    fn linking_keeps_the_existing_group_and_refuses_a_second_group() {
+        let mut notes = Notes::default();
+        let ids: Vec<_> = (0..5).map(|_| draft(&mut notes, 0).note).collect();
+        notes.send(0, None, true);
+        notes.acknowledge(0, &ids[0], Some(2)).unwrap();
+        let before = notes.list(0, false, true, |_, _| true);
+        notes.link(0, &ids[1..3]).unwrap();
+        notes.link(0, &ids[3..5]).unwrap();
+        let grouped = notes.list(0, false, true, |_, _| true);
+        let error = notes
+            .link(0, &[ids[0].clone(), ids[2].clone(), ids[4].clone()])
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NoteState);
+        assert!(error.message.contains(&ids[4]) && error.message.contains("group"));
+        assert_eq!(notes.list(0, false, true, |_, _| true), grouped);
+
+        let (linked, changed) = notes.link(0, &ids[..2]).unwrap();
+        assert!(changed);
+        let expected = before[..3]
+            .iter()
+            .cloned()
+            .map(|mut n| {
+                n.group = Some(ids[1].clone());
+                n
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(linked, expected);
+        assert_eq!(notes.link(0, &ids[..2]).unwrap(), (expected, false));
+    }
+
+    #[test]
+    fn unlinking_the_first_member_keeps_history_and_rekeys_or_dissolves_the_group() {
+        let mut notes = Notes::default();
+        let ids: Vec<_> = (0..3).map(|_| draft(&mut notes, 0).note).collect();
+        notes.send(0, None, true);
+        notes.link(0, &ids).unwrap();
+        let id = &ids[0];
+        notes.acknowledge(0, id, Some(2)).unwrap();
+        let target = notes.target(0, id, Some(2)).unwrap();
+        notes
+            .answer(0, id, &target, answer(1), png([1], 1))
+            .unwrap();
+        notes
+            .step(0, id, &[NoteStatus::Answered], NoteStatus::Open)
+            .unwrap();
+        notes
+            .step(0, id, &[NoteStatus::Open], NoteStatus::Resolved)
+            .unwrap();
+        let mut before = notes.list(0, false, true, |_, _| true).remove(0);
+        before.group = None;
+        let (former, changed) = notes.unlink(0, id, true).unwrap();
+        assert!(changed);
+        assert_eq!(former[0], before);
+        assert!(
+            former[1..]
+                .iter()
+                .all(|note| note.group.as_ref() == Some(&ids[1]))
+        );
+        assert_eq!(notes.image(0, id, NoteImage::Answer).unwrap().bytes, [1]);
+        let (former, changed) = notes.unlink(0, &ids[2], true).unwrap();
+        assert!(changed && former.iter().all(|note| note.group.is_none()));
+        assert!(!notes.unlink(0, &ids[2], true).unwrap().1);
+        assert_eq!(
+            notes.unlink(0, "n999", true).unwrap_err().code,
+            ErrorCode::UnknownNote
+        );
     }
 
     #[test]

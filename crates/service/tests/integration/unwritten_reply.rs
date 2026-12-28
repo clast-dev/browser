@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use clast_browser_engine::DynEngine;
 use clast_browser_engine_fake::FakeEngine;
 use clast_browser_os::local::{Listener, Stream};
 use clast_browser_protocol::{Op, PROTOCOL_VERSION, v4};
 use clast_browser_sdk::{Client, Error, ErrorCode, WorkspaceEngine, WorkspaceOptions};
-use clast_browser_service::{Service, SessionLimits};
+use clast_browser_service::{Service, SessionBrowsers, SessionLimits};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -179,6 +180,23 @@ async fn protocol_4_ends_a_workspace_whose_reply_was_never_written() {
     env.assert_full().await;
     drop(wire);
     env.assert_one_place_frees().await;
+}
+
+/// #1049: its reply has no agent token to know it by.
+#[tokio::test]
+async fn the_persons_workspace_ends_too_when_its_reply_was_never_written() {
+    let mut env = start().await;
+    env.service.set_session_browsers(SessionBrowsers {
+        launch: Box::new(|_| Box::pin(async { Ok(DynEngine::new(FakeEngine)) })),
+        remove: Box::new(|_| Box::pin(async { Ok(()) })),
+    });
+    let wire = stall_v4(&mut env, Op::CreatePersonWorkspace {}).await;
+    drop(wire);
+    let started = Instant::now();
+    while env.sessions().await.len() > 1 {
+        assert!(started.elapsed() < SOON);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 }
 
 /// #747: a pipe takes a write whole and sends it when there is room. The reply
