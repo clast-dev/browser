@@ -254,7 +254,7 @@ impl TabSession {
             if let (Some(host), Some(load)) = (local, &load) {
                 if host.asleep(&tab) {
                     let mut client = connect().await?;
-                    client.snapshot(&tab).await.map_err(|e| e.to_string())?;
+                    client.snapshot(&tab).await.map_err(why)?;
                 }
                 return host.navigate(&tab, load.clone()).await;
             }
@@ -267,7 +267,7 @@ impl TabSession {
                 Some(Load::Forward) => client.forward(&tab).await,
                 Some(Load::Reload) => client.reload(&tab).await,
             }
-            .map_err(|e| e.to_string())
+            .map_err(why)
         });
         self.running.insert(id, handle);
         Ok(())
@@ -432,9 +432,28 @@ fn finish_load(
     }
 }
 
+/// Why a load failed, for a person: without the name of the service's code.
+fn why(error: Error) -> String {
+    match error {
+        Error::Service(body) => body.message,
+        error => error.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use clast_browser_sdk::ErrorBody;
+
     use super::*;
+
+    #[test]
+    fn a_person_reads_the_reason_without_the_code() {
+        let refused = Error::Service(ErrorBody {
+            code: ErrorCode::NavigationFailed,
+            message: "navigation failed: No route.".into(),
+        });
+        assert_eq!(why(refused), "navigation failed: No route.");
+    }
 
     #[tokio::test]
     async fn panicked_load_only_fails_its_own_tab() {

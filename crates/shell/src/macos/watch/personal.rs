@@ -95,7 +95,8 @@ async fn dismiss_dialog(
     };
     if let Some(DialogOutcome::Left(kind)) = outcome {
         let message = format!(
-            "The page waits on a {kind} dialog, which the agent can answer. Take control of the tab to dismiss it."
+            "The page waits on {}, which the agent can answer. Take control of the tab to dismiss it.",
+            a_dialog(kind)
         );
         if waiting.as_ref() != Some(&message) {
             *waiting = Some(message.clone());
@@ -108,11 +109,17 @@ async fn dismiss_dialog(
     }
     if let Some(DialogOutcome::Dismissed(kind)) = outcome {
         let message = format!(
-            "Chromium dismissed a {kind} dialog. JavaScript dialogs are unavailable in personal tabs."
+            "Chromium dismissed {}. JavaScript dialogs are unavailable in personal tabs.",
+            a_dialog(kind)
         );
         notify(updates, slot, WatchUpdate::Dialog(false, message)).await;
     }
     Ok(())
+}
+
+fn a_dialog(kind: &str) -> String {
+    let article = if kind == "alert" { "an" } else { "a" };
+    format!("{article} {kind} dialog")
 }
 
 async fn say_waiting(
@@ -536,6 +543,20 @@ mod tests {
     use super::super::DriveCommand;
     use super::*;
     use clast_browser_view::personal::Personal;
+
+    #[test]
+    fn each_kind_of_dialog_has_its_article() {
+        use clast_browser_engine::DialogKind::{Alert, BeforeUnload, Confirm, Prompt};
+        assert_eq!(
+            [Alert, Confirm, Prompt, BeforeUnload].map(|kind| a_dialog(kind.name())),
+            [
+                "an alert dialog",
+                "a confirm dialog",
+                "a prompt dialog",
+                "a beforeunload dialog",
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn personal_page_with_a_pending_dialog_can_resume_streaming() {
