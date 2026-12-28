@@ -6,7 +6,8 @@ use std::path::Path;
 use gpui::{Context, Entity, Subscription, Window, prelude::*};
 
 use super::{Command, Shell, load_error};
-use crate::ui::home::{HomeEvent, HomeView};
+use crate::TabRow;
+use crate::ui::home::{HomeEvent, HomeView, page_title};
 
 pub(super) struct HomeUi {
     pub(super) view: Entity<HomeView>,
@@ -103,16 +104,8 @@ impl Shell {
     pub(super) fn sync_home(&self, cx: &mut Context<Self>) {
         let query = self.address_ui.view.read(cx).text(cx);
         let acts = self.can_act();
-        let title = |url: &str| {
-            let url = url.trim_end_matches('/');
-            let tab = self.frame.tabs().iter().find(|tab| {
-                !tab.loading
-                    && load_error(tab).is_none()
-                    && tab.url.trim_end_matches('/') == url
-                    && !tab.title.trim().is_empty()
-            });
-            tab.map(|tab| tab.title.as_str())
-        };
+        let failed = |tab: &TabRow| load_error(tab).is_some();
+        let title = |url: &str| page_title(self.frame.tabs(), failed, url);
         self.home_ui.view.update(cx, |view, cx| {
             view.show(self.frame.dev_servers(), title, &query, acts, cx);
         });

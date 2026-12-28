@@ -550,7 +550,7 @@ pub(crate) fn section_header(label: &'static str, collapsed: bool) -> Div {
         })
 }
 
-pub(crate) fn tab_label(tab: &TabRow) -> SharedString {
+fn tab_label(tab: &TabRow) -> SharedString {
     let title = tab.title.trim();
     if !title.is_empty() && title != "about:blank" {
         title.to_owned()

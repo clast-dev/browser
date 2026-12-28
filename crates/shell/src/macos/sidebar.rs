@@ -19,7 +19,7 @@ use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, popup, theme};
 use crate::ui::tabs::{
     HintPlace, ROW_HEIGHT, SECTION_HEIGHT, TabAction, TabItem, TabKind, TabTarget, TabsEvent,
-    TabsFacts, TabsView, personal_tooltip, section_header, tab_label, tab_tooltip,
+    TabsFacts, TabsView, personal_tooltip, section_header,
 };
 use crate::{Action, TabCommand, save_sidebar_collapsed, save_sidebar_width, usage_label};
 
@@ -261,23 +261,10 @@ impl Shell {
             let active = own.is_some_and(|own| own.tab == tab.tab);
             let asleep = self.tab_is_asleep(&tab.tab);
             let holder = self.frame.notes().holder(&tab.tab);
-            let label = tab_label(tab);
             TabItem {
-                target: TabTarget {
-                    tab: tab.tab.clone(),
-                    kind: TabKind::Window,
-                },
-                tooltip: tab_tooltip(tab, holder, &label, asleep),
-                label,
-                url: tab.url.clone(),
-                agents: tab.agents().map(|agent| agent.mark.clone()).collect(),
-                claimed: holder.is_some(),
-                held: tab.held_by_you,
                 asks: !active && self.personal.asks(&Kind::Window, &tab.tab),
-                asleep,
-                loading: tab.loading,
-                active,
                 closable: can_act,
+                ..TabItem::of_window(tab, holder, asleep, active)
             }
         });
         let personal_rows = self.personal.tabs.iter().map(|page| {

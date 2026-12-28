@@ -318,7 +318,8 @@ impl OwnWindow {
             false => SharedString::default(),
         };
         self.home.update(cx, |view, cx| {
-            let title = |url: &str| page_title(frame.tabs(), url);
+            let failed = |tab: &TabRow| tab.navigation_error.is_some();
+            let title = |url: &str| page_title(frame.tabs(), failed, url);
             view.show(frame.dev_servers(), title, &query, acts, cx);
         });
     }
