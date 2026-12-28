@@ -118,6 +118,11 @@ impl Servers {
     }
 
     #[cfg(test)]
+    pub(crate) fn ask_again(&mut self, server: ServerId, cx: &mut Context<Self>) {
+        self.try_again(server.0, cx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_off(&mut self, server: ServerId, cx: &mut Context<Self>) {
         self.remove(server.0, cx).unwrap();
     }

@@ -73,7 +73,8 @@ show under its name, below the ones of this computer. Watch a tab, take control
 and hand it back as you do here.
 
 - An agent there that needs you alerts you as one here does, with the server's
-  name, and also while the window is closed. The alert opens its tab.
+  name, for as long as the app runs, also without a window. The alert opens
+  its tab.
 - The server needs `clast-browser`, and `ssh` has to reach it without asking
   for anything. The app uses your SSH configuration, and stores no password
   or key.

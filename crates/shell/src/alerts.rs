@@ -296,7 +296,7 @@ impl Alerts {
         });
         self.held.retain(|held| {
             let on = held.server.as_ref().map(|on| on.name.as_str());
-            !matches!(held.about, About::Request { .. }) || on != server || open.contains(held)
+            !matches!(held.about, About::Request { .. }) || on != server || listed(&held.id())
         });
         for alert in open {
             let on = server.map(str::to_owned);
@@ -619,7 +619,10 @@ mod tests {
         let mut alerts = Alerts::default();
         let listed = [session("w1", "headless", &[("t1", "h1")])];
         assert_eq!(alerts.update(&listed), [Step::Ask]);
-        assert_eq!(alerts.update(&listed), []);
+        // The agent takes another name meanwhile.
+        let mut renamed = listed.clone();
+        renamed[0].identity = None;
+        assert_eq!(alerts.update(&renamed), []);
         assert_eq!(
             notified(&alerts.set_permission(Permission::Granted)),
             ["w1/h1"]

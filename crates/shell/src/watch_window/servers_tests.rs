@@ -475,6 +475,9 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
     let heard = answers(&mut person, [false, true]);
     assert_eq!(told.update_servers(&heard), []);
     one.lead(Some(one.browser.endpoint.clone()));
+    person.servers.update(person.cx, |servers, cx| {
+        servers.ask_again(servers.id_of(&one.name).unwrap(), cx);
+    });
     let heard = answers(&mut person, [true, true]);
     assert_eq!(told.update_servers(&heard), []);
 
@@ -490,7 +493,9 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
         servers: person.servers.clone(),
     };
     let mut open = |person: &mut Person, id: &str| {
-        person.cx.update(|_, cx| background.show(Some(id), cx));
+        // Not from inside the window, which `VisualTestContext::update` is.
+        let app: &mut TestAppContext = person.cx;
+        app.update(|cx| background.show(Some(id), cx));
         person.cx.run_until_parked();
         let window = person.cx.windows()[0];
         let shown = window.update(person.cx, |root, _, cx| {
