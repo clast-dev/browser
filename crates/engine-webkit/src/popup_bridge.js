@@ -16,20 +16,32 @@
 		const { CustomEvent, Proxy, window } = globalThis;
 		const { apply } = Reflect;
 		const { dispatchEvent } = EventTarget.prototype;
-		const { includes, toLowerCase } = String.prototype;
+		const { indexOf, slice, toLowerCase, trimStart } = String.prototype;
 		const port = document.createElement('i');
+		const tell = (detail) =>
+			apply(dispatchEvent, port, [new CustomEvent(channel, { __proto__: null, detail })]);
 
+		// Whether `features` turns `name` on: alone, or with a value that is not
+		// 0, no or false.
+		const on = (features, name) => {
+			const at = apply(indexOf, features, [name]);
+			if (at < 0) return false;
+			const rest = apply(trimStart, apply(slice, features, [at + name.length]), []);
+			if (rest[0] !== '=') return true;
+			const value = apply(trimStart, apply(slice, rest, [1]), []);
+			return value[0] !== '0' && value[0] !== 'n' && value[0] !== 'f';
+		};
 		// With `noopener` a call returns no window for a tab that opened, which
 		// the app knows of, and for a frame or tab of that name that it reused,
 		// which nobody does. Reading an object would run the page's code.
 		const unclear = (target, features) => {
-			if (target === undefined || features === undefined) return false;
-			if (typeof target !== 'string' || typeof features !== 'string') return true;
+			if (target === undefined || features === undefined || features === null) return false;
+			if (typeof target !== 'string') return true;
 			const name = apply(toLowerCase, target, []);
+			if (name === '' || name === '_blank') return false;
+			if (typeof features !== 'string') return true;
 			const wants = apply(toLowerCase, features, []);
-			const quiet =
-				apply(includes, wants, ['noopener']) || apply(includes, wants, ['noreferrer']);
-			return quiet && name !== '' && name !== '_blank';
+			return on(wants, 'noopener') || on(wants, 'noreferrer');
 		};
 		const offer = () => {
 			const event = new MouseEvent(channel, { cancelable: true, relatedTarget: port });
@@ -37,13 +49,14 @@
 			window.open = new Proxy(window.open, {
 				__proto__: null,
 				apply(target, self, args) {
+					// The page still gets its window when telling fails.
+					try {
+						tell('call');
+					} catch {}
 					const opened = apply(target, self, args);
 					try {
-						const detail = opened === null && !unclear(args[1], args[2]);
-						apply(dispatchEvent, port, [new CustomEvent(channel, { __proto__: null, detail })]);
-					} catch {
-						// The page still gets its window.
-					}
+						if (opened === null && !unclear(args[1], args[2])) tell('none');
+					} catch {}
 					return opened;
 				}
 			});
@@ -55,14 +68,15 @@
 
 	// Kept in this world, which the document's rewrite leaves alone.
 	if (globalThis.clastPopupPort) return;
-	// A page that calls `open` in a loop must not flood the app.
+	// A page that calls `open` in a loop must not flood the app: past `BURST`
+	// calls a `WINDOW`, neither a call nor what it returned is told.
 	const BURST = 20;
 	const WINDOW = 100;
 	const handler = window.webkit.messageHandlers.clastPopup;
-	let sent = 0;
-	const report = (event) => {
-		if (!sent) setTimeout(() => (sent = 0), WINDOW);
-		if (++sent <= BURST) handler.postMessage(event.detail ? 'none' : 'window');
+	let calls = 0;
+	const report = ({ detail }) => {
+		if (detail === 'call' && !calls++) setTimeout(() => (calls = 0), WINDOW);
+		if (calls && calls <= BURST) handler.postMessage(detail);
 	};
 	const accept = (event) => {
 		globalThis.clastPopupPort = event.relatedTarget;

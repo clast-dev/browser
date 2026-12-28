@@ -210,16 +210,38 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) 
     assert_eq!(context.list_tabs().await.unwrap().len(), 5);
 
     // Nor does it for a frame that it reused.
-    let page = "data:text/html,<iframe name=report></iframe>\
-                <script>open('about:blank', 'report', 'noopener')</script>";
+    let page = "data:text/html,<p id=p></p>\
+                <iframe name=report onload=\"p.textContent += 'loaded '\"></iframe>\
+                <script>open('data:text/html,Report', 'report', 'noopener')</script>";
     context.navigate(&many, page).await.unwrap();
     assert_eq!(refused().await, [], "a frame that was reused");
+    let page = context.snapshot(&many).await.unwrap().text;
+    assert!(
+        page.contains("loaded loaded"),
+        "the frame's own load and the call's: {page}"
+    );
+    let page = "data:text/html,<script>open('about:blank', 'nobody', 'noopener=0'); \
+                open('about:blank', '_blank', null)</script>";
+    context.navigate(&many, page).await.unwrap();
+    assert_eq!(refused().await, [many.clone(), many.clone()], "no frame");
 
     // A page that rewrites its document takes the listeners of its window.
     let page = "data:text/html,<script>onload = () => setTimeout(() => { document.open(); \
                 document.write('Rewritten'); document.close(); open('about:blank') })</script>";
     context.navigate(&many, page).await.unwrap();
     assert_eq!(refused().await, [many], "in a rewritten document");
+
+    // `document.open` opens a window past the wrapper, which hides nothing.
+    let page = "data:text/html,<button onclick=\"document.open('about:blank', '_blank', '')\">\
+                Open</button>";
+    context.navigate(&quiet, page).await.unwrap();
+    let page = context.snapshot(&quiet).await.unwrap().text;
+    let line = page.lines().find(|l| l.contains("button")).unwrap();
+    context.click(&quiet, ref_of(line)).await.unwrap();
+    let page = "data:text/html,<script>open('about:blank')</script>";
+    context.navigate(&quiet, page).await.unwrap();
+    assert_eq!(refused().await, [quiet], "after document.open");
+    assert_eq!(context.list_tabs().await.unwrap().len(), 6);
 
     // A refused window leaves the page's own navigation alone.
     let leaving = context
@@ -233,7 +255,7 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) 
     .await;
     let (left, _) = tabs.last().unwrap();
     assert!(
-        *left == leaving && tabs[5].1.url.ends_with("other.html"),
+        *left == leaving && tabs[6].1.url.ends_with("other.html"),
         "{tabs:?}"
     );
     println!("a_page_opens_one_tab_per_click_and_none_on_load passed");

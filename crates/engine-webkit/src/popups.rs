@@ -40,8 +40,13 @@ define_class!(
             // this main-thread callback.
             let body = unsafe { message.body() };
             let dialogs = self.ivars().get().and_then(Weak::load);
-            if let (Some(got), Some(dialogs)) = (body.downcast_ref::<NSString>(), dialogs) {
-                dialogs.open_returned(got.to_string() == "window");
+            let (Some(told), Some(dialogs)) = (body.downcast_ref::<NSString>(), dialogs) else {
+                return;
+            };
+            match told.to_string().as_str() {
+                "call" => dialogs.open_called(),
+                "none" => dialogs.open_returned_none(),
+                _ => {}
             }
         }
     }
