@@ -23,8 +23,8 @@ use super::{WatchWindow, content_size, hint};
 use crate::drive::view_rect;
 use crate::notes::{TargetBox, composer_header};
 use crate::ui::notes::{HandoverWay, NotesEvent, NotesFacts, NotesView, OpenCapture};
-use crate::ui::theme;
 use crate::ui::viewer::{CaptureViewer, Captures, ViewerClosed};
+use crate::ui::{leaves_on_tab, theme};
 use crate::watched_notes::{self, Command, Done};
 use crate::{Frame, NotesAction, PickerState};
 
@@ -176,6 +176,10 @@ impl Notes {
     /// Keys go to the panel, the editor or an open capture.
     pub(super) fn has_keys(&self, window: &Window, cx: &App) -> bool {
         self.viewer.is_some() || (self.focus.iter()).any(|focus| focus.contains_focused(window, cx))
+    }
+
+    pub(super) fn viewer_is_closed(&self) -> bool {
+        self.viewer.is_none()
     }
 
     fn unsent(&self, cx: &App) -> Option<&'static str> {
@@ -551,21 +555,27 @@ impl WatchWindow {
         let connected = before.active().is_some();
         self.notes.shown |= connected && drafts(&frame) > drafts(before);
         let view = self.notes.view.clone();
-        let (lost, gone, picked) = view.update(cx, |view, cx| {
+        let (lost, gone, picked, back) = view.update(cx, |view, cx| {
             let (words, field) = (view.unsent(cx), view.edit_focus(cx));
             view.set_frame(&frame, cx);
             let kept = view.edit_focus(cx).is_some();
+            let back = view.edit_button(cx);
             if done == Done::Edit {
                 view.finish_edit(error.clone(), cx);
             }
             let gone = field.filter(|_| view.edit_focus(cx).is_none());
             let picked = view.take_reply_focus(cx).is_some();
-            (words.filter(|_| !kept), gone, picked)
+            (words.filter(|_| !kept), gone, picked, back)
         });
         self.notes.lost.extend(lost);
         self.notes.back_to_reply |= picked;
         if let Some(field) = gone {
             self.field_gone(&field);
+            if let Some(back) = back
+                && self.notes.focus[0].contains_focused(window, cx)
+            {
+                self.focus_field(back, window, cx);
+            }
         }
         self.notes.frame = frame;
         if done != Done::Edit && refused {
@@ -953,7 +963,7 @@ impl WatchWindow {
                     .child(composer_header(selected)),
             )
             .child(
-                div()
+                leaves_on_tab(div())
                     .debug_selector(|| "note-editor-field".into())
                     .flex_1()
                     .min_h(theme::ui(20.))
@@ -1125,6 +1135,7 @@ mod tests {
     use super::super::{Command as PageCommand, Frame as Shot};
     use super::*;
     use crate::NotesFrame;
+    use crate::ui::press_keys;
 
     struct Sent {
         notes: mpsc::UnboundedReceiver<Command>,
@@ -2090,6 +2101,89 @@ mod tests {
         }
         click(cx, "close-capture");
         view.read_with(cx, |view, _| assert!(view.notes.viewer.is_none(), "{case}"));
+    }
+
+    /// Presses `keys` until the focus is back where it was after the first
+    /// press. Returns the stops of the notes' list it was on.
+    fn around(
+        view: &Entity<WatchWindow>,
+        keys: &'static str,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        let (mut seen, mut stops) = (Vec::new(), Vec::new());
+        loop {
+            press_keys(cx, keys);
+            let focus = cx.update(|window, cx| window.focused(cx)).unwrap();
+            if seen.contains(&focus) {
+                assert!(
+                    seen.len() > 1 && seen[0] == focus,
+                    "{keys} stays at {stops:?}"
+                );
+                return stops;
+            }
+            seen.push(focus.clone());
+            let (list, stop) = view.read_with(cx, |view, cx| {
+                let stop = view.notes.view.read(cx).stop_of(&focus);
+                (view.notes.scroll.bounds(), stop)
+            });
+            let Some(stop) = stop else { continue };
+            let bounds = cx.debug_bounds(stop.clone().leak()).expect("it is drawn");
+            let whole = bounds.size.height.min(list.size.height);
+            let shows = bounds.intersect(&list).size.height;
+            assert!(shows > whole - px(1.), "{stop} at {bounds:?} in {list:?}");
+            stops.push(stop);
+        }
+    }
+
+    #[gpui::test]
+    fn tab_goes_around_the_window_and_shows_where_it_is(cx: &mut TestAppContext) {
+        for driving in [false, true] {
+            let (view, _sent, cx) = noted(420., 260., 150, cx);
+            update(&view, &answered(true), None, Done::Other, cx);
+            click(cx, "toggle-notes");
+            if driving {
+                drive(&view, cx);
+            }
+            view.update_in(cx, |view, window, cx| view.notes.focus[0].focus(window, cx));
+            let mut stops = around(&view, "tab", cx);
+            let order = ["go", "before", "status", "reply"];
+            assert_eq!(stops, order.map(|stop| format!("note-{stop}-n1")));
+            stops.reverse();
+            assert_eq!(around(&view, "shift-tab", cx), stops, "{driving}");
+        }
+    }
+
+    #[gpui::test]
+    fn keys_alone_write_a_reply_and_come_back_to_its_button(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(420., 260., 150, cx);
+        update(&view, &answered(false), None, Done::Other, cx);
+        click(cx, "toggle-notes");
+        let on = |view: &Entity<WatchWindow>, cx: &mut VisualTestContext| {
+            let focus = cx.update(|window, cx| window.focused(cx)).unwrap();
+            view.read_with(cx, |view, cx| view.notes.view.read(cx).stop_of(&focus))
+        };
+        while on(&view, cx).as_deref() != Some("note-reply-n1") {
+            press_keys(cx, "tab");
+        }
+        press_keys(cx, "enter");
+        cx.simulate_input("Darker");
+        press_keys(cx, "tab shift-tab");
+        cx.simulate_input("!");
+        assert_eq!(reply(&view, cx), "Darker!");
+        while on(&view, cx).as_deref() != Some("note-reply-send") {
+            press_keys(cx, "tab");
+        }
+        press_keys(cx, "enter");
+        assert!(matches!(sent.act(), Some(NotesAction::Reply { .. })));
+        update(&view, &answered(false), None, Done::Edit, cx);
+        assert!(cx.debug_bounds("note-field").is_none());
+        assert_eq!(on(&view, cx).as_deref(), Some("note-reply-n1"));
+        // A control that goes leaves the keys in the window.
+        click(cx, "note-reply-n1");
+        update(&view, &blank(), None, Done::Other, cx);
+        let before = cx.update(|window, cx| window.focused(cx));
+        press_keys(cx, "tab");
+        assert_ne!(cx.update(|window, cx| window.focused(cx)), before);
     }
 
     #[gpui::test]

@@ -3290,6 +3290,10 @@ app shows, **Annotate** is off and its tooltip says so. On Linux and Windows, go
 list or to another tab waits until you add, send or cancel what you are
 writing; closing the window drops it.
 
+Tab and Shift+Tab go through the panel, also out of the field you write in, and
+the list scrolls along. Escape closes an edit or a reply without new words. With
+new words it closes nothing and says how to save or cancel them.
+
 While writing a note, Shift-click adds or removes elements. The page numbers
 the selection in order and the editor sits by the last element. A plain click
 moves that last target and keeps the others. **Undo** restores the previous

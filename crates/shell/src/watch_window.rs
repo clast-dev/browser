@@ -17,12 +17,12 @@ use clast_browser_sdk::{
     FrameFormat, RemoteEndpoint, Tab,
 };
 use gpui::{
-    AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Img,
+    AnyView, App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
+    Edges, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Img,
     Keystroke, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
-    RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, Subscription, SvgRenderer, Task,
-    UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, img,
-    point, prelude::*, px, relative, rgb, size,
+    RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, Stateful, Subscription,
+    SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions,
+    canvas, div, img, point, prelude::*, px, relative, rgb, size,
 };
 use gpui_component::{
     Disableable as _, Icon, Root, Sizable as _,
@@ -95,6 +95,9 @@ const ARROW_BELOW: f32 = 320.;
 
 /// How long a window keeps its size before the page of an own tab follows.
 const RESIZED_AFTER: Duration = Duration::from_millis(150);
+
+/// They take control and hand it back.
+const CONTROL_KEYS: &str = "Ctrl+Alt+H";
 
 /// Leaving the watched tab drops its window view, and the clip with it.
 const UNSAVED_CLIP: &str = "Save or discard the recording before you leave this tab.";
@@ -797,6 +800,13 @@ impl WatchWindow {
                 true
             });
             focus.focus(window, cx);
+            // What had the keys is gone, as a button after its last use. They
+            // stay as near as they can.
+            cx.on_focus_lost(window, |view, window, cx| {
+                let near = window.focus_lost_restore_target(cx);
+                near.unwrap_or(view.focus.clone()).focus(window, cx);
+            })
+            .detach();
             cx.observe_window_activation(window, |view, _, _| view.notes.picker_enter_held = false)
                 .detach();
             link.tasks
@@ -1223,6 +1233,27 @@ impl WatchWindow {
             self.focus.focus(window, cx);
             cx.notify();
         }
+    }
+
+    /// Ctrl+Alt+H takes control and hands it back, wherever the keys are.
+    fn switch_control(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        let asked = !self.link.own
+            && event.keystroke.key == "h"
+            && modifiers.control
+            && modifiers.alt
+            && !modifiers.shift
+            && !modifiers.platform
+            && !event.prefer_character_input;
+        if asked && !event.is_held && self.notes.viewer_is_closed() {
+            self.change_control(window, cx);
+        }
+        asked
     }
 
     /// Goes to the tab a hand back was for. A hand back that failed or a tab
@@ -2417,6 +2448,7 @@ impl Render for WatchWindow {
                     .rounded_sm()
                     .bg(rgb(0x465269))
                     .cursor_pointer()
+                    .map(tab_stop)
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.leave_for(None, window, cx);
                     }))
@@ -2437,12 +2469,15 @@ impl Render for WatchWindow {
                     .py_1()
                     .rounded_sm()
                     .bg(rgb(if enabled { 0x375d8c } else { 0x465269 }))
+                    .tooltip(move |window, cx| {
+                        hint(format!("{label} ({CONTROL_KEYS})").into(), window, cx)
+                    })
                     .when(enabled, |button| {
-                        button
-                            .cursor_pointer()
-                            .on_click(cx.listener(|view, _, window, cx| {
+                        button.cursor_pointer().map(tab_stop).on_click(cx.listener(
+                            |view, _, window, cx| {
                                 view.change_control(window, cx);
-                            }))
+                            },
+                        ))
                     })
                     .child(label)
             }))
@@ -2583,7 +2618,8 @@ impl Render for WatchWindow {
                         .child(format!("Hand back and watch {}", tab.label)),
                 )
             }));
-        let own_keys = self.notes.has_keys(window, cx);
+        // Else Tab goes around the window's own buttons.
+        let page_keys = self.focus.is_focused(window) && (own || self.control.driving && !ended);
         let (above, over) = match own {
             true => (None, notice_shown.then_some(toolbar)),
             false => (Some(toolbar), None),
@@ -2595,7 +2631,7 @@ impl Render for WatchWindow {
             .flex()
             .flex_col()
             .bg(rgb(0x10151d))
-            .when(!own_keys, |view| view.key_context(RAW_KEYS))
+            .when(page_keys, |view| view.key_context(RAW_KEYS))
             .track_focus(&self.focus)
             .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, _| {
                 if event.keystroke.key == "enter" {
@@ -2608,6 +2644,7 @@ impl Render for WatchWindow {
                     && event.keystroke.key == "enter"
                     && view.notes.picker_enter_held)
                     || view.switch_note_keys(event, window, cx)
+                    || view.switch_control(event, window, cx)
                 {
                     cx.stop_propagation();
                 }
@@ -2626,6 +2663,12 @@ impl Render for WatchWindow {
                     return;
                 }
                 if view.notes.has_keys(window, cx) {
+                    return;
+                }
+                // They press the button that has the focus.
+                if !view.focus.is_focused(window)
+                    && (event.keystroke.key == "enter" || is_space(&event.keystroke))
+                {
                     return;
                 }
                 if view.annotating() && event.keystroke.key == "escape" {
@@ -2740,6 +2783,23 @@ impl Render for WatchWindow {
             .children(self.capture_viewer())
             .children(over)
     }
+}
+
+/// Tab reaches `button`, and only Tab: a press leaves the keys to the page.
+fn tab_stop(button: Stateful<Div>) -> Stateful<Div> {
+    button
+        .role(gpui::Role::Button)
+        .tab_index(0)
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .focus_visible(|style| {
+            style.shadow(vec![BoxShadow {
+                color: rgb(0xf1f5f9).into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(2.),
+                inset: false,
+            }])
+        })
 }
 
 /// A tooltip that stays inside the window. Text the window is too low for

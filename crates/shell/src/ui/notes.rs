@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,12 +13,12 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    input::{InputEvent, Textarea, TextareaState},
+    input::{Escape, InputEvent, Textarea, TextareaState},
     tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
 
-use super::theme;
+use super::{leaves_on_tab, theme};
 use crate::notes::RoundCapture;
 use crate::{Frame, NotesAction, TabRow};
 
@@ -99,6 +99,10 @@ pub(crate) struct NotesView {
     picked: HashMap<(String, u64), AnswerImage>,
     /// The reply's pick is over: its field gets the keys back.
     refocus: bool,
+    /// What Tab reaches in the list, by its id.
+    stops: RefCell<HashMap<SharedString, FocusHandle>>,
+    /// Which of it had the keys when the list was last drawn.
+    followed: Rc<RefCell<Option<FocusHandle>>>,
 }
 
 struct Composer {
@@ -123,6 +127,8 @@ struct NoteEdit {
     input: Composer,
     pending: bool,
     error: Option<String>,
+    /// Escape was pressed on words that are not saved.
+    kept: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -284,7 +290,67 @@ impl NotesView {
             round_images: HashMap::new(),
             picked: HashMap::new(),
             refocus: false,
+            stops: RefCell::default(),
+            followed: Rc::default(),
         }
+    }
+
+    fn stop(&self, id: &SharedString, cx: &App) -> FocusHandle {
+        let mut stops = self.stops.borrow_mut();
+        let stop = stops.entry(id.clone());
+        stop.or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    /// The id of what has `focus` in the list.
+    #[cfg(test)]
+    pub(crate) fn stop_of(&self, focus: &FocusHandle) -> Option<String> {
+        let stops = self.stops.borrow();
+        let stop = stops.iter().find(|(_, stop)| *stop == focus);
+        let pinned = || {
+            let mut pinned = self.pinned.iter();
+            let (note, _) = pinned.find(|(_, image)| image.focus == *focus)?;
+            Some(format!("note-before-{note}"))
+        };
+        stop.map(|(id, _)| id.to_string()).or_else(pinned)
+    }
+
+    /// A button of the list, which scrolls to it when Tab goes there.
+    fn button(&self, id: impl Into<SharedString>, cx: &App) -> Button {
+        let id = id.into();
+        let (stop, selector) = (self.stop(&id, cx), id.clone());
+        Button::new(id.clone())
+            .debug_selector(move || selector.to_string())
+            .accessibility_id(id)
+            .track_focus(&stop)
+            .child(self.follow(stop))
+    }
+
+    /// Laid over what has `focus`: brings it into view when it gets the keys.
+    fn follow(&self, focus: FocusHandle) -> impl IntoElement + use<> {
+        let (followed, scroll) = (self.followed.clone(), self.facts.scroll.clone());
+        gpui::canvas(
+            move |bounds, window, cx| {
+                let mut followed = followed.borrow_mut();
+                let before = followed.as_ref() == Some(&focus);
+                if !focus.is_focused(window) {
+                    followed.take_if(|_| before);
+                    return;
+                }
+                if before {
+                    return;
+                }
+                *followed = Some(focus);
+                // The list must not move under a press.
+                if let Some(scroll) = scroll.filter(|_| window.last_input_was_keyboard()) {
+                    // A button's border is around what is laid over it.
+                    scroll_to(&scroll, bounds.dilate(px(1.)), window, cx);
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
     }
 
     /// The note was sent, and no agent of now can read it (#782).
@@ -422,24 +488,80 @@ impl NotesView {
     }
 
     /// `field`, which [`Self::reveal_edit`] scrolls to.
-    fn revealed(&self, field: impl IntoElement) -> impl IntoElement {
+    fn revealed(&self, field: Textarea, focus: FocusHandle) -> impl IntoElement {
         let (reveal, scroll) = (self.reveal.clone(), self.facts.scroll.clone());
         let bring = move |field: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
             let Some(scroll) = scroll.filter(|_| reveal.take()) else {
                 return;
             };
-            let list = scroll.bounds();
-            let by = (list.bottom() - field.bottom()).min(px(0.));
-            let by = by.max(list.top() - field.top());
-            scroll.set_offset(scroll.offset() + point(px(0.), by));
-            window.defer(cx, |window, _| window.refresh());
+            scroll_to(&scroll, field, window, cx);
         };
         let bring = gpui::canvas(bring, |_, (), _, _| {});
-        div()
+        leaves_on_tab(div())
             .debug_selector(|| "note-field".into())
             .relative()
             .child(bring.absolute().size_full())
+            .child(self.follow(focus))
             .child(field)
+    }
+
+    /// The button that opens the editor on show, which gets the keys back.
+    pub(crate) fn edit_button(&self, cx: &App) -> Option<FocusHandle> {
+        let note = self.edited_note()?;
+        let kind = match editable_revision(note) {
+            Some(_) => "edit",
+            None => "reply",
+        };
+        Some(self.stop(&format!("note-{kind}-{}", note.note).into(), cx))
+    }
+
+    /// Escape in the editor closes it, unless words would be lost. The pick of
+    /// a reply is the window's to end.
+    fn escape_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = &self.edit else { return };
+        let repick = self.frame.notes().repick(&edit.note);
+        if repick.is_some_and(|repick| repick.picking) {
+            return;
+        }
+        cx.stop_propagation();
+        if edit.pending {
+            return;
+        }
+        if self.unsent(cx).is_some() {
+            if let Some(edit) = &mut self.edit {
+                edit.kept = true;
+            }
+            cx.notify();
+            return;
+        }
+        self.cancel_note_edit(true, cx);
+    }
+
+    /// Around an editor: Escape in its field and on its buttons.
+    fn escapes(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .capture_action(cx.listener(|view, _: &Escape, _, cx| view.escape_edit(cx)))
+            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    view.escape_edit(cx);
+                }
+            }))
+    }
+
+    /// What Escape says of words that are not saved.
+    fn kept_words(edit: &NoteEdit, cx: &App) -> Option<impl IntoElement + use<>> {
+        let text = match edit.kind {
+            EditorKind::Edit => "Not saved yet. Press Tab for Save and Cancel.",
+            EditorKind::Reply => "Not sent yet. Press Tab for Send and Cancel.",
+        };
+        edit.kept.then(|| {
+            div()
+                .debug_selector(|| "note-kept".into())
+                .text_sm()
+                .whitespace_normal()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        })
     }
 
     pub(crate) fn finish_edit(&mut self, error: Option<String>, cx: &mut Context<Self>) {
@@ -704,9 +826,21 @@ impl NotesView {
     fn other_tabs_header(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.others;
         let label = format!("Other tabs ({count})");
+        let stop = self.stop(&"notes-other-tabs".into(), cx);
         div()
             .id("notes-other-tabs")
             .debug_selector(|| "notes-other-tabs".into())
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .aria_expanded(open)
+            .track_focus(&stop)
+            // As with the other buttons, a press leaves the keys where they are.
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
+            .focus_visible(|s| s.bg(theme::SURFACE_3))
+            .relative()
+            .child(self.follow(stop))
             .flex()
             .items_center()
             .gap_1()
@@ -766,7 +900,12 @@ impl NotesView {
             }
         };
         let events = cx.subscribe(&editor, |view, _, event, cx| match event {
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                if let Some(edit) = &mut view.edit {
+                    edit.kept = false;
+                }
+                cx.notify();
+            }
             InputEvent::PressEnter {
                 secondary: true, ..
             } => view.confirm_note_edit(cx),
@@ -783,6 +922,7 @@ impl NotesView {
             },
             pending: false,
             error: None,
+            kept: false,
         });
         cx.emit(NotesEvent::FocusField(field));
         cx.notify();
@@ -882,18 +1022,22 @@ impl NotesView {
         let stale = EditorKind::Reply.revision(note) != Some(edit.revision);
         let disabled = !self.can_submit(edit, cx);
         let elsewhere = self.picked_elsewhere(note);
-        div()
+        self.escapes(cx)
             .flex()
             .flex_col()
             .gap_2()
-            .child(self.revealed(
-                Textarea::new(&edit.input.editor)
-                    .accessibility_id("note-reply-text")
-                    .aria_label("Reply text")
-                    .readonly(edit.pending)
-                    .h(theme::ui(76.))
-                    .w_full(),
-            ))
+            .child(
+                self.revealed(
+                    Textarea::new(&edit.input.editor)
+                        .accessibility_id("note-reply-text")
+                        .aria_label("Reply text")
+                        .readonly(edit.pending)
+                        .h(theme::ui(76.))
+                        .w_full(),
+                    edit.input.editor.focus_handle(cx),
+                ),
+            )
+            .children(Self::kept_words(edit, cx))
             .child(self.reply_pick(note, edit.pending, cx))
             .when(elsewhere, |editor| {
                 editor.child(
@@ -918,9 +1062,7 @@ impl NotesView {
                     .gap_2()
                     .when(!stale, |row| {
                         row.child(
-                            Button::new("note-reply-send")
-                                .accessibility_id("note-reply-send")
-                                .debug_selector(|| "note-reply-send".into())
+                            self.button("note-reply-send", cx)
                                 .small()
                                 .primary()
                                 .label("Send")
@@ -933,8 +1075,7 @@ impl NotesView {
                     .child(self.hinted(
                         "note-reply-new-hint",
                         "Save the reply as a linked private draft",
-                        Button::new("note-reply-new")
-                            .accessibility_id("note-reply-new")
+                        self.button("note-reply-new", cx)
                             .small()
                             .outline()
                             .label("New note")
@@ -944,13 +1085,14 @@ impl NotesView {
                             })),
                     ))
                     .child(
-                        Button::new("note-reply-cancel")
-                            .accessibility_id("note-reply-cancel")
+                        self.button("note-reply-cancel", cx)
                             .small()
                             .ghost()
                             .label("Cancel")
                             .disabled(edit.pending)
-                            .on_click(cx.listener(|view, _, _, cx| view.cancel_note_edit(cx))),
+                            .on_click(cx.listener(|view, event: &gpui::ClickEvent, _, cx| {
+                                view.cancel_note_edit(event.is_keyboard(), cx);
+                            })),
                     ),
             )
     }
@@ -998,7 +1140,7 @@ impl NotesView {
                         .flex()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(Self::thumbnail(
+                        .child(self.thumbnail(
                             "New pick",
                             image,
                             96.,
@@ -1017,8 +1159,7 @@ impl NotesView {
                         self.hinted(
                             "note-pick-again-hint",
                             blocked.map_or(tooltip, SharedString::from),
-                            Button::new("note-pick-again")
-                                .accessibility_id("note-pick-again")
+                            self.button("note-pick-again", cx)
                                 .small()
                                 .outline()
                                 .icon(IconName::SquareMousePointer)
@@ -1036,8 +1177,7 @@ impl NotesView {
                     )
                     .when(picked.is_some() && !picking, |row| {
                         row.child(
-                            Button::new("note-pick-remove")
-                                .accessibility_id("note-pick-remove")
+                            self.button("note-pick-remove", cx)
                                 .small()
                                 .ghost()
                                 .label("Remove pick")
@@ -1063,9 +1203,13 @@ impl NotesView {
             })
     }
 
-    fn cancel_note_edit(&mut self, cx: &mut Context<Self>) {
+    /// `by_keys`, the button that opened the editor gets the keys back.
+    fn cancel_note_edit(&mut self, by_keys: bool, cx: &mut Context<Self>) {
         let edit = self.edit.as_ref().filter(|edit| !edit.pending);
         if let Some(edit) = edit {
+            if let Some(back) = self.edit_button(cx).filter(|_| by_keys) {
+                cx.emit(NotesEvent::FocusField(back));
+            }
             // Also for a pick this window has not heard of yet.
             if edit.kind == EditorKind::Reply {
                 self.act(NotesAction::DropPick, cx);
@@ -1096,7 +1240,7 @@ impl NotesView {
         };
         let members = self.frame.notes().group_members(note);
         let editable = members.filter(|m| editable_revision(m).is_some()).count();
-        div()
+        self.escapes(cx)
             .flex()
             .flex_col()
             .gap_2()
@@ -1116,8 +1260,10 @@ impl NotesView {
                         .readonly(edit.pending)
                         .h(theme::ui(76.))
                         .w_full(),
+                    edit.input.editor.focus_handle(cx),
                 ),
             )
+            .children(Self::kept_words(edit, cx))
             .when_some(edit.error.clone(), |editor, error| {
                 editor.child(
                     div()
@@ -1133,24 +1279,14 @@ impl NotesView {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Button::new(if follow_up {
-                            "note-follow-up"
-                        } else {
-                            "note-save"
-                        })
-                        .accessibility_id(if follow_up {
-                            "note-follow-up"
-                        } else {
-                            "note-save"
-                        })
-                        .debug_selector(|| {
+                        self.button(
                             if follow_up {
                                 "note-follow-up"
                             } else {
                                 "note-save"
-                            }
-                            .into()
-                        })
+                            },
+                            cx,
+                        )
                         .small()
                         .primary()
                         .label(if edit.pending {
@@ -1171,9 +1307,7 @@ impl NotesView {
                     )
                     .when(alike > 1, |row| {
                         row.child(
-                            Button::new("note-save-one")
-                                .debug_selector(|| "note-save-one".into())
-                                .accessibility_id("note-save-one")
+                            self.button("note-save-one", cx)
                                 .small()
                                 .outline()
                                 .label(format!("Only {}", note.note))
@@ -1184,13 +1318,14 @@ impl NotesView {
                         )
                     })
                     .child(
-                        Button::new("note-edit-cancel")
-                            .accessibility_id("note-edit-cancel")
+                        self.button("note-edit-cancel", cx)
                             .small()
                             .ghost()
                             .label("Cancel")
                             .disabled(edit.pending)
-                            .on_click(cx.listener(|view, _, _, cx| view.cancel_note_edit(cx))),
+                            .on_click(cx.listener(|view, event: &gpui::ClickEvent, _, cx| {
+                                view.cancel_note_edit(event.is_keyboard(), cx);
+                            })),
                     ),
             )
     }
@@ -1198,14 +1333,12 @@ impl NotesView {
     fn note_history(&self, note: &Note, cx: &mut Context<Self>) -> impl IntoElement {
         let id = note.note.clone();
         let opened = self.history_open.contains(&id);
-        let button = SharedString::from(format!("note-history-{id}"));
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(
-                Button::new(button.clone())
-                    .accessibility_id(button)
+                self.button(format!("note-history-{id}"), cx)
                     .small()
                     .ghost()
                     .selected(opened)
@@ -1276,7 +1409,7 @@ impl NotesView {
                 } else {
                     "Returned"
                 };
-                entry.child(Self::thumbnail(
+                entry.child(self.thumbnail(
                     label,
                     Some(image),
                     96.,
@@ -1317,11 +1450,9 @@ impl NotesView {
                 },
             )
             .when(round.screenshot && image.is_none(), |entry| {
-                let button = SharedString::from(format!("note-round-load-{id}-{number}"));
                 let loading = matches!(capture, Some(RoundCapture::Loading));
                 entry.child(
-                    Button::new(button.clone())
-                        .accessibility_id(button)
+                    self.button(format!("note-round-load-{id}-{number}"), cx)
                         .small()
                         .outline()
                         .label(if loading {
@@ -1351,7 +1482,7 @@ impl NotesView {
         height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        Self::thumbnail(
+        self.thumbnail(
             "Picked again",
             self.picked.get(&(id.to_owned(), pick)),
             height,
@@ -1371,14 +1502,11 @@ impl NotesView {
         let id = note.note.clone();
         let reply_id = id.clone();
         let resolved = note.status == NoteStatus::Resolved;
-        let status = SharedString::from(format!("note-status-{id}"));
         div()
             .flex()
             .gap_2()
             .child(
-                Button::new(status.clone())
-                    .debug_selector(|| status.to_string())
-                    .accessibility_id(status)
+                self.button(format!("note-status-{id}"), cx)
                     .small()
                     .outline()
                     .flex_1()
@@ -1401,11 +1529,8 @@ impl NotesView {
                     })),
             )
             .when(EditorKind::Reply.revision(note).is_some(), |row| {
-                let reply = SharedString::from(format!("note-reply-{reply_id}"));
                 row.child(
-                    Button::new(reply.clone())
-                        .debug_selector(|| reply.to_string())
-                        .accessibility_id(reply)
+                    self.button(format!("note-reply-{reply_id}"), cx)
                         .small()
                         .outline()
                         .flex_1()
@@ -1426,9 +1551,7 @@ impl NotesView {
         self.hinted(
             SharedString::from(format!("{button}-hint")),
             "To every agent that has this tab",
-            Button::new(button.clone())
-                .debug_selector(|| button.to_string())
-                .accessibility_id(button)
+            self.button(button, cx)
                 .small()
                 .outline()
                 .label("Send again")
@@ -1538,9 +1661,7 @@ impl NotesView {
         cx: &mut Context<Self>,
     ) -> Button {
         let (id, tab) = (note.note.clone(), Tab(note.tab.clone()));
-        Button::new(button.clone())
-            .debug_selector(|| button.to_string())
-            .accessibility_id(button)
+        self.button(button, cx)
             .label(label)
             .small()
             .disabled(self.edit.is_some() || !self.facts.can_act)
@@ -1665,11 +1786,8 @@ impl NotesView {
                             }),
                     )
                     .when(edit.is_none() && editable_revision(note).is_some(), |row| {
-                        let button = SharedString::from(format!("note-edit-{id}"));
                         row.child(
-                            Button::new(button.clone())
-                                .debug_selector(|| button.to_string())
-                                .accessibility_id(button)
+                            self.button(format!("note-edit-{id}"), cx)
                                 .small()
                                 .ghost()
                                 .flex_none()
@@ -1766,7 +1884,7 @@ impl NotesView {
                                 .child(format!("Different page · {}", note.url)),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("note-go-{id}")))
+                            self.button(format!("note-go-{id}"), cx)
                                 .small()
                                 .outline()
                                 .label("Go to page")
@@ -1790,7 +1908,7 @@ impl NotesView {
                         opened || note.answer.as_ref().is_some_and(|a| a.element_missing),
                         |row| row.flex_col(),
                     )
-                    .child(Self::thumbnail(
+                    .child(self.thumbnail(
                         "Original",
                         self.pinned.get(&id),
                         height,
@@ -1816,7 +1934,7 @@ impl NotesView {
                             } else {
                                 "Returned"
                             };
-                            row.child(Self::thumbnail(
+                            row.child(self.thumbnail(
                                 label,
                                 self.images.get(&id),
                                 height,
@@ -1879,6 +1997,7 @@ impl NotesView {
     }
 
     fn thumbnail(
+        &self,
         label: &'static str,
         image: Option<&AnswerImage>,
         height: f32,
@@ -1928,6 +2047,8 @@ impl NotesView {
             .aria_label(format!("View {label} capture"))
             .debug_selector(move || selector.clone())
             .track_focus(&focus)
+            .relative()
+            .child(self.follow(focus))
             .cursor_pointer()
             .rounded_sm()
             .focus_visible(|s| s.bg(theme::SURFACE_3))
@@ -2043,6 +2164,18 @@ impl NotesView {
 impl Render for NotesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.panel(cx)
+    }
+}
+
+/// Moves `list` by as little as shows what is at `bounds`, or the top of it
+/// when it is higher than the list.
+fn scroll_to(list: &ScrollHandle, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let view = list.bounds();
+    let by = (view.bottom() - bounds.bottom()).min(px(0.));
+    let by = by.max(view.top() - bounds.top());
+    if by != px(0.) {
+        list.set_offset(list.offset() + point(px(0.), by));
+        window.defer(cx, |window, _| window.refresh());
     }
 }
 
@@ -2184,6 +2317,7 @@ mod tests {
 
     use super::*;
     use crate::NotesFrame;
+    use crate::ui::press_keys;
 
     type Events = Rc<RefCell<Vec<NotesEvent>>>;
 
@@ -2570,6 +2704,52 @@ mod tests {
             assert_eq!(edit.input.editor.read(cx).value(), "Changed text");
         });
         assert!(window.debug_bounds("note-save").is_some());
+    }
+
+    #[gpui::test]
+    fn escape_closes_an_editor_only_when_no_words_are_lost(cx: &mut TestAppContext) {
+        for (status, button, words) in [
+            (NoteStatus::Open, "note-edit-n1", "Original text"),
+            (NoteStatus::Answered, "note-reply-n1", ""),
+        ] {
+            let (view, _, mut window) = panel(cx, &frame(status, None), true);
+            let edited = |window: &mut VisualTestContext| {
+                window.run_until_parked();
+                view.read_with(window, |view, cx| {
+                    let edit = view.edit.as_ref()?;
+                    Some(edit.input.editor.read(cx).value().to_string())
+                })
+            };
+            click(&mut window, button);
+            assert_eq!(edited(&mut window).as_deref(), Some(words));
+            press_keys(&mut window, "escape");
+            assert_eq!(edited(&mut window), None);
+            // The button has the keys again.
+            press_keys(&mut window, "enter");
+            assert_eq!(edited(&mut window).as_deref(), Some(words));
+
+            window.simulate_input("!");
+            // In the field, then on a button.
+            for keys in ["escape", "tab escape", "shift-tab"] {
+                press_keys(&mut window, keys);
+                assert_eq!(edited(&mut window), Some(format!("{words}!")));
+                assert!(window.debug_bounds("note-kept").is_some());
+            }
+            window.simulate_input("?");
+            assert_eq!(edited(&mut window), Some(format!("{words}!?")));
+            assert!(window.debug_bounds("note-kept").is_none());
+            // Cancel is the last button, before the card starts again.
+            let focused = |window: &mut VisualTestContext| {
+                let focus = window.update(|window, cx| window.focused(cx)).unwrap();
+                view.read_with(window, |view, _| view.stop_of(&focus))
+            };
+            while !focused(&mut window).is_some_and(|stop| stop.ends_with("-cancel")) {
+                press_keys(&mut window, "tab");
+            }
+            press_keys(&mut window, "enter");
+            assert_eq!(edited(&mut window), None);
+            assert_eq!(focused(&mut window).as_deref(), Some(button));
+        }
     }
 
     #[gpui::test]

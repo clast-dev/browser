@@ -26,10 +26,13 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, Edges, IntoElement, KeyBinding, NoAction, Pixels, ScrollHandle, SharedString,
-    Styled as _, Window, canvas, fill, point, px, rgb, size,
+    App, Bounds, Edges, InteractiveElement, IntoElement, KeyBinding, NoAction, Pixels,
+    ScrollHandle, SharedString, Styled as _, Window, canvas, fill, point, px, rgb, size,
 };
-use gpui_component::window_paddings;
+use gpui_component::{
+    input::{IndentInline, OutdentInline},
+    window_paddings,
+};
 
 // The default asset source embeds only the component library's own icons.
 gpui_kit_assets::icon_assets!(
@@ -188,6 +191,19 @@ pub(crate) fn reveal(page: ScrollHandle, kept: Rc<InView>, above: Pixels) -> imp
     .inset_0()
 }
 
+/// Tab and Shift+Tab leave the text area in `around` instead of indenting.
+pub(crate) fn leaves_on_tab<E: InteractiveElement>(around: E) -> E {
+    around
+        .capture_action(|_: &IndentInline, window, cx| {
+            cx.stop_propagation();
+            window.focus_next(cx);
+        })
+        .capture_action(|_: &OutdentInline, window, cx| {
+            cx.stop_propagation();
+            window.focus_prev(cx);
+        })
+}
+
 /// Sets the component library up in the shell's colors. Call it once, before
 /// the first window.
 pub(crate) fn init(cx: &mut App) {
@@ -197,6 +213,18 @@ pub(crate) fn init(cx: &mut App) {
         ["tab", "shift-tab", "ctrl-c", "cmd-c", "ctrl-shift-i"]
             .map(|keys| KeyBinding::new(keys, NoAction, Some(RAW_KEYS))),
     );
+}
+
+/// Presses and releases each of `keys`: a button acts on the release, which
+/// GPUI's own `simulate_keystrokes` leaves out.
+#[cfg(test)]
+pub(crate) fn press_keys(cx: &mut gpui::VisualTestContext, keys: &'static str) {
+    for key in keys.split(' ') {
+        cx.simulate_keystrokes(key);
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    }
 }
 
 #[cfg(test)]
