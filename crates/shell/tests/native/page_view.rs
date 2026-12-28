@@ -19,9 +19,10 @@ use gpui_component::Root;
 #[path = "../support/first_tab.rs"]
 mod first_tab;
 use objc2::{
-    MainThreadMarker,
+    MainThreadMarker, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject, NSObjectProtocol as _, ProtocolObject},
+    runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol as _, ProtocolObject},
+    sel,
 };
 use objc2_app_kit::{
     NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
@@ -645,6 +646,7 @@ async fn serve_fixtures() -> Fixtures {
                         include_str!("../../../../fixtures/counter.html"),
                         "<style>h1 { max-width: 280px; margin-bottom: 140px }</style>",
                     ),
+                    Some("/note-group") => include_str!("../../../../fixtures/note-group.html"),
                     _ => concat!(
                         include_str!("../../../../fixtures/counter.html"),
                         "<label>Draft <input id='draft'></label>",
@@ -1682,7 +1684,7 @@ async fn notes_follow_the_active_tab(
     .await;
     capture_note_state(cx, &native, "note-answered").await;
     wait_for_next_frame(cx, window).await;
-    click(&chrome, chrome.bounds().size.width - 130., 220.);
+    recording_clip::click_button_id(cx, window, &chrome, &format!("note-before-{note}")).await;
     wait_for(
         cx,
         "viewport fallback opens both captures without a divider",
@@ -1977,6 +1979,300 @@ async fn a_new_agent_gets_the_tabs_notes_with_the_code(
     println!("ok a_new_agent_gets_the_tabs_notes_with_the_code");
 }
 
+fn has_label(node: &NSObject, wanted: &str) -> bool {
+    // SAFETY: this reads the live AccessKit tree on AppKit's main thread.
+    unsafe {
+        if node.respondsToSelector(sel!(accessibilityTitle)) {
+            let title: Option<Retained<NSString>> = msg_send![node, accessibilityTitle];
+            if title.is_some_and(|text| text.to_string() == wanted) {
+                return true;
+            }
+        }
+        if !node.respondsToSelector(sel!(accessibilityChildren)) {
+            return false;
+        }
+        let children: Option<Retained<NSArray<NSObject>>> = msg_send![node, accessibilityChildren];
+        children.is_some_and(|children| children.iter().any(|child| has_label(&child, wanted)))
+    }
+}
+
+async fn create_note_group(
+    agent: &mut Client,
+    url: &str,
+    targets: &[&str],
+    words: &str,
+    screenshot: bool,
+) -> (Tab, Vec<String>) {
+    let tab = agent.open_tab(Some(url)).await.unwrap();
+    agent.select_tab(&tab).await.unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap();
+    let mut ids = Vec::<String>::new();
+    for target in targets {
+        let r = snapshot_ref(&snap, &format!("button \"{target}\""));
+        let note = if let Some(first) = ids.first() {
+            agent
+                .notes()
+                .create_grouped_note(first, &tab, r, snap.revision, words, screenshot)
+                .await
+        } else {
+            agent
+                .notes()
+                .create_note(&tab, r, snap.revision, words, screenshot)
+                .await
+        }
+        .unwrap();
+        ids.push(note.note);
+    }
+    agent.notes().send_tab_notes(&tab).await.unwrap();
+    (tab, ids)
+}
+
+async fn a_group_card_pages_through_separate_notes(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let content = native.contentView().unwrap();
+    let size = content.bounds().size;
+    let page_width = mounted(cx, window).unwrap().frame().size.width;
+    native.setContentSize(NSSize::new(size.width, size.height.max(740.)));
+    let (token, previous) = cx.read_entity(shell, |shell, _| {
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            shell.frame().active().unwrap().tab.clone(),
+        )
+    });
+    let url = fixtures.url("note-group");
+    let group_url = url.clone();
+    let (mut agent, tab, members) = runtime
+        .spawn(async move {
+            let mut agent = Client::connect(socket, &token).await.unwrap();
+            let (tab, members) = create_note_group(
+                &mut agent,
+                &group_url,
+                &["Save", "Archive"],
+                "Match the button heights",
+                true,
+            )
+            .await;
+            (agent, tab, members)
+        })
+        .await
+        .unwrap();
+    let [first, second]: [String; 2] = members.try_into().unwrap();
+    wait_for(cx, "both targets are open", |_| {
+        (has_label(&content, "○ 2 open") && has_label(&content, &format!("{second}, open")))
+            .then_some(())
+    })
+    .await;
+    recording_clip::click_button_id(cx, window, &chrome, &format!("note-member-{second}")).await;
+    let opened = |cx: &mut AsyncApp, id: &str| {
+        cx.read_entity(shell, |shell, _| {
+            (shell.frame().notes().opened() == Some(id)).then_some(())
+        })
+    };
+    wait_for(cx, "paging opens the second target", |cx| {
+        opened(cx, &second)
+    })
+    .await;
+    let id = second.clone();
+    let fixed = tab.clone();
+    agent = runtime
+        .spawn(async move {
+            let note = agent
+                .notes()
+                .list_notes(false)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|note| note.note == id)
+                .unwrap();
+            let request = note.request_revision.unwrap();
+            agent
+                .notes()
+                .acknowledge_note_at(&id, request)
+                .await
+                .unwrap();
+            let snap = agent.snapshot(&fixed).await.unwrap();
+            agent
+                .click(&fixed, snapshot_ref(&snap, "button \"Fix heights\""))
+                .await
+                .unwrap();
+            agent
+                .notes()
+                .answer_note_at(&id, request, "The buttons are now 44 px high.")
+                .await
+                .unwrap();
+            agent
+        })
+        .await
+        .unwrap();
+    wait_for(
+        cx,
+        "coverage shows the answer and the remaining open target",
+        |cx| {
+            let pair = cx.read_entity(shell, |shell, _| {
+                let notes = shell.frame().notes();
+                notes.pinned_capture(&second).is_some() && notes.capture(&second).is_some()
+            });
+            (pair && has_label(&content, "● 1 answered · ○ 1 open")).then_some(())
+        },
+    )
+    .await;
+    recording_clip::click_button_id(cx, window, &chrome, &format!("note-member-{first}")).await;
+    wait_for(
+        cx,
+        "the first member is shown with the second answered",
+        |cx| {
+            (opened(cx, &first).is_some() && has_label(&content, &format!("{second}, answered")))
+                .then_some(())
+        },
+    )
+    .await;
+    capture_note_state(cx, &native, "note-group-card").await;
+
+    recording_clip::click_button_id(cx, window, &chrome, &format!("note-member-{second}")).await;
+    wait_for(cx, "the answered member is shown", |cx| opened(cx, &second)).await;
+    recording_clip::click_button(cx, window, &chrome, "Resolve").await;
+    wait_for(cx, "only the shown member is resolved", |cx| {
+        let expected = cx.read_entity(shell, |shell, _| {
+            let notes = shell.frame().notes();
+            let status = |id: &str| {
+                notes
+                    .items()
+                    .iter()
+                    .find(|note| note.note == id)
+                    .map(|note| note.status)
+            };
+            status(&first) == Some(NoteStatus::Open)
+                && status(&second) == Some(NoteStatus::Resolved)
+        });
+        (expected
+            && has_label(&content, "○ 1 open · ✓ 1 resolved")
+            && has_label(&content, &format!("{second}, resolved")))
+        .then_some(())
+    })
+    .await;
+    capture_note_state(cx, &native, "note-group-card-resolved").await;
+    let shared = tab.clone();
+    let (mut agent, separate) = runtime
+        .spawn(async move {
+            let snap = agent.snapshot(&shared).await.unwrap();
+            let separate = agent
+                .notes()
+                .create_note(
+                    &shared,
+                    snapshot_ref(&snap, "button \"Archive\""),
+                    snap.revision,
+                    "Check the label too",
+                    false,
+                )
+                .await
+                .unwrap();
+            agent.notes().send_tab_notes(&shared).await.unwrap();
+            (agent, separate.note)
+        })
+        .await
+        .unwrap();
+    wait_for(cx, "the chooser offers the independent note", |_| {
+        has_label(&content, "Also on this element:")
+            .then(|| recording_clip::button_frame(&content, &NSString::from_str(&separate)))
+            .flatten()
+    })
+    .await;
+    capture_note_state(cx, &native, "note-shared-element").await;
+    recording_clip::click_button(cx, window, &chrome, &separate).await;
+    wait_for(cx, "the chooser opens the independent note", |cx| {
+        opened(cx, &separate)
+    })
+    .await;
+
+    native.setContentSize(NSSize::new(size.width.min(660.), size.height.max(740.)));
+    let (mut agent, many_tab, many) = runtime
+        .spawn(async move {
+            let (tab, members) = create_note_group(
+                &mut agent,
+                &url,
+                &[
+                    "Save",
+                    "Delete",
+                    "Fix heights",
+                    "Collapse it",
+                    "Expand it",
+                    "Archive",
+                ],
+                "Review all six controls",
+                false,
+            )
+            .await;
+            (agent, tab, members)
+        })
+        .await
+        .unwrap();
+    let last = &many[5];
+    let page = wait_for(
+        cx,
+        "the six-member group's markers and wrapped buttons",
+        |cx| {
+            let first = recording_clip::button_frame(
+                &content,
+                &NSString::from_str(&format!("{}, open", many[0])),
+            )?;
+            let last = recording_clip::button_frame(
+                &content,
+                &NSString::from_str(&format!("{last}, open")),
+            )?;
+            let page = mounted(cx, window).filter(|page| has_marker_overlay(page))?;
+            ((first.origin.y - last.origin.y).abs() > 5.).then_some(page)
+        },
+    )
+    .await;
+    assert_eq!(
+        javascript(
+            &page,
+            "document.getElementById('archive').remove(); 'removed'"
+        )
+        .await,
+        "removed"
+    );
+    wait_for(cx, "the removed member is counted as missing", |_| {
+        (has_label(&content, "○ 5 open · ! 1 missing")
+            && has_label(&content, &format!("{last}, element missing")))
+        .then_some(())
+    })
+    .await;
+    capture_note_state(cx, &native, "note-group-many").await;
+    let return_to = previous.clone();
+    runtime
+        .spawn(async move {
+            agent.select_tab(&return_to).await.unwrap();
+            agent.close_tab(&many_tab).await.unwrap();
+            agent.close_tab(&tab).await.unwrap();
+        })
+        .await
+        .unwrap();
+    native.setContentSize(size);
+    wait_for(cx, "restore the previous tab and window size", |cx| {
+        let active = cx.read_entity(shell, |shell, _| {
+            shell.frame().active().map(|tab| tab.tab.clone())
+        });
+        let width = mounted(cx, window)?.frame().size.width;
+        (active.as_ref() == Some(&previous)
+            && content.bounds().size == size
+            && (width - page_width).abs() < 1.)
+            .then_some(())
+    })
+    .await;
+    println!("ok a_group_card_pages_through_separate_notes");
+}
+
 async fn note_captures_open_in_the_viewer(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -1985,11 +2281,6 @@ async fn note_captures_open_in_the_viewer(
     native: &NSWindow,
 ) {
     let width = chrome.bounds().size.width;
-    let notes_width = ((width - SIDEBAR_WIDTH - 2. * PAGE_INSET) * 0.42).min(320.);
-    // Both thumbnails are in the first collapsed card, below the note text.
-    let thumbnails_y = 230.;
-    let before = (width - PAGE_INSET - 0.75 * notes_width, thumbnails_y);
-    let after = (width - PAGE_INSET - 0.25 * notes_width, thumbnails_y);
     let label = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, cx| shell.note_viewer_label(cx));
     let zoom = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, cx| shell.note_viewer_zoom(cx));
     let plain = NSEventModifierFlags::empty();
@@ -1998,7 +2289,7 @@ async fn note_captures_open_in_the_viewer(
     javascript(&page, "window.viewerClicks = 0; document.addEventListener('click', () => window.viewerClicks++); 'ok'").await;
 
     wait_for_next_frame(cx, window).await;
-    click(chrome, before.0, before.1);
+    recording_clip::click_button(cx, window, chrome, "View Original capture").await;
     let fit = wait_for(cx, "the Original thumbnail to open Before at Fit", |cx| {
         let fit = zoom(cx)?;
         (label(cx) == Some("Before")).then_some(fit)
@@ -2197,7 +2488,7 @@ async fn note_captures_open_in_the_viewer(
     wait_for_next_frame(cx, window).await;
     key(native, "\u{1b}", 53, plain);
     wait_for_next_frame(cx, window).await;
-    click(chrome, after.0, after.1);
+    recording_clip::click_button(cx, window, chrome, "View Returned capture").await;
     wait_for(cx, "the Returned thumbnail to open After", |cx| {
         (label(cx) == Some("After") && zoom(cx).is_some()).then_some(())
     })
@@ -2242,9 +2533,6 @@ async fn note_round_history(
     let size = chrome.bounds().size;
     native.setContentSize(NSSize::new(right, 700.));
     wait_for_next_frame(cx, window).await;
-    let reply_x = right - 70.;
-    let resolve_x = right - 162.;
-    let history = (right - 116., 188.);
     let select_note = |cx: &mut AsyncApp| {
         cx.read_entity(shell, |shell, _| {
             let notes = shell.frame().notes();
@@ -2273,7 +2561,7 @@ async fn note_round_history(
     assert!(first.history.is_empty());
 
     let reply = "Check the heading color";
-    type_note_reply(cx, window, &chrome, (reply_x, 310.), reply).await;
+    type_note_reply(cx, window, &chrome, reply).await;
     capture_note_state(cx, &native, "note-history-private-reply").await;
     assert_eq!(select_note(cx), first);
     let observed = first.clone();
@@ -2344,7 +2632,7 @@ async fn note_round_history(
     capture_note_state(cx, &native, "note-history-answered").await;
 
     let new_text = "Check the counter button separately";
-    type_note_reply(cx, window, &chrome, (reply_x, 336.), new_text).await;
+    type_note_reply(cx, window, &chrome, new_text).await;
     capture_note_state(cx, &native, "note-history-new-note-option").await;
     recording_clip::click_button(cx, window, &chrome, "New note").await;
     wait_for(
@@ -2372,12 +2660,12 @@ async fn note_round_history(
         .await
         .unwrap();
 
-    click_toolbar(cx, window, &chrome, (resolve_x, 319.)).await;
+    recording_clip::click_button(cx, window, &chrome, "Resolve").await;
     wait_for(cx, "the second round resolves", |cx| {
         (select_note(cx).status == NoteStatus::Resolved).then_some(())
     })
     .await;
-    click_toolbar(cx, window, &chrome, (resolve_x, 319.)).await;
+    recording_clip::click_button(cx, window, &chrome, "Reopen").await;
     let reopened = wait_for(
         cx,
         "reopening starts round three with the current request",
@@ -2399,10 +2687,9 @@ async fn note_round_history(
     assert_eq!(reopened.answer, reopened.history[1].answer);
 
     capture_note_state(cx, &native, "note-history-reopened").await;
-    click_toolbar(cx, window, &chrome, history).await;
+    recording_clip::click_button(cx, window, &chrome, "Show history").await;
     capture_note_state(cx, &native, "note-history-before-load").await;
-    // Loading the first archive replaces its button with a taller thumbnail.
-    for (round, png, thumbnail_y) in [(1, first_png, 336.), (2, second_png, 461.)] {
+    for (round, png) in [(1, first_png), (2, second_png)] {
         recording_clip::click_button(cx, window, &chrome, "Load capture").await;
         wait_for(cx, "the archive loaded with its original bytes", |cx| {
             cx.read_entity(shell, |shell, _| {
@@ -2411,7 +2698,8 @@ async fn note_round_history(
         })
         .await;
         capture_note_state(cx, &native, &format!("note-history-round-{round}-loaded")).await;
-        click_toolbar(cx, window, &chrome, (right - 116., thumbnail_y)).await;
+        recording_clip::click_button_id(cx, window, &chrome, &format!("note-round-{id}-{round}"))
+            .await;
         // The first answer predates the resize. The second keeps the same
         // heading but has a different viewport, even when its PNG fits.
         let initial = if round == 1 { "After" } else { "Side by side" };
@@ -2463,7 +2751,7 @@ async fn note_round_history(
         .await;
     }
     capture_note_state(cx, &native, "note-history-expanded").await;
-    click_toolbar(cx, window, &chrome, history).await;
+    recording_clip::click_button(cx, window, &chrome, "Hide history").await;
     native.setContentSize(size);
     wait_for_next_frame(cx, window).await;
     println!("ok note_round_history");
@@ -2550,14 +2838,8 @@ async fn reply_picks_again(
     println!("ok a_reply_picks_an_open_menu");
 }
 
-async fn type_note_reply(
-    cx: &mut AsyncApp,
-    window: ShellWindow,
-    chrome: &NSView,
-    control: (f64, f64),
-    text: &str,
-) {
-    click_toolbar(cx, window, chrome, control).await;
+async fn type_note_reply(cx: &mut AsyncApp, window: ShellWindow, chrome: &NSView, text: &str) {
+    recording_clip::click_button(cx, window, chrome, "Reply").await;
     wait_for_next_frame(cx, window).await;
     let mut clipboard = Clipboard::save();
     clipboard.write(text);
@@ -4871,6 +5153,15 @@ async fn check_shell_page(
     notes_follow_the_active_tab(cx, window, &shell, &fixtures, socket.clone(), runtime).await;
     a_new_agent_gets_the_tabs_notes_with_the_code(cx, window, &shell, socket.clone(), runtime)
         .await;
+    a_group_card_pages_through_separate_notes(
+        cx,
+        window,
+        &shell,
+        &fixtures,
+        socket.clone(),
+        runtime,
+    )
+    .await;
     sidebar_collapses_to_a_rail(cx, window, &shell).await;
     a_sign_in_offers_to_save_the_login(cx, window, &shell, &fixtures, socket.clone(), runtime)
         .await;

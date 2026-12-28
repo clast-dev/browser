@@ -205,9 +205,9 @@ impl Notes<'_> {
         .await
     }
 
-    /// Like [`Notes::answer_note_at`], but a note that already has this answer
-    /// to this request keeps it with its capture: safe to repeat. An older
-    /// service captures again.
+    /// Like [`Notes::answer_note_at`], but keeps the same answer when its
+    /// element was found, even if its picture exceeded the storage limit.
+    /// A viewport fallback is captured again.
     pub async fn answer_note_once(
         self,
         note: &str,

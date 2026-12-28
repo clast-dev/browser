@@ -98,6 +98,8 @@ use self::{
         FrameSlot, InputMonitor, PageKeys, Stream, WatchStart, WatchUpdate, WatchView, Watching,
     },
 };
+#[cfg(test)]
+use crate::NotesAction;
 use crate::history::Change;
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
@@ -111,9 +113,8 @@ use crate::ui::{
 use crate::usage::Reading;
 use crate::watched_input::disconnect_message;
 use crate::{
-    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, Load, NotesAction, PickerState,
-    Session, SessionEvent, TabCommand, TabRow, Tabs, interface_size, sidebar_collapsed,
-    sidebar_width,
+    AGENT_CURSOR_FILE, Action, ActionError, DevServers, Frame, Load, PickerState, Session,
+    SessionEvent, TabCommand, TabRow, Tabs, interface_size, sidebar_collapsed, sidebar_width,
 };
 use clast_browser_kit::sleep::{IdleTabs, Sweep};
 use clast_browser_kit::tabs::TabChange;
@@ -552,14 +553,7 @@ async fn drive(
                         }
                     };
                     let selected_from_chrome = matches!(action, Action::Tab(TabCommand::Select(_)));
-                    let editing_note = matches!(
-                        action,
-                        Action::Notes(
-                            NotesAction::Edit { .. }
-                                | NotesAction::Reply { .. }
-                                | NotesAction::FollowUp { .. }
-                        )
-                    );
+                    let editing_note = matches!(&action, Action::Notes(action) if action.submits_edit());
                     if matches!(
                         action,
                         Action::Tab(

@@ -17,9 +17,9 @@ use clast_browser_sdk::host::{
 use clast_browser_sdk::{
     AnchorLookup, Area, BrowserMode, Client, CloseReason, Compared, Condition, DialogKind,
     DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline,
-    NetworkFilter, NoteClaims, NoteImage, NoteStatus, Notice, OverlayItem, ProfileHost,
-    ScriptsQuery, SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Watch, WholeReason,
-    WorkspaceEngine, WorkspaceOptions,
+    NetworkFilter, NoteClaims, NoteImage, NoteMarkers, NoteStatus, Notice, OverlayItem,
+    ProfileHost, ScriptsQuery, SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Watch,
+    WholeReason, WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -1694,6 +1694,73 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
     assert_eq!(
         host.calls().pop().unwrap(),
         HostOp::SetMarkers { markers: vec![] }
+    );
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn note_markers_merge_shared_elements_without_naming_a_private_draft() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let mut person = env.client(&env.host_token(&token)).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let first = draft(&mut person, &tab, "First request").await;
+    let second = draft(&mut person, &tab, "Second request").await;
+    person.notes().send_tab_notes(&tab).await.unwrap();
+    let private = draft(&mut person, &tab, "Private request").await;
+    let ids = [first.clone(), second.clone(), private.clone()];
+    let outline = MarkerOutline::Note {
+        note: second.clone(),
+        reveal: true,
+    };
+
+    let placed = person
+        .notes()
+        .set_note_markers_outlined(&tab, &ids, Some(outline.clone()))
+        .await
+        .unwrap();
+    assert_eq!(placed.drawn, ids);
+    assert_eq!(
+        placed.together,
+        [vec![second.clone(), first.clone(), private.clone()]]
+    );
+    let HostOp::SetMarkers { markers } = host.calls().pop().unwrap() else {
+        panic!("expected marker replacement");
+    };
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].note, format!("{second} +2"));
+    assert!(markers[0].outline && markers[0].reveal);
+
+    host.hide_anchor.store(true, Ordering::SeqCst);
+    let placed = agent
+        .notes()
+        .set_note_markers_outlined(&tab, &ids, Some(outline.clone()))
+        .await
+        .unwrap();
+    assert!(placed.drawn.is_empty());
+    assert_eq!(placed.hidden, [first.clone(), second.clone()]);
+    assert_eq!(placed.together, [vec![second.clone(), first.clone()]]);
+    assert_eq!(placed.missing, [private]);
+    assert!(placed.elsewhere.is_empty());
+    let HostOp::SetMarkers { markers } = host.calls().pop().unwrap() else {
+        panic!("expected marker replacement");
+    };
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].note, format!("{second} +1"));
+    let absent = "absent".to_owned();
+    let placed_without_draft = agent
+        .notes()
+        .set_note_markers_outlined(&tab, &[first, second, absent.clone()], Some(outline))
+        .await
+        .unwrap();
+    assert_eq!(
+        placed_without_draft,
+        NoteMarkers {
+            missing: vec![absent],
+            ..placed
+        }
     );
     host.quit().await;
 }

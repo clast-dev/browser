@@ -4,10 +4,10 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use clast_browser_os::net::connect_loopback;
 use clast_browser_protocol::settings::{Key, Parsed, Setting, parse_ports};
 use clast_browser_protocol::{DevServer, DevServerProject};
 use serde_json::Value;
-use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
 const CONCURRENT_PORTS: usize = 128;
@@ -214,7 +214,7 @@ async fn probe(port: u16) -> Option<SocketAddr> {
         SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
     ] {
-        if tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        if tokio::time::timeout(CONNECT_TIMEOUT, connect_loopback(addr))
             .await
             .is_ok_and(|result| result.is_ok())
         {
@@ -226,11 +226,13 @@ async fn probe(port: u16) -> Option<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use clast_browser_engine::{Engine, Result};
     use clast_browser_engine_fake::{FakeContext, FakeEngine};
     use clast_browser_protocol::settings::Source;
     use clast_browser_sdk::{Client, ErrorCode, WorkspaceEngine, WorkspaceOptions};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
 
     use super::*;
     use crate::{Config, Service};
@@ -311,6 +313,40 @@ mod tests {
             server.reported_worktree.as_deref(),
             std::env::current_dir().unwrap().to_str()
         );
+    }
+
+    #[tokio::test]
+    async fn a_scan_of_the_default_range_waits_for_no_closed_port_and_lists_both_families() {
+        let discovery = Discovery {
+            routes: None,
+            ports: parse_ports(Key::PortRange.default_text()).unwrap(),
+            scan: Default::default(),
+        };
+        let mut ports = discovery.ports.iter().cloned().flatten();
+        let (v4, v6, _held) = loop {
+            let port = ports.next().expect("the range has free ports");
+            // A port's IPv4 server is listed before its IPv6 one, so nobody
+            // else may get the second port there.
+            let held = TcpSocket::new_v4().unwrap();
+            if let Ok(v4) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await
+                && let Some(port) = ports.next()
+                && held.bind((Ipv4Addr::LOCALHOST, port).into()).is_ok()
+                && let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await
+            {
+                break (v4, v6, held);
+            }
+        };
+        let started = Instant::now();
+        let list = discovery.list(&[]).await;
+        let took = started.elapsed();
+        for server in [v4, v6] {
+            let url = format!("http://{}", server.local_addr().unwrap());
+            let mut listed = list.iter().flat_map(|project| &project.servers);
+            assert!(listed.any(|entry| entry.url == url), "{url}: {list:?}");
+        }
+        // Under a second alone, and about two beside the other tests. Closed
+        // ports that use up their timeouts make it 27.
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
     struct PortEngine([u16; 1]);

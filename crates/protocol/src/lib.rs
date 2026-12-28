@@ -2813,9 +2813,8 @@ pub enum Op {
         note: String,
         request_revision: u64,
         text: String,
-        /// A note that has this answer to this request already keeps it with
-        /// its capture, so an answer whose reply was lost can be repeated.
-        /// An older service captures again.
+        /// Reuse the same answer when its element was found, even if its
+        /// picture exceeded the storage limit. Retry a viewport fallback.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep: bool,
     },
@@ -3995,6 +3994,9 @@ pub struct NoteMarkers {
     /// and not missing. Their markers return once the tab is back there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elsewhere: Vec<String>,
+    /// Sets of requested notes whose markers share a live element.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub together: Vec<Vec<String>>,
 }
 
 /// One step of a workflow, such as `{"step":"click","selector":"#go"}` or
@@ -8542,13 +8544,18 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
         assert_eq!(serde_json::from_str::<HostResult>(&json).unwrap(), response);
         let reply = Reply::NoteMarkers(NoteMarkers {
-            drawn: vec!["n1".into()],
+            drawn: vec!["n1".into(), "n5".into()],
             missing: vec!["n2".into()],
             hidden: vec!["n3".into()],
             elsewhere: vec!["n4".into()],
+            together: vec![vec!["n1".into(), "n5".into()]],
         });
         let json = serde_json::to_string(&reply).unwrap();
         assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), reply);
+        let legacy = serde_json::json!({"drawn": ["n1"], "hidden": [], "missing": []});
+        let reply: NoteMarkers = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(reply.together.is_empty());
+        assert_eq!(serde_json::to_value(reply).unwrap(), legacy);
     }
 
     /// #950: the fragment and tracking parameters change no page.
