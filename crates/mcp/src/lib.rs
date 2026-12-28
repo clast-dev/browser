@@ -2805,7 +2805,7 @@ fn group_text(members: &[&Note]) -> String {
         })
         .expect("a group has members");
     let mut text = format!(
-        "group {}: {} on tab {} of {}; pass several as notes to note_ack or note_answer\nthe person wrote: {shared}",
+        "group {}: {} on tab {} of {}; pass several as notes to note_ack or note_answer; note_image has each note's pictures\nthe person wrote: {shared}",
         first.group.as_deref().unwrap_or(&first.note),
         match members.len() {
             1 => "1 note".to_owned(),
@@ -2831,21 +2831,24 @@ fn group_text(members: &[&Note]) -> String {
             text.push_str(&format!("; earlier rounds: {}", n.history.len()));
         }
         if n.text != *shared {
-            text.push_str(&format!("\nfor {} the person wrote: {}", n.note, n.text));
+            text.push_str(&format!(
+                "\nfor {} the person wrote instead: {}",
+                n.note, n.text
+            ));
         }
         if let Some(pick) = &n.pick {
             text.push_str(&note_pick_text(pick));
         }
-        if let Some(answer) = &n.answer {
-            let earlier_round = answer.round.filter(|round| Some(*round) != n.round);
+        // A reopened note keeps the answer of the round before.
+        if let Some(answer) = n.answer.as_ref().filter(|a| a.round == n.round) {
             if let Some(same) = told.get(&answer.text) {
                 let same = NoteAnswer {
-                    text: format!("(as {same})"),
+                    text: format!("(same words as for {same})"),
                     ..answer.clone()
                 };
-                text.push_str(&note_answer_text(&same, earlier_round));
+                text.push_str(&note_answer_text(&same, None));
             } else {
-                text.push_str(&note_answer_text(answer, earlier_round));
+                text.push_str(&note_answer_text(answer, None));
                 told.insert(&answer.text, &n.note);
             }
         }

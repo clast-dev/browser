@@ -4385,7 +4385,7 @@ async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
     );
     let listed = agent.ok("notes", json!({})).await;
     assert_eq!(listed.matches(words).count(), 1, "{listed}");
-    let own = format!("for {archive} the person wrote: Also make this one grey");
+    let own = format!("for {archive} the person wrote instead: Also make this one grey");
     assert!(listed.contains(&own), "{listed}");
     agent
         .ok(
@@ -4483,6 +4483,13 @@ async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
     );
     assert!(waiting.contains("; earlier rounds: 1"), "{waiting}");
     assert!(!waiting.contains(words), "{waiting}");
+    // Nor does a reopened one show the answer that was not good enough.
+    person.notes().reopen_note(&save).await.unwrap();
+    person.notes().resolve_note(&archive).await.unwrap();
+    let notes = other.notes().list_notes(false).await.unwrap();
+    let waiting = clast_browser_mcp::waiting_notes(&notes, &tab.0).unwrap();
+    assert!(waiting.contains(&format!("{save} (open)")), "{waiting}");
+    assert!(!waiting.contains(text), "{waiting}");
     let alone = agent.ok("notes", json!({ "note": delete })).await;
     assert!(alone.contains("earlier rounds (oldest first)"), "{alone}");
     assert!(

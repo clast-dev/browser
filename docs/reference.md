@@ -3342,7 +3342,8 @@ writing; closing the window drops it.
    person resolves it alone. Editing one gives only that one other words.
    `answer_note_once` answers like `answer_note_at`, but a note that already
    has the same answer to that request keeps it with its capture, so it can be
-   repeated for a whole group after one member failed.
+   repeated for a whole group after one member failed. An older service
+   captures again.
 
 MCP `notes` shows the current request and earlier rounds in chronological
 order. Use the current `request_revision` to acknowledge or answer. All

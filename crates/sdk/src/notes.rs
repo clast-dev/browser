@@ -206,7 +206,8 @@ impl Notes<'_> {
     }
 
     /// Like [`Notes::answer_note_at`], but a note that already has this answer
-    /// to this request keeps it with its capture: safe to repeat.
+    /// to this request keeps it with its capture: safe to repeat. An older
+    /// service captures again.
     pub async fn answer_note_once(
         self,
         note: &str,
