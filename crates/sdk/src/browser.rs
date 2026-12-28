@@ -202,9 +202,12 @@ impl Browser<'_> {
                 host_token,
             }),
             Ok(other) => Err(unexpected(other)),
-            Err(Error::Rejected(body))
+            // How the two protocols answer an operation they do not know.
+            Err(Error::Rejected(body) | Error::Service(body))
                 if body.code == ErrorCode::BadRequest
-                    && (body.message).contains("unknown variant `create_person_workspace`") =>
+                    && (body.message == "unknown or malformed operation"
+                        || (body.message)
+                            .contains("unknown variant `create_person_workspace`")) =>
             {
                 Err(Error::Service(ErrorBody {
                     code: ErrorCode::Unsupported,

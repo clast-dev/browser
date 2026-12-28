@@ -566,6 +566,7 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
         scale: args.window_size.map(|viewport| viewport.scale),
         isolate_sites: false,
         profile: None,
+        holds: None,
         adopt_popups: true,
     };
     // Each session's Chromium keeps its site data in a profile of its own
@@ -589,10 +590,14 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
             Profile::Session(session) => launch_profiles.join(session),
             Profile::Person => person_profile.clone(),
         };
+        let persons = profile == person_profile;
         Box::pin(async move {
             let held = installer.get().await?;
-            private_dir(&profile)
-                .map_err(|e| EngineError::Engine(format!("{}: {e}", profile.display())))?;
+            if persons {
+                let lock = profile_lock(&profile.with_extension("lock")).await?;
+                opts.holds = Some(Arc::new(lock));
+            }
+            private_dir(&profile).map_err(|e| at(&profile, &e))?;
             opts.profile = Some(profile);
             let engine = Chromium::launch(&held.exe, &opts).await?;
             eprintln!("clast-browserd: started chromium (pid {})", engine.pid());
@@ -756,6 +761,31 @@ pub(crate) fn terminated() -> std::io::Result<impl Future<Output = ()>> {
 #[cfg(windows)]
 pub(crate) fn terminated() -> std::io::Result<impl Future<Output = ()>> {
     Ok(std::future::pending())
+}
+
+/// How long a browser may still use the profile of the person's tabs: longer
+/// than one gets to close its tabs and itself. One whose service was killed
+/// ends by itself, usually at once.
+const PROFILE_FREE_WITHIN: Duration = Duration::from_secs(20);
+
+/// The lock file `path`, once no browser that [holds](LaunchOptions::holds)
+/// it is left.
+async fn profile_lock(path: &std::path::Path) -> Result<std::fs::File, EngineError> {
+    let deadline = tokio::time::Instant::now() + PROFILE_FREE_WITHIN;
+    loop {
+        if let Some(file) = files::open_alone(path).map_err(|e| at(path, &e))? {
+            return Ok(file);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let why = "the browser of your last tabs is still closing; try again";
+            return Err(EngineError::Engine(why.into()));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn at(path: &std::path::Path, e: &std::io::Error) -> EngineError {
+    EngineError::Engine(format!("{}: {e}", path.display()))
 }
 
 /// Makes `dir`, or checks that only this user can open the one there is.

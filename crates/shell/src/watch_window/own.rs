@@ -1054,8 +1054,10 @@ pub(super) mod tests {
                 let mut frame = worker.act(go).await;
                 while frame.active().unwrap().title != expected {
                     let told = timeout(Duration::from_secs(10), worker.told.recv()).await;
-                    if let Some(Told::Changed(changed)) = told.expect(expected) {
-                        frame = *changed;
+                    match told.expect(expected).expect("the worker") {
+                        Told::Changed(changed) => frame = *changed,
+                        Told::Ended(why) => panic!("{why}"),
+                        _ => {}
                     }
                 }
                 drop(worker.told);

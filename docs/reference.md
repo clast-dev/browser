@@ -240,7 +240,9 @@ Limits:
   `browser_crashed`: from a call in flight at the crash, or else from its
   next call, which does not run. The call after that runs in a new browser
   on an empty profile: the workspace keeps its token but gets a fresh
-  context, so its tabs, cookies and storage are gone. Tabs in the new
+  context, so its tabs, cookies and storage are gone. Only
+  [the person's own tabs](#a-workspace-for-the-persons-own-tabs) keep their
+  profile. Tabs in the new
   browser get ids like `t1@1`, which never repeat an old one. Other
   sessions' browsers are not affected.
 - If only the page of a Chromium or Firefox tab crashes, the tab stays. Calls
@@ -466,8 +468,8 @@ the variable. An empty variable counts as unset.
   browser is gone. A session whose client is gone keeps its place until it
   settles (`sessions.settle_after`) or someone ends it. When the agent of a
   settled session comes back or someone revives it, it runs again even past the
-  limit. Windows of the Clast Browser app and projects' own spaces never count
-  and never wait.
+  limit. Windows of the Clast Browser app, the person's own tabs and projects'
+  own spaces never count and never wait.
 - **What counts as memory:** the service itself, the Chromium processes each
   running browser lists, and Firefox processes the service started. These are
   the processes `stats` totals, measured the same way (`Pss` + `SwapPss` on
@@ -3550,18 +3552,21 @@ workspace for them with `create_person_workspace` and the owner token (SDK
 `client.browser().create_person_workspace()`, #1049). The window on Linux and
 Windows does. It answers like `create_workspace`, with these differences:
 
-- `token` is empty: no agent has one. The host token is for the app, and
-  `set_joinable`, `answer_join` and `share_tab` are `forbidden`.
+- `token` is empty: no agent has one. The host token is for the app.
+  `set_joinable`, `answer_join`, `share_tab` and `issue_grant` are `forbidden`.
 - Its cookies and site storage stay in `<state-dir>/your-tabs/`, readable by
   you only, when it ends, its browser crashes or the service stops. The next
   such workspace has them. Open tabs, and cookies without an expiry date, go
   with the workspace.
 - There is one at a time. A new one ends the last at once, also within its 10 s
-  of `ending`, and starts when that one's browser is gone. While a client is
-  connected with the last one's host token, it answers `busy` instead.
+  of `ending`. While a client is connected with the last one's host token, it
+  answers `busy` instead.
+- One browser at a time runs on the profile: it holds `your-tabs.lock`, also
+  when its service was killed. The first call that needs a page waits up to 20 s
+  for the last browser to go.
+- It needs no place under the [limits](#limits-on-sessions-and-memory).
 
-It is Chromium only, and counts against the
-[limits](#limits-on-sessions-and-memory). A service from before it refuses it
+It is Chromium only. A service from before it refuses it
 (`unsupported` in the SDK). The owner token can make one, so keep that token
 from agents you do not trust with these sign-ins.
 
