@@ -5,7 +5,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::SessionInfo;
 use gpui::App;
 use tokio::sync::{mpsc, watch};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -15,7 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::w;
 
-use super::{Event, ICON_SIZE, PANEL_RESTART, contents, icon};
+use super::{Contents, Event, ICON_SIZE, PANEL_RESTART, icon};
 
 const OPEN: &str = "open";
 const QUIT: &str = "quit";
@@ -25,18 +24,16 @@ const REQUEST: &str = "request:";
 /// How soon after the menu closes what it held back shows.
 const MENU_CHECK: Duration = Duration::from_millis(100);
 
-type Contents = (String, Vec<(String, String)>);
-
-/// Offers the icon for as long as the app runs, filled from `sessions`. The
+/// Offers the icon, which says what `says` has, for as long as the app runs. The
 /// app's thread owns it: Windows sends an icon's clicks to the thread that
 /// made it.
 pub(super) fn offer(
     events: mpsc::UnboundedSender<Event>,
-    mut sessions: watch::Receiver<Option<Vec<SessionInfo>>>,
+    mut says: watch::Receiver<Contents>,
     _: &tokio::runtime::Handle,
     cx: &mut App,
 ) {
-    let mut filled = contents(None);
+    let mut filled = says.borrow().clone();
     let item = match build(&filled) {
         Ok(item) => Rc::new(RefCell::new(Some(item))),
         Err(error) => {
@@ -72,13 +69,13 @@ pub(super) fn offer(
     cx.spawn(async move |cx| {
         let mut shown = false;
         let mut seen = Instant::now();
-        while sessions.changed().await.is_ok() {
+        while says.changed().await.is_ok() {
             // A new menu would close the one the person has open.
             while menu_open() {
                 seen = Instant::now();
                 cx.background_executor().timer(MENU_CHECK).await;
             }
-            let new = contents(sessions.borrow_and_update().as_deref());
+            let new = says.borrow_and_update().clone();
             let item = item.borrow();
             let Some(item) = item.as_ref() else { return };
             // The icon adds itself to a taskbar that starts anew. Its place

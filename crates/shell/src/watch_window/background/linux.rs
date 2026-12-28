@@ -3,14 +3,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_sdk::SessionInfo;
 use gpui::App;
 use ksni::menu::StandardItem;
 use ksni::{MenuItem, TrayMethods};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{Instant, timeout};
 
-use super::{Event, ICON_SIZE, PANEL_RESTART, contents, icon};
+use super::{Contents, Event, ICON_SIZE, PANEL_RESTART, icon};
 use crate::sessions::POLL_EVERY;
 
 /// The item in the status area.
@@ -106,27 +105,24 @@ impl ksni::Tray for Item {
     }
 }
 
-/// Offers the item for as long as the app runs, filled from `sessions`.
+/// Offers the item, which says what `says` has, for as long as the app runs.
 pub(super) fn offer(
     events: mpsc::UnboundedSender<Event>,
-    sessions: watch::Receiver<Option<Vec<SessionInfo>>>,
+    says: watch::Receiver<Contents>,
     tasks: &tokio::runtime::Handle,
     _: &mut App,
 ) {
-    tasks.spawn(offer_item(events, sessions));
+    tasks.spawn(offer_item(events, says));
 }
 
 /// Each panel that comes gets a new item: the last one ended when its panel
 /// went.
-async fn offer_item(
-    events: mpsc::UnboundedSender<Event>,
-    mut sessions: watch::Receiver<Option<Vec<SessionInfo>>>,
-) {
+async fn offer_item(events: mpsc::UnboundedSender<Event>, mut says: watch::Receiver<Contents>) {
     let mut shown = false;
     let mut lost = Instant::now();
     loop {
         let gone = Arc::new(Notify::new());
-        let (status, requests) = contents(sessions.borrow_and_update().as_deref());
+        let (status, requests) = says.borrow_and_update().clone();
         let item = Item {
             status,
             requests,
@@ -141,11 +137,11 @@ async fn offer_item(
             loop {
                 tokio::select! {
                     () = gone.notified() => break,
-                    listed = sessions.changed() => {
-                        if listed.is_err() {
+                    changed = says.changed() => {
+                        if changed.is_err() {
                             return;
                         }
-                        let new = contents(sessions.borrow_and_update().as_deref());
+                        let new = says.borrow_and_update().clone();
                         item.update(|item| (item.status, item.requests) = new).await;
                     }
                 }
