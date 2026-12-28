@@ -94,9 +94,7 @@ impl Shell {
         // Room for two servers.
         let max_height = self.section_height(1.5 * SECTION_HEIGHT);
         let place = Place::Sidebar(self.sidebar_width());
-        let acts = self.can_act();
         view.update(cx, |view, _| {
-            view.acts = acts;
             view.watched = watched;
             view.max_height = max_height;
             view.hint = Rc::new(move |text, face, window, cx| {
@@ -122,7 +120,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-    use super::super::watch::{DriveCommand, Stream, WatchStart, WatchUpdate};
+    use super::super::watch::{DriveCommand, WatchStart, WatchUpdate};
     use super::super::{Command, Update, start_test_service_with};
     use super::*;
     use crate::servers::{Answer, Asked, Server, change_sessions, follow};
@@ -418,21 +416,15 @@ mod tests {
             let (_stop, stop) = oneshot::channel();
             let (_drive, drive) = mpsc::unbounded_channel();
             let start = WatchStart {
-                server: Some(endpoint.clone().for_session(&before.id, before.created_ms)),
-                session: before.id,
+                session: before.id.clone(),
                 tab: machine.tab.clone(),
                 slot: Arc::default(),
                 stop,
                 drive,
                 files: None,
             };
-            let nowhere = Endpoint {
-                socket: "none".into(),
-                state_dir: None,
-                token: None,
-                host_token: None,
-            };
-            let _stream = Stream::start(&nowhere, start, updates);
+            let there = endpoint.for_session(&before.id, before.created_ms);
+            tokio::spawn(start.run(there, updates));
             match told.recv().await {
                 Some(Update::Watch(_, WatchUpdate::Ended(why))) => {
                     assert_eq!(why, "The watched session ended.");
@@ -487,32 +479,20 @@ mod tests {
         window
             .update(cx, |shell, _, cx| shell.watch_tab(session, tab, banner, cx))
             .unwrap();
-        let mut watched = || {
-            loop {
-                match commands.try_recv().expect("a tab is watched") {
-                    Command::Watch(start) => return start,
-                    _ => continue,
-                }
-            }
+        let mut asked_here = || {
+            let asked = std::iter::from_fn(|| commands.try_recv().ok());
+            asked.filter(|c| matches!(c, Command::Watch(_))).count()
         };
-        assert!(watched().server.is_none());
+        assert_eq!(asked_here(), 1);
+        // This computer's service is not needed for one on a server.
+        window
+            .update(cx, |shell, window, cx| {
+                shell.update(Update::Disconnected("stopped".into()), window, cx);
+                assert!(shell.watched().is_none());
+            })
+            .unwrap();
         cx.update_entity(&view, |view, cx| view.watch(1, cx));
         cx.run_until_parked();
-        let start = watched();
-        assert!(start.files.is_none(), "it gets no file from here");
-        assert_eq!(start.server.as_ref().unwrap().server(), two.name());
-        let (updates, mut shown) = mpsc::channel(32);
-        let stream = {
-            let _entered = runtime.enter();
-            // Nothing of it is asked for in this computer's service.
-            let here = Endpoint {
-                socket: here.path().join("none"),
-                state_dir: None,
-                token: None,
-                host_token: None,
-            };
-            Stream::start(&here, start, updates)
-        };
         let click = DriveInput::Click {
             x: 10.,
             y: 10.,
@@ -529,13 +509,26 @@ mod tests {
             })
             .unwrap();
         until(&runtime, cx, "the person takes the tab", |cx| {
-            while let Ok(update) = shown.try_recv() {
-                window
-                    .update(cx, |shell, window, cx| shell.update(update, window, cx))
-                    .unwrap();
-            }
             window.update(cx, |shell, _, _| shell.driving()).unwrap()
         });
+        assert_eq!(asked_here(), 0);
+        // Its service comes back and goes again, with another tab each time.
+        window
+            .update(cx, |shell, window, cx| {
+                let mut frame = crate::Frame::default();
+                frame.opened(Tab("new".into()));
+                let ready = Update::Ready(frame, None, None, None);
+                shell.update(ready, window, cx);
+                assert!(shell.driving());
+                shell.update(Update::Disconnected("stopped".into()), window, cx);
+                assert!(shell.driving());
+                // One without a tab, which shows Home once the watch stops.
+                let ready = Update::Ready(crate::Frame::default(), None, None, None);
+                shell.update(ready, window, cx);
+                assert!(shell.driving() && shell.home.is_some());
+            })
+            .unwrap();
+        cx.run_until_parked();
         assert!(two.held_by_the_person());
         assert!(!one.held_by_the_person(), "of the other server");
 
@@ -550,7 +543,6 @@ mod tests {
         until(&runtime, cx, "the agent has its tab back", |_| {
             !two.held_by_the_person()
         });
-        drop(stream);
 
         let asked = two.asked.lock().unwrap();
         // `get_browser_app` only keeps the connection alive.

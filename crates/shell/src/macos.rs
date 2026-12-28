@@ -822,6 +822,9 @@ pub struct Shell {
     page_had_focus_on_mouse_down: bool,
     workspace_token: Option<String>,
     actions: mpsc::Sender<Command>,
+    /// From the watched tab of a server, whose stream is no part of the
+    /// connection to this computer's service.
+    server_updates: mpsc::Sender<Update>,
     connected: bool,
     /// From the Restart browser click until the window is ready again or
     /// the restart is refused: no action may name a tab of the old
@@ -892,7 +895,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
         actions: mpsc::Sender<Command>,
-        mut updates: mpsc::Receiver<Update>,
+        updates: mpsc::Receiver<Update>,
         preferences: Option<PathBuf>,
     ) -> Self {
         theme::set_interface_size(preferences.as_deref().map_or(100, interface_size), cx);
@@ -953,19 +956,22 @@ impl Shell {
                 cx.notify();
             }
         });
-        cx.spawn_in(window, async move |shell, cx| {
-            while let Some(update) = updates.recv().await {
-                if cx
-                    .update(|window, cx| {
-                        shell.update(cx, |shell, cx| shell.update(update, window, cx))
-                    })
-                    .is_err()
-                {
-                    break;
+        let (server_updates, from_servers) = mpsc::channel(32);
+        for mut updates in [updates, from_servers] {
+            cx.spawn_in(window, async move |shell, cx| {
+                while let Some(update) = updates.recv().await {
+                    if cx
+                        .update(|window, cx| {
+                            shell.update(cx, |shell, cx| shell.update(update, window, cx))
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
         cx.spawn(async move |shell, cx| {
             loop {
                 if shell
@@ -1024,6 +1030,7 @@ impl Shell {
             page_had_focus_on_mouse_down: false,
             workspace_token: None,
             actions,
+            server_updates,
             connected: false,
             restarting: false,
             error: None,
@@ -1411,8 +1418,8 @@ impl Shell {
         self.personal.workspaces.clear();
         self.disconnect_usage(window, cx);
         // The connection's end took the stream with it, and the sessions
-        // list that offered a backstage tab.
-        if self.personal_tab().is_none() {
+        // list that offered a backstage tab. A server's tab goes on.
+        if self.personal_tab().is_none() && self.watched_server().is_none() {
             self.keep_unfinished_note(cx);
             self.watching = None;
             self.watch_view.clear();
@@ -1992,7 +1999,9 @@ impl Shell {
         // Explicit WebKit actions already leave Chromium in send(). A
         // background selection change must not take the person's keyboard.
         let personal = self.personal_tab().is_some();
-        if selected && !personal && !keep_home {
+        // Nor does a new connection end the watch of a server's tab.
+        let keep_server = ready && self.watched_server().is_some();
+        if selected && !personal && !keep_home && !keep_server {
             self.reset_address_edit(cx);
             self.stop_watching(cx);
         }
@@ -2076,7 +2085,7 @@ impl Shell {
             self.page.unmount();
             match self.frame.active() {
                 // The person keeps the focus they had, in this window or not.
-                _ if personal || keep_home => {}
+                _ if personal || keep_home || keep_server => {}
                 Some(_) if selected_by_agent => {}
                 Some(_) if submitted_from_home || self.page_should_have_focus => {
                     self.focus_page(window, cx);

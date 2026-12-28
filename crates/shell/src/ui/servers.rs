@@ -319,8 +319,6 @@ pub(crate) struct ServersView {
     _servers: Subscription,
 
     // The window sets these before it draws the view.
-    /// Whether the window can show a tab now.
-    pub acts: bool,
     /// The server, session and tab the window shows live.
     pub watched: Option<(ServerId, String, Tab)>,
     /// The most the servers take, form included.
@@ -356,7 +354,6 @@ impl ServersView {
             form: None,
             scroll: ScrollHandle::new(),
             _servers: changed,
-            acts: false,
             watched: None,
             max_height: theme::ui(SECTION_HEIGHT),
             hint,
@@ -417,6 +414,8 @@ impl ServersView {
             let mut view = SessionsView::new(Layout::Section);
             view.server = name.map(Into::into);
             view.open = true;
+            // It lists sessions only while the server answers.
+            view.acts = true;
             view
         });
         let events = cx.subscribe(&sessions, move |view, _, event, cx| match event {
@@ -559,6 +558,11 @@ impl ServersView {
         self.form = None;
         cx.emit(ServersEvent::Closed);
         cx.notify();
+    }
+
+    /// Where the connections to the servers run.
+    pub fn tasks(&self, cx: &App) -> Handle {
+        self.servers.read(cx).tasks.clone()
     }
 
     /// Whether there is anything to draw.
@@ -881,7 +885,6 @@ impl Render for ServersView {
             };
             let header = self.header(section, &server, answer.as_ref(), cx);
             section.sessions.update(cx, |view, _| {
-                view.acts = self.acts;
                 view.hint = self.hint.clone();
                 view.watched = (self.watched.as_ref())
                     .filter(|(server, ..)| server.0 == section.id)
@@ -961,7 +964,6 @@ mod tests {
             });
             let view = cx.new(|cx| {
                 let mut view = ServersView::new(servers, hint, cx);
-                view.acts = true;
                 view.max_height = gpui::px(900.);
                 view
             });

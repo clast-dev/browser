@@ -24,7 +24,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
-use clast_browser_sdk::{AnyEndpoint, DriveInput, Endpoint, Popup, RemoteEndpoint, Tab};
+use clast_browser_sdk::{AnyEndpoint, DriveInput, Endpoint, Popup, Tab};
 use clast_browser_view::personal::{TabId, service_tab};
 use gpui::{
     Bounds, Context, EntityInputHandler, FocusHandle, Pixels, Subscription, UTF16Selection, Window,
@@ -85,8 +85,6 @@ impl FrameSlot {
 
 /// Starts a watch, replacing the connection's earlier one.
 pub(super) struct WatchStart {
-    /// Where the session is, if not in this computer's service.
-    pub(super) server: Option<RemoteEndpoint>,
     pub(super) session: String,
     pub(super) tab: Tab,
     pub(super) slot: Arc<FrameSlot>,
@@ -149,39 +147,44 @@ impl tab_control::Window for StreamWindow {
 impl Stream {
     pub(super) fn start(
         endpoint: &Endpoint,
-        start: WatchStart,
+        mut start: WatchStart,
         updates: mpsc::Sender<Update>,
     ) -> Self {
-        let WatchStart {
-            server,
+        if let Some(files) = start.files.take() {
+            // Not a part of the stream: a download goes on without it.
+            tokio::spawn(files.run(endpoint.clone(), updates.clone()));
+        }
+        Self(tokio::spawn(start.run(endpoint.clone(), updates)))
+    }
+}
+
+impl WatchStart {
+    /// Shows the tab of the service at `endpoint` and drives it, until the
+    /// person stops or the watch ends.
+    pub(super) async fn run(self, endpoint: impl Into<AnyEndpoint>, updates: mpsc::Sender<Update>) {
+        let Self {
             session,
             tab,
             slot,
             stop,
             mut drive,
-            files,
-        } = start;
-        if let Some(files) = files {
-            // Not a part of the stream: a download goes on without it.
-            tokio::spawn(files.run(endpoint.clone(), updates.clone()));
-        }
-        let endpoint = server.map_or_else(|| endpoint.clone().into(), AnyEndpoint::from);
+            files: _,
+        } = self;
+        let endpoint = endpoint.into();
         let mut frames = Watched::new(endpoint.clone(), session.clone(), tab.clone());
         // Its own owner connection: closing it hands the tab back, so
         // aborting this task mid-input needs no cleanup.
         let mut driver = Driver::new(endpoint, session, tab);
         let window = StreamWindow { slot, updates };
-        Self(tokio::spawn(async move {
-            let watched = tab_control::run(&mut frames, &mut driver, &window, &mut drive);
-            // The person stopped: dropping the stream hangs up.
-            let ended = tokio::select! {
-                _ = stop => return,
-                ended = watched => ended,
-            };
-            if let Err(message) = ended {
-                window.update(WatchUpdate::Ended(message)).await;
-            }
-        }))
+        let watched = tab_control::run(&mut frames, &mut driver, &window, &mut drive);
+        // The person stopped: dropping the stream hangs up.
+        let ended = tokio::select! {
+            _ = stop => return,
+            ended = watched => ended,
+        };
+        if let Err(message) = ended {
+            window.update(WatchUpdate::Ended(message)).await;
+        }
     }
 }
 
@@ -226,7 +229,6 @@ impl Watching {
         let (stop, stopped) = oneshot::channel();
         let (drive, inputs) = mpsc::unbounded_channel();
         let start = WatchStart {
-            server: None,
             session: String::new(),
             tab: tab.clone(),
             slot: slot.clone(),
@@ -923,6 +925,24 @@ impl Shell {
         self.stream(Some(on), session, tab, banner, cx);
     }
 
+    /// The connection to this computer's service has no part in it: it can end
+    /// and come back meanwhile. The stream ends with [`Watching`].
+    fn stream_from_server(
+        &mut self,
+        on: &ServerTab,
+        start: WatchStart,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(servers) = &self.servers else {
+            return false;
+        };
+        let tasks = servers.view.read(cx).tasks(cx);
+        tasks.spawn(start.run(on.endpoint.clone(), self.server_updates.clone()));
+        self.error = None;
+        cx.notify();
+        true
+    }
+
     fn stream(
         &mut self,
         on: Option<&ServerTab>,
@@ -942,7 +962,6 @@ impl Shell {
         let answers = !runs && on.is_none();
         let (files, start_files) = answers.then(|| FilesStart::new(session.clone())).unzip();
         let start = WatchStart {
-            server: on.map(|on| on.endpoint.clone()),
             session: session.clone(),
             tab: tab.clone(),
             slot: slot.clone(),
@@ -950,8 +969,12 @@ impl Shell {
             drive: inputs,
             files: start_files,
         };
+        let started = match on {
+            Some(on) => self.stream_from_server(on, start, cx),
+            None => self.send(start, cx),
+        };
         // Refused, the watch goes on, and so does what is written in it.
-        if self.send(start, cx) {
+        if started {
             self.keep_unfinished_note(cx);
             let before = self.watching.take().filter(|_| on.is_none());
             let before = before.and_then(|watch| watch.files);
