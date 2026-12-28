@@ -89,6 +89,9 @@ pub enum Capability {
     Takeover,
     /// Let a person pick an element on the page (`Context::pick_start`).
     Pick,
+    /// Add to a running pick with Shift, and walk it with the keyboard, through
+    /// `Context::drive`. Without it those keys would reach the page.
+    PickExtend,
     /// Non-interactive markers anchored to elements on a tab.
     Markers,
     /// Grant-scoped badges and outlines anchored to elements.
@@ -173,6 +176,7 @@ impl Capability {
             Capability::Events => "events",
             Capability::Takeover => "takeover",
             Capability::Pick => "pick",
+            Capability::PickExtend => "pick_extend",
             Capability::Markers => "markers",
             Capability::Overlay => "overlay",
             Capability::Anchor => "anchor",

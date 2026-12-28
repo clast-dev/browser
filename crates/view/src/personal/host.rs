@@ -64,6 +64,7 @@ const CAPABILITIES: &[Capability] = &[
     // For the person's notes. No agent of a tab may pick or drive.
     Capability::Drive,
     Capability::Pick,
+    Capability::PickExtend,
     Capability::Markers,
     Capability::Anchor,
     Capability::AnchorLookup,
@@ -183,7 +184,7 @@ impl TabHost {
         let capabilities: Vec<&str> = CAPABILITIES
             .iter()
             .map(|c| c.name())
-            .chain(["pointer_hold", "hide_held", "pick_extend"])
+            .chain(["pointer_hold", "hide_held"])
             .collect();
         let (calls, sender) = Host::connect(socket, token, "chromium", &capabilities).await?;
         let shared = Arc::new(Shared {

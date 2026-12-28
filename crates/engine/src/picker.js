@@ -5,7 +5,7 @@
 // `{"kind":"pick","x":..,"y":..,"width":..,"height":..,"cx":..,"cy":..}`
 // (the picked element's border box, and where a pointer click was, in
 // viewport CSS pixels; no `cx`/`cy` for a keyboard click; `in_row` is present
-// if the nearest sibling sits alongside it) or `{"kind":"cancel"}`, and
+// if something sits beside it) or `{"kind":"cancel"}`, and
 // is called at most once. The controller has `pick(x, y, extend)`, which picks
 // what is at that viewport point, `cancel()`, which ends it like Escape does,
 // `key(name, extend)`, which navigates or picks, `show(visible)`, which hides
@@ -182,28 +182,21 @@
 		}
 	};
 
+	// Whether something sits beside `el`, at its height: among its siblings,
+	// or the nearest ancestor's that has any with a box.
 	const inRow = (el, rect) => {
 		if (!rect.width || !rect.height || el === doc.body || !inBody(el)) return false;
 		for (let parent = arrows.ArrowUp.call(el); parent; parent = arrows.ArrowUp.call(el)) {
-			let nearest = null;
-			let distance = Infinity;
+			let alone = true;
 			for (let sibling = arrows.ArrowDown.call(parent); sibling; sibling = arrows.ArrowRight.call(sibling)) {
 				if (sibling === el || sibling === host) continue;
-				const box = rectOf(sibling);
-				if (!box.width || !box.height) continue;
-				const dx = Math.max(rect.left - box.right, box.left - rect.right, 0);
-				const dy = Math.max(rect.top - box.bottom, box.top - rect.bottom, 0);
-				const gap = dx * dx + dy * dy;
-				if (gap < distance) {
-					distance = gap;
-					nearest = box;
-				}
+				const other = rectOf(sibling);
+				if (!other.width || !other.height) continue;
+				alone = false;
+				if (other.top < rect.bottom && other.bottom > rect.top &&
+					(other.right <= rect.left || other.left >= rect.right)) return true;
 			}
-			if (nearest) {
-				return nearest.top < rect.bottom && nearest.bottom > rect.top &&
-					(nearest.right <= rect.left || nearest.left >= rect.right);
-			}
-			if (parent === doc.body) break;
+			if (!alone || parent === doc.body) return false;
 			el = parent;
 		}
 		return false;

@@ -8,7 +8,8 @@
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinGrant, JoinRole, Result, Tab,
+    Capability, DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinGrant, JoinRole,
+    Result, Tab,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
@@ -193,6 +194,8 @@ struct Annotator {
     tab: Tab,
     /// The connection may hold the tab.
     driving: bool,
+    /// The browser takes Shift-clicks and keys in a pick, as it last said.
+    extends: bool,
     /// A click or Enter whose pick has not ended yet. Later clicks and keys
     /// are dropped until the picker restarts, so the page never gets them.
     clicked: bool,
@@ -212,6 +215,7 @@ impl Annotator {
             workspace: workspace.to_owned(),
             tab,
             driving: false,
+            extends: false,
             clicked: false,
             waited: false,
             moved: false,
@@ -253,6 +257,13 @@ impl Annotator {
 
     async fn act(&mut self, action: NotesAction) -> Result<()> {
         if action.picks() && !self.driving {
+            // A host that attached since may be older or newer.
+            let capabilities = self.session.tabs.requests().workspace_capabilities().await;
+            self.extends = match capabilities {
+                Ok(can) => can.capabilities.contains(&Capability::PickExtend),
+                Err(Error::Service(_)) => false,
+                Err(error) => return Err(error),
+            };
             // Cancelling a composition nobody started does nothing in the
             // page, and takes the tab.
             let take = DriveInput::Compose {
@@ -338,6 +349,13 @@ impl Annotator {
         {
             return Ok(());
         }
+        let input = match self.extends {
+            true => input,
+            false => match plain(input) {
+                Some(input) => input,
+                None => return Ok(()),
+            },
+        };
         match input {
             // A reply's picture of what was clicked is still to be taken, and
             // what a hover shows would go.
@@ -376,18 +394,8 @@ impl Annotator {
     }
 
     async fn drive(&mut self, input: DriveInput) -> Result<()> {
-        let requests = self.session.tabs.requests();
-        let driven = requests
-            .browser()
-            .drive(&self.workspace, &self.tab, input.clone())
-            .await;
-        if let Some(input) = plain_retry(input, &driven) {
-            return requests
-                .browser()
-                .drive(&self.workspace, &self.tab, input)
-                .await;
-        }
-        driven
+        let browser = self.session.tabs.requests().browser();
+        browser.drive(&self.workspace, &self.tab, input).await
     }
 
     /// Hands the tab back once the person neither picks nor writes.
@@ -422,16 +430,18 @@ impl Annotator {
     }
 }
 
-// Older services or hosts refuse the unknown Shift-click field before running it.
-fn plain_retry(mut input: DriveInput, driven: &Result<()>) -> Option<DriveInput> {
-    if let DriveInput::Click { extend, .. } = &mut input
-        && *extend
-        && matches!(driven, Err(error) if error.code() == Some(ErrorCode::BadRequest))
-    {
-        *extend = false;
-        Some(input)
-    } else {
-        None
+/// `input` as a browser without [`Capability::PickExtend`] may get it: a
+/// plain click, and no key, which it would hand to the page.
+fn plain(input: DriveInput) -> Option<DriveInput> {
+    match input {
+        DriveInput::Click { x, y, count, .. } => Some(DriveInput::Click {
+            x,
+            y,
+            count,
+            extend: false,
+        }),
+        DriveInput::Key { .. } => None,
+        input => Some(input),
     }
 }
 
@@ -452,26 +462,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_refused_extended_click_can_be_retried_plainly() {
+    fn a_browser_without_pick_extend_gets_plain_clicks_and_no_keys() {
         let click = |extend| DriveInput::Click {
             x: 10.,
             y: 20.,
             count: 1,
             extend,
         };
-        let refused = |code| {
-            Err(Error::Service(ErrorBody {
-                code,
-                message: "Input refused".into(),
-            }))
-        };
-        let bad_request = refused(ErrorCode::BadRequest);
-        assert_eq!(plain_retry(click(true), &bad_request), Some(click(false)));
-        assert_eq!(plain_retry(click(false), &bad_request), None);
-        assert_eq!(plain_retry(click(true), &Ok(())), None);
-        assert_eq!(
-            plain_retry(click(true), &refused(ErrorCode::OutcomeUnknown)),
-            None
-        );
+        assert_eq!(plain(click(true)), Some(click(false)));
+        assert_eq!(plain(click(false)), Some(click(false)));
+        for key in ["Enter", "Shift+Enter", "ArrowUp"] {
+            assert_eq!(plain(DriveInput::Key { key: key.into() }), None);
+        }
     }
 }

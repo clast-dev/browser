@@ -2607,6 +2607,38 @@ async fn a_person_picks_an_element_and_the_page_gets_no_click() {
     assert!(matches!(gone, EngineError::StaleRef(_)), "{gone}");
 }
 
+/// Each pick runs its own script, and the keys of the next one walk on from
+/// what the last one picked.
+#[tokio::test]
+async fn walking_starts_at_the_last_pick() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let url = fixture("note-group.html");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let page = context.snapshot(&tab).await.unwrap();
+
+    context.pick_start(&tab).await.unwrap();
+    press(&context, &tab, [40.0, 76.0], 1).await;
+    let end = pick_end(&context, &tab).await;
+    let save = ref_of(&page.text, r#"button "Save""#);
+    assert!(
+        matches!(&end, TabEventKind::Picked { r#ref, extend: false, in_row: true, .. }
+            if *r#ref == save),
+        "{end:?}"
+    );
+
+    context.pick_start(&tab).await.unwrap();
+    for key in ["ArrowRight", "Shift+Enter"] {
+        send(&context, &tab, DriveInput::Key(key.parse().unwrap())).await;
+    }
+    let end = pick_end(&context, &tab).await;
+    let archive = ref_of(&page.text, r#"button "Archive""#);
+    assert!(
+        matches!(&end, TabEventKind::Picked { r#ref, extend: true, .. } if *r#ref == archive),
+        "{end:?}"
+    );
+}
+
 /// A disabled button and a frame are picked like any element, and neither the
 /// page, whose own listener is older than the pick, nor a page in a frame hears
 /// of the press (#981, #751).

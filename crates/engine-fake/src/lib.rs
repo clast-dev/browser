@@ -160,6 +160,7 @@ impl Engine for DrivingEngine {
             Capability::Locate,
             Capability::Events,
             Capability::Pick,
+            Capability::PickExtend,
             Capability::Anchor,
             Capability::AnchorLookup,
             Capability::Takeover,

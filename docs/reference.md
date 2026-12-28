@@ -2976,7 +2976,8 @@ a click in a frame picks the frame. The call returns
 at once, and the result is one event on the `subscribe` stream:
 
 - `picked`: `ref`, `bounds` (the element's border box in viewport CSS pixels
-  at the click) and `revision`. The ref is in the series snapshots use, so
+  at the click) and `revision`, with `extend` if Shift was held and `in_row`
+  if something sits beside the element. The ref is in the series snapshots use, so
   `click` accepts it and a snapshot that names the element gives it the same
   ref. It goes stale with the page's revision like any ref.
 - `pick_cancelled`: Escape, `pick_cancel` (a no-op when no pick runs), a
@@ -3291,7 +3292,9 @@ partway through, the editor keeps the remaining targets and locks the text.
 group if the first draft was sent or removed. Chromium and hosted WebKit draw
 the numbered outlines. Firefox on Linux supports Shift through watched clicks
 and Shift+Enter through the shared picker. In Chromium and Firefox, separate
-pointer press and release calls make a plain pick.
+pointer press and release calls make a plain pick. A workspace that
+does not report the `pick_extend` capability gets plain clicks and none of
+these keys.
 
 1. `Client::notes().create_note(tab, ref, revision, text, screenshot)` (feature
    `unstable-notes`) pins a draft on

@@ -111,6 +111,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::ResponseBody,
     Capability::Traffic,
     Capability::Pick,
+    Capability::PickExtend,
     Capability::Markers,
     Capability::Overlay,
     Capability::Anchor,
@@ -636,8 +637,6 @@ struct Host {
     pointer_hold: bool,
     /// The host puts the pages of idle tabs to rest by itself.
     freeze: bool,
-    /// The host reads `extend` on a click. An older one cannot parse it.
-    pick_extend: bool,
     /// Woken when the host is dropped, so its connection can end.
     gone: Arc<Notify>,
     /// Ids of calls waiting in `pending`, in order.
@@ -895,7 +894,6 @@ impl HostedContext {
         capabilities.dedup();
         let pointer_hold = declared.iter().any(|n| n == "pointer_hold");
         let freeze = declared.iter().any(|n| n == "freeze");
-        let pick_extend = declared.iter().any(|n| n == "pick_extend");
         let tab_order = declared.iter().any(|n| n == "tab_order");
         st.hides_held = declared.iter().any(|n| n == "hide_held");
         let gone = Arc::new(Notify::new());
@@ -905,7 +903,6 @@ impl HostedContext {
             ref_epoch,
             pointer_hold,
             freeze,
-            pick_extend,
             gone: gone.clone(),
             calls: calls.clone(),
             capabilities,
@@ -1540,7 +1537,10 @@ impl HostedContext {
         let mut input = drive::wire_input(input);
         if let wire::DriveInput::Click { extend, .. } = &mut input {
             let st = self.shared.lock();
-            *extend &= st.host.as_ref().is_some_and(|host| host.pick_extend);
+            *extend &= st
+                .host
+                .as_ref()
+                .is_some_and(|host| host.capabilities.contains(&Capability::PickExtend));
         }
         let op = wire::HostOp::Drive {
             input,

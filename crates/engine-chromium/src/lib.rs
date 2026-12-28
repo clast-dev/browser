@@ -120,6 +120,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Budget,
     Capability::Events,
     Capability::Pick,
+    Capability::PickExtend,
     Capability::Anchor,
     Capability::AnchorLookup,
     Capability::Overlay,

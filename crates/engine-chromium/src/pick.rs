@@ -1267,6 +1267,13 @@ mod tests {
         for (neighbour, direction, expected) in [
             ("<button>Archive</button>", "row", true),
             ("<button>Archive</button>", "column", false),
+            // Closer than the button, and over the pick: it hides no row.
+            (
+                "<label style=\"position:absolute;top:0;pointer-events:none\">Near</label>\
+                 <button>Archive</button>",
+                "row",
+                true,
+            ),
             ("", "row", false),
         ] {
             eval(
