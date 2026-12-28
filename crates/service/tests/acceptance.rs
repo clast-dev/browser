@@ -5358,6 +5358,97 @@ async fn a_chromium_pick_of_a_plain_heading_can_pin_a_note() {
     assert!(answer.element_missing);
 }
 
+#[tokio::test]
+async fn linked_chromium_notes_each_keep_their_own_capture() {
+    use clast_browser_sdk::{JoinRole, NoteImage};
+
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Chromium))
+        .await
+        .unwrap();
+    let app = owner
+        .browser()
+        .issue_grant(&grant.workspace, "Notes", JoinRole::App)
+        .await
+        .unwrap();
+    let mut person = Client::connect(&service.socket, &app.token).await.unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let tab = agent
+        .open_tab(Some(&format!("{base}/note-group.html")))
+        .await
+        .unwrap();
+    let page = agent.snapshot(&tab).await.unwrap();
+    for (name, words) in [
+        ("Save", "Make Save taller"),
+        ("Archive", "Make Archive wider"),
+    ] {
+        let r = ref_of(&page.content.text, &format!("button \"{name}\""));
+        person
+            .notes()
+            .create_note(&tab, &r, page.revision, words, true)
+            .await
+            .unwrap();
+    }
+    let sent = person.notes().send_tab_notes(&tab).await.unwrap();
+    let ids = sent
+        .iter()
+        .map(|note| note.note.clone())
+        .collect::<Vec<_>>();
+    let group = person.notes().link_notes(&ids).await.unwrap();
+    assert!(
+        group
+            .iter()
+            .all(|note| note.group.as_ref() == Some(&ids[0]))
+    );
+    let mut captures = Vec::new();
+    for note in &group {
+        let revision = note.request_revision.unwrap();
+        agent
+            .notes()
+            .acknowledge_note_at(&note.note, revision)
+            .await
+            .unwrap();
+        let answered = agent
+            .notes()
+            .answer_note_once(&note.note, revision, "Both changed")
+            .await
+            .unwrap();
+        assert!(!answered.answer.unwrap().element_missing);
+        let pinned = person
+            .notes()
+            .note_image(&note.note, NoteImage::Pinned)
+            .await
+            .unwrap();
+        let answer = person
+            .notes()
+            .note_image(&note.note, NoteImage::Answer)
+            .await
+            .unwrap();
+        let target = pinned.note_capture.unwrap().target;
+        assert_eq!(answer.note_capture.unwrap().target, target);
+        assert!(answer.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        captures.push((target, answer.png));
+    }
+    assert_ne!(captures[0].0, captures[1].0);
+    assert_ne!(captures[0].1, captures[1].1);
+    let unlinked = owner
+        .notes()
+        .unlink_note_in(&grant.workspace, &ids[0])
+        .await
+        .unwrap();
+    assert!(
+        unlinked
+            .iter()
+            .all(|note| note.group.is_none() && note.answer.is_some())
+    );
+}
+
 /// #821, #822: a note on a plain `div` the snapshot never names finds the
 /// `div` again after a reload and after navigating away and back, by the
 /// DOM anchor the pick recorded, and is labelled from that DOM.

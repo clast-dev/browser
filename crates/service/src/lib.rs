@@ -3776,6 +3776,26 @@ impl Service {
                 return (Err(err(ErrorCode::BadRequest, e)), None);
             }
             (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
+            (Grant::Owner, op @ (Op::NoteLink { .. } | Op::NoteUnlink { .. })) => {
+                let (Op::NoteLink { session, .. } | Op::NoteUnlink { session, .. }) = &op else {
+                    unreachable!("matched above")
+                };
+                let Some(session) = session else {
+                    return (
+                        Err(err(
+                            ErrorCode::BadRequest,
+                            "the owner token names the session whose notes it means",
+                        )),
+                        None,
+                    );
+                };
+                let entry = match self.find_session(session).await {
+                    Ok(entry) => entry,
+                    Err(e) => return (Err(e), None),
+                };
+                let grant = Grant::Workspace(entry, Access::Owner);
+                return Box::pin(self.run_op(&grant, conn, op, dispatched)).await;
+            }
             (Grant::Owner, Op::JournalList) => {
                 return (self.journal.read(journal::Query::List).await, None);
             }
@@ -4070,6 +4090,17 @@ impl Service {
             }
             (Grant::Workspace(w, access), op) => (w, access, op),
         };
+        if let Op::NoteLink { session, .. } | Op::NoteUnlink { session, .. } = &op
+            && *access != Access::Owner
+            && (!access.writes_for_person() || session.is_some())
+        {
+            return (
+                Err(forbidden(
+                    "only the person changes note groups in this workspace",
+                )),
+                None,
+            );
+        }
         // A settling pass that is unloading the tabs finishes first.
         drop(ws.session.settling.lock().await);
         let host_only = matches!(
@@ -5057,6 +5088,31 @@ impl Service {
             _ => None,
         };
         let keeps = matches!(&op, Op::NoteAnswerAt { keep: true, .. });
+        let share = match access {
+            Access::Tab { share, .. } => Some(share),
+            _ => None,
+        };
+        let reaches = |tab: &str, sent: notes::Sent| {
+            share.is_none_or(|share| {
+                sent.reaches(share.notes_after) && lock(&entry.tabs).within(share, tab)
+            })
+        };
+        let check_reach = |store: &notes::Notes, id: &str| {
+            if share.is_some_and(|share| {
+                store
+                    .sent_on(id, share.notes_after)
+                    .is_none_or(|tab| !lock(&entry.tabs).within(share, tab))
+            }) {
+                return Err(forbidden(OUTSIDE_TAB_GRANT));
+            }
+            Ok(())
+        };
+        let note_reply = |store: &notes::Notes, mut note: Note| {
+            if share.is_some() {
+                store.project_group(&mut note, |n, sent| reaches(&n.tab, sent), false);
+            }
+            store.answer_with(note, hides)
+        };
         // To an agent a draft of the person's is like no note at all.
         if !access.writes_for_person()
             && let Some(note) = named_note(&op)
@@ -6230,15 +6286,6 @@ impl Service {
                 Ok(store.answer_with_all(notes, hides))
             }
             Op::NoteList { drafts, revisions } => {
-                let share = match access {
-                    Access::Tab { share, .. } => Some(share),
-                    _ => None,
-                };
-                let reaches = |tab: &str, sent: notes::Sent| {
-                    share.is_none_or(|share| {
-                        sent.reaches(share.notes_after) && lock(&entry.tabs).within(share, tab)
-                    })
-                };
                 let mut store = lock(&entry.notes);
                 if !revisions && *access != Access::Host {
                     for note in store.deliver_legacy(epoch, conn, reaches) {
@@ -6257,6 +6304,20 @@ impl Service {
                     });
                 }
                 Ok(store.answer_with_all(notes, hides))
+            }
+            op @ (Op::NoteLink { .. } | Op::NoteUnlink { .. }) => {
+                let mut store = lock(&entry.notes);
+                let (members, changed) = match op {
+                    Op::NoteLink { notes, .. } => store.link(epoch, &notes)?,
+                    Op::NoteUnlink { note, .. } => store.unlink(epoch, &note, true)?,
+                    _ => unreachable!("matched above"),
+                };
+                if changed {
+                    for member in &members {
+                        entry.events.send(note_event(member, true));
+                    }
+                }
+                Ok(store.answer_with_all(members, hides))
             }
             Op::NoteSendAgain { note } => {
                 if !access.writes_for_person() {
@@ -6352,12 +6413,13 @@ impl Service {
             .map_err(Failure::from),
             Op::NoteAck { note } | Op::NoteAckAt { note, .. } => {
                 let mut store = lock(&entry.notes);
+                check_reach(&store, &note)?;
                 let revision = expected.or_else(|| store.delivered_revision(epoch, &note, conn));
                 let (picked, changed) = store.acknowledge(epoch, &note, revision)?;
                 if changed {
                     entry.events.send(note_changed(&picked));
                 }
-                Ok(store.answer_with(picked, hides))
+                Ok(note_reply(&store, picked))
             }
             Op::NoteResolve { note } => {
                 let from = &[S::Open, S::Acknowledged, S::Answered];
@@ -6376,10 +6438,11 @@ impl Service {
                 check_text(&text)?;
                 let target = {
                     let mut store = lock(&entry.notes);
+                    check_reach(&store, &note)?;
                     let revision =
                         expected.or_else(|| store.delivered_revision(epoch, &note, conn));
                     if keeps && let Some(kept) = store.answered(epoch, &note, revision, &text) {
-                        return Ok(store.answer_with(kept, hides));
+                        return Ok(note_reply(&store, kept));
                     }
                     store.target(epoch, &note, revision)?
                 };
@@ -6389,10 +6452,11 @@ impl Service {
                 shown.hides = !entry.show_revealed_passwords;
                 let hidden = shown.address(&answer.url).await;
                 let mut store = lock(&entry.notes);
+                check_reach(&store, &note)?;
                 let note = store.answer(epoch, &note, &target, answer, png)?;
                 store.shows(&note.note, [hidden]);
                 entry.events.send(note_changed(&note));
-                Ok(store.answer_with(note, hides))
+                Ok(note_reply(&store, note))
             }
             Op::NoteRoundImage { note, round } => {
                 let png = lock(&entry.notes).round_image(epoch, &note, round)?;
@@ -7318,6 +7382,7 @@ impl Service {
             Op::NoteCreate { .. } | Op::NoteSend { .. } | Op::NoteList { .. } => {
                 access.writes_for_person()
             }
+            Op::NoteLink { .. } | Op::NoteUnlink { .. } => true,
             op => named_note(op).is_some() && access.writes_for_person(),
         };
         Self::hides_passwords(ws, access) && !shows
@@ -9579,6 +9644,15 @@ impl EventView<'_> {
         if event == Event::SharesChanged {
             return self.person.then_some(event);
         }
+        if matches!(
+            event,
+            Event::NoteChanged {
+                status: S::Draft,
+                ..
+            }
+        ) {
+            return self.person.then_some(event);
+        }
         if let Some(scope) = &self.tab {
             let tab = match &mut event {
                 Event::NoteChanged { note, .. } => {
@@ -10907,11 +10981,16 @@ fn note_step<C>(
 }
 
 fn note_changed(note: &Note) -> Event {
+    note_event(note, false)
+}
+
+fn note_event(note: &Note, group_changed: bool) -> Event {
     Event::NoteChanged {
         note: note.note.clone(),
         request_revision: note.request_revision,
         status: note.status,
         tab: Some(note.tab.clone()),
+        group_changed,
     }
 }
 
@@ -11676,6 +11755,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteAckAt { .. }
         | Op::NoteAnswerAt { .. }
         | Op::NoteSend { .. }
+        | Op::NoteLink { .. }
+        | Op::NoteUnlink { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
         | Op::NoteAnswer { .. }
@@ -11759,6 +11840,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteAckAt { .. }
         | Op::NoteAnswerAt { .. }
         | Op::NoteSend { .. }
+        | Op::NoteLink { .. }
+        | Op::NoteUnlink { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }
@@ -11926,6 +12009,8 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::NoteRoundImage { .. }
         | Op::NoteAckAt { .. }
         | Op::NoteSend { .. }
+        | Op::NoteLink { .. }
+        | Op::NoteUnlink { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }

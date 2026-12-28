@@ -218,6 +218,7 @@ async fn follow(mut events: Subscription, options: &Options, seen: &mut Seen) ->
                 status,
                 tab: Some(tab),
                 request_revision,
+                ..
             })) => {
                 if options.note(seen, &note, &tab, status, request_revision) {
                     return true;

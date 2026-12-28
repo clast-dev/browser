@@ -1342,6 +1342,95 @@ async fn a_plain_share_leaves_earlier_notes_out() {
     assert_eq!(ids, [old, new]);
 }
 
+#[tokio::test]
+async fn linked_notes_only_show_the_members_reached_by_each_code() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut person = env.client(&env.host_token(&token)).await;
+    let mut workspace = env.client(&token).await;
+    let tab = workspace
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+    let first = draft(&mut person, &tab, "Make it taller").await;
+    let claim = async |person: &mut Client| {
+        let share = person.browser().share_tab_with_notes(&tab).await.unwrap();
+        Client::claim_tab(&env.socket, &share.code).await.unwrap()
+    };
+    let mut earlier = claim(&mut person).await;
+    let seen = earlier.notes().list_notes(true).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].note, first);
+    workspace
+        .notes()
+        .acknowledge_note_at(&first, 2)
+        .await
+        .unwrap();
+    person.browser().stop_sharing(&tab).await.unwrap();
+    let second = draft(&mut person, &tab, "Make it wider").await;
+    let third = draft(&mut person, &tab, "Make it round").await;
+    let mut later = claim(&mut person).await;
+    let private = draft(&mut person, &tab, "Keep private").await;
+    let ids = [first.clone(), second.clone(), third.clone()];
+
+    for agent in [&mut workspace, &mut later] {
+        let error = agent.notes().link_notes(&ids).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Forbidden));
+        let error = agent.notes().unlink_note(&second).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Forbidden));
+    }
+
+    person.notes().link_notes(&ids).await.unwrap();
+    let seen = workspace.notes().list_notes(true).await.unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(
+        seen.iter()
+            .all(|n| n.note != private && n.group.as_ref() == Some(&first))
+    );
+    let seen = later.notes().list_notes(true).await.unwrap();
+    assert_eq!(
+        seen.iter().map(|n| n.note.as_str()).collect::<Vec<_>>(),
+        [&second, &third]
+    );
+    assert!(seen.iter().all(|n| n.group.as_ref() == Some(&second)));
+
+    let ack = later.notes().acknowledge_note_at(&second, 2).await.unwrap();
+    assert_eq!(ack.group.as_ref(), Some(&second));
+    let answer = later
+        .notes()
+        .answer_note_at(&second, 2, "Wider now")
+        .await
+        .unwrap();
+    assert_eq!(answer.group.as_ref(), Some(&second));
+    let forbidden = later
+        .notes()
+        .answer_note_at(&first, 2, "Taller now")
+        .await
+        .unwrap_err();
+    assert_eq!(forbidden.code(), Some(ErrorCode::Forbidden));
+    person.notes().unlink_note(&third).await.unwrap();
+    let seen = later.notes().list_notes(true).await.unwrap();
+    assert!(seen.iter().all(|n| n.group.is_none()));
+    workspace
+        .notes()
+        .answer_note_at(&first, 2, "Taller now")
+        .await
+        .unwrap();
+    person.notes().reopen_note(&first).await.unwrap();
+    assert_eq!(later.notes().list_notes(true).await.unwrap(), seen);
+    let open = person.notes().send_note_again(&first).await.unwrap();
+    assert_eq!(open.request_revision, Some(4));
+    let seen = later.notes().list_notes(true).await.unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[..2].iter().all(|n| n.group.as_ref() == Some(&first)));
+    assert_eq!(seen[2].group, None);
+    let unlinked = person.notes().unlink_note(&first).await.unwrap();
+    assert_eq!(unlinked[0].group, None);
+    let seen = later.notes().list_notes(true).await.unwrap();
+    assert!(seen.iter().all(|n| n.group.is_none()));
+}
+
 /// #782: the person learns which sent note no tab agent has, and can send it
 /// to the one that came later.
 #[tokio::test]

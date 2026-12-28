@@ -1568,7 +1568,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         disconnected: bool,
     },
-    /// A note left the drafts or changed status. Creating a draft sends
+    /// A note left the drafts, changed status or changed group. Creating a draft sends
     /// nothing, so annotating never wakes an agent before the person sends.
     NoteChanged {
         note: String,
@@ -1578,6 +1578,9 @@ pub enum Event {
         /// The note's tab; absent from services before #823.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab: Option<String>,
+        /// Membership changed without a new request for the agent.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        group_changed: bool,
     },
     /// An older reader received the text. Refresh edit availability without
     /// notifying agents of another request.
@@ -2757,6 +2760,20 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         revisions: bool,
     },
+    /// Groups sent notes on one page. Only the person can link notes.
+    /// Replies with the resulting group. The owner token names the session.
+    NoteLink {
+        notes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
+    /// Removes a note from its group. Only the person can unlink notes.
+    /// Replies with the former members, or the note alone if ungrouped.
+    NoteUnlink {
+        note: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
     /// Save a private or waiting note only if the editor is still current.
     NoteEdit {
         note: String,
@@ -3770,9 +3787,9 @@ pub struct Note {
     /// A separate draft or request created from this other note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_to: Option<String>,
-    /// The first note of its group, also on that note itself: the person
-    /// asks one thing about several elements. Each member keeps its own
-    /// revision, status and answer.
+    /// A member's id shared by the notes in its group, also on that member.
+    /// Each note keeps its own revision, status and answer. Readers of part
+    /// of the group see a group id from the notes they can read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Version of the person's request, independent of the page revision.
@@ -8640,6 +8657,13 @@ mod tests {
         // A client that names no tab still sends every draft.
         let all: Op = serde_json::from_str(r#"{"op":"note_send"}"#).unwrap();
         assert!(matches!(all, Op::NoteSend { tab: None }));
+        for line in [
+            r#"{"op":"note_link","notes":["n2","n1"]}"#,
+            r#"{"op":"note_unlink","note":"n1","session":"s1"}"#,
+        ] {
+            let op: Op = serde_json::from_str(line).unwrap();
+            assert_eq!(serde_json::to_string(&op).unwrap(), line);
+        }
         assert_eq!(
             serde_json::to_string(&Op::NoteSend {
                 tab: Some("t2".into())
@@ -8652,6 +8676,7 @@ mod tests {
             request_revision: None,
             status: NoteStatus::Acknowledged,
             tab: Some("t1".into()),
+            group_changed: false,
         };
         let line = serde_json::to_string(&changed).unwrap();
         assert_eq!(
