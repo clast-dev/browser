@@ -1431,19 +1431,29 @@ impl NotesView {
                     .gap_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
+                    // Long states wrap, so that they never push Edit out.
                     .child(
                         div()
-                            .font_semibold()
-                            .text_color(theme.foreground)
-                            .child(id.clone()),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x_2()
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(id.clone()),
+                            )
+                            .child(status)
+                            .when_some(note.round.filter(|round| *round > 1), |row, round| {
+                                row.child(format!("Round {round}"))
+                            })
+                            .when(missing && !closed, |row| {
+                                row.child(div().text_color(theme.danger).child("Element missing"))
+                            }),
                     )
-                    .child(status)
-                    .when_some(note.round.filter(|round| *round > 1), |row, round| {
-                        row.child(format!("Round {round}"))
-                    })
-                    .when(missing && !closed, |row| {
-                        row.child(div().text_color(theme.danger).child("Element missing"))
-                    })
                     .when(edit.is_none() && editable_revision(note).is_some(), |row| {
                         let button = SharedString::from(format!("note-edit-{id}"));
                         row.child(
@@ -1452,7 +1462,7 @@ impl NotesView {
                                 .accessibility_id(button)
                                 .small()
                                 .ghost()
-                                .ml_auto()
+                                .flex_none()
                                 .label("Edit")
                                 .disabled(!self.facts.can_act || self.edit.is_some())
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -2012,6 +2022,32 @@ mod tests {
         window.run_until_parked();
         cx.read(|cx| assert!(view.read(cx).others));
         assert!(window.debug_bounds("note-save").is_some());
+    }
+
+    /// #1039: the longest line of states a note can have, in the Mac panel.
+    #[gpui::test]
+    fn edit_stays_in_a_card_with_a_long_line_of_states(cx: &mut TestAppContext) {
+        let mut frame = frame(NoteStatus::Open, None);
+        let mut note = frame.notes().items()[0].clone();
+        note.unreached = true;
+        note.round = Some(12);
+        note.answer = Some(clast_browser_sdk::NoteAnswer {
+            round: Some(12),
+            screenshot: false,
+            text: "Done".into(),
+            url: "about:blank".into(),
+            revision: 1,
+            element_missing: true,
+        });
+        frame.notes = NotesFrame::for_panel_test(vec![note], None);
+        let (_, _, mut window) = panel(cx, &frame, true);
+        let width = gpui::px(220.);
+        window.simulate_resize(gpui::size(width, gpui::px(520.)));
+        window.run_until_parked();
+        let edit = window.debug_bounds("note-edit-n1").unwrap();
+        assert!(edit.right() < width, "{edit:?}");
+        click(&mut window, "note-edit-n1");
+        assert!(window.debug_bounds("note-field").is_some());
     }
 
     #[gpui::test]
