@@ -1828,16 +1828,18 @@ pub trait Context: Send + Sync + 'static {
         async { Ok(()) }
     }
 
-    /// Sets or clears the supplied touch and user agent overrides on one tab.
+    /// Sets or clears the supplied touch and user agent overrides on one tab,
+    /// after its `size` if one is given; no other call on the tab runs between.
     /// With touch on, [`Context::click`] taps and [`Context::pointer`] acts
     /// with one finger; one that needs a mouse fails with
     /// [`EngineError::NeedsMouse`].
     fn emulate_device(
         &self,
         tab: &TabId,
+        size: Option<Viewport>,
         device: DeviceEmulation,
     ) -> impl Future<Output = Result<()>> + Send {
-        let _ = (tab, device);
+        let _ = (tab, size, device);
         async { Err(EngineError::Unsupported(Capability::EmulateDevice)) }
     }
 

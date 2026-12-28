@@ -234,7 +234,7 @@ macro_rules! context_methods {
         tab: &$a TabId,
         change: crate::request_rules::RuleChange
     ) -> Result<std::result::Result<RequestRules, String>>;
-    fn emulate_device(tab: &$a TabId, device: DeviceEmulation) -> Result<()>;
+    fn emulate_device(tab: &$a TabId, size: Option<Viewport>, device: DeviceEmulation) -> Result<()>;
     fn change_setup(
         tab: &$a TabId,
         change: crate::test_setup::SetupChange

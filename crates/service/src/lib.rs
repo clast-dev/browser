@@ -5495,10 +5495,7 @@ impl Service {
                 let (size, device) = device
                     .with_preset(preset.as_deref())
                     .map_err(|why| err(ErrorCode::BadRequest, &why))?;
-                ws.emulate_device(&tab, device).await.map_err(fail)?;
-                if size.is_some() {
-                    ws.set_viewport(&tab, size).await.map_err(fail)?;
-                }
+                ws.emulate_device(&tab, size, device).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::AddTestSetup { tab, item } => {

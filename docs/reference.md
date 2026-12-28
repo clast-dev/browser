@@ -1288,7 +1288,8 @@ desktop clears both. `touch` (`on`, `default`) or `user_agent` (`mobile`,
 `default`) in the same call wins over the preset. Without a preset, what a call
 leaves out stays as it is. A reset keeps the size; use `set_viewport` for that.
 Call it before you navigate: the request and the page's scripts then see the
-device from the start. After a change on a loaded page, reload it.
+device from the start. After a change on a loaded page, reload it. An unloaded
+tab stays unloaded, and its next page has the change.
 
 With touch on, the page reports 5 touch points, has touch events and matches
 `(pointer: coarse)`. An agent's input is one finger:
@@ -1306,7 +1307,8 @@ frame. A person who takes the tab over keeps their mouse.
 
 The mobile user agent is Chrome's own on Android (`Android 10; K`, `Mobile`),
 with this Chromium's major version. Requests and `navigator.userAgent` carry it,
-in frames of other sites and in workers too. The client hints agree
+in frames of other sites and in dedicated workers too. Shared and service
+workers keep the browser's own, as tabs share them. The client hints agree
 (`Sec-CH-UA-Mobile: ?1`, platform `Android`) with these limits: the brand is
 `Chromium`, not `Google Chrome`, the platform version is always `10.0.0`, and
 the model is empty. There is no other user agent to choose.
@@ -2089,7 +2091,7 @@ points inside an element, named in the element's own frame:
 - Before pressing or scrolling, the points are mapped again in the page as
   the pointer's move left it: an element a hover style moved is followed,
   and one that a hover popup covers fails with `geometry_changed`, since
-  the move ran. A drag then checks the element after the press and after
+  the move ran. A mouse drag then checks the element after the press and after
   every move but the last; when it moved, resized or changed shape, the
   button is released where the pointer is and the call fails with
   `geometry_changed`.

@@ -387,7 +387,7 @@ async fn an_agents_key_held_with_a_tap_opens_a_tab_too() {
         touch: Some(Touch::On),
         user_agent: None,
     };
-    context.emulate_device(&opener, touch).await.unwrap();
+    context.emulate_device(&opener, None, touch).await.unwrap();
     let link = context.locate(&opener, "#link").await.unwrap().unwrap();
     let platform = if cfg!(target_os = "macos") {
         "Meta"
@@ -405,5 +405,7 @@ async fn an_agents_key_held_with_a_tap_opens_a_tab_too() {
         assert_eq!(info.opener.as_ref(), Some(&opener));
         let behind = context.opened_behind(made).await.unwrap();
         assert_eq!(behind, key == platform, "{key}");
+        let touch = read(&context, made, "String(navigator.maxTouchPoints)").await;
+        assert_eq!(touch, "0", "a tab the page opens has no overrides");
     }
 }

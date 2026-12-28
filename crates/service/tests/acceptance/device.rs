@@ -15,8 +15,24 @@ use super::{Service, fixture_dir, ref_of};
 /// Path, `user-agent` and `sec-ch-ua-mobile` of each request.
 type Requests = Arc<Mutex<Vec<[String; 3]>>>;
 
-/// Serves `touch.html`, and at `/outer` a page with it in a frame of another
-/// site.
+/// Tells the user agent that each kind of worker has.
+const WORKERS: &str = "<title>Workers</title><p></p><script>
+    const agents = {};
+    const show = (kind) => (e) => {
+        agents[kind] = e.data.includes('Mobile') ? 'mobile' : 'own';
+        const { dedicated, shared, service } = agents;
+        document.querySelector('p').textContent =
+            `dedicated ${dedicated}, shared ${shared}, service ${service}`;
+    };
+    new Worker('/dedicated.js').onmessage = show('dedicated');
+    new SharedWorker('/shared.js').port.onmessage = show('shared');
+    navigator.serviceWorker.onmessage = show('service');
+    navigator.serviceWorker.register('/service.js');
+    navigator.serviceWorker.ready.then((ready) => ready.active.postMessage(''));
+    </script>";
+
+/// Serves `touch.html`, at `/outer` a page with it in a frame of another
+/// site, and at `/workers` [`WORKERS`].
 async fn serve() -> (String, Requests) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -35,7 +51,16 @@ async fn serve() -> (String, Requests) {
                     found.next().map(|(_, v)| v.to_owned()).unwrap_or_default()
                 };
                 let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+                let script = path.ends_with(".js");
                 let body = match path.as_str() {
+                    "/workers" => WORKERS.to_owned(),
+                    "/dedicated.js" => "postMessage(navigator.userAgent)".to_owned(),
+                    "/shared.js" => {
+                        "onconnect = (e) => e.ports[0].postMessage(navigator.userAgent)".to_owned()
+                    }
+                    "/service.js" => {
+                        "onmessage = (e) => e.source.postMessage(navigator.userAgent)".to_owned()
+                    }
                     "/outer" => format!(
                         "<title>Outer</title><iframe width=400 height=500 \
                          src='http://localhost:{port}/framed'></iframe>"
@@ -44,8 +69,9 @@ async fn serve() -> (String, Requests) {
                 };
                 let seen = [path, header("user-agent"), header("sec-ch-ua-mobile")];
                 log.lock().unwrap().push(seen);
+                let kind = if script { "javascript" } else { "html" };
                 let answer = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/{kind}\r\ncontent-length: {}\r\n\
                      connection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -61,6 +87,11 @@ fn asked(requests: &Requests, path: &str) -> [String; 2] {
     let last = requests.iter().rev().find(|r| r[0] == path);
     let [_, agent, mobile] = last.unwrap_or_else(|| panic!("no {path} in {requests:?}"));
     [agent.clone(), mobile.clone()]
+}
+
+fn count(requests: &Requests, path: &str) -> usize {
+    let requests = requests.lock().unwrap();
+    requests.iter().filter(|r| r[0] == path).count()
 }
 
 /// The tab's snapshot once it holds every one of `parts`.
@@ -117,11 +148,18 @@ async fn a_phone_preset_taps_swipes_and_asks_as_a_phone_in_one_tab() {
         agent.contains("Android") && agent.contains("Mobile Safari"),
         "{agent}"
     );
+    let version = own_agent.split("Chrome/").nth(1).unwrap();
+    let major = version.split('.').next().unwrap();
+    assert!(agent.contains(&format!("Chrome/{major}.0.0.0 ")), "{agent}");
     assert_eq!(mobile, "?1");
     let page = shows(
         &mut ws,
         &tab,
-        &["5 touch points", "touch events true", "393 wide"],
+        &[
+            "5 touch points",
+            "touch events true, coarse pointer true",
+            "393 wide",
+        ],
     )
     .await;
     assert!(
@@ -129,7 +167,8 @@ async fn a_phone_preset_taps_swipes_and_asks_as_a_phone_in_one_tab() {
         "{page}"
     );
 
-    // A tap: the touch-only control hears it, and no mouse pointer comes.
+    // A tap: the touch-only control hears it, and no mouse comes, not even
+    // to hover.
     let only = ref_of(&page, "button \"Touch only\" [ref=");
     ws.click(&tab, &only).await.unwrap();
     let tapped = "events: pointerdown/touch touchstart pointerup/touch touchend click/touch.";
@@ -155,7 +194,8 @@ async fn a_phone_preset_taps_swipes_and_asks_as_a_phone_in_one_tab() {
     };
     let page = shows(&mut ws, &tab, &["pointercancel/touch"]).await;
     let at = list_at(&page);
-    assert!((at - 150).abs() <= 15, "the list is at {at}:\n{page}");
+    // The finger moves a little before the list follows it.
+    assert!((120..=165).contains(&at), "the list is at {at}:\n{page}");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(ws.snapshot(&tab).await.unwrap().content.text, page);
     assert!(page.contains("taps 2"), "{page}");
@@ -168,10 +208,15 @@ async fn a_phone_preset_taps_swipes_and_asks_as_a_phone_in_one_tab() {
     step(&mut ws, Gesture::Down { x: 20.0, y: 20.0 })
         .await
         .unwrap();
-    step(&mut ws, Gesture::Move { x: 24.0, y: 22.0 })
+    shows(&mut ws, &tab, &["taps 2", "pointerdown/touch touchstart."]).await;
+    step(&mut ws, Gesture::Move { x: 90.0, y: 20.0 })
         .await
         .unwrap();
-    step(&mut ws, Gesture::Up { x: 24.0, y: 22.0 })
+    let page = shows(&mut ws, &tab, &["taps 2", "touchmove"]).await;
+    let held = page.rsplit("touchstart").next().unwrap();
+    assert!(!held.contains("touchend"), "{page}");
+    // It lifts where the call says, not where it was.
+    step(&mut ws, Gesture::Up { x: 120.0, y: 20.0 })
         .await
         .unwrap();
     let before = shows(&mut ws, &tab, &["taps 3"]).await;
@@ -186,7 +231,9 @@ async fn a_phone_preset_taps_swipes_and_asks_as_a_phone_in_one_tab() {
     assert_eq!(ws.snapshot(&tab).await.unwrap().content.text, before);
 
     // The other tab kept its mouse and its user agent.
+    let earlier = count(&requests, "/other");
     ws.reload(&other).await.unwrap();
+    assert!(count(&requests, "/other") > earlier);
     assert_eq!(asked(&requests, "/other")[0], own_agent);
     let own = ["0 touch points", "touch events false", "800 wide"];
     let page = shows(&mut ws, &other, &own).await;
@@ -243,6 +290,13 @@ async fn touch_and_the_user_agent_change_alone_and_reach_a_cross_site_frame() {
         let refused = ws.emulate_device(&tab, preset, change).await.unwrap_err();
         assert_eq!(refused.code(), Some(ErrorCode::BadRequest), "{refused}");
     }
+    ws.navigate(&tab, &format!("{base}/c")).await.unwrap();
+    assert!(asked(&requests, "/c")[0].contains("Mobile"));
+    shows(&mut ws, &tab, &["0 touch points", "touch events false"]).await;
+    // Tabs share the other kinds of workers, so those stay as they are.
+    ws.navigate(&tab, &format!("{base}/workers")).await.unwrap();
+    let agents = "dedicated mobile, shared own, service own";
+    shows(&mut ws, &tab, &[agents]).await;
 
     // The omitted user agent stays; both reach the frame, and so does a tap.
     ws.emulate_device(&tab, None, device(Some(Touch::On), None))

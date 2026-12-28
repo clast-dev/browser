@@ -23,16 +23,24 @@
   };
   $("only").addEventListener("touchend", () => { taps += 1; show(); });
   $("list").addEventListener("scroll", show);
-  const names = ["pointerdown", "pointerup", "pointercancel", "touchstart", "touchend", "touchcancel", "click"];
+  const names = ["pointerdown", "pointerup", "pointercancel", "touchstart", "touchmove", "touchend", "touchcancel", "click"];
   for (const name of names) {
     addEventListener(name, (e) => {
-      log.push(e.pointerType ? `${name}/${e.pointerType}` : name);
+      const said = e.pointerType ? `${name}/${e.pointerType}` : name;
+      if (log.at(-1) !== said) log.push(said);
       show();
     }, true);
   }
+  // A mouse that only passes: a finger never does.
+  addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "mouse" || log.at(-1) === "pointermove/mouse") return;
+    log.push("pointermove/mouse");
+    show();
+  }, true);
   const hint = navigator.userAgentData?.mobile ? "mobile hint" : "no mobile hint";
   $("agent").textContent =
     `page: ${navigator.userAgent} (${hint}), ${navigator.maxTouchPoints} touch points, ` +
-    `touch events ${"ontouchstart" in window}, ${innerWidth} wide.`;
+    `touch events ${"ontouchstart" in window}, ` +
+    `coarse pointer ${matchMedia("(pointer: coarse)").matches}, ${innerWidth} wide.`;
   show();
 </script>

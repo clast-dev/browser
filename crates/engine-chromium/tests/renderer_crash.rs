@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use clast_browser_engine::request_rules::RuleChange;
 use clast_browser_engine::test_setup::SetupChange;
-use clast_browser_engine::{Area, Context, DriveInput, Engine, EngineError, TabId};
+use clast_browser_engine::{
+    Area, Context, DeviceEmulation, DriveInput, Engine, EngineError, PageScriptValue, TabId, Touch,
+    UserAgent,
+};
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -355,6 +358,46 @@ async fn a_startup_script_outlives_a_crash_until_it_is_removed() {
     assert_eq!(title().await, "script");
     change(SetupChange::Remove(None)).await.unwrap().unwrap();
     assert_eq!(title().await, "here");
+}
+
+/// #622: a page that crashed gets what was set before, and nothing of a change
+/// that was refused.
+#[tokio::test]
+async fn a_device_outlives_a_crash_but_not_a_refused_change_of_it() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let mobile = DeviceEmulation {
+        touch: None,
+        user_agent: Some(UserAgent::Mobile),
+    };
+    context.emulate_device(&tab, None, mobile).await.unwrap();
+    kill_renderers(&chromium);
+    crash_reported().await;
+    let touch = DeviceEmulation {
+        touch: Some(Touch::On),
+        user_agent: Some(UserAgent::Default),
+    };
+    let refused = context.emulate_device(&tab, None, touch).await;
+    assert!(
+        matches!(refused, Err(EngineError::PageCrashed)),
+        "{refused:?}"
+    );
+    past_the_crash(async || context.navigate(&tab, &url).await).await;
+    let read = "[navigator.maxTouchPoints, navigator.userAgent.includes('Mobile')].join()";
+    let within = Duration::from_secs(5);
+    let (_, device) = context.run_page_script(&tab, read, within).await.unwrap();
+    assert!(
+        matches!(&device, PageScriptValue::Returned(v) if v == "0,true"),
+        "{device:?}"
+    );
+    // A tap would fail or go unheard: the click is the mouse's.
+    let listen = "onpointerdown = (e) => { document.title = e.pointerType }; 0";
+    context.run_page_script(&tab, listen, within).await.unwrap();
+    let page = context.locate(&tab, "body").await.unwrap().unwrap().r#ref;
+    context.click(&tab, &page).await.unwrap();
+    assert_eq!(context.tab_info(&tab).await.unwrap().title, "mouse");
 }
 
 /// #617: rules outlive a crash, and a crashed tab holds up no change of them

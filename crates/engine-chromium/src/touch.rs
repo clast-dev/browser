@@ -117,8 +117,7 @@ impl Shared {
                 let lifted = self
                     .unless_dialog(tab, async {
                         sent.store(true, Ordering::Relaxed);
-                        self.cdp
-                            .call(Some(&tab.session), METHOD, event("touchEnd", None, held))
+                        self.call_input(tab, METHOD, event("touchEnd", None, held))
                             .await
                             .map_err(engine)
                     })
@@ -142,26 +141,47 @@ impl Shared {
         // A call dropped midway cancels the touch, so nothing is tapped.
         let cancel = Undo::new(&self.cdp, tab, METHOD, event("touchCancel", None, held));
         let send = |kind, at| self.call(tab, METHOD, event(kind, at, held));
-        send("touchStart", Some(points[0])).await?;
-        for point in strides(points) {
-            let moved = send("touchMove", Some(point)).await;
-            if tab.revision.get() != revision {
-                parsed(&mut events, tab).await;
-                drop(cancel);
-                return Err(EngineError::Interrupted(
-                    "the page navigated to another document during the swipe; it stopped after \
-                     the event in flight and the touch was cancelled. Take a new snapshot before \
-                     retrying (input: cdp)"
-                        .into(),
-                ));
+        let moves = async {
+            send("touchStart", Some(points[0])).await?;
+            let strides = strides(points);
+            let last = points.last().copied();
+            let rests = [(REST, last), (REST, None)];
+            let steps = strides.into_iter().map(|at| (Duration::ZERO, Some(at)));
+            for (rest, at) in steps.chain(rests) {
+                if !rest.is_zero() {
+                    tokio::time::sleep(rest).await;
+                }
+                let moved = match at {
+                    Some(at) => send("touchMove", Some(at)).await.map(drop),
+                    None => Ok(()),
+                };
+                if tab.revision.get() != revision {
+                    return Ok(false);
+                }
+                moved?;
             }
-            moved?;
+            Ok(true)
+        };
+        if !moves.await? {
+            parsed(&mut events, tab).await;
+            drop(cancel);
+            return Err(EngineError::Interrupted(
+                "the page navigated to another document during the swipe; it stopped after \
+                 the event in flight and the touch was cancelled. Take a new snapshot before \
+                 retrying (input: cdp)"
+                    .into(),
+            ));
         }
-        tokio::time::sleep(REST).await;
-        send("touchMove", points.last().copied()).await?;
-        tokio::time::sleep(REST).await;
-        cancel.disarm();
-        send("touchEnd", None).await.map(drop)
+        // A dialog that is open by now keeps the lift from being sent: the
+        // guard then goes with it and cancels the touch after the dialog.
+        self.unless_dialog(tab, async move {
+            cancel.disarm();
+            self.call_input(tab, METHOD, event("touchEnd", None, held))
+                .await
+                .map_err(engine)
+        })
+        .await
+        .map(drop)
     }
 }
 

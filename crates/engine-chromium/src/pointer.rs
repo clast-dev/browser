@@ -366,11 +366,13 @@ impl Shared {
             return self.touch(tab, pointer, &placed.points).await;
         }
         let held = keys::modifiers(&lock_held(tab));
-        // A button held across calls stays down in every move.
-        let buttons = u8::from(lock_button(tab).down);
+        // A button held across calls stays down in every move. A finger is
+        // none: the wheel turns beside it.
+        let pressed = |button: &Button| button.down && !button.touch;
+        let buttons = u8::from(pressed(&lock_button(tab)));
         let track = |p: [f64; 2]| {
             let mut button = lock_button(tab);
-            if button.down {
+            if pressed(&button) {
                 button.at = p;
             }
         };

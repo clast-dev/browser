@@ -84,7 +84,7 @@ impl<C: Context> Context for Ctx<C> {
         change_certificate_hosts(change: CertificateHostChange) -> std::result::Result<CertificateHosts, String>;
         run_page_script(tab: &TabId, source: &str, timeout: Duration) -> (String, PageScriptValue);
         wait_page_script_idle(tab: &TabId) -> ();
-        emulate_device(tab: &TabId, device: DeviceEmulation) -> ();
+        emulate_device(tab: &TabId, size: Option<Viewport>, device: DeviceEmulation) -> ();
         change_setup(tab: &TabId, change: SetupChange) -> std::result::Result<TestSetup, String>;
         change_request_rules(tab: &TabId, change: RuleChange) -> std::result::Result<RequestRules, String>;
         back(tab: &TabId) -> ();

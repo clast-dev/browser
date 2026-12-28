@@ -1831,6 +1831,16 @@ async fn emulate_device_makes_a_tab_a_phone_and_back() {
     mcp.ok("open", json!({})).await;
     let help = mcp.ok("browser_help", json!({"topic": "viewport"})).await;
     assert!(help.contains("emulate_device"), "{help}");
+    for (bad, why) in [
+        (json!({"tab": "t1"}), "give a preset"),
+        (
+            json!({"tab": "t1", "preset": "watch"}),
+            "unknown viewport preset",
+        ),
+    ] {
+        let refused = mcp.err("emulate_device", bad).await;
+        assert!(refused.contains(why), "{refused}");
+    }
     let phone = json!({"tab": "t1", "preset": "phone", "action": "phone"});
     mcp.ok("emulate_device", phone).await;
     let url = format!("{base}/touch.html");

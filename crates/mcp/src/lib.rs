@@ -530,6 +530,11 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         {
             Err("give a preset, touch or user_agent".to_owned())
         }
+        _ if name == "emulate_device" && rest["preset"].is_string() => check_args(&rest, spec)
+            .and_then(|()| {
+                let preset = DeviceEmulation::default().with_preset(rest["preset"].as_str());
+                preset.map(drop)
+            }),
         Some(_)
             if matches!(name, "test_setup" | "certificate_hosts")
                 && !["add", "remove", "clear"]
@@ -3275,6 +3280,17 @@ fn tools() -> Value {
         }),
         &["tab"],
     );
+    let mut device = schema(
+        json!({
+            "tab": tab,
+            "preset": string,
+            "touch": { "enum": TOUCH },
+            "user_agent": { "enum": USER_AGENTS }
+        }),
+        &["tab"],
+    );
+    device["anyOf"] =
+        json!([{"required": ["preset"]}, {"required": ["touch"]}, {"required": ["user_agent"]}]);
     let note_list = json!({ "type": "array", "minItems": 1, "items": { "type": "object", "required": ["note", "request_revision"] } });
     media["anyOf"] = json!([{"required": ["color_scheme"]}, {"required": ["reduced_motion"]}]);
     // Shapes are checked by the server, which names what is wrong; the
@@ -3303,7 +3319,7 @@ fn tools() -> Value {
         { "name": "select_tab", "description": "Show a tab to the person in the visible browser's window. Input does not need it: you can act in a tab that is not on screen. If input answers view_not_mounted, the tab sleeps: take a snapshot to wake it, then retry with its refs.", "inputSchema": on_tab.clone() },
         {
             "name": "pointer",
-            "description": "Mouse input at points in an element, for canvases and custom widgets: click, hover, drag, wheel, scroll_into_view, or down, move and up across calls. Points are CSS px from the box's top left. See browser_help pointer.",
+            "description": "Mouse or touch input at points in an element, for canvases and custom widgets: click, hover, drag, wheel, scroll_into_view, or down, move and up across calls. Points are CSS px from the box's top left. See browser_help pointer.",
             "inputSchema": tab_ref(json!({
                 "gesture": gesture,
                 "origin": { "enum": ORIGINS },
@@ -3336,7 +3352,7 @@ fn tools() -> Value {
         {
             "name": "emulate_device",
             "description": "Give a Chromium tab touch input or a phone's user agent; default clears one. A set_viewport preset sets both and the size. See browser_help viewport.",
-            "inputSchema": schema(json!({ "tab": tab, "preset": string, "touch": { "enum": TOUCH }, "user_agent": { "enum": USER_AGENTS } }), &["tab"])
+            "inputSchema": device
         },
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
