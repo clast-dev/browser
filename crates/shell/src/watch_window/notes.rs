@@ -87,6 +87,8 @@ pub(super) struct Notes {
     arming: bool,
     /// The reply in the panel gets the keys once the pick is over.
     back_to_reply: bool,
+    /// What had the keys when the words in the panel were sent off.
+    sent_from: Option<FocusHandle>,
     editor: Option<Editor>,
     /// The press of Enter that picked an element, until its release.
     pub(super) picker_enter_held: bool,
@@ -161,6 +163,7 @@ impl Notes {
             updates: None,
             arming: false,
             back_to_reply: false,
+            sent_from: None,
             editor: None,
             picker_enter_held: false,
             adding: None,
@@ -504,6 +507,7 @@ impl WatchWindow {
             NotesEvent::Act(action) => {
                 let sent = self.act_on_notes(action.clone(), window, cx);
                 if action.submits_edit() {
+                    self.notes.sent_from = window.focused(cx);
                     view.update(cx, |view, cx| view.edit_dispatched(sent, cx));
                 }
             }
@@ -571,9 +575,12 @@ impl WatchWindow {
         self.notes.back_to_reply |= picked;
         if let Some(field) = gone {
             self.field_gone(&field);
-            if let Some(back) = back
-                && self.notes.focus[0].contains_focused(window, cx)
-            {
+            // Unless the person has gone on elsewhere. The button they pressed
+            // can be another by now, which leaves the keys to the panel.
+            let sent_from = self.notes.sent_from.take();
+            let stayed = self.notes.focus[0].is_focused(window)
+                || sent_from.is_some_and(|from| from.is_focused(window));
+            if let Some(back) = back.filter(|_| stayed) {
                 self.focus_field(back, window, cx);
             }
         }
@@ -2104,12 +2111,13 @@ mod tests {
     }
 
     /// Presses `keys` until the focus is back where it was after the first
-    /// press. Returns the stops of the notes' list it was on.
+    /// press. Returns the stops of the notes' list it was on, and how many
+    /// others there are.
     fn around(
         view: &Entity<WatchWindow>,
         keys: &'static str,
         cx: &mut VisualTestContext,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, usize) {
         let (mut seen, mut stops) = (Vec::new(), Vec::new());
         loop {
             press_keys(cx, keys);
@@ -2119,7 +2127,8 @@ mod tests {
                     seen.len() > 1 && seen[0] == focus,
                     "{keys} stays at {stops:?}"
                 );
-                return stops;
+                let others = seen.len() - stops.len();
+                return (stops, others);
             }
             seen.push(focus.clone());
             let (list, stop) = view.read_with(cx, |view, cx| {
@@ -2145,12 +2154,75 @@ mod tests {
                 drive(&view, cx);
             }
             view.update_in(cx, |view, window, cx| view.notes.focus[0].focus(window, cx));
-            let mut stops = around(&view, "tab", cx);
-            let order = ["go", "before", "status", "reply"];
+            let (mut stops, others) = around(&view, "tab", cx);
+            let order = ["go", "before", "after", "status", "reply"];
             assert_eq!(stops, order.map(|stop| format!("note-{stop}-n1")));
+            // Sessions, the control and the panel's button; and what waits for
+            // the agent's control, to record and to annotate.
+            assert_eq!(others, if driving { 3 } else { 5 });
             stops.reverse();
-            assert_eq!(around(&view, "shift-tab", cx), stops, "{driving}");
+            assert_eq!(around(&view, "shift-tab", cx), (stops, others));
         }
+    }
+
+    #[gpui::test]
+    fn the_address_takes_the_keys_from_a_button(cx: &mut TestAppContext) {
+        let (view, _sent, cx) = noted(960., 650., 100, cx);
+        click(cx, "toggle-notes");
+        drive(&view, cx);
+        view.update_in(cx, |view, window, cx| view.notes.focus[0].focus(window, cx));
+        press_keys(cx, "tab");
+        assert!(!view.update_in(cx, |view, window, _| view.focus.is_focused(window)));
+        press_keys(cx, "ctrl-l");
+        assert!(view.update_in(cx, |view, window, _| view.focus.is_focused(window)));
+        assert!(view.read_with(cx, |view, _| view.address_bar.edit().is_some()));
+    }
+
+    #[gpui::test]
+    fn a_late_answer_takes_no_keys_from_where_the_person_went_on(cx: &mut TestAppContext) {
+        let (view, _sent, cx) = noted(960., 650., 100, cx);
+        update(&view, &answered(false), None, Done::Other, cx);
+        click(cx, "toggle-notes");
+        click(cx, "note-reply-n1");
+        cx.simulate_input("Darker");
+        press_keys(cx, "ctrl-enter tab");
+        let on = cx.update(|window, cx| window.focused(cx));
+        update(&view, &answered(false), None, Done::Edit, cx);
+        assert!(cx.debug_bounds("note-field").is_none());
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), on);
+    }
+
+    #[gpui::test]
+    fn the_words_and_what_escape_says_of_them_show_in_the_smallest_window(cx: &mut TestAppContext) {
+        let (view, _sent, cx) = noted(420., 260., 150, cx);
+        update(&view, &answered(true), None, Done::Other, cx);
+        click(cx, "toggle-notes");
+        let shows = |cx: &mut VisualTestContext, selector: &'static str| {
+            let list = view.read_with(cx, |view, _| view.notes.scroll.bounds());
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            let whole = bounds.size.height.min(list.size.height);
+            let shows = bounds.intersect(&list).size.height;
+            assert!(shows > whole - px(1.), "{selector}: {bounds:?} in {list:?}");
+        };
+        let reply = view.update(cx, |view, cx| {
+            let panel = view.notes.view.read(cx);
+            panel.stop(&"note-reply-n1".into(), cx)
+        });
+        cx.update(|window, cx| reply.focus(window, cx));
+        press_keys(cx, "enter");
+        cx.simulate_input("Darker");
+        press_keys(cx, "escape");
+        shows(cx, "note-kept");
+        cx.simulate_input("!");
+        shows(cx, "note-field");
+        // Leaving is refused from afar.
+        view.update_in(cx, |view, window, cx| {
+            view.notes.scroll.set_offset(Point::default());
+            view.focus.focus(window, cx);
+        });
+        cx.run_until_parked();
+        press_keys(cx, "tab enter");
+        shows(cx, "note-field");
     }
 
     #[gpui::test]

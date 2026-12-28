@@ -87,8 +87,8 @@ pub(crate) struct NotesView {
     others: bool,
     /// Scrolls the field of the edit into view the next time it is drawn.
     reveal: Rc<Cell<bool>>,
-    // An answer may be replaced while its capture is open.
-    capture_focus: HashMap<String, [FocusHandle; 2]>,
+    /// The same for what Escape says of the words in it.
+    reveal_kept: Rc<Cell<bool>>,
     edit: Option<NoteEdit>,
     images: HashMap<String, AnswerImage>,
     /// Originals stay cached across answer changes.
@@ -99,7 +99,8 @@ pub(crate) struct NotesView {
     picked: HashMap<(String, u64), AnswerImage>,
     /// The reply's pick is over: its field gets the keys back.
     refocus: bool,
-    /// What Tab reaches in the list, by its id.
+    /// What Tab reaches in the list, by its id. A thumbnail keeps its own when
+    /// an answer is replaced while its capture is open.
     stops: RefCell<HashMap<SharedString, FocusHandle>>,
     /// Which of it had the keys when the list was last drawn.
     followed: Rc<RefCell<Option<FocusHandle>>>,
@@ -164,6 +165,21 @@ enum CaptureTarget {
         pick: u64,
         round: Option<u64>,
     },
+}
+
+impl CaptureTarget {
+    /// The id of its thumbnail on `note`.
+    fn id(self, note: &str) -> SharedString {
+        match self {
+            Self::Pinned => format!("note-before-{note}"),
+            Self::Answer => format!("note-after-{note}"),
+            Self::Round(round) => format!("note-round-{note}-{round}"),
+            Self::Pick { pick, round } => {
+                format!("note-pick-{note}-{pick}-{}", round.unwrap_or_default())
+            }
+        }
+        .into()
+    }
 }
 
 fn editable_revision(note: &Note) -> Option<u64> {
@@ -261,13 +277,11 @@ impl Handover {
 struct AnswerImage {
     png: Arc<Vec<u8>>,
     image: Arc<Image>,
-    focus: FocusHandle,
 }
 
 impl AnswerImage {
-    fn new(png: &Arc<Vec<u8>>, focus: &FocusHandle) -> Self {
+    fn new(png: &Arc<Vec<u8>>) -> Self {
         Self {
-            focus: focus.clone(),
             png: png.clone(),
             image: Arc::new(Image::from_bytes(ImageFormat::Png, png.as_ref().clone())),
         }
@@ -284,7 +298,7 @@ impl NotesView {
             pick_keys,
             others: false,
             reveal: Rc::default(),
-            capture_focus: HashMap::new(),
+            reveal_kept: Rc::default(),
             edit: None,
             images: HashMap::new(),
             pinned: HashMap::new(),
@@ -298,7 +312,7 @@ impl NotesView {
         }
     }
 
-    fn stop(&self, id: &SharedString, cx: &App) -> FocusHandle {
+    pub(crate) fn stop(&self, id: &SharedString, cx: &App) -> FocusHandle {
         let mut stops = self.stops.borrow_mut();
         let stop = stops.entry(id.clone());
         stop.or_insert_with(|| cx.focus_handle().tab_stop(true))
@@ -309,13 +323,8 @@ impl NotesView {
     #[cfg(test)]
     pub(crate) fn stop_of(&self, focus: &FocusHandle) -> Option<String> {
         let stops = self.stops.borrow();
-        let stop = stops.iter().find(|(_, stop)| *stop == focus);
-        let pinned = || {
-            let mut pinned = self.pinned.iter();
-            let (note, _) = pinned.find(|(_, image)| image.focus == *focus)?;
-            Some(format!("note-before-{note}"))
-        };
-        stop.map(|(id, _)| id.to_string()).or_else(pinned)
+        let (id, _) = stops.iter().find(|(_, stop)| *stop == focus)?;
+        Some(id.to_string())
     }
 
     /// A button of the list, which scrolls to it when Tab goes there.
@@ -332,7 +341,7 @@ impl NotesView {
     /// Laid over what has `focus`: brings it into view when it gets the keys.
     fn follow(&self, focus: FocusHandle) -> impl IntoElement + use<> {
         let (followed, scroll) = (self.followed.clone(), self.facts.scroll.clone());
-        let pressed = self.pressed.clone();
+        let (pressed, reveal) = (self.pressed.clone(), self.reveal.clone());
         gpui::canvas(
             move |bounds, window, cx| {
                 let mut followed = followed.borrow_mut();
@@ -345,8 +354,8 @@ impl NotesView {
                     return;
                 }
                 *followed = Some(focus);
-                // The list must not move under a press.
-                if let Some(scroll) = scroll.filter(|_| !pressed.get()) {
+                // The list must not move under a press, nor twice at once.
+                if let Some(scroll) = scroll.filter(|_| !pressed.get() && !reveal.get()) {
                     // A button's border is around what is laid over it.
                     scroll_to(&scroll, bounds.dilate(px(1.)), window, cx);
                 }
@@ -491,21 +500,28 @@ impl NotesView {
         cx.notify();
     }
 
+    /// Laid over what is `wanted` in view: brings it there once.
+    fn bring(&self, wanted: &Rc<Cell<bool>>) -> impl IntoElement + use<> {
+        let (wanted, scroll) = (wanted.clone(), self.facts.scroll.clone());
+        gpui::canvas(
+            move |bounds, window, cx| {
+                if let Some(scroll) = scroll.filter(|_| wanted.take()) {
+                    scroll_to(&scroll, bounds, window, cx);
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
     /// `field`, which [`Self::reveal_edit`] scrolls to.
     fn revealed(&self, field: Textarea, focus: FocusHandle) -> impl IntoElement {
-        let (reveal, scroll) = (self.reveal.clone(), self.facts.scroll.clone());
-        let bring = move |field: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
-            let Some(scroll) = scroll.filter(|_| reveal.take()) else {
-                return;
-            };
-            scroll_to(&scroll, field, window, cx);
-        };
-        let bring = gpui::canvas(bring, |_, (), _, _| {});
         leaves_on_tab(div())
             .debug_selector(|| "note-field".into())
             .relative()
-            .child(bring.absolute().size_full())
             .child(self.follow(focus))
+            .child(self.bring(&self.reveal))
             .child(field)
     }
 
@@ -535,6 +551,7 @@ impl NotesView {
             if let Some(edit) = &mut self.edit {
                 edit.kept = true;
             }
+            self.reveal_kept.set(true);
             cx.notify();
             return;
         }
@@ -553,7 +570,7 @@ impl NotesView {
     }
 
     /// What Escape says of words that are not saved.
-    fn kept_words(edit: &NoteEdit, cx: &App) -> Option<impl IntoElement + use<>> {
+    fn kept_words(&self, edit: &NoteEdit, cx: &App) -> Option<impl IntoElement + use<>> {
         let text = match edit.kind {
             EditorKind::Edit => "Not saved yet. Press Tab for Save and Cancel.",
             EditorKind::Reply => "Not sent yet. Press Tab for Send and Cancel.",
@@ -561,6 +578,8 @@ impl NotesView {
         edit.kept.then(|| {
             div()
                 .debug_selector(|| "note-kept".into())
+                .relative()
+                .child(self.bring(&self.reveal_kept))
                 .text_sm()
                 .whitespace_normal()
                 .text_color(cx.theme().muted_foreground)
@@ -630,7 +649,7 @@ impl NotesView {
             if let Some(png) = next.notes().picked_capture(id, pick) {
                 self.picked
                     .entry((id.clone(), pick))
-                    .or_insert_with(|| AnswerImage::new(png, &cx.focus_handle().tab_stop(true)));
+                    .or_insert_with(|| AnswerImage::new(png));
             }
         }
         let picking = |frame: &Frame| {
@@ -639,30 +658,23 @@ impl NotesView {
         };
         self.refocus |= picking(previous) == Some(true) && picking(next) == Some(false);
         let listed = |id: &String| next.notes().items().iter().any(|note| &note.note == id);
-        self.capture_focus.retain(|id, _| listed(id));
         self.history_open.retain(listed);
         for note in next.notes().items() {
-            let focus = self
-                .capture_focus
-                .entry(note.note.clone())
-                .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
             if let Some(png) = next.notes().pinned_capture(&note.note) {
                 self.pinned
                     .entry(note.note.clone())
-                    .or_insert_with(|| AnswerImage::new(png, &focus[0]));
+                    .or_insert_with(|| AnswerImage::new(png));
             }
             if let Some(png) = next.notes().capture(&note.note) {
                 self.images
                     .entry(note.note.clone())
-                    .or_insert_with(|| AnswerImage::new(png, &focus[1]));
+                    .or_insert_with(|| AnswerImage::new(png));
             }
             for round in &note.history {
                 if let Some(png) = next.notes().archived_capture(&note.note, round.round) {
                     self.round_images
                         .entry((note.note.clone(), round.round))
-                        .or_insert_with(|| {
-                            AnswerImage::new(png, &cx.focus_handle().tab_stop(true))
-                        });
+                        .or_insert_with(|| AnswerImage::new(png));
                 }
             }
         }
@@ -911,8 +923,11 @@ impl NotesView {
         };
         let events = cx.subscribe(&editor, |view, _, event, cx| match event {
             InputEvent::Change => {
-                if let Some(edit) = &mut view.edit {
-                    edit.kept = false;
+                if let Some(edit) = &mut view.edit
+                    && std::mem::take(&mut edit.kept)
+                {
+                    // What it said can have moved the field out of view.
+                    view.reveal.set(true);
                 }
                 cx.notify();
             }
@@ -1047,7 +1062,7 @@ impl NotesView {
                     edit.input.editor.focus_handle(cx),
                 ),
             )
-            .children(Self::kept_words(edit, cx))
+            .children(self.kept_words(edit, cx))
             .child(self.reply_pick(note, edit.pending, cx))
             .when(elsewhere, |editor| {
                 editor.child(
@@ -1273,7 +1288,7 @@ impl NotesView {
                     edit.input.editor.focus_handle(cx),
                 ),
             )
-            .children(Self::kept_words(edit, cx))
+            .children(self.kept_words(edit, cx))
             .when_some(edit.error.clone(), |editor, error| {
                 editor.child(
                     div()
@@ -2038,24 +2053,17 @@ impl NotesView {
             Ok((width, height)) => width as f32 / height as f32,
             Err(message) => return slot.child(message).into_any_element(),
         };
-        let focus = image.focus.clone();
         let image = image.image.clone();
+        let selector = target.id(id);
+        let focus = self.stop(&selector, cx);
         let id = id.to_owned();
         let key_id = id.clone();
-        let selector = match target {
-            CaptureTarget::Pinned => format!("note-before-{id}"),
-            CaptureTarget::Answer => format!("note-after-{id}"),
-            CaptureTarget::Round(round) => format!("note-round-{id}-{round}"),
-            CaptureTarget::Pick { pick, round } => {
-                format!("note-pick-{id}-{pick}-{}", round.unwrap_or_default())
-            }
-        };
         let slot = slot
-            .id(SharedString::from(selector.clone()))
+            .id(selector.clone())
             .role(gpui::Role::Button)
-            .accessibility_id(SharedString::from(selector.clone()))
+            .accessibility_id(selector.clone())
             .aria_label(format!("View {label} capture"))
-            .debug_selector(move || selector.clone())
+            .debug_selector(move || selector.to_string())
             .track_focus(&focus)
             .relative()
             .child(self.follow(focus))
@@ -2154,9 +2162,9 @@ impl NotesView {
             returned,
         ];
         let after = matches!(target, CaptureTarget::Answer | CaptureTarget::Round(_));
-        let Some(origin) = images[usize::from(after)] else {
+        if images[usize::from(after)].is_none() {
             return;
-        };
+        }
         let comparison = match returned {
             Some(_) => notes.comparison(id, round),
             None => Err("Returned image unavailable"),
@@ -2166,7 +2174,7 @@ impl NotesView {
             images: images.map(|image| image.map(|i| i.image.clone())),
             comparison,
             after,
-            focus: origin.focus.clone(),
+            focus: self.stop(&target.id(id), cx),
         }));
     }
 }
@@ -2716,6 +2724,53 @@ mod tests {
         assert!(window.debug_bounds("note-save").is_some());
     }
 
+    /// A reopened note has the pick of its last request, and so has its history.
+    #[gpui::test]
+    fn a_pick_that_shows_twice_is_two_stops(cx: &mut TestAppContext) {
+        let mut frame = frame(NoteStatus::Open, None);
+        let mut note = frame.notes().items()[0].clone();
+        note.pick = Some(clast_browser_sdk::NotePick {
+            pick: 7,
+            url: note.url.clone(),
+            revision: 1,
+            r#ref: "e1".into(),
+            element: note.element.clone(),
+        });
+        note.history = vec![NoteRound {
+            round: 1,
+            request_revision: 1,
+            text: note.text.clone(),
+            pick: note.pick.clone(),
+            status: NoteStatus::Resolved,
+            answer: None,
+            screenshot: false,
+        }];
+        frame.notes = NotesFrame::for_panel_test(vec![note], None);
+        let (view, _, mut window) = panel(cx, &frame, true);
+        view.update(&mut window, |view, cx| {
+            let mut png = Vec::new();
+            let mut header = png::Encoder::new(&mut png, 2, 1).write_header().unwrap();
+            header.write_image_data(&[0, 255]).unwrap();
+            header.finish().unwrap();
+            let image = AnswerImage::new(&Arc::new(png));
+            view.picked.insert(("n1".into(), 7), image);
+            view.history_open.insert("n1".into());
+            cx.notify();
+        });
+        window.run_until_parked();
+        let first = view.read_with(&window, |view, cx| view.stop(&"note-edit-n1".into(), cx));
+        window.update(|window, cx| first.focus(window, cx));
+        let mut stops = Vec::new();
+        for _ in 0..12 {
+            press_keys(&mut window, "tab");
+            let focus = window.update(|window, cx| window.focused(cx)).unwrap();
+            stops.extend(view.read_with(&window, |view, _| view.stop_of(&focus)));
+        }
+        for pick in ["note-pick-n1-7-0", "note-pick-n1-7-1", "note-edit-n1"] {
+            assert!(stops.iter().any(|stop| stop == pick), "{pick} in {stops:?}");
+        }
+    }
+
     #[gpui::test]
     fn escape_closes_an_editor_only_when_no_words_are_lost(cx: &mut TestAppContext) {
         for (status, button, words) in [
@@ -2740,14 +2795,16 @@ mod tests {
 
             window.simulate_input("!");
             // In the field, then on a button.
-            for keys in ["escape", "tab escape", "shift-tab"] {
+            let mut kept = format!("{words}!");
+            for keys in ["escape", "tab escape shift-tab"] {
                 press_keys(&mut window, keys);
-                assert_eq!(edited(&mut window), Some(format!("{words}!")));
-                assert!(window.debug_bounds("note-kept").is_some());
+                assert_eq!(edited(&mut window).as_ref(), Some(&kept));
+                assert!(window.debug_bounds("note-kept").is_some(), "{keys}");
+                window.simulate_input("?");
+                kept.push('?');
+                assert_eq!(edited(&mut window).as_ref(), Some(&kept));
+                assert!(window.debug_bounds("note-kept").is_none());
             }
-            window.simulate_input("?");
-            assert_eq!(edited(&mut window), Some(format!("{words}!?")));
-            assert!(window.debug_bounds("note-kept").is_none());
             // Cancel is the last button, before the card starts again.
             let focused = |window: &mut VisualTestContext| {
                 let focus = window.update(|window, cx| window.focused(cx)).unwrap();
@@ -2928,7 +2985,8 @@ mod tests {
         assert!(capture.images[1].is_none());
         assert_eq!(capture.comparison, Err("Returned image unavailable"));
         assert!(!capture.after);
-        cx.read(|cx| assert_eq!(capture.focus, view.read(cx).pinned["n1"].focus));
+        let stop = cx.read(|cx| view.read(cx).stop_of(&capture.focus));
+        assert_eq!(stop.as_deref(), Some("note-before-n1"));
     }
 
     #[gpui::test]

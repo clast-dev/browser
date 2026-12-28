@@ -2774,7 +2774,11 @@ impl Render for WatchWindow {
                     cx.stop_propagation();
                     match shortcut {
                         _ if event.is_held => {}
-                        Shortcut::EditAddress => view.edit_address(cx),
+                        Shortcut::EditAddress => {
+                            // Where the field takes the keys from.
+                            view.focus.focus(window, cx);
+                            view.edit_address(cx);
+                        }
                         Shortcut::Go(input) => view.go(input, cx),
                     }
                     return;
