@@ -980,6 +980,20 @@ impl Notes {
         })
     }
 
+    /// Note `id`, if `text` is its answer to the request of `revision`.
+    pub(crate) fn answered(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        revision: Option<u64>,
+        text: &str,
+    ) -> Option<Note> {
+        let e = self.entry(epoch, id).ok()?;
+        e.require_revision(revision).ok()?;
+        let same = e.note.answer.as_ref().is_some_and(|a| a.text == text);
+        (e.note.status == NoteStatus::Answered && same).then(|| e.note.clone())
+    }
+
     /// `person` as `host` for [`Self::list`].
     pub(crate) fn marker(
         &mut self,

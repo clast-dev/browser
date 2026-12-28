@@ -5056,6 +5056,7 @@ impl Service {
             } => Some(*request_revision),
             _ => None,
         };
+        let keeps = matches!(&op, Op::NoteAnswerAt { keep: true, .. });
         // To an agent a draft of the person's is like no note at all.
         if !access.writes_for_person()
             && let Some(note) = named_note(&op)
@@ -6377,6 +6378,9 @@ impl Service {
                     let mut store = lock(&entry.notes);
                     let revision =
                         expected.or_else(|| store.delivered_revision(epoch, &note, conn));
+                    if keeps && let Some(kept) = store.answered(epoch, &note, revision, &text) {
+                        return Ok(store.answer_with(kept, hides));
+                    }
                     store.target(epoch, &note, revision)?
                 };
                 let mut shown = Shown::new(entry, ws, epoch, &target.tab, hides);

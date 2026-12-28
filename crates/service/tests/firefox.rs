@@ -484,23 +484,30 @@ async fn a_group_of_firefox_notes_is_answered_in_parts() {
         .edit_note(&asked[1].0, asked[1].1, "Same height, and grey")
         .await
         .unwrap();
-    let taken = ws.notes().acknowledge_notes_at(&asked).await.unwrap();
-    let codes: Vec<_> = (taken.iter())
-        .map(|t| t.as_ref().err().and_then(|e| e.code()))
-        .collect();
-    assert_eq!(codes, [None, Some(ErrorCode::NoteState), None]);
-    let partly = ws.notes().answer_notes_at(&asked, "Done").await.unwrap();
-    assert!(partly[0].is_ok() && partly[1].is_err() && partly[2].is_ok());
+    for (n, member) in asked.iter().enumerate() {
+        let taken = ws.notes().acknowledge_note_at(&member.0, member.1).await;
+        assert_eq!(taken.is_ok(), n != 1, "{taken:?}");
+    }
+    let mut before = Vec::new();
+    for (note, revision) in &asked {
+        let answer = ws.notes().answer_note_once(note, *revision, "Done").await;
+        before.push(answer);
+    }
+    assert!(before[0].is_ok() && before[1].is_err() && before[2].is_ok());
 
     asked[1].1 += 1;
-    ws.notes().acknowledge_notes_at(&asked[1..2]).await.unwrap();
-    let all = ws.notes().answer_notes_at(&asked, "Done").await.unwrap();
-    for (n, before) in all.iter().zip(&partly) {
-        let n = n.as_ref().unwrap();
-        assert_eq!(n.status, NoteStatus::Answered);
-        assert!(!n.answer.as_ref().unwrap().element_missing);
-        assert!(before.as_ref().map_or(true, |before| before == n));
-        let shot = ws.notes().note_image(&n.note, NoteImage::Answer).await;
+    ws.notes()
+        .acknowledge_note_at(&asked[1].0, asked[1].1)
+        .await
+        .unwrap();
+    ws.reload(&tab).await.unwrap();
+    for ((note, revision), before) in asked.iter().zip(before) {
+        let answer = ws.notes().answer_note_once(note, *revision, "Done").await;
+        let answer = answer.unwrap();
+        assert_eq!(answer.status, NoteStatus::Answered);
+        assert!(!answer.answer.as_ref().unwrap().element_missing);
+        assert!(before.is_err() || before.unwrap() == answer);
+        let shot = ws.notes().note_image(note, NoteImage::Answer).await;
         assert!(shot.unwrap().png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

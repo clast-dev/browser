@@ -2358,14 +2358,11 @@ impl Session {
                 let notes = c.notes().list_notes(false).await;
                 main.capture(c);
                 let notes = notes?;
-                let one = args.get("note").and_then(Value::as_str);
-                let shown: Vec<_> = (notes.iter())
-                    .filter(|n| one.is_none_or(|id| n.note == id))
-                    .collect();
-                let text = match one {
-                    Some(id) if shown.is_empty() => format!("no note {id}"),
-                    None if shown.is_empty() => "no notes".to_owned(),
-                    _ => notes_text(&shown),
+                let text = match args.get("note").and_then(Value::as_str) {
+                    Some(id) => (notes.iter().find(|n| n.note == id))
+                        .map_or_else(|| format!("no note {id}"), note_with_history),
+                    None if notes.is_empty() => "no notes".to_owned(),
+                    None => notes_text(&notes.iter().collect::<Vec<_>>()),
                 };
                 vec![text_item(text)]
             }
@@ -2376,15 +2373,27 @@ impl Session {
                         Some((id, n["request_revision"].as_u64()?))
                     })
                     .collect();
-                let (did, results) = if name == "note_ack" {
-                    let taken = c.notes().acknowledge_notes_at(&asked).await;
-                    ("acknowledged", taken)
-                } else {
-                    let answered = c.notes().answer_notes_at(&asked, arg("text")).await;
-                    ("answered", answered)
+                let did = match name {
+                    "note_ack" => "acknowledged",
+                    _ => "answered",
                 };
-                main.capture(c);
-                let results = results?;
+                let mut results = Vec::new();
+                for (id, revision) in &asked {
+                    let result = match name {
+                        "note_ack" => c.notes().acknowledge_note_at(id, *revision).await,
+                        _ => {
+                            let text = arg("text");
+                            c.notes().answer_note_once(id, *revision, text).await
+                        }
+                    };
+                    // Each call has its own notice, such as of a reload.
+                    main.capture(c);
+                    match result {
+                        // The connection failed, and so would the rest.
+                        Err(e) if !matches!(e, Error::Service(_)) => return Err(e),
+                        result => results.push(result),
+                    }
+                }
                 main.failed = results.iter().all(Result::is_err);
                 vec![text_item(note_results_text(did, &asked, &results))]
             }
@@ -2770,12 +2779,12 @@ pub fn waiting_notes(notes: &[Note], tab: &str) -> Option<String> {
 fn notes_text(notes: &[&Note]) -> String {
     let mut entries = Vec::new();
     for (at, note) in notes.iter().enumerate() {
-        let members: Vec<_> = (notes.iter().copied())
-            .filter(|n| note.group.is_some() && n.group == note.group)
-            .collect();
-        if members.len() < 2 {
+        if note.group.is_none() {
             entries.push(note_with_history(note));
         } else if !notes[..at].iter().any(|n| n.group == note.group) {
+            let members: Vec<_> = (notes.iter().copied())
+                .filter(|n| n.group == note.group)
+                .collect();
             entries.push(group_text(&members));
         }
     }
@@ -2796,13 +2805,16 @@ fn group_text(members: &[&Note]) -> String {
         })
         .expect("a group has members");
     let mut text = format!(
-        "group {}: {} notes on tab {} of {}; pass several as notes to note_ack or note_answer\nthe person wrote: {shared}",
+        "group {}: {} on tab {} of {}; pass several as notes to note_ack or note_answer\nthe person wrote: {shared}",
         first.group.as_deref().unwrap_or(&first.note),
-        members.len(),
+        match members.len() {
+            1 => "1 note".to_owned(),
+            n => format!("{n} notes"),
+        },
         first.tab,
         first.url
     );
-    let mut answered: Option<&NoteAnswer> = None;
+    let mut told = std::collections::HashMap::new();
     for n in members {
         text.push_str(&format!(
             "\n{} ({}) request_revision {}, ref {} at revision {}",
@@ -2826,15 +2838,15 @@ fn group_text(members: &[&Note]) -> String {
         }
         if let Some(answer) = &n.answer {
             let earlier_round = answer.round.filter(|round| Some(*round) != n.round);
-            if answered.is_some_and(|before| before.text == answer.text) {
+            if let Some(same) = told.get(&answer.text) {
                 let same = NoteAnswer {
-                    text: "the same".into(),
+                    text: format!("(as {same})"),
                     ..answer.clone()
                 };
                 text.push_str(&note_answer_text(&same, earlier_round));
             } else {
                 text.push_str(&note_answer_text(answer, earlier_round));
-                answered = Some(answer);
+                told.insert(&answer.text, &n.note);
             }
         }
     }

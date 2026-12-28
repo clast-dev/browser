@@ -4303,7 +4303,7 @@ async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
         .create_workspace()
         .await
         .unwrap();
-    let mut person = Client::connect(&socket, &grant.token).await.unwrap();
+    let mut person = Client::connect(&socket, &grant.host_token).await.unwrap();
     let mut agent = Mcp::start_with(|cmd| {
         cmd.env_clear()
             .env("CLAST_BROWSER_SOCKET", &socket)
@@ -4339,6 +4339,15 @@ async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
         .create_note(&tab, &at("Archive"), snap.revision, "Rename it", false)
         .await
         .unwrap();
+    // The person's draft is no note at all to an agent, by its id either.
+    let mut other = Client::connect(&socket, &grant.token).await.unwrap();
+    let seen = other.notes().list_notes(true).await.unwrap();
+    assert!(seen.iter().all(|n| n.note != private.note), "{seen:?}");
+    let hidden = json!([{ "note": private.note, "request_revision": 1 }]);
+    let err = agent.err("note_ack", json!({ "notes": hidden })).await;
+    assert!(err.contains("unknown_note: "), "{err}");
+    let alone = agent.ok("notes", json!({ "note": private.note })).await;
+    assert_eq!(alone, format!("no note {}", private.note));
 
     let listed = agent.ok("notes", json!({})).await;
     assert_eq!(listed.matches(words).count(), 1, "{listed}");
@@ -4392,12 +4401,14 @@ async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
     };
     press(&mut person, "Fix heights").await;
     press(&mut person, "Collapse it").await;
-    let one = json!([{ "note": delete, "request_revision": 2 }]);
+    // Named twice, it is answered once.
+    let one = json!({ "note": delete, "request_revision": 2 });
+    let one = json!([one, one]);
     let text = "All are 44 px high now";
     let answered = agent
         .ok("note_answer", json!({ "notes": one, "text": text }))
         .await;
-    assert_eq!(answered, format!("answered {delete}"));
+    assert_eq!(answered, format!("answered {delete}, {delete}"));
     let rest = json!([
         { "note": save, "request_revision": 2 },
         { "note": archive, "request_revision": 3 },
@@ -4425,6 +4436,7 @@ async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
         .await;
     assert_eq!(all, format!("answered {save}, {archive}, {delete}"));
     let after = person.notes().list_notes(true).await.unwrap();
+    assert_eq!(after.len(), 4, "the draft is still there: {after:?}");
     for note in &after {
         if note.note == private.note {
             assert_eq!(
@@ -4462,6 +4474,15 @@ async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
     assert_eq!(request.group.as_ref(), Some(&save));
     let listed = agent.ok("notes", json!({})).await;
     assert!(listed.contains("; earlier rounds: 1"), "{listed}");
+    // Also where it is the only one of its group.
+    let notes = other.notes().list_notes(false).await.unwrap();
+    let waiting = clast_browser_mcp::waiting_notes(&notes, &tab.0).unwrap();
+    assert!(
+        waiting.contains(&format!("group {save}: 1 note on")),
+        "{waiting}"
+    );
+    assert!(waiting.contains("; earlier rounds: 1"), "{waiting}");
+    assert!(!waiting.contains(words), "{waiting}");
     let alone = agent.ok("notes", json!({ "note": delete })).await;
     assert!(alone.contains("earlier rounds (oldest first)"), "{alone}");
     assert!(
@@ -4495,6 +4516,47 @@ async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
         err.starts_with(&format!("{save} not answered: note_state: ")),
         "{err}"
     );
+}
+
+/// A capture that loads the page again says so, whichever note of the call it
+/// was for.
+#[tokio::test]
+async fn an_answer_for_several_notes_tells_of_a_reload() {
+    use clast_browser_sdk::Client;
+    let (browser, base) = (browser_with(Some(1)).await, fixtures().await);
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let socket = browser.state.path().join("browser.sock");
+    let mut owner = Client::connect(&socket, &owner).await.unwrap();
+    let grant = owner.create_workspace().await.unwrap();
+    let mut person = Client::connect(&socket, &grant.host_token).await.unwrap();
+    let mut agent = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_SOCKET", &socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    let url = format!("{base}/note-group.html");
+    let tab = person.open_tab(Some(&url)).await.unwrap();
+    let snap = person.snapshot(&tab).await.unwrap();
+    for name in ["Save", "Delete"] {
+        let button = ref_of(&snap.content.text, &format!("button \"{name}\""));
+        person
+            .notes()
+            .create_note(&tab, &button, snap.revision, "Higher", false)
+            .await
+            .unwrap();
+    }
+    let sent = person.notes().send_notes().await.unwrap();
+    let both: Vec<_> = (sent.iter())
+        .map(|n| json!({ "note": n.note, "request_revision": n.request_revision }))
+        .collect();
+    agent.ok("note_ack", json!({ "notes": both })).await;
+    person.open_tab(Some(&url)).await.unwrap();
+    assert_eq!(person.usage().await.unwrap().unloaded_tabs, 1);
+    let answered = agent
+        .ok("note_answer", json!({ "notes": both, "text": "Done" }))
+        .await;
+    assert!(answered.contains("was loaded again at"), "{answered}");
 }
 
 #[tokio::test]

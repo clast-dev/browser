@@ -2805,6 +2805,11 @@ pub enum Op {
         note: String,
         request_revision: u64,
         text: String,
+        /// A note that has this answer to this request already keeps it with
+        /// its capture, so an answer whose reply was lost can be repeated.
+        /// An older service captures again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep: bool,
     },
     /// Replaces the markers on this tab with the requested notes. An empty
     /// list clears them. The service resolves the notes against the live page.
@@ -8560,6 +8565,7 @@ mod tests {
                     note: "n1".into(),
                     request_revision: 3,
                     text: "done".into(),
+                    keep: false,
                 },
                 "note_answer_at",
             ),
