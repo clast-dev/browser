@@ -780,7 +780,7 @@ impl FirefoxContext {
                 }
                 return self.taken(context, armed, released).await;
             }
-            DriveInput::Click { at, count } => {
+            DriveInput::Click { at, count, .. } => {
                 let second = *count == 2;
                 let press = self.note_press(context, second);
                 let (noted, ()) =

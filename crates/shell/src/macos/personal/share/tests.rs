@@ -200,6 +200,7 @@ async fn only_the_shared_tab_is_reached_and_only_while_it_is_shared() {
     let click = DriveInput::Click {
         at: [20.0, 20.0],
         count: 1,
+        extend: false,
     };
     context.drive(&page, &click).await.unwrap();
     let typed = DriveInput::Text("Ada".into());
@@ -474,6 +475,7 @@ impl Fixture {
         let field = DriveInput::Click {
             at: [20.0, 20.0],
             count: 1,
+            extend: false,
         };
         context.drive(&page, &field).await.unwrap();
         for key in ["Tab", "Tab", "Tab", "Enter"] {
@@ -608,7 +610,7 @@ impl Notes {
         self.commands.send(NotesCommand::Act(action)).ok().unwrap();
     }
 
-    async fn pick(&mut self) {
+    async fn pick(&mut self) -> PickerState {
         self.act(NotesAction::Annotate(self.tab.clone()));
         let tab = self.tab.clone();
         let picker = |frame: &Frame| frame.notes().picker(&tab).cloned();
@@ -619,10 +621,13 @@ impl Notes {
             x: 20.0,
             y: 20.0,
             count: 1,
+            extend: false,
         };
         self.commands.send(NotesCommand::Input(click)).ok().unwrap();
-        self.see(|frame| matches!(picker(frame), Some(PickerState::Picked { .. })))
+        let frame = self
+            .see(|frame| matches!(picker(frame), Some(PickerState::Picked { .. })))
             .await;
+        picker(&frame).unwrap()
     }
 
     /// Writes `text` beside the page's first field.
@@ -646,7 +651,24 @@ async fn a_note_stays_private_until_the_person_hands_it_over() {
     assert_eq!(notes.tab, tab);
 
     // The agent waits while the person picks, and the page gets nothing.
-    notes.pick().await;
+    let first = notes.pick().await;
+    for key in ["ArrowRight", "Shift+Enter"]
+        .into_iter()
+        .chain(std::iter::repeat_n("ArrowRight", 8))
+    {
+        let input = clast_browser_sdk::DriveInput::Key { key: key.into() };
+        notes
+            .commands
+            .send(NotesCommand::Input(input))
+            .ok()
+            .unwrap();
+    }
+    notes
+        .see(|frame| {
+            let next = frame.notes().picker(&tab);
+            matches!(next, Some(PickerState::Picked { .. })) && next != Some(&first)
+        })
+        .await;
     let go = find(&mut agent, &tab, "Go").await;
     let refused = agent.click(&tab, &go).await;
     assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));

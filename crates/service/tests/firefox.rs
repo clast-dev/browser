@@ -537,7 +537,12 @@ async fn a_person_picks_an_element_in_firefox_for_a_note() {
     let again = ws.pick_start(&tab).await.unwrap_err();
     assert_eq!(again.code(), Some(ErrorCode::Busy), "{again}");
     let mut person = owner().await.unwrap();
-    let click = |x, y| DriveInput::Click { x, y, count: 1 };
+    let click = |x, y| DriveInput::Click {
+        x,
+        y,
+        count: 1,
+        extend: false,
+    };
     person
         .browser()
         .drive(&grant.workspace, &tab, click(40.0, 25.0))
@@ -623,6 +628,7 @@ async fn a_note_and_an_anchor_find_a_picked_element_after_a_load_in_firefox() {
         x: 40.0,
         y: 25.0,
         count: 1,
+        extend: false,
     };
     let picking = person.browser().drive(&grant.workspace, &tab, click).await;
     picking.unwrap();
@@ -1284,6 +1290,7 @@ async fn a_late_hand_back_in_firefox_leaves_the_focus_in_the_next_tab() {
         x: 20.0,
         y,
         count: 1,
+        extend: false,
     };
     let mut person = owner().await.unwrap();
     let compose = DriveInput::Compose {
@@ -1358,6 +1365,7 @@ async fn a_stuck_frame_holds_up_no_input_to_a_watched_firefox_tab() {
         x: 100.0,
         y: 35.0,
         count: 1,
+        extend: false,
     };
     let text = |text: &str| DriveInput::Text { text: text.into() };
     person.browser().drive(session, &tab, click).await.unwrap();
@@ -1535,6 +1543,7 @@ async fn a_hung_firefox_tab_keeps_no_tab_of_another_workspace() {
         x: 50.0,
         y: 50.0,
         count: 1,
+        extend: false,
     };
     let (mut first, mut second) = tokio::join!(owner(), owner());
     let mut hanging = std::pin::pin!(first.browser().drive(&session, &hung, click.clone()));
@@ -2417,7 +2426,12 @@ async fn a_person_watches_takes_over_and_hands_back_the_same_tab() {
         .await
         .unwrap();
     assert!(state.dialog.is_none() && !state.driving, "{state:?}");
-    let click = |x, y| DriveInput::Click { x, y, count: 1 };
+    let click = |x, y| DriveInput::Click {
+        x,
+        y,
+        count: 1,
+        extend: false,
+    };
     person
         .browser()
         .drive(session, &tab, click(200.0, 50.0))
@@ -2560,6 +2574,7 @@ async fn the_agent_and_the_person_answer_a_pages_dialogs() {
         x: 20.0,
         y: 20.0,
         count: 1,
+        extend: false,
     };
     let asked = person
         .browser()

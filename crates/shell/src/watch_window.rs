@@ -682,6 +682,8 @@ impl WatchWindow {
                 true
             });
             focus.focus(window, cx);
+            cx.observe_window_activation(window, |view, _, _| view.notes.picker_enter_held = false)
+                .detach();
             link.tasks.spawn(poll_tabs(
                 link.endpoint.clone(),
                 link.session.clone(),
@@ -1267,7 +1269,12 @@ impl WatchWindow {
         if let Some([x, y]) = self.pick_at.take()
             && self.recording.read(cx).is_armed()
         {
-            self.input(DriveInput::Click { x, y, count: 1 });
+            self.input(DriveInput::Click {
+                x,
+                y,
+                count: 1,
+                extend: false,
+            });
         }
     }
 
@@ -1888,7 +1895,12 @@ impl WatchWindow {
                         // The words keep the keys until the new pick.
                         window.prevent_default();
                         if event.click_count == 1 {
-                            view.point(DriveInput::Click { x, y, count: 1 });
+                            view.point(DriveInput::Click {
+                                x,
+                                y,
+                                count: 1,
+                                extend: event.modifiers.shift,
+                            });
                         }
                     } else if view.picks_by_click(cx) {
                         view.pick([x, y], window, cx);
@@ -2405,7 +2417,19 @@ impl Render for WatchWindow {
             .when(!own_keys, |view| view.key_context(RAW_KEYS))
             .track_focus(&self.focus)
             .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, _| {
+                if event.keystroke.key == "enter" {
+                    view.notes.picker_enter_held = false;
+                }
                 view.dialog_input.key_up(&event.keystroke.key);
+            }))
+            .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                if (event.is_held
+                    && event.keystroke.key == "enter"
+                    && view.notes.picker_enter_held)
+                    || view.switch_note_keys(event, window, cx)
+                {
+                    cx.stop_propagation();
+                }
             }))
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
                 if let Some(forward) = strip::shortcut(&event.keystroke) {
@@ -2426,6 +2450,20 @@ impl Render for WatchWindow {
                 if view.annotating() && event.keystroke.key == "escape" {
                     cx.stop_propagation();
                     view.cancel_pick(window, cx);
+                    return;
+                }
+                if view.annotating()
+                    && view.focus.is_focused(window)
+                    && let Some(KeyInput::Drive(input)) = key_input(&event.keystroke)
+                    && matches!(&input, DriveInput::Key { key } if crate::watched_notes::pick_key(key))
+                {
+                    if event.keystroke.key != "enter" {
+                        view.point(input);
+                    } else if !event.is_held {
+                        view.notes.picker_enter_held = true;
+                        view.point(input);
+                    }
+                    cx.stop_propagation();
                     return;
                 }
                 if view.control.dialog.is_some() {

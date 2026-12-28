@@ -2977,7 +2977,8 @@ a click in a frame picks the frame. The call returns
 at once, and the result is one event on the `subscribe` stream:
 
 - `picked`: `ref`, `bounds` (the element's border box in viewport CSS pixels
-  at the click) and `revision`. The ref is in the series snapshots use, so
+  at the click) and `revision`, with `extend` if Shift was held and `in_row`
+  if something sits beside the element. The ref is in the series snapshots use, so
   `click` accepts it and a snapshot that names the element gives it the same
   ref. It goes stale with the page's revision like any ref.
 - `pick_cancelled`: Escape, `pick_cancel` (a no-op when no pick runs), a
@@ -3273,6 +3274,28 @@ read, answer and resolve notes. In an agent's WebKit tab, which only the Mac
 app shows, **Annotate** is off and its tooltip says so. On Linux and Windows, going back to the session
 list or to another tab waits until you add, send or cancel what you are
 writing; closing the window drops it.
+
+While writing a note, Shift-click adds or removes elements. The page numbers
+the selection in order and the editor sits by the last element. A plain click
+moves that last target and keeps the others. **Undo** restores the previous
+selection, as does ⌘Z (Ctrl+Z on Linux and Windows) after undoing the text.
+
+When the page has the keyboard, walking starts at the hovered element, the
+last pick still in the page, the focused element, or the first element in
+the page, in that order. Up goes to the parent, Down to the first child,
+and Left and Right to the adjacent siblings. Enter picks, and Shift+Enter
+adds or removes the element. Press ⌥⌘P (Ctrl+Alt+P on Linux and Windows) to
+switch between the editor and the page. A pick returns the keys to the editor.
+
+**Add** saves one draft per selected element with the same text. If it stops
+partway through, the editor keeps the remaining targets and locks the text.
+**Add** again joins the remaining drafts to the same group, or starts a new
+group if the first draft was sent or removed. Chromium and hosted WebKit draw
+the numbered outlines. Firefox on Linux supports Shift through watched clicks
+and Shift+Enter through the shared picker. In Chromium and Firefox, separate
+pointer press and release calls make a plain pick. A workspace that
+does not report the `pick_extend` capability gets plain clicks and none of
+these keys.
 
 1. `Client::notes().create_note(tab, ref, revision, text, screenshot)` (feature
    `unstable-notes`) pins a draft on

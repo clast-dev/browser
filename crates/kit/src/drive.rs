@@ -879,6 +879,7 @@ mod tests {
             x: 1.0,
             y: 1.0,
             count: 1,
+            extend: false,
         });
         assert_eq!(plan.due(), Some(2.0));
         plan.applied(2.0);
@@ -903,6 +904,7 @@ mod tests {
             x: 1.0,
             y: 1.0,
             count: 1,
+            extend: false,
         });
         assert_eq!(plan.due(), Some(2.0));
         plan.applied(2.0);
@@ -916,6 +918,7 @@ mod tests {
             x: 1.0,
             y: 1.0,
             count: 1,
+            extend: false,
         };
         let mut plan = DensityPlan::default();
         plan.display(2.0);

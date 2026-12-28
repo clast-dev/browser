@@ -79,6 +79,7 @@ async fn open(
     let click = DriveInput::Click {
         at: [40., 40.],
         count: 1,
+        extend: false,
     };
     context.drive(opener, &click).await.unwrap();
     let opened = async {
@@ -183,6 +184,7 @@ async fn many_silent_popups_wait_together() {
     let click = DriveInput::Click {
         at: [40., 40.],
         count: 1,
+        extend: false,
     };
     for _ in 0..12 {
         context.drive(&opener, &click).await.unwrap();
@@ -231,6 +233,7 @@ async fn a_noisy_page_keeps_no_new_tab_waiting() {
     let click = DriveInput::Click {
         at: [40., 40.],
         count: 1,
+        extend: false,
     };
     context.drive(&opener, &click).await.unwrap();
     // While the popup's setup waits and the messages come.

@@ -911,6 +911,7 @@ pub(super) mod tests {
                 x: 1.0,
                 y: 1.0,
                 count: 1,
+                extend: false,
             };
             let drive = agent.browser().drive(&session, &own, click);
             assert_eq!(refused(drive).await, forbidden);

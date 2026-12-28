@@ -95,6 +95,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Downloads,
     Capability::FilePicker,
     Capability::Pick,
+    Capability::PickExtend,
     Capability::Anchor,
     Capability::AnchorLookup,
 ];

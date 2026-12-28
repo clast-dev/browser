@@ -4,24 +4,27 @@
 // engine is `report`, which the engine passes in: it takes one JSON string,
 // `{"kind":"pick","x":..,"y":..,"width":..,"height":..,"cx":..,"cy":..}`
 // (the picked element's border box, and where a pointer click was, in
-// viewport CSS pixels; no `cx`/`cy` for a keyboard click) or `{"kind":"cancel"}`, and
-// is called at most once. The controller has `pick(x, y)`, which picks what is
-// at that viewport point, `cancel()`, which ends the pick like Escape does,
-// `show(visible)`, which hides the highlight for a capture, and `take()`, which returns the picked element once (the engine turns it
-// into its own handle) and then forgets it.
+// viewport CSS pixels; no `cx`/`cy` for a keyboard click; `in_row` is present
+// if something sits beside it) or `{"kind":"cancel"}`, and
+// is called at most once. The controller has `pick(x, y, extend)`, which picks
+// what is at that viewport point, `cancel()`, which ends it like Escape does,
+// `key(name, extend)`, which navigates or picks, `show(visible)`, which hides
+// the highlight for a capture, and `take()`, which returns the picked
+// element once (the engine turns it into its own handle) and then forgets it.
 //
 // The engine keeps a person's presses from the page and calls `pick` instead:
 // this script hears of none on a disabled control or in a frame, and a
 // listener the page added on `window` before it would run first. Its own
-// `click` handler is for the keyboard, and for a press that was under way.
+// `click` handler also takes a press that was under way.
 //
 // The overlay is one fixed-position host with a closed shadow root and no
-// pointer events, added when the pick starts and removed, with every
-// listener, when it ends. It logs nothing and sets no property on the page.
+// pointer events, added when the pick starts and removed when it ends.
+// It logs nothing and sets no property on the page.
 // Only real input counts: events a page script dispatches are ignored. The
 // host element is part of the page's DOM, which an isolated world shares:
 // page code can see and remove it (the pick then cancels at the next event).
-// What it cannot reach is the controller and `report`.
+// The controller, `report` and a weak reference to the last pick live in
+// the engine's isolated world, beyond the reach of page scripts.
 /* eslint-disable-next-line @typescript-eslint/no-unused-expressions -- evaluated by the engine as an expression */
 (report) => {
 	const doc = document;
@@ -41,6 +44,7 @@
 		'auxclick',
 		'contextmenu',
 		'keydown',
+		'keyup',
 		'scroll',
 		'resize',
 		'pagehide'
@@ -51,6 +55,12 @@
 	const { get: shadowOf } = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot');
 	const rootOf = (el) => Node.prototype.getRootNode.call(el);
 	const rectOf = (el) => Element.prototype.getBoundingClientRect.call(el);
+	const arrows = {
+		ArrowUp: Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement').get,
+		ArrowDown: Object.getOwnPropertyDescriptor(Element.prototype, 'firstElementChild').get,
+		ArrowLeft: Object.getOwnPropertyDescriptor(Element.prototype, 'previousElementSibling').get,
+		ArrowRight: Object.getOwnPropertyDescriptor(Element.prototype, 'nextElementSibling').get
+	};
 
 	const host = doc.createElement('div');
 	const shadow = host.attachShadow({ mode: 'closed' });
@@ -86,6 +96,8 @@
 	let hovered = null;
 	let picked = null;
 	let finished = false;
+	let keyboard = false;
+	const held = new Set();
 
 	// Above a modal dialog or a fullscreen element: no z-index beats the top
 	// layer, a popover shown last is on top of it. Where the engine has no
@@ -119,6 +131,29 @@
 		if (finished) return;
 		finished = true;
 		for (const type of events) win.removeEventListener(type, handle, true);
+		// The pick can end on keydown. Repeats and releases of its keys
+		// still belong to that pick.
+		if (held.size) {
+			const released = (e) => {
+				if (e.type === 'keydown' || e.type === 'keyup') {
+					if (e.type === 'keydown' && e.repeat) {
+						if (e.isTrusted && held.has(e.code)) swallow(e);
+						return;
+					}
+					if (!e.isTrusted || !held.delete(e.code)) return;
+					if (e.type === 'keyup') swallow(e);
+					if (held.size) return;
+				}
+				win.removeEventListener('keydown', released, true);
+				win.removeEventListener('keyup', released, true);
+				win.removeEventListener('blur', released);
+				win.removeEventListener('pagehide', released);
+			};
+			win.addEventListener('keydown', released, true);
+			win.addEventListener('keyup', released, true);
+			win.addEventListener('blur', released);
+			win.addEventListener('pagehide', released);
+		}
 		host.remove();
 		report(JSON.stringify(message));
 	};
@@ -147,15 +182,81 @@
 		}
 	};
 
+	// Whether something sits beside `el`, at its height: among its siblings,
+	// or the nearest ancestor's that has any with a box.
+	const inRow = (el, rect) => {
+		if (!rect.width || !rect.height || el === doc.body || !inBody(el)) return false;
+		for (let parent = arrows.ArrowUp.call(el); parent; parent = arrows.ArrowUp.call(el)) {
+			let alone = true;
+			for (let sibling = arrows.ArrowDown.call(parent); sibling; sibling = arrows.ArrowRight.call(sibling)) {
+				if (sibling === el || sibling === host) continue;
+				const other = rectOf(sibling);
+				if (!other.width || !other.height) continue;
+				alone = false;
+				if (other.top < rect.bottom && other.bottom > rect.top &&
+					(other.right <= rect.left || other.left >= rect.right)) return true;
+			}
+			if (!alone || parent === doc.body) return false;
+			el = parent;
+		}
+		return false;
+	};
+
 	// `point` is where a pointer click was, so an engine can name what is
 	// there when this script cannot see it (closed shadow roots show only
 	// their host). A keyboard click has none.
-	const choose = (el, point) => {
+	const choose = (el, point, extend) => {
 		picked = el;
-		const { x, y, width, height } = rectOf(el);
+		globalThis.__clastLastPicked = new WeakRef(el);
+		const rect = rectOf(el);
+		const { x, y, width, height } = rect;
 		const message = { kind: 'pick', x, y, width, height };
+		if (extend) message.extend = true;
+		if (inRow(el, rect)) message.in_row = true;
 		if (point) [message.cx, message.cy] = point;
 		finish(message);
+	};
+
+	const inBody = (el) => {
+		if (!el || !doc.body) return false;
+		for (let root = rootOf(el); root instanceof ShadowRoot; root = rootOf(el)) {
+			el = root.host;
+		}
+		return el !== host && Node.prototype.contains.call(doc.body, el);
+	};
+
+	const keyTarget = (walking) => {
+		if (inBody(hovered)) return hovered;
+		if (walking) {
+			const last = globalThis.__clastLastPicked?.deref();
+			if (last !== doc.body && inBody(last)) return last;
+		}
+		let el = doc.activeElement;
+		while (el && shadowOf.call(el)?.activeElement) el = shadowOf.call(el).activeElement;
+		if (el !== doc.body && inBody(el)) return el;
+		const first = doc.body?.firstElementChild;
+		return inBody(first) ? first : null;
+	};
+
+	const key = (name, extend) => {
+		if (finished) return;
+		if (!host.isConnected || name === 'Escape') {
+			finish({ kind: 'cancel' });
+			return;
+		}
+		const step = arrows[name];
+		const el = keyTarget(step);
+		if (name === 'Enter') choose(el || doc.documentElement, null, extend);
+		else if (el && step) {
+			keyboard = true;
+			const next = step.call(el);
+			hovered = inBody(next) ? next : el;
+			Element.prototype.scrollIntoView.call(hovered, {
+				block: 'nearest', inline: 'nearest', behavior: 'instant'
+			});
+			raise();
+			show();
+		}
 	};
 
 	const handle = (e) => {
@@ -179,11 +280,14 @@
 				return;
 			case 'pointerover':
 			case 'mouseover':
+				if (keyboard) return;
+				// fall through
 			case 'pointermove':
 			case 'mousemove':
 				{
 					const el = under(e);
 					if (el) {
+						keyboard = false;
 						// A top-layer element may have opened since.
 						if (el !== hovered) raise();
 						hovered = el;
@@ -191,16 +295,22 @@
 					}
 				}
 				return;
-			case 'keydown':
-				if (e.key === 'Escape') {
-					swallow(e);
-					finish({ kind: 'cancel' });
-				}
+			case 'keydown': {
+				if (e.isComposing || e.keyCode === 229) return;
+				if (e.key !== 'Escape' &&
+					(e.altKey || e.ctrlKey || e.metaKey || (!arrows[e.key] && e.key !== 'Enter'))) return;
+				swallow(e);
+				held.add(e.code);
+				if (!e.repeat || e.key !== 'Enter') key(e.key, e.shiftKey);
+				return;
+			}
+			case 'keyup':
+				if (held.delete(e.code)) swallow(e);
 				return;
 			case 'click': {
 				swallow(e);
 				const el = under(e) || hovered;
-				if (el) choose(el, e.detail > 0 && [e.clientX, e.clientY]);
+				if (el) choose(el, e.detail > 0 && [e.clientX, e.clientY], e.shiftKey);
 				return;
 			}
 			default:
@@ -215,11 +325,12 @@
 	raise();
 
 	return {
+		key,
 		// Always ends the pick: a click no element is under picks the page.
-		pick: (x, y) => {
+		pick: (x, y, extend) => {
 			if (finished) return;
 			const el = at(x, y) || doc.documentElement;
-			if (host.isConnected && el) choose(el, [x, y]);
+			if (host.isConnected && el) choose(el, [x, y], extend);
 			else finish({ kind: 'cancel' });
 		},
 		cancel: () => finish({ kind: 'cancel' }),

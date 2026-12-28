@@ -342,19 +342,19 @@
 		state.stopMarkers?.();
 		const [generation, targets] = argument;
 		const anchors = new Map();
-		// The one target drawn with a box; an empty note has no badge.
-		let outlined;
+		let lastOutlined;
 		for (const [note, ref, outline, reveal] of targets) {
+			if (outline) lastOutlined = note;
 			const node = state.nodes.get(ref);
 			if (!node?.isConnected) continue;
-			anchors.set(note, node);
-			if (outline) outlined = note;
+			anchors.set(note, { node, outline });
 			// Instant, like instantScroll, so measure() below sees the new position.
 			if (reveal) node.scrollIntoView({ ...instantScroll, block: 'center' });
 		}
 		const measure = () => {
 			const hidden = [];
 			const badges = [];
+			const outlines = [];
 			let outline = null;
 			const viewport = visualViewport;
 			const width = viewport?.width ?? innerWidth;
@@ -362,7 +362,7 @@
 			const offsetX = viewport?.offsetLeft ?? 0;
 			const offsetY = viewport?.offsetTop ?? 0;
 			const scale = viewport?.scale ?? 1;
-			for (const [note, node] of anchors) {
+			for (const [note, { node, outline: outlined }] of anchors) {
 				if (!node.isConnected) {
 					anchors.delete(note);
 					sizes.unobserve(node);
@@ -370,13 +370,15 @@
 				}
 				const area = visibleArea(node, [offsetX, offsetY, offsetX + width, offsetY + height]);
 				const shown = area && getComputedStyle(node).visibility === 'visible';
-				if (shown && note === outlined) {
-					outline = [
+				if (shown && outlined) {
+					const rect = [
 						(area[0] - offsetX) * scale,
 						(area[1] - offsetY) * scale,
 						(area[2] - area[0]) * scale,
 						(area[3] - area[1]) * scale
 					];
+					outlines.push(rect);
+					if (note === lastOutlined) outline = rect;
 				}
 				if (note === '') continue;
 				if (!shown) {
@@ -391,7 +393,7 @@
 					]);
 				}
 			}
-			return JSON.stringify({ generation, hidden, badges, outline });
+			return JSON.stringify({ generation, hidden, badges, outline, outlines });
 		};
 		if (!anchors.size) return measure();
 
@@ -433,7 +435,7 @@
 				return (
 					animation.playState === 'running' &&
 					target instanceof Node &&
-					[...anchors.values()].some((node) => target.contains(node))
+					[...anchors.values()].some(({ node }) => target.contains(node))
 				);
 			});
 		}
@@ -461,7 +463,7 @@
 		document.fonts?.addEventListener('loadingdone', schedule, { signal: controller.signal });
 		visualViewport?.addEventListener('scroll', schedule, events);
 		visualViewport?.addEventListener('resize', schedule, events);
-		for (const node of anchors.values()) sizes.observe(node, { box: 'border-box' });
+		for (const { node } of anchors.values()) sizes.observe(node, { box: 'border-box' });
 		mutations.observe(document, {
 			subtree: true,
 			attributes: true,

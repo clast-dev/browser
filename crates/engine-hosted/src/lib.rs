@@ -111,6 +111,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::ResponseBody,
     Capability::Traffic,
     Capability::Pick,
+    Capability::PickExtend,
     Capability::Markers,
     Capability::Overlay,
     Capability::Anchor,
@@ -1533,8 +1534,16 @@ impl HostedContext {
         popups: bool,
         undo: bool,
     ) -> Result<Driven> {
+        let mut input = drive::wire_input(input);
+        if let wire::DriveInput::Click { extend, .. } = &mut input {
+            let st = self.shared.lock();
+            *extend &= st
+                .host
+                .as_ref()
+                .is_some_and(|host| host.capabilities.contains(&Capability::PickExtend));
+        }
         let op = wire::HostOp::Drive {
-            input: drive::wire_input(input),
+            input,
             popups,
             undo,
         };
@@ -2234,6 +2243,8 @@ impl HostSession {
                 bounds: b,
                 revision,
                 anchor,
+                extend,
+                in_row,
             } => {
                 let revision = t.base + revision;
                 let r#ref = format!("{ref}{}", ref_suffix(t.ref_epoch, revision));
@@ -2249,6 +2260,8 @@ impl HostSession {
                     },
                     revision,
                     anchor,
+                    extend,
+                    in_row,
                 })
             }
             H::PickCancelled => Some(TabEventKind::PickCancelled),
@@ -4062,6 +4075,42 @@ mod tests {
         let (_, op) = written(&mut host).await.unwrap();
         assert_eq!(op, wire::HostOp::Wake);
         stuck.abort();
+    }
+
+    /// A host from before `extend` drops its connection over a click that has
+    /// it, so it gets a plain one.
+    #[tokio::test]
+    async fn only_a_host_that_declares_pick_extend_gets_an_extended_click() {
+        let (ctx, first, tab) = with_tab(Timing::default()).await;
+        drop(first);
+        for declares in [false, true] {
+            let mut names = vec!["open".to_owned(), "drive".to_owned()];
+            names.extend(declares.then(|| "pick_extend".to_owned()));
+            let mut host = ctx.attach("chromium", &names).unwrap();
+            let (reopen, _) = written(&mut host).await.unwrap();
+            host.reply(reopen, 1, done());
+            let driving = tokio::spawn({
+                let (ctx, tab) = (ctx.clone(), tab.clone());
+                let at = [1., 2.];
+                let click = DriveInput::Click {
+                    at,
+                    count: 1,
+                    extend: true,
+                };
+                async move { ctx.drive(&tab, &click).await }
+            });
+            let (call, op) = written(&mut host).await.unwrap();
+            let wire::HostOp::Drive {
+                input: wire::DriveInput::Click { extend, .. },
+                ..
+            } = op
+            else {
+                panic!("{op:?}");
+            };
+            assert_eq!(extend, declares);
+            host.reply(call, 1, done());
+            driving.await.unwrap().unwrap();
+        }
     }
 
     /// Nobody waits for a wake, so one whose time ran out in the queue must

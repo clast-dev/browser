@@ -137,6 +137,7 @@ pub const CLICK: DriveInput = DriveInput::Click {
     x: 1.0,
     y: 2.0,
     count: 1,
+    extend: false,
 };
 
 #[tokio::test]

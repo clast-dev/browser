@@ -226,6 +226,7 @@ async fn a_click_during_a_watch_at_density_2_lands_where_it_was_sent() {
     let click = DriveInput::Click {
         at: [600.0, 130.0],
         count: 1,
+        extend: false,
     };
     for round in 0..200 {
         // At another time of the stream's own pace each round.
@@ -580,6 +581,7 @@ async fn input_after_a_link_to_a_silent_server_is_not_held() {
         let click = DriveInput::Click {
             at: [50.0, 50.0],
             count: 1,
+            extend: false,
         };
         context.drive(&tab, &click).await.unwrap();
         if wait_for_the_report {

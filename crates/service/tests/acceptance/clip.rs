@@ -62,7 +62,12 @@ const PAGE: &str = r#"<!doctype html>
 </script>"#;
 
 fn click(x: f64, y: f64) -> DriveInput {
-    DriveInput::Click { x, y, count: 1 }
+    DriveInput::Click {
+        x,
+        y,
+        count: 1,
+        extend: false,
+    }
 }
 
 fn check_crop(shot: &Screenshot, size: (u32, u32), color: [u8; 3]) {
