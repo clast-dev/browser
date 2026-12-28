@@ -8,6 +8,9 @@ use std::io::ErrorKind;
 /// The service went away under a window connected to it.
 pub const SERVICE_STOPPED: &str = "The browser service stopped.";
 
+/// An open connection to it ended.
+pub const CONNECTION_LOST: &str = "The connection to the browser service was lost.";
+
 /// Why there is no owner connection to the service, for the person.
 pub fn connection_message(error: &Error) -> Option<&'static str> {
     match error {
@@ -20,6 +23,7 @@ pub fn connection_message(error: &Error) -> Option<&'static str> {
         {
             Some("Could not connect to the browser service.")
         }
+        Error::Io(error) if error.kind() == ErrorKind::ConnectionAborted => Some(CONNECTION_LOST),
         _ => None,
     }
 }
@@ -920,6 +924,10 @@ mod tests {
             (
                 Error::Io(ErrorKind::ConnectionRefused.into()),
                 "Could not connect to the browser service.",
+            ),
+            (
+                Error::Io(ErrorKind::ConnectionAborted.into()),
+                "The connection to the browser service was lost.",
             ),
         ] {
             assert_eq!(connection_message(&error), Some(message));

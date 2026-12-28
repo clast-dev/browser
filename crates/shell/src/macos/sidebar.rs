@@ -18,8 +18,8 @@ use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, popup, theme};
 use crate::ui::tabs::{
-    HintPlace, TabAction, TabItem, TabKind, TabTarget, TabsEvent, TabsFacts, TabsView,
-    personal_tooltip, section_header, tab_label, tab_tooltip,
+    HintPlace, ROW_HEIGHT, SECTION_HEIGHT, TabAction, TabItem, TabKind, TabTarget, TabsEvent,
+    TabsFacts, TabsView, personal_tooltip, section_header, tab_label, tab_tooltip,
 };
 use crate::{Action, TabCommand, save_sidebar_collapsed, save_sidebar_width, usage_label};
 
@@ -189,6 +189,10 @@ impl Shell {
 
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.sidebar_collapsed;
+        // In a low window the sessions here and on servers give way first, and
+        // up to three tabs only once those have.
+        let tabs = self.frame.tabs().len() + self.personal.tabs.len();
+        let kept = tabs.min(3) as f32 * (ROW_HEIGHT + 2.);
         div()
             .id("sidebar")
             .relative()
@@ -210,12 +214,20 @@ impl Shell {
                     .children(self.settings_nav(cx))
             })
             .when(!self.settings_open(), |sidebar| {
-                sidebar
-                    .child(self.home_entry(cx))
-                    .child(self.prepare_tabs(cx))
+                sidebar.child(self.home_entry(cx)).child(
+                    div()
+                        .flex_grow_1()
+                        .flex_basis(theme::ui(SECTION_HEIGHT + kept))
+                        .min_h(theme::ui(SECTION_HEIGHT))
+                        .flex()
+                        .flex_col()
+                        .child(self.prepare_tabs(cx)),
+                )
             })
             .when(!collapsed && !self.settings_open(), |sidebar| {
-                sidebar.child(self.sessions_section(cx))
+                sidebar
+                    .child(self.sessions_section(cx))
+                    .children(self.servers_section(cx))
             })
             .child(self.usage_footer())
             .child(self.settings_entry(cx))

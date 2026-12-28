@@ -140,7 +140,7 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|page| direction.pick([page.can_go_back, page.can_go_forward])),
             // The frames do not say, so the page finds out.
-            (Kind::Agent(_), None) => true,
+            (Kind::Agent(_), None) | (Kind::Server(..), _) => true,
             _ => self.can_act() && direction.pick(self.page_history()),
         };
         if leads {

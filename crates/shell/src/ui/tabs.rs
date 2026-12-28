@@ -21,8 +21,8 @@ use gpui_kit_assets::IconName;
 use super::{sessions::agent_chip, theme};
 use crate::TabRow;
 
-const SECTION_HEIGHT: f32 = 28.;
-const ROW_HEIGHT: f32 = 30.;
+pub(crate) const SECTION_HEIGHT: f32 = 28.;
+pub(crate) const ROW_HEIGHT: f32 = 30.;
 const NEW_TAB_BUTTON: f32 = 20.;
 const ENGINE_CHEVRON: f32 = 16.;
 
