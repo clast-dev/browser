@@ -499,6 +499,8 @@ async fn poll_tabs(
             () = updates.closed() => return,
             () = tokio::time::sleep(wait) => {}
         }
+        // Hears of a sign-in from here on, also during a look that fails.
+        let signed_in = signed_in.notified();
         let list = timeout(within, async {
             let client = match &mut client {
                 Some(client) => client,
@@ -540,7 +542,7 @@ async fn poll_tabs(
                 client = None;
                 tokio::select! {
                     () = updates.closed() => return,
-                    () = signed_in.notified() => {}
+                    () = signed_in => {}
                 }
             }
             _ => client = None,
