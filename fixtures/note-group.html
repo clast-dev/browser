@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- Three buttons to note as one group (#358). "Collapse Archive" leaves that
+     button without a box, so its capture fails until "Expand Archive". -->
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>Note group</title>
+		<style>
+			body {
+				font: 16px sans-serif;
+				margin: 60px 24px;
+			}
+			main {
+				display: flex;
+				gap: 48px;
+			}
+			main button {
+				height: 32px;
+			}
+			main.fixed button {
+				height: 44px;
+			}
+			button.collapsed {
+				width: 0;
+				height: 0 !important;
+				padding: 0;
+				border: 0;
+				overflow: hidden;
+			}
+		</style>
+	</head>
+	<body>
+		<main>
+			<button>Save</button>
+			<button id="archive">Archive</button>
+			<button>Delete</button>
+		</main>
+		<p>
+			<button onclick="document.querySelector('main').classList.add('fixed')">Fix heights</button>
+			<button onclick="archive.classList.add('collapsed')">Collapse it</button>
+			<button onclick="archive.classList.remove('collapsed')">Expand it</button>
+		</p>
+	</body>
+</html>
