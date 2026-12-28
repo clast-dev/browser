@@ -1,7 +1,7 @@
 //! Tell the person about agent requests and newly visible tabs as system
 //! notifications, or as banners when notifications are unavailable.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use clast_browser_sdk::settings::{self, Key};
@@ -14,9 +14,23 @@ use crate::status::reason;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
     pub session: String,
+    /// `None` for a session of this computer.
+    pub server: Option<OnServer>,
     pub about: About,
     pub text: String,
 }
+
+/// Where a session is that is not of this computer. A service that starts
+/// anew gives the ids to other sessions, which only their time tells apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnServer {
+    pub name: String,
+    pub created_ms: u64,
+}
+
+/// What each server in the list says: its sessions, or `None` while it does
+/// not answer.
+pub type Servers = Vec<(String, Option<Vec<SessionInfo>>)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum About {
@@ -39,7 +53,13 @@ pub enum About {
 impl Alert {
     pub fn id(&self) -> String {
         match &self.about {
-            About::Request { request, .. } => format!("{}/{request}", self.session),
+            About::Request { request, .. } => match &self.server {
+                Some(on) => format!(
+                    "{SERVER}{}/{}@{}/{request}",
+                    on.name, self.session, on.created_ms
+                ),
+                None => format!("{}/{request}", self.session),
+            },
             About::VisibleTab(tab) => format!("visible/{}/{tab}", self.session),
             About::Join { id, own_space, .. } => {
                 let kind = if *own_space { "space" } else { "join" };
@@ -67,6 +87,7 @@ impl Alert {
         };
         Self {
             session,
+            server: None,
             about: About::Join {
                 id,
                 own_space,
@@ -79,6 +100,7 @@ impl Alert {
     pub fn signin(session: String, request: u64, text: String) -> Self {
         Self {
             session,
+            server: None,
             about: About::Signin(request),
             text,
         }
@@ -87,6 +109,7 @@ impl Alert {
     pub fn visible_tab(session: String, tab: String, name: &str) -> Self {
         Self {
             session,
+            server: None,
             about: About::VisibleTab(tab),
             text: format!("{name} opened a visible tab"),
         }
@@ -208,8 +231,9 @@ pub enum Step {
 #[derive(Debug)]
 pub struct Alerts {
     permission: Permission,
-    /// Every request alerted and still open, by [`Alert::id`].
-    told: HashSet<String>,
+    /// Every request alerted and still open, by [`Alert::id`], and the server
+    /// it is on.
+    told: BTreeMap<String, Option<String>>,
     /// Alerts held while the permission question is open.
     held: Vec<Alert>,
 }
@@ -224,7 +248,7 @@ impl Alerts {
     pub fn new(permission: Permission) -> Self {
         Self {
             permission,
-            told: HashSet::new(),
+            told: BTreeMap::new(),
             held: Vec::new(),
         }
     }
@@ -237,24 +261,55 @@ impl Alerts {
     /// seen before gets one alert, however often it is listed; each one no
     /// longer listed is withdrawn.
     pub fn update(&mut self, sessions: &[SessionInfo]) -> Vec<Step> {
-        let open = open_requests(sessions);
-        let mut ended: Vec<String> = self
-            .told
-            .iter()
-            .filter(|id| !open.iter().any(|alert| alert.id() == **id))
-            .cloned()
-            .collect();
-        ended.sort_unstable();
-        let mut steps: Vec<Step> = ended.into_iter().map(Step::Withdraw).collect();
-        self.told.retain(|id| open.iter().any(|a| a.id() == *id));
-        self.held
-            .retain(|held| !matches!(held.about, About::Request { .. }) || open.contains(held));
+        self.update_on(None, open_requests(sessions))
+    }
+
+    /// The same for the servers in the list. One that does not answer ends
+    /// nothing, so its requests are not told again once it does. What was
+    /// asked on a server that left the list is withdrawn.
+    pub fn update_servers(&mut self, servers: &Servers) -> Vec<Step> {
+        let listed = |name: &String| servers.iter().any(|(server, _)| server == name);
+        let mut left: Vec<_> = self.told.values().flatten().cloned().collect();
+        left.retain(|name| !listed(name));
+        left.dedup();
+        let left = left.iter().map(|name| (name, Vec::new()));
+        let answered = servers.iter().filter_map(|(name, sessions)| {
+            let sessions = sessions.as_deref()?;
+            Some((name, requests(Some(name), sessions).collect()))
+        });
+        let all: Vec<(_, Vec<_>)> = left.chain(answered).collect();
+        all.into_iter()
+            .flat_map(|(name, open)| self.update_on(Some(name), open))
+            .collect()
+    }
+
+    /// `open` is all that is asked for on `server`, or on this computer.
+    fn update_on(&mut self, server: Option<&str>, open: Vec<Alert>) -> Vec<Step> {
+        let listed = |id: &str| open.iter().any(|alert| alert.id() == id);
+        let mut steps = Vec::new();
+        self.told.retain(|id, on| {
+            let stays = on.as_deref() != server || listed(id);
+            if !stays {
+                steps.push(Step::Withdraw(id.clone()));
+            }
+            stays
+        });
+        self.held.retain(|held| {
+            let on = held.server.as_ref().map(|on| on.name.as_str());
+            !matches!(held.about, About::Request { .. }) || on != server || open.contains(held)
+        });
         for alert in open {
-            if self.told.insert(alert.id()) {
+            let on = server.map(str::to_owned);
+            if self.told.insert(alert.id(), on).is_none() {
                 steps.extend(self.deliver(alert));
             }
         }
         steps
+    }
+
+    /// The [`Alert::id`] of each request that was told and has not ended.
+    pub fn told(&self) -> impl Iterator<Item = &str> {
+        self.told.keys().map(String::as_str)
     }
 
     /// What `id` was about ended: its alert goes, shown or still held.
@@ -291,21 +346,41 @@ impl Alerts {
 
 /// Every open request for the person, in the order the sessions are listed.
 pub fn open_requests(sessions: &[SessionInfo]) -> Vec<Alert> {
-    sessions
-        .iter()
-        .flat_map(|session| {
-            let row = sessions::row(session, 0);
-            let name = name(&row);
-            session.human_requests.iter().map(move |request| Alert {
-                session: session.id.clone(),
-                about: About::Request {
-                    tab: request.tab.clone(),
-                    request: request.request.clone(),
-                },
-                text: format!("{name} needs you: {}", reason(request.reason)),
-            })
+    requests(None, sessions).collect()
+}
+
+/// The same on the servers that answer.
+pub fn server_requests(servers: &Servers) -> Vec<Alert> {
+    let answering = |(name, sessions): &'_ (String, Option<Vec<SessionInfo>>)| {
+        let sessions = sessions.as_deref().unwrap_or_default();
+        requests(Some(name), sessions).collect::<Vec<_>>()
+    };
+    servers.iter().flat_map(answering).collect()
+}
+
+/// What is asked for in `sessions`, which are on `server` or here.
+pub fn requests<'a>(
+    server: Option<&'a str>,
+    sessions: &'a [SessionInfo],
+) -> impl Iterator<Item = Alert> + 'a {
+    sessions.iter().flat_map(move |session| {
+        let mut name = name(&sessions::row(session, 0));
+        if let Some(server) = server {
+            name = format!("{name} on {server}");
+        }
+        session.human_requests.iter().map(move |request| Alert {
+            session: session.id.clone(),
+            server: server.map(|server| OnServer {
+                name: server.to_owned(),
+                created_ms: session.created_ms,
+            }),
+            about: About::Request {
+                tab: request.tab.clone(),
+                request: request.request.clone(),
+            },
+            text: format!("{name} needs you: {}", reason(request.reason)),
         })
-        .collect()
+    })
 }
 
 fn name(row: &Row) -> String {
@@ -332,8 +407,18 @@ pub enum Target {
     Signin,
 }
 
+/// Begins the [`Alert::id`] of a request on a server.
+const SERVER: &str = "server/";
+
+/// The server that the request with this [`Alert::id`] is on, if it is on one.
+/// Only the list of servers knows where that is.
+pub fn server_of(id: &str) -> Option<&str> {
+    // The name can be a path.
+    id.strip_prefix(SERVER)?.rsplitn(3, '/').nth(2)
+}
+
 /// Convert a notification's identifier to the session and tab or request
-/// it names. Keep existing request identifiers readable.
+/// it names on this computer. Keep existing request identifiers readable.
 pub fn notification_target(id: &str) -> Option<(&str, Target)> {
     if let Some(visible) = id.strip_prefix("visible/") {
         let (session, tab) = visible.rsplit_once('/')?;
@@ -458,6 +543,7 @@ mod tests {
             steps,
             [Step::Notify(Alert {
                 session: "w1".into(),
+                server: None,
                 about: About::Request {
                     tab: "t1".into(),
                     request: "h1".into(),
@@ -469,6 +555,44 @@ mod tests {
         assert_eq!(alerts.update(&listed), []);
         let second = [session("w1", "headless", &[("t1", "h1"), ("t2", "h2")])];
         assert_eq!(notified(&alerts.update(&second)), ["w1/h2"]);
+    }
+
+    #[test]
+    fn servers_with_the_same_ids_alert_each_and_only_once() {
+        let mut alerts = Alerts::new(Permission::Granted);
+        let asks = || Some(vec![session("w1", "headless", &[("t1", "h1")])]);
+        let servers = |one, two| vec![("me@one".to_owned(), one), ("/two/x".to_owned(), two)];
+        assert_eq!(alerts.update_servers(&servers(None, None)), []);
+        alerts.update(&asks().unwrap());
+        let steps = alerts.update_servers(&servers(asks(), None));
+        let one = "server/me@one/w1@0/h1";
+        assert_eq!(notified(&steps), [one]);
+        assert!(
+            matches!(&steps[..], [Step::Notify(a)] if a.text == "Ab w1 on me@one needs you: sign in")
+        );
+        let steps = alerts.update_servers(&servers(None, asks()));
+        let two = "server//two/x/w1@0/h1";
+        assert_eq!(notified(&steps), [two]);
+        assert_eq!(alerts.update_servers(&servers(asks(), None)), []);
+        assert_eq!([one, two].map(server_of), [Some("me@one"), Some("/two/x")]);
+        assert_eq!(server_of("w1/h1"), None);
+
+        // What ends on one, or here, ends nothing on another.
+        assert_eq!(alerts.update(&[]), [Step::Withdraw("w1/h1".into())]);
+        let steps = alerts.update_servers(&servers(Some(Vec::new()), asks()));
+        assert_eq!(steps, [Step::Withdraw(one.into())]);
+        // A server that started anew gives the ids to other sessions.
+        let mut anew = asks().unwrap();
+        anew[0].created_ms = 7;
+        let steps = alerts.update_servers(&servers(None, Some(anew)));
+        assert_eq!(steps[0], Step::Withdraw(two.into()));
+        assert_eq!(notified(&steps), ["server//two/x/w1@7/h1"]);
+        assert_eq!(
+            alerts.update_servers(&Vec::new()),
+            [Step::Withdraw("server//two/x/w1@7/h1".into())],
+            "it left the list"
+        );
+        assert_eq!(alerts.told().count(), 0);
     }
 
     #[test]

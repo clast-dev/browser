@@ -10,12 +10,14 @@ use gpui::{Context, Entity, Subscription, Window, prelude::*};
 
 use super::sidebar_hint::{self, Place};
 use super::{Installed, Shell};
-use crate::ui::servers::{ServersEvent, ServersView, app_servers};
+use crate::ui::servers::{AskedOn, ServersEvent, ServersView, app_servers};
 use crate::ui::sessions::SECTION_HEIGHT;
 
 pub(super) struct ServersUi {
     pub(super) view: Entity<ServersView>,
-    _events: Subscription,
+    /// The alert the person opened, until its server says where that is.
+    reveal: Option<String>,
+    _events: [Subscription; 2],
 }
 
 impl ServersUi {
@@ -43,6 +45,7 @@ impl ServersUi {
                 sidebar_hint::build(text, face, Place::Pointer, window, cx)
             },
         );
+        let answers = cx.observe(&servers, |shell, _, cx| shell.try_reveal_on_server(cx));
         let view = cx.new(|cx| ServersView::new(servers, hint, cx));
         let events = cx.subscribe_in(&view, window, |shell, _, event, window, cx| match event {
             ServersEvent::Watch(tab) => {
@@ -69,12 +72,51 @@ impl ServersUi {
         });
         Self {
             view,
-            _events: events,
+            reveal: None,
+            _events: [events, answers],
         }
     }
 }
 
 impl Shell {
+    /// Shows what the request with this [`alerts::Alert::id`] is about, once
+    /// its server answered: right after the app starts none has.
+    ///
+    /// [`alerts::Alert::id`]: crate::alerts::Alert::id
+    pub(super) fn reveal_server_request(&mut self, alert: String, cx: &mut Context<Self>) {
+        if let Some(servers) = &mut self.servers {
+            servers.reveal = Some(alert);
+            self.try_reveal_on_server(cx);
+        }
+    }
+
+    fn try_reveal_on_server(&mut self, cx: &mut Context<Self>) {
+        let Some(ui) = &mut self.servers else {
+            return;
+        };
+        let servers = ui.view.read(cx).servers().clone();
+        let asked = (ui.reveal.as_deref()).and_then(|alert| servers.read(cx).asked(alert));
+        if matches!(asked, Some(AskedOn::Unknown(_))) {
+            return;
+        }
+        ui.reveal = None;
+        let Some(asked) = asked else {
+            return;
+        };
+        self.settings = None;
+        self.history = None;
+        match asked {
+            AskedOn::Tab(tab) => self.watch_server_tab(&tab, cx),
+            AskedOn::Row(chosen) | AskedOn::Unknown(chosen) => {
+                if self.sidebar_collapsed {
+                    self.toggle_sidebar(cx);
+                }
+                servers.update(cx, |servers, cx| servers.unfold(chosen.server, cx));
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(servers) = &self.servers {
             let view = servers.view.clone();
@@ -115,7 +157,8 @@ mod tests {
 
     use clast_browser_engine_fake::{DrivingEngine, KeyLog};
     use clast_browser_sdk::{
-        BridgeOptions, Client, DriveInput, Endpoint, ErrorCode, RemoteEndpoint, SessionState, Tab,
+        BridgeOptions, Client, DriveInput, Endpoint, ErrorCode, HumanReason, RemoteEndpoint,
+        SessionState, Tab,
     };
     use gpui::TestAppContext;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -124,6 +167,7 @@ mod tests {
     use super::super::watch::{DriveCommand, WatchStart, WatchUpdate};
     use super::super::{Command, Update, start_test_service_with};
     use super::*;
+    use crate::alerts;
     use crate::servers::{Answer, Asked, Server, change_sessions, follow};
     use crate::sessions::{Change, SessionKey};
     use crate::ui::servers::Servers;
@@ -351,6 +395,95 @@ mod tests {
         let again = cx.debug_bounds("try-server").unwrap().center();
         cx.simulate_click(again, gpui::Modifiers::none());
         assert_eq!(shell.read_with(cx, |shell, _| shell.error.clone()), None);
+    }
+
+    /// The agents on two servers ask with the same ids. An alert can be
+    /// opened before its server answered: the app has just started.
+    #[gpui::test]
+    fn an_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::ui::init);
+        let here = tempfile::tempdir().unwrap();
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        let mut machines = [Machine::new(), Machine::new()];
+        let ids = machines.each_mut().map(|machine| {
+            let name = machine.name();
+            machine.runtime.block_on(async {
+                let asked = machine
+                    .agent
+                    .request_human(&machine.tab, HumanReason::Login, None);
+                asked.await.unwrap();
+                let there = ssh(&Server::new(&name)).unwrap();
+                let listed = there.list_sessions().await.unwrap();
+                let alert = alerts::requests(Some(&name), &listed).next();
+                alert.unwrap().id()
+            })
+        });
+        crate::servers::change(here.path(), |servers| {
+            servers.extend(machines.each_ref().map(|m| Server::new(&m.name())));
+            // A folded one alerts like any other.
+            servers[1].open = false;
+            Ok(())
+        })
+        .unwrap();
+        let (dir, tasks) = (Some(here.path().to_owned()), runtime.handle().clone());
+        let servers = cx.new(|cx| Servers::new(dir, tasks, ssh, cx));
+        let (actions, _commands) = mpsc::channel(32);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, None);
+            shell.servers = Some(ServersUi::on(servers.clone(), window, cx));
+            shell
+        });
+        let open = |cx: &mut TestAppContext, id: &str| {
+            let show = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                shell.reveal_alert(id, cx);
+            };
+            window.update(cx, show).unwrap();
+        };
+        let watched = |cx: &mut TestAppContext| {
+            let on = window.update(cx, |shell, _, _| {
+                let on = shell.watched_server()?.name.clone();
+                Some((on, shell.watched()?.1.clone()))
+            });
+            on.unwrap()
+        };
+        let [one, two] = machines.each_ref().map(|m| Some((m.name(), m.tab.clone())));
+        open(cx, &ids[1]);
+        assert_eq!(watched(cx), None);
+        until(&runtime, cx, "the second server's tab shows", |cx| {
+            watched(cx) == two
+        });
+        until(&runtime, cx, "the first server answers too", |cx| {
+            let heard = servers.read_with(cx, |servers, _| servers.heard());
+            heard.iter().all(|(_, said)| said.is_some())
+        });
+        open(cx, &ids[0]);
+        assert_eq!(watched(cx), one);
+
+        // One that ended leads to its server, and one on a server that left
+        // the list nowhere.
+        let ended = format!("{}0", ids[1]);
+        window
+            .update(cx, |shell, _, _| shell.sidebar_collapsed = true)
+            .unwrap();
+        let folded = || {
+            let kept = crate::servers::load(here.path()).unwrap();
+            kept.iter().map(|kept| !kept.open).collect::<Vec<_>>()
+        };
+        assert_eq!(folded(), [false, true]);
+        open(cx, &ended);
+        assert_eq!(watched(cx), one);
+        let collapsed = window.update(cx, |shell, _, _| shell.sidebar_collapsed);
+        assert!(!collapsed.unwrap());
+        assert_eq!(folded(), [false, false]);
+        servers.update(cx, |servers, cx| {
+            let id = servers.id_of(&machines[1].name()).unwrap();
+            servers.take_off(id, cx);
+        });
+        open(cx, &ids[1]);
+        assert_eq!(watched(cx), one);
     }
 
     /// Setting another login up changes nothing for the open connection.

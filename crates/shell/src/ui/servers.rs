@@ -27,8 +27,9 @@ use super::sessions::{
     GIVES_WAY, Hint, Layout, SECTION_HEIGHT, SessionsEvent, SessionsView, neighbor,
 };
 use super::{InView, reveal, theme};
+use crate::alerts;
 use crate::servers::{self, Answer, Asked, Device, Failure, Server};
-use crate::sessions::{Change, SessionKey};
+use crate::sessions::{self, Change, SessionKey, canonical};
 
 /// The servers of the app, which every window shows: one connection to each,
 /// however many windows there are.
@@ -56,6 +57,20 @@ struct Entry {
     /// Those asked for before the server left the list still reach it.
     changes: mpsc::UnboundedSender<Asked>,
     _answers: Task<()>,
+}
+
+impl Entry {
+    fn tab(&self, session: SessionKey, tab: Tab, banner: &str) -> ServerTab {
+        let (name, endpoint) = (self.server.name.clone(), self.endpoint.clone());
+        ServerTab {
+            server: ServerId(self.id),
+            banner: format!("{banner} on {name}"),
+            name,
+            endpoint: endpoint.for_session(&session.id, session.created_ms),
+            session,
+            tab,
+        }
+    }
 }
 
 /// The height of a server's name on a page.
@@ -110,6 +125,61 @@ impl Servers {
     /// Whether the server is still in the list.
     pub(crate) fn has(&self, server: ServerId) -> bool {
         self.entry(server.0).is_some()
+    }
+
+    /// What each server says now, for the alerts.
+    pub(crate) fn heard(&self) -> alerts::Servers {
+        let heard = |entry: &Entry| {
+            let sessions = match &entry.answer {
+                Some(Answer::Sessions { list, .. }) => Some(list.clone()),
+                _ => None,
+            };
+            (entry.server.name.clone(), sessions)
+        };
+        self.entries.iter().map(heard).collect()
+    }
+
+    /// Where the request with this [`alerts::Alert::id`] is. `None` once its
+    /// server left the list.
+    pub(crate) fn asked(&self, alert: &str) -> Option<AskedOn> {
+        let name = alerts::server_of(alert)?;
+        let entry = self.entries.iter().find(|e| e.server.name == name)?;
+        let chosen = |session| Chosen {
+            server: ServerId(entry.id),
+            session,
+        };
+        let list = match &entry.answer {
+            None => return Some(AskedOn::Unknown(chosen(None))),
+            Some(Answer::Sessions { list, .. }) => list.as_slice(),
+            Some(Answer::Failed(_)) => &[],
+        };
+        let place = list.iter().find_map(|session| {
+            let mut open = alerts::requests(Some(name), std::slice::from_ref(session));
+            let asked = open.find(|request| request.id() == alert)?;
+            let alerts::About::Request { tab, .. } = asked.about else {
+                return None;
+            };
+            let row = sessions::row(session, 0);
+            let tab = (row.watchable.iter()).find(|shown| canonical(shown) == canonical(&tab));
+            Some(match tab {
+                // A space shows in the app that hosts it.
+                Some(tab) if !row.space => {
+                    let banner = sessions::watch_banner(&row);
+                    let tab = entry.tab(row.key(), Tab(tab.clone()), &banner);
+                    AskedOn::Tab(tab.into())
+                }
+                _ => AskedOn::Row(chosen(Some(row.key()))),
+            })
+        });
+        Some(place.unwrap_or_else(|| AskedOn::Row(chosen(None))))
+    }
+
+    /// Shows the server's sessions.
+    pub(crate) fn unfold(&mut self, server: ServerId, cx: &mut Context<Self>) {
+        if self.has(server) && !self.is_open(server.0) {
+            // They show even if the file cannot keep that.
+            self.toggle(server.0, cx).ok();
+        }
     }
 
     pub(crate) fn new(
@@ -358,6 +428,16 @@ pub(crate) struct ServerTab {
     pub banner: String,
 }
 
+/// Where an agent on a server asks for the person.
+pub(crate) enum AskedOn {
+    Tab(Box<ServerTab>),
+    /// The tab cannot be watched from here, or the request ended: its session
+    /// or the server.
+    Row(Chosen),
+    /// The server has yet to say.
+    Unknown(Chosen),
+}
+
 /// What the keys chose on a page: a server, or one of its sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Chosen {
@@ -540,16 +620,7 @@ impl ServersView {
                 banner,
             } => {
                 if let Some(entry) = view.servers.read(cx).entry(id) {
-                    let name = entry.server.name.clone();
-                    let endpoint = entry.endpoint.clone();
-                    let tab = ServerTab {
-                        server: ServerId(id),
-                        banner: format!("{banner} on {name}"),
-                        name,
-                        endpoint: endpoint.for_session(&session.id, session.created_ms),
-                        session: session.clone(),
-                        tab: tab.clone(),
-                    };
+                    let tab = entry.tab(session.clone(), tab.clone(), banner);
                     cx.emit(ServersEvent::Watch(tab.into()));
                 }
             }
