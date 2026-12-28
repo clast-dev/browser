@@ -381,6 +381,19 @@ try {
   [Desk]::Press(0x11, 0x57)
   Await 'Ctrl+W closes the tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' -and -not (FindPage) } | Out-Null
   Capture 'own-closed'
+  # Up takes the last server, the one on the highest port. Until the start page
+  # lists one, neither key does anything. A scan that waits for closed ports
+  # takes half a minute.
+  Await 'the start page lists the fixture''s server' {
+    [Desk]::Press(0x26); [Desk]::Press(0x0D)
+    Start-Sleep -Milliseconds 300
+    $app.Refresh(); $app.MainWindowTitle -match '^Directory listing'
+  } 10 | Out-Null
+  Capture 'own-server'
+  [Desk]::Press(0x11, 0x57)
+  Await 'Ctrl+W closes the server''s tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
+  Start-Sleep 1
+  Capture 'own-servers'
   ClickAt 26 21
   Start-Sleep 1
   Capture 'own-left'

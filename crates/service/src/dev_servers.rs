@@ -4,10 +4,10 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use clast_browser_os::net::connect_loopback;
 use clast_browser_protocol::settings::{Key, Parsed, Setting, parse_ports};
 use clast_browser_protocol::{DevServer, DevServerProject};
 use serde_json::Value;
-use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
 const CONCURRENT_PORTS: usize = 128;
@@ -214,7 +214,7 @@ async fn probe(port: u16) -> Option<SocketAddr> {
         SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
     ] {
-        if tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        if tokio::time::timeout(CONNECT_TIMEOUT, connect_loopback(addr))
             .await
             .is_ok_and(|result| result.is_ok())
         {
@@ -226,6 +226,8 @@ async fn probe(port: u16) -> Option<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use clast_browser_engine::{Engine, Result};
     use clast_browser_engine_fake::{FakeContext, FakeEngine};
     use clast_browser_protocol::settings::Source;
@@ -311,6 +313,39 @@ mod tests {
             server.reported_worktree.as_deref(),
             std::env::current_dir().unwrap().to_str()
         );
+    }
+
+    #[tokio::test]
+    async fn the_default_range_lists_servers_of_both_families_within_two_seconds() {
+        let discovery = Discovery {
+            routes: None,
+            ports: parse_ports(Key::PortRange.default_text()).unwrap(),
+            scan: Default::default(),
+        };
+        let mut ports = discovery.ports.iter().cloned().flatten();
+        let mut servers = Vec::new();
+        for ip in ["127.0.0.1", "[::1]"] {
+            servers.push(loop {
+                let port = ports.next().expect("the range has a free port");
+                if let Ok(server) = TcpListener::bind(format!("{ip}:{port}")).await {
+                    break server;
+                }
+            });
+        }
+        // The quickest of a few: a busy machine can hold up any one.
+        let mut quickest = Duration::MAX;
+        for _ in 0..3 {
+            let started = Instant::now();
+            let list = discovery.list(&[]).await;
+            quickest = quickest.min(started.elapsed());
+            for server in &servers {
+                let url = format!("http://{}", server.local_addr().unwrap());
+                let mut listed = list.iter().flat_map(|project| &project.servers);
+                assert!(listed.any(|entry| entry.url == url), "{url}: {list:?}");
+            }
+        }
+        println!("a scan of the default range took {quickest:?}");
+        assert!(quickest < Duration::from_secs(2), "{quickest:?}");
     }
 
     struct PortEngine([u16; 1]);
