@@ -111,7 +111,9 @@ impl Shell {
         };
         panel.listen(window, cx);
         panel.view.update(cx, |view, _| view.set_facts(facts));
-        self.notes_visible.then(|| panel.view.clone())
+        let view = panel.view.clone();
+        // A draft of the window's own tab can come in late and open the panel.
+        (self.notes_visible && self.takes_notes()).then_some(view)
     }
 
     fn notes_event(

@@ -175,6 +175,12 @@ impl RemoteEndpoint {
         Watch::open(self.shared().await?, session, tab).await
     }
 
+    /// As [`Endpoint::for_person`], on the shared connection: every call of
+    /// the client is to the service that answered its first one.
+    pub async fn for_person(&self) -> Result<Client> {
+        self.shared().await
+    }
+
     /// As [`Endpoint::driver`]: a connection of its own, which gives the tab
     /// it drives back when it closes.
     pub async fn driver(&self) -> Result<Client> {

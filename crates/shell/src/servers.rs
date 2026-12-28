@@ -6,11 +6,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clast_browser_sdk::{Error, RemoteEndpoint, RemoteFailure, SessionInfo};
+use clast_browser_sdk::{Client, Error, RemoteEndpoint, RemoteFailure, SessionInfo};
 use tokio::process::Command;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use crate::sessions::POLL_EVERY;
+use crate::sessions::{Change, POLL_EVERY, SessionKey};
 
 /// In the state directory. The service does not read it.
 const FILE: &str = "shell-servers.json";
@@ -78,7 +78,18 @@ pub fn load(dir: &Path) -> Result<Vec<Server>, String> {
         .collect()
 }
 
-pub fn save(dir: &Path, servers: &[Server]) -> Result<(), String> {
+/// Makes `edit` to the kept list. Another app can keep its own changes there
+/// too, so each is made to the list as it is now, one app at a time.
+pub fn change(dir: &Path, edit: impl FnOnce(&mut Vec<Server>)) -> Result<(), String> {
+    let failed = |error: std::io::Error| format!("Could not save your servers: {error}");
+    let lock = std::fs::File::create(dir.join(format!("{FILE}.lock"))).map_err(failed)?;
+    lock.lock().map_err(failed)?;
+    let mut servers = load(dir)?;
+    edit(&mut servers);
+    save(dir, &servers).map_err(failed)
+}
+
+fn save(dir: &Path, servers: &[Server]) -> std::io::Result<()> {
     let servers: Vec<_> = servers
         .iter()
         .map(|server| {
@@ -90,9 +101,8 @@ pub fn save(dir: &Path, servers: &[Server]) -> Result<(), String> {
     let text = format!("{:#}\n", serde_json::json!({ "servers": servers }));
     // Whole or not at all: a half written list could not be read again.
     let new = dir.join(format!("{FILE}.new"));
-    std::fs::write(&new, text)
-        .and_then(|()| std::fs::rename(&new, dir.join(FILE)))
-        .map_err(|error| format!("Could not save your servers: {error}"))
+    std::fs::write(&new, text)?;
+    std::fs::rename(&new, dir.join(FILE))
 }
 
 /// What a server last answered.
@@ -152,29 +162,25 @@ pub async fn follow(
     let mut login = None;
     let mut wait = POLL_EVERY;
     loop {
-        let listed = tokio::select! {
-            () = answers.closed() => return,
-            listed = endpoint.list_sessions() => listed,
-        };
-        let answer = match listed {
-            Ok(list) => {
+        let asking = async {
+            let answer = ask(&endpoint, &mut login).await;
+            let failed = matches!(answer, Answer::Failed(_));
+            if !failed {
                 wait = POLL_EVERY;
-                if list.is_empty() && login.is_none() {
-                    login = endpoint.login().await;
-                }
-                let login = login.clone();
-                Answer::Sessions { list, login }
             }
-            Err(error) => Answer::Failed(Failure::new(endpoint.server(), &error)),
+            answers.send_if_modified(|last| {
+                let changed = last.as_ref() != Some(&answer);
+                *last = Some(answer);
+                changed
+            });
+            tokio::time::sleep(wait).await;
+            if failed {
+                wait = (wait * 2).min(ASK_AGAIN_WITHIN);
+            }
         };
-        let failed = matches!(answer, Answer::Failed(_));
-        answers.send_if_modified(|last| {
-            let changed = last.as_ref() != Some(&answer);
-            *last = Some(answer);
-            changed
-        });
         tokio::select! {
             () = answers.closed() => return,
+            // Also in the middle of an attempt that hangs.
             () = again.notified() => {
                 wait = POLL_EVERY;
                 // The same answer once more is an answer too.
@@ -183,13 +189,76 @@ pub async fn follow(
                     false
                 });
             }
-            () = tokio::time::sleep(wait) => {
-                if failed {
-                    wait = (wait * 2).min(ASK_AGAIN_WITHIN);
-                }
-            }
+            () = asking => {}
         }
     }
+}
+
+/// `login` is kept until the next failure: the person may set another one up
+/// before the server is reached again.
+async fn ask(endpoint: &RemoteEndpoint, login: &mut Option<String>) -> Answer {
+    match endpoint.list_sessions().await {
+        Ok(list) => {
+            if list.is_empty() && login.is_none() {
+                *login = endpoint.login().await;
+            }
+            let login = login.clone();
+            Answer::Sessions { list, login }
+        }
+        Err(error) => {
+            *login = None;
+            Answer::Failed(Failure::new(endpoint.server(), &error))
+        }
+    }
+}
+
+/// A change to a session on a server, and who waits for what came of it.
+pub struct Asked {
+    pub session: SessionKey,
+    pub change: Change,
+    pub done: oneshot::Sender<Result<(), String>>,
+}
+
+/// Has the server do what the person asks for, one after the other: an Undo
+/// that overtook its End would find nothing to take back.
+pub async fn change_sessions(
+    endpoint: RemoteEndpoint,
+    again: Arc<Notify>,
+    mut asked: mpsc::UnboundedReceiver<Asked>,
+) {
+    while let Some(Asked {
+        session,
+        change,
+        done,
+    }) = asked.recv().await
+    {
+        done.send(change_session(&endpoint, &session, &change).await)
+            .ok();
+        again.notify_one();
+    }
+}
+
+async fn change_session(
+    endpoint: &RemoteEndpoint,
+    session: &SessionKey,
+    change: &Change,
+) -> Result<(), String> {
+    let refused = |error: &Error| change.refused(error);
+    let mut client = endpoint.for_person().await.map_err(|e| refused(&e))?;
+    match (still_there(&mut client, session).await, change) {
+        (Ok(true), _) => change.run(&mut client).await,
+        (Ok(false), Change::End(_) | Change::DeleteSpace(_)) => Ok(()),
+        (Ok(false), _) => Err("The session is gone.".into()),
+        (Err(error), _) => Err(refused(&error)),
+    }
+}
+
+/// Whether the service on `client` has this very session. One that restarted
+/// since the person saw the list gives the id to another.
+pub async fn still_there(client: &mut Client, session: &SessionKey) -> Result<bool, Error> {
+    let list = client.browser().list_sessions().await?;
+    let same = |s: &SessionInfo| s.id == session.id && s.created_ms == session.created_ms;
+    Ok(list.iter().any(same))
 }
 
 /// A computer of the person's Tailscale network.
@@ -245,17 +314,15 @@ fn on_tailnet() -> bool {
         return false;
     }
     let (mut next, mut found) = (first, false);
-    // SAFETY: each entry, its name and its address live until the list is
-    // freed. An address of the family `AF_INET` is a `sockaddr_in`.
+    // SAFETY: each entry and its address live until the list is freed. An
+    // address of the family `AF_INET6` is a `sockaddr_in6`.
     unsafe {
         while let Some(entry) = next.as_ref() {
-            let name = std::ffi::CStr::from_ptr(entry.ifa_name);
             if let Some(address) = entry.ifa_addr.as_ref()
-                && i32::from(address.sa_family) == libc::AF_INET
+                && i32::from(address.sa_family) == libc::AF_INET6
             {
-                let address = &*entry.ifa_addr.cast::<libc::sockaddr_in>();
-                let bits = u32::from_be(address.sin_addr.s_addr);
-                found |= is_tailnet(&name.to_string_lossy(), bits.into());
+                let address = &*entry.ifa_addr.cast::<libc::sockaddr_in6>();
+                found |= is_tailnet(address.sin6_addr.s6_addr.into());
             }
             next = entry.ifa_next;
         }
@@ -270,12 +337,11 @@ fn on_tailnet() -> bool {
     true
 }
 
-/// Tailscale gives out addresses of 100.64.0.0/10, on a tunnel. So can a
-/// provider, but not on one.
+/// Whether `address` is of fd7a:115c:a1e0::/48, which is Tailscale's own. Its
+/// IPv4 addresses are of a range that providers and other tunnels use too.
 #[cfg(target_os = "macos")]
-fn is_tailnet(interface: &str, address: std::net::Ipv4Addr) -> bool {
-    let [first, second, ..] = address.octets();
-    interface.starts_with("utun") && first == 100 && second & 0xc0 == 64
+fn is_tailnet(address: std::net::Ipv6Addr) -> bool {
+    address.segments().starts_with(&[0xfd7a, 0x115c, 0xa1e0])
 }
 
 /// The devices of `tailscale status --json` that can be a server, those
@@ -320,6 +386,37 @@ fn listed_devices(status: &[u8]) -> Vec<Device> {
 mod tests {
     use super::*;
 
+    /// An attempt can hang for a minute.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn asking_again_does_not_wait_for_an_attempt_that_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let hangs = format!("echo start >> '{}'; exec sleep 60", log.display());
+        let endpoint = Server::new("devbox").endpoint().unwrap();
+        let endpoint = endpoint.with_ssh("/bin/sh", ["-c", &hangs]);
+        let (again, (answers, answered)) = (Arc::new(Notify::new()), watch::channel(None));
+        let following = tokio::spawn(follow(endpoint, again.clone(), answers));
+        let started = async |times: usize| {
+            let count = || std::fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+            let waiting = async {
+                while count() < times {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .expect("another attempt starts");
+        };
+        started(1).await;
+        again.notify_one();
+        started(2).await;
+        // Nor does the end of the list.
+        drop(answered);
+        let ended = tokio::time::timeout(Duration::from_secs(10), following).await;
+        ended.expect("it ends with the server").unwrap();
+    }
+
     #[test]
     fn servers_are_kept_and_a_broken_list_is_not_taken_for_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -356,11 +453,25 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn only_a_tunnel_with_a_tailscale_address_is_a_tailnet() {
-        let on = |interface, address: [u8; 4]| is_tailnet(interface, address.into());
-        assert!(on("utun4", [100, 64, 0, 1]) && on("utun4", [100, 127, 9, 9]));
-        assert!(!on("utun4", [100, 128, 0, 1]) && !on("utun4", [10, 64, 0, 1]));
-        assert!(!on("en0", [100, 64, 0, 1]));
+    fn only_an_address_of_tailscales_own_is_a_tailnet() {
+        assert!(is_tailnet("fd7a:115c:a1e0::1".parse().unwrap()));
+        for other in ["fd7a:115c:a1e1::1", "fe80::1", "::ffff:100.64.0.1"] {
+            assert!(!is_tailnet(other.parse().unwrap()), "{other}");
+        }
+    }
+
+    /// Two apps have the same list. Neither writes what it read at its start.
+    #[test]
+    fn a_change_keeps_what_another_app_added() {
+        let dir = tempfile::tempdir().unwrap();
+        change(dir.path(), |servers| servers.push(Server::new("one"))).unwrap();
+        change(dir.path(), |servers| servers.push(Server::new("two"))).unwrap();
+        change(dir.path(), |servers| servers[0].open = false).unwrap();
+        let kept = load(dir.path()).unwrap();
+        assert_eq!((kept[0].open, kept[1].name.as_str()), (false, "two"));
+        std::fs::write(dir.path().join(FILE), "{").unwrap();
+        assert!(change(dir.path(), Vec::clear).is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join(FILE)).unwrap(), "{");
     }
 
     #[test]

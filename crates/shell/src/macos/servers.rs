@@ -115,16 +115,17 @@ mod tests {
 
     use clast_browser_engine_fake::{DrivingEngine, KeyLog};
     use clast_browser_sdk::{
-        BridgeOptions, Client, DriveInput, Endpoint, ErrorCode, RemoteEndpoint, Tab,
+        BridgeOptions, Client, DriveInput, Endpoint, ErrorCode, RemoteEndpoint, SessionState, Tab,
     };
     use gpui::TestAppContext;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
 
-    use super::super::watch::{DriveCommand, Stream};
-    use super::super::{Command, start_test_service_with};
+    use super::super::watch::{DriveCommand, Stream, WatchStart, WatchUpdate};
+    use super::super::{Command, Update, start_test_service_with};
     use super::*;
-    use crate::servers::Server;
+    use crate::servers::{Asked, Server, change_sessions};
+    use crate::sessions::{Change, SessionKey};
     use crate::ui::servers::Servers;
 
     /// A machine with a service of its own and an agent with a tab.
@@ -238,6 +239,69 @@ mod tests {
         }
     }
 
+    /// An Undo clicked right after End comes after it, and none of them, nor a
+    /// watch, is about a session that got the id since it was listed.
+    #[test]
+    fn changes_come_in_turn_and_only_to_the_session_that_was_listed() {
+        let machine = Machine::new();
+        let endpoint = ssh(&Server::new(&machine.name())).unwrap();
+        machine.runtime.block_on(async {
+            let listed = endpoint.list_sessions().await.unwrap().remove(0);
+            let key = |created_ms| SessionKey {
+                id: listed.id.clone(),
+                created_ms,
+            };
+            let (now, before) = (key(listed.created_ms), key(listed.created_ms - 1));
+            let (changes, asked) = mpsc::unbounded_channel();
+            tokio::spawn(change_sessions(endpoint.clone(), Arc::default(), asked));
+            let ask = |session: &SessionKey, change: fn(String) -> Change| {
+                let (done, answer) = oneshot::channel();
+                let asked = Asked {
+                    session: session.clone(),
+                    change: change(session.id.clone()),
+                    done,
+                };
+                changes.send(asked).ok().unwrap();
+                async move { answer.await.unwrap() }
+            };
+            let state = async || endpoint.list_sessions().await.unwrap()[0].state;
+
+            let (end, undo) = (ask(&now, Change::End), ask(&now, Change::CancelEnd));
+            assert_eq!((end.await, undo.await), (Ok(()), Ok(())));
+            assert_eq!(state().await, SessionState::Active);
+
+            assert_eq!(ask(&before, Change::End).await, Ok(()), "it is gone");
+            assert!(ask(&before, Change::CancelEnd).await.is_err());
+            assert_eq!(state().await, SessionState::Active, "the new one goes on");
+
+            let (updates, mut told) = mpsc::channel(8);
+            let (_stop, stop) = oneshot::channel();
+            let (_drive, drive) = mpsc::unbounded_channel();
+            let start = WatchStart {
+                server: Some((endpoint.clone(), before.created_ms)),
+                session: before.id,
+                tab: machine.tab.clone(),
+                slot: Arc::default(),
+                stop,
+                drive,
+                files: None,
+            };
+            let nowhere = Endpoint {
+                socket: "none".into(),
+                state_dir: None,
+                token: None,
+                host_token: None,
+            };
+            let _stream = Stream::start(&nowhere, start, updates);
+            match told.recv().await {
+                Some(Update::Watch(_, WatchUpdate::Ended(why))) => {
+                    assert_eq!(why, "The watched session ended.");
+                }
+                _ => panic!("nothing of the new session shows"),
+            }
+        });
+    }
+
     /// Two servers and this computer have the same session and tab ids. The
     /// person's input reaches the tab they see, and a server hears nothing
     /// but what a viewer asks.
@@ -252,7 +316,7 @@ mod tests {
         assert_eq!((&one.session, &one.tab), (&two.session, &two.tab));
         let kept = [&one, &two].map(|machine| Server::new(&machine.name()));
         let state: &Path = here.path();
-        crate::servers::save(state, &kept).unwrap();
+        crate::servers::change(state, |servers| servers.extend(kept)).unwrap();
 
         let (dir, tasks) = (Some(state.to_owned()), runtime.handle().clone());
         let servers = cx.new(|cx| Servers::new(dir, tasks, ssh, cx));
@@ -292,7 +356,7 @@ mod tests {
         cx.run_until_parked();
         let start = watched();
         assert!(start.files.is_none(), "it gets no file from here");
-        assert_eq!(start.server.as_ref().unwrap().server(), two.name());
+        assert_eq!(start.server.as_ref().unwrap().0.server(), two.name());
         let (updates, mut shown) = mpsc::channel(32);
         let stream = {
             let _entered = runtime.enter();

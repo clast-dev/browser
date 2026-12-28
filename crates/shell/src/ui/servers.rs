@@ -20,11 +20,11 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::sessions::{Hint, Layout, SECTION_HEIGHT, SessionsEvent, SessionsView};
 use super::theme;
-use crate::servers::{self, Answer, Device, Failure, Server};
+use crate::servers::{self, Answer, Asked, Device, Failure, Server};
 use crate::sessions::{Change, SessionKey};
 
 /// The servers of the app, which every window shows: one connection to each,
@@ -34,7 +34,7 @@ pub(crate) struct Servers {
     dir: Option<PathBuf>,
     tasks: Handle,
     entries: Vec<Entry>,
-    /// Why the kept list could not be read. It is not written then.
+    /// Why the kept list, or a server in it, could not be read.
     unread: Option<String>,
     next: u64,
     /// [`Server::endpoint`], but for tests.
@@ -49,6 +49,9 @@ struct Entry {
     /// `None` until it answered.
     answer: Option<Answer>,
     again: Arc<Notify>,
+    /// Its sessions' changes, from every window in the order they were made.
+    /// Those asked for before the server left the list still reach it.
+    changes: mpsc::UnboundedSender<Asked>,
     _answers: Task<()>,
 }
 
@@ -86,9 +89,10 @@ impl Servers {
         match kept {
             Ok(kept) => {
                 for server in kept {
-                    // One that `ssh` cannot take was written by hand.
-                    if let Err(why) = this.connect(this.entries.len(), server, cx) {
-                        this.unread = Some(why);
+                    match connect(&server) {
+                        Ok(endpoint) => this.follow(this.entries.len(), server, endpoint, cx),
+                        // One that `ssh` cannot take was written by hand.
+                        Err(why) => this.unread = Some(why),
                     }
                 }
             }
@@ -98,17 +102,23 @@ impl Servers {
     }
 
     /// Puts `server` at `place` and asks it for its sessions from now on.
-    fn connect(
+    fn follow(
         &mut self,
         place: usize,
         server: Server,
+        endpoint: RemoteEndpoint,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let endpoint = (self.connect)(&server)?;
+    ) {
         let again = Arc::new(Notify::new());
         let (answers, mut answered) = watch::channel(None);
         self.tasks
             .spawn(servers::follow(endpoint.clone(), again.clone(), answers));
+        let (changes, asked) = mpsc::unbounded_channel();
+        self.tasks.spawn(servers::change_sessions(
+            endpoint.clone(),
+            again.clone(),
+            asked,
+        ));
         self.next += 1;
         let id = self.next;
         let reading = cx.spawn(async move |this, cx| {
@@ -131,11 +141,11 @@ impl Servers {
             endpoint,
             answer: None,
             again,
+            changes,
             _answers: reading,
         };
         self.entries.insert(place, entry);
         cx.notify();
-        Ok(())
     }
 
     fn entry(&self, id: u64) -> Option<&Entry> {
@@ -146,15 +156,13 @@ impl Servers {
         self.entries.iter_mut().find(|entry| entry.id == id)
     }
 
-    fn save(&self) -> Result<(), String> {
-        if let Some(why) = &self.unread {
-            return Err(why.clone());
+    /// Makes `edit` to the kept list. What the app shows changes only after
+    /// that: a server that could not be kept would be gone at the next start.
+    fn keep(&self, edit: impl FnOnce(&mut Vec<Server>)) -> Result<(), String> {
+        match &self.dir {
+            Some(dir) => servers::change(dir, edit),
+            None => Ok(()),
         }
-        let Some(dir) = &self.dir else {
-            return Ok(());
-        };
-        let servers: Vec<_> = self.entries.iter().map(|e| e.server.clone()).collect();
-        servers::save(dir, &servers)
     }
 
     fn add(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
@@ -165,11 +173,15 @@ impl Servers {
         if self.entries.iter().any(|entry| entry.server.name == name) {
             return Err(format!("{name} is in the list already."));
         }
-        if let Some(why) = &self.unread {
-            return Err(why.clone());
-        }
-        self.connect(self.entries.len(), Server::new(name), cx)?;
-        self.save()
+        let server = Server::new(name);
+        let endpoint = (self.connect)(&server)?;
+        self.keep(|kept| {
+            if kept.iter().all(|kept| kept.name != name) {
+                kept.push(server.clone());
+            }
+        })?;
+        self.follow(self.entries.len(), server, endpoint, cx);
+        Ok(())
     }
 
     /// Looks for `clast-browser` at `path` on the server from now on.
@@ -182,23 +194,40 @@ impl Servers {
             browser: (!path.is_empty()).then(|| path.to_owned()),
             ..self.entries[place].server.clone()
         };
+        let endpoint = (self.connect)(&server)?;
+        self.keep(|kept| {
+            for kept in kept.iter_mut().filter(|kept| kept.name == server.name) {
+                kept.browser.clone_from(&server.browser);
+            }
+        })?;
         self.entries.remove(place);
-        self.connect(place, server, cx)?;
-        self.save()
+        self.follow(place, server, endpoint, cx);
+        Ok(())
     }
 
     fn remove(&mut self, id: u64, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(name) = self.entry(id).map(|entry| entry.server.name.clone()) else {
+            return Ok(());
+        };
+        self.keep(|kept| kept.retain(|kept| kept.name != name))?;
         self.entries.retain(|entry| entry.id != id);
         cx.notify();
-        self.save()
+        Ok(())
     }
 
+    /// Shows or folds the server's sessions, also when that cannot be kept.
     fn toggle(&mut self, id: u64, cx: &mut Context<Self>) -> Result<(), String> {
-        if let Some(entry) = self.entry_mut(id) {
-            entry.server.open = !entry.server.open;
-            cx.notify();
-        }
-        self.save()
+        let Some(entry) = self.entry_mut(id) else {
+            return Ok(());
+        };
+        entry.server.open = !entry.server.open;
+        let Server { name, open, .. } = entry.server.clone();
+        cx.notify();
+        self.keep(|kept| {
+            for kept in kept.iter_mut().filter(|kept| kept.name == name) {
+                kept.open = open;
+            }
+        })
     }
 
     /// Asks a server that failed now, not when its turn comes.
@@ -210,23 +239,25 @@ impl Servers {
         }
     }
 
-    /// Has the server do `change`, and says why it did not.
+    /// Has the server do `change` to `session` after what it was asked for
+    /// before, and says why it did not.
     fn ask(
         &self,
         id: u64,
+        session: SessionKey,
         change: Change,
     ) -> Option<impl Future<Output = Result<(), String>> + use<>> {
-        let entry = self.entry(id)?;
-        let (endpoint, again) = (entry.endpoint.clone(), entry.again.clone());
-        let asked = self.tasks.spawn(async move {
-            let done = match endpoint.driver().await {
-                Ok(mut client) => change.run(&mut client).await,
-                Err(error) => Err(change.refused(&error)),
-            };
-            again.notify_one();
-            done
-        });
-        Some(async move { asked.await.unwrap_or_else(|error| Err(error.to_string())) })
+        let (done, answer) = oneshot::channel();
+        let asked = Asked {
+            session,
+            change,
+            done,
+        };
+        self.entry(id)?.changes.send(asked).ok()?;
+        Some(async move {
+            let gone = |_| Err("The connection to the server ended.".to_owned());
+            answer.await.unwrap_or_else(gone)
+        })
     }
 }
 
@@ -397,8 +428,21 @@ impl ServersView {
     }
 
     fn ask(&mut self, id: u64, change: Change, cx: &mut Context<Self>) {
-        let Some(asked) = self.servers.read(cx).ask(id, change.clone()) else {
+        let Some(section) = self.sections.iter().find(|s| s.id == id) else {
             return;
+        };
+        let listed = section.sessions.read(cx).list().unwrap_or_default();
+        let session = listed.iter().find(|session| session.id == change.session());
+        let session = session.map(|session| SessionKey {
+            id: session.id.clone(),
+            created_ms: session.created_ms,
+        });
+        let servers = self.servers.read(cx);
+        let Some(asked) = session.and_then(|session| servers.ask(id, session, change.clone()))
+        else {
+            let sessions = section.sessions.clone();
+            sessions.update(cx, |sessions, cx| sessions.failed(&change, cx));
+            return self.report(Err("The session is gone.".into()), cx);
         };
         cx.spawn(async move |view, cx| {
             let done = asked.await;
@@ -912,18 +956,17 @@ mod tests {
         window.run_until_parked();
     }
 
-    fn sessions(needs: bool) -> Answer {
-        let requests = match needs {
-            true => serde_json::json!([{"tab": "t1", "request": "h1", "reason": "login",
-                                        "since_ms": 0}]),
-            false => serde_json::json!([]),
-        };
-        let session: SessionInfo = serde_json::from_value(serde_json::json!({
-            "id": "w1", "created_ms": 0, "agents": 1, "tabs": 1, "provenance": "explicit",
-            "state": "active", "engine": "chromium", "mode": "headless", "open_tabs": ["t1"],
-            "human_requests": requests,
+    /// The session `w1` with the tab `t1`, made at this time.
+    fn session(created_ms: u64) -> SessionInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": "w1", "created_ms": created_ms, "agents": 1, "tabs": 1,
+            "provenance": "explicit", "state": "active", "engine": "chromium",
+            "mode": "headless", "open_tabs": ["t1"],
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn sessions(session: SessionInfo) -> Answer {
         Answer::Sessions {
             list: vec![session],
             login: None,
@@ -1003,9 +1046,17 @@ mod tests {
     fn what_the_person_does_is_for_the_server_they_did_it_on(cx: &mut TestAppContext) {
         let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
         let (view, events, window) = open(dir.path(), &runtime, cx);
+        let mut asked = Vec::new();
         for (place, name) in ["one", "two"].into_iter().enumerate() {
             add(&view, name, window);
-            answer(&view, place, sessions(false), window);
+            answer(&view, place, sessions(session(place as u64)), window);
+            let (changes, received) = mpsc::unbounded_channel();
+            view.update(window, |view, cx| {
+                view.servers.update(cx, |servers, _| {
+                    servers.entries[place].changes = changes;
+                });
+            });
+            asked.push(received);
         }
         events.take();
         let ids = window.read(|cx| {
@@ -1036,6 +1087,14 @@ mod tests {
             })
         };
         assert_eq!(rows(window), [1, 0], "ended on the second alone");
+        assert!(asked[0].try_recv().is_err());
+        let end = asked[1].try_recv().unwrap();
+        assert_eq!(end.change, Change::End("w1".into()));
+        assert_eq!(end.session.created_ms, 1, "the very session in the row");
+        end.done.send(Err("no".into())).unwrap();
+        window.run_until_parked();
+        assert_eq!(rows(window), [1, 1], "the row is back");
+        assert!(matches!(&events.take()[..], [ServersEvent::Failed(why)] if why == "no"));
 
         click(window, "remove-two");
         assert!(matches!(events.take()[..], [ServersEvent::Removed(ServerId(id))] if id == ids[1]));
@@ -1047,7 +1106,7 @@ mod tests {
         let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
         let (view, events, window) = open(dir.path(), &runtime, cx);
         add(&view, "devbox", window);
-        answer(&view, 0, sessions(false), window);
+        answer(&view, 0, sessions(session(0)), window);
         assert!(window.debug_bounds("server-failure").is_none());
         let failure = |needs_path| {
             Answer::Failed(Failure {
@@ -1076,6 +1135,36 @@ mod tests {
             ),
             "nothing of the old connection shows any longer"
         );
+    }
+
+    /// It shows only in the app that hosts it, on the server.
+    #[gpui::test]
+    fn a_space_on_a_server_offers_no_tab_to_watch(cx: &mut TestAppContext) {
+        let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
+        let (view, _, window) = open(dir.path(), &runtime, cx);
+        add(&view, "devbox", window);
+        let space = SessionInfo {
+            space: Some("/src/shop".into()),
+            ..session(0)
+        };
+        answer(&view, 0, sessions(space), window);
+        assert!(window.debug_bounds("session-w1").is_some());
+        assert!(window.debug_bounds("watch-w1-t1-hint").is_none());
+    }
+
+    #[gpui::test]
+    fn a_change_that_cannot_be_kept_is_not_made(cx: &mut TestAppContext) {
+        let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
+        let (view, events, window) = open(dir.path(), &runtime, cx);
+        add(&view, "devbox", window);
+        events.take();
+        // In the way of the file that is written first.
+        std::fs::create_dir(dir.path().join("shell-servers.json.new")).unwrap();
+        click(window, "remove-devbox");
+        assert!(matches!(events.take()[..], [ServersEvent::Failed(_)]));
+        add(&view, "other", window);
+        assert!(window.read(|cx| view.read(cx).form.as_ref().unwrap().error.is_some()));
+        assert_eq!(names(&view, window), ["devbox"]);
     }
 
     #[gpui::test]

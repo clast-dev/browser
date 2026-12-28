@@ -201,6 +201,14 @@ impl SessionsView {
             sessions::add_stats(&mut groups, stats);
         }
         sessions::add_backstage(&mut groups, self.listed(), |id| (self.backstage)(cx, id));
+        if self.server.is_some() {
+            // A space shows in the app that hosts it, and this one hosts none
+            // of a server's.
+            let rows = groups.active.iter_mut().chain(&mut groups.settled);
+            for row in rows.filter(|row| row.space) {
+                row.watchable.clear();
+            }
+        }
         if self.layout == Layout::Page {
             sessions::add_settled(&mut groups, self.listed());
             for rows in [&mut groups.active, &mut groups.settled] {

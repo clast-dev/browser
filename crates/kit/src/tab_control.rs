@@ -238,6 +238,12 @@ pub trait Drive: Send {
     /// Whether the person has the tab.
     fn driving(&self) -> bool;
 
+    /// Ends when the person lost the tab with no input to find out by, with
+    /// why. The frames can come over another connection and go on.
+    fn lost(&self) -> impl Future<Output = String> + Send {
+        std::future::pending()
+    }
+
     /// Whether a press or a key takes a tab nobody drives. Otherwise only
     /// [`Drive::take`] does, and input to such a tab goes nowhere.
     fn taken_by_input(&self) -> bool {
@@ -492,6 +498,16 @@ impl Control {
                 },
                 () = tokio::time::sleep(VIEW_RETRY), if self.view.is_some() => {
                     self.lay_out(driver).await;
+                    continue;
+                }
+                message = driver.lost() => {
+                    driver.hang_up();
+                    // The poll puts away what the drive left in the window.
+                    if !window.update(Update::DriveFailed(message)).await
+                        || !self.step(None, driver, window).await
+                    {
+                        return false;
+                    }
                     continue;
                 }
             };
