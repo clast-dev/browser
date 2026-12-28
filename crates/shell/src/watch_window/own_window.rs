@@ -1708,6 +1708,7 @@ mod tests {
                 tab: Tab("t0".into()),
                 origin: format!("https://{}.test", "w".repeat(60)),
                 want: AppWant::Download { url, filename },
+                by_person: true,
             };
             files.hear(news, cx);
         });
