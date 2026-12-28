@@ -2025,7 +2025,17 @@ impl Service {
             tab: tab.to_owned(),
             first: None,
         };
-        let first = self.watch_frame(&watching, conn).await?;
+        // A window starts to watch a tab as it sends it somewhere, and the
+        // engine has no picture of a page between documents.
+        let started = tokio::time::Instant::now();
+        let first = loop {
+            match self.watch_frame(&watching, conn).await {
+                Err(e) if e.code == ErrorCode::Engine && started.elapsed() < FIRST_FRAME_WITHIN => {
+                    tokio::time::sleep(FIRST_FRAME_RETRY).await;
+                }
+                first => break first?,
+            }
+        };
         watching.first = Some(self.measured(&watching, first).await);
         Ok(watching)
     }
@@ -9886,6 +9896,11 @@ fn json_line(msg: &ServerMessage) -> std::io::Result<Vec<u8>> {
 async fn send(write: &mut WriteHalf, msg: &ServerMessage) -> std::io::Result<()> {
     write.write_all(&json_line(msg)?).await
 }
+
+/// How long the start of a watch tries for its first frame while the engine
+/// has none, and the wait between two tries.
+const FIRST_FRAME_WITHIN: Duration = Duration::from_secs(5);
+const FIRST_FRAME_RETRY: Duration = Duration::from_millis(20);
 
 /// Frames a second of a watch when `view.watch_fps` cannot be read.
 const WATCH_FPS: usize = 5;
