@@ -850,8 +850,7 @@ fn processes(firefox: &Firefox, names: &[&str]) -> Vec<u32> {
 /// next page. A page loaded in one before Firefox knows of its end crashes too
 /// (#1070), so this waits until Firefox has taken them all off the process list.
 async fn crash(firefox: &Firefox, context: &FirefoxContext, tab: &TabId) {
-    let names = ["Isolated Web", "Web Content"];
-    let pages = processes(firefox, &names);
+    let pages = processes(firefox, &["Isolated Web", "Web Content"]);
     let killed = std::process::Command::new("kill")
         .arg("-KILL")
         .args(pages.iter().map(u32::to_string))
@@ -859,10 +858,15 @@ async fn crash(firefox: &Firefox, context: &FirefoxContext, tab: &TabId) {
         .unwrap();
     assert!(killed.success());
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let listed = || processes(firefox, &names).iter().any(|p| pages.contains(p));
-    while !context.crashed(tab).await.unwrap() || listed() {
+    loop {
+        let told = context.crashed(tab).await.unwrap();
+        let listed = |pid: &&u32| std::path::Path::new(&format!("/proc/{pid}")).exists();
+        let left: Vec<&u32> = pages.iter().filter(listed).collect();
+        if told && left.is_empty() {
+            return;
+        }
         let late = std::time::Instant::now() > deadline;
-        assert!(!late, "the crash is not told");
+        assert!(!late, "told of the crash: {told}, still listed: {left:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
