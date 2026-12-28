@@ -285,12 +285,17 @@ impl Render for HomeView {
     }
 }
 
-/// The title of the page that a tab of `tabs` shows at `url`.
-pub(crate) fn page_title<'a>(tabs: &'a [TabRow], url: &str) -> Option<&'a str> {
+/// The title of the page that a tab of `tabs` shows at `url`. `failed` tells
+/// which tabs did not load.
+pub(crate) fn page_title<'a>(
+    tabs: &'a [TabRow],
+    failed: impl Fn(&TabRow) -> bool,
+    url: &str,
+) -> Option<&'a str> {
     let url = url.trim_end_matches('/');
     let tab = tabs.iter().find(|tab| {
         !tab.loading
-            && tab.navigation_error.is_none()
+            && !failed(tab)
             && tab.url.trim_end_matches('/') == url
             && !tab.title.trim().is_empty()
     });
@@ -476,12 +481,14 @@ mod tests {
         let mut tab = TabRow::new(clast_browser_sdk::Tab("t1".into()));
         tab.url = "http://localhost:3001/".into();
         tab.title = "Atlas".into();
-        let title = |tab: &TabRow| {
-            page_title(std::slice::from_ref(tab), "http://localhost:3001").map(str::to_owned)
+        let title = |tab: &TabRow, failed: bool| {
+            let tabs = std::slice::from_ref(tab);
+            page_title(tabs, |_| failed, "http://localhost:3001").map(str::to_owned)
         };
-        assert_eq!(title(&tab).as_deref(), Some("Atlas"));
+        assert_eq!(title(&tab, false).as_deref(), Some("Atlas"));
+        assert_eq!(title(&tab, true), None);
         tab.loading = true;
-        assert_eq!(title(&tab), None);
+        assert_eq!(title(&tab, false), None);
     }
 
     #[gpui::test]
