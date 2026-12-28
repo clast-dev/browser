@@ -1119,7 +1119,8 @@ impl WatchWindow {
                                     if let Some(previous) = view.frame.replace(frame) {
                                         cx.drop_image(previous.image, Some(window));
                                     }
-                                    view.close_popup_of_another_document();                                }
+                                    view.close_popup_of_another_document();
+                                }
                                 Feed::Ended(message) => view.end(message, window, cx),
                             }
                             cx.notify();
