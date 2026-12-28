@@ -2023,7 +2023,8 @@ impl Shell {
                 } else {
                     // Another try failed. What the person does meanwhile, such
                     // as help on a server, goes on.
-                    self.error = Some(error);
+                    let away = "Not connected to the browser service";
+                    self.error = Some(format!("{away}: {error}"));
                 }
                 cx.notify();
                 return;
@@ -4487,7 +4488,11 @@ mod tests {
         update(cx, Update::Disconnected("not found".into()));
         cx.read(|cx| {
             let shell = shell.read(cx);
-            assert_eq!(shell.error.as_deref(), Some("not found"));
+            let error = shell.error.as_deref();
+            assert_eq!(
+                error,
+                Some("Not connected to the browser service: not found")
+            );
             assert!(shell.notes_visible, "what is open stays");
         });
 
