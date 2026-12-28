@@ -1476,7 +1476,7 @@ impl Context for WebKitContext {
                 net.details(&request)
             })
             .await?;
-        records::hide_details(&mut details, &passwords.values());
+        shown::traffic::hide_details(&mut details, &passwords.values());
         Ok(details)
     }
 
@@ -1497,7 +1497,7 @@ impl Context for WebKitContext {
         let passwords = passwords.values();
         if !passwords.is_empty() {
             for entry in &mut traffic.recorded.entries {
-                records::hide_request(entry, &passwords);
+                shown::traffic::hide_request(entry, &passwords);
             }
         }
         Ok(traffic)
@@ -1513,18 +1513,7 @@ impl Context for WebKitContext {
                 Ok(net.brief(revision, credential_header))
             })
             .await?;
-        let passwords = passwords.values();
-        if !passwords.is_empty() {
-            for entry in &mut brief.entries {
-                records::hide_request(&mut entry.request, &passwords);
-                if let Some(url) = &mut entry.document_url {
-                    *url = shown::hide(url, &passwords);
-                }
-            }
-            for headers in brief.credential_headers.values_mut() {
-                records::hide_headers(headers, &passwords);
-            }
-        }
+        shown::traffic::hide_brief(&mut brief, &passwords.values());
         Ok(brief)
     }
 

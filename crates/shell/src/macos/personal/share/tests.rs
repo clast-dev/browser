@@ -1,5 +1,5 @@
 use clast_browser_engine_fake::FakeEngine;
-use clast_browser_sdk::{Gesture, NoteStatus, Origin, Role, Unit, UploadSource};
+use clast_browser_sdk::{Gesture, JoinRole, NoteStatus, Origin, Role, Unit, UploadSource};
 use clast_browser_view::personal::{DriveInput, Personal};
 
 use super::*;
@@ -460,6 +460,88 @@ async fn an_agent_sees_no_password_that_the_shared_page_copied() {
     };
     assert_eq!(dialog.message.text, "Key [secret]");
     agent.answer_dialog(&tab, true, None).await.unwrap();
+    f.personal.shutdown().await;
+}
+
+/// #1021: nor does a feature let in there, which may read what the page logged
+/// and sent.
+#[tokio::test]
+async fn a_feature_sees_no_password_in_the_console_and_traffic_of_the_shared_page() {
+    const LOGIN: &str = "<!doctype html><title>Login</title>
+        <input type=password aria-label='Code' id=code>
+        <button onclick='send(code.value)'>Send</button>
+        <script>
+            async function send(value) {
+                console.log(`typed ${value}`);
+                const init = { method: 'POST', headers: { 'x-code': value }, body: value };
+                await (await fetch('/echo?q=' + value, init)).text();
+                await (await fetch('/raw?q=' + value)).arrayBuffer();
+                document.title = 'sent';
+            }
+        </script>";
+    let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", site.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = site.accept().await.unwrap();
+            let mut read = vec![0; 8 << 10];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut read).await;
+            let request = String::from_utf8_lossy(&read[..n.unwrap()]);
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            let (kind, body) = match path.split_once("?q=") {
+                Some(("/echo", q)) => ("application/json", format!("{{\"echo\":\"{q}\"}}")),
+                Some((_, q)) => ("application/octet-stream", format!("\0{q}\0")),
+                None => ("text/html", LOGIN.to_owned()),
+            };
+            let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {kind}");
+            let all = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let sent = tokio::io::AsyncWriteExt::write_all(&mut stream, all.as_bytes());
+            sent.await.unwrap();
+        }
+    });
+    let mut f = Fixture::start().await;
+    let shared = f.open().await;
+    let (mut agent, tab) = f.claim(&shared).await;
+    agent.navigate(&tab, &url).await.unwrap();
+    let field = find(&mut agent, &tab, "Code").await;
+    agent.fill(&tab, &field, "Hunter22").await.unwrap();
+    let send = find(&mut agent, &tab, "Send").await;
+    agent.click(&tab, &send).await.unwrap();
+    f.titled(&shared, "sent").await;
+
+    let mut owner = f.endpoint.driver().await.unwrap();
+    let id = owner.browser().list_sessions().await.unwrap()[0].id.clone();
+    let grant = owner
+        .browser()
+        .issue_grant(&id, "feature", JoinRole::Feature);
+    let token = grant.await.unwrap().token;
+    let mut feature = Client::connect(&f.endpoint.socket, &token).await.unwrap();
+    let console = feature.inspect().console(&tab, None).await.unwrap();
+    let console = format!("{console:?}");
+    assert!(console.contains("typed [secret]"), "{console}");
+    let network = feature.inspect().network(&tab, Default::default()).await;
+    let network = network.unwrap();
+    let request = |path: &str| {
+        let found = network.requests.iter().find(|r| r.url.contains(path));
+        found.unwrap_or_else(|| panic!("no {path} in {network:?}"))
+    };
+    let (echo, raw) = (request("/echo"), request("/raw"));
+    assert!(echo.url.ends_with("/echo?q=[secret]"), "{echo:?}");
+    let details = feature
+        .inspect()
+        .request_details(&tab, &echo.id, None)
+        .await;
+    let details = format!("{:?}", details.unwrap());
+    assert!(details.contains("x-code"), "{details}");
+    let body = feature.inspect().response_body(&tab, &echo.id, None).await;
+    let body = format!("{:?}", body.unwrap());
+    assert!(body.contains("[secret]"), "{body}");
+    let refused = feature.inspect().response_body(&tab, &raw.id, None).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("it holds a typed password"), "{refused}");
+    for shown in [console, format!("{network:?}"), details, body] {
+        assert!(!shown.contains("Hunter"), "{shown}");
+    }
     f.personal.shutdown().await;
 }
 

@@ -2,6 +2,8 @@
 //! rules of the service for a tab of its own Chromium. The app keeps the values,
 //! so it hides them itself ([`crate::Context::hidden_by_app`]).
 
+pub mod traffic;
+
 use std::collections::HashMap;
 use std::ops::Range;
 

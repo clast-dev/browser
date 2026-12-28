@@ -11,6 +11,9 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clast_browser_engine::passwords::token;
+use clast_browser_engine::shown::traffic::{
+    hide_body, hide_brief, hide_details, hide_message, hide_request,
+};
 use clast_browser_engine::shown::{hide_address, hide_described, hide_inspected, hide_shown};
 use clast_browser_engine::{
     Area as EngineArea, Capability, Context, DriveInput, Driven, EngineError, HeldKey,
@@ -958,26 +961,50 @@ impl Shared {
                 }
             }
             HostOp::Console => {
-                let log = ctx.console(page).await?;
+                let mut log = ctx.console(page).await?;
+                let passwords = ctx.typed_passwords(page).await?;
+                for message in &mut log.entries {
+                    hide_message(message, &passwords);
+                }
                 HostResult::Console {
                     messages: log.entries.into_iter().map(console_message).collect(),
                     missed_events: log.missed_events,
                 }
             }
             HostOp::Network => {
-                let log = ctx.network(page).await?;
+                let mut log = ctx.network(page).await?;
+                let passwords = ctx.typed_passwords(page).await?;
+                for request in &mut log.entries {
+                    hide_request(request, &passwords);
+                }
                 HostResult::Network {
                     requests: log.entries.into_iter().map(network_request).collect(),
                     missed_events: log.missed_events,
                 }
             }
-            HostOp::RequestDetails { request } => HostResult::RequestDetails {
-                details: Box::new(request_details(ctx.request_details(page, request).await?)),
-            },
+            HostOp::RequestDetails { request } => {
+                let mut details = ctx.request_details(page, request).await?;
+                hide_details(&mut details, &ctx.typed_passwords(page).await?);
+                HostResult::RequestDetails {
+                    details: Box::new(request_details(details)),
+                }
+            }
             HostOp::ResponseBody { request, max_bytes } => {
                 let max = usize::try_from(*max_bytes).unwrap_or(usize::MAX);
+                // Whole: a cut can go through a password.
+                let body = ctx.response_body(page, request, usize::MAX).await?;
+                let passwords = ctx.typed_passwords(page).await?;
+                // There can be megabytes of it.
+                let hiding = tokio::task::spawn_blocking(move || hide_body(body, max, &passwords));
+                let shown = hiding
+                    .await
+                    .map_err(|e| EngineError::Engine(format!("reading the body: {e}")))?;
+                let body = shown.ok_or_else(|| {
+                    let why = "it holds a typed password";
+                    EngineError::Engine(format!("body of {request} is not available: {why}"))
+                })?;
                 HostResult::ResponseBody {
-                    body: Box::new(response_body(ctx.response_body(page, request, max).await?)),
+                    body: Box::new(response_body(body)),
                 }
             }
             HostOp::TrafficPoint => HostResult::TrafficPoint {
@@ -985,7 +1012,11 @@ impl Shared {
             },
             HostOp::TrafficSince { since } => {
                 let since = since.map(engine_traffic_point);
-                let traffic = ctx.network_since(page, since).await?;
+                let mut traffic = ctx.network_since(page, since).await?;
+                let passwords = ctx.typed_passwords(page).await?;
+                for request in &mut traffic.recorded.entries {
+                    hide_request(request, &passwords);
+                }
                 let now = traffic
                     .now
                     .ok_or(EngineError::Unsupported(Capability::Traffic))?;
@@ -999,7 +1030,11 @@ impl Shared {
                 }
             }
             // The service applies its credential header predicate itself.
-            HostOp::BriefTraffic => brief_traffic(ctx.brief_traffic(page, |_| true).await?, 0),
+            HostOp::BriefTraffic => {
+                let mut brief = ctx.brief_traffic(page, |_| true).await?;
+                hide_brief(&mut brief, &ctx.typed_passwords(page).await?);
+                brief_traffic(brief, 0)
+            }
             HostOp::Locate { selector } => {
                 let found = ctx.locate(page, selector).await?;
                 HostResult::Found {
