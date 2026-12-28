@@ -68,7 +68,9 @@ mod windows {
     }
 }
 
-#[cfg(test)]
+// macOS does not answer for a port that is bound and not listening. The
+// connection times out there instead of being refused.
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use std::time::{Duration, Instant};
 

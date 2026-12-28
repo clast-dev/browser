@@ -1574,11 +1574,16 @@ impl Context for FakeContext {
         Err(EngineError::Unsupported(Capability::Input))
     }
 
+    /// A tab whose URL contains `nopicture` has none, as a page between
+    /// documents.
     async fn screenshot(&self, tab: &TabId, _: &Area) -> Result<Screenshot> {
         if !self.shows {
             return Err(EngineError::Unsupported(Capability::Screenshot));
         }
         self.log(format!("screenshot {}", tab.0));
+        if self.with_page(tab, |p| p.history[p.index].0.contains("nopicture"))? {
+            return Err(EngineError::Engine("no picture yet".into()));
+        }
         Ok(Screenshot {
             png: FAKE_PNG.to_vec(),
             revision: self.with_page(tab, |page| page.revision)?,
