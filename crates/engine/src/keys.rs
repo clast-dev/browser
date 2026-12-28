@@ -63,6 +63,18 @@ impl Chord {
         };
         self.modifiers | platform
     }
+
+    /// The picker takes unmodified or Shift-modified arrows and Enter.
+    pub fn picker_key(&self) -> Option<(&str, bool)> {
+        let key = self.key.key.as_str();
+        (!self.platform
+            && self.modifiers & !SHIFT == 0
+            && matches!(
+                key,
+                "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Enter"
+            ))
+        .then_some((key, self.modifiers & SHIFT != 0))
+    }
 }
 
 impl Chord {

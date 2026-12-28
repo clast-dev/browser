@@ -5,7 +5,7 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSButton, NSEventMask, NSEventModifierFlags, NSTextField, NSTextView, NSView,
+    NSButton, NSEventMask, NSEventModifierFlags, NSEventType, NSTextField, NSTextView, NSView,
     NSWindowOrderingMode,
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString};
@@ -14,15 +14,18 @@ use std::rc::Rc;
 
 use super::{
     Shell,
-    page_slot::{chrome_view, round_corners, slot_frame},
+    page_slot::{chrome_view, focus_chrome, round_corners, slot_frame},
     theme,
     watch::InputMonitor,
 };
 use crate::drive::view_rect;
-use crate::{NotesAction, notes::TargetBox};
+use crate::{
+    NotesAction,
+    notes::{TargetBox, composer_header},
+};
 
 const WIDTH: f64 = 280.;
-const HEIGHT: f64 = 114.;
+const HEIGHT: f64 = 133.;
 
 /// The card's size on screen; its contents are laid out in `WIDTH` by `HEIGHT`.
 fn card_size() -> (f64, f64) {
@@ -30,7 +33,7 @@ fn card_size() -> (f64, f64) {
     (WIDTH * scale, HEIGHT * scale)
 }
 
-fn beside(b: Bounds, w: f64, h: f64) -> Option<(f64, f64)> {
+fn beside(b: Bounds, w: f64, h: f64, in_row: bool) -> Option<(f64, f64)> {
     let (width, height) = card_size();
     let (right, bottom) = (w - width - 8., h - height - 8.);
     if right < 8. || bottom < 8. {
@@ -38,14 +41,18 @@ fn beside(b: Bounds, w: f64, h: f64) -> Option<(f64, f64)> {
     }
     let x = b.x.clamp(8., right);
     let y = b.y.clamp(8., bottom);
-    [
+    let mut positions = [
         (b.x + b.width + 10., y),
         (b.x - width - 10., y),
         (x, b.y + b.height + 10.),
         (x, b.y - height - 10.),
-    ]
-    .into_iter()
-    .find(|(x, y)| (8. ..=right).contains(x) && (8. ..=bottom).contains(y))
+    ];
+    if in_row {
+        positions.rotate_left(2);
+    }
+    positions
+        .into_iter()
+        .find(|(x, y)| (8. ..=right).contains(x) && (8. ..=bottom).contains(y))
 }
 
 struct Editor {
@@ -71,6 +78,25 @@ impl Editor {
                 text,
             });
         }
+    }
+
+    fn focus(&self) -> bool {
+        if !self
+            .field
+            .window()
+            .is_some_and(|window| window.makeFirstResponder(Some(&self.field)))
+        {
+            return false;
+        }
+        // Continue typing at the end, in a separate undo group.
+        if let Some(editor) = self.field.currentEditor() {
+            editor.setSelectedRange(NSRange::new(editor.string().length(), 0));
+            if let Some(view) = editor.downcast_ref::<NSTextView>() {
+                view.setAllowsUndo(true);
+                view.breakUndoCoalescing();
+            }
+        }
+        true
     }
 }
 
@@ -98,6 +124,7 @@ define_class!(
 
 pub(super) struct Composer {
     card: Retained<Card>,
+    header: Retained<NSTextField>,
     undo: Retained<NSButton>,
     add: Retained<NSButton>,
     target: Option<TargetBox>,
@@ -125,7 +152,7 @@ impl Composer {
         Some(self.card.ivars().text().trim().to_owned()).filter(|text| !text.is_empty())
     }
 
-    fn new(chrome: &NSView, tab: Tab, cx: &mut Context<Shell>) -> Self {
+    fn new(chrome: &NSView, tab: Tab, window: &Window, cx: &mut Context<Shell>) -> Self {
         let mtm = MainThreadMarker::new().expect("AppKit layout");
         let shell = cx.weak_entity();
         let app = cx.to_async();
@@ -141,6 +168,14 @@ impl Composer {
         ));
         field.setUsesSingleLineMode(false);
         field.setPlaceholderString(Some(&NSString::from_str("Write a note…")));
+        field.setToolTip(Some(&NSString::from_str(
+            "Shift-click to add or remove elements. ⌥⌘P picks with the keyboard.",
+        )));
+        let header = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        header.setFrame(NSRect::new(
+            NSPoint::new(10., 107.),
+            NSSize::new(WIDTH - 20., 19.),
+        ));
         let card = Card::alloc(mtm).set_ivars(Editor {
             field,
             send,
@@ -153,6 +188,7 @@ impl Composer {
         theme::set_layer_color(&card, theme::SURFACE_2, false);
         theme::set_layer_color(&card, theme::LINE_STRONG, true);
         card.addSubview(&card.ivars().field);
+        card.addSubview(&header);
         let button = |label: &str, action, x| {
             // SAFETY: Each selector is a one-button action on Card above.
             let button = unsafe {
@@ -172,17 +208,73 @@ impl Composer {
         let add = button("Add", sel!(addNote:), 190.);
         chrome.addSubview_positioned_relativeTo(&card, NSWindowOrderingMode::Above, None);
         let view = card.clone();
-        let keys = InputMonitor::new(NSEventMask::KeyDown, move |event| {
+        let shell = cx.weak_entity();
+        let window = window.window_handle();
+        let app = cx.to_async();
+        let enter_started_here = Cell::new(false);
+        let keys = InputMonitor::new(NSEventMask::KeyDown | NSEventMask::KeyUp, move |event| {
             if view.isHidden()
                 || view.window().map(|w| w.windowNumber()) != Some(event.windowNumber())
             {
                 return false;
             }
             let editor = view.ivars();
-            let Some(editing) = editor.field.currentEditor() else {
+            let editing = editor.field.currentEditor();
+            if matches!(event.keyCode(), 36 | 76) {
+                if event.r#type() == NSEventType::KeyUp {
+                    enter_started_here.set(false);
+                } else if event.isARepeat() {
+                    if editing.is_some() && !enter_started_here.get() {
+                        return true;
+                    }
+                } else {
+                    enter_started_here.set(editing.is_some());
+                }
+            }
+            if event.r#type() == NSEventType::KeyUp {
+                return false;
+            }
+            let flags = event.modifierFlags();
+            if flags.contains(NSEventModifierFlags::Command | NSEventModifierFlags::Option)
+                && !flags.intersects(NSEventModifierFlags::Shift | NSEventModifierFlags::Control)
+                && event
+                    .charactersIgnoringModifiers()
+                    .is_some_and(|s| s.to_string().eq_ignore_ascii_case("p"))
+            {
+                return window
+                    .update(&mut app.clone(), |_, window, cx| {
+                        shell
+                            .update(cx, |shell, cx| {
+                                let watched = shell.watched_notes().is_some();
+                                if editing.is_some() {
+                                    if !event.isARepeat() {
+                                        if watched {
+                                            focus_chrome(window);
+                                            shell.focus.focus(window, cx);
+                                        } else {
+                                            shell.focus_page(window, cx);
+                                        }
+                                    }
+                                    true
+                                } else if (watched && shell.focus.is_focused(window))
+                                    || shell.page.has_focus(window)
+                                {
+                                    if !event.isARepeat() && editor.focus() {
+                                        shell.page_should_have_focus = false;
+                                        shell.focus_page_on_mount = false;
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+            }
+            let Some(editing) = editing else {
                 return false;
             };
-            let flags = event.modifierFlags();
             if event.keyCode() == 53 {
                 (editor.send)(NotesAction::Discard(editor.tab.clone()));
                 return true;
@@ -243,6 +335,7 @@ impl Composer {
             outline,
             observer,
             card,
+            header,
             undo,
             add,
             target: None,
@@ -302,7 +395,12 @@ impl Shell {
         let Some(annotation) = notes.annotations.get(&tab.0) else {
             return;
         };
-        let (picks, moves) = (annotation.picks, annotation.moves());
+        let (picks, moves, selected, partly_added) = (
+            annotation.picks,
+            annotation.moves(),
+            annotation.selected(),
+            annotation.partly_added(),
+        );
         let target = notes.target(tab).cloned();
         if target.is_none() && !self.note_editors().contains_key(&tab.0) {
             return;
@@ -313,21 +411,26 @@ impl Shell {
         let editor = self
             .note_editors_mut()
             .entry(tab.0.clone())
-            .or_insert_with(|| Composer::new(chrome, tab.clone(), cx));
+            .or_insert_with(|| Composer::new(chrome, tab.clone(), window, cx));
         let changed = editor.target != target;
-        let focus = changed || editor.picks != picks || editor.card.isHidden();
-        editor.picks = picks;
         let controls = editor.card.ivars();
+        let history_changed = controls.boundaries.borrow().len() != moves;
+        let focus = changed || history_changed || editor.picks != picks || editor.card.isHidden();
+        editor.picks = picks;
+        controls
+            .boundaries
+            .borrow_mut()
+            .resize_with(moves, || controls.text());
         if changed {
             editor.outline.set(None);
-            // Going back must reveal the text from the earlier move, not
-            // replace it with what was typed after that move.
-            controls
-                .boundaries
-                .borrow_mut()
-                .resize_with(moves, || controls.text());
             editor.target.clone_from(&target);
         }
+        if controls.field.isEditable() == partly_added {
+            controls.field.setEditable(!partly_added);
+        }
+        editor
+            .header
+            .setStringValue(&NSString::from_str(&composer_header(selected)));
         editor.undo.setEnabled(moves > 0);
         editor.add.setEnabled(target.is_some());
         editor
@@ -344,7 +447,7 @@ impl Shell {
         }
         let placement = target.and_then(|t| {
             if !watched {
-                return beside(editor.outline.get().unwrap_or(t.bounds), w, h);
+                return beside(editor.outline.get().unwrap_or(t.bounds), w, h, t.in_row);
             }
             // A watched page does not report where a scroll moved the target.
             if moved {
@@ -366,6 +469,7 @@ impl Shell {
                 },
                 w,
                 h,
+                t.in_row,
             )
         });
         let docked = placement.is_none() || (editor.docked && !changed);
@@ -395,17 +499,7 @@ impl Shell {
             );
         }
         editor.card.setHidden(false);
-        if focus && let Some(native) = chrome.window() {
-            native.makeFirstResponder(Some(&controls.field));
-            // Refocusing a text field selects everything. Continue typing after
-            // the existing text, with a separate undo group for the new pick.
-            if let Some(field) = controls.field.currentEditor() {
-                field.setSelectedRange(NSRange::new(field.string().length(), 0));
-                if let Some(view) = field.downcast_ref::<NSTextView>() {
-                    view.setAllowsUndo(true);
-                    view.breakUndoCoalescing();
-                }
-            }
+        if focus && controls.focus() {
             self.page_should_have_focus = false;
             self.focus_page_on_mount = false;
         }
@@ -423,14 +517,27 @@ mod tests {
             width: 40.,
             height: 30.,
         };
-        let (x, y) = beside(b, 800., 600.).unwrap();
+        let (x, y) = beside(b, 800., 600., false).unwrap();
         assert!(x + WIDTH < b.x && y + HEIGHT <= 600.);
         let wide = Bounds {
             x: 0.,
             width: 800.,
             ..b
         };
-        assert!(beside(wide, 800., 600.).unwrap().1 + HEIGHT < wide.y);
-        assert!(beside(wide, 200., 100.).is_none());
+        assert!(beside(wide, 800., 600., false).unwrap().1 + HEIGHT < wide.y);
+        assert!(beside(wide, 200., 100., false).is_none());
+    }
+
+    #[test]
+    fn editor_leaves_the_row_free_when_it_can() {
+        let row = Bounds {
+            x: 100.,
+            y: 200.,
+            width: 80.,
+            height: 30.,
+        };
+        assert_eq!(beside(row, 800., 600., true), Some((100., 240.)));
+        assert_eq!(beside(row, 800., 300., true), Some((100., 57.)));
+        assert_eq!(beside(row, 800., 600., false), Some((190., 200.)));
     }
 }

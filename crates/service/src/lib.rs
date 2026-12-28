@@ -10457,9 +10457,15 @@ fn drive_input(input: &DriveInput) -> Result<clast_browser_engine::DriveInput, E
         message,
     })?;
     Ok(match input {
-        DriveInput::Click { x, y, count } => D::Click {
+        DriveInput::Click {
+            x,
+            y,
+            count,
+            extend,
+        } => D::Click {
             at: [*x, *y],
             count: *count,
+            extend: *extend,
         },
         DriveInput::RightClick { x, y } => D::RightClick { at: [*x, *y] },
         DriveInput::Wheel {
@@ -10960,7 +10966,19 @@ async fn set_note_markers<C: Context>(
             .collect()
     };
     let picked = match &outline {
-        Some(MarkerOutline::Picked { r#ref, revision }) => Some((r#ref.clone(), *revision)),
+        Some(MarkerOutline::Picked {
+            r#ref,
+            revision,
+            others,
+        }) => {
+            if others.len() >= notes::MAX_NOTES {
+                return Err(ErrorBody {
+                    code: ErrorCode::NoteLimit,
+                    message: "too many picked elements for one tab".into(),
+                });
+            }
+            Some((r#ref, *revision, others))
+        }
         _ => None,
     };
     let replace = || async {
@@ -10988,15 +11006,28 @@ async fn set_note_markers<C: Context>(
                 }
             }
             // A pick from an earlier page outlines nothing.
-            if let Some((r#ref, revision)) = &picked
-                && *revision == snapshot.revision
-                && ws.has_picked_ref(&tab, r#ref, *revision).await?
+            if let Some((r#ref, revision, others)) = picked
+                && revision == snapshot.revision
             {
-                markers.push(clast_browser_engine::MarkerTarget {
-                    r#ref: r#ref.clone(),
-                    outline: true,
-                    ..Default::default()
-                });
+                let mut selection = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for (index, r#ref) in others.iter().chain([r#ref]).enumerate() {
+                    if !seen.insert(r#ref) || !ws.has_picked_ref(&tab, r#ref, revision).await? {
+                        selection.clear();
+                        break;
+                    }
+                    selection.push(clast_browser_engine::MarkerTarget {
+                        note: if others.is_empty() {
+                            String::new()
+                        } else {
+                            (index + 1).to_string()
+                        },
+                        r#ref: r#ref.clone(),
+                        outline: true,
+                        ..Default::default()
+                    });
+                }
+                markers.extend(selection);
             }
             (Some(snapshot.revision), markers, elsewhere)
         };
@@ -11331,6 +11362,8 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
             r#ref,
             bounds: b,
             revision,
+            extend,
+            in_row,
             ..
         } => Event::Picked {
             tab,
@@ -11342,6 +11375,8 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
                 height: b.height,
             },
             revision,
+            extend,
+            in_row,
         },
         K::PickCancelled => Event::PickCancelled { tab },
         K::NoteAnchorLost => Event::NoteAnchorLost { tab },

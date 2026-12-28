@@ -120,6 +120,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Budget,
     Capability::Events,
     Capability::Pick,
+    Capability::PickExtend,
     Capability::Anchor,
     Capability::AnchorLookup,
     Capability::Overlay,
@@ -5848,7 +5849,9 @@ impl ChromiumContext {
         };
         let mouse = "Input.dispatchMouseEvent";
         match input {
-            DriveInput::Click { at: [x, y], count } => {
+            DriveInput::Click {
+                at: [x, y], count, ..
+            } => {
                 let button = |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": count });
                 self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
                     .await?;
@@ -12709,6 +12712,7 @@ mod tests {
         let click = DriveInput::Click {
             at: [300.0, 300.0],
             count: 1,
+            extend: false,
         };
         let cut = tokio::time::timeout(Duration::from_millis(100), context.drive(&a, &click));
         assert!(cut.await.is_err());

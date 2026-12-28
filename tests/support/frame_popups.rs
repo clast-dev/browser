@@ -193,6 +193,7 @@ pub async fn a_busy_frame_is_not_left_armed<C: Context>(context: &C) {
     let press = |y| DriveInput::Click {
         at: [128.0, 58.0 + y],
         count: 1,
+        extend: false,
     };
     let title = || async { context.tab_info(&tab).await.unwrap().title };
     // A press the frame answers in time, once it is painted, so that the next
@@ -244,6 +245,7 @@ pub async fn a_menu_pressed_in_a_busy_frame_opens_later<C: Context>(context: &C)
     let hold = DriveInput::Click {
         at: [128.0, 118.0],
         count: 1,
+        extend: false,
     };
     context.drive(&tab, &hold).await.unwrap();
     while title().await != "holds" {

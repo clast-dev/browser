@@ -1077,6 +1077,8 @@ impl Session {
                     bounds: b,
                     revision,
                     anchor,
+                    extend,
+                    in_row,
                 } => HostEvent::Picked {
                     r#ref,
                     bounds: Bounds {
@@ -1087,6 +1089,8 @@ impl Session {
                     },
                     revision,
                     anchor,
+                    extend,
+                    in_row,
                 },
                 _ => HostEvent::PickCancelled,
             };

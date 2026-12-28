@@ -1368,6 +1368,10 @@ pub enum HostEvent {
         revision: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extend: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_row: bool,
     },
     PickCancelled,
     /// An element the note markers point at left the document.
@@ -1530,6 +1534,10 @@ pub enum Event {
         r#ref: String,
         bounds: Bounds,
         revision: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extend: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_row: bool,
     },
     /// The pick ended without an element: cancelled ([`Op::PickCancel`] or
     /// Escape), the page navigated, or the element could not be named.
@@ -3953,7 +3961,7 @@ pub struct OverlayPlacement {
     pub missing: Vec<String>,
 }
 
-/// The one element a marker set outlines ([`Op::SetNoteMarkers`]).
+/// What a marker set outlines ([`Op::SetNoteMarkers`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MarkerOutline {
@@ -3965,7 +3973,13 @@ pub enum MarkerOutline {
     },
     /// The element a pick returned ([`Event::Picked`]) while a note on it is
     /// written. Ignored once the tab has left `revision`.
-    Picked { r#ref: String, revision: u64 },
+    Picked {
+        r#ref: String,
+        revision: u64,
+        /// Earlier picks in selection order, before `ref`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        others: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4503,6 +4517,9 @@ pub enum DriveInput {
         y: f64,
         #[serde(default = "one_click")]
         count: u8,
+        /// Extend a running pick (Shift held).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extend: bool,
     },
     /// Presses and releases the right button there. Ignored during a
     /// left-button gesture.
@@ -6529,6 +6546,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pick_events_send_in_row_only_when_true_and_allow_unknown_fields() {
+        let pick = serde_json::json!({
+            "kind": "picked", "ref": "e1", "revision": 1,
+            "bounds": { "x": 1, "y": 2, "width": 10, "height": 20 },
+            "future_field": true,
+        });
+        for in_row in [false, true] {
+            let mut wire = pick.clone();
+            if in_row {
+                wire["in_row"] = true.into();
+            }
+            let host: HostEvent = serde_json::from_value(wire.clone()).unwrap();
+            wire["tab"] = "t1".into();
+            let event: Event = serde_json::from_value(wire).unwrap();
+            for encoded in [serde_json::to_value(host), serde_json::to_value(event)] {
+                let encoded = encoded.unwrap();
+                assert_eq!(
+                    encoded.get("in_row").and_then(serde_json::Value::as_bool),
+                    in_row.then_some(true)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn drive_keys_are_named_keys_or_mod_shortcuts_but_never_the_clipboard() {
         let key = |key: &str| DriveInput::Key { key: key.into() }.check();
         for good in [
@@ -6766,6 +6808,7 @@ mod tests {
                 x: 1.0,
                 y: 2.0,
                 count: 1,
+                extend: false,
             },
             popups,
         };
@@ -8469,11 +8512,15 @@ mod tests {
         let picked = MarkerOutline::Picked {
             r#ref: "e4".into(),
             revision: 2,
+            others: Vec::new(),
         };
         assert_eq!(
             serde_json::to_string(&picked).unwrap(),
             r#"{"kind":"picked","ref":"e4","revision":2}"#
         );
+        let legacy =
+            serde_json::from_str::<MarkerOutline>(r#"{"kind":"picked","ref":"e4","revision":2}"#);
+        assert_eq!(legacy.unwrap(), picked);
         let call = HostOp::SetMarkers {
             markers: vec![MarkerTarget {
                 note: "n1".into(),

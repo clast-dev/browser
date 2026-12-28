@@ -593,6 +593,7 @@ async fn a_lost_connection_drops_the_driver_and_tells_the_person() {
                 x: 1.0,
                 y: 1.0,
                 count: 1,
+                extend: false,
             }),
             input(key("a")),
             // The popup of the drive that failed takes no pick, and a
@@ -695,6 +696,7 @@ async fn a_popup_a_press_answers_shows_once_the_button_is_up() {
         x: 1.0,
         y: 1.0,
         count: 1,
+        extend: false,
     };
     let updates = drive(&mut tab, [click, pick(7)].map(input)).await;
     assert_eq!(updates, [Update::Driving, Update::Popup(color(7), 0)]);
@@ -1099,6 +1101,7 @@ async fn a_popup_the_window_holds_keeps_other_input_out_until_it_is_closed() {
         x: 1.0,
         y: 1.0,
         count: 1,
+        extend: false,
     };
     let commands = [
         Command::TakeControl,

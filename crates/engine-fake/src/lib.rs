@@ -160,6 +160,7 @@ impl Engine for DrivingEngine {
             Capability::Locate,
             Capability::Events,
             Capability::Pick,
+            Capability::PickExtend,
             Capability::Anchor,
             Capability::AnchorLookup,
             Capability::Takeover,
@@ -740,7 +741,7 @@ impl FakeContext {
         }
         let mut driven = Driven::Done;
         let line = match input {
-            DriveInput::Click { at, count } => {
+            DriveInput::Click { at, count, .. } => {
                 format!("drive_click {} {},{} {count}", tab.0, at[0], at[1])
             }
             DriveInput::RightClick { at } => {
@@ -1266,6 +1267,8 @@ impl Context for FakeContext {
                 bounds,
                 revision,
                 anchor: None,
+                extend: false,
+                in_row: false,
             };
             self.emit(tab, picked);
         }

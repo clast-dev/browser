@@ -508,6 +508,7 @@ async fn firefox_puts_chosen_files_in_the_input_that_asked() {
             x: 60.0,
             y: 28.0,
             count: 1,
+            extend: false,
         };
         let drive = person.browser().drive(&session, &tab, click);
         drive.await.unwrap();

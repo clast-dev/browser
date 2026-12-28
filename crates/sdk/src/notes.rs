@@ -228,8 +228,8 @@ impl Notes<'_> {
         self.set_note_markers_outlined(tab, note_ids, None).await
     }
 
-    /// Like [`Notes::set_note_markers`], and also outlines one element: a
-    /// note's, or the one a pick returned while its note is written.
+    /// Like [`Notes::set_note_markers`], and also outlines an open note's
+    /// element or the selected elements of a note being written.
     pub async fn set_note_markers_outlined(
         self,
         tab: &Tab,
