@@ -22,6 +22,9 @@ pub(crate) mod theme;
 pub(crate) mod usage;
 pub(crate) mod viewer;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
     App, Bounds, Edges, IntoElement, KeyBinding, NoAction, Pixels, ScrollHandle, SharedString,
     Styled as _, Window, canvas, fill, point, px, rgb, size,
@@ -115,6 +118,74 @@ pub(crate) fn scrollbar(scroll: ScrollHandle) -> impl IntoElement {
     .right(px(2.))
     .h_full()
     .w(px(4.))
+}
+
+/// Whether what the keys chose on a page is in view, for [`reveal`].
+#[derive(Default)]
+pub(crate) struct InView {
+    wanted: Cell<bool>,
+    /// Where on the page the last drawing had it, the page's own place, and
+    /// whether it was in view.
+    drawn: Cell<Option<(Pixels, Bounds<Pixels>, bool)>>,
+}
+
+impl InView {
+    /// The next drawing brings it into view, or leaves it where it is.
+    pub fn want(&self, wanted: bool) {
+        self.wanted.set(wanted);
+    }
+
+    /// The person is about to move it themself.
+    pub fn let_go(&self) {
+        self.drawn.set(None);
+    }
+}
+
+/// Scrolls `page` by as little as brings the element it is drawn over into
+/// view, and what is `above` it if there is room for both: when that is
+/// wanted, and when something else on the page pushed it out. It leaves the
+/// person's own scrolling alone. An element that is higher than the page shows
+/// from its top. Unlike [`ScrollHandle::scroll_to_item`] it takes any element
+/// in the page, which has to be `relative`.
+pub(crate) fn reveal(page: ScrollHandle, kept: Rc<InView>, above: Pixels) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            let (view, offset) = (page.bounds(), page.offset());
+            let place = bounds.top() - view.top() - offset.y;
+            let least = bounds.size.height.min(view.size.height / 2.);
+            let shows = bounds.top() >= view.top() && bounds.top() + least <= view.bottom();
+            let before = kept.drawn.replace(Some((place, view, shows)));
+            let pushed = before.is_some_and(|(before, page, showed)| {
+                // Less than that is rounding.
+                let moved = (place - before).abs() > px(1.) || page != view;
+                showed && moved && !shows
+            });
+            if !kept.wanted.replace(false) && !pushed {
+                return;
+            }
+            kept.drawn.set(Some((place, view, true)));
+            // An element's border is around what is laid over it.
+            let bounds = bounds.dilate(px(1.));
+            let fits = bounds.size.height + above <= view.size.height;
+            let top = bounds.top() - if fits { above } else { px(0.) };
+            let down = (bounds.bottom() - view.bottom()).min(top - view.top());
+            let by = if top < view.top() {
+                top - view.top()
+            } else {
+                down.max(px(0.))
+            };
+            if by != px(0.) {
+                // Not before all of this drawing is measured.
+                window.defer(cx, move |window, _| {
+                    page.set_offset(point(offset.x, offset.y - by));
+                    window.refresh();
+                });
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// Sets the component library up in the shell's colors. Call it once, before

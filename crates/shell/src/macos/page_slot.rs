@@ -279,14 +279,17 @@ impl PageSlot {
     }
 
     pub(super) fn has_focus(&self, window: &Window) -> bool {
-        self.parent.as_ref().is_some_and(|parent| {
-            chrome_view(window)
-                .and_then(|view| view.window())
-                .and_then(|window| window.firstResponder())
-                .and_then(|responder| responder.downcast::<NSView>().ok())
-                .is_some_and(|view| view.isDescendantOf(parent))
-        })
+        (self.parent.as_ref()).is_some_and(|parent| has_focus_within(window, parent))
     }
+}
+
+/// Whether AppKit gives the keys to `view` or a view in it.
+pub(super) fn has_focus_within(window: &Window, view: &NSView) -> bool {
+    chrome_view(window)
+        .and_then(|chrome| chrome.window())
+        .and_then(|window| window.firstResponder())
+        .and_then(|responder| responder.downcast::<NSView>().ok())
+        .is_some_and(|focused| focused.isDescendantOf(view))
 }
 
 /// Keeps GPUI's logical focus in sync with the native child view.

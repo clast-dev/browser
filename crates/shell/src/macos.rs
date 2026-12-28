@@ -821,6 +821,10 @@ pub struct Shell {
     focus_page_on_mount: bool,
     page_should_have_focus: bool,
     page_had_focus_on_mouse_down: bool,
+    /// Whether AppKit gives the keys to the page on screen, when that is a
+    /// personal WebKit tab or an agent's that this app hosts.
+    native_page_has_keys: bool,
+    form_keys: servers::FormKeys,
     workspace_token: Option<String>,
     actions: mpsc::Sender<Command>,
     /// From the watched tab of a server, whose stream is no part of the
@@ -921,6 +925,9 @@ impl Shell {
                         shell.page_should_have_focus = true;
                         shell.focus.focus(window, cx);
                     }
+                    let native = shell.private_webkit_view().or_else(|| shell.guest.page());
+                    shell.native_page_has_keys =
+                        native.is_some_and(|page| page_slot::has_focus_within(window, &page));
                     false
                 })
                 .unwrap_or(false)
@@ -1030,6 +1037,8 @@ impl Shell {
             focus_page_on_mount: false,
             page_should_have_focus: false,
             page_had_focus_on_mouse_down: false,
+            native_page_has_keys: false,
+            form_keys: servers::FormKeys::default(),
             workspace_token: None,
             actions,
             server_updates,
@@ -2115,6 +2124,9 @@ impl Shell {
             }
         }
         self.wake_selected_tab(cx);
+        if ready {
+            self.started();
+        }
         if show
             && let Some(native) = chrome_view(window).and_then(|view| view.window())
             && window_visibility(&native) == WindowVisibility::Hidden
@@ -2675,6 +2687,7 @@ impl Render for Shell {
                     .capture_any_mouse_down(cx.listener(|shell, _, window, cx| {
                         // Native page clicks are delivered directly to WebKit. A
                         // click in GPUI chrome returns native input to GPUI.
+                        shell.remember_keys(window, cx);
                         shell.page_had_focus_on_mouse_down = shell.page_should_have_focus;
                         shell.page_should_have_focus = false;
                         shell.focus_page_on_mount = false;
@@ -2735,6 +2748,7 @@ impl Render for Shell {
                     }))
                     .capture_key_down(cx.listener(
                         |shell, event: &gpui::KeyDownEvent, window, cx| {
+                            shell.remember_keys(window, cx);
                             if shell.usage.open && event.keystroke.key == "escape" {
                                 shell.toggle_usage(window, cx);
                                 cx.stop_propagation();

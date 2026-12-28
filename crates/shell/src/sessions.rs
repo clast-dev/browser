@@ -626,11 +626,17 @@ impl Ended {
     /// The session Undo would bring back: the latest one ended whose Undo
     /// has not run out.
     pub fn latest(&self, now_ms: u64) -> Option<&str> {
-        self.0
-            .iter()
-            .rev()
-            .find(|(_, until)| now_ms < *until)
-            .map(|(id, _)| id.as_str())
+        self.last(now_ms).map(|(id, _)| id.as_str())
+    }
+
+    /// When the Undo of [`Ended::latest`] runs out: the later, the later it
+    /// was ended.
+    pub fn latest_until(&self, now_ms: u64) -> Option<u64> {
+        self.last(now_ms).map(|(_, until)| *until)
+    }
+
+    fn last(&self, now_ms: u64) -> Option<&(String, u64)> {
+        self.0.iter().rev().find(|(_, until)| now_ms < *until)
     }
 }
 

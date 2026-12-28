@@ -142,7 +142,8 @@ pub struct Failure {
     /// In a few words, beside the server's name.
     pub short: &'static str,
     pub message: String,
-    /// The server has no `clast-browser` where a command looks for one.
+    /// The server has no `clast-browser` that works where a command looks for
+    /// one. Another can be elsewhere.
     pub needs_path: bool,
 }
 
@@ -152,13 +153,16 @@ impl Failure {
             Error::Remote { reason, .. } => Some(*reason),
             _ => None,
         };
-        let short = match reason {
-            Some(RemoteFailure::Ssh) => "can't connect",
-            Some(RemoteFailure::NoBrowser) => "not installed",
-            Some(RemoteFailure::NoBridge | RemoteFailure::Protocol) => "needs an update",
-            _ => "no answer",
+        let (short, needs_path) = match reason {
+            Some(RemoteFailure::Ssh) => ("can't connect", false),
+            Some(RemoteFailure::NoBrowser) => ("not installed", true),
+            Some(RemoteFailure::NoBridge | RemoteFailure::Protocol) => ("needs an update", true),
+            _ => ("no answer", false),
         };
-        let mut message = format!("{}.", error.to_string().trim_end_matches('.'));
+        let mut message = error.to_string();
+        if !message.ends_with(['.', '?', '!']) {
+            message.push('.');
+        }
         if reason == Some(RemoteFailure::Ssh) {
             message.push_str(&format!(
                 " Make sure that “ssh {server}” works in a terminal and asks nothing."
@@ -167,7 +171,7 @@ impl Failure {
         Self {
             short,
             message,
-            needs_path: reason == Some(RemoteFailure::NoBrowser),
+            needs_path,
         }
     }
 }
@@ -506,8 +510,10 @@ mod tests {
         assert!(failure(RemoteFailure::NoBrowser).needs_path);
         for old in [RemoteFailure::NoBridge, RemoteFailure::Protocol] {
             assert_eq!(failure(old).short, "needs an update");
+            assert!(failure(old).needs_path, "a newer one can be elsewhere");
         }
         assert_eq!(failure(RemoteFailure::Service).short, "no answer");
+        assert!(!failure(RemoteFailure::Service).needs_path && !ssh.needs_path);
     }
 
     #[cfg(target_os = "macos")]

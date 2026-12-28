@@ -846,7 +846,9 @@ fn processes(firefox: &Firefox, names: &[&str]) -> Vec<u32> {
 }
 
 /// Ends the processes of all pages, `data:` pages too, and waits until `tab`
-/// says that it crashed.
+/// says that it crashed. That also ends the spare processes Firefox keeps for its
+/// next page. A page loaded in one before Firefox knows of its end crashes too
+/// (#1070), so this waits until Firefox has taken them all off the process list.
 async fn crash(firefox: &Firefox, context: &FirefoxContext, tab: &TabId) {
     let pages = processes(firefox, &["Isolated Web", "Web Content"]);
     let killed = std::process::Command::new("kill")
@@ -856,9 +858,15 @@ async fn crash(firefox: &Firefox, context: &FirefoxContext, tab: &TabId) {
         .unwrap();
     assert!(killed.success());
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !context.crashed(tab).await.unwrap() {
+    loop {
+        let told = context.crashed(tab).await.unwrap();
+        let listed = |pid: &&u32| std::path::Path::new(&format!("/proc/{pid}")).exists();
+        let left: Vec<&u32> = pages.iter().filter(listed).collect();
+        if told && left.is_empty() {
+            return;
+        }
         let late = std::time::Instant::now() > deadline;
-        assert!(!late, "the crash is not told");
+        assert!(!late, "told of the crash: {told}, still listed: {left:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -1162,7 +1170,21 @@ async fn a_menu_and_a_color_picker_are_the_windows_to_show() {
     send(&context, &tab, DriveInput::Color { popup: id, value }).await;
     until(&context, &tab, "c:change=#336699").await;
 
-    // Neither swallowed the input after it.
+    // Space on what has the focus opens them too.
+    let space = || DriveInput::Key("Space".parse().unwrap());
+    let picker = context.drive_popups(&tab, &space()).await.unwrap();
+    assert!(
+        matches!(picker, Driven::Popup(Popup::Color { .. })),
+        "{picker:?}"
+    );
+    press(&context, &tab, [40.0, 35.0], 1).await;
+    let menu = context.drive_popups(&tab, &space()).await.unwrap();
+    assert!(
+        matches!(menu, Driven::Popup(Popup::Select { .. })),
+        "{menu:?}"
+    );
+
+    // None swallowed the input after it.
     press(&context, &tab, [40.0, 365.0], 1).await;
     send(&context, &tab, DriveInput::Text("after".into())).await;
     let text = until(&context, &tab, ": \"after\"").await;
