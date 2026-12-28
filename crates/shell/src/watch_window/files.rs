@@ -1,7 +1,7 @@
 //! What the pages of the person's own tabs, and of an agent's session they
 //! watch, want to save and to read. The service asks this app about each
-//! download and each file field, and a card over the page asks the person. The card takes no room from the page, which
-//! would lay itself out again.
+//! download and each file field, and a card over the page asks the person. The
+//! card takes no room from the page, which would lay itself out again.
 
 use std::collections::HashSet;
 use std::convert::Infallible;
