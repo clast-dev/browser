@@ -655,6 +655,7 @@ mod tests {
         let (drive, inputs) = mpsc::unbounded_channel();
         let (updates, mut received) = mpsc::channel(16);
         let start = WatchStart {
+            server: None,
             session: String::new(),
             tab: clast_browser_sdk::Tab(tab.0.clone()),
             slot: slot.clone(),

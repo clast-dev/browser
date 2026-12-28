@@ -215,7 +215,9 @@ impl Shell {
                     .child(self.prepare_tabs(cx))
             })
             .when(!collapsed && !self.settings_open(), |sidebar| {
-                sidebar.child(self.sessions_section(cx))
+                sidebar
+                    .child(self.sessions_section(cx))
+                    .children(self.servers_section(cx))
             })
             .child(self.usage_footer())
             .child(self.settings_entry(cx))

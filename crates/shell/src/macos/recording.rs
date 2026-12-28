@@ -143,12 +143,14 @@ impl Shell {
         )
     }
 
-    /// Whether the watched tab's browser can record: Firefox cannot.
+    /// Whether the watched tab's browser can record: Firefox cannot, and a
+    /// server's is not asked to.
     pub(super) fn records(&self, watch: &Watching, cx: &App) -> bool {
         let list = self.sessions.view.read(cx).list().unwrap_or_default();
-        !list.iter().any(|session| {
-            session.id == watch.session && session.engine.as_deref() == Some("firefox")
-        })
+        watch.server.is_none()
+            && !list.iter().any(|session| {
+                session.id == watch.session && session.engine.as_deref() == Some("firefox")
+            })
     }
 
     pub(super) fn clip_picker(&self, watch: &Watching, cx: &mut Context<Self>) -> Stateful<Div> {

@@ -30,6 +30,9 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(60);
 /// How long `ssh` gets to end by itself.
 const END_WITHIN: Duration = Duration::from_secs(5);
 
+/// Reading the person's SSH configuration connects to nothing.
+const CONFIGURED_WITHIN: Duration = Duration::from_secs(5);
+
 /// The end of what `ssh` and the server's command said, to tell what failed.
 /// A `clast-browser` that does not know `bridge` says several kilobytes.
 const MAX_SAID: usize = 64 << 10;
@@ -134,6 +137,27 @@ impl RemoteEndpoint {
     /// The SSH destination, as given to [`RemoteEndpoint::new`].
     pub fn server(&self) -> &str {
         &self.server
+    }
+
+    /// The login on the server that `ssh` uses, as the person's SSH
+    /// configuration has it: whose sessions this lists. It connects to
+    /// nothing. `None` when `ssh` does not say.
+    pub async fn login(&self) -> Option<String> {
+        let mut command = Command::new(&self.ssh);
+        command
+            .args(&self.ssh_args)
+            .args(["-G", "--", &self.server])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let said = timeout(CONFIGURED_WITHIN, command.output()).await.ok()?;
+        let said = said.ok().filter(|said| said.status.success())?;
+        let options = String::from_utf8_lossy(&said.stdout);
+        let login = options
+            .lines()
+            .find_map(|line| line.strip_prefix("user "))?;
+        Some(login.trim().to_owned()).filter(|login| !login.is_empty())
     }
 
     /// As [`Endpoint::list_sessions`].
@@ -497,6 +521,20 @@ mod tests {
         let windows = r"C:\Program Files\b.exe";
         assert_eq!(in_shell(windows), format!("\"{windows}\""));
         assert_eq!(in_shell("/a/$(x);'b'"), r"'/a/$(x);'\''b'\'''");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_login_is_the_one_ssh_would_use() {
+        let login = |script: &'static str| {
+            let remote = RemoteEndpoint::new("devbox").unwrap();
+            let remote = remote.with_ssh("/bin/sh", ["-c", script, "ssh"]);
+            async move { remote.login().await }
+        };
+        let says = r#"[ "$*" = "-G -- devbox" ] && printf 'host devbox\nuser deploy\nport 22\n'"#;
+        assert_eq!(login(says).await.as_deref(), Some("deploy"));
+        assert_eq!(login("echo user deploy; exit 255").await, None);
+        assert_eq!(login("echo port 22").await, None);
     }
 
     #[tokio::test]

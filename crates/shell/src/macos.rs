@@ -25,6 +25,7 @@ mod profile;
 mod recording;
 mod save_offer;
 mod search_link;
+mod servers;
 mod sessions;
 mod settings;
 mod share;
@@ -837,6 +838,7 @@ pub struct Shell {
     preferences: Option<PathBuf>,
     sidebar_collapsed: bool,
     sessions: SessionsUi,
+    servers: Option<servers::ServersUi>,
     /// The headless tab shown live in the page area, if any (#9).
     watching: Option<Watching>,
     unfinished: watch::Unfinished,
@@ -1037,6 +1039,7 @@ impl Shell {
             viewport: None,
             lights_size: 100,
             sidebar_resize: None,
+            servers: servers::ServersUi::new(preferences.clone(), window, cx),
             sessions: SessionsUi::new(
                 preferences
                     .as_deref()

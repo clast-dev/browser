@@ -1,0 +1,1091 @@
+//! The servers the person added, each with its agents' sessions, and the form
+//! that adds one (#893).
+//!
+//! Session and tab ids are unique within one service only. Each server
+//! therefore has a [`SessionsView`] of its own, and everything the views ask
+//! for names the server it is for.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clast_browser_sdk::{RemoteEndpoint, Tab};
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, KeyDownEvent, Pixels, ScrollHandle,
+    SharedString, Subscription, Task, Window, div, prelude::*,
+};
+use gpui_component::{
+    Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
+};
+use gpui_kit_assets::IconName;
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, watch};
+
+use super::sessions::{Hint, Layout, SECTION_HEIGHT, SessionsEvent, SessionsView};
+use super::theme;
+use crate::servers::{self, Answer, Device, Failure, Server};
+use crate::sessions::{Change, SessionKey};
+
+/// The servers of the app, which every window shows: one connection to each,
+/// however many windows there are.
+pub(crate) struct Servers {
+    /// Where the list is kept.
+    dir: Option<PathBuf>,
+    tasks: Handle,
+    entries: Vec<Entry>,
+    /// Why the kept list could not be read. It is not written then.
+    unread: Option<String>,
+    next: u64,
+    /// [`Server::endpoint`], but for tests.
+    connect: fn(&Server) -> Result<RemoteEndpoint, String>,
+}
+
+struct Entry {
+    /// A server that was added again, or got another path, is a new one.
+    id: u64,
+    server: Server,
+    endpoint: RemoteEndpoint,
+    /// `None` until it answered.
+    answer: Option<Answer>,
+    again: Arc<Notify>,
+    _answers: Task<()>,
+}
+
+struct AppServers(Entity<Servers>);
+
+impl gpui::Global for AppServers {}
+
+/// The app's servers, those kept in `dir` when the first window asks. They
+/// are connected to on `tasks`.
+pub(crate) fn app_servers(dir: Option<PathBuf>, tasks: Handle, cx: &mut App) -> Entity<Servers> {
+    if let Some(servers) = cx.try_global::<AppServers>() {
+        return servers.0.clone();
+    }
+    let servers = cx.new(|cx| Servers::new(dir, tasks, Server::endpoint, cx));
+    cx.set_global(AppServers(servers.clone()));
+    servers
+}
+
+impl Servers {
+    pub(crate) fn new(
+        dir: Option<PathBuf>,
+        tasks: Handle,
+        connect: fn(&Server) -> Result<RemoteEndpoint, String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let kept = dir.as_deref().map_or(Ok(Vec::new()), servers::load);
+        let mut this = Self {
+            dir,
+            tasks,
+            entries: Vec::new(),
+            unread: None,
+            next: 0,
+            connect,
+        };
+        match kept {
+            Ok(kept) => {
+                for server in kept {
+                    // One that `ssh` cannot take was written by hand.
+                    if let Err(why) = this.connect(this.entries.len(), server, cx) {
+                        this.unread = Some(why);
+                    }
+                }
+            }
+            Err(why) => this.unread = Some(why),
+        }
+        this
+    }
+
+    /// Puts `server` at `place` and asks it for its sessions from now on.
+    fn connect(
+        &mut self,
+        place: usize,
+        server: Server,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let endpoint = (self.connect)(&server)?;
+        let again = Arc::new(Notify::new());
+        let (answers, mut answered) = watch::channel(None);
+        self.tasks
+            .spawn(servers::follow(endpoint.clone(), again.clone(), answers));
+        self.next += 1;
+        let id = self.next;
+        let reading = cx.spawn(async move |this, cx| {
+            while answered.changed().await.is_ok() {
+                let answer = answered.borrow_and_update().clone();
+                let taken = this.update(cx, |this, cx| {
+                    if let Some(entry) = this.entry_mut(id) {
+                        entry.answer = answer;
+                        cx.notify();
+                    }
+                });
+                if taken.is_err() {
+                    return;
+                }
+            }
+        });
+        let entry = Entry {
+            id,
+            server,
+            endpoint,
+            answer: None,
+            again,
+            _answers: reading,
+        };
+        self.entries.insert(place, entry);
+        cx.notify();
+        Ok(())
+    }
+
+    fn entry(&self, id: u64) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    fn entry_mut(&mut self, id: u64) -> Option<&mut Entry> {
+        self.entries.iter_mut().find(|entry| entry.id == id)
+    }
+
+    fn save(&self) -> Result<(), String> {
+        if let Some(why) = &self.unread {
+            return Err(why.clone());
+        }
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        let servers: Vec<_> = self.entries.iter().map(|e| e.server.clone()).collect();
+        servers::save(dir, &servers)
+    }
+
+    fn add(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Type the name that ssh connects to.".into());
+        }
+        if self.entries.iter().any(|entry| entry.server.name == name) {
+            return Err(format!("{name} is in the list already."));
+        }
+        if let Some(why) = &self.unread {
+            return Err(why.clone());
+        }
+        self.connect(self.entries.len(), Server::new(name), cx)?;
+        self.save()
+    }
+
+    /// Looks for `clast-browser` at `path` on the server from now on.
+    fn set_path(&mut self, id: u64, path: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(place) = self.entries.iter().position(|entry| entry.id == id) else {
+            return Ok(());
+        };
+        let path = path.trim();
+        let server = Server {
+            browser: (!path.is_empty()).then(|| path.to_owned()),
+            ..self.entries[place].server.clone()
+        };
+        self.entries.remove(place);
+        self.connect(place, server, cx)?;
+        self.save()
+    }
+
+    fn remove(&mut self, id: u64, cx: &mut Context<Self>) -> Result<(), String> {
+        self.entries.retain(|entry| entry.id != id);
+        cx.notify();
+        self.save()
+    }
+
+    fn toggle(&mut self, id: u64, cx: &mut Context<Self>) -> Result<(), String> {
+        if let Some(entry) = self.entry_mut(id) {
+            entry.server.open = !entry.server.open;
+            cx.notify();
+        }
+        self.save()
+    }
+
+    /// Asks a server that failed now, not when its turn comes.
+    fn try_again(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(entry) = self.entry_mut(id) {
+            entry.answer = None;
+            entry.again.notify_one();
+            cx.notify();
+        }
+    }
+
+    /// Has the server do `change`, and says why it did not.
+    fn ask(
+        &self,
+        id: u64,
+        change: Change,
+    ) -> Option<impl Future<Output = Result<(), String>> + use<>> {
+        let entry = self.entry(id)?;
+        let (endpoint, again) = (entry.endpoint.clone(), entry.again.clone());
+        let asked = self.tasks.spawn(async move {
+            let done = match endpoint.driver().await {
+                Ok(mut client) => change.run(&mut client).await,
+                Err(error) => Err(change.refused(&error)),
+            };
+            again.notify_one();
+            done
+        });
+        Some(async move { asked.await.unwrap_or_else(|error| Err(error.to_string())) })
+    }
+}
+
+/// What the person asked the view's window for.
+#[derive(Debug)]
+pub(crate) enum ServersEvent {
+    /// Show this tab of a server live, with the line that names it.
+    Watch(ServerTab),
+    /// The server is gone from the list: nothing of it shows any longer.
+    Removed(ServerId),
+    /// Something did not work, in words for the person.
+    Failed(String),
+    /// The form closed and has no use for the keys any more.
+    Closed,
+}
+
+/// One entry of the list of servers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ServerId(u64);
+
+/// A tab of an agent on a server, and the way there.
+#[derive(Clone, Debug)]
+pub(crate) struct ServerTab {
+    pub server: ServerId,
+    pub name: String,
+    pub endpoint: RemoteEndpoint,
+    pub session: SessionKey,
+    pub tab: Tab,
+    pub banner: String,
+}
+
+pub(crate) struct ServersView {
+    servers: Entity<Servers>,
+    sections: Vec<Section>,
+    form: Option<Form>,
+    scroll: ScrollHandle,
+    _servers: Subscription,
+
+    // The window sets these before it draws the view.
+    /// Whether the window can show a tab now.
+    pub acts: bool,
+    /// The server, session and tab the window shows live.
+    pub watched: Option<(ServerId, String, Tab)>,
+    /// The most the servers take, form included.
+    pub max_height: Pixels,
+    pub hint: Hint,
+}
+
+/// A server's sessions, as this window shows them.
+struct Section {
+    id: u64,
+    sessions: Entity<SessionsView>,
+    _events: Subscription,
+}
+
+/// The open form: a new server's, or that of the path on the server `of`.
+struct Form {
+    of: Option<u64>,
+    input: Entity<InputState>,
+    devices: Vec<Device>,
+    error: Option<String>,
+    _events: Subscription,
+    _devices: Option<Task<()>>,
+}
+
+impl EventEmitter<ServersEvent> for ServersView {}
+
+impl ServersView {
+    pub fn new(servers: Entity<Servers>, hint: Hint, cx: &mut Context<Self>) -> Self {
+        let changed = cx.observe(&servers, |view, _, cx| view.sync(cx));
+        let mut view = Self {
+            servers,
+            sections: Vec::new(),
+            form: None,
+            scroll: ScrollHandle::new(),
+            _servers: changed,
+            acts: false,
+            watched: None,
+            max_height: theme::ui(SECTION_HEIGHT),
+            hint,
+        };
+        view.sync(cx);
+        view
+    }
+
+    /// Takes over what the servers answered.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let servers = self.servers.clone();
+        self.sections.retain(|section| {
+            let stays = servers.read(cx).entry(section.id).is_some();
+            if !stays {
+                cx.emit(ServersEvent::Removed(ServerId(section.id)));
+            }
+            stays
+        });
+        if let Some(Form { of: Some(id), .. }) = &self.form
+            && servers.read(cx).entry(*id).is_none()
+        {
+            self.form = None;
+        }
+        let known: Vec<_> = servers.read(cx).entries.iter().map(|e| e.id).collect();
+        for (place, id) in known.into_iter().enumerate() {
+            if self.sections.get(place).is_none_or(|s| s.id != id) {
+                let section = self.section(id, cx);
+                self.sections.insert(place, section);
+            }
+            let Some(entry) = servers.read(cx).entry(id) else {
+                continue;
+            };
+            let list = match &entry.answer {
+                Some(Answer::Sessions { list, login }) => {
+                    let nothing = match login {
+                        Some(login) => format!("No sessions of the login {login}"),
+                        None => "No sessions".to_owned(),
+                    };
+                    Some((list.clone(), nothing))
+                }
+                _ => None,
+            };
+            let sessions = self.sections[place].sessions.clone();
+            sessions.update(cx, |view, cx| match list {
+                Some((list, nothing)) => {
+                    view.nothing = nothing.into();
+                    view.set_list(Some(list), cx);
+                }
+                None => view.disconnect(cx),
+            });
+        }
+        cx.notify();
+    }
+
+    fn section(&self, id: u64, cx: &mut Context<Self>) -> Section {
+        let name = (self.servers.read(cx).entry(id)).map(|entry| entry.server.name.clone());
+        let sessions = cx.new(|_| {
+            let mut view = SessionsView::new(Layout::Section);
+            view.server = name.map(Into::into);
+            view.open = true;
+            view
+        });
+        let events = cx.subscribe(&sessions, move |view, _, event, cx| match event {
+            // Of a header, which this view draws.
+            SessionsEvent::Toggle | SessionsEvent::AddServer => {}
+            SessionsEvent::Watch {
+                session,
+                tab,
+                banner,
+            } => {
+                if let Some(entry) = view.servers.read(cx).entry(id) {
+                    let name = entry.server.name.clone();
+                    let event = ServersEvent::Watch(ServerTab {
+                        server: ServerId(id),
+                        banner: format!("{banner} on {name}"),
+                        name,
+                        endpoint: entry.endpoint.clone(),
+                        session: session.clone(),
+                        tab: tab.clone(),
+                    });
+                    cx.emit(event);
+                }
+            }
+            SessionsEvent::Ask(change) => view.ask(id, change.clone(), cx),
+        });
+        Section {
+            id,
+            sessions,
+            _events: events,
+        }
+    }
+
+    fn ask(&mut self, id: u64, change: Change, cx: &mut Context<Self>) {
+        let Some(asked) = self.servers.read(cx).ask(id, change.clone()) else {
+            return;
+        };
+        cx.spawn(async move |view, cx| {
+            let done = asked.await;
+            let _ = view.update(cx, |view, cx| {
+                let Some(section) = view.sections.iter().find(|s| s.id == id) else {
+                    return;
+                };
+                section.sessions.update(cx, |sessions, cx| match &done {
+                    Ok(()) => sessions.done(&change),
+                    Err(_) => sessions.failed(&change, cx),
+                });
+                view.report(done, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn report(&self, done: Result<(), String>, cx: &mut Context<Self>) {
+        if let Err(why) = done {
+            cx.emit(ServersEvent::Failed(why));
+        }
+    }
+
+    /// Asks the person for a server to add.
+    pub fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_form(None, "devbox or me@devbox", window, cx);
+        let looking = self.servers.read(cx).tasks.spawn(servers::devices());
+        let devices = cx.spawn(async move |view, cx| {
+            let devices = looking.await.unwrap_or_default();
+            let _ = view.update(cx, |view, cx| {
+                if let Some(form) = &mut view.form {
+                    form.devices = devices;
+                    cx.notify();
+                }
+            });
+        });
+        if let Some(form) = &mut self.form {
+            form._devices = Some(devices);
+        }
+        self.scroll.scroll_to_item(0);
+    }
+
+    fn show_form(
+        &mut self,
+        of: Option<u64>,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let events = cx.subscribe_in(&input, window, |view, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                view.submit(cx);
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.form = Some(Form {
+            of,
+            input,
+            devices: Vec::new(),
+            error: None,
+            _events: events,
+            _devices: None,
+        });
+        cx.notify();
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else {
+            return;
+        };
+        let (of, text) = (form.of, form.input.read(cx).value());
+        let done = self.servers.update(cx, |servers, cx| match of {
+            Some(id) => servers.set_path(id, &text, cx),
+            None => servers.add(&text, cx),
+        });
+        match (done, &mut self.form) {
+            (Err(why), Some(form)) => {
+                form.error = Some(why);
+                cx.notify();
+            }
+            _ => self.close_form(cx),
+        }
+    }
+
+    fn close_form(&mut self, cx: &mut Context<Self>) {
+        self.form = None;
+        cx.emit(ServersEvent::Closed);
+        cx.notify();
+    }
+
+    /// Whether there is anything to draw.
+    pub fn is_empty(&self, cx: &App) -> bool {
+        let unread = self.servers.read(cx).unread.is_some();
+        self.sections.is_empty() && self.form.is_none() && !unread
+    }
+
+    /// How many sessions each server lists, for the windows' tests.
+    #[cfg(test)]
+    pub fn listed(&self, cx: &App) -> Vec<usize> {
+        let listed = |s: &Section| s.sessions.read(cx).list().map_or(0, <[_]>::len);
+        self.sections.iter().map(listed).collect()
+    }
+
+    /// Picks the first session's tab on the server at `place`.
+    #[cfg(test)]
+    pub fn watch(&self, place: usize, cx: &mut Context<Self>) {
+        self.sections[place].sessions.update(cx, |sessions, cx| {
+            sessions.step(true, cx);
+            sessions.watch_selected(cx);
+        });
+    }
+
+    /// Removes the server at `place`.
+    #[cfg(test)]
+    pub fn take_off(&self, place: usize, cx: &mut Context<Self>) {
+        let id = self.sections[place].id;
+        let removed = |servers: &mut Servers, cx: &mut Context<Servers>| servers.remove(id, cx);
+        self.servers.update(cx, removed).unwrap();
+    }
+
+    fn form(&self, form: &Form, cx: &mut Context<Self>) -> AnyElement {
+        let note = |text: SharedString, color: theme::Oklch| {
+            div()
+                .text_size(theme::ui(theme::TEXT_XS))
+                .text_color(color)
+                .child(text)
+        };
+        let (about, add) = match form.of {
+            Some(_) => ("Where clast-browser is on the server.", "Look there"),
+            None => ("Connects over SSH, as ssh does in a terminal.", "Add"),
+        };
+        let devices = form.devices.iter().map(|device| {
+            let picked = SharedString::from(device.name.clone());
+            let system = match device.online {
+                true => device.system.clone(),
+                false => format!("{} · offline", device.system),
+            };
+            div()
+                .id(SharedString::from(format!("device-{}", device.name)))
+                .debug_selector(|| format!("device-{}", device.name))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(theme::ui(4.))
+                .py(theme::ui(3.))
+                .rounded(theme::RADIUS_SM)
+                .cursor_pointer()
+                .hover(|row| row.bg(theme::SURFACE_3))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    // Not added yet: the login may need a name before it.
+                    if let Some(form) = &view.form {
+                        form.input.update(cx, |input, cx| {
+                            input.set_value(picked.clone(), window, cx);
+                            input.focus(window, cx);
+                        });
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme::ui(theme::TEXT_SM))
+                        .text_color(match device.online {
+                            true => theme::FG,
+                            false => theme::FG_3,
+                        })
+                        .child(device.name.clone()),
+                )
+                .child(note(system.into(), theme::FG_3).flex_shrink_0())
+        });
+        div()
+            .id("server-form")
+            .debug_selector(|| "server-form".to_owned())
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(theme::ui(6.))
+            .mx(theme::ui(6.))
+            .my(theme::ui(4.))
+            .p(theme::ui(8.))
+            .rounded(theme::RADIUS_SM)
+            .bg(theme::SURFACE_2)
+            .capture_key_down(cx.listener(|view, key: &KeyDownEvent, _, cx| {
+                if key.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    view.close_form(cx);
+                }
+            }))
+            .child(
+                Input::new(&form.input)
+                    .small()
+                    .bg(theme::BG)
+                    .border_color(theme::LINE)
+                    .rounded(theme::RADIUS_SM),
+            )
+            .child(match &form.error {
+                Some(why) => note(why.clone().into(), theme::WARNING),
+                None => note(about.into(), theme::FG_3),
+            })
+            .when(!form.devices.is_empty(), |form| {
+                form.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(note("On your Tailscale network".into(), theme::FG_3))
+                        .children(devices),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .child(
+                        Button::new("cancel-server")
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(cx.listener(|view, _, _, cx| view.close_form(cx))),
+                    )
+                    .child(
+                        div().debug_selector(|| "save-server".to_owned()).child(
+                            Button::new("save-server")
+                                .primary()
+                                .xsmall()
+                                .label(add)
+                                .on_click(cx.listener(|view, _, _, cx| view.submit(cx))),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn header(
+        &self,
+        section: &Section,
+        server: &Server,
+        answer: Option<&Answer>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (id, open) = (section.id, server.open);
+        let name = SharedString::from(server.name.clone());
+        let sessions = section.sessions.read(cx);
+        let asks = sessions.groups(cx).active.iter().any(|row| row.needs_you);
+        let (summary, color) = match answer {
+            None => ("connecting…".to_owned(), theme::FG_3),
+            Some(Answer::Failed(failure)) => (failure.short.to_owned(), theme::WARNING),
+            // Its row says so once it shows.
+            Some(Answer::Sessions { .. }) if asks && !open => ("needs you".into(), theme::INFO),
+            Some(Answer::Sessions { .. }) => (sessions.summary(cx), theme::FG_3),
+        };
+        let hint = self.hint.clone();
+        let remove = SharedString::from(format!("Remove {name}. Its sessions go on."));
+        div()
+            .id(SharedString::from(format!("server-{id}")))
+            .debug_selector(|| format!("server-{name}"))
+            .h(theme::ui(28.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(theme::ui(10.))
+            .pr(theme::ui(9.))
+            .border_t_1()
+            .border_color(theme::LINE)
+            .text_size(theme::ui(theme::TEXT_XS))
+            .text_color(theme::FG_3)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .hover(|header| header.bg(theme::SURFACE))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                let done = view
+                    .servers
+                    .update(cx, |servers, cx| servers.toggle(id, cx));
+                view.report(done, cx);
+            }))
+            .child(
+                Icon::new(match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                })
+                .size(theme::ui(12.)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme::FG_2)
+                    .child(name.clone()),
+            )
+            .child(div().flex_shrink_0().text_color(color).child(summary))
+            .when(open, |header| {
+                header.child(
+                    div()
+                        .id("remove-server-hint")
+                        .debug_selector(|| format!("remove-{name}"))
+                        .flex_shrink_0()
+                        .tooltip({
+                            let remove = remove.clone();
+                            move |window, cx| hint(&remove, None, window, cx)
+                        })
+                        .child(
+                            Button::new("remove-server")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .accessibility_label(format!("Remove {name}"))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    // Not the header's click too.
+                                    cx.stop_propagation();
+                                    let servers = view.servers.clone();
+                                    let done =
+                                        servers.update(cx, |servers, cx| servers.remove(id, cx));
+                                    view.report(done, cx);
+                                })),
+                        ),
+                )
+            })
+    }
+
+    /// Why the server gives no sessions, and what the person can do.
+    fn failure(&self, id: u64, failure: &Failure, cx: &mut Context<Self>) -> AnyElement {
+        let needs_path = failure.needs_path;
+        div()
+            .debug_selector(|| "server-failure".to_owned())
+            .flex()
+            .flex_col()
+            .gap(theme::ui(4.))
+            .px(theme::ui(10.))
+            .pb(theme::ui(6.))
+            .text_size(theme::ui(theme::TEXT_XS))
+            .text_color(theme::FG_2)
+            .child(failure.message.clone())
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        div().debug_selector(|| "try-server".to_owned()).child(
+                            Button::new("try-server")
+                                .outline()
+                                .xsmall()
+                                .label("Try again")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.servers
+                                        .update(cx, |servers, cx| servers.try_again(id, cx));
+                                })),
+                        ),
+                    )
+                    .when(needs_path, |buttons| {
+                        buttons.child(
+                            div().debug_selector(|| "server-path".to_owned()).child(
+                                Button::new("server-path")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Name its path…")
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        let example = "~/.local/bin/clast-browser";
+                                        view.show_form(Some(id), example, window, cx);
+                                    })),
+                            ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for ServersView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let adding = self.form.as_ref().filter(|form| form.of.is_none());
+        let mut parts: Vec<_> = adding.map(|form| self.form(form, cx)).into_iter().collect();
+        if let Some(why) = &self.servers.read(cx).unread {
+            let unread = div()
+                .px(theme::ui(10.))
+                .py(theme::ui(4.))
+                .text_size(theme::ui(theme::TEXT_XS))
+                .text_color(theme::WARNING)
+                .child(why.clone());
+            parts.push(unread.into_any_element());
+        }
+        for section in &self.sections {
+            let entry = self.servers.read(cx).entry(section.id);
+            let Some((server, answer)) = entry.map(|e| (e.server.clone(), e.answer.clone())) else {
+                continue;
+            };
+            let header = self.header(section, &server, answer.as_ref(), cx);
+            section.sessions.update(cx, |view, _| {
+                view.acts = self.acts;
+                view.hint = self.hint.clone();
+                view.watched = (self.watched.as_ref())
+                    .filter(|(server, ..)| server.0 == section.id)
+                    .map(|(_, session, tab)| (session.clone(), tab.clone()));
+            });
+            let form = self
+                .form
+                .as_ref()
+                .filter(|form| form.of == Some(section.id));
+            let body = match answer {
+                _ if !server.open => None,
+                None => None,
+                Some(Answer::Sessions { .. }) => Some(section.sessions.clone().into_any_element()),
+                Some(Answer::Failed(_)) if form.is_some() => form.map(|form| self.form(form, cx)),
+                Some(Answer::Failed(failure)) => Some(self.failure(section.id, &failure, cx)),
+            };
+            parts.push(
+                div()
+                    .id(section.id as usize)
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .child(header)
+                    .children(body)
+                    .into_any_element(),
+            );
+        }
+        div()
+            .id("servers")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .max_h(self.max_height)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .children(parts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use clast_browser_sdk::SessionInfo;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+    use tokio::runtime::{Builder, Runtime};
+
+    use super::*;
+
+    type Events = Rc<RefCell<Vec<ServersEvent>>>;
+
+    /// Runs nothing: only [`answer`] answers in these tests.
+    fn idle() -> Runtime {
+        Builder::new_current_thread().build().unwrap()
+    }
+
+    fn open<'a>(
+        dir: &Path,
+        runtime: &Runtime,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<ServersView>, Events, &'a mut VisualTestContext) {
+        cx.update(crate::ui::init);
+        let events = Events::default();
+        let heard = events.clone();
+        let (dir, tasks) = (Some(dir.to_owned()), runtime.handle().clone());
+        let servers = cx.new(|cx| Servers::new(dir, tasks, Server::endpoint, cx));
+        let mut opened = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let hint: Hint = Rc::new(|text, _, window, cx| {
+                gpui_component::tooltip::Tooltip::new(text.to_owned()).build(window, cx)
+            });
+            let view = cx.new(|cx| {
+                let mut view = ServersView::new(servers, hint, cx);
+                view.acts = true;
+                view.max_height = gpui::px(900.);
+                view
+            });
+            cx.subscribe(&view, move |_, _, event: &ServersEvent, _| {
+                heard.borrow_mut().push(match event {
+                    ServersEvent::Watch(tab) => ServersEvent::Watch(tab.clone()),
+                    ServersEvent::Removed(server) => ServersEvent::Removed(*server),
+                    ServersEvent::Failed(why) => ServersEvent::Failed(why.clone()),
+                    ServersEvent::Closed => ServersEvent::Closed,
+                });
+            })
+            .detach();
+            opened = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        window.run_until_parked();
+        (opened.unwrap(), events, window)
+    }
+
+    fn add(view: &Entity<ServersView>, name: &str, window: &mut VisualTestContext) {
+        window.update(|window, cx| view.update(cx, |view, cx| view.open_form(window, cx)));
+        window.run_until_parked();
+        window.simulate_input(name);
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+    }
+
+    /// Has the server at `place` answer this.
+    fn answer(
+        view: &Entity<ServersView>,
+        place: usize,
+        answer: Answer,
+        window: &mut VisualTestContext,
+    ) {
+        view.update(window, |view, cx| {
+            view.servers.update(cx, |servers, cx| {
+                servers.entries[place].answer = Some(answer);
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+    }
+
+    fn sessions(needs: bool) -> Answer {
+        let requests = match needs {
+            true => serde_json::json!([{"tab": "t1", "request": "h1", "reason": "login",
+                                        "since_ms": 0}]),
+            false => serde_json::json!([]),
+        };
+        let session: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "w1", "created_ms": 0, "agents": 1, "tabs": 1, "provenance": "explicit",
+            "state": "active", "engine": "chromium", "mode": "headless", "open_tabs": ["t1"],
+            "human_requests": requests,
+        }))
+        .unwrap();
+        Answer::Sessions {
+            list: vec![session],
+            login: None,
+        }
+    }
+
+    fn click(window: &mut VisualTestContext, selector: &'static str) {
+        let at = window.debug_bounds(selector).expect(selector).center();
+        window.simulate_click(at, Modifiers::none());
+        window.run_until_parked();
+    }
+
+    fn names(view: &Entity<ServersView>, cx: &VisualTestContext) -> Vec<String> {
+        cx.read(|cx| {
+            let servers = view.read(cx).servers.read(cx);
+            (servers.entries.iter().map(|e| e.server.name.clone())).collect()
+        })
+    }
+
+    #[gpui::test]
+    fn the_form_adds_a_server_once_and_keeps_it(cx: &mut TestAppContext) {
+        let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
+        let (view, events, window) = open(dir.path(), &runtime, cx);
+        assert!(window.read(|cx| view.read(cx).is_empty(cx)));
+        add(&view, " devbox ", window);
+        assert_eq!(names(&view, window), ["devbox"]);
+        assert!(matches!(events.take()[..], [ServersEvent::Closed]));
+        assert!(window.debug_bounds("server-form").is_none());
+
+        for (refused, why) in [
+            ("devbox", "devbox is in the list already."),
+            ("", "Type the name that ssh connects to."),
+            (
+                "-oProxyCommand=x",
+                "\"-oProxyCommand=x\" is not a host that ssh can connect to",
+            ),
+        ] {
+            add(&view, refused, window);
+            let error = |view: &ServersView| view.form.as_ref().unwrap().error.clone();
+            assert_eq!(window.read(|cx| error(view.read(cx))).as_deref(), Some(why));
+        }
+        window.simulate_keystrokes("escape");
+        assert!(window.read(|cx| view.read(cx).form.is_none()));
+        assert_eq!(names(&view, window), ["devbox"]);
+        assert_eq!(servers::load(dir.path()), Ok(vec![Server::new("devbox")]));
+
+        // The next start has it, and goes by it whether its sessions show.
+        click(window, "server-devbox");
+        let (view, _, window) = open(dir.path(), &runtime, cx);
+        assert_eq!(names(&view, window), ["devbox"]);
+        assert!(!servers::load(dir.path()).unwrap()[0].open);
+    }
+
+    #[gpui::test]
+    fn a_device_goes_into_the_field_and_connects_to_nothing_by_itself(cx: &mut TestAppContext) {
+        let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
+        let (view, _, window) = open(dir.path(), &runtime, cx);
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.show_form(None, "", window, cx);
+                view.form.as_mut().unwrap().devices = vec![Device {
+                    name: "devbox".into(),
+                    system: "linux".into(),
+                    online: true,
+                }];
+            });
+        });
+        window.run_until_parked();
+        click(window, "device-devbox");
+        assert!(names(&view, window).is_empty(), "picked, not added");
+        click(window, "save-server");
+        assert_eq!(names(&view, window), ["devbox"]);
+    }
+
+    /// Two services give out the same ids.
+    #[gpui::test]
+    fn what_the_person_does_is_for_the_server_they_did_it_on(cx: &mut TestAppContext) {
+        let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
+        let (view, events, window) = open(dir.path(), &runtime, cx);
+        for (place, name) in ["one", "two"].into_iter().enumerate() {
+            add(&view, name, window);
+            answer(&view, place, sessions(false), window);
+        }
+        events.take();
+        let ids = window.read(|cx| {
+            view.read(cx)
+                .sections
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        });
+        // The first one's rows are out of the way: only the second's draw.
+        click(window, "server-one");
+        click(window, "watch-w1-t1-hint");
+        match &events.take()[..] {
+            [ServersEvent::Watch(tab)] => {
+                assert_eq!((tab.server, tab.name.as_str()), (ServerId(ids[1]), "two"));
+                assert_eq!(tab.endpoint.server(), "two");
+                assert_eq!((tab.session.id.as_str(), tab.tab.0.as_str()), ("w1", "t1"));
+                assert_eq!(tab.banner, "Watching w1 · Chromium on two");
+            }
+            other => panic!("{other:?}"),
+        }
+        click(window, "end-w1-hint");
+        let rows = |cx: &VisualTestContext| {
+            cx.read(|cx| {
+                let sections = &view.read(cx).sections;
+                let rows = |s: &Section| s.sessions.read(cx).groups(cx).active.len();
+                sections.iter().map(rows).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(rows(window), [1, 0], "ended on the second alone");
+
+        click(window, "remove-two");
+        assert!(matches!(events.take()[..], [ServersEvent::Removed(ServerId(id))] if id == ids[1]));
+        assert_eq!(servers::load(dir.path()).unwrap().len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_server_that_fails_says_why_and_takes_another_path(cx: &mut TestAppContext) {
+        let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
+        let (view, events, window) = open(dir.path(), &runtime, cx);
+        add(&view, "devbox", window);
+        answer(&view, 0, sessions(false), window);
+        assert!(window.debug_bounds("server-failure").is_none());
+        let failure = |needs_path| {
+            Answer::Failed(Failure {
+                short: "not installed",
+                message: "devbox has no clast-browser.".into(),
+                needs_path,
+            })
+        };
+        answer(&view, 0, failure(false), window);
+        assert!(window.debug_bounds("server-failure").is_some());
+        assert!(window.debug_bounds("watch-w1-t1-hint").is_none());
+        assert!(window.debug_bounds("server-path").is_none());
+        answer(&view, 0, failure(true), window);
+        events.take();
+        click(window, "server-path");
+        window.simulate_input("~/bin/clast-browser");
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        let kept = servers::load(dir.path()).unwrap();
+        assert_eq!(kept[0].browser.as_deref(), Some("~/bin/clast-browser"));
+        assert!(
+            matches!(
+                events.take()[..],
+                [ServersEvent::Closed, ServersEvent::Removed(_)]
+                    | [ServersEvent::Removed(_), ServersEvent::Closed]
+            ),
+            "nothing of the old connection shows any longer"
+        );
+    }
+
+    #[gpui::test]
+    fn a_list_that_cannot_be_read_is_said_and_never_written_over(cx: &mut TestAppContext) {
+        let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
+        let file = dir.path().join("shell-servers.json");
+        std::fs::write(&file, "{").unwrap();
+        let (view, _, window) = open(dir.path(), &runtime, cx);
+        assert!(!window.read(|cx| view.read(cx).is_empty(cx)));
+        add(&view, "devbox", window);
+        assert!(names(&view, window).is_empty());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "{");
+    }
+}

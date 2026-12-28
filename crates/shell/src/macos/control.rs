@@ -12,6 +12,7 @@ use super::page_slot::focus_chrome;
 use super::watch::DriveCommand;
 use super::{Shell, personal};
 use crate::Action;
+use crate::ui::servers::ServerId;
 
 /// Whose a tab is. Tab ids are only unique within one of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub(super) enum Kind {
     Personal,
     /// An agent's, in the session of this id.
     Agent(String),
+    /// An agent's, in the session of this id on a server.
+    Server(ServerId, String),
 }
 
 /// The tab on screen.
@@ -173,7 +176,7 @@ impl Shell {
         let shell = self;
         match kind {
             Kind::Window => Box::new(WindowTabs { shell, cx }),
-            Kind::Agent(_) => Box::new(AgentTab { shell }),
+            Kind::Agent(_) | Kind::Server(..) => Box::new(AgentTab { shell }),
             Kind::Personal => match tab.and_then(|tab| shell.personal.page(tab)) {
                 Some(page) if page.webkit.is_some() => {
                     Box::new(PrivateWebKit { shell, window, cx })
@@ -248,7 +251,12 @@ impl Shell {
             return Some((Kind::Personal, tab.clone()));
         }
         if let Some((session, tab)) = self.watched() {
-            return Some((Kind::Agent(session.to_owned()), tab.clone()));
+            let session = session.to_owned();
+            let kind = match self.watched_server() {
+                Some(on) => Kind::Server(on.id, session),
+                None => Kind::Agent(session),
+            };
+            return Some((kind, tab.clone()));
         }
         self.own_page().map(|page| (Kind::Window, page.tab.clone()))
     }

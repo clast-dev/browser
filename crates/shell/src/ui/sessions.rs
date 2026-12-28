@@ -37,6 +37,8 @@ pub(crate) enum SessionsEvent {
     /// Ask the service for this. The view already shows it as done;
     /// [`SessionsView::failed`] takes it back.
     Ask(Change),
+    /// Ask the person for a server to add.
+    AddServer,
 }
 
 /// How much room the window gives the view.
@@ -90,6 +92,11 @@ pub(crate) struct SessionsView {
     /// The most the open section's list takes.
     pub max_height: Pixels,
     pub hint: Hint,
+    /// Whose sessions these are, when the view is a server's
+    /// ([`super::servers`]): that draws the header, and scrolls the list.
+    pub server: Option<SharedString>,
+    /// What the list says without a session.
+    pub nothing: SharedString,
 }
 
 impl EventEmitter<SessionsEvent> for SessionsView {}
@@ -120,6 +127,12 @@ impl SessionsView {
                 };
                 Tooltip::element(hint).build(window, cx)
             }),
+            server: None,
+            nothing: match layout {
+                Layout::Page => "No sessions yet. An agent's session shows here once it starts.",
+                Layout::Section => "No sessions",
+            }
+            .into(),
         }
     }
 
@@ -339,6 +352,11 @@ impl SessionsView {
         });
     }
 
+    /// How many sessions there are, in words.
+    pub fn summary(&self, cx: &App) -> String {
+        sessions::summary(&self.groups(cx))
+    }
+
     /// What a click on `row` does, unless its session is gone: a list that
     /// came after the row was drawn can give the id to another session. The
     /// second click of a double click does nothing: after Undo × is there, and
@@ -507,6 +525,22 @@ impl SessionsView {
                     .truncate()
                     .text_right()
                     .child(summary),
+            )
+            .child(
+                self.hinted(
+                    "add-server-hint".into(),
+                    "Add a server",
+                    Button::new("add-server")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .accessibility_label("Add a server")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            // Not the header's click too.
+                            cx.stop_propagation();
+                            cx.emit(SessionsEvent::AddServer);
+                        })),
+                ),
             )
     }
 
@@ -896,7 +930,7 @@ impl Render for SessionsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.layout == Layout::Page;
         let groups = self.groups(cx);
-        let header = (!page).then(|| self.header(&groups, cx));
+        let header = (!page && self.server.is_none()).then(|| self.header(&groups, cx));
         let section = div()
             .id("sessions")
             .flex()
@@ -914,10 +948,6 @@ impl Render for SessionsView {
             .or_else(|| groups.settled.iter().find(asked).map(|row| (row, false)))
             .map(|(row, working)| self.delete_confirmation(row, working, cx));
         let empty = groups.active.is_empty() && groups.settled.is_empty();
-        let nothing = match page {
-            true => "No sessions yet. An agent's session shows here once it starts.",
-            false => "No sessions",
-        };
         let list = div()
             .id("sessions-list")
             .flex()
@@ -932,7 +962,7 @@ impl Render for SessionsView {
                         .py(theme::ui(4.))
                         .text_size(theme::ui(theme::TEXT_XS))
                         .text_color(theme::FG_3)
-                        .child(nothing),
+                        .child(self.nothing.clone()),
                 )
             })
             .when(!empty, |list| {
@@ -948,7 +978,7 @@ impl Render for SessionsView {
                 .child(scrollbar(self.scroll.clone()))
                 .into_any_element(),
             false => list
-                .max_h(self.max_height)
+                .when(self.server.is_none(), |list| list.max_h(self.max_height))
                 .px(theme::ui(6.))
                 .pb(theme::ui(4.))
                 .into_any_element(),

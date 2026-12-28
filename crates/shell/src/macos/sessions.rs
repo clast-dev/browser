@@ -87,6 +87,7 @@ impl SessionsUi {
             SessionsEvent::Ask(change) => {
                 shell.change_session(change.clone(), cx);
             }
+            SessionsEvent::AddServer => shell.add_server(window, cx),
         });
         Self {
             open,
@@ -306,7 +307,9 @@ impl Shell {
     fn change_session(&mut self, change: Change, cx: &mut Context<Self>) -> bool {
         if let Change::DeleteSpace(id) = &change
             && (self.sessions.waking.as_ref()).is_some_and(|(session, ..)| session == id)
-                | self.watched().is_some_and(|(session, _)| session == id)
+                | self
+                    .watched_here()
+                    .is_some_and(|(session, _)| session == id)
         {
             self.stop_watching(cx);
         }
@@ -374,7 +377,7 @@ impl Shell {
     pub(super) fn sessions_section(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let waking = self.sessions.waking.as_ref();
         let watched = self
-            .watched()
+            .watched_here()
             .or_else(|| waking.map(|(session, tab, _)| (session.as_str(), tab)))
             .map(|(session, tab)| (session.to_owned(), tab.clone()));
         // The list leaves room for tabs in a low window.
