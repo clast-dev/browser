@@ -60,6 +60,11 @@ pub enum NotesAction {
     },
     Resolve(String),
     Reopen(String),
+    Link {
+        notes: Vec<String>,
+        open: String,
+    },
+    Unlink(String),
     /// A sent note that no agent has goes to those the tab has now.
     SendAgain(String),
     /// Show a note's element: scroll to it and outline it while the note
@@ -81,6 +86,10 @@ impl NotesAction {
             self,
             Self::Edit { .. } | Self::EditGroup { .. } | Self::Reply { .. } | Self::FollowUp { .. }
         )
+    }
+
+    pub(crate) fn changes_group(&self) -> bool {
+        matches!(self, Self::Link { .. } | Self::Unlink(_))
     }
 }
 
@@ -1673,12 +1682,45 @@ impl Session {
             NotesAction::Reopen(id) => {
                 self.tabs.requests().notes().reopen_note(&id).await?;
             }
+            NotesAction::Link { notes, open } => {
+                let result = self.tabs.requests().notes().link_notes(&notes).await;
+                return self.finish_group_change(result, open).await;
+            }
+            NotesAction::Unlink(id) => {
+                let result = self.tabs.requests().notes().unlink_note(&id).await;
+                return self.finish_group_change(result, id).await;
+            }
             NotesAction::SendAgain(id) => {
                 self.tabs.requests().notes().send_note_again(&id).await?;
             }
         }
         self.refresh_notes().await;
         Ok(())
+    }
+
+    async fn finish_group_change(&mut self, result: Result<Vec<Note>>, open: String) -> Result<()> {
+        match result {
+            Ok(members) => {
+                for member in members {
+                    if let Some(note) = self
+                        .notes
+                        .notes
+                        .iter_mut()
+                        .find(|note| note.note == member.note)
+                    {
+                        note.group = member.group;
+                    }
+                }
+                self.open_note(Some(open));
+                self.refresh_notes().await;
+                Ok(())
+            }
+            Err(error @ Error::Service(_)) => {
+                self.refresh_notes().await;
+                Err(group_refusal(error))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn finish_note_edit(&mut self, result: Result<Note>) -> Result<()> {
@@ -2052,11 +2094,60 @@ impl Session {
     }
 }
 
+fn group_refusal(error: Error) -> Error {
+    match error {
+        Error::Service(mut body)
+            if body.code == ErrorCode::Unsupported
+                || (body.code == ErrorCode::BadRequest
+                    && body.message == "unknown or malformed operation") =>
+        {
+            body.message = "This service cannot link or unlink notes yet.".into();
+            Error::Service(body)
+        }
+        error => error,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clast_browser_sdk::Bounds;
 
     use super::*;
+
+    #[test]
+    fn a_service_without_note_linking_has_a_plain_refusal() {
+        for (code, message, expected) in [
+            (
+                ErrorCode::BadRequest,
+                "unknown or malformed operation",
+                "This service cannot link or unlink notes yet.",
+            ),
+            (
+                ErrorCode::Unsupported,
+                "unsupported operation",
+                "This service cannot link or unlink notes yet.",
+            ),
+            (
+                ErrorCode::Forbidden,
+                "only the person changes note groups in this workspace",
+                "only the person changes note groups in this workspace",
+            ),
+            (
+                ErrorCode::WrongPage,
+                "note n2 is on another tab or page",
+                "note n2 is on another tab or page",
+            ),
+        ] {
+            let error = Error::Service(clast_browser_sdk::ErrorBody {
+                code,
+                message: message.into(),
+            });
+            let Error::Service(body) = group_refusal(error) else {
+                panic!("expected a service refusal");
+            };
+            assert_eq!(body.message, expected);
+        }
+    }
 
     #[test]
     fn unresolved_notes_protect_only_their_own_tab() {

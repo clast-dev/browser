@@ -134,6 +134,8 @@ impl Shell {
                 let sent = self.act_on_notes(action.clone(), cx);
                 if action.submits_edit() {
                     view.update(cx, |view, cx| view.edit_dispatched(sent, cx));
+                } else if action.changes_group() {
+                    view.update(cx, |view, cx| view.group_dispatched(sent, cx));
                 }
                 if matches!(action, NotesAction::DropPick) {
                     // The reply shortcut also goes away when Cancel drops a reply.
