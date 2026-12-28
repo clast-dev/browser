@@ -6,7 +6,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Marks a browser download for macOS's first-open check.
 #[cfg(target_os = "macos")]
@@ -35,6 +35,56 @@ pub fn quarantine_download(file: &File) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Where the person keeps downloads, or `None` without a home.
+#[cfg(windows)]
+pub fn downloads_folder() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
+
+    let mut path = std::ptr::null_mut();
+    // SAFETY: both pointers are valid for the call, and no token means this
+    // user.
+    let found =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut path) };
+    let folder = (found >= 0).then(|| {
+        // SAFETY: on success it is a string that ends with a zero.
+        let wide = unsafe {
+            let length = (0..).take_while(|&at| *path.add(at) != 0).count();
+            std::slice::from_raw_parts(path, length)
+        };
+        PathBuf::from(std::ffi::OsString::from_wide(wide))
+    });
+    // SAFETY: the caller frees the string, also after an error.
+    unsafe { CoTaskMemFree(path.cast()) };
+    folder
+}
+
+/// Where the person keeps downloads, or `None` without a home.
+#[cfg(unix)]
+pub fn downloads_folder() -> Option<PathBuf> {
+    let home = std::env::home_dir().filter(|home| home.is_absolute())?;
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let config = config.filter(|config| config.is_absolute());
+    let config = config.unwrap_or_else(|| home.join(".config"));
+    let named = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
+    Some(named_downloads(&home, &named).unwrap_or_else(|| home.join("Downloads")))
+}
+
+/// The folder a Linux desktop's `user-dirs.dirs` names for downloads, which
+/// has the person's language: `XDG_DOWNLOAD_DIR="$HOME/Téléchargements"`.
+#[cfg(unix)]
+fn named_downloads(home: &Path, user_dirs: &str) -> Option<PathBuf> {
+    let mut lines = user_dirs.lines();
+    let value = lines.find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
+    let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let folder = match value.strip_prefix("$HOME") {
+        Some(below) => home.join(below.trim_start_matches('/')),
+        None => PathBuf::from(value),
+    };
+    folder.is_absolute().then_some(folder)
 }
 
 /// Whether a failed hard link can mean the volume cannot create links.
@@ -261,6 +311,26 @@ mod tests {
             let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
             assert_eq!((mode(&dir), mode(&dir.join("file"))), (0o700, 0o600));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_desktop_names_the_folder_for_downloads() {
+        let home = Path::new("/home/ada");
+        let named = |line: &str| named_downloads(home, &format!("# made by a tool\n{line}\n"));
+        let below = named(r#"XDG_DOWNLOAD_DIR="$HOME/Téléchargements""#);
+        assert_eq!(below, Some(home.join("Téléchargements")));
+        let elsewhere = named(r#"XDG_DOWNLOAD_DIR="/mnt/files""#);
+        assert_eq!(elsewhere, Some("/mnt/files".into()));
+        assert_eq!(named(r#"XDG_DOWNLOAD_DIR="Downloads""#), None);
+        assert_eq!(named(r#"XDG_MUSIC_DIR="$HOME/Music""#), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_names_a_folder_for_downloads() {
+        let folder = downloads_folder().unwrap();
+        assert!(folder.is_absolute(), "{folder:?}");
     }
 
     /// `S-1-1-0` is everyone.

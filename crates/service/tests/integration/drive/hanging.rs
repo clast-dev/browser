@@ -45,6 +45,7 @@ fn drive_op(env: &Env, tab: &Tab, input: DriveInput) -> Op {
         tab: tab.0.clone(),
         input,
         popups: false,
+        press: Default::default(),
     }
 }
 

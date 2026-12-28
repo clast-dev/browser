@@ -274,6 +274,12 @@ macro_rules! context_methods {
     fn drive(tab: &$a TabId, input: &$a DriveInput) -> Result<Driven>;
     fn undo(tab: &$a TabId, input: &$a DriveInput) -> Result<Driven>;
     fn drive_popups(tab: &$a TabId, input: &$a DriveInput) -> Result<Driven>;
+    fn drive_press(
+        tab: &$a TabId,
+        input: &$a DriveInput,
+        press: Press,
+        popups: bool
+    ) -> Result<Driven>;
     fn frames(tab: &$a TabId) -> Result<FrameStream>;
     fn changes(tab: &$a TabId) -> Result<Changes>;
     fn viewport(tab: &$a TabId) -> Result<[f64; 2]>;
@@ -281,6 +287,7 @@ macro_rules! context_methods {
     fn opening(tab: &$a TabId) -> Result<bool>;
     fn loading(tab: &$a TabId) -> Result<bool>;
     fn crashed(tab: &$a TabId) -> Result<bool>;
+    fn opened_behind(tab: &$a TabId) -> Result<bool>;
     fn identified_dialog(tab: &$a TabId) -> Result<Option<(u64, Dialog)>>;
     fn answer_identified_dialog(
         tab: &$a TabId,
