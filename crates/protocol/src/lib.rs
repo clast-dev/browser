@@ -565,6 +565,11 @@ pub enum ServerMessage {
         remaining_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline_mono_ms: Option<u64>,
+        /// The grant of the agent the call runs for, until
+        /// [`HostOp::GrantEnded`] names it. Absent for everyone else, such as
+        /// an agent with the workspace token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<String>,
         call: HostOp,
     },
 }
@@ -940,6 +945,13 @@ pub enum HostOp {
         request: u64,
         answer: AppAnswer,
     },
+    /// The grant of an agent that made a call ended. What the host shows of
+    /// that agent, such as its pointer, goes in every tab, and a call of its
+    /// `grant` that still runs brings none of it back. Names no tab. Hosts
+    /// that declare [`GRANT_ENDED`].
+    GrantEnded {
+        grant: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1301,6 +1313,10 @@ pub struct HostConsoleMessage {
 
 /// [`HostEvent::PopupRefused`] in the events of [`Role::Host`].
 pub const POPUP_REFUSED: &str = "popup_refused";
+
+/// [`HostOp::GrantEnded`] in a host's capabilities, and in the events of
+/// [`Role::Host`] from a service that sends it.
+pub const GRANT_ENDED: &str = "grant_ended";
 
 /// What happened in a hosted tab's view, in order. The service turns each
 /// into the matching [`Event`] and keeps the tab's URL, title and page
@@ -1907,7 +1923,8 @@ pub enum Role {
     Host {
         workspace: String,
         /// The [`HostEvent`] kinds the service reads that not every version
-        /// does, such as [`POPUP_REFUSED`]. Only on a host's connection.
+        /// does, such as [`POPUP_REFUSED`], and [`GRANT_ENDED`]. Only on a
+        /// host's connection.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         events: Vec<String>,
     },
@@ -7457,12 +7474,13 @@ mod tests {
             deadline_unix_ms: 1_700_000_000_000,
             remaining_ms: 30000,
             deadline_mono_ms: Some(5_030_000),
+            grant: Some("g1".into()),
             call: HostOp::Click { r#ref: "e1".into() },
         };
         let line = serde_json::to_string(&call).unwrap();
         assert_eq!(
             line,
-            r#"{"type":"host_call","id":4,"tab":"t1","revision":2,"deadline_unix_ms":1700000000000,"remaining_ms":30000,"deadline_mono_ms":5030000,"call":{"kind":"click","ref":"e1"}}"#
+            r#"{"type":"host_call","id":4,"tab":"t1","revision":2,"deadline_unix_ms":1700000000000,"remaining_ms":30000,"deadline_mono_ms":5030000,"grant":"g1","call":{"kind":"click","ref":"e1"}}"#
         );
         assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), call);
         let open = ServerMessage::HostCall {
@@ -7472,15 +7490,20 @@ mod tests {
             deadline_unix_ms: 1,
             remaining_ms: 1,
             deadline_mono_ms: None,
+            grant: None,
             call: HostOp::OpenTab { url: None },
         };
         let line = serde_json::to_string(&open).unwrap();
-        // A version 3 host from before `deadline_mono_ms` reads it unchanged.
-        assert!(
-            !line.contains("revision") && !line.contains("url") && !line.contains("mono"),
-            "{line}"
-        );
+        // A version 3 host from before these fields reads it unchanged.
+        for absent in ["revision", "url", "mono", "grant"] {
+            assert!(!line.contains(absent), "{line}");
+        }
         assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), open);
+        let ended = HostOp::GrantEnded { grant: "g1".into() };
+        assert_eq!(
+            serde_json::to_string(&ended).unwrap(),
+            format!(r#"{{"kind":"{GRANT_ENDED}","grant":"g1"}}"#)
+        );
 
         for (outcome, json) in [
             (

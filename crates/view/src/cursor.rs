@@ -7,7 +7,7 @@
 //! thread. [`Overlay`] draws it on AppKit's thread while it is visible.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::ManuallyDrop;
@@ -67,6 +67,11 @@ struct State {
     epoch: u64,
     /// The service tab the cursor is in, and its native page.
     owner: Option<(String, TabId)>,
+    /// The grant of the agent that last moved the cursor, if it has one.
+    grant: Option<String>,
+    /// Grants that ended: a call of theirs still in flight never shows the
+    /// cursor again. Grant ids never repeat, so entries stay.
+    ended: HashSet<String>,
     /// The page the cursor is drawn over; kept while a cleared cursor
     /// fades out.
     page: Option<TabId>,
@@ -75,6 +80,20 @@ struct State {
     /// The cursor's settings file, and when it was last looked at.
     settings: SettingsFile,
     settings_read: Option<f64>,
+}
+
+/// What a pointer call takes along from before it runs: how often its tab's
+/// cursor was cleared by then, and the grant it runs for.
+#[derive(Clone, Copy)]
+pub(crate) struct Mark<'a> {
+    cleared: u64,
+    grant: Option<&'a str>,
+}
+
+impl Mark<'_> {
+    pub(crate) fn of(self, grant: Option<&str>) -> Mark<'_> {
+        Mark { grant, ..self }
+    }
 }
 
 /// The agents' pointer in one host's tabs. One tab shows it at a time: the
@@ -106,18 +125,21 @@ impl AgentCursor {
     }
 
     /// Taken before a pointer call runs, for [`Self::show`].
-    pub(crate) fn mark(&self, tab: &str) -> u64 {
-        self.state().cleared.get(tab).copied().unwrap_or(0)
+    pub(crate) fn mark(&self, tab: &str) -> Mark<'static> {
+        Mark {
+            cleared: self.state().cleared.get(tab).copied().unwrap_or(0),
+            grant: None,
+        }
     }
 
-    pub(crate) fn show(&self, mark: u64, tab: &str, page: &TabId, pointer: Pointer) {
+    pub(crate) fn show(&self, mark: Mark, tab: &str, page: &TabId, pointer: Pointer) {
         self.show_input(mark, tab, page, pointer, false);
     }
 
     /// Show a ref action. For an aim, returns how long to let it reach the target.
     pub(crate) fn show_ref(
         &self,
-        mark: u64,
+        mark: Mark,
         tab: &str,
         page: &TabId,
         pointer: Pointer,
@@ -125,10 +147,11 @@ impl AgentCursor {
         self.show_input(mark, tab, page, pointer, true)
     }
 
-    /// Show `pointer` in `tab`, unless its cursor was cleared since `mark`.
+    /// Show `pointer` in `tab`, unless its cursor was cleared since `mark` or
+    /// the grant it runs for ended.
     fn show_input(
         &self,
-        mark: u64,
+        mark: Mark,
         tab: &str,
         page: &TabId,
         pointer: Pointer,
@@ -137,7 +160,9 @@ impl AgentCursor {
         let now = self.now();
         let delay = {
             let mut state = self.state();
-            if state.cleared.get(tab).copied().unwrap_or(0) != mark {
+            if state.cleared.get(tab).copied().unwrap_or(0) != mark.cleared
+                || mark.grant.is_some_and(|grant| state.ended.contains(grant))
+            {
                 return Duration::ZERO;
             }
             // An edit made while the cursor was hidden times this event.
@@ -146,15 +171,20 @@ impl AgentCursor {
                 .owner
                 .as_ref()
                 .is_some_and(|(owner, shown)| owner == tab && shown == page);
+            // A release never shows a hidden cursor, and the service sends one
+            // for an agent that left, so it says nothing of whose it is.
+            let release = matches!(pointer, Pointer::Release(_) | Pointer::Lift);
             if !owned {
-                // A release never shows a hidden cursor.
-                if matches!(pointer, Pointer::Release(_) | Pointer::Lift) {
+                if release {
                     return Duration::ZERO;
                 }
                 state.cursor.clear();
                 state.epoch += 1;
                 state.owner = Some((tab.to_owned(), page.clone()));
                 state.page = Some(page.clone());
+            }
+            if !release {
+                state.grant = mark.grant.map(str::to_owned);
             }
             state.ref_action = ref_action;
             let point = |[x, y]: [f64; 2]| [x as f32, y as f32];
@@ -198,6 +228,20 @@ impl AgentCursor {
             let mut state = self.state();
             *state.cleared.entry(tab.to_owned()).or_default() += 1;
             if state.owner.as_ref().is_none_or(|(owner, _)| owner != tab) {
+                return;
+            }
+            state.hide(self.now());
+        }
+        self.wake();
+    }
+
+    /// Hides the cursor in whichever tab `grant`'s agent moved it last, and
+    /// for good: the grant ended.
+    pub(crate) fn end_grant(&self, grant: &str) {
+        {
+            let mut state = self.state();
+            state.ended.insert(grant.to_owned());
+            if state.owner.is_none() || state.grant.as_deref() != Some(grant) {
                 return;
             }
             state.hide(self.now());
@@ -923,6 +967,41 @@ mod tests {
         // The first tab's clear no longer concerns it.
         cursor.clear("t1");
         assert_eq!(cursor.shown(), shown("t2", [7., 8.], false));
+    }
+
+    /// #603: the shared tab's agent went on in a tab its page opened.
+    #[test]
+    fn a_grants_end_hides_its_cursor_in_any_tab_and_no_other_agents() {
+        let cursor = AgentCursor::new();
+        let page = TabId("view-1".into());
+        let show = |tab: &str, grant, pointer| {
+            cursor.show(cursor.mark(tab).of(grant), tab, &page, pointer);
+        };
+        show("child", Some("a"), Pointer::Move([1., 2.]));
+        cursor.end_grant("b");
+        assert_eq!(cursor.shown(), shown("child", [1., 2.], false));
+        // A call that was running, or waited in the host's queue.
+        let running = cursor.mark("child").of(Some("a"));
+        cursor.end_grant("a");
+        assert_eq!(cursor.shown(), None);
+        cursor.show(running, "child", &page, Pointer::Move([3., 4.]));
+        show("t1", Some("a"), Pointer::Move([3., 4.]));
+        assert_eq!(cursor.shown(), None);
+
+        // The tab's last agent has the pointer. The release the service
+        // sends for one that left changes nothing about that.
+        show("t1", Some("c"), Pointer::Move([5., 6.]));
+        show("t1", Some("d"), Pointer::Press([7., 8.]));
+        cursor.end_grant("c");
+        show("t1", None, Pointer::Lift);
+        assert_eq!(cursor.shown(), shown("t1", [7., 8.], false));
+        cursor.end_grant("d");
+        assert_eq!(cursor.shown(), None);
+
+        // An agent without a grant keeps its pointer.
+        show("t1", None, Pointer::Move([9., 9.]));
+        cursor.end_grant("e");
+        assert_eq!(cursor.shown(), shown("t1", [9., 9.], false));
     }
 
     #[test]

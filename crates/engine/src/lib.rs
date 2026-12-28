@@ -1665,6 +1665,20 @@ impl StartCheck {
     }
 }
 
+tokio::task_local! {
+    static ACTING: Option<String>;
+}
+
+/// Runs an operation for the agent of `grant`, if it has one.
+pub async fn acting_for<F: Future>(grant: Option<String>, op: F) -> F::Output {
+    ACTING.scope(grant, op).await
+}
+
+/// The grant the running operation acts for. `None` outside [`acting_for`].
+pub fn acting_grant() -> Option<String> {
+    ACTING.try_with(Clone::clone).ok().flatten()
+}
+
 /// Engines call this right before they send a page load, a stop or a tab's
 /// close, with nothing to wait for in between, and fail with its error.
 pub fn may_start() -> Result<()> {

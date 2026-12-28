@@ -466,7 +466,10 @@ operation to exercise.
   `hide_held` and answers `hide_held` (as `hidden`) with the texts of a reply, each
   as clients may see it: an `address`, a `title`, an `error` or what the `page` says.
   It answers at once, before the calls that wait for the tab's page, and gives the
-  texts back as they are for a tab it has not opened. A host whose cookie store is the
+  texts back as they are for a tab it has not opened. A call that runs for an agent
+  with a grant names it (`grant`). A host that declares `grant_ended` gets
+  `grant_ended`, which names no tab, once such a grant ends, and takes that agent's
+  pointer off whichever tab shows it. A host whose cookie store is the
   workspace's alone declares `site_cookies` and answers `copy_cookies` (as
   `cookies_copied`) and `delete_cookies`. Both name no tab, and the host
   finishes them before it starts a later call. A newly attached host that

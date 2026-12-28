@@ -8,7 +8,7 @@
 //! changes in the order they happened. The lock is taken before the
 //! [`Pairing`] one, never after.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use clast_browser_protocol::{Event, TabAgent};
@@ -16,9 +16,15 @@ use clast_browser_protocol::{Event, TabAgent};
 use crate::lock;
 use crate::pairing::Pairing;
 
-/// The grant that marks each tab, by the tab id clients use.
 #[derive(Default)]
-pub(crate) struct Marks(Mutex<HashMap<String, String>>);
+pub(crate) struct Marks {
+    /// The grant that marks each tab, by the tab id clients use.
+    tabs: Mutex<HashMap<String, String>>,
+    /// The live grants that made a call, whose end the tabs' host hears of:
+    /// it may show such an agent's pointer in a tab that has no mark or
+    /// another agent's.
+    callers: Mutex<HashSet<String>>,
+}
 
 /// How a grant used a tab.
 #[derive(Clone, Copy, PartialEq)]
@@ -41,7 +47,7 @@ impl Marks {
         open: impl Fn(&str) -> bool,
         publish: impl FnOnce(Event),
     ) {
-        let mut marks = lock(&self.0);
+        let mut marks = lock(&self.tabs);
         let keeps = |marked: &String| how == Use::Opened || marked == grant;
         if marks.get(tab).is_some_and(keeps) || !open(tab) {
             return;
@@ -56,26 +62,45 @@ impl Marks {
     }
 
     pub(crate) fn of(&self, tab: &str, pairing: &Pairing) -> Option<TabAgent> {
-        pairing.tab_agent(lock(&self.0).get(tab)?)
+        pairing.tab_agent(lock(&self.tabs).get(tab)?)
     }
 
     pub(crate) fn close(&self, tab: &str) {
-        lock(&self.0).remove(tab);
+        lock(&self.tabs).remove(tab);
     }
 
     pub(crate) fn clear(&self) {
-        lock(&self.0).clear();
+        lock(&self.tabs).clear();
     }
 
-    /// Takes the marks of grants that ended off their tabs.
-    pub(crate) fn drop_ended(&self, pairing: &Pairing, publish: impl Fn(Event)) {
-        lock(&self.0).retain(|tab, grant| {
+    /// `grant` is about to make a call. False when it ended since the call
+    /// was let in: [`Marks::drop_ended`] may have run by now, and does not
+    /// name it.
+    pub(crate) fn calls(&self, grant: &str, pairing: &Pairing) -> bool {
+        let mut callers = lock(&self.callers);
+        if callers.contains(grant) {
+            return true;
+        }
+        let live = pairing.tab_agent(grant).is_some();
+        if live {
+            callers.insert(grant.to_owned());
+        }
+        live
+    }
+
+    /// Takes the marks of grants that ended off their tabs. Names each ended
+    /// grant that made a call, once.
+    pub(crate) fn drop_ended(&self, pairing: &Pairing, publish: impl Fn(Event)) -> Vec<String> {
+        lock(&self.tabs).retain(|tab, grant| {
             let live = pairing.tab_agent(grant).is_some();
             if !live {
                 publish(changed(tab.clone(), None));
             }
             live
         });
+        lock(&self.callers)
+            .extract_if(|grant| pairing.tab_agent(grant).is_none())
+            .collect()
     }
 }
 
@@ -135,7 +160,21 @@ mod tests {
         marks.drop_ended(&pairing, |e| cleared.borrow_mut().push(e));
         assert_eq!(cleared.into_inner(), [changed("t1".into(), None)]);
         marks.set("t1", ("a", Use::Acted), &pairing, |_| true, |_| ());
-        assert!(lock(&marks.0).is_empty());
+        assert!(lock(&marks.tabs).is_empty());
+    }
+
+    #[test]
+    fn the_end_of_each_grant_that_made_a_call_is_told_once() {
+        let (marks, pairing) = (Marks::default(), pairing(&["a", "b", "c"]));
+        for grant in ["a", "b", "b"] {
+            assert!(marks.calls(grant, &pairing));
+        }
+        pairing.revoke("b").unwrap();
+        pairing.revoke("c").unwrap();
+        assert_eq!(marks.drop_ended(&pairing, |_| ()), ["b"]);
+        assert_eq!(marks.drop_ended(&pairing, |_| ()), [""; 0]);
+        // A call let in just before its grant ended starts after the cleanup.
+        assert!(!marks.calls("c", &pairing));
     }
 
     #[test]
@@ -146,7 +185,7 @@ mod tests {
         for tab in ["t2", "t3"] {
             marks.set(tab, ("a", Use::Acted), &pairing, open, |_| ());
         }
-        let left: Vec<_> = lock(&marks.0).keys().cloned().collect();
+        let left: Vec<_> = lock(&marks.tabs).keys().cloned().collect();
         assert_eq!(left, ["t2"]);
     }
 }
