@@ -42,10 +42,11 @@ pub fn exists(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-pub use windows::{exists, spawn_detached, spawn_with};
+pub use windows::{exists, give, spawn_detached, spawn_with};
 
 #[cfg(windows)]
 mod windows {
+    use std::fs::File;
     use std::io;
     use std::os::windows::io::{AsRawHandle, BorrowedHandle};
     use std::os::windows::process::CommandExt as _;
@@ -53,15 +54,15 @@ mod windows {
     use std::sync::Mutex;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
-        WAIT_OBJECT_0,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, HANDLE,
+        HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        GetCurrentProcess, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
     fn inherit(handle: HANDLE, on: bool) -> io::Result<()> {
@@ -110,6 +111,29 @@ mod windows {
             let _ = inherit(handle.as_raw_handle(), false);
         }
         started
+    }
+
+    /// Has `child` keep `file` open until it is gone. Unlike a handle it
+    /// inherits, no process started at the same moment gets it too.
+    pub fn give(child: &Child, file: &File) -> io::Result<()> {
+        let mut given: HANDLE = std::ptr::null_mut();
+        // SAFETY: both handles are open, and `given` is a number for the
+        // child only.
+        let done = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                file.as_raw_handle(),
+                child.as_raw_handle(),
+                &mut given,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if done == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Whether process `pid` runs, also one this user may not open.

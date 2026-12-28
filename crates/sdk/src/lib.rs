@@ -3216,6 +3216,47 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// #1049: an app then makes a workspace that forgets.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn an_old_service_does_not_support_the_persons_workspace() {
+        let body = |message: &str| ErrorBody {
+            code: ErrorCode::BadRequest,
+            message: message.into(),
+        };
+        let answers = [
+            ServerMessage::Rejected {
+                error: body("unknown variant `create_person_workspace`, expected one of `x`"),
+            },
+            ServerMessage::Response {
+                id: 1,
+                result: Outcome::Err(body("unknown or malformed operation")),
+                notice: None,
+                identity: None,
+                close_reason: None,
+            },
+        ];
+        for answer in answers {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("old.sock");
+            let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                for message in [ServerMessage::Welcome { role: Role::Owner }, answer] {
+                    lines.next_line().await.unwrap().unwrap();
+                    let line = format!("{}\n", serde_json::to_string(&message).unwrap());
+                    write.write_all(line.as_bytes()).await.unwrap();
+                }
+            });
+            let mut client = Client::connect(&socket, "owner").await.unwrap();
+            let refused = client.browser().create_person_workspace().await;
+            assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
+            server.await.unwrap();
+        }
+    }
+
     /// #21: a service from before own spaces ignores `own_space` and would
     /// let the agent into the person's window, so no request reaches it.
     #[cfg(feature = "browser")]

@@ -237,9 +237,9 @@ fn host_of<C>(w: &WorkspaceEntry<C>) -> Option<Host> {
     lock(&w.host_process).as_ref().map(|h| (h.pid, h.browser))
 }
 
-/// Whether the service runs `w` for agents.
+/// Whether the service runs `w` for agents, not for the person's own tabs.
 pub(crate) fn for_agents<C>(w: &WorkspaceEntry<C>) -> bool {
-    (w.hosted.is_none() || w.service_host) && w.space.is_none()
+    (w.hosted.is_none() || w.service_host) && w.space.is_none() && !w.person
 }
 
 /// How many sessions take a place; `None` when `key`'s own session is among
