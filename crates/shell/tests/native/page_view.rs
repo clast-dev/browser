@@ -1402,7 +1402,7 @@ async fn notes_follow_the_active_tab(
         })
         .await
         .unwrap();
-    click_toolbar(cx, window, &chrome, (save, 275.)).await;
+    recording_clip::click_button(cx, window, &chrome, "Save").await;
     let revision = wait_for(cx, "saving replaces the waiting request", |cx| {
         cx.read_entity(shell, |shell, _| {
             let item = shell.frame().notes().items().first()?;
@@ -2151,7 +2151,9 @@ async fn note_round_history(
         "document.querySelector('h1').style.color = 'purple'; 'ok'",
     )
     .await;
-    let request = pending.clone();
+    // Only the person is told that no agent has it.
+    let mut request = pending.clone();
+    assert!(std::mem::take(&mut request.unreached));
     agent = runtime
         .spawn(async move {
             let current = agent.notes().list_notes(false).await.unwrap();
@@ -2240,12 +2242,9 @@ async fn note_round_history(
     capture_note_state(cx, &native, "note-history-reopened").await;
     click_toolbar(cx, window, &chrome, history).await;
     capture_note_state(cx, &native, "note-history-before-load").await;
-    // Loading the first archive replaces its button with a taller thumbnail,
-    // shifting the second round's load button down.
-    for (round, png, load_y, thumbnail_y) in
-        [(1, first_png, 304., 323.), (2, second_png, 429., 448.)]
-    {
-        click_toolbar(cx, window, &chrome, (right - 116., load_y)).await;
+    // Loading the first archive replaces its button with a taller thumbnail.
+    for (round, png, thumbnail_y) in [(1, first_png, 336.), (2, second_png, 461.)] {
+        recording_clip::click_button(cx, window, &chrome, "Load capture").await;
         wait_for(cx, "the archive loaded with its original bytes", |cx| {
             cx.read_entity(shell, |shell, _| {
                 (shell.frame().notes().archived_capture(id, round) == Some(&png)).then_some(())
