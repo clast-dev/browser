@@ -78,6 +78,8 @@ pub(super) struct OwnWindow {
     /// Where that tab goes first.
     first_address: Option<String>,
     leaving: Leaving,
+    /// Whether the start page was on show at the last change.
+    at_home: bool,
     /// Why what the person entered went nowhere.
     error: Option<SharedString>,
     /// The text that error is about.
@@ -160,6 +162,7 @@ impl OwnWindow {
             expecting: false,
             first_address: None,
             leaving: Leaving::No,
+            at_home: true,
             error: None,
             refused: SharedString::default(),
             area: Rc::default(),
@@ -235,9 +238,11 @@ impl OwnWindow {
         }
         if let Some(url) = first {
             self.go(DriveInput::Navigate { url }, window, cx);
-        } else if self.page.is_none() && !self.shows_home(cx) {
-            self.show_page(None, window, cx);
-            // A page opened this tab, blank at first, while nobody typed.
+        } else if !self.shows_home(cx) && (self.page.is_none() || self.at_home) {
+            if self.page.is_none() {
+                self.show_page(None, window, cx);
+            }
+            // The page came after the start page or a blank one, while nobody typed.
             let address = self.address.read(cx);
             if failed || !switched && address.has_focus(window, cx) && !address.has_edit() {
                 self.focus_page(window, cx);
@@ -252,6 +257,7 @@ impl OwnWindow {
             // Back at the start page, which covers the tab's page.
             self.focus_address(false, window, cx);
         }
+        self.at_home = self.shows_home(cx);
         self.sync_home(cx);
         self.refresh_suggestions(SuggestionUpdate::Refresh, cx);
         cx.notify();
@@ -331,6 +337,7 @@ impl OwnWindow {
             true => self.focus_address(false, window, cx),
             false => self.focus_page(window, cx),
         }
+        self.at_home = self.shows_home(cx);
         cx.notify();
     }
 
@@ -1229,6 +1236,21 @@ mod tests {
             view.address.read(cx).has_focus(window, cx)
         });
         assert!(has_keys);
+    }
+
+    #[gpui::test]
+    fn the_page_gets_the_keys_after_the_blank_page_of_its_tab_loaded(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[]);
+        window.enter(ONE);
+        window.cx.simulate_keystrokes("enter");
+        window.open_arrives("t0");
+        // The load of the blank page, which ends after the person's began.
+        for loading in [true, false] {
+            window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = loading);
+        }
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().url = ONE.into());
+        assert!(window.page_has_keys());
+        assert_eq!(window.address(), ONE);
     }
 
     #[gpui::test]
