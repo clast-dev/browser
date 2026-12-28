@@ -2346,6 +2346,7 @@ async fn link_sent_notes_in_the_panel(
     if panel_was_hidden {
         recording_clip::click_button(cx, window, &chrome, "Show notes").await;
     }
+    capture_note_state(cx, &native, "note-link-offer").await;
     recording_clip::click_button_id(cx, window, &chrome, &format!("note-link-{}", archive.note))
         .await;
     recording_clip::click_button(
@@ -2384,7 +2385,7 @@ async fn link_sent_notes_in_the_panel(
     });
     recording_clip::click_screen_frame(&chrome, confirm);
     let refusal = format!(
-        "note {} is resolved; only notes awaiting an answer can be linked",
+        "Note {} is resolved; only notes awaiting an answer can be linked",
         separate.note
     );
     wait_for(cx, "the service refusal stays in the chooser", |_| {

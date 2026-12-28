@@ -93,7 +93,7 @@ impl NotesView {
             if error.is_none() {
                 self.restore_link_focus = self.link_choice.take().is_some();
             }
-            self.group_error = error;
+            self.group_error = error.map(sentence);
         }
         cx.notify();
     }
@@ -171,7 +171,10 @@ impl NotesView {
                             .accessibility_id("notes-link-confirm")
                             .debug_selector(|| "notes-link-confirm".into())
                             .small()
-                            .label(format!("Link {} notes", count.max(2)))
+                            .label(match count {
+                                0 | 1 => "Link notes".to_owned(),
+                                count => format!("Link {count} notes"),
+                            })
                             .disabled(
                                 count < 2 || self.group_pending.is_some() || !self.facts.can_act,
                             )
@@ -327,7 +330,7 @@ impl NotesView {
                     .child(div().font_semibold().child(shown.note.clone()))
                     .child(note_status(shown.status))
                     .when(!members.is_empty(), |row| {
-                        row.child(format!("{} elements", members.len()))
+                        row.child(format!("{} notes", members.len()))
                     }),
             )
             .when_some(toggle, |card, id| {
@@ -337,6 +340,13 @@ impl NotesView {
                     }))
             })
             .child(wrapping_label().text_sm().child(shown.text.clone()))
+            .children(element_label(shown).map(|element| {
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(element)
+            }))
             .when_some(reason, |card, reason| {
                 card.child(
                     wrapping_label()
@@ -349,17 +359,29 @@ impl NotesView {
     }
 }
 
-fn link_label(note: &Note) -> String {
-    let element = note.element.text.lines().next().unwrap_or("").trim();
+/// What a note is on in a few words, such as "Save button".
+fn element_label(note: &Note) -> Option<String> {
+    let element = note.element.text.lines().next()?.trim();
     let element = element.strip_prefix("- ").unwrap_or(element);
-    if let Some((role, name)) = element.split_once(" \"")
-        && let Some((name, _)) = name.rsplit_once('"')
-    {
-        return format!("Link {}, {name} {role}", note.note);
+    let named = element.split_once(" \"").and_then(|(role, name)| {
+        let (name, _) = name.rsplit_once('"')?;
+        Some(format!("{name} {role}"))
+    });
+    named.or_else(|| (!element.is_empty()).then(|| element.to_owned()))
+}
+
+fn link_label(note: &Note) -> String {
+    match element_label(note) {
+        Some(element) => format!("Link {}, {element}", note.note),
+        None => format!("Link {}", note.note),
     }
-    if element.is_empty() {
-        format!("Link {}", note.note)
-    } else {
-        format!("Link {}, {element}", note.note)
+}
+
+/// A service's refusal starts in lower case, as part of a longer line.
+fn sentence(error: String) -> String {
+    let mut letters = error.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => error,
     }
 }

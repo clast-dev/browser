@@ -3417,7 +3417,7 @@ passes `session` with `link_notes_in(session, notes)` or
 unknown-operation error. Watchers get one `note_group_changed` with the tab
 when the groups they can read change. A group change starts no agent turn.
 
-The Notes panel shows one card per group. Its header counts the elements and
+The Notes panel shows one card per group. Its header counts the notes and
 shows how many are answered (●), open (○), resolved (✓), or open with their
 element missing (!).
 It also counts answers without a picture. Each member's button opens its own

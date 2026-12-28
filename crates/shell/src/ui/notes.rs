@@ -690,7 +690,8 @@ impl NotesView {
                         )
                     })
                     .children(self.note_cards(on_tab, cx))
-                    .when(!others.is_empty(), |list| {
+                    // None of them can join a link.
+                    .when(!others.is_empty() && self.link_choice.is_none(), |list| {
                         list.child(self.other_tabs_header(others.len(), cx))
                             .when(self.others, |list| {
                                 list.children(self.note_cards(others, cx))
@@ -774,14 +775,11 @@ impl NotesView {
                 IconName::ChevronRight
             })
             .child(label)
-            .when(self.link_choice.is_none(), |header| {
-                header
-                    .cursor_pointer()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.others = !view.others;
-                        cx.notify();
-                    }))
-            })
+            .cursor_pointer()
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.others = !view.others;
+                cx.notify();
+            }))
     }
 
     fn begin_note_edit(
@@ -1544,7 +1542,7 @@ impl NotesView {
                     .flex_wrap()
                     .gap_x_2()
                     .gap_y_1()
-                    .child(div().font_semibold().child(format!("{count} elements")))
+                    .child(div().font_semibold().child(format!("{count} notes")))
                     .child(
                         wrapping_label()
                             .id("note-coverage")
@@ -2383,18 +2381,24 @@ mod tests {
 
     #[gpui::test]
     fn link_choosing_replaces_actions_and_escape_restores_them(cx: &mut TestAppContext) {
-        let frame = separate(&[
+        let mut frame = separate(&[
             NoteStatus::Open,
             NoteStatus::Acknowledged,
             NoteStatus::Draft,
+            NoteStatus::Open,
         ]);
+        let mut notes = frame.notes().items().to_vec();
+        notes[3].tab = "t2".into();
+        frame.notes = NotesFrame::for_panel_test(notes, None);
         let (_, events, mut window) = panel(cx, &frame, true);
+        assert!(window.debug_bounds("notes-other-tabs").is_some());
         assert!(window.debug_bounds("note-link-n2").is_some());
         assert!(window.debug_bounds("note-link-n3").is_none());
         click(&mut window, "note-link-n1");
         assert!(window.debug_bounds("note-choose-n1").is_some());
         assert!(window.debug_bounds("note-choose-n2").is_some());
         assert!(window.debug_bounds("note-choose-n3").is_none());
+        assert!(window.debug_bounds("notes-other-tabs").is_none());
         assert!(window.debug_bounds("note-edit-n1").is_none());
         click(&mut window, "notes-link-confirm");
         assert!(
