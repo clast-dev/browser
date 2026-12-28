@@ -80,7 +80,8 @@ impl ServersUi {
 #[derive(PartialEq)]
 enum Keys {
     Page(OnScreen),
-    Field(FocusHandle),
+    /// With the page on screen then.
+    Field(FocusHandle, Option<OnScreen>),
 }
 
 /// Who had the keys before the form for a server.
@@ -103,7 +104,7 @@ impl Shell {
         let form = self.form_keys.form.as_ref();
         let in_form = |focused: &FocusHandle| form.is_some_and(|f| f.contains(focused, window));
         let field = focused.filter(|focused| *focused != self.focus && !in_form(focused));
-        field.map(Keys::Field)
+        field.map(|field| Keys::Field(field, self.on_screen()))
     }
 
     /// Call it before a press or a key does anything in the window.
@@ -122,25 +123,33 @@ impl Shell {
             return;
         }
         self.take_keys(window, cx);
-        match before {
-            None => {}
-            Some(Keys::Field(field)) if self.focus.contains(&field, window) => {
+        let shown = self.on_screen();
+        let to_page = match before {
+            Some(Keys::Field(field, _)) if self.focus.contains(&field, window) => {
                 field.focus(window, cx);
+                false
             }
-            // Another one shows, which the person may not have chosen.
-            Some(Keys::Page(page))
-                if self.on_screen().as_ref() != Some(&page) && !self.is_gone(&page) => {}
-            Some(_) => self.focus_shown_page(window, cx),
+            // An agent can bring up a page that the person did not choose.
+            Some(Keys::Field(_, page)) => page == shown,
+            Some(Keys::Page(page)) => shown.as_ref() == Some(&page) || self.is_gone(&page, cx),
+            None => false,
+        };
+        if to_page {
+            self.focus_shown_page(window, cx);
         }
     }
 
     /// Whether the tab, which was on screen, closed.
-    fn is_gone(&self, (kind, tab): &OnScreen) -> bool {
+    fn is_gone(&self, (kind, tab): &OnScreen, cx: &App) -> bool {
         match kind {
             Kind::Window => !self.frame.tabs().iter().any(|row| row.tab == *tab),
             Kind::Personal => self.personal.page(tab).is_none(),
+            Kind::Agent(session) => self.watch_offer(session, tab, cx).is_none(),
             // The person who leaves it for another tab gets no error.
-            Kind::Agent(_) | Kind::Server(..) => self.watch_error.is_some(),
+            Kind::Server(server, _) => {
+                let on = self.watch_error.as_ref().map(|(on, _)| *on);
+                on == Some(Some(*server))
+            }
         }
     }
 
@@ -544,10 +553,58 @@ mod tests {
         view.update(cx, |view, cx| view.close_form(cx));
         cx.run_until_parked();
         assert!(!page(cx) && !address(cx));
-        cx.update(|window, cx| {
-            shell.update(cx, |shell, cx| shell.leave_history(window, cx));
+        // History went with its field, and the page under it shows or, for a
+        // tab that an agent opened, another one.
+        for (tab, shown) in [("t1", true), ("t2", false)] {
+            cx.update(|window, cx| {
+                shell.update(cx, |shell, cx| {
+                    if shell.history.is_none() {
+                        shell.toggle_history(window, cx);
+                    }
+                    let search = shell
+                        .history
+                        .as_ref()
+                        .unwrap()
+                        .view
+                        .read(cx)
+                        .search()
+                        .clone();
+                    search.update(cx, |search, cx| search.focus(window, cx));
+                });
+            });
+            add(cx);
+            shell.update(cx, |shell, cx| {
+                shell.history = None;
+                shell.frame.opened(Tab(tab.into()));
+                shell.frame.tabs.select(&Tab(tab.into()));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert_eq!((page(cx), address(cx)), (shown, false), "{tab}");
+        }
+
+        // An agent's tab is gone once its session lists it no more, one on a
+        // server once its watch failed. What failed elsewhere says nothing.
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let listed = serde_json::json!([{
+                    "id": "w1", "created_ms": 0, "agents": 1, "tabs": 1, "mode": "headless",
+                    "provenance": "explicit", "state": "active", "open_tabs": ["t1"],
+                }]);
+                shell.set_sessions(Some(serde_json::from_value(listed).unwrap()), cx);
+                let dev = view.read(cx).id(0);
+                for lost in [Some(dev), None] {
+                    shell.watch_error = Some((lost, "lost".into()));
+                    let gone = |kind, tab: &str| shell.is_gone(&(kind, Tab(tab.into())), cx);
+                    assert!(!gone(Kind::Agent("w1".into()), "t1"));
+                    assert!(gone(Kind::Agent("w1".into()), "t2"));
+                    let there = gone(Kind::Server(dev, "w1".into()), "t1");
+                    assert_eq!(there, lost.is_some());
+                }
+            });
         });
-        cx.run_until_parked();
 
         // The person goes on elsewhere while it is open.
         add(cx);

@@ -40,7 +40,7 @@ pub(super) async fn answer(
 }
 
 pub(super) struct HistoryUi {
-    view: Entity<HistoryView>,
+    pub(super) view: Entity<HistoryView>,
     _subscription: Subscription,
 }
 
