@@ -160,6 +160,23 @@ Use `kit:autopilot` queue mode and its `references/queue.md` for selection,
 per-issue ownership, delivery, review and cleanup, with its default candidate
 rules. Beyond those defaults:
 
+- Finish open PRs before starting new work. Begin each run with the list of
+  open PRs. A PR is stuck when all its proof has passed, or a check has failed,
+  and for 30 minutes nobody merged, pushed or said why. Message the session
+  that owns it, or comment on the PR when you cannot reach that session, and
+  name what is ready or red. Take a PR over only as `references/queue.md`
+  allows.
+- Claim no new issue while three or more PRs of queue sessions are open,
+  drafts included. Parallel PRs restart each other's checks and share one disk
+  and few hosted Macs.
+- Skip an issue that needs a source file an open PR changes; Markdown files do
+  not count. Take it once that PR is merged.
+- After a push or a rerun, wait for each run by its ID until it has ended:
+  CI and, where needed, the macOS tests workflow. The PR watch is not enough.
+  It reports passed checks only for those GitHub requires, `test` and
+  `licenses`, so a green `windows` or macOS run wakes nobody.
+- Start the macOS tests workflow once the review has no open finding. A push
+  makes its result worthless, and a new run on the branch cancels it.
 - Skip `status:deferred`, `needs:decision` and `spec` issues, and #459, a
   standing runbook. Verify a
   `status:blocked` issue's blockers through GitHub's blocked-by relationships;
