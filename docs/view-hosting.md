@@ -330,8 +330,9 @@ in a window that is not key: a dragged box reads back from the canvas as
 trusted, and a hover and a click land on their points (`context_fixtures`
 checks that refusals name their cause). The fixture clicks a point clipped by two nested scrollports and
 checks wheel scrolling over both an inner scroller and page content.
-After placement scrolls, it gives WebKit a rendering update to refresh
-wheel hit regions before it maps and checks the final points. WebKit reads
+After placement scrolls, it waits for the frame with that scroll, up to 1 s, or
+150 ms in a hidden page, before it maps and checks the final points: WebKit
+takes a wheel by the last frame it has, so an earlier one is lost. WebKit reads
 `buttons` from the hardware through `+[NSEvent pressedMouseButtons]`, so
 for its own events the engine answers there with the button it holds. It sends a
 hover as a left-button move with no button held, since WebKit passes a

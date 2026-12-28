@@ -114,6 +114,8 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     window.setContentView(Some(&parent));
     view.setFrame(frame);
     parent.addSubview(&view);
+    // The person's own pointer over the page would add to its log.
+    window.setIgnoresMouseEvents(true);
     window.center();
     window.orderFrontRegardless();
     wait_for_occlusion(run_loop, &window, false);
@@ -196,7 +198,16 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
     assert!(clicked.ends_with("click 10,10"), "{clicked}");
     assert_eq!(eval(run_loop, &view, "board.dataset.click"), "true");
 
-    // A wheel over an inner scroller moves just that scrollport.
+    // A wheel over an inner scroller moves just that scrollport, also when
+    // the frame with the scroll that placement did comes late (#584).
+    super::eval_in_world(
+        run_loop,
+        &view,
+        "globalThis.late = { frames: 0, native: requestAnimationFrame }; \
+         globalThis.requestAnimationFrame = (f) => setTimeout(() => \
+         late.native.call(globalThis, (t) => { late.frames += 1; f(t); }), 150); ''",
+        true,
+    );
     let shared = context.clone();
     let tab_id = tab.clone();
     let at = run_on_worker(runtime, run_loop, async move {
@@ -208,6 +219,13 @@ pub(super) fn exercise_pointer(mtm: MainThreadMarker, runtime: &Runtime, run_loo
             .unwrap()
             .points[0]
     });
+    let frames = super::eval_in_world(
+        run_loop,
+        &view,
+        "globalThis.requestAnimationFrame = late.native; String(late.frames)",
+        true,
+    );
+    assert_eq!(frames, "2", "placement answered before the scroll's frame");
     let page_before = eval(run_loop, &view, "String(scrollY)");
     let shared = context.clone();
     let tab_id = tab.clone();
