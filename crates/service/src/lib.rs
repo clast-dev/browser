@@ -6706,6 +6706,14 @@ impl Service {
             )
             .into());
         }
+        let one_key = |text: &str| text.parse::<char>().is_ok_and(|c| !c.is_control());
+        if press.key && !matches!(&input, D::Text(text) if one_key(text)) {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "a key types only a text of one character",
+            )
+            .into());
+        }
         let client = client_tab(tab.clone(), epoch);
         let driven = Driven {
             session: entry.id.clone(),
@@ -6861,6 +6869,7 @@ impl Service {
             middle: press.middle,
             platform: press.platform,
             shift: press.shift,
+            key: press.key,
         };
         let reply = ws.drive_press(&TabId(tab), &input, press, popups).await;
         if let Ok(clast_browser_engine::Driven::Popup(popup)) = &reply {

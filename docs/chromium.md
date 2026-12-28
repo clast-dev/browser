@@ -100,6 +100,14 @@ differences:
 While nobody watches and no other app answers for the session, its downloads
 and file pickers are refused at once.
 
+On Linux and Windows a card over the page asks instead of the line, in your own
+tabs and in an agent's Chromium or Firefox tab that you watch. A dialog opens by
+itself only for your own click in the tab you see. After you stopped watching,
+the next agent's tab you watch tells you how the download went. It also goes on
+when closing the window quits the app, but then nothing tells you: look in the
+folder. For a tab on a server the window does not answer: its downloads and file
+pickers are refused, unless another app there answers for the session.
+
 An agent's WebKit tab that you watch asks the same way. Its download starts
 only once you answer, and quitting the app stops it. While nobody answers, a
 file that WebKit can show, such as a text file, opens as a page.
