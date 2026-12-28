@@ -164,17 +164,21 @@ rules. Beyond those defaults:
   open PRs. A PR is stuck when all its proof has passed, or a check has failed,
   and for 30 minutes nobody merged, pushed or said why. Message the session
   that owns it, or comment on the PR when you cannot reach that session, and
-  name what is ready or red. Take a PR over only as `references/queue.md`
-  allows.
-- Claim no new issue while three or more PRs of queue sessions are open,
-  drafts included. Parallel PRs restart each other's checks and share one disk
-  and few hosted Macs.
-- Skip an issue that needs a source file an open PR changes; Markdown files do
-  not count. Take it once that PR is merged.
-- After a push or a rerun, wait for each run by its ID until it has ended:
-  CI and, where needed, the macOS tests workflow. The PR watch is not enough.
-  It reports passed checks only for those GitHub requires, `test` and
-  `licenses`, so a green `windows` or macOS run wakes nobody.
+  name what is ready or red. Do so once per head and state. Take a PR over only
+  as `references/queue.md` allows. Then go on to an issue: another session's PR
+  is no reason to end the run.
+- Claim no new issue while three or more PRs of queue sessions are in active
+  work: being written, checked, reviewed or ready to merge, drafts included. A
+  PR handed back for an owner's decision or an outside blocker does not count.
+  A merge can force the other PRs to update and rerun their checks, and all of
+  them share one disk and few hosted Macs.
+- Skip an issue that would change the same code as an open PR or needs that
+  PR's change. Sharing a file is not enough. Look again once the PR is merged
+  or closed.
+- Keep the PR watch on and act on a failed check at once, even while other jobs
+  run. The watch reports passed checks only for those GitHub requires, so a
+  green macOS tests run wakes nobody: wait for that run by its ID until it has
+  ended.
 - Start the macOS tests workflow once the review has no open finding. A push
   makes its result worthless, and a new run on the branch cancels it.
 - Skip `status:deferred`, `needs:decision` and `spec` issues, and #459, a
