@@ -321,8 +321,9 @@ fn asks_for_tab(params: &Value) -> bool {
 /// ([`crate::Shared::press_turn`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Press {
-    /// Ends a click or key that may open one without naming an opener.
-    Opens,
+    /// Ends a click or key that may open one without naming an opener, with
+    /// this command.
+    Opens(&'static str),
     /// Begins another one.
     Begins,
     Neither,
@@ -331,13 +332,12 @@ pub(crate) enum Press {
 impl Press {
     pub fn of(method: &str, params: &Value) -> Self {
         let opens = asks_for_tab(params) || held_with(params) & SHIFT != 0;
-        match (method, params["type"].as_str()) {
-            ("Input.dispatchMouseEvent", Some("mouseReleased")) if opens => Self::Opens,
-            ("Input.dispatchKeyEvent", Some("keyUp")) if opens && params["key"] == "Enter" => {
-                Self::Opens
-            }
-            ("Input.dispatchMouseEvent", Some("mousePressed"))
-            | ("Input.dispatchKeyEvent", Some("rawKeyDown" | "keyDown")) => Self::Begins,
+        let (mouse, key) = ("Input.dispatchMouseEvent", "Input.dispatchKeyEvent");
+        match params["type"].as_str() {
+            Some("mouseReleased") if opens && method == mouse => Self::Opens(mouse),
+            Some("keyUp") if opens && method == key && params["key"] == "Enter" => Self::Opens(key),
+            Some("mousePressed") if method == mouse => Self::Begins,
+            Some("rawKeyDown" | "keyDown") if method == key => Self::Begins,
             _ => Self::Neither,
         }
     }

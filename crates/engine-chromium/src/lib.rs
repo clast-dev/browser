@@ -2890,18 +2890,15 @@ impl Shared {
     }
 
     /// Waits until the tab of the last click with keys held or the middle
-    /// button is one, before input that begins another click: Chromium tells
-    /// of the link only after it answered the input, and names no opener for
-    /// the page. For input that ends such a click, the turn to hold for
+    /// button is one, for input that begins or ends another click: Chromium
+    /// tells of the link only after it answered the input, and names no opener
+    /// for the page. With `opens`, for such a click itself, the turn to hold for
     /// [`Shared::settle_link`].
-    async fn press_turn(&self, method: &str, params: &Value) -> Option<OwnedMutexGuard<()>> {
-        let press = cdp::Press::of(method, params);
-        if press == cdp::Press::Neither || self.settling.get().is_none() {
-            return None;
-        }
+    async fn press_turn(&self, opens: bool) -> Option<OwnedMutexGuard<()>> {
+        self.settling.get()?;
         let turn = self.linking.clone().lock_owned();
         let turn = tokio::time::timeout(LINK_SETTLES_WITHIN, turn).await.ok()?;
-        (press == cdp::Press::Opens).then_some(turn)
+        opens.then_some(turn)
     }
 
     /// Ends `turn` once each page that the click opened is a tab or gone.
@@ -2935,7 +2932,17 @@ impl Shared {
         method: &str,
         params: Value,
     ) -> std::result::Result<Value, CdpError> {
-        let turn = self.press_turn(method, &params).await;
+        let turn = match cdp::Press::of(method, &params) {
+            cdp::Press::Neither => None,
+            cdp::Press::Begins => self.press_turn(false).await,
+            cdp::Press::Opens(method) => {
+                // Dropped while it waits, the button or key still comes up.
+                let release = Undo::new(&self.cdp, tab, method, params.clone());
+                let turn = self.press_turn(true).await;
+                release.disarm();
+                turn
+            }
+        };
         let reply = self.cdp.call(Some(&tab.session), method, params).await;
         self.settle_link(&tab.session, turn);
         reply
@@ -3695,13 +3702,16 @@ impl Shared {
         driven: bool,
         within: Option<(Arc<Tab>, String, Element)>,
     ) -> Result<()> {
+        let held = keys::modifiers(&lock_held(tab));
+        let events = keys::events(key, cfg!(target_os = "macos"), held);
+        let method = "Input.dispatchKeyEvent";
+        let opens = |event: &Value| matches!(cdp::Press::of(method, event), cdp::Press::Opens(_));
+        let mut turn = self.press_turn(events.iter().any(opens)).await;
         let mut shown = tab.revision.dialog();
         // Before anything is sent: a key a blocked page took would act when
         // the dialog is answered, after the caller was told it did not run.
         refuse_open(&shown)?;
         let (cdp, session) = (self.cdp.clone(), tab.session.clone());
-        let held = keys::modifiers(&lock_held(tab));
-        let events = keys::events(key, cfg!(target_os = "macos"), held);
         let opened = driven.then(|| tab.revision.opened());
         let releases = Deferred::new(&self.cdp, tab);
         let this = self.clone();
@@ -3744,8 +3754,6 @@ impl Shared {
                     unpressed.insert(code);
                     continue;
                 }
-                let method = "Input.dispatchKeyEvent";
-                let turn = this.press_turn(method, &event).await;
                 let sent = cdp.call(Some(&session), method, event);
                 tokio::pin!(sent);
                 // An event that opens a dialog is answered when it closes.
@@ -3759,6 +3767,8 @@ impl Shared {
                     reply = &mut sent => reply,
                     _ = blocked(&mut shown) => {
                         busy.take();
+                        // Nor do other tabs wait for the dialog.
+                        turn.take();
                         let closed = async {
                             // The watch's borrow is not `Send`; drop it here.
                             let _ = shown.wait_for(Option::is_none).await;
@@ -3770,11 +3780,11 @@ impl Shared {
                         continue;
                     }
                 };
-                this.settle_link(&session, turn);
                 if let Err(e) = reply {
                     failed.get_or_insert(engine(e));
                 }
             }
+            this.settle_link(&session, turn);
             failed.map_or(Ok(()), Err)
         });
         self.unless_dialog(tab, async {
@@ -5061,10 +5071,15 @@ const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
 /// The same while a link waits for its page, which comes at once if at all.
 const LINK_RESCAN_AFTER: Duration = Duration::from_millis(20);
 
+/// How long a link waits for its page, which Chromium makes at once unless it
+/// blocks it.
+const LINK_HEARD_FOR: Duration = Duration::from_millis(500);
+
 /// How long the next click may wait for the tab of the last one
-/// ([`Shared::press_turn`]): a link that is not allowed to open one, say in a
-/// sandboxed frame, gets no page.
+/// ([`Shared::press_turn`]). By then a link without a page is forgotten: with
+/// one of another tab, nothing would say whose page the next one is.
 const LINK_SETTLES_WITHIN: Duration = Duration::from_secs(1);
+const _: () = assert!(LINK_HEARD_FOR.as_millis() < LINK_SETTLES_WITHIN.as_millis());
 
 /// How long adoption remembers a tab that was live, so a popup whose
 /// opener closed right after opening it still names that opener.
@@ -5449,7 +5464,7 @@ impl Opens {
     }
 
     fn forget_old_links(&mut self) {
-        self.links.retain(|(.., at)| at.elapsed() < POPUP_HEARD_FOR);
+        self.links.retain(|(.., at)| at.elapsed() < LINK_HEARD_FOR);
         self.lone.retain(|(.., at)| at.elapsed() < POPUP_HEARD_FOR);
     }
 
@@ -11854,6 +11869,54 @@ mod tests {
         (chromium, context)
     }
 
+    /// #1050: the release of a click waits for the last link's tab, and one
+    /// dropped meanwhile still comes up. A key dropped there never went down.
+    #[tokio::test]
+    async fn a_click_dropped_while_it_waits_leaves_no_button_down() {
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            adopt_popups: true,
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        let page = "data:text/html,<title>-</title><body style=height:90vh><script>\
+            for (const k of ['mousedown','mouseup','keydown','keyup'])\
+            addEventListener(k, () => { document.title += k + '-' })</script>";
+        let tab = context.open_tab(Some(page)).await.unwrap();
+        let title = async || context.tab_info(&tab).await.unwrap().title;
+        let press = Press {
+            platform: true,
+            ..Press::default()
+        };
+        let down = DriveInput::Down {
+            at: [50., 50.],
+            count: 1,
+        };
+        let up = DriveInput::Up {
+            at: [50., 50.],
+            count: 1,
+        };
+        context
+            .drive_press(&tab, &down, press, false)
+            .await
+            .unwrap();
+        let turn = context.linking.clone().lock_owned().await;
+        let waits = Duration::from_millis(200);
+        let released = context.drive_press(&tab, &up, press, false);
+        (tokio::time::timeout(waits, released).await).expect_err("another click is under way");
+        let key = DriveInput::Key("Mod+Enter".parse().unwrap());
+        let pressed = context.drive_press(&tab, &key, Press::default(), false);
+        (tokio::time::timeout(waits, pressed).await).expect_err("another click is under way");
+        drop(turn);
+        tokio::time::sleep(waits).await;
+        assert_eq!(title().await, "-mousedown-mouseup-");
+    }
+
     /// #1050: a link's page names no opener, and neither do the pages this
     /// service makes, those from before anybody listened and those gone again.
     #[test]
@@ -11948,6 +12011,14 @@ mod tests {
         assert_eq!(opens.unwanted, ["s-other"]);
         assert!(opens.links.is_empty() && !opens.heard("other"));
         opens.lone.clear();
+
+        // Nor does an earlier link that got no page.
+        let blocked = Instant::now() - LINK_HEARD_FOR;
+        opens.links.push(("a".into(), Some(true), blocked));
+        opens.hear(&link("b", true));
+        opens.hear(&created("next", ""));
+        opens.match_links(&none);
+        assert_eq!(opens.allowed("next"), tab("t2"));
 
         // Nothing says which page is whose: no tab gets the other one's.
         for heard in [
