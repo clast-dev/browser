@@ -212,9 +212,7 @@ impl NotesView {
             .map(|(action, label)| {
                 let button = SharedString::from(format!("note-{action}-{id}"));
                 let id = id.clone();
-                Button::new(button.clone())
-                    .accessibility_id(button.clone())
-                    .debug_selector(|| button.to_string())
+                self.button(button, cx)
                     .small()
                     .ghost()
                     .when(action == "link", |button| {
@@ -300,20 +298,27 @@ impl NotesView {
             let id = note.note.clone();
             let selector = SharedString::from(format!("note-choose-{id}"));
             let label = link_label(note, members.len());
-            div().debug_selector(|| selector.to_string()).child(
-                Checkbox::new(selector)
-                    .small()
-                    .checked(checked)
-                    .disabled(disabled)
-                    .accessibility_label(match reason {
-                        Some(reason) => format!("{label}. {reason}"),
-                        None => label,
-                    })
-                    .on_change(cx.listener(move |view, _, _, cx| {
-                        cx.stop_propagation();
-                        view.toggle_link(&id, cx);
-                    })),
-            )
+            // The checkbox keeps a focus of its own, inside this one.
+            let around = self.stop(&selector, cx).tab_stop(false);
+            div()
+                .debug_selector(|| selector.to_string())
+                .track_focus(&around)
+                .relative()
+                .child(self.follow(around))
+                .child(
+                    Checkbox::new(selector)
+                        .small()
+                        .checked(checked)
+                        .disabled(disabled)
+                        .accessibility_label(match reason {
+                            Some(reason) => format!("{label}. {reason}"),
+                            None => label,
+                        })
+                        .on_change(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.toggle_link(&id, cx);
+                        })),
+                )
         });
         div()
             .id(SharedString::from(format!("link-card-{}", shown.note)))

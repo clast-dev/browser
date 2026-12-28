@@ -2960,8 +2960,13 @@ requests. Events come in order, from the subscribe on:
   caused it.
 - `picked` and `pick_cancelled`: the result of a pick, see below.
 - `note_anchor_lost`: an element the tab's note markers point at left the
-  document without a navigation (macOS WebKit only). Call `set_note_markers`
-  again to learn whether its note is now missing.
+  document without a navigation. In Chromium it also comes while a note is
+  `missing`, as its element may be back: once when the first one is, and then
+  when the page or a frame in it changed or loaded something, at most once a
+  second. An element in a new shadow tree of an element that was there before
+  is noticed when it gives that one another size, or with the next change.
+  Call `set_note_markers` again to learn which notes are missing now. Firefox
+  has no markers and sends none.
 - `browser_exited`: the browser exited while idle, or crashed (`crashed`).
   Every tab is gone, and no tab event of that browser follows; a notice of
   a call that was already running may still come. An idle exit is
@@ -3122,6 +3127,9 @@ or a capture timeout ends the clip. You can save the frames already captured.
 If there are none, the bar closes and the window says why. See the [engine limits](recording.md#engine-limits).
 
 ## Takeover
+
+In the window on Linux and Windows, Ctrl+Alt+H takes the watched tab and gives
+it back. The page never gets these keys.
 
 A person takes a tab from the agents with `takeover` (SDK: `Browser::take_over`)
 and gives it back with `hand_back`. Only a connection with the workspace's
@@ -3307,6 +3315,10 @@ read, answer and resolve notes. In an agent's WebKit tab, which only the Mac
 app shows, **Annotate** is off and its tooltip says so. On Linux and Windows, going back to the session
 list or to another tab waits until you add, send or cancel what you are
 writing; closing the window drops it.
+
+Tab and Shift+Tab go through the panel, also out of the field you write in, and
+the list scrolls along. Escape closes an edit or a reply without new words. With
+new words it closes nothing and says how to save or cancel them.
 
 While writing a note, Shift-click adds or removes elements. The page numbers
 the selection in order and the editor sits by the last element. A plain click
@@ -3497,8 +3509,7 @@ layer of their own. A watch and Chromium recordings show them. Screenshots,
 note captures included, leave them out: while one is taken, the badges can
 blink in a recording or in the watch of a tab you control. A page script can see
 that an overlay exists but not read it. A note inside a frame counts as
-`hidden`. Chromium sends no `note_anchor_lost`, so set the markers again
-after the page changed. Firefox answers `unsupported`.
+`hidden`. Firefox answers `unsupported`.
 
 An agent can claim a tab's notes. `NoteClaims::open(client, holder)` turns a
 connection into that agent's claims (`holder` names it to the person) and

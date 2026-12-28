@@ -19,7 +19,7 @@ use crate::snapshot::{self, Document};
 use crate::{INPUT_WORLD, MAX_FRAME_DEPTH, Shared, Tab, keys, lock_held, str_field, verdict};
 
 /// How many frames of a page a snapshot reads; it marks the others unread.
-const MAX_FRAMES: usize = 64;
+pub(crate) const MAX_FRAMES: usize = 64;
 
 /// How long a snapshot waits for one frame: a renderer that does not answer
 /// leaves its frame unread, not the page.

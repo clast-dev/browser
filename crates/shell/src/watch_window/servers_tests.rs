@@ -274,9 +274,8 @@ impl<'a> Person<'a> {
         self.view().expect("a watched tab")
     }
 
-    fn press(&mut self, keys: &str) {
-        self.cx.simulate_keystrokes(keys);
-        self.cx.run_until_parked();
+    fn press(&mut self, keys: &'static str) {
+        crate::ui::press_keys(self.cx, keys);
     }
 
     /// Chooses the session of `machine` with the keys, once it is listed.
@@ -439,6 +438,71 @@ fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
     assert!(other.is_empty(), "{other:?}");
 }
 
+/// While the person watches, Tab goes around the window. While they drive, it
+/// goes to the page, and only the shortcut hands back.
+#[gpui::test]
+fn keys_alone_take_control_hand_it_back_and_leave(cx: &mut TestAppContext) {
+    let mut there = Machine::new("there");
+    let mut here = Machine::new("here");
+    let mut person = Person::new(&[&there], here.browser.endpoint.clone(), cx);
+    for on_server in [true, false] {
+        person.choose(&there);
+        person.press("enter");
+        let machine = if on_server { &mut there } else { &mut here };
+        if !on_server {
+            let link = Link {
+                home: machine.browser.endpoint.clone(),
+                server: None,
+                session: machine.browser.session.clone(),
+                created_ms: None,
+                own: None,
+                tasks: person.runtime.handle().clone(),
+                svg: person.cx.update(|_, cx| cx.svg_renderer()),
+            };
+            let target = Target::Tab(link.into(), machine.browser.tab.clone());
+            person.watched().update_in(person.cx, |view, window, cx| {
+                view.leave_for(Some(target), window, cx);
+            });
+        }
+        let watched = person.watched();
+        let driving = |person: &mut Person, driving: bool| {
+            person.until("control changes", |person| {
+                watched.read_with(person.cx, |view, _| {
+                    view.control.driving == driving && view.pending.is_none()
+                })
+            });
+        };
+        // The fake engine's picture is none, and without one nothing is taken.
+        let image = super::tests::empty_page(person.cx);
+        watched.update(person.cx, |view, cx| {
+            view.frame = Some(super::Frame {
+                image,
+                css: [1280., 720.],
+                revision: 1,
+                url: String::new(),
+            });
+            cx.notify();
+        });
+        person.press("tab tab enter");
+        driving(&mut person, true);
+        assert!(machine.held_by_the_person(), "{on_server}");
+        person.press("tab enter");
+        person.until("the page gets the keys", |_| {
+            let driven = machine.browser.driven();
+            driven.ends_with(&["drive_key t1 Tab".into(), "drive_key t1 Enter".into()])
+        });
+        person.press("ctrl-alt-h");
+        driving(&mut person, false);
+        person.press("ctrl-alt-h");
+        driving(&mut person, true);
+        person.press("ctrl-alt-h");
+        driving(&mut person, false);
+        assert!(!machine.held_by_the_person(), "{on_server}");
+        person.press("tab enter");
+        person.home();
+    }
+}
+
 /// The agents on two servers and here ask with the same ids. Each alert comes
 /// once and opens the tab it is about, with a window or without one.
 #[gpui::test]
@@ -578,8 +642,11 @@ fn the_agent_has_its_tab_when_the_connection_is_lost_or_the_server_goes(cx: &mut
     let mut person = Person::new(&[&one, &two], stopped(&dir), cx);
     person.choose(&one);
     let home = person.home();
-    let why = home.read_with(person.cx, |home, _| home.message.clone());
-    assert_eq!(why.as_deref(), Some(super::home::NOT_RUNNING));
+    // The server's answer can come before this computer's.
+    person.until("this computer's service is not running", |person| {
+        let why = home.read_with(person.cx, |home, _| home.message.clone());
+        why.as_deref() == Some(super::home::NOT_RUNNING)
+    });
     person.press("enter");
     person.take_control();
     assert!(one.held_by_the_person());

@@ -1545,8 +1545,8 @@ pub enum Event {
         tab: String,
     },
     /// An element the tab's note markers ([`Op::SetNoteMarkers`]) point at
-    /// left the document, without a navigation. Set the markers again to
-    /// learn whether its note is now missing.
+    /// left the document, without a navigation, or one that was missing may be
+    /// there now. Set the markers again to learn which notes are missing.
     NoteAnchorLost {
         tab: String,
     },
