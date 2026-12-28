@@ -1282,7 +1282,6 @@ dependencies = [
  "clast-browser-engine-fake",
  "clast-browser-import",
  "clast-browser-kit",
- "clast-browser-mcp",
  "clast-browser-movie",
  "clast-browser-os",
  "clast-browser-sdk",

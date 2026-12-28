@@ -2397,7 +2397,7 @@ async fn link_sent_notes_in_the_panel(
         cx,
         window,
         &chrome,
-        &format!("Link {}, Save button", save.note),
+        &format!("Link {}, Save button: Make Save taller", save.note),
     )
     .await;
     recording_clip::click_button_id(cx, window, &chrome, "notes-link-confirm").await;
@@ -2412,9 +2412,7 @@ async fn link_sent_notes_in_the_panel(
         .then_some(())
     })
     .await;
-    let members = [&save, &archive].map(|note| {
-        serde_json::json!({"note": note.note, "request_revision": note.request_revision.unwrap()})
-    });
+    let members = [&save, &archive].map(|note| (note.note.clone(), note.request_revision.unwrap()));
     let fix_tab = tab.clone();
     let separate_id = separate.note.clone();
     agent = runtime
@@ -2425,7 +2423,17 @@ async fn link_sent_notes_in_the_panel(
                 .click(&fix_tab, snapshot_ref(&snap, "button \"Fix heights\""))
                 .await
                 .unwrap();
-            answer_linked_notes(socket, token, members).await;
+            // As the MCP server does for one `note_answer` with both.
+            let mut reader = Client::connect(&socket, &token).await.unwrap();
+            for (note, request) in &members {
+                let notes = reader.notes();
+                notes.acknowledge_note_at(note, *request).await.unwrap();
+            }
+            for (note, request) in &members {
+                let text = "The heights match now.";
+                let notes = reader.notes();
+                notes.answer_note_once(note, *request, text).await.unwrap();
+            }
             agent
         })
         .await
@@ -2528,64 +2536,6 @@ async fn link_sent_notes_in_the_panel(
     )
     .await;
     println!("ok link_sent_notes_in_the_panel");
-}
-
-async fn answer_linked_notes(socket: PathBuf, token: String, members: [serde_json::Value; 2]) {
-    use serde_json::{Value, json};
-    use std::process::Stdio;
-
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--notes-mcp")
-        .env_clear()
-        .env("CLAST_BROWSER_SOCKET", socket)
-        .env("CLAST_BROWSER_TOKEN", token)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    for (id, method, params) in [
-        (
-            1,
-            "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "page-view", "version": "0"}}),
-        ),
-        (
-            2,
-            "tools/call",
-            json!({"name": "note_ack", "arguments": {"notes": members}}),
-        ),
-        (
-            3,
-            "tools/call",
-            json!({"name": "note_answer", "arguments": {"notes": members, "text": "The heights match now."}}),
-        ),
-    ] {
-        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        input
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(15), output.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let result: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["id"], id, "{result}");
-        assert!(
-            result["error"].is_null() && result["result"]["isError"] != true,
-            "{result}"
-        );
-        if id == 1 {
-            input
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-                .await
-                .unwrap();
-        }
-    }
 }
 
 async fn note_captures_open_in_the_viewer(
