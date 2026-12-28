@@ -226,16 +226,14 @@ mod session_tests {
         }
 
         async fn asked(&mut self) -> (u64, AppWant, bool) {
-            loop {
-                match self.news().await {
-                    News::Asked {
-                        request,
-                        want,
-                        by_person,
-                        ..
-                    } => return (request, want, by_person),
-                    other => panic!("expected a question, got {other:?}"),
-                }
+            match self.news().await {
+                News::Asked {
+                    request,
+                    want,
+                    by_person,
+                    ..
+                } => (request, want, by_person),
+                other => panic!("expected a question, got {other:?}"),
             }
         }
 
