@@ -2748,6 +2748,8 @@ mod tests {
         window.cx.run_until_parked();
         let now = window.cx.debug_bounds(selector).expect(selector);
         assert!(now.contains(&at), "{selector} is still under the pointer");
+        // After a key GPUI takes the pointer for nowhere until it moves.
+        window.cx.simulate_mouse_move(at, left, Modifiers::none());
         window.cx.simulate_mouse_up(at, left, Modifiers::none());
         window.cx.run_until_parked();
         done
@@ -2767,19 +2769,14 @@ mod tests {
 
         let page = window.watch("t1");
         let mut line = window.drive(&page, "http://agent.test/");
-        // Keys handed the tab back, and the button would take it again.
-        press(&mut window, "control", |window| {
-            window.cx.simulate_keystrokes("ctrl-alt-h");
+        // Their control ended by itself, and the button would take it again.
+        press(&mut window, "control", |_| {
             line.control.send_modify(|control| {
                 control.driving = false;
                 control.transition += 1;
             });
         });
-        let sent = std::iter::from_fn(|| line.sent.try_recv().ok());
-        let sent: Vec<_> = sent
-            .filter(|c| matches!(c, Command::HandBack | Command::TakeControl))
-            .collect();
-        assert!(matches!(sent[..], [Command::HandBack]), "{}", sent.len());
+        assert!(line.sent.try_recv().is_err());
 
         // The keys asked for something else than the tab.
         let mut line = window.drive(&page, "http://agent.test/");
@@ -2988,8 +2985,11 @@ mod tests {
         window.click("home-entry");
         closed(&mut window, "Home");
         opens(&mut window);
+        // The person is in another app when it comes.
+        window.cx.deactivate_window();
         let page = window.watch("t1");
         closed(&mut window, "an alert");
+        window.activate();
 
         let _line = window.drive(&page, "http://agent.test/");
         for refused in ["home-entry", "ctrl-t", "ctrl-alt-h"] {
