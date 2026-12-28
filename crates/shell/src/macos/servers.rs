@@ -260,8 +260,8 @@ mod tests {
         .unwrap();
         let (dir, tasks) = (Some(here.path().to_owned()), runtime.handle().clone());
         let servers = cx.new(|cx| Servers::new(dir, tasks, ssh, cx));
+        let (actions, _commands) = mpsc::channel(8);
         let (shell, cx) = cx.add_window_view(|window, cx| {
-            let (actions, _) = mpsc::channel(8);
             let (_, updates) = mpsc::channel(1);
             let mut shell = Shell::new(window, cx, actions, updates, None);
             shell.connected = true;
@@ -313,6 +313,21 @@ mod tests {
         let sessions = cx.debug_bounds("sessions-section").unwrap();
         assert!(settings.bottom() <= gpui::px(230.), "{settings:?}");
         assert!(sessions.size.height >= gpui::px(28.), "{sessions:?}");
+        // So do Undo and the form that the person has open.
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(330.)));
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.end_session("w1".into(), cx);
+                shell.add_server(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let mut bounds = |name| cx.debug_bounds(name).expect(name);
+        let (sessions, servers) = (bounds("sessions-section"), bounds("servers"));
+        assert!(bounds("undo-end").bottom() <= sessions.bottom());
+        assert!(servers.size.height >= gpui::px(60.), "{servers:?}");
+        assert!(bounds("settings-entry").bottom() <= gpui::px(330.));
+        cx.simulate_keystrokes("escape");
         cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(1000.)));
         cx.run_until_parked();
 

@@ -915,6 +915,8 @@ impl Render for ServersView {
             .flex()
             .flex_col()
             .flex_shrink(GIVES_WAY)
+            // The field of the form that the person fills in.
+            .when(self.form.is_some(), |servers| servers.min_h(theme::ui(60.)))
             .max_h(self.max_height)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)

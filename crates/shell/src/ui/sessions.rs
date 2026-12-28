@@ -1007,8 +1007,17 @@ impl Render for SessionsView {
                 true => section.size_full(),
                 // A server's list scrolls with the other servers.
                 false if self.server.is_some() => section.flex_shrink_0(),
-                // Its header stays.
-                false => (section.flex_shrink(GIVES_WAY).min_h(theme::ui(28.))).overflow_hidden(),
+                false => {
+                    // Its header stays, and what waits for the person's answer.
+                    let kept = match (self.deleting(), self.ended.latest(unix_ms())) {
+                        _ if !self.open => 28.,
+                        (Some(_), _) => 150.,
+                        (None, Some(_)) => 56.,
+                        (None, None) => 28.,
+                    };
+                    let section = section.flex_shrink(GIVES_WAY).overflow_hidden();
+                    section.min_h(theme::ui(kept))
+                }
             })
             .children(header);
         if !page && !self.open {
