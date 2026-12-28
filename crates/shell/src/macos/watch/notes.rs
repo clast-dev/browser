@@ -545,8 +545,15 @@ impl Shell {
             panel
                 .view
                 .update(cx, |view, cx| view.finish_edit(error, cx));
+        } else if done == Done::Group {
+            panel
+                .view
+                .update(cx, |view, cx| view.finish_group(error, cx));
         } else if error.is_some() {
             self.error = error;
+        }
+        if done == Done::Ended {
+            panel.view.update(cx, |view, cx| view.end_group_request(cx));
         }
         cx.notify();
     }

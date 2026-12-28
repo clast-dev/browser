@@ -2,6 +2,8 @@
 //! rules of the service for a tab of its own Chromium. The app keeps the values,
 //! so it hides them itself ([`crate::Context::hidden_by_app`]).
 
+pub mod traffic;
+
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -28,7 +30,20 @@ const COMPARED: usize = 32;
 /// A character of decoded text, and the bytes it was written as.
 type Written = (char, Range<usize>);
 
-/// Percent-decodes `text` once. What decodes to no character stays.
+/// Whether a text ends inside a percent-encoded character: after `bytes` of it,
+/// with `rest` of the next one.
+fn cut_off(rest: &[Written], bytes: &[u8]) -> bool {
+    let begun = match rest {
+        [] => true,
+        [(first, _)] => *first == '%',
+        [(first, _), (digit, _)] => *first == '%' && digit.is_ascii_hexdigit(),
+        _ => false,
+    };
+    begun && std::str::from_utf8(bytes).map_or_else(|e| e.error_len().is_none(), |_| true)
+}
+
+/// Percent-decodes `text` once. What decodes to no character stays, but for an
+/// escape at the end that is cut off: what comes before it ends there.
 fn decode(text: &[Written]) -> Vec<Written> {
     let escape = |at: usize| -> Option<u8> {
         let digit = |i: usize| text.get(at + i)?.0.to_digit(16);
@@ -43,6 +58,10 @@ fn decode(text: &[Written]) -> Vec<Written> {
             let char = std::str::from_utf8(&bytes[..n]).ok()?.chars().next()?;
             Some((char, at + 3 * n))
         });
+        let escaped = text[at].0 == '%' && decoded.is_none();
+        if escaped && cut_off(&text[at + 3 * bytes.len()..], &bytes) {
+            break;
+        }
         let (char, next) = decoded.unwrap_or((text[at].0, at + 1));
         out.push((char, text[at].1.start..text[next - 1].1.end));
         at = next;
@@ -470,6 +489,12 @@ mod tests {
             ("http://a/?f=w%26rd&b=1", "http://a/?f=[secret]&b=1"),
             ("http://a/?f=w%26rd+%2B …", "http://a/?f=[secret] …"),
             ("http://a/?f=w%26r&b=%zz%", "http://a/?f=w%26r&b=%zz%"),
+            // Cut off inside an escape.
+            ("http://a/?f=w%26rd%2", "http://a/?f=[secret]%2"),
+            ("http://a/?f=w%26rd%20%2B1%2F%C3", "http://a/?f=[secret]%C3"),
+            ("http://a/?f=w%2526rd%25", "http://a/?f=[secret]%25"),
+            ("http://a/?f=w%2526rd%252", "http://a/?f=[secret]%252"),
+            ("w&rd +1/é\\", "[secret]"),
         ] {
             assert_eq!(hide(url, &passwords), shown, "{url}");
         }

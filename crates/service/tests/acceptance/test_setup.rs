@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use super::{Service, journal_day_with_events, journaling_service, ref_of};
 
 const KEY: &str = "fixture-key-4711";
-const PIN: &str = "482913";
+/// Short, as a PIN is. The `x` keeps it out of a random id in the journal.
+const PIN: &str = "48x913";
 
 fn item(value: Value) -> SetupItem {
     serde_json::from_value(value).unwrap()
@@ -118,7 +119,7 @@ async fn no_reply_or_journal_shows_a_value_or_a_source() {
     let snapshot = agent.snapshot(&tab).await.unwrap().content.text;
     let button = ref_of(&snapshot, "button \"Copy fixture-key-4711\" [ref=");
     agent.click(&tab, &button).await.unwrap();
-    let button = ref_of(&snapshot, "button \"PIN482913\" [ref=");
+    let button = ref_of(&snapshot, &format!("button \"PIN{PIN}\" [ref="));
     agent.click(&tab, &button).await.unwrap();
     let listed = agent.automation().list_test_setup(&tab).await.unwrap();
     let [storage, script] = &listed.items[..] else {
