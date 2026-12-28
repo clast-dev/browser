@@ -495,12 +495,7 @@ impl WatchWindow {
             NotesEvent::Act(NotesAction::Discard(_)) => self.cancel_pick(window, cx),
             NotesEvent::Act(action) => {
                 let sent = self.act_on_notes(action.clone(), window, cx);
-                if matches!(
-                    action,
-                    NotesAction::Edit { .. }
-                        | NotesAction::Reply { .. }
-                        | NotesAction::FollowUp { .. }
-                ) {
+                if action.submits_edit() {
                     view.update(cx, |view, cx| view.edit_dispatched(sent, cx));
                 }
             }

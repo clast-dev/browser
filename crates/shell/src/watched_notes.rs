@@ -59,9 +59,7 @@ impl Done {
     fn of(work: &Work) -> Self {
         match work {
             Work::Command(Command::Act(action)) if action.picks() => Self::Annotate,
-            Work::Command(Command::Act(
-                NotesAction::Edit { .. } | NotesAction::Reply { .. } | NotesAction::FollowUp { .. },
-            )) => Self::Edit,
+            Work::Command(Command::Act(action)) if action.submits_edit() => Self::Edit,
             Work::Command(Command::Act(NotesAction::Queue { .. })) => Self::Add,
             _ => Self::Other,
         }

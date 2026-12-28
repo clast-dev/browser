@@ -233,6 +233,7 @@ function CloseWindow {
 }
 
 $server = $fileServer = $app = $null
+$servers = @()
 try {
   [void][Desk]::SetProcessDPIAware()
   $env:CLAST_BROWSER_STATE_DIR = $state
@@ -420,6 +421,32 @@ try {
   [Desk]::Press(0x11, 0x57)
   Await 'Ctrl+W closes the tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' -and -not (FindPage) } | Out-Null
   Capture 'own-closed'
+  # Two servers that no scan has seen, on the last ports of the range. A new tab
+  # starts a scan, unless one that waits for closed ports still runs.
+  $sites = @(@{ Ip = '127.0.0.1'; Port = 9998 }, @{ Ip = '::1'; Port = 9999 })
+  foreach ($site in $sites) {
+    $dir = New-Item -ItemType Directory "$state-site-$($site.Port)"
+    Set-Content "$dir/index.html" "<title>Site $($site.Port)</title><h1>Site $($site.Port)</h1>"
+    $servers += Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $site.Port, '--bind', $site.Ip, '--directory', "`"$dir`""
+    Await "site $($site.Port) is served" { Test-Connection $site.Ip -TcpPort $site.Port -Quiet } | Out-Null
+    Check "nobody else has port $($site.Port)" (-not $servers[-1].HasExited) 'the server ended'
+  }
+  # Wide enough to show every server without scrolling.
+  [void][Desk]::SetWindowPos($script:window, 0, 10, 10, 1000, 700, 4)
+  foreach ($site in $sites) {
+    [Desk]::Press(0x11, 0x54)
+    # The longest a scan may take. The capture shows what is listed by then.
+    Start-Sleep 2
+    Capture "own-servers-$($site.Port)"
+    # Down stops at the last server, whichever others this computer has.
+    foreach ($step in 1..12) { [Desk]::Press(0x28) }
+    if ($site.Port -eq 9998) { [Desk]::Press(0x26) }
+    [Desk]::Press(0x0D)
+    Await "the start page lists the server on $($site.Ip)" { $app.Refresh(); $app.MainWindowTitle -match "^Site $($site.Port)" } | Out-Null
+    [Desk]::Press(0x11, 0x57)
+    Await 'Ctrl+W closes its tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
+  }
+  [void][Desk]::SetWindowPos($script:window, 0, 40, 40, 720, 520, 4)
   ClickAt 26 21
   Start-Sleep 1
   Capture 'own-left'
@@ -463,7 +490,7 @@ try {
   Check 'the icon went with it' (-not (Icon)) (Icon)
 } finally {
   if (Test-Path "$out/shell.log") { Get-Content "$out/shell.log" }
-  foreach ($process in $app, $server, $fileServer) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
+  foreach ($process in @($app, $server, $fileServer) + $servers) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
   # The service of this run, which the first call started.
   Get-CimInstance Win32_Process -Filter "Name='clast-browser.exe'" |
     Where-Object { $_.CommandLine -like "*$state*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
@@ -474,7 +501,7 @@ try {
     Get-Content "$state/service.log" -Tail 40
   }
   Remove-Item $files, $saved -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item $state -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item $state, "$state-site-*" -Recurse -Force -ErrorAction SilentlyContinue
 }
 # The refused call above left its own exit code.
 exit 0

@@ -2025,7 +2025,19 @@ impl Service {
             tab: tab.to_owned(),
             first: None,
         };
-        let first = self.watch_frame(&watching, conn).await?;
+        // A window starts to watch a tab as it sends it somewhere, and the
+        // engine has no picture of a page between documents.
+        let started = tokio::time::Instant::now();
+        let mut wait = FIRST_FRAME_RETRY;
+        let first = loop {
+            match self.watch_frame(&watching, conn).await {
+                Err(e) if e.code == ErrorCode::Engine && started.elapsed() < FIRST_FRAME_WITHIN => {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(FIRST_FRAME_RETRY_MAX);
+                }
+                first => break first?,
+            }
+        };
         watching.first = Some(self.measured(&watching, first).await);
         Ok(watching)
     }
@@ -3202,7 +3214,11 @@ impl Service {
                 && action.is_none()
                 && grant.can_watch(session)
             {
-                let started = self.watch_start(conn, session, tab).await;
+                // As in the stream, a client that hangs up or sends more ends it.
+                let started = tokio::select! {
+                    started = self.watch_start(conn, session, tab) => started,
+                    read = reader.read_buf(&mut ahead) => return read.map(drop),
+                };
                 let result = match &started {
                     Ok(_) => Outcome::Ok(Reply::Done),
                     Err(e) => Outcome::Err(e.clone()),
@@ -9887,6 +9903,12 @@ async fn send(write: &mut WriteHalf, msg: &ServerMessage) -> std::io::Result<()>
     write.write_all(&json_line(msg)?).await
 }
 
+/// How long the start of a watch tries for its first frame while the engine
+/// has none, and the wait before the second try, which doubles up to a limit.
+const FIRST_FRAME_WITHIN: Duration = Duration::from_secs(5);
+const FIRST_FRAME_RETRY: Duration = Duration::from_millis(20);
+const FIRST_FRAME_RETRY_MAX: Duration = Duration::from_millis(320);
+
 /// Frames a second of a watch when `view.watch_fps` cannot be read.
 const WATCH_FPS: usize = 5;
 
@@ -10982,8 +11004,8 @@ async fn set_note_markers<C: Context>(
         _ => None,
     };
     let replace = || async {
-        let (revision, mut markers, elsewhere) = if kept.is_empty() && picked.is_none() {
-            (None, Vec::new(), Vec::new())
+        let (revision, markers, elsewhere, groups) = if kept.is_empty() && picked.is_none() {
+            (None, Vec::new(), Vec::new(), Vec::new())
         } else {
             let snapshot = ws.snapshot(&tab).await?;
             let mut targets = kept.clone();
@@ -11005,6 +11027,8 @@ async fn set_note_markers<C: Context>(
                     });
                 }
             }
+            markers.sort_by_key(|marker| ids.iter().position(|id| id == &marker.note));
+            let (mut markers, groups) = merge_note_markers(markers, outline.as_ref());
             // A pick from an earlier page outlines nothing.
             if let Some((r#ref, revision, others)) = picked
                 && revision == snapshot.revision
@@ -11029,17 +11053,12 @@ async fn set_note_markers<C: Context>(
                 }
                 markers.extend(selection);
             }
-            (Some(snapshot.revision), markers, elsewhere)
+            (Some(snapshot.revision), markers, elsewhere, groups)
         };
-        if let Some(MarkerOutline::Note { note, reveal }) = &outline
-            && let Some(marker) = markers.iter_mut().find(|marker| &marker.note == note)
-        {
-            marker.outline = true;
-            marker.reveal = *reveal;
-        }
-        Ok((ws.set_markers(&tab, revision, &markers).await?, elsewhere))
+        let placement = ws.set_markers(&tab, revision, &markers).await?;
+        Ok((placement, elsewhere, groups))
     };
-    let (placement, elsewhere) = match replace().await {
+    let (mut placement, elsewhere, groups) = match replace().await {
         Err(EngineError::StaleRevision(_)) => replace().await,
         result => result,
     }
@@ -11049,7 +11068,18 @@ async fn set_note_markers<C: Context>(
         hidden: Vec::new(),
         missing: Vec::new(),
         elsewhere: Vec::new(),
+        together: Vec::new(),
     };
+    for (badge, members) in groups {
+        if placement.drawn.contains(&badge) {
+            placement.drawn.extend(members.iter().cloned());
+        } else if placement.hidden.contains(&badge) {
+            placement.hidden.extend(members.iter().cloned());
+        } else {
+            continue;
+        }
+        markers.together.push(members);
+    }
     for id in ids {
         if elsewhere.contains(&id) {
             markers.elsewhere.push(id);
@@ -11062,6 +11092,50 @@ async fn set_note_markers<C: Context>(
         }
     }
     Ok(Reply::NoteMarkers(markers))
+}
+
+/// Refs name live elements. Both marker engines report placement by badge text.
+fn merge_note_markers(
+    markers: Vec<clast_browser_engine::MarkerTarget>,
+    outline: Option<&MarkerOutline>,
+) -> (
+    Vec<clast_browser_engine::MarkerTarget>,
+    Vec<(String, Vec<String>)>,
+) {
+    let mut refs = HashMap::new();
+    let mut by_element: Vec<(clast_browser_engine::MarkerTarget, Vec<String>)> = Vec::new();
+    for mut marker in markers {
+        let opened =
+            matches!(outline, Some(MarkerOutline::Note { note, .. }) if note == &marker.note);
+        if let Some(MarkerOutline::Note { reveal, .. }) = outline.filter(|_| opened) {
+            marker.outline = true;
+            marker.reveal = *reveal;
+        }
+        let index = *refs.entry(marker.r#ref.clone()).or_insert(by_element.len());
+        if let Some((target, members)) = by_element.get_mut(index) {
+            if opened {
+                members.insert(0, marker.note.clone());
+                *target = marker;
+            } else {
+                members.push(marker.note);
+            }
+        } else {
+            let id = marker.note.clone();
+            by_element.push((marker, vec![id]));
+        }
+    }
+    let mut groups = Vec::new();
+    let markers = by_element
+        .into_iter()
+        .map(|(mut marker, members)| {
+            if members.len() > 1 {
+                marker.note = format!("{} +{}", marker.note, members.len() - 1);
+                groups.push((marker.note.clone(), members));
+            }
+            marker
+        })
+        .collect();
+    (markers, groups)
 }
 
 /// The element a picked note's DOM anchor names in the tab's current
