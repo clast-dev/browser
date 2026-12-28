@@ -139,6 +139,11 @@ name = "window_frame"
 harness = false
 test = false
 
+[[test]]
+name = "reconnect"
+harness = false
+test = false
+
 # Every test here that runs takes the desktop lock; the one that does not is
 # `#[ignore]`d and needs a built app.
 [[test]]

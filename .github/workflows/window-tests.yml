@@ -102,7 +102,7 @@ jobs:
         timeout-minutes: 10
         run: cargo run -q --locked --bin clast-browser -- serve --install
 
-      # Eight of the fourteen programs pass here. The other six fail only on
+      # Nine of the fifteen programs pass here. The other six fail only on
       # the hosted Mac (macOS 26, runs on #277) and stay in the maintainer's
       # daily run of all window tests:
       # - native_fixtures: a drag ends early (drag.rs).
@@ -114,7 +114,7 @@ jobs:
         run: |
           set -o pipefail
           cargo run -q --manifest-path scripts/check/Cargo.toml -- window \
-            embedded_view hidden_host login_fill menu_bar sessions \
+            embedded_view hidden_host login_fill menu_bar reconnect sessions \
             settings_view spaces window_frame 2>&1 | tee "$RUNNER_TEMP/window.log"
 
       # The failed programs and tests, for the issue the report job writes.

@@ -983,6 +983,9 @@ mod tests {
                 assert!(shell.driving());
                 shell.update(Update::Disconnected("stopped".into()), window, cx);
                 assert!(shell.driving());
+                // And another try fails.
+                shell.update(Update::Disconnected("not found".into()), window, cx);
+                assert!(shell.driving());
                 // One without a tab, which shows Home once the watch stops.
                 let ready = Update::Ready(crate::Frame::default(), None, None, None);
                 shell.update(ready, window, cx);
