@@ -75,8 +75,6 @@ pub(super) struct OwnWindow {
     /// A tab the person asked for is on its way. The start page shows for it
     /// already.
     expecting: bool,
-    /// Where that tab goes first.
-    first_address: Option<String>,
     leaving: Leaving,
     /// Whether the start page was on show at the last change.
     at_home: bool,
@@ -160,7 +158,6 @@ impl OwnWindow {
             shown: None,
             page: None,
             expecting: false,
-            first_address: None,
             leaving: Leaving::No,
             at_home: true,
             error: None,
@@ -170,17 +167,25 @@ impl OwnWindow {
             _subscriptions: subscriptions,
         };
         view.focus.focus(window, cx);
-        // The page needs the size of its area, which the first drawing tells.
-        cx.defer_in(window, |view, window, cx| {
-            view.focus_address(false, window, cx);
-            view.sync(window, cx);
-        });
-        view.expecting = view.own.read(cx).is_opening();
-        view.own.update(cx, |own, cx| {
-            // An earlier window's open is no news for this one.
-            own.take_arrival();
+        view.expecting = view.own.update(cx, |own, cx| {
+            // A tab that an earlier window asked for may have come meanwhile.
+            let expecting = own.is_awaited(new_tab);
             own.start(cx);
             own.discover(cx);
+            expecting
+        });
+        if let Some(url) = view.own.read(cx).first_address.clone() {
+            view.address.update(cx, |address, cx| {
+                address.sync(&url, true, true, window, cx);
+            });
+        }
+        // The page needs the size of its area, which the first drawing tells.
+        cx.defer_in(window, |view, window, cx| {
+            // News of the tabs can have brought a page already.
+            if view.page.is_none() {
+                view.focus_address(false, window, cx);
+            }
+            view.sync(window, cx);
         });
         if new_tab {
             view.open_tab(None, window, cx);
@@ -221,7 +226,7 @@ impl OwnWindow {
         let failed = matches!(arrival, Some(None));
         let mut first = None;
         if let Some(tab) = &arrival {
-            first = self.first_address.take();
+            first = self.own.update(cx, |own, _| own.first_address.take());
             first = first.filter(|_| tab.is_some() && *tab == self.shown);
         }
         self.sync_title(row.as_ref(), window);
@@ -244,15 +249,13 @@ impl OwnWindow {
             }
             // The page came after the start page or a blank one, while nobody typed.
             let address = self.address.read(cx);
-            if failed || !switched && address.has_focus(window, cx) && !address.has_edit() {
+            let waits = failed || !switched && address.has_focus(window, cx);
+            if waits && !address.is_edited(cx) {
                 self.focus_page(window, cx);
             }
         }
         if switched && arrival.is_none() && !self.expecting {
-            match self.shows_home(cx) {
-                true => self.focus_address(false, window, cx),
-                false => self.focus_page(window, cx),
-            }
+            self.focus_page(window, cx);
         } else if self.shows_home(cx) && self.page_has_keys(window, cx) {
             // Back at the start page, which covers the tab's page.
             self.focus_address(false, window, cx);
@@ -333,16 +336,15 @@ impl OwnWindow {
             Some(page) => page.update(cx, |page, cx| page.load_own(input, cx)),
             None => self.show_page(Some(input), window, cx),
         }
-        match self.shows_home(cx) {
-            true => self.focus_address(false, window, cx),
-            false => self.focus_page(window, cx),
-        }
+        self.focus_page(window, cx);
         self.at_home = self.shows_home(cx);
         cx.notify();
     }
 
+    /// Gives the page the keys, or the address while the start page shows.
     fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.page {
+            _ if self.shows_home(cx) => self.focus_address(false, window, cx),
             Some(page) => page.read(cx).focus.clone().focus(window, cx),
             None => self.focus.focus(window, cx),
         }
@@ -378,7 +380,7 @@ impl OwnWindow {
             self.focus_address(false, window, cx);
         }
         if address.is_some() {
-            self.first_address = address;
+            (self.own).update(cx, |own, _| own.first_address = address);
         }
         if !std::mem::replace(&mut self.expecting, true) {
             self.leave_page(window, cx);
@@ -1174,6 +1176,38 @@ mod tests {
             self.answer(TabCommand::Open(None), None);
         }
 
+        /// The app shows something else, and later these tabs again.
+        fn come_back(&mut self, meanwhile: impl FnOnce(&mut Self), new_tab: bool) {
+            let old = self.view.clone();
+            self.cx.update(|window, cx| {
+                let other = cx.new(|_| gpui::Empty);
+                window.replace_root(cx, |window, cx| Root::new(other, window, cx));
+            });
+            self.cx.run_until_parked();
+            let link = old.read_with(self.cx, |view, _| {
+                (view.endpoint.clone(), view.tasks.clone(), view.svg.clone())
+            });
+            // The window takes what the tabs tell, so it has to be gone.
+            old.update(self.cx, |view, _| view._subscriptions.clear());
+            meanwhile(self);
+            let view = self.cx.update(|window, cx| {
+                let (endpoint, tasks, svg) = link;
+                let view = cx.new(|cx| OwnWindow::new(endpoint, tasks, svg, new_tab, window, cx));
+                let shown = view.clone();
+                window.replace_root(cx, |window, cx| Root::new(shown, window, cx));
+                view
+            });
+            self.view = view;
+            self.cx.run_until_parked();
+        }
+
+        fn loads(&mut self) -> u64 {
+            self.view.read_with(self.cx, |view, cx| {
+                let page = view.page.as_ref().expect("a page");
+                page.read(cx).address_bar.loads()
+            })
+        }
+
         fn shows_home(&mut self) -> bool {
             self.view.read_with(self.cx, |view, cx| view.shows_home(cx))
         }
@@ -1311,6 +1345,67 @@ mod tests {
         });
         assert_eq!(loads, 1);
         assert_eq!(sent_to(&mut old), []);
+    }
+
+    #[gpui::test]
+    fn an_open_that_fails_leaves_what_the_person_is_typing(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.cx.simulate_keystrokes("ctrl-l escape ctrl-t");
+        window.cx.simulate_input("two");
+        window.answer(TabCommand::Open(None), Some("No room."));
+        assert!(!window.page_has_keys());
+        window.cx.simulate_input(" more");
+        assert_eq!(window.address(), "two more");
+    }
+
+    #[gpui::test]
+    fn an_address_for_a_new_tab_outlasts_a_look_at_something_else(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.cx.simulate_keystrokes("ctrl-t");
+        window.enter("two.test");
+        window.cx.simulate_keystrokes("enter");
+        window.come_back(|_| {}, false);
+        assert!(window.shows_home());
+        assert_eq!(window.address(), "https://two.test/");
+        window.open_arrives("t1");
+        assert_eq!(window.loads(), 1);
+        assert!(!window.shows_home() && window.page_has_keys());
+    }
+
+    #[gpui::test]
+    fn a_tab_that_comes_out_of_sight_goes_to_its_address_later(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.cx.simulate_keystrokes("ctrl-t");
+        window.enter("two.test");
+        window.cx.simulate_keystrokes("enter");
+        window.come_back(|window| window.open_arrives("t1"), false);
+        assert_eq!(window.loads(), 1);
+        assert!(!window.shows_home() && window.page_has_keys());
+    }
+
+    #[gpui::test]
+    fn a_new_tab_opens_after_one_that_failed_out_of_sight(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.enter("ch:two.test");
+        window.cx.simulate_keystrokes("enter");
+        window.asked.commands();
+        let fails = |window: &mut Opened| window.answer(TabCommand::Open(None), Some("No room."));
+        window.come_back(fails, true);
+        assert_eq!(window.asked.commands(), [TabCommand::Open(None)]);
+        window.open_arrives("t1");
+        assert!(window.shows_home(), "the old address was for the other tab");
+
+        window.cx.simulate_keystrokes("ctrl-t");
+        window.come_back(fails, false);
+        assert!(window.cx.debug_bounds("notice").is_some());
+    }
+
+    #[gpui::test]
+    fn choosing_the_shown_blank_tab_leaves_the_address_the_keys(cx: &mut TestAppContext) {
+        let mut window = open(cx, &["about:blank"]);
+        window.cx.simulate_keystrokes("ctrl-tab");
+        window.cx.simulate_input("one");
+        assert_eq!(window.address(), "one");
     }
 
     #[gpui::test]

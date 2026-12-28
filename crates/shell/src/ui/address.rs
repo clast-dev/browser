@@ -209,6 +209,11 @@ impl AddressView {
         updated
     }
 
+    /// Whether the person has typed something that went nowhere yet.
+    pub fn is_edited(&self, cx: &App) -> bool {
+        self.prefix.is_some() || self.text(cx).as_ref() != self.synced
+    }
+
     pub fn submitted_text(
         &self,
         window: &mut Window,

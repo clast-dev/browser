@@ -49,6 +49,13 @@ pub(super) fn is_own(session: &SessionInfo) -> bool {
     own.iter().any(|own| is(session, own))
 }
 
+fn hide(own: &SessionKey) {
+    let mut hidden = WORKSPACES.lock().unwrap_or_else(PoisonError::into_inner);
+    if !hidden.contains(own) {
+        hidden.push(own.clone());
+    }
+}
+
 fn is(session: &SessionInfo, key: &SessionKey) -> bool {
     session.id == key.id && session.created_ms == key.created_ms
 }
@@ -106,11 +113,12 @@ impl Kept {
         }
     }
 
-    /// Ends the workspace it names, if there is one.
+    /// Ends the workspace it names, if there is one. It takes a while to go,
+    /// and is no agent's session to list or to take back meanwhile.
     async fn end(&mut self, endpoint: &Endpoint) {
-        if let Some(left) = self.read()
-            && matches!(timeout(END_WITHIN, end(endpoint, &left)).await, Ok(Ok(())))
-        {
+        let Some(left) = self.read() else { return };
+        hide(&left);
+        if let Ok(Ok(())) = timeout(END_WITHIN, end(endpoint, &left)).await {
             self.write(None);
         }
     }
@@ -169,6 +177,9 @@ pub(super) struct OwnTabs {
     opened: HashSet<String>,
     /// What came of the last open: its tab, or none.
     arrival: Option<Option<Tab>>,
+    /// Where the tab on its way goes first. It outlasts a window that shows
+    /// something else before the tab comes.
+    pub first_address: Option<String>,
     /// The tabs on their way out, by id: the window keeps its hands off them.
     closing: HashSet<String>,
     error: Option<String>,
@@ -210,6 +221,7 @@ pub(super) fn own_tabs(
             opening: 0,
             opened: HashSet::new(),
             arrival: None,
+            first_address: None,
             closing: HashSet::new(),
             error: None,
             _listener: None,
@@ -231,6 +243,17 @@ impl OwnTabs {
     /// What came of an open that ended since the last call.
     pub fn take_arrival(&mut self) -> Option<Option<Tab>> {
         self.arrival.take()
+    }
+
+    /// Whether a new window waits for a tab that an earlier one asked for,
+    /// also when it has come. One that failed is no reason not to open the
+    /// `new_tab` the person asks for now.
+    pub fn is_awaited(&mut self, new_tab: bool) -> bool {
+        if new_tab && self.arrival == Some(None) {
+            self.arrival = None;
+            self.first_address = None;
+        }
+        self.is_opening() || self.arrival.is_some()
     }
 
     pub fn is_closing(&self, tab: &Tab) -> bool {
@@ -279,7 +302,10 @@ impl OwnTabs {
             }
         });
         self.asks = Some(asks);
-        self.error = None;
+        // A window yet to hear of a failed open says why it failed.
+        if self.arrival != Some(None) {
+            self.error = None;
+        }
         self._listener = Some(cx.spawn(async move |this, cx| {
             while let Some(told) = told.recv().await {
                 if this.update(cx, |own, cx| own.take(told, cx)).is_err() {
@@ -291,11 +317,13 @@ impl OwnTabs {
 
     pub fn open(&mut self, cx: &mut Context<Self>) {
         self.start(cx);
+        self.error = None;
         self.opening += 1;
         self.ask(Ask::Tab(TabCommand::Open(None)), cx);
     }
 
     pub fn control(&mut self, command: TabCommand, cx: &mut Context<Self>) {
+        self.error = None;
         if let TabCommand::Close(tab) = &command {
             self.closing.insert(tab.0.clone());
         }
@@ -307,7 +335,6 @@ impl OwnTabs {
     }
 
     fn ask(&mut self, ask: Ask, cx: &mut Context<Self>) {
-        self.error = None;
         if let Some(asks) = &self.asks {
             asks.send(ask).ok();
         }
@@ -346,9 +373,7 @@ impl OwnTabs {
                 self.workspace = None;
                 self.asks = None;
                 self.closing.clear();
-                if std::mem::take(&mut self.opening) > 0 {
-                    self.arrival = Some(None);
-                }
+                self.arrival = (std::mem::take(&mut self.opening) > 0).then_some(None);
                 self.error = Some(why);
             }
         }
@@ -392,9 +417,7 @@ async fn serve(
     if let Some(kept) = &mut kept {
         kept.write(Some(&own));
     }
-    (WORKSPACES.lock())
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(own.clone());
+    hide(&own);
     tell.send(Told::Ready(own.id.clone(), person.clone())).ok();
     let ran = tokio::select! {
         () = tell.closed() => Ok(()),
@@ -667,6 +690,8 @@ impl Drive for OwnDriver {
 
     async fn watched(&mut self, poll: bool) -> Result<Option<WatchedDialogState>, DriveError> {
         let watched = self.drive.watched(poll).await?;
+        // A dialog ends a press: no release follows it.
+        self.pressed &= self.reach() != Reach::Blocked;
         if poll {
             self.settle_size().await;
         }
@@ -794,6 +819,8 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     mod live {
+        use std::io::{BufRead as _, BufReader};
+
         use std::future::Future;
 
         use clast_browser_sdk::Result as SdkResult;
@@ -971,6 +998,8 @@ pub(super) mod tests {
                 crashed.running.abort();
                 crashed.running.await.unwrap_err();
                 assert!(!ends(&endpoint, &id).await, "nobody ended it");
+                // The next app is another process, which never made it.
+                WORKSPACES.lock().unwrap().retain(|own| own.id != id);
                 if next_shows_tabs {
                     let next = Worker::start(&endpoint).await;
                     assert!(!ends(&endpoint, &next.workspace.id).await);
@@ -979,7 +1008,67 @@ pub(super) mod tests {
                     end_leftover(endpoint.clone()).await;
                 }
                 assert!(ends(&endpoint, &id).await);
+                let sessions = endpoint.list_sessions().await.unwrap();
+                let left = sessions.iter().find(|left| left.id == id);
+                assert!(left.is_none_or(is_own), "the list shows it as an agent's");
             }
+        }
+
+        /// The address of a server that answers everything with `page`.
+        fn serve_page(page: &'static str) -> String {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", server.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for asked in server.incoming() {
+                    let Ok(mut asked) = asked else { break };
+                    let head = BufReader::new(&asked).lines().map_while(Result::ok);
+                    head.take_while(|line| !line.is_empty()).for_each(drop);
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+                    write!(asked, "{head}\r\n\r\n{page}").ok();
+                }
+            });
+            url
+        }
+
+        #[tokio::test]
+        async fn a_page_gets_its_size_after_a_dialog_that_ended_a_press() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let tab = frame.active().unwrap().tab.clone();
+            let person = worker.workspace.endpoint.clone();
+            let id = worker.workspace.id.clone();
+            let mut driver = OwnDriver::new(person, id, tab);
+            driver.take().await.unwrap();
+            let url = serve_page("<body onmousedown=alert(1) style=height:90vh>");
+            driver.load(DriveInput::Navigate { url }).await.unwrap();
+            let (x, y, count) = (50., 50., 1);
+            let dialog = timeout(Duration::from_secs(10), async {
+                // The first press can come before the page.
+                loop {
+                    match driver.send(DriveInput::Down { x, y, count }).await {
+                        Ok(_) | Err(DriveError::Dialog(_)) => {}
+                        Err(error) => panic!("{error:?}"),
+                    }
+                    for _ in 0..5 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let state = driver.watched(true).await.unwrap();
+                        if let Some(dialog) = state.and_then(|state| state.dialog) {
+                            return dialog.id;
+                        }
+                    }
+                    driver.send(DriveInput::Up { x, y, count }).await.unwrap();
+                }
+            });
+            let dialog = dialog.await.expect("a dialog");
+            driver.lay_out([900., 500.], 1.).await;
+            assert!(driver.owed.is_some(), "not under the dialog");
+            driver.answer(dialog, true, None).await.unwrap();
+            for _ in 0..50 {
+                driver.watched(true).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(driver.owed, None);
         }
     }
 }

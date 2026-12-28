@@ -814,6 +814,8 @@ impl WatchWindow {
                         // The page loses a drag and a composition with it.
                         let free = view.press.is_none() && view.composer.marked().is_empty();
                         if free {
+                            // Browsers close a menu or a picker, too, when
+                            // the window gets another size.
                             view.close_popup(cx);
                             view.lay_out(size);
                         }
