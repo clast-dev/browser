@@ -52,9 +52,9 @@ pub(super) struct Files {
     _lifetime: watch::Sender<()>,
 }
 
-/// The targets that a click on a link opened with no opener, each with the tab
-/// that has the link.
-type Links = Arc<Mutex<HashMap<String, TabId>>>;
+/// The targets that a click on a link opened with no opener, each with the
+/// number of that click ([`crate::cdp::LINK_OPENS`]).
+type Links = Arc<Mutex<HashMap<String, u64>>>;
 
 #[derive(Clone)]
 struct Root {
@@ -168,10 +168,10 @@ impl Files {
         );
     }
 
-    /// A click on a link in `tab` opened `target`. To be called before the page
+    /// The click numbered `link` opened `target`. To be called before the page
     /// there may run.
-    pub(super) fn linked(&self, target: &str, tab: &TabId) {
-        lock(&self.links).insert(target.to_owned(), tab.clone());
+    pub(super) fn linked(&self, target: &str, link: u64) {
+        lock(&self.links).insert(target.to_owned(), link);
     }
 
     pub(super) fn opening(&self, session: &str, opening: bool) {
@@ -229,8 +229,8 @@ struct Actor {
     popups: HashMap<String, Source>,
     /// The same for a target that a link opened: Chromium names no opener.
     links: Links,
-    /// The document of each tab in which a link was last clicked for a tab.
-    clicked: HashMap<TabId, Source>,
+    /// The document with the link of each such click, by its number.
+    clicked: HashMap<u64, Source>,
     seen: VecDeque<String>,
     downloads: HashMap<String, watch::Sender<Progress>>,
     pickers: HashSet<(String, u64)>,
@@ -501,14 +501,20 @@ impl Actor {
             ("Target.targetDestroyed", None) => {
                 if let Some(target) = p["targetId"].as_str() {
                     self.popups.remove(target);
-                    lock(&self.links).remove(target);
+                    if let Some(link) = lock(&self.links).remove(target) {
+                        self.clicked.remove(&link);
+                    }
                 }
             }
             (crate::cdp::LINK_OPENS, Some(session)) => {
                 let frame = p["frameId"].as_str().and_then(|frame| self.frame(frame));
                 let from = frame.map(|frame| frame.source.clone());
-                if let Some(from) = from.or_else(|| self.session(session)) {
-                    self.clicked.insert(from.tab.clone(), from);
+                let from = from.or_else(|| self.session(session));
+                if let (Some(link), Some(from)) = (p["link"].as_u64(), from) {
+                    if self.clicked.len() >= RECENT_DOWNLOADS {
+                        self.clicked.clear();
+                    }
+                    self.clicked.insert(link, from);
                 }
             }
             ("Page.fileChooserOpened", Some(session)) => self.picker(session, p),
@@ -626,7 +632,7 @@ impl Actor {
             self.apps.cancel(Some(&root.tab));
             // Nothing would cancel a request made for this tab from now on.
             self.popups.retain(|_, from| from.tab != root.tab);
-            self.clicked.remove(&root.tab);
+            self.clicked.retain(|_, from| from.tab != root.tab);
             self.documents
                 .retain(|_, doc| doc.frame.source.tab != root.tab);
             if remove {
@@ -1292,9 +1298,15 @@ mod tests {
         for gone in [false, true] {
             let (mut actor, app) = opened(false);
             actor.popups.clear();
-            let link = json!({ "frameId": "A", "disposition": "newTab" });
-            send(&mut actor, Some("SA"), crate::cdp::LINK_OPENS, link);
-            lock(&actor.links).insert("B".into(), TabId("t1".into()));
+            let click = |actor: &mut Actor, frame: &str, link: u64| {
+                let link = json!({ "frameId": frame, "link": link });
+                send(actor, Some("SA"), crate::cdp::LINK_OPENS, link);
+            };
+            click(&mut actor, "A", 7);
+            lock(&actor.links).insert("B".into(), 7);
+            // So does a later click, in a frame of another site.
+            commit(&mut actor, "SA", "F", "https://three.test");
+            click(&mut actor, "F", 8);
             // The page with the link moves on before the download begins.
             commit(&mut actor, "SA", "A", "https://two.test");
             if gone {

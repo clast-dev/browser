@@ -5147,8 +5147,9 @@ struct Opens {
     next: u64,
     /// The popups to open behind the shown tab.
     behind: HashSet<String>,
-    /// The ones that a link opened, for which Chromium names no opener.
-    linked: HashSet<String>,
+    /// The ones that a link opened, for which Chromium names no opener, each
+    /// with the number of the click.
+    linked: HashMap<String, u64>,
     /// Each `Page.windowOpen`: its number, the opener's session, and
     /// whether a click or key allowed it, and then behind the shown tab.
     opens: Vec<(u64, String, Option<bool>, Instant)>,
@@ -5173,8 +5174,8 @@ struct Opens {
     unwanted: Vec<String>,
     /// Each link that asked for a new tab or window ([`cdp::LINK_OPENS`]) and
     /// got none yet: its page's session, whether a click or key allowed it, and
-    /// then behind the shown tab, and when.
-    links: Vec<(String, Option<bool>, Instant)>,
+    /// then behind the shown tab, its number, and when.
+    links: Vec<(String, Option<bool>, u64, Instant)>,
     /// The pages of the context made with no opener: such a link's, or one of
     /// [`OwnPages`].
     lone: Vec<(u64, String, Instant)>,
@@ -5259,7 +5260,8 @@ impl Opens {
             }
             (cdp::LINK_OPENS, Some(session)) => {
                 let allowed = allowed(&e.params);
-                (self.links).push((session.clone(), allowed, Instant::now()));
+                let link = e.params["link"].as_u64().unwrap_or_default();
+                (self.links).push((session.clone(), allowed, link, Instant::now()));
                 true
             }
             _ => false,
@@ -5308,10 +5310,10 @@ impl Opens {
         if self.links.iter().any(|(session, ..)| *session != first) {
             self.links
                 .iter_mut()
-                .for_each(|(_, allowed, _)| *allowed = None);
+                .for_each(|(_, allowed, ..)| *allowed = None);
         }
         let pages = self.links.len().min(self.lone.len());
-        for ((session, allowed, _), (n, target, at)) in
+        for ((session, allowed, link, _), (n, target, at)) in
             self.links.drain(..pages).zip(self.lone.drain(..pages))
         {
             let opener = self
@@ -5327,7 +5329,7 @@ impl Opens {
             if allowed == Some(true) {
                 self.behind.insert(target.clone());
             }
-            self.linked.insert(target.clone());
+            self.linked.insert(target.clone(), link);
             self.created.push((n, target, opener, at, decided));
         }
         !self.links.is_empty() || !self.lone_paused.is_empty()
@@ -5743,9 +5745,9 @@ impl ChromiumContext {
                 Some(opener) => match self.admit(Duration::ZERO).await {
                     Ok(admission) => {
                         if let Some(files) = self.files.get()
-                            && opens.linked.contains(&target)
+                            && let Some(link) = opens.linked.get(&target)
                         {
-                            files.linked(&target, &opener);
+                            files.linked(&target, *link);
                         }
                         match self
                             .register_target(
@@ -12028,7 +12030,7 @@ mod tests {
 
         // Nor does an earlier link that got no page.
         let blocked = Instant::now() - LINK_HEARD_FOR;
-        opens.links.push(("a".into(), Some(true), blocked));
+        opens.links.push(("a".into(), Some(true), 0, blocked));
         opens.hear(&link("b", true));
         opens.hear(&created("next", ""));
         opens.match_links(&none);

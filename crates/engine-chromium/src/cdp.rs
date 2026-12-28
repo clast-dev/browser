@@ -1445,6 +1445,7 @@ fn read_loop(
 ) {
     let mut buf = Vec::new();
     let mut next_dialog = 0;
+    let mut next_link = 0_u64;
     let mut workers = HashSet::new();
     loop {
         buf.clear();
@@ -1524,14 +1525,18 @@ fn read_loop(
                     Some(Event {
                         session: Some(page.session.clone()),
                         method: method.clone(),
-                        params: json!({ "userGesture": behind.is_some(), "behind": behind }),
+                        params: json!({
+                            "userGesture": behind.is_some(), "behind": behind, "link": next_link,
+                        }),
                     })
                 });
                 if let (Some(asks), Some(commands)) = (asks, commands.upgrade()) {
                     if asks.params["userGesture"] == true {
+                        params["link"] = json!(next_link);
                         commands.file_event(session.as_deref(), &method, &params);
                     }
                     commands.held_page(&asks);
+                    next_link += 1;
                 }
                 continue;
             }
