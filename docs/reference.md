@@ -3194,7 +3194,7 @@ the release. When the tab is handed back, or the driving connection closes,
 the service moves a button still down out of the viewport and releases it (so
 the page sees neither a click nor a drop) and restores the tab's density. What
 the page refuses meanwhile (behind a dialog) stays owed and is done before any
-other input reaches that tab. A `key` is `Enter`,
+other input reaches that tab. A `key` is `Enter`, `Space`,
 `Backspace`, `Delete`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
 `ArrowRight`, `Home`, `End`, `PageUp` or `PageDown`, optionally after `Mod+`, `Alt+` and `Shift+`, or `Mod+` with a
 capital letter for a page shortcut (`Mod+A`, `Mod+Shift+Z`); `Mod` is ⌘ on
