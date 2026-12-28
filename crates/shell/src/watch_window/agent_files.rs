@@ -98,7 +98,7 @@ pub(super) fn asks_mark() -> impl IntoElement {
 impl WatchWindow {
     /// Answers for the watched session from now on, unless the watch ended.
     pub(super) fn start_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.link.own {
+        if self.link.own.is_some() {
             return;
         }
         self.files = left(cx);
@@ -669,7 +669,7 @@ mod window_tests {
                 server: None,
                 session: "w2".into(),
                 created_ms: None,
-                own: false,
+                own: None,
                 tasks: view.link.tasks.clone(),
                 svg: view.link.svg.clone(),
             };

@@ -13,6 +13,7 @@ mod frames;
 mod keys;
 use clast_browser_movie as movie;
 mod navigation;
+mod note_watch;
 mod overlay;
 mod page_script;
 mod pick;
@@ -1329,6 +1330,8 @@ struct Tab {
     /// Where note markers are drawn. Held by a capture that hides them and by
     /// a new set, after `busy` and `capture`.
     notes_drawn: Mutex<Option<overlay::Drawn>>,
+    /// Tells when the note markers have to be set again.
+    note_watch: std::sync::Mutex<Option<note_watch::Watching>>,
     /// Wakes the frame stream once the density or the button changed, so
     /// a page that does not paint still gets a frame at the new density.
     restyled: Arc<tokio::sync::Notify>,
@@ -2095,7 +2098,9 @@ impl Shared {
             admission,
         };
         if let Some(viewport) = viewport {
-            self.override_viewport(&fresh, Some(viewport)).await?;
+            let stays = std::future::pending();
+            self.override_viewport(&fresh, Some(viewport), stays)
+                .await?;
         }
         if !media.is_empty() {
             self.override_media(&fresh, media).await?;
@@ -3236,6 +3241,7 @@ impl Shared {
             capture: Arc::default(),
             drawn: Mutex::default(),
             notes_drawn: Mutex::default(),
+            note_watch: std::sync::Mutex::default(),
             restyled: Arc::default(),
             restoring_storage: std::sync::Mutex::default(),
         };
@@ -3691,14 +3697,8 @@ impl Shared {
         String::from_utf8(raw).map_err(|e| EngineError::Engine(format!("trace data: {e}")))
     }
 
-    /// Presses and releases `key` in the tab's focused element.
-    /// The events run to the end in their own task, holding the tab's lock
-    /// `busy`, even when the caller stops waiting; every key that went down
-    /// is released after a failed event. No request leaves a key held, and
-    /// no other call runs between a chord's events.
-    /// A person's key (`driven`) stops waiting for replies once the page
-    /// waits for another document, which would hold them, and the lock,
-    /// until its server answers.
+    /// Presses and releases `key` in the tab's focused element, as
+    /// [`Self::press_events`] does.
     async fn press_keys(
         self: &Arc<Self>,
         tab: &Tab,
@@ -3709,6 +3709,25 @@ impl Shared {
     ) -> Result<()> {
         let held = keys::modifiers(&lock_held(tab));
         let events = keys::events(key, cfg!(target_os = "macos"), held);
+        self.press_events(tab, events, busy, driven, within).await
+    }
+
+    /// Sends the key `events` of a press to the tab's focused element.
+    /// The events run to the end in their own task, holding the tab's lock
+    /// `busy`, even when the caller stops waiting; every key that went down
+    /// is released after a failed event. No request leaves a key held, and
+    /// no other call runs between a chord's events.
+    /// A person's key (`driven`) stops waiting for replies once the page
+    /// waits for another document, which would hold them, and the lock,
+    /// until its server answers.
+    async fn press_events(
+        self: &Arc<Self>,
+        tab: &Tab,
+        events: Vec<Value>,
+        busy: OwnedMutexGuard<()>,
+        driven: bool,
+        within: Option<(Arc<Tab>, String, Element)>,
+    ) -> Result<()> {
         let method = "Input.dispatchKeyEvent";
         let opens = |event: &Value| matches!(cdp::Press::of(method, event), cdp::Press::Opens(_));
         let mut turn = self.press_turn(events.iter().any(opens)).await;
@@ -3990,7 +4009,19 @@ impl Shared {
         scaled: Option<Scaled>,
         defer_clear: bool,
     ) -> Result<()> {
-        let _capture = tab.capture.lock().await;
+        let capture = tab.capture.lock().await;
+        self.set_density_in(&capture, tab, scaled, defer_clear)
+            .await
+    }
+
+    /// [`Self::set_density`] with the tab's `capture` held.
+    async fn set_density_in(
+        &self,
+        _capture: &MutexGuard<'_, ()>,
+        tab: &Tab,
+        scaled: Option<Scaled>,
+        defer_clear: bool,
+    ) -> Result<()> {
         if !defer_clear {
             clast_browser_engine::may_start()?;
         }
@@ -4037,15 +4068,36 @@ impl Shared {
         Ok(())
     }
 
-    async fn override_viewport(&self, tab: &Tab, explicit: Option<Viewport>) -> Result<()> {
-        let mut sizing = tab.sizing.lock().await;
-        if sizing.explicit == explicit && !sizing.unsure {
+    /// Gives up once the caller is `gone`, unless Chromium has the size by
+    /// then: a page that is stuck, or a screenshot of one that never shows,
+    /// can keep it waiting.
+    async fn override_viewport(
+        &self,
+        tab: &Tab,
+        explicit: Option<Viewport>,
+        gone: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let ready = async {
+            let mut sizing = tab.sizing.lock().await;
+            if sizing.explicit == explicit && !sizing.unsure {
+                return Ok(None);
+            }
+            if sizing.explicit.is_none() && !sizing.unsure {
+                let [width, height, ..] = self.viewport_sample(tab).await?;
+                sizing.initial_css = [width, height];
+            }
+            Ok(Some((sizing, tab.capture.lock().await)))
+        };
+        let ready = tokio::select! {
+            biased;
+            () = gone => {
+                return Err(EngineError::Engine("nobody waits for the viewport".into()));
+            }
+            ready = ready => ready?,
+        };
+        let Some((mut sizing, capture)) = ready else {
             return Ok(());
-        }
-        if sizing.explicit.is_none() && !sizing.unsure {
-            let [width, height, ..] = self.viewport_sample(tab).await?;
-            sizing.initial_css = [width, height];
-        }
+        };
         let scaled = explicit
             .map(|view| Scaled {
                 css: [f64::from(view.width), f64::from(view.height)],
@@ -4058,7 +4110,8 @@ impl Shared {
             .or(view)
             .unwrap_or(sizing.initial_css);
         sizing.unsure = true;
-        self.set_density(tab, scaled, false).await?;
+        self.set_density_in(&capture, tab, scaled, false).await?;
+        drop(capture);
         sizing.explicit = explicit;
         sizing.unsure = false;
         self.viewport_becomes(tab, css).await?;
@@ -6280,6 +6333,15 @@ impl ChromiumContext {
                 return self.taken(&tab, armed, released).await;
             }
             DriveInput::Text(text) => {
+                // Only inserted text commits a composition.
+                if press.key
+                    && !tab.composing.load(Ordering::Relaxed)
+                    && let Ok(typed) = text.parse()
+                {
+                    let events = keys::typing(typed, press.shift);
+                    self.press_events(&tab, events, busy, true, None).await?;
+                    return Ok(Driven::Done);
+                }
                 if !self.type_temporal(&tab, text).await? {
                     self.call(&tab, "Input.insertText", json!({ "text": text }))
                         .await?;
@@ -7162,13 +7224,14 @@ impl Context for ChromiumContext {
         let busy = tab.turn().await?;
         let engine = self.0.clone();
         let check = clast_browser_engine::StartCheck::current();
+        let (_waits, gone) = tokio::sync::oneshot::channel::<()>();
         // CDP can apply an override after its caller cancels. Keep the tab's
         // turn through the reply so its tracked sizing matches the browser.
         tokio::spawn(async move {
             let _busy = busy;
             clast_browser_engine::checking_start(
                 move || check.run(),
-                engine.override_viewport(&tab, viewport),
+                engine.override_viewport(&tab, viewport, async { drop(gone.await) }),
             )
             .await
         })
@@ -7603,18 +7666,30 @@ impl Context for ChromiumContext {
         revision: Option<u64>,
         markers: &[clast_browser_engine::MarkerTarget],
     ) -> Result<clast_browser_engine::MarkerPlacement> {
-        let live = match markers {
-            [] => self.settled_tab(tab).await?,
-            _ => self.live_tab(tab).await?,
+        self.set_note_markers(tab, revision, markers, false).await
+    }
+
+    async fn set_note_markers(
+        &self,
+        id: &TabId,
+        revision: Option<u64>,
+        markers: &[clast_browser_engine::MarkerTarget],
+        unresolved: bool,
+    ) -> Result<clast_browser_engine::MarkerPlacement> {
+        let clears = markers.is_empty() && !unresolved;
+        let live = match clears {
+            true => self.settled_tab(id).await?,
+            false => self.live_tab(id).await?,
         };
         let Some(tab) = live else {
             return match revision {
-                None if markers.is_empty() => Ok(Default::default()),
+                None if clears => Ok(Default::default()),
                 _ => Err(overlay::stale()),
             };
         };
         let _busy = tab.turn().await?;
-        self.place_notes(&tab, revision, markers).await
+        self.place_notes(id, &tab.0, revision, markers, unresolved)
+            .await
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {
@@ -13208,6 +13283,26 @@ mod tests {
             assert!(Instant::now() < deadline, "the page got no release");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Nor does a size that nobody waits for any more keep the tab: a hand back
+    /// and a close would wait as long (#1053).
+    #[tokio::test]
+    async fn a_size_given_up_during_a_long_screenshot_leaves_the_tab_free() {
+        let (_chromium, context) = capped_context(1).await;
+        let a = context.open_tab(Some("about:blank")).await.unwrap();
+        let tab = context.tab(&a).await.unwrap();
+        let shot = tab.capture.lock().await;
+        let size = |width| Some(Viewport::new(width, 500, 1.0));
+        let sized = context.set_viewport(&a, size(700));
+        let sized = tokio::time::timeout(Duration::from_millis(300), sized).await;
+        sized.expect_err("the screenshot is still taken");
+        let freed = tokio::time::timeout(Duration::from_secs(5), context.forget_refs(&a)).await;
+        freed.expect("the tab's turn").unwrap();
+        drop(shot);
+        assert_eq!(tab.sizing.lock().await.explicit, None);
+        context.set_viewport(&a, size(710)).await.unwrap();
+        assert_eq!(context.viewport_sample(&tab).await.unwrap()[0], 710.0);
     }
 
     /// Input that ends before the page is drawn as it was leaves the wait to

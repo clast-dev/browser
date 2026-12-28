@@ -12,6 +12,7 @@ mod inspect;
 mod link_tabs;
 mod lone_surrogate;
 mod named_controls;
+mod note_watch;
 mod open_navigating_page;
 mod open_tab_cleanup;
 mod parity;
