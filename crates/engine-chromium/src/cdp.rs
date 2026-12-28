@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::evidence::Log;
+use crate::note_watch;
 use crate::request_rules;
 use crate::test_setup;
 
@@ -262,6 +263,7 @@ struct Tracked {
     detached: bool,
     intercept_picker: bool,
     gesture: Gesture,
+    notes: Arc<note_watch::Heard>,
 }
 
 /// The page that `session` belongs to: its own session, or that of one of
@@ -720,6 +722,7 @@ impl Cdp {
         let coming = Coming::default();
         let probed = Arc::<watch::Sender<bool>>::default();
         let rules = Arc::<Mutex<Rules>>::default();
+        let notes = Arc::<note_watch::Heard>::default();
         let tracked = Tracked {
             session: session.to_owned(),
             main: main.to_owned(),
@@ -744,6 +747,7 @@ impl Cdp {
             detached: false,
             intercept_picker: false,
             gesture: Gesture::None,
+            notes: notes.clone(),
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
@@ -755,6 +759,7 @@ impl Cdp {
             shown,
             setup,
             rules,
+            notes,
             session: session.to_owned(),
             revisions: self.revisions.clone(),
         }
@@ -797,6 +802,7 @@ pub struct Revision {
     shown: watch::Receiver<Option<Shown>>,
     setup: Arc<Mutex<test_setup::Active>>,
     rules: Arc<Mutex<Rules>>,
+    notes: Arc<note_watch::Heard>,
     session: String,
     revisions: Revisions,
 }
@@ -847,6 +853,11 @@ impl Revision {
     /// storage item as the page reports it written.
     pub fn setup(&self) -> std::sync::MutexGuard<'_, test_setup::Active> {
         lock(&self.setup)
+    }
+
+    /// What the page reports about its notes.
+    pub(crate) fn notes(&self) -> &Arc<note_watch::Heard> {
+        &self.notes
     }
 
     /// The session of the page's frame `frame`, when that has a renderer of
@@ -2092,6 +2103,11 @@ fn frame_event(
         }
     }
     follow_navigation(&page.coming, session, own, method, params);
+    if let Some(frame) = note_watch::changed_frame(method, params)
+        && frame != page.main
+    {
+        page.notes.frame_changed(frame);
+    }
     match method {
         "Target.attachedToTarget" => {
             let (Some(frame), Some(attached), Some(commands)) = (
@@ -2148,6 +2164,7 @@ fn frame_event(
             let gone = params["sessionId"].as_str();
             let left = page.frames.iter().find(|(_, s)| Some(s.as_str()) == gone);
             if let Some((frame, _)) = left {
+                page.notes.frame_changed(frame);
                 page.coming.send_modify(|coming| {
                     let of_frame = coming.iter_mut().filter(|n| n.frame == *frame);
                     of_frame.for_each(|navigation| navigation.returns = true);
@@ -2181,6 +2198,10 @@ fn frame_event(
         "Runtime.bindingCalled" if params["name"] == passwords::BINDING => {
             let report = params["payload"].as_str().unwrap_or_default();
             lock(&page.passwords).record(report);
+            true
+        }
+        "Runtime.bindingCalled" if params["name"] == note_watch::BINDING => {
+            page.notes.report();
             true
         }
         // Here, in the reader, so that a written item's script goes before

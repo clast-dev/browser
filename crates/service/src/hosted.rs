@@ -135,6 +135,7 @@ impl<C: Context> Context for Ctx<C> {
         set_overlay(tab: &TabId, layer: &str, revision: u64, items: &[OverlayItem]) -> OverlayPlacement;
         clear_overlay(tab: &TabId, layer: &str) -> ();
         set_markers(tab: &TabId, revision: Option<u64>, markers: &[MarkerTarget]) -> MarkerPlacement;
+        set_note_markers(tab: &TabId, revision: Option<u64>, markers: &[MarkerTarget], unresolved: bool) -> MarkerPlacement;
         usage() -> Usage;
         tab_stats() -> Vec<(TabId, TabStats)>;
         carry() -> Carried;

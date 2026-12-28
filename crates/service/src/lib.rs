@@ -11285,6 +11285,7 @@ async fn set_note_markers<C: Context>(
         _ => None,
     };
     let replace = || async {
+        let mut unresolved = false;
         let (revision, markers, elsewhere, groups) = if kept.is_empty() && picked.is_none() {
             (None, Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -11308,6 +11309,7 @@ async fn set_note_markers<C: Context>(
                     });
                 }
             }
+            unresolved = markers.len() + elsewhere.len() < kept.len();
             markers.sort_by_key(|marker| ids.iter().position(|id| id == &marker.note));
             let (mut markers, groups) = merge_note_markers(markers, outline.as_ref());
             // A pick from an earlier page outlines nothing.
@@ -11336,7 +11338,9 @@ async fn set_note_markers<C: Context>(
             }
             (Some(snapshot.revision), markers, elsewhere, groups)
         };
-        let placement = ws.set_markers(&tab, revision, &markers).await?;
+        let placement = ws
+            .set_note_markers(&tab, revision, &markers, unresolved)
+            .await?;
         Ok((placement, elsewhere, groups))
     };
     let (mut placement, elsewhere, groups) = match replace().await {

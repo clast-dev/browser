@@ -334,6 +334,12 @@ macro_rules! context_methods {
         revision: Option<u64>,
         markers: &$a [MarkerTarget]
     ) -> Result<MarkerPlacement>;
+    fn set_note_markers(
+        tab: &$a TabId,
+        revision: Option<u64>,
+        markers: &$a [MarkerTarget],
+        unresolved: bool
+    ) -> Result<MarkerPlacement>;
     fn usage() -> Result<Usage>;
     fn tab_stats() -> Result<Vec<(TabId, TabStats)>>;
     fn locate(tab: &$a TabId, selector: &$a str) -> Result<Option<Located>>;
