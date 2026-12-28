@@ -1342,6 +1342,232 @@ async fn a_plain_share_leaves_earlier_notes_out() {
     assert_eq!(ids, [old, new]);
 }
 
+#[tokio::test]
+async fn linked_notes_only_show_the_members_reached_by_each_code() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut person = env.client(&env.host_token(&token)).await;
+    let mut workspace = env.client(&token).await;
+    let tab = workspace
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+    let first = draft(&mut person, &tab, "Make it taller").await;
+    let claim = async |person: &mut Client| {
+        let share = person.browser().share_tab_with_notes(&tab).await.unwrap();
+        Client::pair(&env.socket)
+            .await
+            .unwrap()
+            .claim_tab_grant(&share.code)
+            .await
+            .unwrap()
+    };
+    let earlier = claim(&mut person).await;
+    let mut earlier = env.client(&earlier.token).await;
+    let seen = earlier.notes().list_notes(true).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].note, first);
+    workspace
+        .notes()
+        .acknowledge_note_at(&first, 2)
+        .await
+        .unwrap();
+    person.browser().stop_sharing(&tab).await.unwrap();
+    let second = draft(&mut person, &tab, "Make it wider").await;
+    let third = draft(&mut person, &tab, "Make it round").await;
+    let later = claim(&mut person).await;
+    let mut events = env.client(&later.token).await.subscribe().await.unwrap();
+    let mut later = env.client(&later.token).await;
+    let private = draft(&mut person, &tab, "Keep private").await;
+    let ids = [first.clone(), second.clone(), third.clone()];
+
+    for agent in [&mut workspace, &mut later] {
+        let error = agent.notes().link_notes(&ids).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Forbidden));
+        let error = agent.notes().unlink_note(&second).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Forbidden));
+    }
+
+    // The second code can see one of these two notes, whose view stays a singleton.
+    person.notes().link_notes(&ids[..2]).await.unwrap();
+    let unexpected = tokio::time::timeout(Duration::from_millis(150), events.next()).await;
+    assert!(
+        unexpected.is_err(),
+        "a hidden member caused a notification: {unexpected:?}"
+    );
+    person.notes().link_notes(&ids).await.unwrap();
+    let change = Event::NoteGroupChanged { tab: tab.0.clone() };
+    assert_eq!(
+        next_event(&mut events, |e| matches!(e, Event::NoteGroupChanged { .. })).await,
+        change
+    );
+    let seen = workspace.notes().list_notes(true).await.unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(
+        seen.iter()
+            .all(|n| n.note != private && n.group.as_ref() == Some(&first))
+    );
+    let seen = later.notes().list_notes(true).await.unwrap();
+    assert_eq!(
+        seen.iter().map(|n| n.note.as_str()).collect::<Vec<_>>(),
+        [&second, &third]
+    );
+    assert!(seen.iter().all(|n| n.group.as_ref() == Some(&second)));
+
+    let ack = later.notes().acknowledge_note_at(&second, 2).await.unwrap();
+    assert_eq!(ack.group.as_ref(), Some(&second));
+    next_event(&mut events, |e| {
+        assert!(!matches!(e, Event::NoteGroupChanged { .. }), "duplicate refresh");
+        matches!(e, Event::NoteChanged { note, status: NoteStatus::Acknowledged, .. } if note == &second)
+    })
+    .await;
+    let answer = later
+        .notes()
+        .answer_note_at(&second, 2, "Wider now")
+        .await
+        .unwrap();
+    assert_eq!(answer.group.as_ref(), Some(&second));
+    let forbidden = later
+        .notes()
+        .answer_note_at(&first, 2, "Taller now")
+        .await
+        .unwrap_err();
+    assert_eq!(forbidden.code(), Some(ErrorCode::Forbidden));
+    person.notes().unlink_note(&third).await.unwrap();
+    let seen = later.notes().list_notes(true).await.unwrap();
+    assert!(seen.iter().all(|n| n.group.is_none()));
+    workspace
+        .notes()
+        .answer_note_at(&first, 2, "Taller now")
+        .await
+        .unwrap();
+    person.notes().reopen_note(&first).await.unwrap();
+    assert_eq!(later.notes().list_notes(true).await.unwrap(), seen);
+    let open = person.notes().send_note_again(&first).await.unwrap();
+    assert_eq!(open.request_revision, Some(4));
+    let seen = later.notes().list_notes(true).await.unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[..2].iter().all(|n| n.group.as_ref() == Some(&first)));
+    assert_eq!(seen[2].group, None);
+    let unlinked = person.notes().unlink_note(&first).await.unwrap();
+    assert_eq!(unlinked[0].group, None);
+    let seen = later.notes().list_notes(true).await.unwrap();
+    assert!(seen.iter().all(|n| n.group.is_none()));
+}
+
+#[tokio::test]
+async fn note_replies_and_events_hide_a_private_group_leader() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let host = env.host_token(&token);
+    let mut person = env.client(&host).await;
+    let mut agent = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let mut panel = env.client(&host).await.subscribe().await.unwrap();
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let page = agent.snapshot(&tab).await.unwrap();
+    let first = draft(&mut agent, &tab, "First agent draft").await;
+    let reference = ref_of(&page.content.text);
+    let private = person
+        .notes()
+        .create_grouped_note(&first, &tab, &reference, page.revision, "Private", false)
+        .await
+        .unwrap();
+    let other = agent
+        .notes()
+        .create_grouped_note(
+            &first,
+            &tab,
+            &reference,
+            page.revision,
+            "Other agent draft",
+            false,
+        )
+        .await
+        .unwrap();
+    agent.notes().send_tab_notes(&tab).await.unwrap();
+    person.notes().unlink_note(&first).await.unwrap();
+    let ack = agent
+        .notes()
+        .acknowledge_note_at(&other.note, 2)
+        .await
+        .unwrap();
+    assert_eq!(ack.group, None);
+    let answer = agent
+        .notes()
+        .answer_note_at(&other.note, 2, "Done")
+        .await
+        .unwrap();
+    assert_eq!(answer.group, None);
+    let done = |e: &Event| matches!(e, Event::NoteChanged { note, status: NoteStatus::Answered, .. } if note == &other.note);
+    let change = Event::NoteGroupChanged { tab: tab.0.clone() };
+    assert_eq!(
+        next_event(&mut events, |e| matches!(e, Event::NoteGroupChanged { .. })).await,
+        change
+    );
+    next_event(&mut events, |e| {
+        assert!(
+            !matches!(e, Event::NoteGroupChanged { .. }),
+            "duplicate refresh"
+        );
+        done(e)
+    })
+    .await;
+    next_event(&mut panel, |e| e == &change).await;
+
+    // Removing the private draft leaves the agent's visible note ungrouped.
+    person.notes().unlink_note(&private.note).await.unwrap();
+    next_event(&mut panel, |e| e == &change).await;
+    let unexpected = tokio::time::timeout(Duration::from_millis(150), events.next()).await;
+    assert!(
+        unexpected.is_err(),
+        "a private change sent a refresh: {unexpected:?}"
+    );
+}
+
+#[tokio::test]
+async fn unlinking_agent_drafts_refreshes_the_agents_group() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut person = env.client(&env.host_token(&token)).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let first = draft(&mut agent, &tab, "First agent draft").await;
+    let page = agent.snapshot(&tab).await.unwrap();
+    let reference = ref_of(&page.content.text);
+    agent
+        .notes()
+        .create_grouped_note(
+            &first,
+            &tab,
+            &reference,
+            page.revision,
+            "Second agent draft",
+            false,
+        )
+        .await
+        .unwrap();
+    let grouped = agent.notes().list_notes(true).await.unwrap();
+    assert_eq!(grouped.len(), 2);
+    assert!(
+        grouped
+            .iter()
+            .all(|note| note.group.as_ref() == Some(&first))
+    );
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    person.notes().unlink_note(&first).await.unwrap();
+    assert_eq!(
+        next_event(&mut events, |e| matches!(e, Event::NoteGroupChanged { .. })).await,
+        Event::NoteGroupChanged { tab: tab.0 }
+    );
+    let ungrouped = agent.notes().list_notes(true).await.unwrap();
+    assert_eq!(ungrouped.len(), 2);
+    assert!(ungrouped.iter().all(|note| note.group.is_none()));
+}
+
 /// #782: the person learns which sent note no tab agent has, and can send it
 /// to the one that came later.
 #[tokio::test]

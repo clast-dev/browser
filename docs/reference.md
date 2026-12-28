@@ -2964,6 +2964,9 @@ requests. Events come in order, from the subscribe on:
   in flight at the crash, the next call or the idle check notices it.
 - `note_changed`: a note was sent or changed status (see [Notes](#notes)),
   with its `tab`. Creating a draft sends nothing.
+- `note_group_changed`: linking or unlinking changed the groups the subscriber
+  can read on `tab`. Changes in access alone send no group event. Read the
+  notes before answering.
 - `shares_changed`, to the person's clients only: an agent came to a shared tab or
   lost it (see [An agent in a shared tab](#an-agent-in-a-shared-tab)).
 
@@ -3394,6 +3397,25 @@ words in the editor.
    the same answer to that request keeps it if the element was found, even
    if the picture exceeded the storage limit. Repeating the call tries again
    for a failed capture or a viewport fallback. An older service captures again.
+9. The person can link notes after sending them. `note_link` takes `notes`,
+   a list of at least two distinct ids. Each named note must be open or
+   acknowledged, and all must be on the same page of the same tab. If one
+   fails, the reply names it and nothing changes. The notes join the one
+   existing group they name, or start a group with the oldest note as its id.
+   The reply contains the whole group. Repeating the same link leaves it as
+   it is. Words, request revisions, acknowledgements and pictures stay with
+   each note.
+10. `note_unlink` takes `note` and removes it from its group at any status.
+    The reply contains the former members with their current group ids, or
+    the note alone if it already had no group. If the group's first member
+    leaves, the oldest remaining member takes its place. A single remaining
+    member has no group. Each note keeps its answers and history.
+
+The host and app use SDK `link_notes(notes)` and `unlink_note(note)`. The owner
+passes `session` with `link_notes_in(session, notes)` or
+`unlink_note_in(session, note)`. Older services return their typed
+unknown-operation error. Watchers get one `note_group_changed` with the tab
+when the groups they can read change. A group change starts no agent turn.
 
 The Notes panel shows one card per group. Its header counts the elements and
 shows how many are answered (●), open (○), resolved (✓), or open with their
@@ -3410,9 +3432,9 @@ an earlier round number for its PNG. If a capture is unavailable, read the answe
 in `notes`. SDK callers can read earlier captures with `note_round_image` and
 `note_pick_image`.
 
-MCP `notes` shows a group as one entry: the shared words once, a line for each
-member with its status and `request_revision`, and other words only where a
-member has its own. Earlier rounds are only counted there; `notes` with `note`
+MCP `notes` shows a group as one entry with each member's status,
+`request_revision`, and own words where they differ. Shared request and
+answer text appears once. Earlier rounds are only counted there. `notes` with `note`
 shows one note in full. `note_ack` and `note_answer` take `notes`, a list of
 `{"note", "request_revision"}`, instead of `note`, and go through them one
 after the other. One that is refused, such as a changed request or a failed
@@ -3449,9 +3471,11 @@ connection into that agent's claims (`holder` names it to the person) and
 returns `NoteClaims`: `claim(tab)`, `release(tab)` and `next()`. One
 connection holds a tab at a time; another's claim or release answers `claimed`
 with the holder's name. On the same connection, in order with the replies,
-come `note_changed` for its tabs only, `tab_closed` when one closes, also with
-its browser (its claim ends), and `lagged`. Claims also end with `release` and
-with the connection. It needs the `events` capability.
+come `note_changed` and `note_group_changed` for its tabs only, `tab_closed`
+when one closes, also with its browser (its claim ends), and `lagged`.
+Changes in access alone send no group event. Read the notes before answering.
+Claims also end with `release` and with the connection. It needs the `events`
+capability.
 
 The workspace's event stream says who holds a tab's notes: `notes_claimed`
 with the tab and `holder` when a claim starts, and without `holder` when a
@@ -3463,6 +3487,8 @@ The MCP server's `claim` and `release` use one such connection, named by the
 client and process (`claude-code (pid 4242)`), so a cancelled tool call never
 ends a claim. Each `note_changed` becomes a `notifications/clast/note_changed`
 notification with the note id, tab, status and request revision when available.
+Each `note_group_changed` becomes a `notifications/clast/note_group_changed`
+notification with the tab. Read `notes` again after it.
 When the agent may have missed
 some, it sends `notifications/clast/notes_missed` with the tabs and
 `claims_lost`: after a lag (it claims its tabs again first, to tell which it
@@ -3474,7 +3500,9 @@ The server also declares the Claude Code channel capability
 (`experimental["claude/channel"]`). When the person sends, edits, reopens or
 replies to a note, the server sends `notifications/claude/channel` so Claude
 Code starts a turn without chat input. It also sends that event after
-`notes_missed`. The agent's own
+`notes_missed` if a request or claim may have been lost. When only group
+changes were dropped from the notification queue, it asks for a refresh.
+The agent's own
 acknowledgements and answers send none. The event includes ids, status and
 the request revision when available. Read the text with `notes`. Other clients ignore it.
 Custom channels are a development feature in Claude Code, enabled per
@@ -3508,7 +3536,8 @@ shell. On connection the list shows the latest open revision of each note.
 It supersedes earlier events queued during that read. Since the watch cannot
 recover intermediate edits made while disconnected, it then prints a
 `notes_missed` line (also after a lag); read `notes` then. `--once` exits 0
-after its first line. `--tab` watches one tab.
+after its first line. `--tab` watches one tab. Linking or
+unlinking notes prints nothing.
 
 It finds the agent's workspace the way the MCP server does:
 `CLAST_BROWSER_TOKEN`, else the harness session's workspace, else a
@@ -4026,6 +4055,8 @@ for this; the tab menu's does not.
 A tab grant reaches the notes that came with its code and what the person sends
 on its tabs after the claim, edits, replies and reopened notes included. Other
 notes sent there before stay out of its reach, with their captures and history.
+A group includes only notes the agent can read. If its id is hidden, the oldest
+visible member supplies the id. One visible member appears on its own.
 
 To the person's clients, the window and an app's grant, `note_list` marks an
 open note `unreached` when no tab grant reaches it: the agent it went to is
@@ -4100,7 +4131,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `watch`, `watch_clip`, `takeover`, `hand_back`, `drive`, `drive_end`, `watched_dialog` | Forbidden. |
 | `set_overlay`, `clear_overlay` | Forbidden. |
 | `note_ack`, `note_ack_at`, `note_answer`, `note_answer_at`, `note_image`, `note_round_image`, `note_pick_image`, `note_claims`, `note_claim`, `note_release` | Allowed for the notes in its reach. |
-| `note_create`, `note_send`, `note_edit`, `note_pick`, `note_pick_discard`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `note_send_again`, `set_note_markers` | Forbidden. |
+| `note_create`, `note_send`, `note_edit`, `note_pick`, `note_pick_discard`, `note_follow_up`, `note_reply`, `note_resolve`, `note_reopen`, `note_send_again`, `note_link`, `note_unlink`, `set_note_markers` | Forbidden. |
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `attach_app`, `answer_app_request`, `detach_app` | Forbidden. The subscription can report path-free file activity for the shared tabs. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |

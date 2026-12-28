@@ -1520,6 +1520,98 @@ async fn automatic_and_remembered_agent_approvals_do_not_admit_an_app() {
     assert_eq!(profile.host.browser().grants(None).await.unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn only_person_connections_can_change_groups_and_only_the_owner_names_a_session() {
+    let env = start().await;
+    let workspace = env.workspace().await;
+    let session = &workspace.workspace;
+    let mut host = env.client(&workspace.host_token).await;
+    let mut owner = env.client(&env.owner).await;
+    let feature = owner
+        .browser()
+        .issue_grant(session, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let app = owner
+        .browser()
+        .issue_grant(session, "Notes", JoinRole::App)
+        .await
+        .unwrap();
+    let mut requests = env
+        .client(&workspace.host_token)
+        .await
+        .subscribe()
+        .await
+        .unwrap();
+    host.browser().set_joinable(Some("Notes")).await.unwrap();
+    let asking = ask(&env, session, "Helper");
+    let request = requested(&mut requests, "Helper").await;
+    host.browser().answer_join(request, true).await.unwrap();
+    let paired = asking.await.unwrap().unwrap();
+    let mut app = env.client(&app.token).await;
+    let mut agent = env.client(&workspace.token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let page = agent.snapshot(&tab).await.unwrap();
+    let mut ids = Vec::new();
+    for words in ["Make it taller", "Make it wider"] {
+        let note = app
+            .notes()
+            .create_note(&tab, "e1", page.revision, words, false)
+            .await
+            .unwrap();
+        ids.push(note.note);
+    }
+    app.notes().send_tab_notes(&tab).await.unwrap();
+    for token in [&paired.token, &feature.token] {
+        let mut reader = env.client(token).await;
+        assert_eq!(
+            code(reader.notes().link_notes(&ids).await),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            code(reader.notes().unlink_note(&ids[0]).await),
+            ErrorCode::Forbidden
+        );
+    }
+    assert_eq!(
+        code(owner.notes().link_notes(&ids).await),
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        code(owner.notes().unlink_note(&ids[0]).await),
+        ErrorCode::BadRequest
+    );
+    for person in [&mut host, &mut app] {
+        for error in [
+            person
+                .notes()
+                .link_notes_in(session, &ids)
+                .await
+                .unwrap_err(),
+            person
+                .notes()
+                .unlink_note_in(session, &ids[0])
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.code(), Some(ErrorCode::BadRequest));
+            assert!(
+                error
+                    .to_string()
+                    .contains("only the owner token names the session")
+            );
+        }
+    }
+    let linked = owner.notes().link_notes_in(session, &ids).await.unwrap();
+    assert!(linked.iter().all(|note| note.unreached));
+    let unlinked = app.notes().unlink_note(&ids[0]).await.unwrap();
+    assert!(
+        unlinked
+            .iter()
+            .all(|note| note.unreached && note.group.is_none())
+    );
+}
+
 /// #352: the person writes notes through the app's grant.
 #[tokio::test]
 async fn an_apps_drafts_stay_private_from_the_agent_until_sent() {

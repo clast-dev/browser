@@ -1579,6 +1579,11 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab: Option<String>,
     },
+    /// Linking or unlinking changed the readable groups on this tab.
+    /// Refresh notes without starting a turn.
+    NoteGroupChanged {
+        tab: String,
+    },
     /// An older reader received the text. Refresh edit availability without
     /// notifying agents of another request.
     NoteLocked {
@@ -2766,6 +2771,20 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         revisions: bool,
     },
+    /// Groups sent notes on one page. Only the person can link notes.
+    /// Replies with the resulting group. The owner token names the session.
+    NoteLink {
+        notes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
+    /// Removes a note from its group. Only the person can unlink notes.
+    /// Replies with the former members, or the note alone if ungrouped.
+    NoteUnlink {
+        note: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
     /// Save a private or waiting note only if the editor is still current.
     NoteEdit {
         note: String,
@@ -2872,10 +2891,12 @@ pub enum Op {
     /// Turns this connection into one agent's note claims (#823); `holder`
     /// names the agent to the person. After the reply, the connection takes
     /// only [`Op::NoteClaim`] and [`Op::NoteRelease`], and the service
-    /// pushes, in order with their replies: [`Event::NoteChanged`] for the
-    /// tabs it claims, [`Event::TabClosed`] when one closes, also with its
-    /// browser (ending its claim), and [`Event::Lagged`]. Its claims end
-    /// with the connection. Needs the `events` capability.
+    /// pushes, in order with their replies: [`Event::NoteChanged`] and
+    /// [`Event::NoteGroupChanged`] for the tabs it claims, [`Event::TabClosed`]
+    /// when one closes, also with its browser (ending its claim), and
+    /// [`Event::Lagged`]. Changes in access alone send no group event.
+    /// Read the notes before answering. Claims end with the connection.
+    /// Needs the `events` capability.
     NoteClaims {
         holder: String,
     },
@@ -3779,9 +3800,9 @@ pub struct Note {
     /// A separate draft or request created from this other note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_to: Option<String>,
-    /// The first note of its group, also on that note itself: the person
-    /// asks one thing about several elements. Each member keeps its own
-    /// revision, status and answer.
+    /// A member's id shared by the notes in its group, also on that member.
+    /// Each note keeps its own revision, status and answer. Readers of part
+    /// of the group see a group id from the notes they can read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Version of the person's request, independent of the page revision.
@@ -8653,6 +8674,13 @@ mod tests {
         // A client that names no tab still sends every draft.
         let all: Op = serde_json::from_str(r#"{"op":"note_send"}"#).unwrap();
         assert!(matches!(all, Op::NoteSend { tab: None }));
+        for line in [
+            r#"{"op":"note_link","notes":["n2","n1"]}"#,
+            r#"{"op":"note_unlink","note":"n1","session":"s1"}"#,
+        ] {
+            let op: Op = serde_json::from_str(line).unwrap();
+            assert_eq!(serde_json::to_string(&op).unwrap(), line);
+        }
         assert_eq!(
             serde_json::to_string(&Op::NoteSend {
                 tab: Some("t2".into())
@@ -8675,6 +8703,21 @@ mod tests {
         let older: Event =
             serde_json::from_str(r#"{"kind":"note_changed","note":"n1","status":"open"}"#).unwrap();
         assert!(matches!(older, Event::NoteChanged { tab: None, .. }));
+        let group = Event::NoteGroupChanged { tab: "t1".into() };
+        let line = serde_json::to_string(&group).unwrap();
+        assert_eq!(line, r#"{"kind":"note_group_changed","tab":"t1"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), group);
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OlderEvent {
+            NoteChanged,
+            #[serde(other)]
+            Unknown,
+        }
+        assert!(matches!(
+            serde_json::from_str::<OlderEvent>(&line).unwrap(),
+            OlderEvent::Unknown
+        ));
         let claimed = Event::NotesClaimed {
             tab: "t1".into(),
             holder: Some("agent".into()),
