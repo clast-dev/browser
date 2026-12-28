@@ -2751,6 +2751,13 @@ impl Render for WatchWindow {
                     view.cancel_pick(window, cx);
                     return;
                 }
+                if event.keystroke.key == "escape"
+                    && !view.control.driving
+                    && view.notes.cancel_link(cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 // From a button of the window, only the window's own shortcuts
                 // work, and Escape for what is open over the page.
                 let closes = event.keystroke.key == "escape"
