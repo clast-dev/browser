@@ -60,8 +60,8 @@ impl ServersUi {
                 shell.error = Some(why.clone());
                 cx.notify();
             }
-            ServersEvent::TryAgain => {
-                shell.go_on();
+            ServersEvent::TryAgain(server) => {
+                shell.forget_watch_error(Some(*server));
                 cx.notify();
             }
             ServersEvent::Closed => shell.take_keys(window, cx),
@@ -307,12 +307,27 @@ mod tests {
             assert_eq!(failure.bottom() <= servers.bottom(), whole, "{failure:?}");
         }
 
+        // Try again ends what was said about a tab on that server, and nothing
+        // that was said since or about another.
+        let servers = shell.read_with(cx, |shell, _| shell.servers.as_ref().unwrap().view.clone());
+        let [first, last] = servers.read_with(cx, |servers, _| [0, 1].map(|at| servers.id(at)));
+        let lost = |shell: &mut Shell| {
+            shell.watch_error = Some((Some(last), "lost".into()));
+            shell.error = Some("lost".into());
+        };
         shell.update(cx, |shell, _| {
-            shell.error = Some("The connection was lost.".into())
+            lost(shell);
+            shell.forget_watch_error(Some(first));
+            shell.forget_watch_error(None);
+            assert_eq!(shell.error.as_deref(), Some("lost"));
+            shell.error = Some("no workspace".into());
+            shell.forget_watch_error(Some(last));
+            assert_eq!(shell.error.as_deref(), Some("no workspace"));
+            lost(shell);
         });
         let again = cx.debug_bounds("try-server").unwrap().center();
         cx.simulate_click(again, gpui::Modifiers::none());
-        assert_eq!(cx.read(|cx| shell.read(cx).error.clone()), None);
+        assert_eq!(shell.read_with(cx, |shell, _| shell.error.clone()), None);
     }
 
     /// Setting another login up changes nothing for the open connection.

@@ -288,9 +288,9 @@ pub(crate) enum ServersEvent {
     Removed(ServerId),
     /// Something did not work, in words for the person.
     Failed(String),
-    /// The person asks a server that failed again: what went wrong before is
+    /// The person asks a server that failed again: what went wrong on it is
     /// over.
-    TryAgain,
+    TryAgain(ServerId),
     /// The form closed and has no use for the keys any more.
     Closed,
 }
@@ -574,6 +574,11 @@ impl ServersView {
         self.sections.iter().map(listed).collect()
     }
 
+    #[cfg(test)]
+    pub fn id(&self, place: usize) -> ServerId {
+        ServerId(self.sections[place].id)
+    }
+
     /// How many servers failed.
     #[cfg(test)]
     pub fn failed(&self, cx: &App) -> usize {
@@ -833,7 +838,7 @@ impl ServersView {
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.servers
                                         .update(cx, |servers, cx| servers.try_again(id, cx));
-                                    cx.emit(ServersEvent::TryAgain);
+                                    cx.emit(ServersEvent::TryAgain(ServerId(id)));
                                 })),
                         ),
                     )
@@ -962,7 +967,7 @@ mod tests {
                     ServersEvent::Watch(tab) => ServersEvent::Watch(tab.clone()),
                     ServersEvent::Removed(server) => ServersEvent::Removed(*server),
                     ServersEvent::Failed(why) => ServersEvent::Failed(why.clone()),
-                    ServersEvent::TryAgain => ServersEvent::TryAgain,
+                    ServersEvent::TryAgain(server) => ServersEvent::TryAgain(*server),
                     ServersEvent::Closed => ServersEvent::Closed,
                 });
             })

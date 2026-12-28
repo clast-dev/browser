@@ -1105,6 +1105,7 @@ impl Shell {
             return false;
         };
         // Whose service stopped, or which tab closed.
+        let server = watching.server.as_ref().map(|on| on.id);
         let on = watching.server.as_ref().map(|on| on.name.clone());
         let told = |message: String| match on {
             Some(server) => format!("{server}: {message}"),
@@ -1130,7 +1131,7 @@ impl Shell {
             WatchUpdate::Driving => {
                 watching.driving = true;
                 // An earlier input that did not reach the tab.
-                self.go_on();
+                self.forget_watch_error(server);
             }
             WatchUpdate::Clicked => watching.trouble = None,
             // For a window that shows the tab's dialogs and holds its
@@ -1150,7 +1151,9 @@ impl Shell {
                 popup::dismiss();
                 // The strip says that for as long as it is so.
                 if message != crate::PERSONAL_CRASHED {
-                    self.page_trouble(told(message));
+                    let message = told(message);
+                    self.watch_error = Some((server, message.clone()));
+                    self.page_trouble(message);
                 }
             }
             WatchUpdate::Ended(message) => {
@@ -1158,10 +1161,21 @@ impl Shell {
                 self.keep_unfinished_note(cx);
                 self.watching = None;
                 popup::dismiss();
-                self.error = Some(told(message));
+                let message = told(message);
+                self.watch_error = Some((server, message.clone()));
+                self.error = Some(message);
             }
         }
         true
+    }
+
+    /// What went wrong with a watched tab on `server`, or on this computer, is
+    /// over. An error about anything else stays.
+    pub(super) fn forget_watch_error(&mut self, server: Option<ServerId>) {
+        let ours = |(on, _): &mut (Option<ServerId>, String)| *on == server;
+        if let Some((_, said)) = self.watch_error.take_if(ours) {
+            self.error.take_if(|error| *error == said);
+        }
     }
 
     /// Says what went wrong on the page on show: above a personal page in the

@@ -21,8 +21,8 @@ use gpui_kit_assets::IconName;
 use super::{sessions::agent_chip, theme};
 use crate::TabRow;
 
-const SECTION_HEIGHT: f32 = 28.;
-const ROW_HEIGHT: f32 = 30.;
+pub(crate) const SECTION_HEIGHT: f32 = 28.;
+pub(crate) const ROW_HEIGHT: f32 = 30.;
 const NEW_TAB_BUTTON: f32 = 20.;
 const ENGINE_CHEVRON: f32 = 16.;
 
@@ -488,11 +488,9 @@ impl TabsView {
 
 impl Render for TabsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Some tabs stay in view however much is below them.
-        let kept = self.facts.rows.len().min(3) as f32 * (ROW_HEIGHT + 2.);
         div()
             .flex_1()
-            .min_h(theme::ui(SECTION_HEIGHT + kept))
+            .min_h(theme::ui(SECTION_HEIGHT))
             .flex()
             .flex_col()
             .child(section_header("TABS", self.facts.collapsed).child(self.new_tab_buttons(cx)))

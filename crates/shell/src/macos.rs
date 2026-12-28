@@ -103,6 +103,7 @@ use crate::history::Change;
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::ui::address::{AddressFacts, Destination, address_input, submitted_address};
+use crate::ui::servers::ServerId;
 use crate::ui::settings::agents::{AgentApps, agent_apps};
 use crate::ui::{
     self,
@@ -827,6 +828,8 @@ pub struct Shell {
     /// workspace, whose ids the new one reuses.
     restarting: bool,
     error: Option<String>,
+    /// The last error about a watched tab, and the server it is on.
+    watch_error: Option<(Option<ServerId>, String)>,
     notice: Option<String>,
     /// Copy for Agent's worker on the current connection (#565).
     sharing: Option<share::Sharing>,
@@ -1024,6 +1027,7 @@ impl Shell {
             connected: false,
             restarting: false,
             error: None,
+            watch_error: None,
             notice: None,
             sharing: None,
             share_notice_tab: None,

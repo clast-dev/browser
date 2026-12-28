@@ -18,8 +18,8 @@ use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, popup, theme};
 use crate::ui::tabs::{
-    HintPlace, TabAction, TabItem, TabKind, TabTarget, TabsEvent, TabsFacts, TabsView,
-    personal_tooltip, section_header, tab_label, tab_tooltip,
+    HintPlace, ROW_HEIGHT, SECTION_HEIGHT, TabAction, TabItem, TabKind, TabTarget, TabsEvent,
+    TabsFacts, TabsView, personal_tooltip, section_header, tab_label, tab_tooltip,
 };
 use crate::{Action, TabCommand, save_sidebar_collapsed, save_sidebar_width, usage_label};
 
@@ -189,6 +189,9 @@ impl Shell {
 
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.sidebar_collapsed;
+        // Some tabs stay in view beside the sessions here and on servers.
+        let tabs = self.frame.tabs().len() + self.personal.tabs.len();
+        let kept = tabs.min(3) as f32 * (ROW_HEIGHT + 2.);
         div()
             .id("sidebar")
             .relative()
@@ -210,9 +213,17 @@ impl Shell {
                     .children(self.settings_nav(cx))
             })
             .when(!self.settings_open(), |sidebar| {
-                sidebar
-                    .child(self.home_entry(cx))
-                    .child(self.prepare_tabs(cx))
+                sidebar.child(self.home_entry(cx)).child(
+                    div()
+                        .flex_1()
+                        .min_h(theme::ui(SECTION_HEIGHT))
+                        .when(!collapsed, |tabs| {
+                            tabs.min_h(theme::ui(SECTION_HEIGHT + kept))
+                        })
+                        .flex()
+                        .flex_col()
+                        .child(self.prepare_tabs(cx)),
+                )
             })
             .when(!collapsed && !self.settings_open(), |sidebar| {
                 sidebar
