@@ -120,9 +120,8 @@ fn now_unix() -> u64 {
 }
 
 /// Path of the current build's executable, downloading and verifying it if
-/// missing. Blocking; concurrent callers on one cache directory are safe
-/// (each unpacks into its own temporary directory and the first rename
-/// wins). Never fetches a manifest, so an installed build starts offline; a
+/// missing. Concurrent callers sharing a cache wait for one installer per
+/// build. Never fetches a manifest, so an installed build starts offline; a
 /// build past its update window only warns.
 pub fn ensure_chrome(cache_dir: &Path) -> io::Result<PathBuf> {
     hold_chrome(cache_dir).map(|held| held.exe)
@@ -466,6 +465,16 @@ fn install(cache_dir: &Path, release: &Release, fetch: Fetch) -> io::Result<Path
     }
     fs::create_dir_all(cache_dir)?;
 
+    // A caller can already hold the shared in-use lock or the update lock.
+    // Serialize only installers of this build, then recheck after waiting.
+    let mut lock_path = install.as_os_str().to_owned();
+    lock_path.push(".install.lock");
+    let installer = open_lock(Path::new(&lock_path))?;
+    installer.lock()?;
+    if exe.is_file() {
+        return Ok(exe);
+    }
+
     let mut archive = tempfile::tempfile_in(cache_dir)?;
     let digest = fetch(&build.url, &mut archive)?;
     if digest != build.sha256 {
@@ -484,7 +493,7 @@ fn install(cache_dir: &Path, release: &Release, fetch: Fetch) -> io::Result<Path
             // The directory now lives at `install`; nothing left to clean.
             let _ = staging.keep();
         }
-        Err(_) if exe.is_file() => {} // another process won the race
+        Err(_) if exe.is_file() => {} // an older installer may not take the lock
         Err(e) => return Err(e),
     }
     if exe.is_file() {
@@ -595,6 +604,58 @@ mod tests {
 
     fn offline(url: &str, _: &mut File) -> io::Result<String> {
         Err(io::Error::other(format!("{url}: network is unreachable")))
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_installs_fetch_and_unpack_once() {
+        use std::sync::Barrier;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let cache = tempfile::tempdir().unwrap();
+        let (zip, sha256) = fake_build();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/build.zip", listener.local_addr().unwrap());
+        // Serve exactly one archive. Any second request will fail.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut lines = BufReader::new(&mut stream).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                zip.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&zip).await.unwrap();
+        });
+        let mut release = pinned_release();
+        *release.builds.get_mut(platform().unwrap()).unwrap() = Build { url, sha256 };
+        let (_, directory, exe) = platform_build(cache.path(), &release).unwrap();
+        let start = std::sync::Arc::new(Barrier::new(4));
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let start = start.clone();
+            let path = cache.path().to_owned();
+            let release = release.clone();
+            callers.spawn_blocking(move || {
+                start.wait();
+                install(&path, &release, &download).unwrap()
+            });
+        }
+        while let Some(result) = callers.join_next().await {
+            assert_eq!(result.unwrap(), exe);
+        }
+        server.await.unwrap();
+        assert_eq!(fs::read(exe).unwrap(), b"#!/bin/sh\n");
+        for entry in fs::read_dir(cache.path()).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(!path.is_dir() || path == directory, "{}", path.display());
+        }
     }
 
     #[test]
