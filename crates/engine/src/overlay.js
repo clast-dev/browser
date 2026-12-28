@@ -10,6 +10,7 @@
 	};
 	const slotOf = getter(Element.prototype, 'assignedSlot');
 	const parentElementOf = getter(Node.prototype, 'parentElement');
+	const isConnected = getter(Node.prototype, 'isConnected');
 	const rootOf = (node) => Node.prototype.getRootNode.call(node);
 	const parentOf = (element) =>
 		slotOf(element) ?? parentElementOf(element) ?? rootOf(element).host;
@@ -95,7 +96,7 @@
 			const roots = new Set([document]);
 			for (const marks of layers.values()) {
 				for (const { node } of marks) {
-					if (!node.isConnected) continue;
+					if (!isConnected(node)) continue;
 					for (let element = node; element; element = parentOf(element)) {
 						const tree = rootOf(element);
 						if (tree instanceof ShadowRoot) roots.add(tree);
@@ -208,7 +209,7 @@
 			}
 		}
 		const visible =
-			node.isConnected && right > left && bottom > top &&
+			isConnected(node) && right > left && bottom > top &&
 			nodeStyle.visibility === 'visible' &&
 			(node.checkVisibility?.({ checkOpacity: true }) ?? Number(nodeStyle.opacity) > 0);
 		box.hidden = !visible;
@@ -281,7 +282,7 @@
 	const marks = [];
 	items.forEach(({ ref, badge, outline }, index) => {
 		const node = nodes[index];
-		if (!node?.isConnected || node.nodeType !== Node.ELEMENT_NODE) {
+		if (!node || !isConnected(node) || node.nodeType !== Node.ELEMENT_NODE) {
 			placement.missing.push(ref);
 			return;
 		}

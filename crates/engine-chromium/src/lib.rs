@@ -13,6 +13,7 @@ mod frames;
 mod keys;
 use clast_browser_movie as movie;
 mod navigation;
+mod note_watch;
 mod overlay;
 mod page_script;
 mod pick;
@@ -1329,6 +1330,8 @@ struct Tab {
     /// Where note markers are drawn. Held by a capture that hides them and by
     /// a new set, after `busy` and `capture`.
     notes_drawn: Mutex<Option<overlay::Drawn>>,
+    /// Tells when the note markers have to be set again.
+    note_watch: std::sync::Mutex<Option<note_watch::Watching>>,
     /// Wakes the frame stream once the density or the button changed, so
     /// a page that does not paint still gets a frame at the new density.
     restyled: Arc<tokio::sync::Notify>,
@@ -3236,6 +3239,7 @@ impl Shared {
             capture: Arc::default(),
             drawn: Mutex::default(),
             notes_drawn: Mutex::default(),
+            note_watch: std::sync::Mutex::default(),
             restyled: Arc::default(),
             restoring_storage: std::sync::Mutex::default(),
         };
@@ -7625,18 +7629,30 @@ impl Context for ChromiumContext {
         revision: Option<u64>,
         markers: &[clast_browser_engine::MarkerTarget],
     ) -> Result<clast_browser_engine::MarkerPlacement> {
-        let live = match markers {
-            [] => self.settled_tab(tab).await?,
-            _ => self.live_tab(tab).await?,
+        self.set_note_markers(tab, revision, markers, false).await
+    }
+
+    async fn set_note_markers(
+        &self,
+        id: &TabId,
+        revision: Option<u64>,
+        markers: &[clast_browser_engine::MarkerTarget],
+        unresolved: bool,
+    ) -> Result<clast_browser_engine::MarkerPlacement> {
+        let clears = markers.is_empty() && !unresolved;
+        let live = match clears {
+            true => self.settled_tab(id).await?,
+            false => self.live_tab(id).await?,
         };
         let Some(tab) = live else {
             return match revision {
-                None if markers.is_empty() => Ok(Default::default()),
+                None if clears => Ok(Default::default()),
                 _ => Err(overlay::stale()),
             };
         };
         let _busy = tab.turn().await?;
-        self.place_notes(&tab, revision, markers).await
+        self.place_notes(id, &tab.0, revision, markers, unresolved)
+            .await
     }
 
     async fn has_picked_ref(&self, tab: &TabId, reference: &str, revision: u64) -> Result<bool> {

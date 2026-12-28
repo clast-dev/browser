@@ -607,8 +607,9 @@ pub enum TabEventKind {
     /// The pick ended without an element: cancelled, the page navigated, or
     /// the element could not be named.
     PickCancelled,
-    /// An element the tab's note markers point at left the document. Set
-    /// the markers again to learn whether its note is now missing.
+    /// An element the tab's note markers point at left the document, or one
+    /// that was missing may be there. Set the markers again to learn which
+    /// notes are missing now.
     NoteAnchorLost,
     /// The page opened a modal dialog.
     DialogOpened(Dialog),
@@ -2491,6 +2492,20 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<MarkerPlacement>> + Send {
         let _ = (tab, revision, markers);
         async { Err(EngineError::Unsupported(Capability::Markers)) }
+    }
+
+    /// [`Context::set_markers`] for a tab's notes. With `unresolved`, one of
+    /// them has no marker as its element is not in the page. An engine that
+    /// can tell sends [`TabEventKind::NoteAnchorLost`] when it may be there.
+    fn set_note_markers(
+        &self,
+        tab: &TabId,
+        revision: Option<u64>,
+        markers: &[MarkerTarget],
+        unresolved: bool,
+    ) -> impl Future<Output = Result<MarkerPlacement>> + Send {
+        let _ = unresolved;
+        self.set_markers(tab, revision, markers)
     }
 
     /// The context's loaded and unloaded tabs and its cap.
