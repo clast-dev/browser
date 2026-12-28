@@ -189,7 +189,8 @@ impl Shell {
 
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.sidebar_collapsed;
-        // Some tabs stay in view beside the sessions here and on servers.
+        // In a low window the sessions here and on servers give way first, and
+        // up to three tabs only once those have.
         let tabs = self.frame.tabs().len() + self.personal.tabs.len();
         let kept = tabs.min(3) as f32 * (ROW_HEIGHT + 2.);
         div()
@@ -215,11 +216,9 @@ impl Shell {
             .when(!self.settings_open(), |sidebar| {
                 sidebar.child(self.home_entry(cx)).child(
                     div()
-                        .flex_1()
+                        .flex_grow_1()
+                        .flex_basis(theme::ui(SECTION_HEIGHT + kept))
                         .min_h(theme::ui(SECTION_HEIGHT))
-                        .when(!collapsed, |tabs| {
-                            tabs.min_h(theme::ui(SECTION_HEIGHT + kept))
-                        })
                         .flex()
                         .flex_col()
                         .child(self.prepare_tabs(cx)),

@@ -23,6 +23,10 @@ use crate::sessions::{self, Change, Ended, Groups, Row, SessionKey, UNDO_FOR, un
 /// The most the open section takes from a sidebar.
 pub(crate) const SECTION_HEIGHT: f32 = 220.;
 
+/// How much faster than the tabs above it a section shrinks where the
+/// sidebar is too low for both: only then do the tabs.
+pub(crate) const GIVES_WAY: f32 = 1000.;
+
 /// What the person asked the view's window for.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SessionsEvent {
@@ -1003,7 +1007,8 @@ impl Render for SessionsView {
                 true => section.size_full(),
                 // A server's list scrolls with the other servers.
                 false if self.server.is_some() => section.flex_shrink_0(),
-                false => section.min_h_0(),
+                // Its header stays.
+                false => (section.flex_shrink(GIVES_WAY).min_h(theme::ui(28.))).overflow_hidden(),
             })
             .children(header);
         if !page && !self.open {

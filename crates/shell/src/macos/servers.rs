@@ -306,6 +306,15 @@ mod tests {
             let failure = bounds("server-failure");
             assert_eq!(failure.bottom() <= servers.bottom(), whole, "{failure:?}");
         }
+        // With no room for the tabs either, Settings and the headers stay.
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(230.)));
+        cx.run_until_parked();
+        let settings = cx.debug_bounds("settings-entry").unwrap();
+        let sessions = cx.debug_bounds("sessions-section").unwrap();
+        assert!(settings.bottom() <= gpui::px(230.), "{settings:?}");
+        assert!(sessions.size.height >= gpui::px(28.), "{sessions:?}");
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(1000.)));
+        cx.run_until_parked();
 
         // Try again ends what was said about a tab on that server, and nothing
         // that was said since or about another.

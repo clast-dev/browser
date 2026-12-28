@@ -22,7 +22,7 @@ use gpui_kit_assets::IconName;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use super::sessions::{Hint, Layout, SECTION_HEIGHT, SessionsEvent, SessionsView};
+use super::sessions::{GIVES_WAY, Hint, Layout, SECTION_HEIGHT, SessionsEvent, SessionsView};
 use super::theme;
 use crate::servers::{self, Answer, Asked, Device, Failure, Server};
 use crate::sessions::{Change, SessionKey};
@@ -914,6 +914,7 @@ impl Render for ServersView {
             .debug_selector(|| "servers".to_owned())
             .flex()
             .flex_col()
+            .flex_shrink(GIVES_WAY)
             .max_h(self.max_height)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
