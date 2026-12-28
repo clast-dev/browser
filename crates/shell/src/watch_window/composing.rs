@@ -23,6 +23,15 @@ pub(super) enum Place {
     Page(EntityId),
 }
 
+impl Place {
+    fn page(self) -> Option<EntityId> {
+        match self {
+            Self::Address => None,
+            Self::Page(page) => Some(page),
+        }
+    }
+}
+
 impl BrowserWindow {
     fn place(&self, window: &Window, cx: &App) -> Option<Place> {
         if self.address.read(cx).has_focus(window, cx) {
@@ -44,15 +53,24 @@ impl BrowserWindow {
             return;
         };
         let page = self.typed_page().cloned();
-        let composes = match (place, &page) {
-            (Place::Page(_), Some(page)) => page.read(cx).composes(),
-            _ => self
-                .address
-                .update(cx, |view, cx| view.composes(window, cx)),
+        let in_address = (self.address).update(cx, |view, cx| view.composes(window, cx));
+        let in_page = page.as_ref().is_some_and(|page| page.read(cx).composes());
+        // A press ends one in the address, which tells nobody, and can move the
+        // keys at once. A page that is gone says nothing any more.
+        let ended = match self.composing {
+            Some(Place::Address) => !in_address,
+            Some(began) => !in_page && page.as_ref().map(Entity::entity_id) == began.page(),
+            None => false,
+        };
+        if ended {
+            self.composing = None;
+        }
+        let composes = match place {
+            Place::Address => in_address,
+            Place::Page(_) => in_page,
         };
         match (self.composing, place) {
             (None, _) if composes => self.composing = Some(place),
-            (Some(began), _) if began == place && !composes => self.composing = None,
             (Some(began), Place::Page(_)) if began != place => {
                 if let Some(page) = page {
                     page.update(cx, |page, _| page.composes_elsewhere());

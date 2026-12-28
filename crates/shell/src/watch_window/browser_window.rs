@@ -2877,6 +2877,19 @@ mod tests {
         commit(&mut window, "語");
         assert_eq!(typed(&mut line.sent), ["語"]);
 
+        // GPUI ends it before a press that goes into the page.
+        mark_in_address(&mut window);
+        let input =
+            (window.view).read_with(window.cx, |view, cx| view.address.read(cx).input().clone());
+        window.cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.unmark_text(window, cx));
+            page.read(cx).focus.clone().focus(window, cx);
+        });
+        window.cx.run_until_parked();
+        typed(&mut line.sent);
+        commit(&mut window, "語");
+        assert_eq!(typed(&mut line.sent), ["語"], "the next key is the page's");
+
         // A prompt of the page takes the keys meanwhile.
         mark_in_address(&mut window);
         page.update_in(window.cx, |page, window, cx| {
