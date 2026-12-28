@@ -555,6 +555,56 @@ async fn page_editing_keys_reach_the_field(cx: &mut AsyncApp, page: &WKWebView) 
     println!("ok page_editing_keys_reach_the_field");
 }
 
+/// The form for a server gives the keys back to the page.
+async fn the_page_has_the_keys_again_after_the_server_form(cx: &mut AsyncApp, page: &WKWebView) {
+    let native = page.window().unwrap();
+    let press = async |cx: &mut AsyncApp, label: &str| {
+        let button = wait_for(cx, label, |_| labelled(&*native.contentView()?, label)).await;
+        // SAFETY: a node of the live AccessKit tree, on AppKit's main thread.
+        let frame: NSRect = unsafe { msg_send![&button, accessibilityFrame] };
+        let at = native.convertPointFromScreen(NSPoint::new(
+            frame.origin.x + frame.size.width / 2.,
+            frame.origin.y + frame.size.height / 2.,
+        ));
+        let content = native.contentView().unwrap();
+        let at = content.convertPoint_fromView(at, None);
+        let y = match content.isFlipped() {
+            true => at.y,
+            false => content.bounds().size.height - at.y,
+        };
+        click(&content, at.x, y);
+    };
+    let draft = "document.querySelector('#draft').value";
+    let before = javascript(page, draft).await;
+    javascript(page, "(() => { const draft = document.querySelector('#draft'); draft.value = ''; draft.focus(); return ''; })()").await;
+    native.makeFirstResponder(Some(page));
+    key(&native, "1", 18, NSEventModifierFlags::empty());
+    assert_eq!(javascript(page, draft).await, "1");
+    for (typed, close) in [("12", "Cancel"), ("123", "Escape")] {
+        press(cx, "Add a server").await;
+        wait_for(cx, "the form to have the keys", |_| {
+            let open = labelled(&*native.contentView()?, "Cancel").is_some();
+            (open && !page_has_focus(page)).then_some(())
+        })
+        .await;
+        key(&native, "9", 25, NSEventModifierFlags::empty());
+        match close {
+            "Escape" => key(&native, "\u{1b}", 53, NSEventModifierFlags::empty()),
+            button => press(cx, button).await,
+        }
+        wait_for(cx, "the page to have the keys", |_| {
+            page_has_focus(page).then_some(())
+        })
+        .await;
+        let next = &typed[typed.len() - 1..];
+        let code = if next == "2" { 19 } else { 20 };
+        key(&native, next, code, NSEventModifierFlags::empty());
+        assert_eq!(javascript(page, draft).await, typed, "after {close}");
+    }
+    javascript(page, &format!("{draft} = {before:?}")).await;
+    println!("ok the_page_has_the_keys_again_after_the_server_form");
+}
+
 struct Fixtures {
     base: String,
     held: Arc<Notify>,
@@ -1980,19 +2030,23 @@ async fn a_new_agent_gets_the_tabs_notes_with_the_code(
 }
 
 fn has_label(node: &NSObject, wanted: &str) -> bool {
+    labelled(node, wanted).is_some()
+}
+
+fn labelled(node: &NSObject, wanted: &str) -> Option<Retained<NSObject>> {
     // SAFETY: this reads the live AccessKit tree on AppKit's main thread.
     unsafe {
         if node.respondsToSelector(sel!(accessibilityTitle)) {
             let title: Option<Retained<NSString>> = msg_send![node, accessibilityTitle];
             if title.is_some_and(|text| text.to_string() == wanted) {
-                return true;
+                return Some(Retained::from(node));
             }
         }
         if !node.respondsToSelector(sel!(accessibilityChildren)) {
-            return false;
+            return None;
         }
         let children: Option<Retained<NSArray<NSObject>>> = msg_send![node, accessibilityChildren];
-        children.is_some_and(|children| children.iter().any(|child| has_label(&child, wanted)))
+        children?.iter().find_map(|child| labelled(&child, wanted))
     }
 }
 
@@ -4875,6 +4929,7 @@ async fn check_shell_page(
         println!("skipped page_click_routes_edit_shortcuts (set CLAST_NATIVE_FOCUS_TESTS=1)");
         println!("skipped page_editing_keys_reach_the_field (set CLAST_NATIVE_FOCUS_TESTS=1)");
     }
+    the_page_has_the_keys_again_after_the_server_form(cx, &page).await;
 
     let chrome = window
         .update(cx, |_, window, _| Retained::from(chrome(window)))
@@ -5249,6 +5304,13 @@ async fn check_join_prompt(
 
 pub(crate) fn shell_mounts_the_default_workspace() {
     let focus_tests = crate::native_focus::focus_tests_enabled();
+    // The form for a server asks this first. The real one could start
+    // Tailscale's app.
+    let programs = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/usr/bin/false", programs.path().join("tailscale")).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    // SAFETY: no other thread runs yet.
+    unsafe { std::env::set_var("PATH", format!("{}:{path}", programs.path().display())) };
     let activation_watch = (!focus_tests).then(crate::native_focus::ActivationWatch::start);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     // `check_join_prompt` clicks Allow, so joins ask (#953).

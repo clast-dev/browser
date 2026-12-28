@@ -252,7 +252,10 @@ impl HomeWindow {
                 }
                 // The page says itself what fails, and shows no tab that a
                 // server's end would take along.
-                ServersEvent::Failed(_) | ServersEvent::Removed(_) | ServersEvent::TryAgain(_) => {}
+                ServersEvent::Failed(_)
+                | ServersEvent::Removed(_)
+                | ServersEvent::TryAgain(_)
+                | ServersEvent::Opened(_) => {}
             });
         let events = cx.subscribe_in(&view, window, |home, _, event, window, cx| match event {
             // Only a section has the header with these.
