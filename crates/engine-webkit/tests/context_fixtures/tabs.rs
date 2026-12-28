@@ -1,7 +1,9 @@
+use std::slice::from_ref;
 use std::time::Duration;
 
-use clast_browser_engine::{Context, Engine, EngineError};
+use clast_browser_engine::{Context, Engine, EngineError, TabEventKind};
 use clast_browser_engine_webkit::{HiddenThrottling, StoreId, WebKitEngine, hidden_throttling};
+use tokio::sync::broadcast::error::TryRecvError;
 
 use super::{fixture_url, parity, ref_of};
 
@@ -133,15 +135,32 @@ async fn a_blank_link_opens_a_listed_tab_that_names_its_opener(engine: &WebKitEn
     println!("a_blank_link_opens_a_listed_tab_that_names_its_opener passed");
 }
 
-/// #534: a page opens no tab without a click, and one click opens one.
+/// #534: a page opens no tab without a click, and one click opens one. Each
+/// refused attempt is reported on the tab that made it (#596), up to a few a
+/// second.
 async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) {
     let context = engine.create_context().await.unwrap();
+    let mut events = context.events().unwrap();
+    let mut refused = async || {
+        let mut tabs = Vec::new();
+        // Longer than a report takes, so that one too many shows.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        loop {
+            match events.try_recv() {
+                Ok(event) if event.kind == TabEventKind::PopupRefused => tabs.push(event.tab),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => return tabs,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    };
     let opener = context
         .open_tab(Some(&fixture_url("popup-on-load.html")))
         .await
         .unwrap();
     let page = context.snapshot(&opener).await.unwrap();
     let line = page.text.lines().find(|l| l.contains("Open two")).unwrap();
+    assert_eq!(refused().await, from_ref(&opener), "the window on load");
     context.click(&opener, ref_of(line)).await.unwrap();
     let tabs = tabs_until(&context, |tabs| {
         tabs.iter().any(|(_, info)| info.url.ends_with("?one"))
@@ -161,6 +180,90 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) 
         .map(|(_, info)| info.url.rsplit('/').next().unwrap().to_owned())
         .collect();
     assert_eq!(urls, ["popup-on-load.html", "popup-target.html?one"]);
+    assert_eq!(
+        refused().await,
+        from_ref(&opener),
+        "the click's second window"
+    );
+
+    // `noopener` gives the page no window for a tab that did open.
+    let page = "data:text/html,<button onclick=\"open('about:blank', '', 'noopener')\">Open</button>\
+                <p id=p></p><script>p.textContent = open.name + ' ' + open</script>";
+    let quiet = context.open_tab(Some(page)).await.unwrap();
+    let page = context.snapshot(&quiet).await.unwrap().text;
+    // The page's `open` is wrapped. It keeps its name and calls itself native,
+    // though not by that name.
+    assert!(page.contains("open function "), "{page}");
+    assert!(page.contains("{ [native code] }"), "{page}");
+    let line = page.lines().find(|l| l.contains("button")).unwrap();
+    context.click(&quiet, ref_of(line)).await.unwrap();
+    assert_eq!(tabs_until(&context, |tabs| tabs.len() == 4).await.len(), 4);
+    assert_eq!(refused().await, [], "a tab that opened");
+
+    // A page that never stops trying is reported for as long, but slowly.
+    let page = "data:text/html,<script>const many = () => { for (let i = 0; i < 1000; i++) \
+                open('about:blank') }; many(); setInterval(many, 10)</script>";
+    let many = context.open_tab(Some(page)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let reported = refused().await;
+    context.close_tab(&many).await.unwrap();
+    assert!(
+        (6..=25).contains(&reported.len()) && reported.iter().all(|tab| *tab == many),
+        "{} reports in about 3 s",
+        reported.len()
+    );
+    refused().await;
+    assert_eq!(context.list_tabs().await.unwrap().len(), 4);
+
+    // `noopener` gives it none for a frame that it reused either.
+    let page = "data:text/html,<p id=p></p>\
+                <iframe name=report onload=\"p.textContent += 'loaded '\"></iframe>\
+                <script>open('data:text/html,Report', 'report', 'noopener')</script>";
+    context.navigate(&quiet, page).await.unwrap();
+    assert_eq!(refused().await, [], "a frame that was reused");
+    let page = context.snapshot(&quiet).await.unwrap().text;
+    assert!(
+        page.contains("loaded loaded"),
+        "the frame's own load and the call's: {page}"
+    );
+    let page = "data:text/html,<script>open('about:blank', 'nobody', 'noopener=0'); \
+                open('about:blank', '_blank', null)</script>";
+    context.navigate(&quiet, page).await.unwrap();
+    assert_eq!(refused().await, [quiet.clone(), quiet.clone()], "no frame");
+
+    // A page that rewrites its document takes the listeners of its window.
+    let page = "data:text/html,<script>onload = () => setTimeout(() => { document.open(); \
+                document.write('Rewritten'); document.close(); open('about:blank') })</script>";
+    context.navigate(&quiet, page).await.unwrap();
+    assert_eq!(refused().await, from_ref(&quiet), "in a rewritten document");
+
+    // `document.open` opens a window past the wrapper, which hides nothing.
+    let page = "data:text/html,<button onclick=\"document.open('about:blank', '_blank', '')\">\
+                Open</button>";
+    context.navigate(&quiet, page).await.unwrap();
+    let page = context.snapshot(&quiet).await.unwrap().text;
+    let line = page.lines().find(|l| l.contains("button")).unwrap();
+    context.click(&quiet, ref_of(line)).await.unwrap();
+    let page = "data:text/html,<script>open('about:blank')</script>";
+    context.navigate(&quiet, page).await.unwrap();
+    assert_eq!(refused().await, [quiet], "after document.open");
+    assert_eq!(context.list_tabs().await.unwrap().len(), 5);
+
+    // A refused window leaves the page's own navigation alone.
+    let leaving = context
+        .open_tab(Some(&fixture_url("popup-form-while-leaving.html")))
+        .await
+        .unwrap();
+    let tabs = tabs_until(&context, |tabs| {
+        tabs.iter()
+            .any(|(_, info)| info.url.ends_with("other.html"))
+    })
+    .await;
+    let (left, _) = tabs.last().unwrap();
+    assert!(
+        *left == leaving && tabs[5].1.url.ends_with("other.html"),
+        "{tabs:?}"
+    );
     println!("a_page_opens_one_tab_per_click_and_none_on_load passed");
 }
 

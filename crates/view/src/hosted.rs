@@ -137,9 +137,18 @@ const SELECT_WAIT: Duration = Duration::from_secs(5);
 /// Bound the extra WebKit round trip even if the page is busy.
 const CURSOR_LOOKUP_WAIT: Duration = Duration::from_millis(75);
 
+/// How many refused popups wait for their page to become a tab: of one page,
+/// and of all. Past the second, those of pages that never became one go.
+const REFUSED_OF_A_PAGE: usize = 8;
+const REFUSED_WAITING: usize = 64 * REFUSED_OF_A_PAGE;
+
 struct Delivery {
     updates: broadcast::Receiver<(TabId, TabMetadata)>,
     picks: broadcast::Receiver<TabEvent>,
+    /// The pages that were refused a popup before they were a tab of the
+    /// service, one entry for each, the oldest first: a page can try while
+    /// its first load still runs.
+    refused: VecDeque<TabId>,
 }
 
 #[derive(Clone)]
@@ -286,6 +295,7 @@ impl HostedViews {
             picks: context
                 .events()
                 .expect("WebKit always provides a picker stream"),
+            refused: VecDeque::new(),
         });
         Self {
             context,
@@ -838,6 +848,7 @@ impl HostedViews {
             },
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
             TabEventKind::NoteAnchorLost => HostEvent::NoteAnchorLost,
+            TabEventKind::PopupRefused => HostEvent::PopupRefused,
             TabEventKind::DialogOpened(dialog) => {
                 if !self.dialogs.lock().unwrap().insert(tab.clone()) {
                     return Ok(());
@@ -927,6 +938,8 @@ impl HostedViews {
                         tab.viewport = viewport;
                     }
                 } else {
+                    // What the closed page told last still names its tab.
+                    self.drain_picks(&mut delivery, sender).await?;
                     self.forget(&call.tab);
                 }
                 (revision, Ok(answer.outcome))
@@ -967,13 +980,43 @@ impl HostedViews {
         self.drain_picks(&mut delivery, sender).await
     }
 
+    /// Reports the refused popups of pages that are tabs of the service by
+    /// now, before anything that came after them.
+    async fn send_refused(
+        &self,
+        refused: &mut VecDeque<TabId>,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        for page in std::mem::take(refused) {
+            match self.service_tab(&page) {
+                Some(tab) => sender.event(&tab, HostEvent::PopupRefused).await?,
+                None => refused.push_back(page),
+            }
+        }
+        Ok(())
+    }
+
     async fn drain_picks(
         &self,
         delivery: &mut Delivery,
         sender: &HostSender,
     ) -> clast_browser_sdk::Result<()> {
+        self.send_refused(&mut delivery.refused, sender).await?;
         for _ in 0..delivery.picks.len() {
             match delivery.picks.try_recv() {
+                Ok(event)
+                    if event.kind == TabEventKind::PopupRefused
+                        && self.service_tab(&event.tab).is_none() =>
+                {
+                    let waiting = &mut delivery.refused;
+                    let of_page = waiting.iter().filter(|page| **page == event.tab).count();
+                    if of_page < REFUSED_OF_A_PAGE {
+                        waiting.push_back(event.tab);
+                    }
+                    if waiting.len() > REFUSED_WAITING {
+                        waiting.pop_front();
+                    }
+                }
                 Ok(event) => {
                     // WebKit reports a document's commit before any dialog
                     // it opens: send the commit first, or the service drops
@@ -984,6 +1027,7 @@ impl HostedViews {
                         TabEventKind::DialogOpened(_) | TabEventKind::Closed
                     ) {
                         self.drain_updates(&mut delivery.updates, sender).await?;
+                        self.send_refused(&mut delivery.refused, sender).await?;
                     }
                     self.relay_picker_event(event, sender).await?
                 }

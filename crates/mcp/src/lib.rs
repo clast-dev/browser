@@ -2299,7 +2299,9 @@ impl Session {
                     c.list_tabs().await?;
                 }
                 let session = match c.role() {
-                    Role::Workspace { workspace } | Role::Host { workspace } => workspace.clone(),
+                    Role::Workspace { workspace } | Role::Host { workspace, .. } => {
+                        workspace.clone()
+                    }
                     _ => return Err(Error::Protocol("the connection has no workspace".into())),
                 };
                 // A token that came from the environment or a join goes the

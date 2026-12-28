@@ -2778,6 +2778,7 @@ impl Service {
             Grant::Pairing => Role::Pairing,
             Grant::Workspace(w, Access::Host) => Role::Host {
                 workspace: w.id.clone(),
+                events: Vec::new(),
             },
             Grant::Workspace(w, Access::Feature(_)) => Role::Feature {
                 workspace: w.id.clone(),
@@ -2965,6 +2966,7 @@ impl Service {
         self.settle_copied(&ws);
         let role = Role::Host {
             workspace: ws.id.clone(),
+            events: vec![clast_browser_protocol::POPUP_REFUSED.into()],
         };
         // The connection must not keep an ended workspace.
         drop(ws);

@@ -412,7 +412,7 @@ async fn drive(
         }
         let workspace = match session.tabs.requests().role() {
             Role::Workspace { workspace }
-            | Role::Host { workspace }
+            | Role::Host { workspace, .. }
             | Role::Feature { workspace }
             | Role::Tab { workspace, .. }
             | Role::App { workspace } => Some(workspace.clone()),

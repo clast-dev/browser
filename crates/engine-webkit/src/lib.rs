@@ -23,6 +23,7 @@ mod page;
 mod passwords;
 mod picker;
 mod pointer;
+mod popups;
 mod records;
 mod sign_in;
 mod unthrottle;

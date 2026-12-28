@@ -74,7 +74,8 @@ pub use clast_browser_protocol::{
     SiteCookieKey, ViewState,
 };
 use clast_browser_protocol::{
-    ClientMessage, HostOutcome, PROTOCOL_VERSION, Role, ServerMessage, monotonic_now_ms,
+    ClientMessage, HostOutcome, POPUP_REFUSED, PROTOCOL_VERSION, Role, ServerMessage,
+    monotonic_now_ms,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
@@ -168,7 +169,10 @@ impl Host {
             engine: engine.to_owned(),
             capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
         };
-        let sender = HostSender(Arc::new(Mutex::new(writer)));
+        let mut sender = HostSender {
+            writer: Arc::new(Mutex::new(writer)),
+            popup_refused: false,
+        };
         sender.send(&hello).await?;
         let mut line = String::new();
         if reader.read_line(&mut line).await? == 0 {
@@ -176,8 +180,11 @@ impl Host {
         }
         let workspace = match serde_json::from_str(&line) {
             Ok(ServerMessage::Welcome {
-                role: Role::Host { workspace },
-            }) => Some(workspace),
+                role: Role::Host { workspace, events },
+            }) => {
+                sender.popup_refused = events.iter().any(|event| event == POPUP_REFUSED);
+                Some(workspace)
+            }
             Ok(ServerMessage::Welcome { .. }) => None,
             Ok(ServerMessage::Rejected { error }) => return Err(Error::Rejected(error)),
             Ok(other) => return Err(Error::Protocol(format!("expected welcome, got {other:?}"))),
@@ -249,7 +256,11 @@ impl HostCalls {
 
 /// Answers and events to the service; clone it for each task that has some.
 #[derive(Clone)]
-pub struct HostSender(Arc<Mutex<WriteHalf>>);
+pub struct HostSender {
+    writer: Arc<Mutex<WriteHalf>>,
+    /// The service reads [`HostEvent::PopupRefused`].
+    popup_refused: bool,
+}
 
 impl HostSender {
     /// Answers call `id`. `revision` is the host's revision of the tab's
@@ -289,8 +300,12 @@ impl HostSender {
     }
 
     /// Reports what happened in `tab`'s view: a new document, a title, the
-    /// view sleeping, the person closing the tab, a pick's result.
+    /// view sleeping, the person closing the tab, a pick's result. An event
+    /// that this service is too old to read is left out.
     pub async fn event(&self, tab: &str, event: HostEvent) -> Result<()> {
+        if event == HostEvent::PopupRefused && !self.popup_refused {
+            return Ok(());
+        }
         self.send(&ClientMessage::HostEvent {
             tab: tab.to_owned(),
             event,
@@ -303,7 +318,7 @@ impl HostSender {
         line.push(b'\n');
         // Written by a task of its own: a caller that gives up mid-write
         // cannot leave half a line for the next message to run into.
-        let writer = self.0.clone();
+        let writer = self.writer.clone();
         tokio::spawn(async move { writer.lock().await.write_all(&line).await })
             .await
             .map_err(|e| Error::Protocol(e.to_string()))??;
@@ -371,13 +386,46 @@ mod tests {
         assert!(monotonic_now_ms().unwrap() >= a);
     }
 
+    /// #596: a service ends the connection of a host whose event it cannot
+    /// read, so one that does not name `popup_refused` gets none.
+    #[tokio::test]
+    async fn a_refused_popup_goes_only_to_a_service_that_reads_it() {
+        for reads in [false, true] {
+            let (ours, theirs) = crate::tests::pair().await;
+            let (_read, write) = ours.into_split();
+            let sender = HostSender {
+                writer: Arc::new(Mutex::new(write)),
+                popup_refused: reads,
+            };
+            sender.event("t1", HostEvent::PopupRefused).await.unwrap();
+            sender.event("t1", HostEvent::Closed).await.unwrap();
+            let mut lines = BufReader::new(theirs).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let first = if reads {
+                HostEvent::PopupRefused
+            } else {
+                HostEvent::Closed
+            };
+            assert_eq!(
+                serde_json::from_str::<ClientMessage>(&line).unwrap(),
+                ClientMessage::HostEvent {
+                    tab: "t1".into(),
+                    event: first
+                }
+            );
+        }
+    }
+
     /// A send given up mid-write still finishes its line, so the next
     /// message starts on a line of its own.
     #[tokio::test]
     async fn a_cancelled_send_leaves_whole_lines() {
         let (ours, theirs) = crate::tests::pair().await;
         let (_read, write) = ours.into_split();
-        let sender = HostSender(Arc::new(Mutex::new(write)));
+        let sender = HostSender {
+            writer: Arc::new(Mutex::new(write)),
+            popup_refused: false,
+        };
         let big = "x".repeat(4 << 20);
         let event = HostEvent::Title {
             url: "http://a/".into(),

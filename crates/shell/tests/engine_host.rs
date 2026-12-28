@@ -718,6 +718,9 @@ async fn popup_server() -> String {
                     "<title>Popup</title><button>Inside popup</button><p id=p>count 0</p>\
                  <script>let n=0;const f=()=>{p.textContent='count '+(++n);requestAnimationFrame(f)};\
                  requestAnimationFrame(f)</script>"
+                } else if request[..n].starts_with(b"GET /refused ") {
+                    "<title>Refused</title><script>window.open('/popup')</script>\
+                 <button onclick=\"window.open('/popup'); window.open('/popup')\">Open two</button>"
                 } else {
                     "<title>Links</title><a href=/popup target=_blank>Open in a new tab</a>"
                 };
@@ -777,6 +780,44 @@ async fn a_blank_link_opens_a_tab_the_agent_lists_and_uses() {
     })
     .await
     .expect("the popup draws frames");
+    owner.browser().end_session(&grant.workspace).await.unwrap();
+}
+
+/// #596: an agent hears of the windows that a page of a WebKit workspace was
+/// refused: one on load, which comes before the app knows the tab's name, and
+/// the second one of a click.
+#[tokio::test]
+async fn an_agent_hears_of_the_popups_a_webkit_page_was_refused() {
+    let _one = one_at_a_time().await;
+    let (_daemon, endpoint) = daemon::start().await;
+    let _host = EngineHost::new(endpoint.socket.with_extension("shell.sock"));
+    let mut owner = owner(&endpoint).await;
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Webkit))
+        .await
+        .unwrap();
+    let connect = || Client::connect(&endpoint.socket, &grant.token);
+    let mut events = connect().await.unwrap().subscribe().await.unwrap();
+    let mut agent = connect().await.unwrap();
+    // The tabs named by every report until the stream is quiet.
+    let mut refused = async || {
+        let mut tabs = Vec::new();
+        while let Ok(event) = timeout(Duration::from_secs(2), events.next()).await {
+            if let Event::PopupRefused { tab } = event.unwrap().expect("the stream is open") {
+                tabs.push(Tab(tab));
+            }
+        }
+        tabs
+    };
+
+    let url = format!("{}/refused", popup_server().await);
+    let first = agent.open_tab(Some(&url)).await.unwrap();
+    let second = agent.open_tab(Some(&url)).await.unwrap();
+    assert_eq!(refused().await, [first, second.clone()], "on load");
+    assert_eq!(agent.list_tabs().await.unwrap().len(), 2);
+    click_named(&mut agent, &second, "Open two").await;
+    assert_eq!(refused().await, [second], "the click's second window");
+    assert_eq!(agent.list_tabs().await.unwrap().len(), 3);
     owner.browser().end_session(&grant.workspace).await.unwrap();
 }
 

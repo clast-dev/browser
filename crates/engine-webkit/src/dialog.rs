@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use clast_browser_engine::{
@@ -80,7 +81,16 @@ pub(crate) struct DialogState {
     pending: RefCell<Option<Pending>>,
     /// Set while the tab closes: a dialog then is dismissed unseen.
     closed: Cell<bool>,
+    /// WebKit asked about a window since the page last called `window.open`.
+    asked: Cell<bool>,
+    /// When the second began in which so many refused windows were reported.
+    reported: Cell<Option<(Instant, u32)>>,
 }
+
+/// How many refused windows of a tab are reported in a second. A page can try
+/// without end, and each report takes a place of another event in the streams
+/// up to the agent.
+const REFUSED_PER_SECOND: u32 = 5;
 
 define_class!(
     // SAFETY: NSObject permits subclassing. WebKit calls its UI delegate on
@@ -190,7 +200,9 @@ define_class!(
 
         /// A window the page opens becomes a tab of the same context, named
         /// as this one's. WebKit's popup blocker asks only for windows a
-        /// click or key press opens; of those, one per input opens.
+        /// click or key press opens; of those, one per input opens. The
+        /// others are reported, as `crate::popups` hears of the ones that
+        /// the blocker refused.
         #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
         fn create_web_view(
             &self,
@@ -200,10 +212,15 @@ define_class!(
             _: &AnyObject,
         ) -> Option<Retained<WKWebView>> {
             let state = self.ivars();
+            state.asked.set(true);
             // A closing tab opens nothing.
-            (!state.closed.get() && takes_gesture(action))
+            let popup = (!state.closed.get() && takes_gesture(action))
                 .then(|| crate::lifecycle::open_popup(self.mtm(), state.context, &state.tab, config))
-                .flatten()
+                .flatten();
+            if popup.is_none() {
+                self.report_refused();
+            }
+            popup
         }
     }
 );
@@ -250,6 +267,8 @@ impl DialogDelegate {
             shown: watch::Sender::default(),
             pending: RefCell::default(),
             closed: Cell::new(false),
+            asked: Cell::new(false),
+            reported: Cell::new(None),
         });
         // SAFETY: the allocated NSObject is initialized exactly once.
         unsafe { msg_send![super(this), init] }
@@ -345,6 +364,36 @@ impl DialogDelegate {
         if let Some(pending) = state.pending.take() {
             state.shown.send_modify(|d| d.open = None);
             pending.complete(false, None);
+        }
+    }
+
+    /// The page calls `window.open`. WebKit asks about its window, if it does,
+    /// before the call returns.
+    pub(crate) fn open_called(&self) {
+        self.ivars().asked.set(false);
+    }
+
+    /// That call returned no window. When WebKit did not ask about it, the
+    /// popup blocker refused it. Otherwise this delegate decided, and with
+    /// `noopener` a call returns none for a tab that opened.
+    pub(crate) fn open_returned_none(&self) {
+        if !self.ivars().asked.get() {
+            self.report_refused();
+        }
+    }
+
+    /// Up to [`REFUSED_PER_SECOND`], and nothing after the end of the tab.
+    fn report_refused(&self) {
+        let state = self.ivars();
+        let now = Instant::now();
+        let (since, count) = state
+            .reported
+            .get()
+            .filter(|(since, _)| now.duration_since(*since) < Duration::from_secs(1))
+            .unwrap_or((now, 0));
+        if count < REFUSED_PER_SECOND && !state.closed.get() {
+            state.reported.set(Some((since, count + 1)));
+            self.emit(TabEventKind::PopupRefused);
         }
     }
 
