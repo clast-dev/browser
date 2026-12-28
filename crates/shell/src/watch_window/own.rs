@@ -1070,6 +1070,7 @@ impl Drive for OwnDriver {
     }
 
     async fn watched(&mut self, poll: bool) -> Result<Option<WatchedDialogState>, DriveError> {
+        let before = self.reach();
         let watched = self.drive.watched(poll).await?;
         // A dialog ends a press: no release follows it.
         if self.reach() == Reach::Blocked {
@@ -1077,7 +1078,9 @@ impl Drive for OwnDriver {
             // Nor does the tab go anywhere.
             self.unsent.forget();
         }
-        if poll {
+        // The window hears of a page that opened first: it takes no keys for
+        // it until then, and the size can take long.
+        if poll && self.reach() == before {
             self.settle_size().await;
         }
         Ok(watched)
@@ -1778,6 +1781,39 @@ pub(super) mod tests {
                 while watched.shot().await.unwrap().css_size != Some([700., 560.]) {}
             });
             sized.await.expect("the page in the size of its area");
+        }
+
+        /// The window takes no keys for a page before it hears that it is open.
+        #[tokio::test]
+        async fn a_page_that_opens_is_announced_before_it_gets_its_size() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let tab = frame.active().unwrap().tab.clone();
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            let mut driver = OwnDriver::new(endpoint, id, tab, Unsent::default());
+            driver.take().await.unwrap();
+            let (send_page, late) = channel();
+            let url = format!("{}late", serve_link(late));
+            driver.load(DriveInput::Navigate { url }).await.unwrap();
+            let mut until = async |reach| {
+                let polls = async {
+                    while driver.reach() != reach {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        driver.watched(true).await.unwrap();
+                    }
+                };
+                timeout(Duration::from_secs(10), polls).await.expect("it");
+                if reach == Reach::Opening {
+                    driver.lay_out([900., 500.], 1.).await;
+                }
+                driver.owed
+            };
+            assert_eq!(until(Reach::Opening).await, Some([900., 500.]));
+            send_page.send(()).unwrap();
+            assert_eq!(until(Reach::Open).await, Some([900., 500.]));
+            driver.watched(true).await.unwrap();
+            assert_eq!(driver.owed, None, "the next poll settles it");
         }
 
         /// A tab that a page opened, whose server then had no page for it. The
