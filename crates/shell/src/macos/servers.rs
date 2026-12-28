@@ -278,7 +278,7 @@ mod tests {
             let (_stop, stop) = oneshot::channel();
             let (_drive, drive) = mpsc::unbounded_channel();
             let start = WatchStart {
-                server: Some((endpoint.clone(), before.created_ms)),
+                server: Some(endpoint.clone().for_session(&before.id, before.created_ms)),
                 session: before.id,
                 tab: machine.tab.clone(),
                 slot: Arc::default(),
@@ -316,7 +316,11 @@ mod tests {
         assert_eq!((&one.session, &one.tab), (&two.session, &two.tab));
         let kept = [&one, &two].map(|machine| Server::new(&machine.name()));
         let state: &Path = here.path();
-        crate::servers::change(state, |servers| servers.extend(kept)).unwrap();
+        crate::servers::change(state, |servers| {
+            servers.extend(kept);
+            Ok(())
+        })
+        .unwrap();
 
         let (dir, tasks) = (Some(state.to_owned()), runtime.handle().clone());
         let servers = cx.new(|cx| Servers::new(dir, tasks, ssh, cx));
@@ -356,7 +360,7 @@ mod tests {
         cx.run_until_parked();
         let start = watched();
         assert!(start.files.is_none(), "it gets no file from here");
-        assert_eq!(start.server.as_ref().unwrap().0.server(), two.name());
+        assert_eq!(start.server.as_ref().unwrap().server(), two.name());
         let (updates, mut shown) = mpsc::channel(32);
         let stream = {
             let _entered = runtime.enter();

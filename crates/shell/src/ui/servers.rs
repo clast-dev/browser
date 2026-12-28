@@ -158,10 +158,13 @@ impl Servers {
 
     /// Makes `edit` to the kept list. What the app shows changes only after
     /// that: a server that could not be kept would be gone at the next start.
-    fn keep(&self, edit: impl FnOnce(&mut Vec<Server>)) -> Result<(), String> {
+    fn keep<T>(
+        &self,
+        edit: impl FnOnce(&mut Vec<Server>) -> Result<T, String>,
+    ) -> Result<T, String> {
         match &self.dir {
             Some(dir) => servers::change(dir, edit),
-            None => Ok(()),
+            None => edit(&mut self.entries.iter().map(|e| e.server.clone()).collect()),
         }
     }
 
@@ -173,12 +176,17 @@ impl Servers {
         if self.entries.iter().any(|entry| entry.server.name == name) {
             return Err(format!("{name} is in the list already."));
         }
-        let server = Server::new(name);
-        let endpoint = (self.connect)(&server)?;
-        self.keep(|kept| {
-            if kept.iter().all(|kept| kept.name != name) {
-                kept.push(server.clone());
-            }
+        let (server, endpoint) = self.keep(|kept| {
+            // Another app can have it already, with its path.
+            let server = match kept.iter().find(|kept| kept.name == name) {
+                Some(server) => server.clone(),
+                None => {
+                    kept.push(Server::new(name));
+                    Server::new(name)
+                }
+            };
+            let endpoint = (self.connect)(&server)?;
+            Ok((server, endpoint))
         })?;
         self.follow(self.entries.len(), server, endpoint, cx);
         Ok(())
@@ -196,9 +204,15 @@ impl Servers {
         };
         let endpoint = (self.connect)(&server)?;
         self.keep(|kept| {
-            for kept in kept.iter_mut().filter(|kept| kept.name == server.name) {
-                kept.browser.clone_from(&server.browser);
-            }
+            let kept = kept.iter_mut().find(|kept| kept.name == server.name);
+            let kept = kept.ok_or_else(|| {
+                format!(
+                    "Another app removed {} from the list. Add it again.",
+                    server.name
+                )
+            })?;
+            kept.browser.clone_from(&server.browser);
+            Ok(())
         })?;
         self.entries.remove(place);
         self.follow(place, server, endpoint, cx);
@@ -209,7 +223,10 @@ impl Servers {
         let Some(name) = self.entry(id).map(|entry| entry.server.name.clone()) else {
             return Ok(());
         };
-        self.keep(|kept| kept.retain(|kept| kept.name != name))?;
+        self.keep(|kept| {
+            kept.retain(|kept| kept.name != name);
+            Ok(())
+        })?;
         self.entries.retain(|entry| entry.id != id);
         cx.notify();
         Ok(())
@@ -227,6 +244,7 @@ impl Servers {
             for kept in kept.iter_mut().filter(|kept| kept.name == name) {
                 kept.open = open;
             }
+            Ok(())
         })
     }
 
@@ -265,7 +283,7 @@ impl Servers {
 #[derive(Debug)]
 pub(crate) enum ServersEvent {
     /// Show this tab of a server live, with the line that names it.
-    Watch(ServerTab),
+    Watch(Box<ServerTab>),
     /// The server is gone from the list: nothing of it shows any longer.
     Removed(ServerId),
     /// Something did not work, in words for the person.
@@ -283,6 +301,7 @@ pub(crate) struct ServerId(u64);
 pub(crate) struct ServerTab {
     pub server: ServerId,
     pub name: String,
+    /// To `session` alone ([`RemoteEndpoint::for_session`]).
     pub endpoint: RemoteEndpoint,
     pub session: SessionKey,
     pub tab: Tab,
@@ -407,15 +426,16 @@ impl ServersView {
             } => {
                 if let Some(entry) = view.servers.read(cx).entry(id) {
                     let name = entry.server.name.clone();
-                    let event = ServersEvent::Watch(ServerTab {
+                    let endpoint = entry.endpoint.clone();
+                    let tab = ServerTab {
                         server: ServerId(id),
                         banner: format!("{banner} on {name}"),
                         name,
-                        endpoint: entry.endpoint.clone(),
+                        endpoint: endpoint.for_session(&session.id, session.created_ms),
                         session: session.clone(),
                         tab: tab.clone(),
-                    });
-                    cx.emit(event);
+                    };
+                    cx.emit(ServersEvent::Watch(tab.into()));
                 }
             }
             SessionsEvent::Ask(change) => view.ask(id, change.clone(), cx),
@@ -431,15 +451,10 @@ impl ServersView {
         let Some(section) = self.sections.iter().find(|s| s.id == id) else {
             return;
         };
-        let listed = section.sessions.read(cx).list().unwrap_or_default();
-        let session = listed.iter().find(|session| session.id == change.session());
-        let session = session.map(|session| SessionKey {
-            id: session.id.clone(),
-            created_ms: session.created_ms,
-        });
+        let session = section.sessions.read(cx).key(change.session());
         let servers = self.servers.read(cx);
-        let Some(asked) = session.and_then(|session| servers.ask(id, session, change.clone()))
-        else {
+        let asked = (session.clone()).and_then(|session| servers.ask(id, session, change.clone()));
+        let Some(asked) = asked else {
             let sessions = section.sessions.clone();
             sessions.update(cx, |sessions, cx| sessions.failed(&change, cx));
             return self.report(Err("The session is gone.".into()), cx);
@@ -451,6 +466,8 @@ impl ServersView {
                     return;
                 };
                 section.sessions.update(cx, |sessions, cx| match &done {
+                    // Another session has the id by now.
+                    _ if sessions.key(change.session()) != session => {}
                     Ok(()) => sessions.done(&change),
                     Err(_) => sessions.failed(&change, cx),
                 });
@@ -1165,6 +1182,41 @@ mod tests {
         add(&view, "other", window);
         assert!(window.read(|cx| view.read(cx).form.as_ref().unwrap().error.is_some()));
         assert_eq!(names(&view, window), ["devbox"]);
+    }
+
+    /// Two apps have the same list.
+    #[gpui::test]
+    fn a_server_that_another_app_changed_is_taken_as_it_is_kept(cx: &mut TestAppContext) {
+        let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
+        let (view, _, window) = open(dir.path(), &runtime, cx);
+        let elsewhere = |servers: Vec<Server>| {
+            servers::change(dir.path(), |kept| {
+                *kept = servers;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let devbox = Server {
+            browser: Some("~/bin/clast-browser".into()),
+            ..Server::new("devbox")
+        };
+        elsewhere(vec![devbox.clone()]);
+        add(&view, "devbox", window);
+        let shown = |window: &mut VisualTestContext| {
+            let servers = view.read_with(window, |view, _| view.servers.clone());
+            servers.read_with(window, |servers, _| servers.entries[0].server.clone())
+        };
+        assert_eq!(shown(window), devbox);
+
+        elsewhere(Vec::new());
+        let set = view.update(window, |view, cx| {
+            view.servers.update(cx, |servers, cx| {
+                servers.set_path(servers.entries[0].id, "/opt/clast-browser", cx)
+            })
+        });
+        assert!(set.unwrap_err().contains("removed devbox"));
+        assert_eq!(shown(window), devbox, "it would be gone at the next start");
+        assert_eq!(servers::load(dir.path()), Ok(Vec::new()));
     }
 
     #[gpui::test]

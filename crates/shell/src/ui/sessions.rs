@@ -75,6 +75,9 @@ pub(crate) struct SessionsView {
     /// The ends the service is asked to take back, in the order it answers,
     /// and until when Undo can: offered again when it refuses.
     undoing: Vec<(String, u64)>,
+    /// Which sessions the four above are about: theirs is only the id, which
+    /// a restarted service gives to another.
+    marked: Vec<SessionKey>,
     /// The session the keys chose on a page.
     pub selected: Option<SessionKey>,
     scroll: ScrollHandle,
@@ -112,6 +115,7 @@ impl SessionsView {
             deleting: None,
             reviving: Vec::new(),
             undoing: Vec::new(),
+            marked: Vec::new(),
             selected: None,
             scroll: ScrollHandle::new(),
             open: false,
@@ -148,6 +152,7 @@ impl SessionsView {
     pub fn set_list(&mut self, list: Option<Vec<SessionInfo>>, cx: &mut Context<Self>) {
         let before = self.selected_place(cx);
         self.list = list;
+        self.forget_replaced();
         self.expire();
         // The chosen session stays in view when the order changes.
         let place = self.selected_place(cx);
@@ -155,6 +160,42 @@ impl SessionsView {
             self.show_place(place);
         }
         cx.notify();
+    }
+
+    /// The session a change to `id` is about.
+    pub fn key(&self, id: &str) -> Option<SessionKey> {
+        let marked = self.marked.iter().find(|marked| marked.id == id);
+        marked.cloned().or_else(|| self.listed_key(id))
+    }
+
+    fn listed_key(&self, id: &str) -> Option<SessionKey> {
+        let session = self.listed().iter().find(|session| session.id == id)?;
+        Some(SessionKey {
+            id: session.id.clone(),
+            created_ms: session.created_ms,
+        })
+    }
+
+    fn mark(&mut self, id: &str) {
+        if let Some(listed) = self.listed_key(id) {
+            self.marked.retain(|marked| marked.id != id);
+            self.marked.push(listed);
+        }
+    }
+
+    /// Forgets what was asked of a session whose id another one has now.
+    fn forget_replaced(&mut self) {
+        let list = self.list.as_deref().unwrap_or_default();
+        let replaced = |marked: &SessionKey| {
+            let other = |s: &SessionInfo| s.id == marked.id && s.created_ms != marked.created_ms;
+            list.iter().any(other)
+        };
+        for SessionKey { id, .. } in self.marked.extract_if(.., |marked| replaced(marked)) {
+            self.ended.undo(&id, unix_ms());
+            self.deleting.take_if(|deleting| *deleting == id);
+            self.reviving.retain(|reviving| *reviving != id);
+            self.undoing.retain(|(undone, _)| *undone != id);
+        }
     }
 
     /// Takes the service's stats, read at this time, or that it gave none.
@@ -173,6 +214,7 @@ impl SessionsView {
         self.deleting = None;
         self.reviving.clear();
         self.undoing.clear();
+        self.marked.clear();
         cx.notify();
     }
 
@@ -223,6 +265,7 @@ impl SessionsView {
     #[must_use]
     pub fn end(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Change> {
         if self.is_space(id) {
+            self.mark(id);
             self.deleting = Some(id.to_owned());
             cx.notify();
             return None;
@@ -243,6 +286,7 @@ impl SessionsView {
     }
 
     fn hide(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.mark(id);
         self.ended.end(id, unix_ms());
         cx.spawn(async move |view, cx| {
             cx.background_executor().timer(UNDO_FOR).await;
@@ -258,6 +302,13 @@ impl SessionsView {
     fn expire(&mut self) {
         let listed = self.list.as_deref().unwrap_or_default();
         self.ended.expire(unix_ms(), listed);
+        let ended = self.ended.hidden();
+        self.marked.retain(|SessionKey { id, .. }| {
+            ended.contains(id)
+                || self.deleting.as_ref() == Some(id)
+                || self.reviving.contains(id)
+                || self.undoing.iter().any(|(undone, _)| undone == id)
+        });
     }
 
     /// Takes the last end back. A page also takes back one it did not ask
@@ -286,6 +337,7 @@ impl SessionsView {
         {
             return None;
         }
+        self.mark(id);
         // Its row offers Undo again by itself when the service refuses.
         self.undoing.push((id.to_owned(), 0));
         Some(Change::CancelEnd(id.to_owned()))
@@ -302,6 +354,7 @@ impl SessionsView {
         if self.reviving.iter().any(|reviving| reviving == id) {
             return None;
         }
+        self.mark(id);
         self.reviving.push(id.to_owned());
         Some(Change::Revive(id.to_owned()))
     }
@@ -1374,6 +1427,46 @@ mod tests {
             events.take(),
             [SessionsEvent::Ask(Change::End("w1".into()))]
         );
+    }
+
+    /// The connection to a server can break and come back between two lists.
+    #[gpui::test]
+    fn nothing_asked_of_a_session_passes_to_another_that_got_its_id(cx: &mut TestAppContext) {
+        let first = session("w1", "settled", &["t1"], &[]);
+        let made = |created_ms, space: Option<&str>| SessionInfo {
+            created_ms,
+            space: space.map(Into::into),
+            ..first.clone()
+        };
+        let (view, _, window) = open(Layout::Section, Vec::new(), cx);
+        view.update(window, |view, cx| {
+            let made_at = |view: &SessionsView| view.key("w1").map(|key| key.created_ms);
+
+            view.set_list(Some(vec![made(1, None)]), cx);
+            view.end("w1", cx).unwrap();
+            view.set_list(Some(Vec::new()), cx);
+            assert_eq!(made_at(view), Some(1), "Undo is still about it");
+            view.set_list(Some(vec![made(2, None)]), cx);
+            assert_eq!(view.undo(cx), None);
+            assert!(view.ended.hidden().is_empty(), "the other one shows");
+            assert_eq!(made_at(view), Some(2));
+
+            view.end("w1", cx).unwrap();
+            view.undo(cx).unwrap();
+            view.set_list(Some(vec![made(3, None)]), cx);
+            view.failed(&Change::CancelEnd("w1".into()), cx);
+            assert!(view.ended.hidden().is_empty(), "nor does a late refusal");
+
+            view.revive("w1").unwrap();
+            assert_eq!(view.revive("w1"), None);
+            view.set_list(Some(vec![made(4, Some("/src/shop"))]), cx);
+            assert!(view.revive("w1").is_some());
+
+            assert_eq!(view.end("w1", cx), None);
+            assert_eq!(view.deleting(), Some("w1"));
+            view.set_list(Some(vec![made(5, Some("/src/shop"))]), cx);
+            assert_eq!(view.delete_space(true, cx), None);
+        });
     }
 
     #[gpui::test]

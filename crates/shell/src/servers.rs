@@ -2,11 +2,12 @@
 //! they added, what each last answered, and the devices of their Tailscale
 //! network to pick one from. The app connects to no other.
 
+use std::fs::TryLockError;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Client, Error, RemoteEndpoint, RemoteFailure, SessionInfo};
+use clast_browser_sdk::{Client, Error, ErrorCode, RemoteEndpoint, RemoteFailure, SessionInfo};
 use tokio::process::Command;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
@@ -18,6 +19,9 @@ const FILE: &str = "shell-servers.json";
 /// A server that did not answer is asked again after [`POLL_EVERY`], then
 /// after ever longer, up to this.
 const ASK_AGAIN_WITHIN: Duration = Duration::from_secs(60);
+
+/// How long another app may take to save the list. The window waits for it.
+const LOCKED_WITHIN: Duration = Duration::from_millis(100);
 
 /// How long `tailscale status` may take.
 const DEVICES_WITHIN: Duration = Duration::from_secs(5);
@@ -78,15 +82,31 @@ pub fn load(dir: &Path) -> Result<Vec<Server>, String> {
         .collect()
 }
 
-/// Makes `edit` to the kept list. Another app can keep its own changes there
-/// too, so each is made to the list as it is now, one app at a time.
-pub fn change(dir: &Path, edit: impl FnOnce(&mut Vec<Server>)) -> Result<(), String> {
+/// Makes `edit` to the kept list, unless it fails. Another app can keep its
+/// own changes there too, so each is made to the list as it is now, one app
+/// at a time.
+pub fn change<T>(
+    dir: &Path,
+    edit: impl FnOnce(&mut Vec<Server>) -> Result<T, String>,
+) -> Result<T, String> {
     let failed = |error: std::io::Error| format!("Could not save your servers: {error}");
     let lock = std::fs::File::create(dir.join(format!("{FILE}.lock"))).map_err(failed)?;
-    lock.lock().map_err(failed)?;
+    let started = Instant::now();
+    while let Err(error) = lock.try_lock() {
+        match error {
+            TryLockError::Error(error) => return Err(failed(error)),
+            TryLockError::WouldBlock if started.elapsed() < LOCKED_WITHIN => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            TryLockError::WouldBlock => {
+                return Err("Another app is saving your servers. Try again.".into());
+            }
+        }
+    }
     let mut servers = load(dir)?;
-    edit(&mut servers);
-    save(dir, &servers).map_err(failed)
+    let edited = edit(&mut servers)?;
+    save(dir, &servers).map_err(failed)?;
+    Ok(edited)
 }
 
 fn save(dir: &Path, servers: &[Server]) -> std::io::Result<()> {
@@ -159,11 +179,13 @@ pub async fn follow(
     again: Arc<Notify>,
     answers: watch::Sender<Option<Answer>>,
 ) {
-    let mut login = None;
+    let mut connected = None;
     let mut wait = POLL_EVERY;
+    // The same answer once more is an answer too, to who asked.
+    let mut tell = false;
     loop {
         let asking = async {
-            let answer = ask(&endpoint, &mut login).await;
+            let answer = ask(&endpoint, &mut connected).await;
             let failed = matches!(answer, Answer::Failed(_));
             if !failed {
                 wait = POLL_EVERY;
@@ -171,8 +193,9 @@ pub async fn follow(
             answers.send_if_modified(|last| {
                 let changed = last.as_ref() != Some(&answer);
                 *last = Some(answer);
-                changed
+                changed || tell
             });
+            tell = false;
             tokio::time::sleep(wait).await;
             if failed {
                 wait = (wait * 2).min(ASK_AGAIN_WITHIN);
@@ -183,33 +206,42 @@ pub async fn follow(
             // Also in the middle of an attempt that hangs.
             () = again.notified() => {
                 wait = POLL_EVERY;
-                // The same answer once more is an answer too.
-                answers.send_if_modified(|last| {
-                    *last = None;
-                    false
-                });
+                tell = true;
             }
             () = asking => {}
         }
     }
 }
 
-/// `login` is kept until the next failure: the person may set another one up
-/// before the server is reached again.
-async fn ask(endpoint: &RemoteEndpoint, login: &mut Option<String>) -> Answer {
-    match endpoint.list_sessions().await {
-        Ok(list) => {
-            if list.is_empty() && login.is_none() {
-                *login = endpoint.login().await;
-            }
-            let login = login.clone();
-            Answer::Sessions { list, login }
+/// A connection, and the login it looks in once that was asked for. The
+/// person can set another one up, which the next connection then uses.
+struct Connected {
+    client: Client,
+    login: Option<String>,
+}
+
+async fn ask(endpoint: &RemoteEndpoint, connected: &mut Option<Connected>) -> Answer {
+    let asked = async {
+        let lost = |c: &Connected| c.client.multiplex().is_none_or(|m| m.is_lost());
+        let on = match connected.take().filter(|connected| !lost(connected)) {
+            Some(on) => connected.insert(on),
+            None => connected.insert(Connected {
+                client: endpoint.for_person().await?,
+                login: None,
+            }),
+        };
+        let list = on.client.browser().list_sessions().await?;
+        if list.is_empty() && on.login.is_none() {
+            on.login = endpoint.login().await;
         }
-        Err(error) => {
-            *login = None;
-            Answer::Failed(Failure::new(endpoint.server(), &error))
-        }
-    }
+        let login = on.login.clone();
+        Ok(Answer::Sessions { list, login })
+    };
+    let answer = asked.await;
+    answer.unwrap_or_else(|error| {
+        *connected = None;
+        Answer::Failed(Failure::new(endpoint.server(), &error))
+    })
 }
 
 /// A change to a session on a server, and who waits for what came of it.
@@ -243,22 +275,17 @@ async fn change_session(
     session: &SessionKey,
     change: &Change,
 ) -> Result<(), String> {
-    let refused = |error: &Error| change.refused(error);
-    let mut client = endpoint.for_person().await.map_err(|e| refused(&e))?;
-    match (still_there(&mut client, session).await, change) {
-        (Ok(true), _) => change.run(&mut client).await,
-        (Ok(false), Change::End(_) | Change::DeleteSpace(_)) => Ok(()),
-        (Ok(false), _) => Err("The session is gone.".into()),
-        (Err(error), _) => Err(refused(&error)),
+    let there = endpoint
+        .clone()
+        .for_session(&session.id, session.created_ms);
+    match (there.for_person().await, change) {
+        (Ok(mut client), _) => change.run(&mut client).await,
+        (Err(error), _) if error.code() != Some(ErrorCode::UnknownSession) => {
+            Err(change.refused(&error))
+        }
+        (Err(_), Change::End(_) | Change::DeleteSpace(_)) => Ok(()),
+        (Err(_), _) => Err("The session is gone.".into()),
     }
-}
-
-/// Whether the service on `client` has this very session. One that restarted
-/// since the person saw the list gives the id to another.
-pub async fn still_there(client: &mut Client, session: &SessionKey) -> Result<bool, Error> {
-    let list = client.browser().list_sessions().await?;
-    let same = |s: &SessionInfo| s.id == session.id && s.created_ms == session.created_ms;
-    Ok(list.iter().any(same))
 }
 
 /// A computer of the person's Tailscale network.
@@ -417,6 +444,41 @@ mod tests {
         ended.expect("it ends with the server").unwrap();
     }
 
+    /// The window would forget what Undo is for with the answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn asking_again_keeps_the_answer_until_the_next_and_then_tells_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asked, go) = (dir.path().join("asked"), dir.path().join("go"));
+        let script = format!(
+            "if [ -e '{0}' ]; then echo > '{0}2'; until [ -e '{1}' ]; do sleep 0.01; done; fi; \
+             echo > '{0}'; exit 255",
+            asked.display(),
+            go.display()
+        );
+        let endpoint = Server::new("devbox").endpoint().unwrap();
+        let endpoint = endpoint.with_ssh("/bin/sh", ["-c", &script]);
+        let (again, (answers, mut answered)) = (Arc::new(Notify::new()), watch::channel(None));
+        tokio::spawn(follow(endpoint, again.clone(), answers));
+        let within = Duration::from_secs(10);
+        let first = tokio::time::timeout(within, answered.changed());
+        first.await.expect("an answer").unwrap();
+        let first = answered.borrow_and_update().clone();
+        assert!(matches!(first, Some(Answer::Failed(_))));
+        again.notify_one();
+        let second = async {
+            while !dir.path().join("asked2").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(within, second).await.expect("asked");
+        assert_eq!(*answered.borrow(), first);
+        std::fs::write(go, "").unwrap();
+        let told = tokio::time::timeout(within, answered.changed());
+        told.await.expect("the same answer is told").unwrap();
+        assert_eq!(*answered.borrow(), first);
+    }
+
     #[test]
     fn servers_are_kept_and_a_broken_list_is_not_taken_for_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -464,14 +526,44 @@ mod tests {
     #[test]
     fn a_change_keeps_what_another_app_added() {
         let dir = tempfile::tempdir().unwrap();
-        change(dir.path(), |servers| servers.push(Server::new("one"))).unwrap();
-        change(dir.path(), |servers| servers.push(Server::new("two"))).unwrap();
-        change(dir.path(), |servers| servers[0].open = false).unwrap();
+        let change = |edit: fn(&mut Vec<Server>)| {
+            change(dir.path(), |servers| {
+                edit(servers);
+                Ok(())
+            })
+        };
+        change(|servers| servers.push(Server::new("one"))).unwrap();
+        change(|servers| servers.push(Server::new("two"))).unwrap();
+        change(|servers| servers[0].open = false).unwrap();
         let kept = load(dir.path()).unwrap();
         assert_eq!((kept[0].open, kept[1].name.as_str()), (false, "two"));
         std::fs::write(dir.path().join(FILE), "{").unwrap();
-        assert!(change(dir.path(), Vec::clear).is_err());
+        assert!(change(Vec::clear).is_err());
         assert_eq!(std::fs::read_to_string(dir.path().join(FILE)).unwrap(), "{");
+    }
+
+    /// The window waits for a change: an app that hangs must not hang it.
+    #[test]
+    fn a_change_waits_a_moment_for_another_app_and_no_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = std::fs::File::create(dir.path().join(format!("{FILE}.lock"))).unwrap();
+        other.lock().unwrap();
+        let add = || {
+            change(dir.path(), |servers| {
+                servers.push(Server::new("one"));
+                Ok(())
+            })
+        };
+        assert!(add().unwrap_err().ends_with("Try again."));
+        assert_eq!(load(dir.path()), Ok(Vec::new()), "nor is it overtaken");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(LOCKED_WITHIN / 5);
+                other.unlock().unwrap();
+            });
+            add().unwrap();
+        });
+        assert_eq!(load(dir.path()).unwrap().len(), 1);
     }
 
     #[test]

@@ -13,8 +13,8 @@ use tokio::time::timeout;
 
 use crate::v4::{Pulse, refuses_v4};
 use crate::{
-    Client, Endpoint, Error, MultiplexClient, RemoteFailure, Result, SessionInfo, Tab, TabSummary,
-    Watch,
+    Client, Endpoint, Error, ErrorBody, ErrorCode, MultiplexClient, RemoteFailure, Result,
+    SessionInfo, Tab, TabSummary, Watch,
 };
 
 /// The bridge ends a connection that says nothing for `limit`, and so does
@@ -79,6 +79,8 @@ pub struct RemoteEndpoint {
     browser: String,
     ssh: OsString,
     ssh_args: Vec<OsString>,
+    /// The id of the only session this is for, and when it was made.
+    session: Option<(String, u64)>,
     shared: Arc<Mutex<Option<MultiplexClient>>>,
 }
 
@@ -106,6 +108,7 @@ impl RemoteEndpoint {
             browser: "clast-browser".into(),
             ssh: "ssh".into(),
             ssh_args: Vec::new(),
+            session: None,
             shared: Arc::default(),
         })
     }
@@ -131,6 +134,16 @@ impl RemoteEndpoint {
         self.ssh = program.as_ref().to_owned();
         self.ssh_args = args.into_iter().map(Into::into).collect();
         self.shared = Arc::default();
+        self
+    }
+
+    /// For the session `id` made at `created_ms` ([`SessionInfo::created_ms`])
+    /// and no other: each connection this hands out has it. A service that
+    /// restarted, or another one that the destination leads to by now, can
+    /// have given the id to a later session; every call then fails with
+    /// [`ErrorCode::UnknownSession`].
+    pub fn for_session(mut self, id: &str, created_ms: u64) -> Self {
+        self.session = Some((id.to_owned(), created_ms));
         self
     }
 
@@ -184,7 +197,22 @@ impl RemoteEndpoint {
     /// As [`Endpoint::driver`]: a connection of its own, which gives the tab
     /// it drives back when it closes.
     pub async fn driver(&self) -> Result<Client> {
-        Ok(Client::multiplexed(self.connect().await?))
+        self.with_session(self.connect().await?).await
+    }
+
+    async fn with_session(&self, connected: MultiplexClient) -> Result<Client> {
+        let mut client = Client::multiplexed(connected);
+        if let Some((id, created_ms)) = &self.session {
+            let list = client.browser().list_sessions().await?;
+            let same = |s: &SessionInfo| s.id == *id && s.created_ms == *created_ms;
+            if !list.iter().any(same) {
+                return Err(Error::Service(ErrorBody {
+                    code: ErrorCode::UnknownSession,
+                    message: format!("session {id} ended"),
+                }));
+            }
+        }
+        Ok(client)
     }
 
     async fn shared(&self) -> Result<Client> {
@@ -194,7 +222,8 @@ impl RemoteEndpoint {
             None => self.connect().await?,
         };
         *shared = Some(connected.clone());
-        Ok(Client::multiplexed(connected))
+        drop(shared);
+        self.with_session(connected).await
     }
 
     async fn connect(&self) -> Result<MultiplexClient> {

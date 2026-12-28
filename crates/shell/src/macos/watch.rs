@@ -45,10 +45,8 @@ use crate::TabRow;
 use crate::drive::{
     Modifiers, PageCursor, ViewEvent, ViewFocus, ViewInput, page_point, page_point_clamped,
 };
-use crate::servers;
-use crate::sessions::SessionKey;
 use crate::ui::servers::{ServerId, ServerTab};
-use crate::watched_input::{Composer, ended_message};
+use crate::watched_input::Composer;
 
 // The loop that shows and drives a watched tab is the kit's (#525); the
 // shell keeps its names for what goes in and comes out of it.
@@ -87,9 +85,8 @@ impl FrameSlot {
 
 /// Starts a watch, replacing the connection's earlier one.
 pub(super) struct WatchStart {
-    /// Where the session is, if not in this computer's service, and when it
-    /// was made.
-    pub(super) server: Option<(RemoteEndpoint, u64)>,
+    /// Where the session is, if not in this computer's service.
+    pub(super) server: Option<RemoteEndpoint>,
     pub(super) session: String,
     pub(super) tab: Tab,
     pub(super) slot: Arc<FrameSlot>,
@@ -168,26 +165,14 @@ impl Stream {
             // Not a part of the stream: a download goes on without it.
             tokio::spawn(files.run(endpoint.clone(), updates.clone()));
         }
-        let (endpoint, on_server) = match server {
-            Some((server, created_ms)) => {
-                let id = session.clone();
-                let key = SessionKey { id, created_ms };
-                (server.clone().into(), Some((server, key)))
-            }
-            None => (AnyEndpoint::from(endpoint.clone()), None),
-        };
+        let endpoint = server.map_or_else(|| endpoint.clone().into(), AnyEndpoint::from);
         let mut frames = Watched::new(endpoint.clone(), session.clone(), tab.clone());
         // Its own owner connection: closing it hands the tab back, so
         // aborting this task mid-input needs no cleanup.
         let mut driver = Driver::new(endpoint, session, tab);
         let window = StreamWindow { slot, updates };
         Self(tokio::spawn(async move {
-            let watched = async {
-                if let Some((server, session)) = &on_server {
-                    still_on_server(server, session).await?;
-                }
-                tab_control::run(&mut frames, &mut driver, &window, &mut drive).await
-            };
+            let watched = tab_control::run(&mut frames, &mut driver, &window, &mut drive);
             // The person stopped: dropping the stream hangs up.
             let ended = tokio::select! {
                 _ = stop => return,
@@ -197,20 +182,6 @@ impl Stream {
                 window.update(WatchUpdate::Ended(message)).await;
             }
         }))
-    }
-}
-
-/// Whether the session the person picked is still there: the server can have
-/// restarted since it was listed, and no connection here ended with that.
-async fn still_on_server(server: &RemoteEndpoint, session: &SessionKey) -> Result<(), String> {
-    let there = async {
-        let mut client = server.for_person().await?;
-        servers::still_there(&mut client, session).await
-    };
-    match there.await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("The watched session ended.".into()),
-        Err(error) => Err(ended_message(&error)),
     }
 }
 
@@ -971,7 +942,7 @@ impl Shell {
         let answers = !runs && on.is_none();
         let (files, start_files) = answers.then(|| FilesStart::new(session.clone())).unzip();
         let start = WatchStart {
-            server: on.map(|on| (on.endpoint.clone(), on.session.created_ms)),
+            server: on.map(|on| on.endpoint.clone()),
             session: session.clone(),
             tab: tab.clone(),
             slot: slot.clone(),

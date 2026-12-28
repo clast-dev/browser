@@ -227,6 +227,69 @@ async fn a_lost_connection_is_opened_again_by_the_next_call() {
     assert_eq!(ssh.starts().len(), 2);
 }
 
+/// The person looks at a tab while the destination comes to lead elsewhere,
+/// where a session and a tab have the same ids.
+#[tokio::test]
+async fn a_connection_for_a_session_never_reaches_another_with_its_id() {
+    let mut one = server().await;
+    let ssh = Ssh::new();
+    let remote = ssh.to(&one.state);
+    let made = remote.list_sessions().await.unwrap()[0].created_ms;
+    let mut other = server().await;
+    assert_eq!((&one.session, &one.tab), (&other.session, &other.tab));
+    let (session, tab) = (one.session.clone(), one.tab.clone());
+    let of_one = remote.clone().for_session(&session, made);
+    let mut watch = of_one.watch(&session, &tab).await.unwrap();
+    timeout(SOON, watch.next()).await.unwrap().unwrap().unwrap();
+    let mut driver = of_one.driver().await.unwrap();
+    driver.browser().drive(&session, &tab, CLICK).await.unwrap();
+    assert!(under_control(&mut one).await);
+    drop(driver);
+
+    let elsewhere = ssh.to(&other.state).for_session(&session, made);
+    let driver = of_one.driver().await.map(|_| ());
+    let watch = elsewhere.watch(&session, &tab).await.map(|_| ());
+    for refused in [driver, watch] {
+        let code = refused.unwrap_err().code();
+        assert_eq!(code, Some(ErrorCode::UnknownSession));
+    }
+    assert!(!under_control(&mut other).await, "nothing reached it");
+    // The shared connection still is to the first.
+    of_one.watch(&session, &tab).await.unwrap();
+}
+
+/// Nothing else would tell someone who only looks at the page they drive.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_person_hears_that_the_connection_they_drive_over_is_lost() {
+    let mut server = server().await;
+    let ssh = Ssh::new();
+    let remote = ssh.to(&server.state);
+    let person = Person::default();
+    let (session, tab) = (server.session.clone(), server.tab.clone());
+    let mut watched = Watched::new(remote.clone(), session.clone(), tab.clone());
+    let mut driver = Driver::new(remote, session, tab);
+    let (commands, mut queued) = mpsc::unbounded_channel();
+    let helping = run(&mut watched, &mut driver, &person, &mut queued);
+    let server = tokio::sync::Mutex::new(&mut server);
+    let controlled = async || under_control(*server.lock().await).await;
+    let story = async {
+        commands.send(Command::Input(CLICK)).unwrap();
+        until("taking the tab", controlled).await;
+        let starts = ssh.starts();
+        assert_eq!(starts.len(), 2, "the watch has the first");
+        let pid = starts[1].split(' ').next().unwrap();
+        // SAFETY: only signals the process this test started.
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+        let told = async || !person.failed.lock().unwrap().is_empty();
+        until("hearing of it", told).await;
+    };
+    tokio::select! {
+        ended = helping => panic!("{ended:?}"),
+        () = story => {}
+    }
+}
+
 async fn refused(remote: &RemoteEndpoint) -> (RemoteFailure, String) {
     match timeout(SOON, remote.list_sessions()).await.unwrap() {
         Err(Error::Remote { reason, message }) => (reason, message),
