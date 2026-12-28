@@ -182,6 +182,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     })
                 })
                 .map(|window| {
+                    tasks.spawn(own::end_leftover(endpoint.clone()));
                     if cfg!(target_os = "linux") && !elsewhere {
                         agent_apps(cx).update(cx, |apps, cx| {
                             apps.start(endpoint.state_dir.as_deref(), None, cx);
@@ -807,8 +808,21 @@ impl WatchWindow {
     fn lay_out_soon(&mut self, size: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.layout = (self.laid_out != Some(size)).then(|| {
             cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(RESIZED_AFTER).await;
-                this.update(cx, |view, _| view.lay_out(size)).ok();
+                loop {
+                    cx.background_executor().timer(RESIZED_AFTER).await;
+                    let laid_out = this.update(cx, |view, cx| {
+                        // The page loses a drag and a composition with it.
+                        let free = view.press.is_none() && view.composer.marked().is_empty();
+                        if free {
+                            view.close_popup(cx);
+                            view.lay_out(size);
+                        }
+                        free
+                    });
+                    if !matches!(laid_out, Ok(false)) {
+                        break;
+                    }
+                }
             })
         });
     }

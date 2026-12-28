@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use clast_browser_sdk::{DriveInput, Endpoint, Tab};
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, KeyDownEvent, Modifiers, Pixels, ScrollHandle,
-    SharedString, Size, Subscription, SvgRenderer, Window, canvas, deferred, div, prelude::*,
+    AnyElement, Context, Entity, FocusHandle, KeyDownEvent, Modifiers, MouseButton,
+    NavigationDirection, Pixels, ScrollHandle, SharedString, Size, Subscription, SvgRenderer,
+    Window, canvas, deferred, div, prelude::*,
 };
 use gpui_component::{
     Disableable as _, Sizable as _,
@@ -21,10 +22,10 @@ use super::own::{self, OwnTabs};
 use super::settings::{Back, SettingsWindow};
 use super::strip;
 use super::{Link, WatchWindow, content_size, hint, replace_view, suggestions};
-use crate::TabCommand;
 use crate::address_prefix::Prefix;
 use crate::history::{self, Change};
 use crate::search::{search_engine, search_url, submission_url};
+use crate::sessions::{clean, cut};
 use crate::settings_search::{self, Entry};
 use crate::suggest::{self, Remote, Suggestion};
 use crate::ui::address::{
@@ -33,6 +34,7 @@ use crate::ui::address::{
 use crate::ui::home::{HomeEvent, HomeView, page_title};
 use crate::ui::tabs::{TabAction, TabItem, TabsEvent, TabsFacts, TabsView};
 use crate::ui::theme;
+use crate::{TabCommand, TabRow};
 
 const SIDEBAR: f32 = 200.;
 /// The sidebar of a window narrower than [`NARROW_BELOW`].
@@ -40,10 +42,23 @@ const RAIL: f32 = 52.;
 const NARROW_BELOW: f32 = 640.;
 const TOOLBAR: f32 = 44.;
 const BUTTON: f32 = 28.;
+/// Longer page titles are cut in the window's title.
+const MAX_TITLE: usize = 80;
 const GAP: f32 = 4.;
 /// A toolbar narrower than this has the word beside the address left out, and
 /// the suggestions under its buttons too.
 const SHORT_BELOW: f32 = 480.;
+
+/// Whether the shown tab leaves the start page.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaving {
+    No,
+    /// The page was sent somewhere, and its browser has yet to say so.
+    Asked,
+    /// It loads. When that ends with the tab still blank, as after a download,
+    /// it stayed.
+    Loading,
+}
 
 pub(super) struct OwnWindow {
     focus: FocusHandle,
@@ -57,10 +72,12 @@ pub(super) struct OwnWindow {
     /// The tab on show, and its page once it has one to show.
     shown: Option<Tab>,
     page: Option<Entity<WatchWindow>>,
-    /// Where the tab on its way goes first.
+    /// A tab the person asked for is on its way. The start page shows for it
+    /// already.
+    expecting: bool,
+    /// Where that tab goes first.
     first_address: Option<String>,
-    /// The shown tab left the start page, and its browser has yet to say so.
-    leaving_start: bool,
+    leaving: Leaving,
     /// Why what the person entered went nowhere.
     error: Option<SharedString>,
     /// The text that error is about.
@@ -129,7 +146,7 @@ impl OwnWindow {
             }),
             Self::intercept_keys(window, cx),
         ];
-        let view = Self {
+        let mut view = Self {
             focus: cx.focus_handle(),
             endpoint,
             tasks,
@@ -140,62 +157,80 @@ impl OwnWindow {
             home,
             shown: None,
             page: None,
+            expecting: false,
             first_address: None,
-            leaving_start: false,
+            leaving: Leaving::No,
             error: None,
             refused: SharedString::default(),
             area: Rc::default(),
             suggestions: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
-        view.own.update(cx, |own, cx| match new_tab {
-            true => own.open(cx),
-            false => own.start(cx),
-        });
         view.focus.focus(window, cx);
         // The page needs the size of its area, which the first drawing tells.
         cx.defer_in(window, |view, window, cx| {
             view.focus_address(false, window, cx);
             view.sync(window, cx);
         });
+        view.expecting = view.own.read(cx).is_opening();
+        view.own.update(cx, |own, cx| {
+            // An earlier window's open is no news for this one.
+            own.take_arrival();
+            own.start(cx);
+            own.discover(cx);
+        });
+        if new_tab {
+            view.open_tab(None, window, cx);
+        }
         view
     }
 
     /// The start page shows for a blank tab, and without one.
     fn shows_home(&self, cx: &gpui::App) -> bool {
-        self.shown.is_none() || self.own.read(cx).starts_blank() && !self.leaving_start
+        self.expecting
+            || self.shown.is_none()
+            || self.own.read(cx).starts_blank() && self.leaving == Leaving::No
     }
 
     /// Follows the tabs as the service has them now.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let arrival = (self.own).update(cx, |own, _| own.take_arrival());
         let own = self.own.read(cx);
         let row = own.frame().active().cloned();
         let shown = row.as_ref().map(|row| row.tab.clone());
-        let blank = own.starts_blank();
-        let opening = own.is_opening();
+        let blank = row.as_ref().is_some_and(|row| row.url == "about:blank");
         let switched = shown != self.shown;
         if switched {
             self.leave_page(window, cx);
-            self.leaving_start = false;
+            self.leaving = Leaving::No;
             self.error = None;
             self.shown = shown;
         }
-        if !blank {
-            self.leaving_start = false;
+        self.leaving = match (self.leaving, &row) {
+            (Leaving::Asked | Leaving::Loading, Some(row)) if blank && row.loading => {
+                Leaving::Loading
+            }
+            (Leaving::Asked, _) if blank => Leaving::Asked,
+            _ => Leaving::No,
+        };
+        // The tab this window asked for came, or it did not.
+        let arrival = arrival.filter(|_| std::mem::take(&mut self.expecting));
+        let failed = matches!(arrival, Some(None));
+        let mut first = None;
+        if let Some(tab) = &arrival {
+            first = self.first_address.take();
+            first = first.filter(|_| tab.is_some() && *tab == self.shown);
         }
-        let first = (self.shown.is_some() && !opening).then(|| self.first_address.take());
-        let first = first.flatten();
-        if !opening && first.is_none() {
-            // The tab did not open: its error shows, and nothing waits.
-            self.first_address = None;
-        }
+        self.sync_title(row.as_ref(), window);
         let url = row.as_ref().map_or("", |row| match row.url.as_str() {
             "about:blank" => "",
             url => url,
         });
-        if first.is_none() && !self.leaving_start && self.first_address.is_none() {
+        if first.is_none() && self.leaving == Leaving::No && !self.expecting {
+            // What the person typed for the new tab meanwhile stays.
+            let replaces = switched && arrival.is_none();
             self.address.update(cx, |view, cx| {
-                view.sync(url, switched, true, window, cx);
+                view.sync(url, replaces, true, window, cx);
             });
         }
         if let Some(url) = first {
@@ -204,11 +239,11 @@ impl OwnWindow {
             self.show_page(None, window, cx);
             // A page opened this tab, blank at first, while nobody typed.
             let address = self.address.read(cx);
-            if !switched && address.has_focus(window, cx) && !address.has_edit() {
+            if failed || !switched && address.has_focus(window, cx) && !address.has_edit() {
                 self.focus_page(window, cx);
             }
         }
-        if switched {
+        if switched && arrival.is_none() && !self.expecting {
             match self.shows_home(cx) {
                 true => self.focus_address(false, window, cx),
                 false => self.focus_page(window, cx),
@@ -220,6 +255,14 @@ impl OwnWindow {
         self.sync_home(cx);
         self.refresh_suggestions(SuggestionUpdate::Refresh, cx);
         cx.notify();
+    }
+
+    fn sync_title(&self, row: Option<&TabRow>, window: &mut Window) {
+        let page = row.map(|row| clean(&row.title)).unwrap_or_default();
+        match page.is_empty() {
+            true => window.set_window_title("Clast Browser"),
+            false => window.set_window_title(&format!("{} — Clast Browser", cut(&page, MAX_TITLE))),
+        }
     }
 
     fn sync_home(&self, cx: &mut Context<Self>) {
@@ -237,6 +280,10 @@ impl OwnWindow {
 
     /// Lets go of the shown tab's page. The tab stays open.
     fn leave_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The shortcuts need the focus somewhere in the window.
+        if self.page_has_keys(window, cx) {
+            self.focus.focus(window, cx);
+        }
         if let Some(page) = self.page.take() {
             page.update(cx, |page, cx| page.detach(window, cx));
         }
@@ -244,10 +291,14 @@ impl OwnWindow {
 
     fn show_page(&mut self, load: Option<DriveInput>, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_page(window, cx);
-        let (Some(tab), Some(workspace)) = (self.shown.clone(), self.own.read(cx).workspace())
-        else {
+        let own = self.own.read(cx);
+        let (Some(tab), Some(workspace)) = (self.shown.clone(), own.workspace()) else {
             return;
         };
+        // Taking it again would keep it from closing.
+        if own.is_closing(&tab) {
+            return;
+        }
         let link = Link {
             endpoint: workspace.endpoint.clone(),
             session: workspace.id.clone(),
@@ -264,7 +315,10 @@ impl OwnWindow {
 
     /// Sends the shown tab somewhere. A page whose watch ended starts again.
     fn go(&mut self, input: DriveInput, window: &mut Window, cx: &mut Context<Self>) {
-        self.leaving_start = matches!(input, DriveInput::Navigate { .. });
+        self.leaving = match &input {
+            DriveInput::Navigate { url } if url != "about:blank" => Leaving::Asked,
+            _ => Leaving::No,
+        };
         let running = self
             .page
             .clone()
@@ -273,7 +327,10 @@ impl OwnWindow {
             Some(page) => page.update(cx, |page, cx| page.load_own(input, cx)),
             None => self.show_page(Some(input), window, cx),
         }
-        self.focus_page(window, cx);
+        match self.shows_home(cx) {
+            true => self.focus_address(false, window, cx),
+            false => self.focus_page(window, cx),
+        }
         cx.notify();
     }
 
@@ -304,19 +361,29 @@ impl OwnWindow {
         });
     }
 
-    fn open_tab(&mut self, address: Option<String>, cx: &mut Context<Self>) {
-        // One at a time: the address would go to the wrong one.
-        if self.own.read(cx).is_opening() {
-            return;
+    /// Opens a tab that goes to `address`, or to the start page. One is on its
+    /// way at a time, and an address meanwhile is for that one.
+    fn open_tab(&mut self, address: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if address.is_none() && !self.expecting {
+            self.address.update(cx, |view, cx| {
+                view.sync("", true, true, window, cx);
+            });
+            self.focus_address(false, window, cx);
         }
-        self.first_address = address;
-        self.own.update(cx, |own, cx| {
-            own.open(cx);
-            own.discover(cx);
-        });
+        if address.is_some() {
+            self.first_address = address;
+        }
+        if !std::mem::replace(&mut self.expecting, true) {
+            self.leave_page(window, cx);
+            self.own.update(cx, |own, cx| own.open(cx));
+        }
+        cx.notify();
     }
 
     fn close_tab(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.own.read(cx).is_closing(tab) {
+            return;
+        }
         if self.shown.as_ref() == Some(tab) {
             self.leave_page(window, cx);
         }
@@ -355,7 +422,7 @@ impl OwnWindow {
         cx: &mut Context<Self>,
     ) {
         match event {
-            TabsEvent::NewTab => self.open_tab(None, cx),
+            TabsEvent::NewTab => self.open_tab(None, window, cx),
             TabsEvent::Tab(target, TabAction::Select) => self.select(&target.tab, window, cx),
             TabsEvent::Tab(target, TabAction::Close(_)) => self.close_tab(&target.tab, window, cx),
             // There is one engine, and nothing in a menu yet.
@@ -384,12 +451,11 @@ impl OwnWindow {
             view.reset(cx);
             view.submitted(text);
         });
-        match self.shown {
-            Some(_) => self.go(DriveInput::Navigate { url }, window, cx),
-            None => {
-                self.open_tab(Some(url), cx);
-                self.focus_page(window, cx);
-            }
+        if self.shown.is_some() && !self.expecting {
+            self.go(DriveInput::Navigate { url }, window, cx);
+        } else {
+            self.open_tab(Some(url), window, cx);
+            self.focus.focus(window, cx);
         }
     }
 
@@ -456,8 +522,12 @@ impl OwnWindow {
                 let engine = search_engine(self.endpoint.state_dir.as_deref());
                 let url = (!text.is_empty()).then(|| submission_url(text, &engine));
                 let url = url.transpose().map_err(|error| error.to_string())?;
-                self.restore_address(window, cx);
-                self.open_tab(url, cx);
+                self.address.update(cx, |view, cx| {
+                    view.reset(cx);
+                    let entered = view.text(cx);
+                    view.submitted(&entered);
+                });
+                self.open_tab(url, window, cx);
             }
             Prefix::WebKit => return Err("Only the Mac app has WebKit tabs.".into()),
         }
@@ -640,18 +710,22 @@ impl OwnWindow {
         match (stroke.key.as_str(), forward, address) {
             (_, Some(forward), _) => self.select_neighbor(forward, window, cx),
             (_, _, Some(Shortcut::EditAddress)) => self.focus_address(true, window, cx),
-            (_, _, Some(Shortcut::Go(input))) => {
-                if self.can_go(&input, cx) {
-                    self.go(input, window, cx);
-                }
-            }
-            ("t", ..) => self.open_tab(None, cx),
+            (_, _, Some(Shortcut::Go(input))) => self.travel(input, window, cx),
+            ("t", ..) => self.open_tab(None, window, cx),
             ("w", ..) => {
-                if let Some(tab) = self.shown.clone() {
+                // The tab behind the start page of a new one is not on show.
+                if let Some(tab) = self.shown.clone().filter(|_| !self.expecting) {
                     self.close_tab(&tab, window, cx);
                 }
             }
             _ => self.show_settings(None, window, cx),
+        }
+    }
+
+    /// Goes that way, if the shown tab can.
+    fn travel(&mut self, input: DriveInput, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_go(&input, cx) {
+            self.go(input, window, cx);
         }
     }
 
@@ -665,6 +739,7 @@ impl OwnWindow {
         });
         !dialog
             && match input {
+                _ if self.expecting => false,
                 DriveInput::Back => row.can_go_back,
                 DriveInput::Forward => row.can_go_forward,
                 _ => !self.shows_home(cx),
@@ -705,7 +780,7 @@ impl OwnWindow {
         let facts = TabsFacts {
             rows: (own.frame().tabs().iter())
                 .map(|row| {
-                    let active = self.shown.as_ref() == Some(&row.tab);
+                    let active = !self.expecting && self.shown.as_ref() == Some(&row.tab);
                     TabItem {
                         // The person has all of these, always.
                         held: false,
@@ -715,8 +790,8 @@ impl OwnWindow {
                 .collect(),
             width: width.into(),
             collapsed: narrow,
-            can_act: !own.is_opening(),
-            starting_chromium: own.is_opening(),
+            can_act: !self.expecting,
+            starting_chromium: self.expecting,
         };
         self.tabs.update(cx, |view, _| view.set_facts(facts));
         let sessions = Button::new("sessions")
@@ -771,12 +846,13 @@ impl OwnWindow {
         });
         let state = match self.shows_home(cx) {
             true => None,
-            false if loading || self.leaving_start => Some("Loading"),
+            false if loading || self.leaving != Leaving::No => Some("Loading"),
             false if failed => Some("Failed"),
             false => Some("Loaded"),
         };
         let facts = AddressFacts {
-            url: row.map_or_else(SharedString::default, |row| row.url.clone().into()),
+            url: (row.filter(|_| !self.expecting))
+                .map_or_else(SharedString::default, |row| row.url.clone().into()),
             watched: false,
             load_state: state,
             has_room: room >= theme::ui(SHORT_BELOW),
@@ -915,9 +991,9 @@ impl Render for OwnWindow {
         let sidebar = theme::ui(if narrow { RAIL } else { SIDEBAR });
         let area = self.area.clone();
         let measured = canvas(move |bounds, _, _| area.set(bounds.size), |_, (), _, _| {});
-        let below = match self.page.clone().filter(|_| !self.shows_home(cx)) {
-            Some(page) => page.into_any_element(),
-            None => self.home.clone().into_any_element(),
+        let below = match (self.shows_home(cx), &self.page) {
+            (true, _) => Some(self.home.clone().into_any_element()),
+            (false, page) => page.clone().map(IntoElement::into_any_element),
         };
         div()
             .size_full()
@@ -927,6 +1003,14 @@ impl Render for OwnWindow {
             .text_size(theme::ui(theme::TEXT_SM))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|view, _, window, cx| view.travel(DriveInput::Back, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|view, _, window, cx| view.travel(DriveInput::Forward, window, cx)),
+            )
             .child(self.sidebar(narrow, cx))
             .child(
                 div()
@@ -944,7 +1028,7 @@ impl Render for OwnWindow {
                             .flex_1()
                             .min_h_0()
                             .child(measured.absolute().inset_0())
-                            .child(below),
+                            .children(below),
                     ),
             )
     }
@@ -1068,6 +1152,25 @@ mod tests {
             self.view.read_with(self.cx, |view, _| view.page.is_some())
         }
 
+        fn answer(&mut self, command: TabCommand, error: Option<&str>) {
+            let own = self.view.read_with(self.cx, |view, _| view.own.clone());
+            own.update(self.cx, |own, cx| own.answer(command, error, cx));
+            self.cx.run_until_parked();
+        }
+
+        /// The tab the person asked for opens, blank.
+        fn open_arrives(&mut self, id: &str) {
+            self.change(|frame| {
+                arrive(frame, id, "about:blank");
+                frame.tabs.select(&Tab(id.into()));
+            });
+            self.answer(TabCommand::Open(None), None);
+        }
+
+        fn shows_home(&mut self) -> bool {
+            self.view.read_with(self.cx, |view, cx| view.shows_home(cx))
+        }
+
         fn page_has_keys(&mut self) -> bool {
             self.view
                 .update_in(self.cx, |view, window, cx| view.page_has_keys(window, cx))
@@ -1098,13 +1201,9 @@ mod tests {
         window.enter("one.test");
         window.cx.simulate_keystrokes("enter");
         assert_eq!(window.asked.commands(), [TabCommand::Open(None)]);
-        // The list can come before the answer.
-        window.change(|frame| arrive(frame, "t1", "about:blank"));
-        assert!(!window.has_page());
-        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
-        own.update(window.cx, |own, cx| own.answer_open(None, cx));
-        window.cx.run_until_parked();
-        assert!(window.has_page(), "the start page is left at once");
+        window.open_arrives("t1");
+        assert!(window.has_page());
+        assert!(!window.shows_home(), "the start page is left at once");
         let loads = window.view.read_with(window.cx, |view, cx| {
             view.page.as_ref().unwrap().read(cx).address_bar.loads()
         });
@@ -1122,8 +1221,7 @@ mod tests {
             }
         };
         window.change(loads(true));
-        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
-        own.update(window.cx, |own, cx| own.answer_open(None, cx));
+        window.answer(TabCommand::Open(None), None);
         window.change(loads(true));
         window.change(loads(false));
         assert!(!window.has_page());
@@ -1148,34 +1246,124 @@ mod tests {
         let mut window = open(cx, &[]);
         window.enter("one.test");
         window.cx.simulate_keystrokes("enter");
-        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
-        own.update(window.cx, |own, cx| own.answer_open(Some("No room."), cx));
-        window.cx.run_until_parked();
+        window.answer(TabCommand::Open(None), Some("No room."));
         assert!(window.cx.debug_bounds("notice").is_some());
         window.change(|frame| arrive(frame, "t1", "about:blank"));
         assert!(!window.has_page(), "a later tab goes nowhere by itself");
     }
 
     #[gpui::test]
-    fn the_shortcuts_open_close_and_switch_tabs(cx: &mut TestAppContext) {
+    fn a_new_tab_that_does_not_open_leaves_the_shown_one_where_it_is(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.enter("ch:two.test");
+        window.cx.simulate_keystrokes("enter");
+        assert_eq!(window.asked.commands(), [TabCommand::Open(None)]);
+        assert!(window.shows_home(), "the new tab shows already");
+        window.answer(TabCommand::Open(None), Some("No room."));
+        assert!(!window.shows_home() && window.page_has_keys());
+        assert_eq!(window.address(), ONE);
+        let loads = window.view.read_with(window.cx, |view, cx| {
+            view.page.as_ref().unwrap().read(cx).address_bar.loads()
+        });
+        assert_eq!(loads, 0, "the address was for the other tab");
+    }
+
+    #[gpui::test]
+    fn an_address_typed_before_the_new_tab_is_open_is_for_that_tab(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        let mut old = window.page_commands();
+        window.cx.simulate_keystrokes("ctrl-t");
+        assert_eq!(window.asked.commands(), [TabCommand::Open(None)]);
+        assert_eq!(window.address(), "");
+        window.cx.simulate_input("two");
+        window.open_arrives("t1");
+        assert_eq!(window.address(), "two", "what was typed stays");
+
+        window.cx.simulate_keystrokes("ctrl-t");
+        window.enter("three.test");
+        window.cx.simulate_keystrokes("enter");
+        assert_eq!(window.asked.commands(), [TabCommand::Open(None)]);
+        window.open_arrives("t2");
+        let loads = window.view.read_with(window.cx, |view, cx| {
+            view.page.as_ref().unwrap().read(cx).address_bar.loads()
+        });
+        assert_eq!(loads, 1);
+        assert_eq!(sent_to(&mut old), []);
+    }
+
+    #[gpui::test]
+    fn a_tab_on_its_way_out_is_not_taken_again(cx: &mut TestAppContext) {
         let mut window = open(cx, &[ONE, TWO]);
+        window.cx.simulate_keystrokes("ctrl-l escape ctrl-w");
+        window.cx.run_until_parked();
+        assert!(!window.has_page());
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = true);
+        assert!(!window.has_page());
+        // The shortcuts still work meanwhile, and one close is enough.
+        window.cx.simulate_keystrokes("ctrl-w ctrl-tab");
+        let t0 = || Tab("t0".into());
+        assert_eq!(
+            window.asked.commands(),
+            [
+                TabCommand::Close(t0()),
+                TabCommand::Select(Tab("t1".into()))
+            ]
+        );
+        window.answer(TabCommand::Close(t0()), Some("Someone else has it."));
+        assert!(window.has_page(), "it stays open");
+        window.cx.simulate_keystrokes("ctrl-w");
+        window.change(|frame| frame.apply(&Event::TabClosed { tab: "t0".into() }));
+        assert_eq!(window.address(), TWO);
+        assert!(window.has_page());
+    }
+
+    #[gpui::test]
+    fn an_address_without_a_page_leaves_the_start_page_in_place(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[]);
+        window.cx.simulate_keystrokes("ctrl-t");
+        window.open_arrives("t0");
+        window.enter("about:blank");
+        window.cx.simulate_keystrokes("enter");
+        assert!(window.shows_home() && !window.page_has_keys());
+        window.enter("one.test/file.zip");
+        window.cx.simulate_keystrokes("enter");
+        assert!(!window.shows_home());
+        for loading in [true, false] {
+            assert!(!window.shows_home());
+            window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = loading);
+        }
+        assert!(window.shows_home(), "a download");
+    }
+
+    #[gpui::test]
+    fn the_window_is_titled_after_the_page(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        assert_eq!(window.cx.window_title().as_deref(), Some("Clast Browser"));
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().title = "Atlas\u{202e}".into());
+        let title = window.cx.window_title();
+        assert_eq!(title.as_deref(), Some("Atlas — Clast Browser"));
+    }
+
+    #[gpui::test]
+    fn the_shortcuts_open_close_and_switch_tabs(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO, "https://three.test/"]);
         let tab = |id: &str| Tab(id.into());
         for (keys, asks) in [
             ("ctrl-tab", TabCommand::Select(tab("t1"))),
-            ("ctrl-shift-tab", TabCommand::Select(tab("t1"))),
-            ("ctrl-t", TabCommand::Open(None)),
+            ("ctrl-shift-tab", TabCommand::Select(tab("t2"))),
             ("ctrl-w", TabCommand::Close(tab("t0"))),
+            ("ctrl-t", TabCommand::Open(None)),
         ] {
+            // The keyboard repeats a held key.
+            window.cx.simulate_event(KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(keys).unwrap(),
+                is_held: true,
+                prefer_character_input: false,
+            });
+            assert_eq!(window.asked.commands(), [], "{keys}");
             window.cx.simulate_keystrokes(keys);
             assert_eq!(window.asked.commands(), [asks], "{keys}");
         }
-        // The keyboard repeats a held key.
-        window.cx.simulate_event(KeyDownEvent {
-            keystroke: gpui::Keystroke::parse("ctrl-w").unwrap(),
-            is_held: true,
-            prefer_character_input: false,
-        });
-        assert_eq!(window.asked.commands(), []);
     }
 
     #[gpui::test]

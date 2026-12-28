@@ -3,6 +3,9 @@
 //! the app quits, whatever the window shows meanwhile.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Seek as _, Write as _};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,11 +30,14 @@ const START_WITHIN: Duration = Duration::from_secs(30);
 const END_WITHIN: Duration = Duration::from_secs(3);
 /// How long closing a tab waits for the window to let go of it.
 const RELEASED_WITHIN: Duration = Duration::from_secs(3);
+/// How long the first tab waits for the service to download Chromium.
+const INSTALLED_WITHIN: Duration = Duration::from_secs(20 * 60);
 /// The sides of a page, in CSS pixels, whatever the window's size.
 const SIDES: std::ops::RangeInclusive<f64> = 100.0..=4096.0;
 
-/// The workspace of these tabs, which is no agent's session to list.
-static WORKSPACE: Mutex<Option<SessionKey>> = Mutex::new(None);
+/// The workspaces this app made for these tabs, which are no agents' sessions
+/// to list. There is another one after the service stopped.
+static WORKSPACES: Mutex<Vec<SessionKey>> = Mutex::new(Vec::new());
 
 /// A worker that runs has one, and a workspace to end.
 static WORKERS: LazyLock<watch::Sender<()>> = LazyLock::new(watch::Sender::default);
@@ -39,9 +45,85 @@ static WORKERS: LazyLock<watch::Sender<()>> = LazyLock::new(watch::Sender::defau
 /// Whether `session` holds the person's own tabs. A restarted service gives
 /// the id to another session, made at another time.
 pub(super) fn is_own(session: &SessionInfo) -> bool {
-    let own = WORKSPACE.lock().unwrap_or_else(PoisonError::into_inner);
-    own.as_ref()
-        .is_some_and(|own| own.id == session.id && own.created_ms == session.created_ms)
+    let own = WORKSPACES.lock().unwrap_or_else(PoisonError::into_inner);
+    own.iter().any(|own| is(session, own))
+}
+
+fn is(session: &SessionInfo, key: &SessionKey) -> bool {
+    session.id == key.id && session.created_ms == key.created_ms
+}
+
+/// The file that names the workspace of the app that runs, for the next one to
+/// end should this one crash. The app holds it locked, so nobody ends the
+/// tabs of an app that still runs.
+struct Kept(File);
+
+impl Kept {
+    const FILE: &str = "shell-own-tabs";
+
+    /// `None` while another app holds it.
+    fn take(dir: &Path) -> Option<Self> {
+        let mut options = OpenOptions::new();
+        let options = options.read(true).write(true).create(true).truncate(false);
+        let file = options.open(dir.join(Self::FILE)).ok()?;
+        file.try_lock().ok()?;
+        Some(Self(file))
+    }
+
+    /// Waits a moment for [`end_leftover`] to be through with it.
+    async fn take_soon(dir: &Path) -> Option<Self> {
+        for _ in 0..20 {
+            if let Some(kept) = Self::take(dir) {
+                return Some(kept);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    }
+
+    fn read(&mut self) -> Option<SessionKey> {
+        let mut text = String::new();
+        self.0.rewind().ok()?;
+        self.0.read_to_string(&mut text).ok()?;
+        let (id, created_ms) = text.trim().split_once(' ')?;
+        Some(SessionKey {
+            id: id.to_owned(),
+            created_ms: created_ms.parse().ok()?,
+        })
+    }
+
+    /// A file that cannot be written only means that nobody tidies up after
+    /// a crash.
+    fn write(&mut self, own: Option<&SessionKey>) {
+        let text = own.map_or_else(String::new, |own| {
+            format!("{} {}\n", own.id, own.created_ms)
+        });
+        let written = (self.0.rewind())
+            .and_then(|()| self.0.set_len(0))
+            .and_then(|()| self.0.write_all(text.as_bytes()));
+        if let Err(error) = written {
+            eprintln!("could not note the workspace of your tabs: {error}");
+        }
+    }
+
+    /// Ends the workspace it names, if there is one.
+    async fn end(&mut self, endpoint: &Endpoint) {
+        if let Some(left) = self.read()
+            && matches!(timeout(END_WITHIN, end(endpoint, &left)).await, Ok(Ok(())))
+        {
+            self.write(None);
+        }
+    }
+}
+
+/// Ends the tabs of an app that crashed: they would show as an agent's session.
+pub(super) async fn end_leftover(endpoint: Endpoint) {
+    if let Some(dir) = &endpoint.state_dir
+        && dir.join(Kept::FILE).exists()
+        && let Some(mut kept) = Kept::take(dir)
+    {
+        kept.end(&endpoint).await;
+    }
 }
 
 /// Waits until no worker runs.
@@ -62,10 +144,7 @@ enum Told {
     Ready(String, Endpoint),
     Changed(Box<Frame>),
     /// A command is through, with why it did not happen.
-    Answered {
-        opens: bool,
-        error: Option<String>,
-    },
+    Answered(TabCommand, Option<String>),
     Ended(String),
 }
 
@@ -88,6 +167,10 @@ pub(super) struct OwnTabs {
     opening: usize,
     /// The tabs the person opened, by id. The others come from a page.
     opened: HashSet<String>,
+    /// What came of the last open: its tab, or none.
+    arrival: Option<Option<Tab>>,
+    /// The tabs on their way out, by id: the window keeps its hands off them.
+    closing: HashSet<String>,
     error: Option<String>,
     _listener: Option<Task<()>>,
 }
@@ -126,6 +209,8 @@ pub(super) fn own_tabs(
             asks: None,
             opening: 0,
             opened: HashSet::new(),
+            arrival: None,
+            closing: HashSet::new(),
             error: None,
             _listener: None,
         }
@@ -141,6 +226,15 @@ impl OwnTabs {
 
     pub fn workspace(&self) -> Option<&Workspace> {
         self.workspace.as_ref()
+    }
+
+    /// What came of an open that ended since the last call.
+    pub fn take_arrival(&mut self) -> Option<Option<Tab>> {
+        self.arrival.take()
+    }
+
+    pub fn is_closing(&self, tab: &Tab) -> bool {
+        self.closing.contains(&tab.0)
     }
 
     /// Whether a tab is on its way. The first one can wait for a download of
@@ -180,7 +274,7 @@ impl OwnTabs {
         let endpoint = self.endpoint.clone();
         self.tasks.spawn(async move {
             let _running = running;
-            if let Err(why) = serve(endpoint, asked, &tell).await {
+            if let Err(why) = start(endpoint, asked, &tell).await {
                 tell.send(Told::Ended(why)).ok();
             }
         });
@@ -202,6 +296,9 @@ impl OwnTabs {
     }
 
     pub fn control(&mut self, command: TabCommand, cx: &mut Context<Self>) {
+        if let TabCommand::Close(tab) = &command {
+            self.closing.insert(tab.0.clone());
+        }
         self.ask(Ask::Tab(command), cx);
     }
 
@@ -223,24 +320,35 @@ impl OwnTabs {
             Told::Changed(frame) => {
                 self.frame = *frame;
                 let tabs = self.frame.tabs();
-                (self.opened).retain(|id| tabs.iter().any(|row| row.tab.0 == *id));
+                let open = |id: &String| tabs.iter().any(|row| row.tab.0 == *id);
+                self.opened.retain(open);
+                self.closing.retain(open);
             }
-            Told::Answered { opens, error } => {
-                // The window shows a tab as soon as it is open.
-                if let Some(row) = self.frame.active()
-                    && opens
-                    && error.is_none()
-                {
-                    self.opened.insert(row.tab.0.clone());
+            Told::Answered(command, error) => {
+                match &command {
+                    TabCommand::Open(_) => {
+                        // The session shows a tab as soon as it is open.
+                        let row = self.frame.active().filter(|_| error.is_none());
+                        let tab = row.map(|row| row.tab.clone());
+                        self.opened.extend(tab.iter().map(|tab| tab.0.clone()));
+                        self.opening = self.opening.saturating_sub(1);
+                        self.arrival = Some(tab);
+                    }
+                    TabCommand::Close(tab) if error.is_some() => {
+                        self.closing.remove(&tab.0);
+                    }
+                    _ => {}
                 }
-                self.opening -= usize::from(opens);
                 self.error = error;
             }
             Told::Ended(why) => {
                 self.frame = Frame::default();
                 self.workspace = None;
                 self.asks = None;
-                self.opening = 0;
+                self.closing.clear();
+                if std::mem::take(&mut self.opening) > 0 {
+                    self.arrival = Some(None);
+                }
                 self.error = Some(why);
             }
         }
@@ -248,9 +356,8 @@ impl OwnTabs {
     }
 }
 
-/// Makes the workspace, carries out what the window asks and ends the
-/// workspace again, once the window's side is gone or the service is.
-async fn serve(
+/// Starts the service if none runs, and then [`serve`]s.
+async fn start(
     endpoint: Endpoint,
     asked: mpsc::UnboundedReceiver<Ask>,
     tell: &mpsc::UnboundedSender<Told>,
@@ -263,15 +370,40 @@ async fn serve(
                 .map_err(|error| failure(&error, &endpoint))?;
         }
     }
+    serve(endpoint, asked, tell).await
+}
+
+/// Makes the workspace, carries out what the window asks and ends the
+/// workspace again, once the window's side is gone or the service is.
+async fn serve(
+    endpoint: Endpoint,
+    asked: mpsc::UnboundedReceiver<Ask>,
+    tell: &mpsc::UnboundedSender<Told>,
+) -> Result<(), String> {
+    let mut kept = match &endpoint.state_dir {
+        Some(dir) => Kept::take_soon(dir).await,
+        None => None,
+    };
+    if let Some(kept) = &mut kept {
+        kept.end(&endpoint).await;
+    }
     let why = |error: Error| failure(&error, &endpoint);
     let (own, person) = make(&endpoint).await.map_err(why)?;
-    *WORKSPACE.lock().unwrap_or_else(PoisonError::into_inner) = Some(own.clone());
+    if let Some(kept) = &mut kept {
+        kept.write(Some(&own));
+    }
+    (WORKSPACES.lock())
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(own.clone());
     tell.send(Told::Ready(own.id.clone(), person.clone())).ok();
     let ran = tokio::select! {
         () = tell.closed() => Ok(()),
         ran = run(&person, asked, tell) => ran,
     };
-    timeout(END_WITHIN, end(&endpoint, &own)).await.ok();
+    match &mut kept {
+        Some(kept) => kept.end(&endpoint).await,
+        None => drop(timeout(END_WITHIN, end(&endpoint, &own)).await),
+    }
     ran.map_err(|error| match error {
         ActionError::Sdk(Error::Protocol(why)) if why == SERVICE_STOPPED => why,
         ActionError::Sdk(error) => failure(&error, &endpoint),
@@ -302,8 +434,7 @@ async fn make(endpoint: &Endpoint) -> Result<(SessionKey, Endpoint), Error> {
 async fn end(endpoint: &Endpoint, own: &SessionKey) -> Result<(), Error> {
     let mut owner = endpoint.for_person().await?;
     let sessions = owner.browser().list_sessions().await?;
-    let same = |open: &SessionInfo| open.id == own.id && open.created_ms == own.created_ms;
-    if sessions.iter().any(same) {
+    if sessions.iter().any(|open| is(open, own)) {
         owner.browser().end_session(&own.id).await?;
     }
     Ok(())
@@ -330,11 +461,10 @@ async fn run(
                 None => return Ok(()),
                 Some(Ask::Discover) => session.refresh_dev_servers(),
                 Some(Ask::Tab(command)) => {
-                    let opens = matches!(command, TabCommand::Open(_));
-                    let error = refusal(act(&mut session, command).await)?;
+                    let error = refusal(act(&mut session, &command).await)?;
                     let frame = readable(session.frame(), &started);
                     tell.send(Told::Changed(Box::new(frame))).ok();
-                    tell.send(Told::Answered { opens, error }).ok();
+                    tell.send(Told::Answered(command, error)).ok();
                 }
             },
             event = session.recv() => {
@@ -354,7 +484,7 @@ async fn run(
                 let by_page = by_page.filter(|tab| session.tabs().get(tab).is_none());
                 session.apply_event(&event).await?;
                 if let Some(tab) = by_page {
-                    refusal(act(&mut session, TabCommand::Select(tab)).await)?;
+                    refusal(act(&mut session, &TabCommand::Select(tab)).await)?;
                 }
             }
         }
@@ -391,22 +521,30 @@ fn refusal(done: Result<(), ActionError>) -> Result<Option<String>, ActionError>
     }
 }
 
-/// The window drives the tab it shows on another connection, and lets go of
-/// it just before it asks to close it.
-async fn act(session: &mut Session, command: TabCommand) -> Result<(), ActionError> {
-    let closes = matches!(command, TabCommand::Close(_));
-    let released = Instant::now() + RELEASED_WITHIN;
+/// Carries out `command`, and asks again while the service cannot yet. The
+/// window drives the tab it shows on another connection, and lets go of it
+/// just before it asks to close it. The first tab waits for Chromium.
+async fn act(session: &mut Session, command: &TabCommand) -> Result<(), ActionError> {
+    let asked = Instant::now();
     loop {
-        match session.act(Action::Tab(command.clone())).await {
-            Err(ActionError::Sdk(error))
-                if closes
-                    && error.code() == Some(ErrorCode::UnderHumanControl)
-                    && Instant::now() < released =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        let done = session.act(Action::Tab(command.clone())).await;
+        let code = match &done {
+            Err(ActionError::Sdk(error)) => error.code(),
+            _ => None,
+        };
+        let (within, wait) = match (command, code) {
+            (TabCommand::Close(_), Some(ErrorCode::UnderHumanControl)) => {
+                (RELEASED_WITHIN, Duration::from_millis(50))
             }
-            done => return done,
+            (TabCommand::Open(_), Some(ErrorCode::BrowserInstalling)) => {
+                (INSTALLED_WITHIN, Duration::from_secs(1))
+            }
+            _ => return done,
+        };
+        if asked.elapsed() >= within {
+            return done;
         }
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -416,8 +554,8 @@ pub(super) struct OwnDriver {
     drive: DialogDriver,
     person: Endpoint,
     tab: Tab,
-    /// The connection that sizes the page.
-    client: Option<Client>,
+    /// The size the page is still to get.
+    owed: Option<[f64; 2]>,
     pressed: bool,
 }
 
@@ -427,23 +565,44 @@ impl OwnDriver {
             drive: DialogDriver::new(person.clone(), session, tab.clone()),
             person,
             tab,
-            client: None,
+            owed: None,
             pressed: false,
         }
     }
 
-    async fn resize(&mut self, [width, height]: [f64; 2]) -> Result<(), Error> {
+    async fn resize(&self, [width, height]: [f64; 2]) -> Result<(), Error> {
         let side = |side: f64| side.clamp(*SIDES.start(), *SIDES.end()).round() as u32;
         let viewport = Viewport::new(side(width), side(height), 1.0);
-        let client = match self.client.take() {
-            Some(client) => client,
-            None => {
-                let token = self.person.person_token().await?;
-                Client::connect(&self.person.socket, &token).await?
-            }
-        };
-        let client = self.client.insert(client);
+        let token = self.person.person_token().await?;
+        let mut client = Client::connect(&self.person.socket, &token).await?;
         client.set_viewport(&self.tab, Some(viewport)).await
+    }
+
+    /// Gives the page the size it is owed, but not under a held button or a
+    /// dialog. The service sizes a tab only while nobody drives it.
+    async fn settle_size(&mut self) {
+        if self.pressed || self.reach() != Reach::Open {
+            return;
+        }
+        let Some(size) = self.owed.take() else { return };
+        let driving = self.driving();
+        if driving && self.drive.hand_back().await.is_err() {
+            self.owed = Some(size);
+            return;
+        }
+        let resized = timeout(RELEASED_WITHIN, self.resize(size)).await;
+        if driving && self.drive.take().await.is_err() {
+            self.hang_up();
+        }
+        // Soon it is free again. Any other answer stays the same.
+        if let Ok(Err(error)) = resized
+            && matches!(
+                error.code(),
+                Some(ErrorCode::UnderHumanControl | ErrorCode::DialogOpen)
+            )
+        {
+            self.owed = Some(size);
+        }
     }
 }
 
@@ -493,31 +652,13 @@ impl Drive for OwnDriver {
         self.drive.set_density(scale).await
     }
 
-    /// The service sizes a tab only while nobody drives it.
+    /// Always `true`: what cannot be done now follows with a poll. The loop's
+    /// own retry waits longer than the time between two polls, which start it
+    /// over.
     async fn lay_out(&mut self, size: [f64; 2], _: f64) -> bool {
-        if self.pressed || self.reach() != Reach::Open {
-            return false;
-        }
-        let driving = self.driving();
-        if driving && self.drive.hand_back().await.is_err() {
-            return false;
-        }
-        let resized = timeout(RELEASED_WITHIN, self.resize(size)).await;
-        if driving && self.drive.take().await.is_err() {
-            self.hang_up();
-        }
-        match resized {
-            Ok(Ok(())) => true,
-            // Soon it is free again. Any other answer stays the same.
-            Ok(Err(error)) => !matches!(
-                error.code(),
-                Some(ErrorCode::UnderHumanControl | ErrorCode::DialogOpen)
-            ),
-            Err(_) => {
-                self.client = None;
-                true
-            }
-        }
+        self.owed = Some(size);
+        self.settle_size().await;
+        true
     }
 
     fn polls(&self) -> bool {
@@ -525,7 +666,11 @@ impl Drive for OwnDriver {
     }
 
     async fn watched(&mut self, poll: bool) -> Result<Option<WatchedDialogState>, DriveError> {
-        self.drive.watched(poll).await
+        let watched = self.drive.watched(poll).await?;
+        if poll {
+            self.settle_size().await;
+        }
+        Ok(watched)
     }
 
     async fn answer(
@@ -576,9 +721,13 @@ impl OwnTabs {
         self.take(Told::Changed(Box::new(frame)), cx);
     }
 
-    pub(super) fn answer_open(&mut self, error: Option<&str>, cx: &mut Context<Self>) {
-        let error = error.map(str::to_owned);
-        self.take(Told::Answered { opens: true, error }, cx);
+    pub(super) fn answer(
+        &mut self,
+        command: TabCommand,
+        error: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.take(Told::Answered(command, error.map(str::to_owned)), cx);
     }
 }
 
@@ -622,6 +771,27 @@ pub(super) mod tests {
         assert_eq!(shown(1), ("", "Page did not load"));
     }
 
+    #[test]
+    fn one_app_at_a_time_keeps_the_name_of_its_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = |created_ms| SessionKey {
+            id: "w3".into(),
+            created_ms,
+        };
+        let mut kept = Kept::take(dir.path()).unwrap();
+        assert_eq!(kept.read(), None);
+        for created_ms in [1234, 5] {
+            kept.write(Some(&key(created_ms)));
+            assert_eq!(kept.read(), Some(key(created_ms)));
+        }
+        assert!(Kept::take(dir.path()).is_none(), "the app still runs");
+        drop(kept);
+        let mut kept = Kept::take(dir.path()).unwrap();
+        assert_eq!(kept.read(), Some(key(5)));
+        kept.write(None);
+        assert_eq!(kept.read(), None);
+    }
+
     #[cfg(unix)]
     mod live {
         use std::future::Future;
@@ -635,7 +805,7 @@ pub(super) mod tests {
             asks: UnboundedSender<Ask>,
             told: UnboundedReceiver<Told>,
             workspace: Workspace,
-            _running: tokio::task::JoinHandle<Result<(), String>>,
+            running: tokio::task::JoinHandle<Result<(), String>>,
         }
 
         impl Worker {
@@ -651,7 +821,7 @@ pub(super) mod tests {
                     asks,
                     told,
                     workspace: Workspace { id, endpoint },
-                    _running: running,
+                    running,
                 }
             }
 
@@ -663,7 +833,7 @@ pub(super) mod tests {
                     let told = timeout(Duration::from_secs(30), self.told.recv()).await;
                     match told.expect("an answer").expect("the worker") {
                         Told::Changed(changed) => frame = Some(*changed),
-                        Told::Answered { error, .. } => {
+                        Told::Answered(_, error) => {
                             assert_eq!(error, None);
                             return frame.expect("the tabs before the answer");
                         }
@@ -734,17 +904,28 @@ pub(super) mod tests {
                 // A PNG has its width there.
                 u32::from_be_bytes(image[16..20].try_into().unwrap())
             };
-            assert!(driver.lay_out([700., 500.], 1.).await);
+            driver.lay_out([700., 500.], 1.).await;
             assert_eq!(width().await, 700);
             driver.take().await.unwrap();
-            assert!(driver.lay_out([810.4, 500.], 1.).await);
+            driver.lay_out([810.4, 500.], 1.).await;
             assert!(driver.driving(), "the person still has the tab");
             assert_eq!(width().await, 810);
 
             // Not under a held button: the page would move under it.
             let at = |x| DriveInput::Down { x, y: 9., count: 1 };
             driver.send(at(9.)).await.unwrap();
-            assert!(!driver.lay_out([900., 500.], 1.).await);
+            driver.lay_out([900., 500.], 1.).await;
+            driver.watched(true).await.unwrap();
+            assert_eq!(driver.owed, Some([900., 500.]));
+            let up = DriveInput::Up {
+                x: 9.,
+                y: 9.,
+                count: 1,
+            };
+            driver.send(up).await.unwrap();
+            driver.watched(true).await.unwrap();
+            assert_eq!(width().await, 900, "the next poll makes up for it");
+            assert!(driver.driving());
 
             // The window lets go of the tab a moment before it asks.
             let released = tokio::spawn(async move {
@@ -768,12 +949,37 @@ pub(super) mod tests {
             let worker = Worker::start(&endpoint).await;
             let id = worker.workspace.id.clone();
             drop(worker.told);
-            worker._running.await.unwrap().unwrap();
-            let sessions = endpoint.list_sessions().await.unwrap();
-            let own = sessions.iter().find(|open| open.id == id);
-            let ending = clast_browser_sdk::SessionState::Ending;
-            assert!(own.is_none_or(|own| own.state == ending));
+            worker.running.await.unwrap().unwrap();
+            assert!(ends(&endpoint, &id).await);
             drop(worker.asks);
+        }
+
+        async fn ends(endpoint: &Endpoint, id: &str) -> bool {
+            let sessions = endpoint.list_sessions().await.unwrap();
+            let open = sessions.iter().find(|open| open.id == id);
+            open.is_none_or(|open| open.state == clast_browser_sdk::SessionState::Ending)
+        }
+
+        #[tokio::test]
+        async fn the_next_app_ends_what_a_crashed_one_left() {
+            let (_daemon, endpoint) = daemon::start().await;
+            for next_shows_tabs in [false, true] {
+                let crashed = Worker::start(&endpoint).await;
+                let id = crashed.workspace.id.clone();
+                end_leftover(endpoint.clone()).await;
+                assert!(!ends(&endpoint, &id).await, "its app still runs");
+                crashed.running.abort();
+                crashed.running.await.unwrap_err();
+                assert!(!ends(&endpoint, &id).await, "nobody ended it");
+                if next_shows_tabs {
+                    let next = Worker::start(&endpoint).await;
+                    assert!(!ends(&endpoint, &next.workspace.id).await);
+                    next.running.abort();
+                } else {
+                    end_leftover(endpoint.clone()).await;
+                }
+                assert!(ends(&endpoint, &id).await);
+            }
         }
     }
 }
