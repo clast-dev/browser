@@ -60,6 +60,10 @@ impl ServersUi {
                 shell.error = Some(why.clone());
                 cx.notify();
             }
+            ServersEvent::TryAgain => {
+                shell.go_on();
+                cx.notify();
+            }
             ServersEvent::Closed => shell.take_keys(window, cx),
         });
         Self {
@@ -302,6 +306,13 @@ mod tests {
             let failure = bounds("server-failure");
             assert_eq!(failure.bottom() <= servers.bottom(), whole, "{failure:?}");
         }
+
+        shell.update(cx, |shell, _| {
+            shell.error = Some("The connection was lost.".into())
+        });
+        let again = cx.debug_bounds("try-server").unwrap().center();
+        cx.simulate_click(again, gpui::Modifiers::none());
+        assert_eq!(cx.read(|cx| shell.read(cx).error.clone()), None);
     }
 
     /// Setting another login up changes nothing for the open connection.

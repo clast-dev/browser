@@ -288,6 +288,9 @@ pub(crate) enum ServersEvent {
     Removed(ServerId),
     /// Something did not work, in words for the person.
     Failed(String),
+    /// The person asks a server that failed again: what went wrong before is
+    /// over.
+    TryAgain,
     /// The form closed and has no use for the keys any more.
     Closed,
 }
@@ -830,6 +833,7 @@ impl ServersView {
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.servers
                                         .update(cx, |servers, cx| servers.try_again(id, cx));
+                                    cx.emit(ServersEvent::TryAgain);
                                 })),
                         ),
                     )
@@ -958,6 +962,7 @@ mod tests {
                     ServersEvent::Watch(tab) => ServersEvent::Watch(tab.clone()),
                     ServersEvent::Removed(server) => ServersEvent::Removed(*server),
                     ServersEvent::Failed(why) => ServersEvent::Failed(why.clone()),
+                    ServersEvent::TryAgain => ServersEvent::TryAgain,
                     ServersEvent::Closed => ServersEvent::Closed,
                 });
             })
