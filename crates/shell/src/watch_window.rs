@@ -35,6 +35,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 mod address;
+mod agent_files;
 mod background;
 mod files;
 mod history;
@@ -51,7 +52,9 @@ mod suggestions;
 mod usage;
 
 use address::{AddressBar, Shortcut};
+use agent_files::asks_mark;
 use background::Background;
+use files::Files;
 use home::{HomeWindow, Selected};
 use notes::Notes;
 use own::OwnDriver;
@@ -727,6 +730,9 @@ struct WatchWindow {
     middle_down: bool,
     composer: Composer,
     composing_in: Composition,
+    /// The last key only started or went on with a sequence, such as that of
+    /// the Compose key, which types something at its end.
+    in_sequence: bool,
     prompt: Option<Prompt>,
     dialog_input: DialogInput,
     /// Scrolls a dialog's message, or the whole dialog in a low page area.
@@ -771,6 +777,10 @@ struct WatchWindow {
     /// element, and its tabs take notes.
     chromium: bool,
     notes: Notes,
+    /// What agents' tabs want to save and to read: those of the watched
+    /// session, if it is on this computer, and then what is left of others.
+    files: Vec<Entity<Files>>,
+    files_events: Vec<Subscription>,
     _recording_events: [Subscription; 2],
     send: mpsc::UnboundedSender<Command>,
     /// The watch and drive tasks of `tab`.
@@ -799,7 +809,11 @@ impl WatchWindow {
             // view only seconds later. The person's control ends right here.
             let view = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| {
-                view.update(cx, |view, cx| view.detach(window, cx)).ok();
+                view.update(cx, |view, cx| {
+                    view.detach(window, cx);
+                    view.stop_files(cx);
+                })
+                .ok();
                 true
             });
             focus.focus(window, cx);
@@ -808,6 +822,9 @@ impl WatchWindow {
             link.tasks
                 .spawn(poll_tabs(link.service(), link.session.clone(), listed));
         }
+        // GPUI forgets the sequence too.
+        cx.observe_window_activation(window, |view, _, _| view.in_sequence = false)
+            .detach();
         let connection = link.open(&tab);
         let notes = Notes::new(false, window, cx);
         let recording = cx.new(|_| RecordingView::default());
@@ -838,6 +855,7 @@ impl WatchWindow {
             middle_down: false,
             composer: Composer::default(),
             composing_in: Composition::default(),
+            in_sequence: false,
             prompt: None,
             dialog_input: DialogInput::default(),
             message_scroll: ScrollHandle::new(),
@@ -863,6 +881,8 @@ impl WatchWindow {
             pick_at: None,
             chromium: false,
             notes,
+            files: Vec::new(),
+            files_events: Vec::new(),
             _recording_events: recording_events,
             send: connection.send.clone(),
             tasks: Vec::new(),
@@ -874,6 +894,7 @@ impl WatchWindow {
         view.attach(connection, window, cx);
         if !own {
             view.listen_for_tabs(tab_updates, window, cx);
+            view.start_files(window, cx);
             match &view.link.server {
                 None => view.learn_session(cx),
                 Some(on) => {
@@ -1149,8 +1170,11 @@ impl WatchWindow {
         self.address_bar.reset();
         self.clear_strip_notice();
         self.after_hand_back = None;
+        self.stop_files(cx);
         self.ended = Some(message);
         self.ended_closed = false;
+        // What still runs is told here, too.
+        self.start_files(window, cx);
         self.stop_notes(window, cx);
     }
 
@@ -1317,6 +1341,7 @@ impl WatchWindow {
             _ if unsent.is_some() => unsent,
             _ => {
                 self.detach(window, cx);
+                self.stop_files(cx);
                 self.recording
                     .update(cx, |recording, cx| recording.discard(window, cx));
                 let chosen = match target {
@@ -1376,10 +1401,14 @@ impl WatchWindow {
         }
         self.detach(window, cx);
         self.tab = Tab(tab.id.clone());
-        self.ended = None;
+        let ended = self.ended.take().is_some();
         self.recording_error = None;
         self.pick_at = None;
         self.control = Control::default();
+        match ended {
+            true => self.start_files(window, cx),
+            false => self.show_files(cx),
+        }
         self.pending = None;
         self.press = None;
         self.composer.cancel();
@@ -1583,6 +1612,7 @@ impl WatchWindow {
     fn control_changed(&mut self, control: Control, window: &mut Window, cx: &mut App) {
         let closed = self.control.dialog.is_some() && control.dialog.is_none();
         self.update_control(control, window);
+        self.show_files(cx);
         if closed {
             self.reply_after_dialog(window, cx);
         }
@@ -1795,6 +1825,7 @@ impl WatchWindow {
             .track_scroll(&self.strip_scroll)
             .children(tabs.iter().map(|tab| {
                 let watched = tab.id == self.tab.0;
+                let asks = self.asks_for_files(&tab.id, cx);
                 let target = tab.clone();
                 div()
                     .id(SharedString::from(tab.element_id()))
@@ -1815,7 +1846,11 @@ impl WatchWindow {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.switch_to(&target, window, cx);
                     }))
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .child(tab.label.clone())
+                    .when(asks, |button| button.child(asks_mark()))
             }))
     }
 
@@ -2792,11 +2827,29 @@ impl Render for WatchWindow {
                 if event.prefer_character_input {
                     return;
                 }
-                // The input method's while it composes, and a focused
-                // button's of the window.
-                if is_space(&event.keystroke)
-                    && !(view.composer.marked().is_empty() && view.focus.is_focused(window))
-                {
+                let after_sequence =
+                    std::mem::replace(&mut view.in_sequence, in_sequence(&event.keystroke));
+                // The input method's while it composes, or ends what it
+                // composed for another field, and a focused button's of the
+                // window.
+                let types = view.composer.marked().is_empty()
+                    && !view.composing_in.left_behind(view.field())
+                    && view.focus.is_focused(window);
+                if is_space(&event.keystroke) && !types {
+                    return;
+                }
+                if types
+                    && !after_sequence
+                    && let Some(text) = typed(&event.keystroke, cfg!(windows)) {
+                    // GPUI leaves Shift out of a sign's keystroke.
+                    let shift = event.keystroke.modifiers.shift || window.modifiers().shift;
+                    let key = Press {
+                        key: true,
+                        shift,
+                        ..Press::default()
+                    };
+                    view.input_with(DriveInput::Text { text }, key);
+                    cx.stop_propagation();
                     return;
                 }
                 match key_input(&event.keystroke) {
@@ -2838,6 +2891,7 @@ impl Render for WatchWindow {
             .child(self.with_notes(page, window, cx))
             .children(self.capture_viewer())
             .children(over)
+            .children(self.low_files_card(window, cx))
     }
 }
 
@@ -2936,6 +2990,7 @@ fn held_keys(held: Modifiers) -> Press {
         middle: false,
         platform: held.control && !held.alt,
         shift: held.shift,
+        key: false,
     }
 }
 
@@ -2950,6 +3005,40 @@ enum KeyInput {
 /// screen sends it under Wayland.
 fn is_space(stroke: &Keystroke) -> bool {
     matches!(stroke.key.as_str(), "space" | " ")
+}
+
+/// The character that the key alone types, in a page that composes nothing.
+/// On Windows an accent of a dead key before it shows only in the text, which
+/// then is not the key's own. The system must get that key, or the accent
+/// stays for the next one.
+fn typed(stroke: &Keystroke, windows: bool) -> Option<String> {
+    let text = stroke.key_char.as_ref()?;
+    let one = text.parse::<char>().is_ok_and(|c| !c.is_control());
+    let own = !windows || text.to_lowercase() == stroke.key.to_lowercase();
+    (one && own && !is_space(stroke) && stroke.modifiers.is_subset_of(&Modifiers::shift()))
+        .then(|| text.clone())
+}
+
+/// Whether the key types nothing yet, though it has a character of its own or
+/// is there to compose one. GPUI marks no text for some of these, as for the
+/// Compose key.
+fn in_sequence(stroke: &Keystroke) -> bool {
+    // Of the number pad.
+    const SIGNS: [&str; 7] = [
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+        "decimal",
+        "separator",
+        "equal",
+    ];
+    let key = stroke.key.as_str();
+    let composes = key == "multi_key" || key.starts_with("dead_");
+    let types = key.chars().count() == 1 || is_space(stroke) || SIGNS.contains(&key);
+    (composes || types)
+        && stroke.key_char.is_none()
+        && stroke.modifiers.is_subset_of(&Modifiers::shift())
 }
 
 fn key_input(stroke: &Keystroke) -> Option<KeyInput> {
@@ -3364,6 +3453,7 @@ mod tests {
             middle,
             platform,
             shift,
+            key: false,
         };
         for (held, left) in [
             (Modifiers::none(), press(false, false, false)),
@@ -3604,6 +3694,170 @@ mod tests {
         inputs(cx);
         cx.update(|window, cx| window.dispatch_keystroke(stroke("space", " "), cx));
         assert_eq!(inputs(cx), [text(" ")], "the input method's");
+    }
+
+    #[gpui::test]
+    fn a_character_goes_to_the_page_as_its_key_unless_an_input_method_typed_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = watching(cx);
+        let (send, mut sent) = mpsc::unbounded_channel();
+        view.update_in(cx, |view, window, cx| {
+            view.chromium = true;
+            view.send = send;
+            let mut control = Control::default();
+            control.driving = true;
+            view.update_control(control, window);
+            view.focus.focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let mut inputs = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let mut inputs = Vec::new();
+            while let Ok(command) = sent.try_recv() {
+                match command {
+                    Command::Input(input) => inputs.push((input, Press::default())),
+                    Command::Press(input, press) => inputs.push((input, press)),
+                    _ => {}
+                }
+            }
+            inputs
+        };
+        let text = |text: &str, key, shift| {
+            let press = Press {
+                key,
+                shift,
+                ..Press::default()
+            };
+            (DriveInput::Text { text: text.into() }, press)
+        };
+        let key = |key: &str| (DriveInput::Key { key: key.into() }, Press::default());
+        let stroke = |stroke: &'static str, types: &str| Keystroke {
+            key_char: Some(types.into()),
+            ..Keystroke::parse(stroke).unwrap()
+        };
+        inputs(cx);
+        for (pressed, input) in [
+            (stroke("x", "x"), text("x", true, false)),
+            (stroke("shift-x", "X"), text("X", true, true)),
+            (stroke("/", "/"), text("/", true, false)),
+            // The system's keyboard on the screen.
+            (stroke("7", "7"), text("7", true, false)),
+            // A composed text of more than one character.
+            (stroke("x", "´x"), text("´x", false, false)),
+        ] {
+            cx.update(|window, cx| window.dispatch_keystroke(pressed.clone(), cx));
+            assert_eq!(inputs(cx), [input], "{pressed:?}");
+        }
+        // Linux shows the accent of a dead key until the letter comes.
+        view.update_in(cx, |view, window, cx| {
+            view.replace_and_mark_text_in_range(None, "´", None, window, cx);
+        });
+        inputs(cx);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("e", "é"), cx));
+        assert_eq!(inputs(cx), [text("é", false, false)]);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("e", "e"), cx));
+        assert_eq!(inputs(cx), [text("e", true, false)], "the next one");
+
+        // The Compose key, then a letter that GPUI names by what they type.
+        let compose = |cx: &mut VisualTestContext| {
+            // `dispatch_keystroke` would type the key's name.
+            let pressed = gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: Keystroke {
+                    key: "multi_key".into(),
+                    ..Keystroke::default()
+                },
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.update(|window, cx| window.dispatch_event(pressed, cx));
+        };
+        compose(cx);
+        assert_eq!(inputs(cx), []);
+        let accented = Keystroke {
+            key: "eacute".into(),
+            ..stroke("e", "é")
+        };
+        cx.update(|window, cx| window.dispatch_keystroke(accented, cx));
+        assert_eq!(inputs(cx), [text("é", false, false)]);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("e", "e"), cx));
+        assert_eq!(inputs(cx), [text("e", true, false)], "the next one");
+        // Another window had the keys before the sequence ended.
+        compose(cx);
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        inputs(cx);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("e", "e"), cx));
+        assert_eq!(inputs(cx), [text("e", true, false)], "after the window");
+
+        // The input method ends what it composed in another tab.
+        for left in [true, false] {
+            for (typed, input) in [("x", text("x", true, false)), (" ", key("Space"))] {
+                view.update(cx, |view, _| {
+                    if left {
+                        view.composing_in.composed(Some(Field::Page), true);
+                        view.composing_in.switch_tab();
+                    }
+                });
+                let key = if typed == " " { "space" } else { typed };
+                cx.update(|window, cx| window.dispatch_keystroke(stroke(key, typed), cx));
+                let went = inputs(cx);
+                assert_eq!(went, if left { vec![] } else { vec![input] }, "{typed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_without_its_character_goes_on_with_a_sequence() {
+        let stroke = |key: &str, types: Option<&str>, modifiers| Keystroke {
+            key: key.into(),
+            key_char: types.map(Into::into),
+            modifiers,
+        };
+        let none = Modifiers::none();
+        for (stroke, goes_on) in [
+            (stroke("multi_key", None, none), true),
+            (stroke("dead_currency", None, none), true),
+            (stroke("'", None, none), true),
+            (stroke("space", None, none), true),
+            (stroke("divide", None, none), true),
+            (stroke("'", Some("'"), none), false),
+            (stroke("c", None, Modifiers::control()), false),
+            (stroke("left", None, none), false),
+            (stroke("enter", None, none), false),
+        ] {
+            assert_eq!(in_sequence(&stroke), goes_on, "{stroke:?}");
+        }
+    }
+
+    #[test]
+    fn a_dead_keys_letter_on_windows_is_the_systems() {
+        let typed = |key: &str, types: &str, windows| {
+            let stroke = Keystroke {
+                key: key.into(),
+                key_char: Some(types.into()),
+                modifiers: Modifiers::default(),
+            };
+            super::typed(&stroke, windows).is_some()
+        };
+        for (key, types, linux, windows) in [
+            ("e", "e", true, true),
+            ("e", "é", true, false),
+            // Caps Lock, and the letter of a German keyboard: Windows names
+            // it in upper case, Linux by its place on a US one.
+            ("a", "A", true, true),
+            ("Ä", "ä", true, true),
+            ("'", "ä", true, false),
+            // The number pad on Linux.
+            ("add", "+", true, false),
+            ("space", " ", false, false),
+            ("space", "´", false, false),
+            ("enter", "\r", false, false),
+        ] {
+            assert_eq!(typed(key, types, false), linux, "{key} {types} on Linux");
+            assert_eq!(typed(key, types, true), windows, "{key} {types} on Windows");
+        }
     }
 
     #[test]

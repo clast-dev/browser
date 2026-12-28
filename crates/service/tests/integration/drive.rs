@@ -1788,3 +1788,30 @@ async fn a_press_tells_the_engine_its_button_and_keys() {
         ]
     );
 }
+
+/// #1073: only one character is typed with a key.
+#[tokio::test]
+async fn a_typed_character_reaches_the_engine_with_its_key() {
+    let env = start().await;
+    let (session, tab) = (&env.session, &env.tab);
+    let mut driver = env.owner().await;
+    let key = Press {
+        key: true,
+        shift: true,
+        ..Press::default()
+    };
+    let text = |text: &str| DriveInput::Text { text: text.into() };
+    for input in [text("ab"), text("\n"), click(1.0, 2.0)] {
+        let refused = driver.browser().drive_press(session, tab, input, key).await;
+        assert_eq!(code(refused), Some(ErrorCode::BadRequest));
+    }
+    assert!(env.lines("drive_").is_empty());
+
+    let sent = driver.browser().drive_press(session, tab, text("Ä"), key);
+    sent.await.unwrap();
+    driver.browser().drive_end(session, tab).await.unwrap();
+    assert_eq!(
+        env.lines("drive_"),
+        ["drive_press t1 shift key", "drive_text t1 Ä"]
+    );
+}
