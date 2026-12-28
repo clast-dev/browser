@@ -99,12 +99,30 @@ async fn sent(
             client.browser().drive(session, tab, pick).await?;
             Sent::Done
         }
-        input => client
-            .browser()
-            .drive_press(session, tab, input, press)
-            .await?
-            .map_or(Sent::Done, Sent::Popup),
+        input => {
+            let space = matches!(&input, DriveInput::Key { key } if is_space(key));
+            let popup = match client
+                .browser()
+                .drive_press(session, tab, input, press)
+                .await
+            {
+                // A service from before the key refuses it. It can still
+                // type the space.
+                Err(Error::Rejected(body) | Error::Service(body))
+                    if space && body.code == ErrorCode::BadRequest =>
+                {
+                    let text = DriveInput::Text { text: " ".into() };
+                    client.browser().drive_popups(session, tab, text).await?
+                }
+                popup => popup?,
+            };
+            popup.map_or(Sent::Done, Sent::Popup)
+        }
     })
+}
+
+fn is_space(key: &str) -> bool {
+    matches!(key, "Space" | "Shift+Space")
 }
 
 fn cancel_composition() -> DriveInput {

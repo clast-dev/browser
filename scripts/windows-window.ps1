@@ -381,6 +381,12 @@ try {
   Await 'the page gets the first key' { MarkerIsBlue } | Out-Null
   [Desk]::Press(0x49)
   Await 'the page gets the second key' { (FindPage) -and -not (MarkerIsBlue) } | Out-Null
+  # Space types in a field and presses a button. This one runs the marker
+  # through other colors than the two of the field.
+  [Desk]::Press(0x20)
+  Await 'Space types in the field' { MarkerIsBlue } | Out-Null
+  [Desk]::Press(0x09); [Desk]::Press(0x09); [Desk]::Press(0x20)
+  Await 'Space presses the button' { -not (FindPage) } | Out-Null
   Capture 'own-page'
   $seen = Browser tabs
   Check 'the agent lists its own tab only' (([regex]::Matches($seen, 'linux-watch\.html')).Count -eq 1) $seen

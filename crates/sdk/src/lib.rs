@@ -2081,7 +2081,7 @@ impl NoteClaims {
         self.close_reason
     }
 
-    /// The next event: [`Event::NoteChanged`] on a claimed tab,
+    /// The next event: [`Event::NoteChanged`] or [`Event::NoteGroupChanged`] on a claimed tab,
     /// [`Event::TabClosed`] for a claimed tab, also when its browser exited
     /// (its claim ended), or [`Event::Lagged`].
     /// `None` once the service closed the connection. Cancellation safe.

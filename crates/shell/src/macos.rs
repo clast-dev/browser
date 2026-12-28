@@ -585,7 +585,7 @@ async fn drive(
                 event = session.recv() => {
                     let event = event?;
                     if let SessionEvent::Browser(event) = &event {
-                        if matches!(event, Event::NoteChanged { .. }) {
+                        if matches!(event, Event::NoteChanged { .. } | Event::NoteGroupChanged { .. }) {
                             sweep = None;
                         }
                         // The agents' pointer is not the person's: it goes

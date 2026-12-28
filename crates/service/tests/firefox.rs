@@ -510,6 +510,79 @@ async fn a_group_of_firefox_notes_is_answered_in_parts() {
     }
 }
 
+#[tokio::test]
+async fn linked_firefox_notes_on_explicit_refs_keep_separate_captures() {
+    use clast_browser_sdk::{NoteImage, NoteStatus};
+
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let url = format!("{base}/note-group.html");
+    let tab = agent.open_tab(Some(&url)).await.unwrap();
+    let page = agent.snapshot(&tab).await.unwrap();
+    for (name, words) in [
+        ("Save", "Make Save taller"),
+        ("Archive", "Make Archive wider"),
+    ] {
+        let r = ref_of(&page.content.text, &format!("button \"{name}\""));
+        agent
+            .notes()
+            .create_note(&tab, &r, page.revision, words, true)
+            .await
+            .unwrap();
+    }
+    let sent = agent.notes().send_tab_notes(&tab).await.unwrap();
+    let ids = sent
+        .iter()
+        .map(|note| note.note.clone())
+        .collect::<Vec<_>>();
+    let linked = owner
+        .notes()
+        .link_notes_in(&grant.workspace, &ids)
+        .await
+        .unwrap();
+    assert!(
+        linked
+            .iter()
+            .all(|note| note.group.as_ref() == Some(&ids[0]))
+    );
+    agent.navigate(&tab, &url).await.unwrap();
+
+    let mut shots = Vec::new();
+    for note in linked {
+        let request = note.request_revision.unwrap();
+        agent
+            .notes()
+            .acknowledge_note_at(&note.note, request)
+            .await
+            .unwrap();
+        let answer = agent
+            .notes()
+            .answer_note_once(&note.note, request, "Changed both")
+            .await
+            .unwrap();
+        assert_eq!(answer.group.as_ref(), Some(&ids[0]));
+        assert_eq!(answer.status, NoteStatus::Answered);
+        assert!(!answer.answer.unwrap().element_missing);
+        let shot = agent
+            .notes()
+            .note_image(&note.note, NoteImage::Answer)
+            .await
+            .unwrap();
+        assert!(shot.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        shots.push(shot.png);
+    }
+    assert_ne!(shots[0], shots[1]);
+}
+
 /// The owner at the tab picks what no snapshot numbers, for a note on it. A
 /// client that leaves ends its pick.
 #[tokio::test]

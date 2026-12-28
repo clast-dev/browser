@@ -596,7 +596,7 @@ async fn subscription(
     loop {
         let missed = match events.recv().await {
             Ok(record) => {
-                let Some(event) = view.filter(record.event) else {
+                let Some(event) = view.filter(record) else {
                     continue;
                 };
                 if output.subscription(event_packet(id, event)?) {
@@ -942,6 +942,7 @@ mod tests {
         let record = Recorded {
             event: closed(),
             exit: None,
+            group: None,
         };
         assert_eq!(claim_events(&claims, 1, &view, record), [closed()]);
     }
@@ -966,6 +967,7 @@ mod tests {
                 tab: "other".into(),
             },
             exit: None,
+            group: None,
         };
         assert!(sender.send(event.clone()).is_ok());
         assert!(sender.send(event).is_ok());
