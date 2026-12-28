@@ -336,7 +336,7 @@ fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
         assert!(person.cx.debug_bounds(here_only).is_none(), "{here_only}");
     }
     watched.update_in(person.cx, |view, window, cx| {
-        assert!(!view.chromium && view.state_dir.is_none());
+        assert!(!view.chromium);
         // Nor do they start in another way.
         view.start_notes(window, cx);
         view.record(cx);

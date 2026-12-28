@@ -708,7 +708,7 @@ struct WatchWindow {
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
     address_bar: AddressBar,
-    /// Where `search.engine` is set. None for a tab on a server.
+    /// Where the person's `search.engine` is set, also for a tab on a server.
     state_dir: Option<PathBuf>,
     /// The document the last press or key was for, and a popup it opens.
     input_revision: Cell<u64>,
@@ -797,7 +797,7 @@ impl WatchWindow {
             focus,
             tab,
             tabs: None,
-            state_dir: link.here().and_then(|here| here.state_dir.clone()),
+            state_dir: link.home.state_dir.clone(),
             link,
             frame: None,
             ended: None,
