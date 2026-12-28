@@ -10,7 +10,7 @@ use gpui_component::{
 };
 
 use super::theme;
-use crate::DevServers;
+use crate::{DevServers, TabRow};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Layout {
@@ -65,6 +65,8 @@ enum Listing {
 pub(crate) struct HomeView {
     layout: Layout,
     listing: Listing,
+    /// The text the listing was last filtered by.
+    query: String,
     /// The address of the site the arrow keys chose.
     selected: Option<String>,
     /// The window can open a site.
@@ -79,13 +81,15 @@ impl HomeView {
         Self {
             layout: Layout::load(dir),
             listing: Listing::Message(LOOKING),
+            query: String::new(),
             selected: None,
             acts: false,
         }
     }
 
     /// Shows the servers that match `query`, the text in the address field.
-    /// `title` names the open page at an address.
+    /// Another text starts over without a chosen site. `title` names the open
+    /// page at an address.
     pub fn show<'a>(
         &mut self,
         servers: &DevServers,
@@ -94,6 +98,10 @@ impl HomeView {
         acts: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.query != query {
+            self.query = query.to_owned();
+            self.clear_selected(cx);
+        }
         let listing = listing(servers, title, query);
         if (&self.listing, self.acts) != (&listing, acts) {
             self.listing = listing;
@@ -277,6 +285,18 @@ impl Render for HomeView {
     }
 }
 
+/// The title of the page that a tab of `tabs` shows at `url`.
+pub(crate) fn page_title<'a>(tabs: &'a [TabRow], url: &str) -> Option<&'a str> {
+    let url = url.trim_end_matches('/');
+    let tab = tabs.iter().find(|tab| {
+        !tab.loading
+            && tab.navigation_error.is_none()
+            && tab.url.trim_end_matches('/') == url
+            && !tab.title.trim().is_empty()
+    });
+    tab.map(|tab| tab.title.as_str())
+}
+
 const LOOKING: &str = "Looking for local dev servers…";
 
 fn listing<'a>(
@@ -437,6 +457,31 @@ mod tests {
             view.show(&DevServers::Unavailable, |_| None, "", true, cx);
             assert!(!view.step(true, cx));
         });
+    }
+
+    #[gpui::test]
+    fn another_text_drops_the_chosen_site(cx: &mut TestAppContext) {
+        let (view, _, cx) = home(cx);
+        view.update(cx, |view, cx| {
+            assert!(view.step(true, cx));
+            view.show(&servers(), |_| None, "", true, cx);
+            assert!(view.selected().is_some(), "the same text");
+            view.show(&servers(), |_| None, "3001", true, cx);
+            assert_eq!(view.selected(), None);
+        });
+    }
+
+    #[test]
+    fn a_site_is_named_after_the_page_a_tab_shows_there() {
+        let mut tab = TabRow::new(clast_browser_sdk::Tab("t1".into()));
+        tab.url = "http://localhost:3001/".into();
+        tab.title = "Atlas".into();
+        let title = |tab: &TabRow| {
+            page_title(std::slice::from_ref(tab), "http://localhost:3001").map(str::to_owned)
+        };
+        assert_eq!(title(&tab).as_deref(), Some("Atlas"));
+        tab.loading = true;
+        assert_eq!(title(&tab), None);
     }
 
     #[gpui::test]

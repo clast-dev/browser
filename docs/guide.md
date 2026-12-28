@@ -61,6 +61,23 @@ on the watch banner when you're done. An agent can also call `request_human`
 to ask for your help on its tab. See [Watching a tab](reference.md#watching-a-tab) and
 [Takeover](reference.md#takeover).
 
+## Browse in tabs of your own on Linux and Windows
+
+In the window's session list, choose **Your tabs** or press Ctrl+T. Your tabs
+run in Chromium, in a session of their own that no agent joins. The list on
+the left has your tabs, and **Agent sessions** above it goes back to the
+agents. Your tabs stay open meanwhile.
+
+| What you want to do | Where to start |
+| --- | --- |
+| Go somewhere | Type an address or a search, or pick a suggestion with the arrows and Enter or with the pointer. The start page lists the dev servers on this computer. |
+| Search a site directly | Add a search engine and a keyword in **Settings → Search**, then type the keyword and the query. |
+| Use the keyboard | Ctrl+T and Ctrl+W open and close a tab, Ctrl+Tab and Ctrl+Shift+Tab switch. Ctrl+L goes to the address, Alt+Left and Alt+Right through the history, and F5 or Ctrl+R reloads. |
+
+Your tabs and their sign-ins last until you quit the app or the service stops.
+Downloads and file pickers do not work in them yet, and you cannot annotate
+their pages or hand them to an agent.
+
 ## Find your way around the Mac app
 
 | What you want to do | Where to start |

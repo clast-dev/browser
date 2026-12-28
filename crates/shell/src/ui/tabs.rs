@@ -55,6 +55,36 @@ pub(crate) struct TabItem {
     pub closable: bool,
 }
 
+impl TabItem {
+    /// The row of a tab of the window's own workspace. `holder` is the agent
+    /// its notes go to.
+    pub(crate) fn of_window(
+        row: &TabRow,
+        holder: Option<&str>,
+        asleep: bool,
+        active: bool,
+    ) -> Self {
+        let label = tab_label(row);
+        Self {
+            target: TabTarget {
+                tab: row.tab.clone(),
+                kind: TabKind::Window,
+            },
+            tooltip: tab_tooltip(row, holder, &label, asleep),
+            label,
+            url: row.url.clone(),
+            agents: row.agents().map(|agent| agent.mark.clone()).collect(),
+            claimed: holder.is_some(),
+            held: row.held_by_you,
+            asks: false,
+            asleep,
+            loading: row.loading,
+            active,
+            closable: true,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TabsFacts {
     pub rows: Vec<TabItem>,
@@ -90,6 +120,10 @@ pub(crate) struct TabsView {
     facts: TabsFacts,
     scroll: ScrollHandle,
     hint: TabsHint,
+    new_tab: &'static str,
+    close_tab: &'static str,
+    /// The window opens tabs in more than one engine.
+    engines: bool,
 }
 
 impl EventEmitter<TabsEvent> for TabsView {}
@@ -101,7 +135,22 @@ impl TabsView {
             scroll: ScrollHandle::new(),
             hint: hint
                 .unwrap_or(|text, _, window, cx| Tooltip::new(text.to_owned()).build(window, cx)),
+            new_tab: "New tab (⌘T)",
+            close_tab: "Close tab (⌘W)",
+            engines: true,
         }
+    }
+
+    /// For a window whose keys are not the Mac's.
+    pub(crate) fn with_hints(mut self, new_tab: &'static str, close_tab: &'static str) -> Self {
+        (self.new_tab, self.close_tab) = (new_tab, close_tab);
+        self
+    }
+
+    /// For a window that opens tabs in one engine only.
+    pub(crate) fn with_one_engine(mut self) -> Self {
+        self.engines = false;
+        self
     }
 
     pub(crate) fn set_facts(&mut self, facts: TabsFacts) {
@@ -138,7 +187,7 @@ impl TabsView {
             .child(
                 self.hinted(
                     "new-tab-hint",
-                    "New tab (⌘T)",
+                    self.new_tab,
                     place,
                     Button::new("new-tab")
                         .ghost()
@@ -150,15 +199,17 @@ impl TabsView {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(TabsEvent::NewTab))),
                 )
                 .debug_selector(|| "new-tab-hint".into())
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.emit(TabsEvent::EngineMenu(anchor.get().bottom_left()));
-                    }),
-                ),
+                .when(self.engines, |button| {
+                    button.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(TabsEvent::EngineMenu(anchor.get().bottom_left()));
+                        }),
+                    )
+                }),
             )
-            .child(
+            .children(self.engines.then(|| {
                 self.hinted(
                     "new-tab-engine-hint",
                     "New tab in another engine",
@@ -176,8 +227,8 @@ impl TabsView {
                             cx.emit(TabsEvent::EngineMenu(dropped.get().bottom_left()));
                         })),
                 )
-                .debug_selector(|| "new-tab-engine-hint".into()),
-            )
+                .debug_selector(|| "new-tab-engine-hint".into())
+            }))
             .on_prepaint(move |bounds, _, _| measured.set(bounds))
     }
 
@@ -259,7 +310,7 @@ impl TabsView {
             // A sleeping tab shows its last screenshot until selected (#671).
             .when(item.asleep, |row| row.opacity(0.55));
         let place = HintPlace::Sidebar(self.facts.width);
-        let (hint, tooltip) = (self.hint, item.tooltip.clone());
+        let (hint, tooltip, close_tab) = (self.hint, item.tooltip.clone(), self.close_tab);
         let title = move |window: &mut Window, cx: &mut App| hint(&tooltip, place, window, cx);
         if self.facts.collapsed {
             row.justify_center()
@@ -333,9 +384,7 @@ impl TabsView {
                         .id("close-hint")
                         .debug_selector(|| cross.clone())
                         .when(item.closable, |slot| {
-                            slot.tooltip(move |window, cx| {
-                                hint("Close tab (⌘W)", place, window, cx)
-                            })
+                            slot.tooltip(move |window, cx| hint(close_tab, place, window, cx))
                         })
                         .flex_shrink_0()
                         // The active row keeps its close button; others show it on hover.
@@ -681,6 +730,28 @@ mod tests {
         let at = cx.debug_bounds(selector).expect(selector).center();
         cx.simulate_click(at, Modifiers::none());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_window_with_one_engine_offers_no_other(cx: &mut TestAppContext) {
+        cx.update(crate::ui::init);
+        let (_, cx) = cx.add_window_view(|_, _| TabsView::new(None).with_one_engine());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("new-tab-hint").is_some());
+        assert!(cx.debug_bounds("new-tab-engine-hint").is_none());
+    }
+
+    #[test]
+    fn a_row_of_the_service_says_what_its_tab_does() {
+        let mut row = TabRow::new(Tab("t1".into()));
+        assert_eq!(TabItem::of_window(&row, None, false, true).label, "New tab");
+        row.url = "https://example.test/".into();
+        row.title = "Atlas".into();
+        row.loading = true;
+        let item = TabItem::of_window(&row, Some("Claude Code"), false, false);
+        assert_eq!(item.label, "Atlas");
+        assert_eq!(item.tooltip, "Atlas (notes go to Claude Code)");
+        assert!(item.loading && item.claimed && item.closable && !item.active);
     }
 
     #[gpui::test]
