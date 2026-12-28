@@ -121,6 +121,10 @@ pub enum Capability {
     /// A person's input at viewport points and a live frame stream of the
     /// tab (`Context::drive`, `Context::frames`).
     Drive,
+    /// Take the keys held with a person's press and the middle button
+    /// (`Context::drive_press`). Without it a press has no keys, and the middle
+    /// button is refused.
+    DrivePress,
     /// Copy a site's cookies into a context and delete them again
     /// (`Context::copy_cookies`, `Context::delete_cookies`).
     SiteCookies,
@@ -188,6 +192,7 @@ impl Capability {
             Capability::Accessibility => "accessibility",
             Capability::Stats => "stats",
             Capability::Drive => "drive",
+            Capability::DrivePress => "drive_press",
             Capability::SiteCookies => "site_cookies",
             Capability::LocalCertificates => "local_certificates",
             Capability::RequestRules => "request_rules",

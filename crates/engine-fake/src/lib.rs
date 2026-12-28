@@ -170,6 +170,7 @@ impl Engine for DrivingEngine {
             Capability::Pointer,
             Capability::Screenshot,
             Capability::Drive,
+            Capability::DrivePress,
             Capability::Dialogs,
         ]
     }

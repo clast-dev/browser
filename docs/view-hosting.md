@@ -398,7 +398,10 @@ must reach its own tab. An input with `undo` closes what the person left open
 in a tab, such as a composition or a held button. It can come after they went on
 to another tab, so it must not leave the focus in this one. Only a host that
 also declares `pick_extend` gets a click with `extend` (Shift held during a
-pick); any other gets a plain click, because it could not read the field.
+pick); any other gets a plain click, because it could not read the field. In the
+same way only a host that declares `drive_press` gets a `press`: the Ctrl and
+Shift held with the button, or the middle button. Without it a press goes out as
+a plain one, and a middle click is refused.
 
 The fixture checks typed `Unsupported` errors for trace and recording.
 Request mocking is outside the engine and socket APIs. The fixture checks
