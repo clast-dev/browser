@@ -495,7 +495,7 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
     };
     // Opened before the server answered: the list shows until it does, and
     // stays when the person went on to something there.
-    for goes_on in [true, false] {
+    for goes_on in [Some("up"), Some("enter"), None] {
         person.servers.update(person.cx, |servers, cx| {
             servers.ask_again(servers.id_of(&two.name).unwrap(), cx);
         });
@@ -504,14 +504,14 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
         app.run_until_parked();
         app.update(|cx| background.follow(cx));
         let home = person.home();
-        if goes_on {
-            person.press("up");
+        if let Some(key) = goes_on {
+            person.press(key);
         }
         answers(&mut person, [true, true]);
         let app: &mut TestAppContext = person.cx;
         app.update(|cx| background.follow(cx));
         app.run_until_parked();
-        if goes_on {
+        if goes_on.is_some() {
             assert_eq!(person.home(), home);
             continue;
         }

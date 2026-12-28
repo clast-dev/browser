@@ -344,8 +344,7 @@ impl HomeWindow {
 
     /// Whether the person did nothing since the list opened on `server`.
     pub(super) fn rests_on(&self, server: &Chosen, cx: &gpui::App) -> bool {
-        let servers = self.servers.read(cx);
-        servers.chosen() == Some(server) && !servers.is_asking()
+        self.servers.read(cx).rests_on(server, cx)
     }
 
     fn choose(&self, selected: Option<Selected>, cx: &mut Context<Self>) {

@@ -761,6 +761,13 @@ impl ServersView {
         self.chosen.as_ref()
     }
 
+    /// Whether `server` is chosen and unfolded, and no form is open.
+    pub fn rests_on(&self, server: &Chosen, cx: &App) -> bool {
+        self.chosen.as_ref() == Some(server)
+            && self.form.is_none()
+            && self.servers.read(cx).is_open(server.server.0)
+    }
+
     /// Chooses this server or session, or none.
     pub fn choose(&mut self, chosen: Option<Chosen>, cx: &mut Context<Self>) {
         for section in &self.sections {

@@ -6,23 +6,22 @@
 
 use std::rc::Rc;
 
-use clast_browser_sdk::Tab;
 use gpui::{App, Context, Entity, FocusHandle, Subscription, Window, prelude::*};
 
 use super::control::OnScreen;
 use super::sidebar_hint::{self, Place};
 use super::{Installed, Shell};
-use crate::ui::servers::{AskedOn, ServerId, ServersEvent, ServersView, app_servers};
+use crate::ui::servers::{AskedOn, ServersEvent, ServersView, app_servers};
 use crate::ui::sessions::SECTION_HEIGHT;
 
-/// The server, session and tab, and whether the person drives it.
-type Watched = Option<(Option<ServerId>, String, Tab, bool)>;
+/// The tab on screen, and whether the person drives an agent's there.
+type Seen = Option<(OnScreen, bool)>;
 
 pub(super) struct ServersUi {
     pub(super) view: Entity<ServersView>,
     /// The alert the person opened, until its server says where that is, and
-    /// the tab they watched then.
-    pub(super) reveal: Option<(String, Watched)>,
+    /// what they saw then.
+    pub(super) reveal: Option<(String, Seen)>,
     _events: [Subscription; 2],
 }
 
@@ -109,29 +108,30 @@ impl Shell {
     pub(super) fn reveal_server_request(&mut self, alert: String, cx: &mut Context<Self>) {
         // The last alert the person opened counts.
         self.reveal = None;
-        let watched = self.watched_there();
+        let seen = self.seen();
         if let Some(servers) = &mut self.servers {
-            servers.reveal = Some((alert, watched));
+            servers.reveal = Some((alert, seen));
             self.try_reveal_on_server(cx);
         }
     }
 
-    fn watched_there(&self) -> Watched {
-        let (session, tab) = self.watched()?;
-        let server = self.watched_server().map(|on| on.id);
-        Some((server, session.to_owned(), tab.clone(), self.driving()))
+    fn seen(&self) -> Seen {
+        Some((self.on_screen()?, self.driving()))
     }
 
     fn try_reveal_on_server(&mut self, cx: &mut Context<Self>) {
-        let now = self.watched_there();
+        let now = self.seen();
         let Some(ui) = &mut self.servers else {
             return;
         };
-        // The person chose another tab since, or took control of this one.
-        let Some((alert, _)) = ui.reveal.take_if(|(_, then)| *then == now) else {
-            ui.reveal = None;
+        let Some((alert, then)) = ui.reveal.take() else {
             return;
         };
+        // The person chose another tab since, or took control of this one. A
+        // window that just opened gets its own tab only now.
+        if then.is_some() && then != now {
+            return;
+        }
         let servers = ui.view.read(cx).servers().clone();
         let Some(asked) = servers.read(cx).asked(&alert) else {
             return;
@@ -582,6 +582,27 @@ mod tests {
             });
             assert_eq!(watched(cx), chosen);
         }
+        // Another of the window's own tabs, with none watched.
+        let select = |cx: &mut TestAppContext, tab: &str| {
+            let tab = Tab(tab.into());
+            let select = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                shell.stop_watching(cx);
+                shell.connected = true;
+                shell.frame.opened(tab.clone());
+                shell.frame.tabs.select(&tab);
+                assert!(shell.on_screen().is_some());
+            };
+            window.update(cx, select).unwrap();
+        };
+        select(cx, "own1");
+        servers.update(cx, |servers, cx| servers.ask_again(second, cx));
+        open(cx, &ids[1]);
+        select(cx, "own2");
+        until(&runtime, cx, "the second server answers again", |cx| {
+            let heard = servers.read_with(cx, |servers, _| servers.heard());
+            heard.iter().all(|(_, said)| said.is_some())
+        });
+        assert_eq!(watched(cx), None);
         open(cx, &ids[0]);
         let local = window.update(cx, |shell, _, _| shell.reveal.is_some());
         assert!(!local.unwrap(), "the last alert counts");
