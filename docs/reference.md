@@ -3296,6 +3296,18 @@ pointer press and release calls make a plain pick. A workspace that
 does not report the `pick_extend` capability gets plain clicks and none of
 these keys.
 
+The Notes panel shows a group in one card. The coverage line counts open,
+answered and resolved targets. Choose a note ID to see that member's request,
+captures and history, and to scroll to its element. Its status mark also shows
+when the element is missing. Resolve each member after reviewing its answer.
+The shown member's original and returned pictures load first. Load earlier
+answers from **Show history**.
+
+When the editable members still have the same words, **Save for all** edits
+each one at its own request revision. **Only n2**, for example, saves only
+that member. If a member refuses the edit, the panel names it and keeps the
+words in the editor.
+
 1. `Client::notes().create_note(tab, ref, revision, text, screenshot)` (feature
    `unstable-notes`) pins a draft on
    an element from the snapshot or picker at the tab's current revision
@@ -3363,10 +3375,10 @@ these keys.
    note it answers has none. Every member is a note of its own: the agent takes
    it on, answers it and gets a reply at its own `request_revision`, and the
    person resolves it alone. Editing one gives only that one other words.
-   `answer_note_once` answers like `answer_note_at`, but a note that already
-   has the same answer to that request keeps it with its capture, so it can be
-   repeated for a whole group after one member failed. An older service
-   captures again.
+   `answer_note_once` answers like `answer_note_at`. A note that already has
+   the same answer to that request keeps it with its element capture. Repeating
+   the call tries again for a failed capture, a picture that exceeded the
+   storage limit, or a viewport fallback. An older service captures again.
 
 MCP `notes` shows the current request and earlier rounds in chronological
 order. Use the current `request_revision` to acknowledge or answer. All
@@ -3384,8 +3396,8 @@ shows one note in full. `note_ack` and `note_answer` take `notes`, a list of
 `{"note", "request_revision"}`, instead of `note`, and go through them one
 after the other. One that is refused, such as a changed request or a failed
 capture, does not stop the others: the reply names it and why, and is an error
-only when all were refused. A member that was answered keeps its answer when the
-call is repeated.
+only when all were refused. When the storage limit leaves a member without a
+picture, the reply names it and says the answer text was saved.
 
 With the `markers` capability, `Client::notes().set_note_markers(tab, note_ids)`
 replaces the tab's badges. Pass an empty list to clear them. The reply lists
@@ -3396,6 +3408,12 @@ changes during placement, the service resolves the anchors once more before
 returning `stale_revision` on a second race. Hosted WebKit draws the badges
 in a native view and clears them on navigation. See
 [view hosting](view-hosting.md) for geometry limits and compatibility.
+
+Notes on the same live element share a badge such as `n1 +1`. The open note
+comes first, and every member is listed in `drawn` or `hidden` and in a set
+in `together`. An agent's reply omits IDs it cannot see, including the person's
+private drafts. In the Notes panel, choose a note under **Also here** to open
+it on the shared element. The badge itself leaves clicks to the page.
 
 Chromium draws the badges in the page, on a [feature overlay](#feature-overlays)
 layer of their own. A watch and Chromium recordings show them. Screenshots,

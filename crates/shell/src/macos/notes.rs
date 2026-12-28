@@ -130,12 +130,7 @@ impl Shell {
             }
             NotesEvent::Act(action) => {
                 let sent = self.act_on_notes(action.clone(), cx);
-                if matches!(
-                    action,
-                    NotesAction::Edit { .. }
-                        | NotesAction::Reply { .. }
-                        | NotesAction::FollowUp { .. }
-                ) {
+                if action.submits_edit() {
                     view.update(cx, |view, cx| view.edit_dispatched(sent, cx));
                 }
                 if matches!(action, NotesAction::DropPick) {

@@ -11,7 +11,7 @@ use objc2::{rc::Retained, runtime::NSObject};
 use objc2_app_kit::{NSImageView, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSString};
 
-use super::buttons::find_button;
+use super::buttons::{find_button, find_button_by};
 use super::{
     Fixtures, ShellWindow, capture, chrome, click, enter_address, javascript, mounted, wait_for,
     wait_for_next_frame,
@@ -64,13 +64,32 @@ pub(super) async fn click_button(
     view: &NSView,
     title: &str,
 ) {
+    click_button_at(cx, window, view, title, false).await;
+}
+
+pub(super) async fn click_button_id(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    view: &NSView,
+    id: &str,
+) {
+    click_button_at(cx, window, view, id, true).await;
+}
+
+async fn click_button_at(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    view: &NSView,
+    name: &str,
+    by_id: bool,
+) {
     let native = view.window().unwrap();
     let content = native.contentView().unwrap();
     // Discard and playback resize the toolbar. Read the button's new
     // coordinates only once the preceding layout has reached AccessKit.
     wait_for_next_frame(cx, window).await;
-    let frame = wait_for(cx, title, |_| {
-        find_button(&content, true, &|name| name == title)
+    let frame = wait_for(cx, name, |_| {
+        find_button_by(&content, true, by_id, &|value| value == name)
     })
     .await;
     let screen = NSPoint::new(

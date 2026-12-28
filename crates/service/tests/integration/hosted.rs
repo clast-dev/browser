@@ -1652,7 +1652,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
         .unwrap();
     assert_eq!(reply.drawn, std::slice::from_ref(&note));
     assert!(reply.hidden.is_empty());
-    assert_eq!(reply.missing, [other, "absent".into()]);
+    assert_eq!(reply.missing, [other]);
     let call = host.log.lock().unwrap().last().unwrap().clone();
     assert_eq!(call.revision, Some(host.revision(&tab.0).await));
     let HostOp::SetMarkers { markers } = call.call else {
@@ -1695,6 +1695,65 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
         host.calls().pop().unwrap(),
         HostOp::SetMarkers { markers: vec![] }
     );
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn note_markers_merge_shared_elements_without_naming_a_private_draft() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut agent = env.client(&token).await;
+    let mut person = env.client(&env.host_token(&token)).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    let first = draft(&mut person, &tab, "First request").await;
+    let second = draft(&mut person, &tab, "Second request").await;
+    person.notes().send_tab_notes(&tab).await.unwrap();
+    let private = draft(&mut person, &tab, "Private request").await;
+    let ids = [first.clone(), second.clone(), private.clone()];
+    let outline = MarkerOutline::Note {
+        note: second.clone(),
+        reveal: true,
+    };
+
+    let placed = person
+        .notes()
+        .set_note_markers_outlined(&tab, &ids, Some(outline.clone()))
+        .await
+        .unwrap();
+    assert_eq!(placed.drawn, ids);
+    assert_eq!(
+        placed.together,
+        [vec![second.clone(), first.clone(), private.clone()]]
+    );
+    let HostOp::SetMarkers { markers } = host.calls().pop().unwrap() else {
+        panic!("expected marker replacement");
+    };
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].note, format!("{second} +2"));
+    assert!(markers[0].outline && markers[0].reveal);
+
+    host.hide_anchor.store(true, Ordering::SeqCst);
+    let placed = agent
+        .notes()
+        .set_note_markers_outlined(&tab, &ids, Some(outline.clone()))
+        .await
+        .unwrap();
+    assert!(placed.drawn.is_empty());
+    assert_eq!(placed.hidden, [first.clone(), second.clone()]);
+    assert_eq!(placed.together, [vec![second.clone(), first.clone()]]);
+    assert!(placed.missing.is_empty() && placed.elsewhere.is_empty());
+    let HostOp::SetMarkers { markers } = host.calls().pop().unwrap() else {
+        panic!("expected marker replacement");
+    };
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].note, format!("{second} +1"));
+    let placed_without_draft = agent
+        .notes()
+        .set_note_markers_outlined(&tab, &[first, second, "absent".into()], Some(outline))
+        .await
+        .unwrap();
+    assert_eq!(placed_without_draft, placed);
     host.quit().await;
 }
 

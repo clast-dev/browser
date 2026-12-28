@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use clast_browser_kit::tabs::Load;
 use clast_browser_sdk::{
-    Client, ErrorCode, Event, MarkerOutline, Note, NoteAnswer, NoteCapture, NoteImage, NoteMarkers,
-    NotePick, NoteStatus, Result, Screenshot, Tab, TabSummary,
+    Client, Error, ErrorCode, Event, MarkerOutline, Note, NoteAnswer, NoteCapture, NoteImage,
+    NoteMarkers, NotePick, NoteStatus, Result, Screenshot, Tab, TabSummary,
 };
-use tokio::task::JoinSet;
 use tokio::time::Instant;
+use tokio::{sync::mpsc, task::JoinSet};
 
 use crate::Session;
 
@@ -30,6 +30,10 @@ pub enum NotesAction {
         request_revision: u64,
         text: String,
     },
+    EditGroup {
+        members: Vec<(String, u64)>,
+        text: String,
+    },
     Reply {
         note: String,
         request_revision: u64,
@@ -49,6 +53,7 @@ pub enum NotesAction {
     },
     /// The reply being written goes without a new pick.
     DropPick,
+    LoadHistoryPicks(String),
     LoadRoundCapture {
         note: String,
         round: u64,
@@ -69,6 +74,13 @@ impl NotesAction {
     /// It starts a pick, which needs the person's pointer on the page.
     pub(crate) fn picks(&self) -> bool {
         matches!(self, Self::Annotate(_) | Self::PickAgain { .. })
+    }
+
+    pub(crate) fn submits_edit(&self) -> bool {
+        matches!(
+            self,
+            Self::Edit { .. } | Self::EditGroup { .. } | Self::Reply { .. } | Self::FollowUp { .. }
+        )
     }
 }
 
@@ -189,6 +201,7 @@ pub(super) struct MarkerUpdate {
 
 /// Note images fetched off the request connection. A connection error
 /// ends the batch and is shown; the next note refresh tries again.
+#[derive(Default)]
 pub(super) struct CaptureUpdate {
     pinned: Vec<(String, CaptureImage)>,
     picked: Vec<((String, u64), CaptureImage)>,
@@ -197,8 +210,16 @@ pub(super) struct CaptureUpdate {
     error: Option<clast_browser_sdk::Error>,
 }
 
+#[derive(Debug)]
+enum CurrentCapture {
+    Pinned(String),
+    Answer(String, NoteAnswer, u64),
+}
+
 pub(super) struct CaptureFetch {
     pub(super) jobs: JoinSet<CaptureUpdate>,
+    pub(super) visible: mpsc::UnboundedReceiver<CaptureUpdate>,
+    visible_tx: mpsc::UnboundedSender<CaptureUpdate>,
     /// Notes listed again while a batch ran; fetch once it finishes.
     stale: bool,
     requested_rounds: Vec<(String, u64)>,
@@ -207,8 +228,11 @@ pub(super) struct CaptureFetch {
 
 impl CaptureFetch {
     pub(super) fn new() -> Self {
+        let (visible_tx, visible) = mpsc::unbounded_channel();
         Self {
             jobs: JoinSet::new(),
+            visible,
+            visible_tx,
             stale: false,
             requested_rounds: Vec::new(),
             fetching_rounds: Vec::new(),
@@ -511,6 +535,7 @@ pub struct NotesFrame {
     notes: Vec<Note>,
     picker: HashMap<String, PickerState>,
     missing: HashMap<String, HashSet<String>>,
+    together: HashMap<String, Vec<Vec<String>>>,
     captures: HashMap<String, Capture>,
     /// Bumped when a note's image is invalidated, so a batch fetched
     /// before cannot restore the old image under an identical answer.
@@ -520,9 +545,11 @@ pub struct NotesFrame {
     pub(crate) loading_images: bool,
     /// The note whose element is shown and outlined ([`NotesAction::Open`]).
     opened: Option<String>,
+    group_selection: HashMap<String, String>,
     /// The immutable original, independent of later answers.
     pinned: HashMap<String, CaptureImage>,
     round_captures: HashMap<String, HashMap<u64, RoundCapture>>,
+    history_requested: HashSet<String>,
     repick: Option<Repick>,
     /// What was picked again for a request, by note and pick.
     picked: HashMap<(String, u64), CaptureImage>,
@@ -634,6 +661,55 @@ impl NotesFrame {
         &self.notes
     }
 
+    fn keep_edit(&mut self, saved: Note) {
+        if let Some(note) = self.notes.iter_mut().find(|note| note.note == saved.note) {
+            *note = saved;
+        } else {
+            self.notes.push(saved);
+        }
+    }
+
+    pub(crate) fn group_members<'a>(&'a self, note: &'a Note) -> impl Iterator<Item = &'a Note> {
+        self.notes.iter().filter(move |member| {
+            member.tab == note.tab && note.group.is_some() && member.group == note.group
+        })
+    }
+
+    pub(crate) fn selected_member(&self, group: &str) -> Option<&str> {
+        self.group_selection.get(group).map(String::as_str)
+    }
+
+    pub(crate) fn also_here(&self, note: &Note) -> impl Iterator<Item = &str> {
+        self.together
+            .get(&note.tab)
+            .into_iter()
+            .flatten()
+            .find(|members| members.contains(&note.note))
+            .into_iter()
+            .flatten()
+            .filter(move |id| **id != note.note && self.notes.iter().any(|note| &note.note == *id))
+            .map(String::as_str)
+    }
+
+    pub(super) fn open(&mut self, id: Option<String>) {
+        if let Some(id) = &id
+            && let Some(group) = self
+                .notes
+                .iter()
+                .find(|note| &note.note == id)
+                .and_then(|note| note.group.as_ref())
+        {
+            self.group_selection.insert(group.clone(), id.clone());
+        }
+        self.opened = id;
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+    pub(crate) fn set_shared_notes_for_test(&mut self, tab: &str, members: &[&str]) {
+        let members = members.iter().map(|id| (*id).into()).collect();
+        self.together.insert(tab.to_owned(), vec![members]);
+    }
+
     /// The agent that claimed the tab's notes, by the name it gave.
     pub fn holder(&self, tab: &Tab) -> Option<&str> {
         self.holders.get(&tab.0).map(String::as_str)
@@ -732,8 +808,17 @@ impl NotesFrame {
 
     /// The picks of every listed request and of the reply being written.
     pub(crate) fn picks(&self) -> impl Iterator<Item = (&String, u64)> {
-        let sent = self.notes.iter().flat_map(|note| {
-            let earlier = note.history.iter().map(|round| &round.pick);
+        self.list_picks(false)
+    }
+
+    fn list_picks(&self, on_request: bool) -> impl Iterator<Item = (&String, u64)> {
+        let sent = self.notes.iter().flat_map(move |note| {
+            let history = !on_request || self.history_requested.contains(&note.note);
+            let earlier = note
+                .history
+                .iter()
+                .filter(move |_| history)
+                .map(|round| &round.pick);
             let picks = earlier.chain([&note.pick]).flatten();
             picks.map(move |pick| (&note.note, pick.pick))
         });
@@ -962,6 +1047,54 @@ impl NotesFrame {
             .collect()
     }
 
+    /// Ask for the open member's pair first, then the members shown in other cards.
+    fn current_captures(&self) -> (Vec<CurrentCapture>, usize) {
+        let mut shown_groups = HashSet::new();
+        let mut ordered: Vec<_> = self
+            .notes
+            .iter()
+            .map(|note| {
+                let priority = if self.opened() == Some(note.note.as_str()) {
+                    0
+                } else if let Some(group) = &note.group {
+                    let shown = self
+                        .selected_member(group)
+                        .map_or_else(|| shown_groups.insert(group), |id| id == note.note);
+                    if shown { 1 } else { 2 }
+                } else {
+                    2
+                };
+                (priority, note)
+            })
+            .collect();
+        ordered.sort_by_key(|(priority, _)| *priority);
+        let mut answers: HashMap<_, _> = self
+            .uncaptured()
+            .into_iter()
+            .map(|(id, answer, epoch)| (id, (answer, epoch)))
+            .collect();
+        let mut requests = Vec::new();
+        let mut visible = 0;
+        for (priority, note) in ordered {
+            if note.screenshot && !self.pinned.contains_key(&note.note) {
+                requests.push(CurrentCapture::Pinned(note.note.clone()));
+            }
+            if let Some((answer, epoch)) = answers.remove(&note.note) {
+                requests.push(CurrentCapture::Answer(note.note.clone(), answer, epoch));
+            }
+            if priority < 2 {
+                visible = requests.len();
+            }
+        }
+        (requests, visible)
+    }
+
+    fn wanted_picks(&self) -> impl Iterator<Item = (String, u64)> {
+        self.list_picks(true)
+            .map(|(id, pick)| (id.clone(), pick))
+            .filter(move |key| !self.picked.contains_key(key))
+    }
+
     fn capture_epoch(&self, note: &str) -> u64 {
         self.capture_epochs.get(note).copied().unwrap_or_default()
     }
@@ -975,6 +1108,31 @@ impl NotesFrame {
             .any(|note| note.note == id && note.answer.as_ref() == Some(&capture.answer));
         if current && self.capture_epoch(&id) == epoch {
             self.captures.insert(id, capture);
+        }
+    }
+
+    pub(super) fn keep_captures(&mut self, update: CaptureUpdate) {
+        for (key, image) in update.picked {
+            if self.picks().any(|(id, pick)| *id == key.0 && pick == key.1) {
+                self.picked.insert(key, image);
+            }
+        }
+        for (id, image) in update.pinned {
+            if self
+                .notes
+                .iter()
+                .any(|note| note.note == id && note.screenshot)
+            {
+                self.pinned.insert(id, image);
+            }
+        }
+        for (id, epoch, capture) in update.captures {
+            self.accept_capture(id, epoch, capture);
+        }
+        for (id, round, png) in update.rounds {
+            if let Some(captures) = self.round_captures.get_mut(&id) {
+                captures.insert(round, RoundCapture::Ready(png));
+            }
         }
     }
 
@@ -997,6 +1155,7 @@ impl NotesFrame {
     }
 
     pub(super) fn closed(&mut self, tab: &str) {
+        self.together.remove(tab);
         let missing: HashSet<_> = self
             .notes
             .iter()
@@ -1445,6 +1604,35 @@ impl Session {
                     .await;
                 return self.finish_note_edit(result).await;
             }
+            NotesAction::EditGroup { members, text } => {
+                let mut refused = Vec::new();
+                for (id, revision) in members {
+                    let result = self
+                        .tabs
+                        .requests()
+                        .notes()
+                        .edit_note(&id, revision, &text)
+                        .await;
+                    match result {
+                        Ok(saved) => self.notes.keep_edit(saved),
+                        Err(Error::Service(error)) => refused.push((id, error)),
+                        Err(error) => return Err(error),
+                    }
+                }
+                self.refresh_notes().await;
+                if let Some((_, error)) = refused.first() {
+                    let notes = refused
+                        .iter()
+                        .map(|(id, error)| format!("{id}: {}", error.message))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Err(Error::Service(clast_browser_sdk::ErrorBody {
+                        code: error.code,
+                        message: format!("Could not save these notes:\n{notes}"),
+                    }));
+                }
+                return Ok(());
+            }
             NotesAction::Reply {
                 note,
                 request_revision,
@@ -1474,6 +1662,11 @@ impl Session {
                 self.load_round_capture(note, round);
                 return Ok(());
             }
+            NotesAction::LoadHistoryPicks(note) => {
+                self.notes.history_requested.insert(note);
+                self.fetch_captures();
+                return Ok(());
+            }
             NotesAction::Resolve(id) => {
                 self.tabs.requests().notes().resolve_note(&id).await?;
             }
@@ -1493,12 +1686,7 @@ impl Session {
             Ok(saved) => {
                 // The service gave the pick to the request, or forgot it.
                 self.notes.repick.take_if(|repick| !repick.picking);
-                let notes = &mut self.notes.notes;
-                if let Some(note) = notes.iter_mut().find(|note| note.note == saved.note) {
-                    *note = saved;
-                } else {
-                    notes.push(saved);
-                }
+                self.notes.keep_edit(saved);
                 self.refresh_notes().await;
                 Ok(())
             }
@@ -1513,8 +1701,9 @@ impl Session {
 
     fn open_note(&mut self, id: Option<String>) {
         self.markers.reveal.clone_from(&id);
-        self.notes.opened = id;
+        self.notes.open(id);
         self.schedule_markers();
+        self.fetch_captures();
     }
 
     /// Re-read the note list. Images and markers follow in the
@@ -1541,6 +1730,7 @@ impl Session {
         let listed = |id: &String| notes.notes.iter().any(|note| &note.note == id);
         notes.pinned.retain(|id, _| listed(id));
         notes.round_captures.retain(|id, _| listed(id));
+        notes.history_requested.retain(listed);
         if !(notes.repick.as_ref()).is_none_or(|repick| listed(&repick.note)) {
             notes.repick = None;
         }
@@ -1551,6 +1741,7 @@ impl Session {
         if !notes.opened.as_ref().is_some_and(listed) {
             notes.opened = None;
         }
+        notes.group_selection.retain(|_, id| listed(id));
         Ok(())
     }
 
@@ -1584,33 +1775,19 @@ impl Session {
         }
         self.captures.stale = false;
         let notes = &self.notes;
-        let originals: Vec<_> = notes
-            .notes
-            .iter()
-            .filter(|note| note.screenshot && !notes.pinned.contains_key(&note.note))
-            .map(|note| note.note.clone())
-            .collect();
-        let picks: HashSet<_> = (notes.picks())
-            .map(|(note, pick)| (note.clone(), pick))
-            .filter(|key| !notes.picked.contains_key(key))
-            .collect();
-        let wanted = notes.uncaptured();
+        let (wanted, visible) = notes.current_captures();
+        let picks: HashSet<_> = notes.wanted_picks().collect();
         let rounds = std::mem::take(&mut self.captures.requested_rounds);
-        let current = !originals.is_empty() || !picks.is_empty() || !wanted.is_empty();
+        let current = !picks.is_empty() || !wanted.is_empty();
         if !current && rounds.is_empty() {
             return;
         }
         self.captures.fetching_rounds.clone_from(&rounds);
         self.notes.loading_images = current;
         let (socket, token) = self.tabs.access();
+        let visible_tx = self.captures.visible_tx.clone();
         self.captures.jobs.spawn(async move {
-            let mut update = CaptureUpdate {
-                pinned: Vec::new(),
-                picked: Vec::new(),
-                captures: Vec::new(),
-                rounds: Vec::new(),
-                error: None,
-            };
+            let mut update = CaptureUpdate::default();
             let mut client = match Client::connect(socket, &token).await {
                 Ok(client) => client,
                 Err(error) => {
@@ -1618,9 +1795,28 @@ impl Session {
                     return update;
                 }
             };
-            for id in originals {
-                match client.notes().note_image(&id, NoteImage::Pinned).await {
-                    Ok(shot) => update.pinned.push((id, shot.into())),
+            for (index, request) in wanted.into_iter().enumerate() {
+                if index > 0 && index == visible {
+                    // Show these pairs while the remaining members load.
+                    let _ = visible_tx.send(std::mem::take(&mut update));
+                }
+                let (id, image) = match &request {
+                    CurrentCapture::Pinned(id) => (id, NoteImage::Pinned),
+                    CurrentCapture::Answer(id, ..) => (id, NoteImage::Answer),
+                };
+                match client.notes().note_image(id, image).await {
+                    Ok(shot) => match request {
+                        CurrentCapture::Pinned(id) => update.pinned.push((id, shot.into())),
+                        CurrentCapture::Answer(id, answer, epoch) => update.captures.push((
+                            id,
+                            epoch,
+                            Capture {
+                                answer,
+                                image: shot.into(),
+                            },
+                        )),
+                    },
+                    // One unavailable image does not hide the rest of the batch.
                     Err(clast_browser_sdk::Error::Service(_)) => {}
                     Err(error) => {
                         update.error = Some(error);
@@ -1631,25 +1827,6 @@ impl Session {
             for (id, pick) in picks {
                 match client.notes().note_pick_image(&id, pick).await {
                     Ok(shot) => update.picked.push(((id, pick), shot.into())),
-                    Err(clast_browser_sdk::Error::Service(_)) => {}
-                    Err(error) => {
-                        update.error = Some(error);
-                        return update;
-                    }
-                }
-            }
-            for (id, answer, epoch) in wanted {
-                match client.notes().note_image(&id, NoteImage::Answer).await {
-                    Ok(shot) => update.captures.push((
-                        id,
-                        epoch,
-                        Capture {
-                            answer,
-                            image: shot.into(),
-                        },
-                    )),
-                    // One image the service cannot give does not hide the
-                    // others; the next refresh asks again.
                     Err(clast_browser_sdk::Error::Service(_)) => {}
                     Err(error) => {
                         update.error = Some(error);
@@ -1670,45 +1847,20 @@ impl Session {
 
     /// Only keep images for current notes and answers.
     pub(super) fn finish_captures(&mut self, update: Option<CaptureUpdate>) {
+        if let Ok(visible) = self.captures.visible.try_recv() {
+            self.notes.keep_captures(visible);
+        }
         let notes = &mut self.notes;
         let current = std::mem::take(&mut notes.loading_images);
         match update {
-            Some(CaptureUpdate {
-                pinned,
-                picked,
-                captures,
-                rounds,
-                error,
-            }) => {
-                for (key, image) in picked {
-                    if notes
-                        .picks()
-                        .any(|(id, pick)| *id == key.0 && pick == key.1)
-                    {
-                        notes.picked.insert(key, image);
-                    }
-                }
-                for (id, image) in pinned {
-                    if notes
-                        .notes
-                        .iter()
-                        .any(|note| note.note == id && note.screenshot)
-                    {
-                        notes.pinned.insert(id, image);
-                    }
-                }
-                for (id, epoch, capture) in captures {
-                    notes.accept_capture(id, epoch, capture);
-                }
-                for (id, round, png) in rounds {
-                    if let Some(captures) = notes.round_captures.get_mut(&id) {
-                        captures.insert(round, RoundCapture::Ready(png));
-                    }
-                }
+            Some(mut update) => {
                 if current {
-                    notes.images_unavailable =
-                        error.map(|error| format!("Note images are unavailable: {error}"));
+                    notes.images_unavailable = update
+                        .error
+                        .take()
+                        .map(|error| format!("Note images are unavailable: {error}"));
                 }
+                notes.keep_captures(update);
             }
             None if current => {
                 notes.images_unavailable = Some("Note images are unavailable.".into());
@@ -1774,6 +1926,7 @@ impl Session {
             && outline.is_none()
             && !self.markers.outlined.contains(&tab.0)
             && !self.notes.missing.contains_key(&tab.0)
+            && !self.notes.together.contains_key(&tab.0)
         {
             return;
         }
@@ -1866,20 +2019,29 @@ impl Session {
             }
             Ok(result) => {
                 self.markers.succeeded();
+                let together = if result.together.is_empty() {
+                    notes.together.remove(&tab.0).is_some()
+                } else if notes.together.get(&tab.0) != Some(&result.together) {
+                    notes.together.insert(tab.0.clone(), result.together);
+                    true
+                } else {
+                    false
+                };
                 if ids.is_empty() {
-                    return notes.missing.remove(&tab.0).is_some();
+                    return notes.missing.remove(&tab.0).is_some() || together;
                 }
                 let missing: HashSet<_> = result.missing.into_iter().collect();
                 // The sync to come says it, if it is still so.
                 if self.markers.dirty && !missing.is_empty() {
                     // Others may be drawn, for a later sync to clear.
                     notes.missing.entry(tab.0).or_default();
-                    return false;
+                    return together;
                 }
                 if notes.missing.get(&tab.0) != Some(&missing) {
                     notes.missing.insert(tab.0.clone(), missing);
                     return true;
                 }
+                return together;
             }
             Err(error) if error.code() == Some(ErrorCode::Unsupported) => {
                 self.markers.unsupported = true;
@@ -2281,6 +2443,54 @@ mod tests {
         assert_eq!(about(&frame, None), Some(7));
         let wanted: HashSet<_> = frame.picks().map(|(_, pick)| pick).collect();
         assert_eq!(wanted, HashSet::from([7, 9]));
+        assert_eq!(frame.wanted_picks().collect::<Vec<_>>(), [("n1".into(), 9)]);
+        frame.history_requested.insert("n1".into());
+        let wanted: HashSet<_> = frame.wanted_picks().map(|(_, pick)| pick).collect();
+        assert_eq!(wanted, HashSet::from([7, 9]));
+    }
+
+    #[test]
+    fn the_shown_members_before_and_after_are_requested_first() {
+        let mut frame = NotesFrame::default();
+        for id in ["n1", "n2", "n3"] {
+            frame.notes.push(serde_json::from_value(serde_json::json!({
+                "note": id, "tab": "t1", "round": 1, "url": "https://example.test/",
+                "revision": 1, "ref": "e1", "group": "n1", "screenshot": true,
+                "element": {"origin": "https://example.test", "nonce": "fixture", "text": "button"},
+                "text": "Check the size", "status": "answered",
+                "answer": {
+                    "round": 1, "screenshot": true, "text": "Done",
+                    "url": "https://example.test/", "revision": 2
+                }
+            })).unwrap());
+        }
+        let order = |frame: &NotesFrame| {
+            frame
+                .current_captures()
+                .0
+                .into_iter()
+                .map(|request| match request {
+                    CurrentCapture::Pinned(id) => (id, NoteImage::Pinned),
+                    CurrentCapture::Answer(id, ..) => (id, NoteImage::Answer),
+                })
+                .collect::<Vec<_>>()
+        };
+        let pairs = |ids: [&str; 3]| {
+            ids.into_iter()
+                .flat_map(|id| {
+                    [
+                        (id.to_owned(), NoteImage::Pinned),
+                        (id.to_owned(), NoteImage::Answer),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&frame), pairs(["n1", "n2", "n3"]));
+        assert_eq!(frame.current_captures().1, 2);
+        frame.open(Some("n3".into()));
+        assert_eq!(order(&frame), pairs(["n3", "n1", "n2"]));
+        frame.open(None);
+        assert_eq!(order(&frame), pairs(["n3", "n1", "n2"]));
     }
 
     #[test]

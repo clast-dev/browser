@@ -206,8 +206,8 @@ impl Notes<'_> {
     }
 
     /// Like [`Notes::answer_note_at`], but a note that already has this answer
-    /// to this request keeps it with its capture: safe to repeat. An older
-    /// service captures again.
+    /// to this request keeps it if it has a picture of the element.
+    /// A missing picture or a viewport fallback is captured again.
     pub async fn answer_note_once(
         self,
         note: &str,
