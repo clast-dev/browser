@@ -2732,6 +2732,7 @@ impl Render for Shell {
                     }))
                     .capture_key_down(cx.listener(
                         |shell, event: &gpui::KeyDownEvent, window, cx| {
+                            shell.remember_keys(window, cx);
                             if shell.usage.open && event.keystroke.key == "escape" {
                                 shell.toggle_usage(window, cx);
                                 cx.stop_propagation();
