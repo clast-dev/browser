@@ -3988,10 +3988,10 @@ impl Shared {
         };
         let ready = tokio::select! {
             biased;
-            ready = ready => ready?,
             () = gone => {
                 return Err(EngineError::Engine("nobody waits for the viewport".into()));
             }
+            ready = ready => ready?,
         };
         let Some((mut sizing, capture)) = ready else {
             return Ok(());

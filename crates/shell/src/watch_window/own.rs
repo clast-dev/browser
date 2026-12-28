@@ -729,7 +729,8 @@ pub(super) struct OwnDriver {
 impl OwnDriver {
     pub fn new(person: Endpoint, session: String, tab: Tab, unsent: Unsent) -> Self {
         Self {
-            drive: DialogDriver::new(person.clone(), session, tab.clone()),
+            drive: DialogDriver::new(person.clone(), session, tab.clone())
+                .taking_within(RELEASED_WITHIN),
             person,
             tab,
             owed: None,
@@ -1304,6 +1305,26 @@ pub(super) mod tests {
             assert_eq!(timeout(Duration::from_secs(10), title).await.unwrap(), left);
         }
 
+        #[tokio::test]
+        async fn a_tab_on_show_again_is_taken_once_its_last_connection_let_go() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let tab = frame.active().unwrap().tab.clone();
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            let driver =
+                || OwnDriver::new(endpoint.clone(), id.clone(), tab.clone(), Unsent::default());
+            let (mut old, mut new) = (driver(), driver());
+            old.take().await.unwrap();
+            let let_go = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(old);
+            };
+            let (taken, ()) = tokio::join!(new.take(), let_go);
+            taken.unwrap();
+            assert!(new.driving());
+        }
+
         /// The driver of a tab that is left finishes what it is sending, so
         /// the server hears of one Enter once.
         #[tokio::test]
@@ -1313,7 +1334,7 @@ pub(super) mod tests {
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
             let Workspace { id, endpoint } = worker.workspace.clone();
-            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/", server.local_addr().unwrap());
             let unsent = Unsent::default();
             let mut driver = OwnDriver::new(endpoint, id, tab, unsent.clone());
@@ -1326,18 +1347,15 @@ pub(super) mod tests {
                 driver.load(load).await.unwrap();
             });
             // The server has the request and does not answer.
-            let asked = tokio::task::spawn_blocking(move || (server.accept().unwrap(), server));
-            let (_asked, server) = timeout(Duration::from_secs(10), asked)
-                .await
-                .expect("a request")
-                .unwrap();
+            let asked = timeout(Duration::from_secs(10), server.accept()).await;
+            let _asked = asked.expect("a request").unwrap();
             assert_eq!(unsent.leave(), Some((url, true)), "its driver goes on");
             timeout(Duration::from_secs(10), sending)
                 .await
                 .expect("no wait for the answer")
                 .unwrap();
-            server.set_nonblocking(true).unwrap();
-            assert!(server.accept().is_err(), "one request");
+            let again = timeout(Duration::from_millis(300), server.accept()).await;
+            assert!(again.is_err(), "one request");
         }
 
         /// A tab that a page opened, whose server then had no page for it. The

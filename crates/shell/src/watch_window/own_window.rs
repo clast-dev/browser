@@ -235,7 +235,7 @@ impl OwnWindow {
             first = first.filter(|_| tab.is_some() && *tab == self.shown);
         }
         // Another load of this tab ends the one it was left with.
-        let back = (self.shown.clone().filter(|_| switched))
+        let back = (self.shown.clone().filter(|_| switched && !self.expecting))
             .and_then(|tab| self.own.update(cx, |own, _| own.take_back(&tab)));
         if let Some(url) = back.filter(|_| first.is_none()) {
             self.address.update(cx, |view, cx| {
@@ -348,6 +348,8 @@ impl OwnWindow {
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         };
+        let back = self.own.update(cx, |own, _| own.take_back(&tab));
+        let load = load.or(back.map(|url| DriveInput::Navigate { url }));
         let area = self.area.get();
         let page = cx.new(|cx| WatchWindow::own(link, tab, area, load, window, cx));
         cx.observe(&page, |_, _, cx| cx.notify()).detach();
@@ -1322,6 +1324,21 @@ mod tests {
         let own = window.view.read_with(window.cx, |view, _| view.own.clone());
         own.update(window.cx, |own, cx| own.control(close, cx));
         assert!(departing(&mut window).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_window_that_opens_a_tab_leaves_the_one_before_on_its_way(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.enter(TWO);
+        window.cx.simulate_keystrokes("enter");
+        let leave = |window: &mut Opened| {
+            (window.view).update_in(window.cx, |view, window, cx| view.leave_page(window, cx));
+        };
+        window.come_back(leave, true);
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        let departing = own.read_with(window.cx, |own, _| own.departing());
+        assert_eq!(departing, ["t0"]);
+        assert_eq!(window.address(), "", "the field is for the new tab");
     }
 
     #[gpui::test]
