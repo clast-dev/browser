@@ -52,6 +52,7 @@ mod suggestions;
 mod usage;
 
 use address::{AddressBar, Shortcut};
+use agent_files::asks_mark;
 use background::Background;
 use files::Files;
 use home::{HomeWindow, Selected};
@@ -1795,6 +1796,7 @@ impl WatchWindow {
             .track_scroll(&self.strip_scroll)
             .children(tabs.iter().map(|tab| {
                 let watched = tab.id == self.tab.0;
+                let asks = self.asks_for_files(&tab.id, cx);
                 let target = tab.clone();
                 div()
                     .id(SharedString::from(tab.element_id()))
@@ -1815,7 +1817,11 @@ impl WatchWindow {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.switch_to(&target, window, cx);
                     }))
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .child(tab.label.clone())
+                    .when(asks, |button| button.child(asks_mark()))
             }))
     }
 

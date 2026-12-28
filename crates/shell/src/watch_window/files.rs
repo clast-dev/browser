@@ -218,7 +218,7 @@ enum Why {
     Late,
     /// The page went, or the person said no, while the dialog was up.
     Over,
-    /// The person stopped watching the session while the dialog was up.
+    /// The watch of the session ended while the dialog was up.
     Left,
 }
 
@@ -293,7 +293,7 @@ impl Item {
                 format!("“{name}” was not saved: its page no longer offers it.")
             }
             State::Failed(Why::Left) => {
-                format!("“{name}” was not saved: you stopped watching its tab.")
+                format!("“{name}” was not saved: the watch of its tab ended.")
             }
         }
     }
@@ -1381,7 +1381,7 @@ mod tests {
             let path = card.folder.path().join("b.pdf");
             card.cx.simulate_new_path_selection(|_| Some(path));
             card.cx.run_until_parked();
-            let why = "“b.pdf” was not saved: you stopped watching its tab.";
+            let why = "“b.pdf” was not saved: the watch of its tab ended.";
             assert_eq!(card.says(), why);
             card.click(Files::dismiss);
         }

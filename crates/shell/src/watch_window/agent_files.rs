@@ -5,8 +5,10 @@
 
 use std::collections::HashSet;
 
-use clast_browser_sdk::{AppHost, Endpoint, Error};
-use gpui::{App, Context, Entity, Global, Window, div, prelude::*};
+use clast_browser_sdk::{AppHost, Endpoint, Error, Tab};
+use gpui::{App, Context, Entity, Global, Role, Window, div, prelude::*};
+use gpui_component::Icon;
+use gpui_kit_assets::IconName;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -80,6 +82,17 @@ fn left(cx: &mut App) -> Vec<Entity<Files>> {
     left.retain(|files| !files.read(cx).is_empty());
     cx.set_global(Left(left.clone()));
     left
+}
+
+/// Marks a tab whose question waits for the person.
+pub(super) fn asks_mark() -> impl IntoElement {
+    div()
+        .id("asks")
+        .debug_selector(|| "asks-mark".into())
+        .flex_none()
+        .role(Role::Image)
+        .aria_label("Waiting for your answer")
+        .child(Icon::new(IconName::Download).size(theme::ui(12.)))
 }
 
 impl WatchWindow {
@@ -156,6 +169,12 @@ impl WatchWindow {
                 false => files.leave(),
             });
         }
+    }
+
+    /// Whether the tab has a question about a file that waits for the person.
+    pub(super) fn asks_for_files(&self, tab: &str, cx: &App) -> bool {
+        let files = self.session_files();
+        files.is_some_and(|files| files.read(cx).asks(&Tab(tab.to_owned())))
     }
 
     pub(super) fn files_card(&self, cx: &App) -> Option<Entity<Files>> {
@@ -550,6 +569,16 @@ mod window_tests {
     fn no_dialog_opens_for_an_agents_click_or_another_tab(cx: &mut TestAppContext) {
         let (view, cx) = watching(cx);
         let (files, _answered) = session(&view, cx);
+        let tab = |id: &str| StripTab {
+            id: id.into(),
+            label: id.into(),
+        };
+        view.update(cx, |view, cx| {
+            view.show_tabs(Some(vec![tab("t1"), tab("t2")]));
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(960.), px(650.)));
+        assert!(cx.debug_bounds("asks-mark").is_none());
         let field = AppWant::Files { multiple: false };
         hear(&files, asks(1, "t1", field.clone(), false), cx);
         // The person has the tab in another window.
@@ -561,6 +590,10 @@ mod window_tests {
         });
         hear(&files, asks(2, "t2", field.clone(), true), cx);
         assert!(!cx.did_prompt_for_paths());
+        view.read_with(cx, |view, cx| {
+            assert!(view.asks_for_files("t2", cx) && !view.asks_for_files("t3", cx));
+        });
+        assert!(cx.debug_bounds("asks-mark").is_some());
         hear(&files, asks(3, "t1", field, true), cx);
         assert!(cx.did_prompt_for_paths());
     }
