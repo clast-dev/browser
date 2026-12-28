@@ -14,13 +14,15 @@ use clast_browser_kit::tab_control::{Drive, DriveError, Reach, Sent};
 use clast_browser_kit::tabs::Load;
 use clast_browser_kit::watched_input::SERVICE_STOPPED;
 use clast_browser_sdk::{
-    Client, DriveInput, Endpoint, Error, ErrorCode, Event, Press, SessionInfo, SessionState, Tab,
-    Viewport, WatchedDialogState, WorkspaceEngine, WorkspaceOptions,
+    AppWant, Client, DriveInput, Endpoint, Error, ErrorCode, Event, Press, SessionInfo,
+    SessionState, Tab, Viewport, WatchedDialogState, WorkspaceEngine, WorkspaceOptions,
 };
 use gpui::{App, Context, Entity, Global, Task, prelude::*};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
+use super::files::{self, Answer, Files, News};
 use super::home::{NO_ANSWER, failure};
 use crate::sessions::SessionKey;
 use crate::{Action, ActionError, Frame, Session, SessionEvent, TabCommand};
@@ -33,6 +35,13 @@ const END_WITHIN: Duration = Duration::from_secs(3);
 const RELEASED_WITHIN: Duration = Duration::from_secs(3);
 /// How long the first tab waits for the service to download Chromium.
 const INSTALLED_WITHIN: Duration = Duration::from_secs(20 * 60);
+/// How far apart a page's question about a download and the end of the tab it
+/// opened for that can come.
+const TOGETHER: Duration = Duration::from_secs(5);
+/// The wait before another look into a tab that the window still has.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// How long a tab without a page may keep from being looked into.
+const LOOKED_WITHIN: Duration = Duration::from_secs(60);
 /// The sides of a page, in CSS pixels, whatever the window's size.
 const SIDES: std::ops::RangeInclusive<f64> = 100.0..=4096.0;
 
@@ -151,6 +160,8 @@ enum Told {
     Changed(Box<Frame>),
     /// A command is through, with why it did not happen.
     Answered(TabCommand, Option<String>),
+    /// What a page wants to save or to read, or what came of that.
+    File(News),
     Ended(String),
 }
 
@@ -181,6 +192,7 @@ pub(super) struct OwnTabs {
     /// The tabs on their way out, by id: the window keeps its hands off them.
     closing: HashSet<String>,
     error: Option<String>,
+    files: Entity<Files>,
     _listener: Option<Task<()>>,
 }
 
@@ -222,6 +234,7 @@ pub(super) fn own_tabs(
             first_address: None,
             closing: HashSet::new(),
             error: None,
+            files: cx.new(|_| Files::new(clast_browser_os::files::downloads_folder())),
             _listener: None,
         }
     });
@@ -232,6 +245,10 @@ pub(super) fn own_tabs(
 impl OwnTabs {
     pub fn frame(&self) -> &Frame {
         &self.frame
+    }
+
+    pub fn files(&self) -> &Entity<Files> {
+        &self.files
     }
 
     pub fn workspace(&self) -> Option<&Workspace> {
@@ -293,11 +310,13 @@ impl OwnTabs {
         }
         let (asks, asked) = mpsc::unbounded_channel();
         let (tell, mut told) = mpsc::unbounded_channel();
+        let (answers, answered) = mpsc::unbounded_channel();
+        self.files.update(cx, |files, _| files.answer_to(answers));
         let running = WORKERS.subscribe();
         let endpoint = self.endpoint.clone();
         self.tasks.spawn(async move {
             let _running = running;
-            if let Err(why) = start(endpoint, asked, &tell).await {
+            if let Err(why) = start(endpoint, asked, answered, &tell).await {
                 tell.send(Told::Ended(why)).ok();
             }
         });
@@ -368,7 +387,9 @@ impl OwnTabs {
                 }
                 self.error = error;
             }
+            Told::File(news) => self.files.update(cx, |files, cx| files.hear(news, cx)),
             Told::Ended(why) => {
+                self.files.update(cx, |files, cx| files.end(cx));
                 self.frame = Frame::default();
                 self.workspace = None;
                 self.asks = None;
@@ -388,6 +409,7 @@ impl OwnTabs {
 async fn start(
     endpoint: Endpoint,
     asked: mpsc::UnboundedReceiver<Ask>,
+    answered: mpsc::UnboundedReceiver<Answer>,
     tell: &mpsc::UnboundedSender<Told>,
 ) -> Result<(), String> {
     tokio::select! {
@@ -398,7 +420,7 @@ async fn start(
                 .map_err(|error| failure(&error, &endpoint))?;
         }
     }
-    serve(endpoint, asked, tell).await
+    serve(endpoint, asked, answered, tell).await
 }
 
 /// Makes the workspace, carries out what the window asks and ends the
@@ -406,6 +428,7 @@ async fn start(
 async fn serve(
     endpoint: Endpoint,
     asked: mpsc::UnboundedReceiver<Ask>,
+    answered: mpsc::UnboundedReceiver<Answer>,
     tell: &mpsc::UnboundedSender<Told>,
 ) -> Result<(), String> {
     let mut kept = match &endpoint.state_dir {
@@ -421,10 +444,15 @@ async fn serve(
         kept.write(&own);
     }
     hide(&own);
+    // Before the first tab: a page asks nobody while no app is there.
+    let app = files::attach(&person, &own.id).await;
+    let (hear, news) = mpsc::unbounded_channel();
+    let hear = |news| drop(hear.send(news));
     tell.send(Told::Ready(own.id.clone(), person.clone())).ok();
     let ran = tokio::select! {
         () = tell.closed() => Ok(()),
-        ran = run(&person, asked, tell) => ran,
+        ran = run(&person, asked, news, tell) => ran,
+        never = files::relay(&person, &own.id, app, answered, hear) => match never {},
     };
     match &mut kept {
         Some(kept) => kept.end(&endpoint).await,
@@ -479,6 +507,7 @@ async fn end(endpoint: &Endpoint, own: &SessionKey) -> Result<(), Error> {
 async fn run(
     person: &Endpoint,
     mut asked: mpsc::UnboundedReceiver<Ask>,
+    mut news: mpsc::UnboundedReceiver<News>,
     tell: &mpsc::UnboundedSender<Told>,
 ) -> Result<(), ActionError> {
     let mut session = Session::connect(person).await?;
@@ -486,6 +515,7 @@ async fn run(
     let mut shown = Frame::default();
     // Where each tab last set out for.
     let mut started = HashMap::new();
+    let mut empty = EmptyTabs::default();
     loop {
         let frame = readable(session.frame(), &started);
         if frame != shown {
@@ -503,13 +533,28 @@ async fn run(
                     tell.send(Told::Answered(command, error)).ok();
                 }
             },
+            Some(news) = news.recv() => {
+                if let News::Asked { tab, want: AppWant::Download { .. }, .. } = &news {
+                    empty.asked = Some((tab.clone(), Instant::now()));
+                    empty.leave(person, &mut session).await?;
+                }
+                tell.send(Told::File(news)).ok();
+            }
+            Some(look) = empty.looks.join_next() => {
+                if let Ok(look) = look {
+                    look.settle(&mut session).await?;
+                }
+            }
             event = session.recv() => {
                 let SessionEvent::Browser(event) = event? else { continue };
                 match &event {
                     Event::NavigationStarted { tab, url } if !is_error_page(url) => {
                         started.insert(tab.clone(), url.clone());
                     }
-                    Event::TabClosed { tab } => drop(started.remove(tab)),
+                    Event::TabClosed { tab } => {
+                        started.remove(tab);
+                        empty.openers.remove(tab);
+                    }
                     _ => {}
                 }
                 // The window's own opens are listed before their event comes.
@@ -517,14 +562,17 @@ async fn run(
                     Event::TabOpened { tab, .. } => Some(Tab(tab.clone())),
                     _ => None,
                 };
-                let by_page = by_page
-                    .filter(|tab| session.tabs().get(tab).is_none());
+                let by_page = by_page.filter(|tab| session.tabs().get(tab).is_none());
+                let opener = session.frame().active().map(|row| row.tab.clone());
                 session.apply_event(&event).await?;
-                if let Some(tab) = by_page
-                    && !opened_behind(person, &tab).await
-                {
-                    refusal(act(&mut session, &TabCommand::Select(tab)).await)?;
+                empty.follow(&event);
+                if let Some(tab) = by_page {
+                    empty.openers.extend(opener.map(|opener| (tab.0.clone(), opener)));
+                    if !opened_behind(person, &tab).await {
+                        refusal(act(&mut session, &TabCommand::Select(tab)).await)?;
+                    }
                 }
+                empty.leave(person, &mut session).await?;
             }
         }
     }
@@ -542,6 +590,131 @@ async fn opened_behind(person: &Endpoint, tab: &Tab) -> bool {
         return false;
     };
     tabs.iter().any(|row| row.tab == *tab && row.opened_behind)
+}
+
+/// The tabs that a page opened for a file to save. They never get a page, and
+/// the tab whose page opened them asks about the file.
+#[derive(Default)]
+struct EmptyTabs {
+    /// Of the tabs that a page opened, by id, until they have a page: the tab
+    /// on show then. A page opens one only on the person's click.
+    openers: HashMap<String, Tab>,
+    /// The last of them that got no page, with its opener, and the last tab
+    /// that asked about a download. For such a tab the two come together, in
+    /// any order.
+    failed: Option<(Tab, Tab, Instant)>,
+    asked: Option<(Tab, Instant)>,
+    /// Looks into those to close. The window lets go of a tab on show first.
+    looks: JoinSet<Look>,
+}
+
+/// What a look into a tab found.
+struct Look {
+    tab: Tab,
+    /// Whether a page wrote into it, if that is known.
+    written: Option<bool>,
+    /// The tab to which the window went from it for the look, and when.
+    left_for: Option<(Tab, Instant)>,
+}
+
+impl Look {
+    /// Closes the tab, or goes back to it if it has something to show. The
+    /// person stays where they went meanwhile, or have been for a while.
+    async fn settle(self, session: &mut Session) -> Result<(), ActionError> {
+        match (self.written, self.left_for) {
+            (Some(false), _) => close_empty(session, self.tab).await,
+            (Some(true), Some((to, left)))
+                if left.elapsed() < TOGETHER
+                    && session.frame().active().is_some_and(|row| row.tab == to) =>
+            {
+                refusal(act(session, &TabCommand::Select(self.tab)).await).map(drop)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl EmptyTabs {
+    fn follow(&mut self, event: &Event) {
+        match event {
+            Event::NavigationCommitted { tab, url } if url != "about:blank" => {
+                self.openers.remove(tab);
+            }
+            // It is on its way to something else.
+            Event::NavigationStarted { tab, .. } => {
+                self.failed.take_if(|(failed, ..)| failed.0 == *tab);
+            }
+            Event::NavigationFailed { tab, .. } => {
+                if let Some(opener) = self.openers.get(tab) {
+                    self.failed = Some((Tab(tab.clone()), opener.clone(), Instant::now()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Goes back from a tab that turned out to be a download only.
+    async fn leave(&mut self, person: &Endpoint, session: &mut Session) -> Result<(), ActionError> {
+        let (Some((tab, opener, failed)), Some((asker, asked))) = (&self.failed, &self.asked)
+        else {
+            return Ok(());
+        };
+        let apart = failed.max(asked).duration_since(*failed.min(asked));
+        if opener != asker || apart > TOGETHER || !is_empty(session, tab) {
+            return Ok(());
+        }
+        let (tab, opener) = (tab.clone(), opener.clone());
+        (self.failed, self.asked) = (None, None);
+        let mut left_for = None;
+        if session.frame().active().is_some_and(|row| row.tab == tab) {
+            refusal(act(session, &TabCommand::Select(opener.clone())).await)?;
+            left_for = Some((opener, Instant::now()));
+        }
+        let person = person.clone();
+        self.looks.spawn(async move {
+            let written = timeout(LOOKED_WITHIN, is_written(&person, &tab)).await;
+            let written = written.ok().and_then(Result::ok);
+            Look {
+                tab,
+                written,
+                left_for,
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Closes a tab with nothing in it, unless the person went to it or it is on
+/// its way to a page.
+async fn close_empty(session: &mut Session, tab: Tab) -> Result<(), ActionError> {
+    let active = session.frame().active().is_some_and(|row| row.tab == tab);
+    if active || !is_empty(session, &tab) {
+        return Ok(());
+    }
+    refusal(session.act(Action::Tab(TabCommand::Close(tab))).await)?;
+    Ok(())
+}
+
+/// Whether `tab` is open, without a page and without one on its way.
+fn is_empty(session: &Session, tab: &Tab) -> bool {
+    let row = session.tabs().get(tab);
+    row.is_some_and(|row| !row.loading && matches!(row.url.as_str(), "" | "about:blank"))
+}
+
+/// Whether a page wrote anything into `tab`: it can, into a tab it opened.
+/// Waits until nobody drives the tab.
+async fn is_written(person: &Endpoint, tab: &Tab) -> Result<bool, Error> {
+    let token = person.person_token().await?;
+    let mut client = Client::connect(&person.socket, &token).await?;
+    loop {
+        match client.snapshot(tab).await {
+            // The line that an empty page has too.
+            Ok(seen) => return Ok(seen.content.text.trim() != "- document"),
+            Err(error) if error.code() == Some(ErrorCode::UnderHumanControl) => {}
+            Err(error) => return Err(error),
+        }
+        tokio::time::sleep(LOOK_AGAIN).await;
+    }
 }
 
 /// Chromium shows a page of its own for one that did not load.
@@ -861,13 +1034,15 @@ pub(super) mod tests {
         use std::future::Future;
         use std::io::{BufRead as _, BufReader};
 
-        use clast_browser_sdk::Result as SdkResult;
+        use clast_browser_sdk::{AppAnswer, AppRequestEnd, Result as SdkResult, SecretValue};
         use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
         use super::super::*;
+        use crate::TabRow;
 
         struct Worker {
             asks: UnboundedSender<Ask>,
+            answers: UnboundedSender<Answer>,
             told: UnboundedReceiver<Told>,
             workspace: Workspace,
             running: tokio::task::JoinHandle<Result<(), String>>,
@@ -878,12 +1053,15 @@ pub(super) mod tests {
                 let (asks, asked) = mpsc::unbounded_channel();
                 let (tell, mut told) = mpsc::unbounded_channel();
                 let service = endpoint.clone();
-                let running = tokio::spawn(async move { serve(service, asked, &tell).await });
+                let (answers, answered) = mpsc::unbounded_channel();
+                let running =
+                    tokio::spawn(async move { serve(service, asked, answered, &tell).await });
                 let Some(Told::Ready(id, endpoint)) = told.recv().await else {
                     panic!("no workspace");
                 };
                 Self {
                     asks,
+                    answers,
                     told,
                     workspace: Workspace { id, endpoint },
                     running,
@@ -902,6 +1080,7 @@ pub(super) mod tests {
                             assert_eq!(error, None);
                             return frame.expect("the tabs before the answer");
                         }
+                        Told::File(news) => panic!("{news:?}"),
                         Told::Ready(..) => panic!("another workspace"),
                         Told::Ended(why) => panic!("{why}"),
                     }
@@ -1065,7 +1244,7 @@ pub(super) mod tests {
         #[tokio::test]
         async fn the_next_app_is_still_signed_in() {
             let (_daemon, endpoint) = daemon::start().await;
-            let url = serve_page(
+            let url = serve_web(
                 "<script>document.title = document.cookie || 'signed out';
                  document.cookie = 'user=ada; max-age=86400'</script>",
             );
@@ -1105,17 +1284,34 @@ pub(super) mod tests {
             WORKSPACES.lock().unwrap().retain(|own| !is(&open, own));
         }
 
-        /// The address of a server that answers everything with `page`.
-        fn serve_page(page: &'static str) -> String {
+        /// The address of a server that answers `/report` with a file, `/none`
+        /// with nothing, `/slow` late and all else with `page`.
+        fn serve_web(page: &'static str) -> String {
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", server.local_addr().unwrap());
             std::thread::spawn(move || {
                 for asked in server.incoming() {
                     let Ok(mut asked) = asked else { break };
-                    let head = BufReader::new(&asked).lines().map_while(Result::ok);
-                    head.take_while(|line| !line.is_empty()).for_each(drop);
-                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
-                    write!(asked, "{head}\r\n\r\n{page}").ok();
+                    std::thread::spawn(move || {
+                        let mut head = BufReader::new(&asked).lines().map_while(Result::ok);
+                        let first = head.next().unwrap_or_default();
+                        head.take_while(|line| !line.is_empty()).for_each(drop);
+                        let mut status = "200 OK";
+                        let (header, body) = if first.contains("/report") {
+                            let header = "Content-Disposition: attachment; filename=report.txt";
+                            (header, "report")
+                        } else if first.contains("/none") {
+                            status = "204 No Content";
+                            ("X-Page: none", "")
+                        } else if first.contains("/slow") {
+                            std::thread::sleep(Duration::from_secs(3));
+                            ("Content-Type: text/html", "<title>Slow</title>slow")
+                        } else {
+                            ("Content-Type: text/html", page)
+                        };
+                        let head = format!("HTTP/1.1 {status}\r\n{header}\r\nConnection: close");
+                        write!(asked, "{head}\r\n\r\n{body}").ok();
+                    });
                 }
             });
             url
@@ -1133,7 +1329,7 @@ pub(super) mod tests {
             let id = worker.workspace.id.clone();
             let mut driver = OwnDriver::new(person, id, shown.clone());
             driver.take().await.unwrap();
-            let url = serve_page("<title>ready</title><a href=/ style=position:fixed;inset:0>a");
+            let url = serve_web("<title>ready</title><a href=/ style=position:fixed;inset:0>a");
             driver.load(DriveInput::Navigate { url }).await.unwrap();
             let mut next = async |frame: &mut Frame| {
                 let told = timeout(Duration::from_secs(20), worker.told.recv()).await;
@@ -1198,6 +1394,253 @@ pub(super) mod tests {
             }
         }
 
+        impl Worker {
+            /// The next news of a file.
+            async fn news(&mut self) -> News {
+                let heard = timeout(Duration::from_secs(20), async {
+                    loop {
+                        match self.told.recv().await.expect("the worker") {
+                            // The end of what this app answered.
+                            Told::File(News::Ended {
+                                end: AppRequestEnd::Answered | AppRequestEnd::Refused,
+                                ..
+                            }) => {}
+                            Told::File(news) => return news,
+                            _ => {}
+                        }
+                    }
+                });
+                heard.await.expect("no news")
+            }
+
+            /// Clicks the page until it asks for something.
+            async fn asks(&mut self, driver: &mut OwnDriver) -> (u64, Tab, AppWant) {
+                let (x, y, count) = (50., 50., 1);
+                for _ in 0..10 {
+                    let down = DriveInput::Down { x, y, count };
+                    driver.send(down).await.unwrap();
+                    driver.send(DriveInput::Up { x, y, count }).await.unwrap();
+                    // A click can come before the page.
+                    let Ok(news) = timeout(Duration::from_secs(2), self.news()).await else {
+                        continue;
+                    };
+                    match news {
+                        News::Asked {
+                            request, tab, want, ..
+                        } => return (request, tab, want),
+                        // The one before is over.
+                        News::Ended { .. } => {}
+                        news => panic!("{news:?}"),
+                    }
+                }
+                panic!("the page never asked");
+            }
+        }
+
+        /// The person's tabs once they are as `seen` wants them.
+        async fn until(worker: &Worker, seen: impl Fn(&[TabRow]) -> bool) -> Vec<TabRow> {
+            let look = async {
+                loop {
+                    let session = Session::connect(&worker.workspace.endpoint).await.unwrap();
+                    if seen(session.tabs().tabs()) {
+                        return session.tabs().tabs().to_vec();
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            timeout(Duration::from_secs(20), look)
+                .await
+                .expect("the tabs")
+        }
+
+        /// A tab at a page of `serve_web`, which the person has.
+        async fn at_page(worker: &mut Worker, page: &'static str) -> (Tab, OwnDriver) {
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let tab = frame.active().unwrap().tab.clone();
+            let person = worker.workspace.endpoint.clone();
+            let id = worker.workspace.id.clone();
+            let mut driver = OwnDriver::new(person, id, tab.clone());
+            driver.take().await.unwrap();
+            let url = serve_web(page);
+            driver.load(DriveInput::Navigate { url }).await.unwrap();
+            (tab, driver)
+        }
+
+        #[tokio::test]
+        async fn a_link_in_a_new_tab_and_an_address_save_a_file_after_a_yes() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let page = "<a href=/report target=_blank style=position:fixed;inset:0>report</a>";
+            let (tab, mut driver) = at_page(&mut worker, page).await;
+            let (request, asks, want) = worker.asks(&mut driver).await;
+            assert_eq!(asks, tab, "the page that has the link");
+            let AppWant::Download { url, filename } = want else {
+                panic!("{want:?}");
+            };
+            assert_eq!(filename, "report.txt");
+            let folder = tempfile::tempdir().unwrap();
+            let save = |name: &str| AppAnswer::Save {
+                path: SecretValue(folder.path().join(name).to_str().unwrap().into()),
+                replace: false,
+            };
+            worker.answers.send((request, save("one.txt"))).unwrap();
+            assert_eq!(worker.news().await, News::Done { request, ok: true });
+            let saved = |name: &str| std::fs::read_to_string(folder.path().join(name)).ok();
+            assert_eq!(saved("one.txt").as_deref(), Some("report"));
+
+            // The tab that was only for the file is gone again.
+            let left = until(&worker, |tabs| tabs.len() == 1).await;
+            assert_eq!(left[0].tab, tab);
+
+            // An address asks too. A no, and a place that is taken, save nothing.
+            let answers = [
+                (AppAnswer::Refuse, None),
+                (save("one.txt"), Some(false)),
+                (save("two.txt"), Some(true)),
+            ];
+            for (answer, ends) in answers {
+                let url = url.clone();
+                driver.load(DriveInput::Navigate { url }).await.unwrap();
+                let News::Asked { request, .. } = worker.news().await else {
+                    panic!("no question");
+                };
+                worker.answers.send((request, answer)).unwrap();
+                if let Some(ok) = ends {
+                    assert_eq!(worker.news().await, News::Done { request, ok });
+                }
+            }
+            assert_eq!(saved("two.txt").as_deref(), Some("report"));
+            assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
+        }
+
+        #[tokio::test]
+        async fn a_file_field_gets_the_chosen_file_or_a_cancel() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let page = "<input type=file style=position:fixed;inset:0;width:100% \
+                onchange='files[0].text().then(text=>document.title=text)' \
+                oncancel='window.no=(window.no||0)+1;document.title=`cancelled ${no}`'>";
+            let (_, mut driver) = at_page(&mut worker, page).await;
+            let folder = tempfile::tempdir().unwrap();
+            let path = |name: &str| SecretValue(folder.path().join(name).to_str().unwrap().into());
+            std::fs::write(&path("a.txt").0, "apple").unwrap();
+            let titled = |title: &'static str| move |tabs: &[TabRow]| tabs[0].title == title;
+            let (request, _, want) = worker.asks(&mut driver).await;
+            assert_eq!(want, AppWant::Files { multiple: false });
+            let paths = vec![path("a.txt")];
+            let answer = AppAnswer::Files { paths };
+            worker.answers.send((request, answer)).unwrap();
+            assert_eq!(worker.news().await, News::Done { request, ok: true });
+            until(&worker, titled("apple")).await;
+
+            // Neither a file that is gone nor a no leaves the page waiting.
+            let paths = vec![path("gone.txt")];
+            let (request, ..) = worker.asks(&mut driver).await;
+            let answer = AppAnswer::Files { paths };
+            worker.answers.send((request, answer)).unwrap();
+            assert_eq!(worker.news().await, News::Done { request, ok: false });
+            until(&worker, titled("cancelled 1")).await;
+            let (request, ..) = worker.asks(&mut driver).await;
+            worker.answers.send((request, AppAnswer::Refuse)).unwrap();
+            until(&worker, titled("cancelled 2")).await;
+        }
+
+        #[tokio::test]
+        async fn a_script_that_opens_a_file_leaves_no_empty_tab() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let page = "<body style=height:90vh onclick=\"window.open('/report')\">";
+            let (tab, mut driver) = at_page(&mut worker, page).await;
+            assert_eq!(worker.asks(&mut driver).await.1, tab);
+            until(&worker, |tabs| tabs.len() > 1).await;
+            until(&worker, |tabs| tabs.len() == 1).await;
+        }
+
+        /// Its tab opens behind the shown one, and goes as any that is only
+        /// for a file.
+        #[tokio::test]
+        async fn a_ctrl_click_on_a_file_asks_and_leaves_no_empty_tab() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let page = "<title>ready</title><a href=/report style=position:fixed;inset:0>a</a>";
+            let (tab, mut driver) = at_page(&mut worker, page).await;
+            until(&worker, |tabs| tabs[0].title == "ready").await;
+            let (x, y, count, extend) = (50., 50., 1, false);
+            let click = DriveInput::Click {
+                x,
+                y,
+                count,
+                extend,
+            };
+            let platform = true;
+            let press = Press {
+                platform,
+                ..Press::default()
+            };
+            driver.send_press(click, press).await.unwrap();
+            let News::Asked { tab: asks, .. } = worker.news().await else {
+                panic!("no question");
+            };
+            assert_eq!(asks, tab, "the page that has the link");
+            let left = until(&worker, |tabs| tabs.len() == 1).await;
+            assert_eq!(left[0].tab, tab);
+        }
+
+        #[tokio::test]
+        async fn a_tab_that_a_page_wrote_into_stays() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            // It sets out for a download a moment later, as its opener does.
+            let page = "<body style=height:90vh onclick=\"
+                const tab = window.open('');
+                tab.document.write('<title>Written</title>text');
+                setTimeout(() => tab.location = '/report', 300);
+                setTimeout(() => location = '/report', 600)\">";
+            let (_, mut driver) = at_page(&mut worker, page).await;
+            worker.asks(&mut driver).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let written = |tabs: &[TabRow]| tabs.iter().any(|row| row.title == "Written");
+            until(&worker, written).await;
+            // On show again after the look into it, at the latest soon.
+            let mut shown = None;
+            loop {
+                let told = match worker.told.try_recv() {
+                    Ok(told) => told,
+                    Err(_) if shown.as_deref() == Some("Written") => break,
+                    Err(_) => timeout(Duration::from_secs(10), worker.told.recv())
+                        .await
+                        .expect("the person was taken elsewhere")
+                        .expect("the worker"),
+                };
+                if let Told::Changed(frame) = told {
+                    shown = frame.active().map(|row| row.title.clone());
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_tab_on_its_way_to_a_page_stays_on_show() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            // Nothing comes at first, and then a page that takes its time.
+            let page = "<body style=height:90vh onclick=\"
+                const tab = window.open('/none');
+                setTimeout(() => tab.location = '/slow', 400);
+                setTimeout(() => location = '/report', 700)\">";
+            let (_, mut driver) = at_page(&mut worker, page).await;
+            worker.asks(&mut driver).await;
+            let shown = timeout(Duration::from_secs(20), async {
+                loop {
+                    let told = worker.told.recv().await.expect("the worker");
+                    let Told::Changed(frame) = told else { continue };
+                    if frame.active().is_some_and(|row| row.title == "Slow") {
+                        break;
+                    }
+                }
+            });
+            shown.await.expect("the person was taken elsewhere");
+        }
+
         #[tokio::test]
         async fn a_page_gets_its_size_after_a_dialog_that_ended_a_press() {
             let (_daemon, endpoint) = daemon::start().await;
@@ -1208,7 +1651,7 @@ pub(super) mod tests {
             let id = worker.workspace.id.clone();
             let mut driver = OwnDriver::new(person, id, tab);
             driver.take().await.unwrap();
-            let url = serve_page("<body onmousedown=alert(1) style=height:90vh>");
+            let url = serve_web("<body onmousedown=alert(1) style=height:90vh>");
             driver.load(DriveInput::Navigate { url }).await.unwrap();
             let (x, y, count) = (50., 50., 1);
             let dialog = timeout(Duration::from_secs(10), async {

@@ -97,13 +97,15 @@ agents. Your tabs stay open meanwhile.
 | --- | --- |
 | Go somewhere | Type an address or a search, or pick a suggestion with the arrows and Enter or with the pointer. The start page lists the dev servers on this computer. |
 | Search a site directly | Add a search engine and a keyword in **Settings → Search**, then type the keyword and the query. |
+| Save a download or choose a file | A card at the top right of the page asks. **Save** puts the file in your Downloads folder, under a new name if the name is taken, and **Save As…** lets you choose where it goes. A page that asks for a file opens the system's dialog in the tab you see. For another tab, choose **Choose File…** on the card. |
 | Use the keyboard | Ctrl+T and Ctrl+W open and close a tab, Ctrl+Tab and Ctrl+Shift+Tab switch. Ctrl+L goes to the address, Alt+Left and Alt+Right through the history, and F5 or Ctrl+R reloads. |
 | Open a link in another tab | Ctrl+click or middle-click it: the tab waits behind the one you see. Shift+click or Ctrl+Shift+click shows it at once. |
 
-Your tabs last until you quit the app or the service stops. What you signed in
-to stays: a site knows you again the next time you open it. As in other
-browsers, a site that asks to be remembered only until the browser closes
-forgets you. If Chromium itself is killed, the last half minute can be lost.
+Your tabs last until you quit the app or the service stops. So does a download
+that still runs. What you signed in to stays: a site knows you again the next
+time you open it. As in other browsers, a site that asks to be remembered only
+until the browser closes forgets you. If Chromium itself is killed, the last
+half minute can be lost.
 
 Cookies and site data are in the `your-tabs` folder of the
 [state directory](reference.md#use-it-from-an-agent), `~/.local/state/clast-browser`
@@ -114,8 +116,13 @@ app and delete `your-tabs` once its browser is gone, usually after 10 seconds.
 On Linux `pgrep -f your-tabs` prints nothing then. Windows says that a file is
 in use until then: try again a moment later.
 
-Downloads and file pickers do not work in them yet, and you cannot annotate
-their pages or hand them to an agent.
+You cannot annotate the pages of your tabs or hand them to an agent yet.
+
+An answer about a file is due within two minutes. After that the download is
+not saved, or the page gets no file. A question ends when its page goes on to
+another one, and a download you said yes to goes on when you close its tab.
+Choosing a folder is not supported. On Linux the file dialog comes from
+`xdg-desktop-portal`, which most desktops have. **Save** works without it.
 
 ## Find your way around the Mac app
 
