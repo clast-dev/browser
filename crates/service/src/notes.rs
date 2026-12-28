@@ -438,6 +438,9 @@ impl Notes {
         host_draft: bool,
     ) -> Result<Note, ErrorBody> {
         self.at(epoch);
+        if let Some(first) = note.group.take() {
+            note.group = Some(self.group_of(epoch, &first, &note.url, &tab, host_draft)?);
+        }
         let shares_pin = note.linked_to.is_some();
         let png = pinned
             .as_deref()
@@ -456,6 +459,10 @@ impl Notes {
         note.legacy_locked = false;
         note.screenshot = pinned.is_some();
         note.answer = None;
+        if let Some(group) = &note.group {
+            let first = self.items.iter_mut().find(|e| e.note.note == *group);
+            first.expect("a group has its first note").note.group = Some(group.clone());
+        }
         self.items.push(Entry {
             note: note.clone(),
             tab,
@@ -473,6 +480,33 @@ impl Notes {
             hidden: Vec::new(),
         });
         Ok(note)
+    }
+
+    /// The group a new draft on the page `url` of `tab` joins through the
+    /// draft `id`: only what is sent together is one request.
+    fn group_of(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        url: &str,
+        tab: &str,
+        host: bool,
+    ) -> Result<String, ErrorBody> {
+        let e = self.entry(epoch, id)?;
+        e.check_draft_access(host)?;
+        if e.note.status != NoteStatus::Draft {
+            return Err(ErrorBody {
+                code: ErrorCode::NoteState,
+                message: format!("note {id} was sent already; start a new group"),
+            });
+        }
+        if e.tab != tab || !clast_browser_protocol::same_page(&e.note.url, url) {
+            return Err(ErrorBody {
+                code: ErrorCode::WrongPage,
+                message: format!("note {id} is on another page; a group is about one page"),
+            });
+        }
+        Ok(e.note.group.clone().unwrap_or_else(|| id.to_owned()))
     }
 
     /// Has [`Self::hide`] show the second text of a pair for the first in the
@@ -800,6 +834,7 @@ impl Notes {
         }
         let mut note = e.note.clone();
         note.text = text;
+        note.group = None;
         let tab = e.tab.clone();
         if let Some(pick) = e.take_pick(pick, conn)? {
             // Linked only once it is kept with a pin of its own.
@@ -943,6 +978,20 @@ impl Notes {
             anchor: e.request_anchor(),
             version: e.version,
         })
+    }
+
+    /// Note `id`, if `text` is its answer to the request of `revision`.
+    pub(crate) fn answered(
+        &mut self,
+        epoch: u32,
+        id: &str,
+        revision: Option<u64>,
+        text: &str,
+    ) -> Option<Note> {
+        let e = self.entry(epoch, id).ok()?;
+        e.require_revision(revision).ok()?;
+        let same = e.note.answer.as_ref().is_some_and(|a| a.text == text);
+        (e.note.status == NoteStatus::Answered && same).then(|| e.note.clone())
     }
 
     /// `person` as `host` for [`Self::list`].
@@ -1503,6 +1552,7 @@ mod tests {
             round: None,
             history: vec![],
             linked_to: None,
+            group: None,
             request_revision: None,
             legacy_locked: false,
             tab: "t1".into(),
@@ -1969,6 +2019,47 @@ mod tests {
                 assert_eq!(result.unwrap().history.len(), i);
             }
         }
+    }
+
+    /// #358: a group is what the person sends together about one page.
+    #[test]
+    fn a_draft_joins_only_a_group_of_drafts_on_its_page() {
+        let mut notes = Notes::default();
+        let first = draft(&mut notes, 0);
+        let join = |notes: &mut Notes, group: &str, url: &str, tab: &str, host| {
+            let note = Note {
+                group: Some(group.into()),
+                url: url.into(),
+                ..first.clone()
+            };
+            notes.create(0, note, tab.into(), (None, None), None, host)
+        };
+        let second = join(&mut notes, &first.note, "http://a/#part", "t1", true).unwrap();
+        // Through any member, also the first is in it now.
+        let third = join(&mut notes, &second.note, "http://a/", "t1", true).unwrap();
+        let groups: Vec<_> = (notes.list(0, true, true, |_, _| true).into_iter())
+            .map(|n| n.group.unwrap())
+            .collect();
+        assert_eq!(groups, [&*first.note; 3]);
+
+        let refused = [
+            join(&mut notes, "n9", "http://a/", "t1", true),
+            join(&mut notes, &first.note, "http://a/other", "t1", true),
+            join(&mut notes, &first.note, "http://a/", "t2", true),
+            // An agent learns nothing of the person's draft.
+            join(&mut notes, &first.note, "http://a/", "t1", false),
+        ];
+        let codes = refused.map(|r| r.unwrap_err().code);
+        use ErrorCode::{UnknownNote, WrongPage};
+        assert_eq!(codes, [UnknownNote, WrongPage, WrongPage, UnknownNote]);
+
+        // A follow-up is about one element.
+        let own = notes.follow_up(0, &third.note, "this one".into(), None, (PERSON, true));
+        assert_eq!(own.unwrap().group, None);
+        notes.send(0, None, true);
+        let late = join(&mut notes, &first.note, "http://a/", "t1", true);
+        assert_eq!(late.unwrap_err().code, ErrorCode::NoteState);
+        assert_eq!(notes.items.len(), 4, "a refused note is not kept");
     }
 
     /// #955: Send on one tab leaves another tab's drafts with the person.

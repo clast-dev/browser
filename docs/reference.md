@@ -3333,6 +3333,18 @@ writing; closing the window drops it.
    The note keeps its first element, and its badge stays there. An answer to a
    reply with a pick shows the picked element. `reopen_note` repeats the
    request with its pick; the next reply starts without one.
+8. One request can be about several elements of a page.
+   `create_grouped_note(first, tab, ref, revision, text, screenshot)` pins a
+   draft in one group with the draft `first`; each member has the first note's
+   id as its `group`. It fails with `note_state` once `first` was sent and with
+   `wrong_page` on another page. An older service ignores the group, and the
+   note it answers has none. Every member is a note of its own: the agent takes
+   it on, answers it and gets a reply at its own `request_revision`, and the
+   person resolves it alone. Editing one gives only that one other words.
+   `answer_note_once` answers like `answer_note_at`, but a note that already
+   has the same answer to that request keeps it with its capture, so it can be
+   repeated for a whole group after one member failed. An older service
+   captures again.
 
 MCP `notes` shows the current request and earlier rounds in chronological
 order. Use the current `request_revision` to acknowledge or answer. All
@@ -3342,6 +3354,16 @@ With `image: "answer"` or `"picked"`, omit `round` for the latest one or pass
 an earlier round number for its PNG. If a capture is unavailable, read the answer text
 in `notes`. SDK callers can read earlier captures with `note_round_image` and
 `note_pick_image`.
+
+MCP `notes` shows a group as one entry: the shared words once, a line for each
+member with its status and `request_revision`, and other words only where a
+member has its own. Earlier rounds are only counted there; `notes` with `note`
+shows one note in full. `note_ack` and `note_answer` take `notes`, a list of
+`{"note", "request_revision"}`, instead of `note`, and go through them one
+after the other. One that is refused, such as a changed request or a failed
+capture, does not stop the others: the reply names it and why, and is an error
+only when all were refused. A member that was answered keeps its answer when the
+call is repeated.
 
 With the `markers` capability, `Client::notes().set_note_markers(tab, note_ids)`
 replaces the tab's badges. Pass an empty list to clear them. The reply lists

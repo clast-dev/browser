@@ -49,12 +49,41 @@ impl Notes<'_> {
         text: &str,
         screenshot: bool,
     ) -> Result<Note> {
+        self.create(tab, r, revision, text, screenshot, None).await
+    }
+
+    /// Like [`Notes::create_note`], in one group with the draft `first` on
+    /// the same page: one request about several elements ([`Note::group`]).
+    /// An older service pins it without a group.
+    pub async fn create_grouped_note(
+        self,
+        first: &str,
+        tab: &Tab,
+        r: &str,
+        revision: u64,
+        text: &str,
+        screenshot: bool,
+    ) -> Result<Note> {
+        self.create(tab, r, revision, text, screenshot, Some(first))
+            .await
+    }
+
+    async fn create(
+        self,
+        tab: &Tab,
+        r: &str,
+        revision: u64,
+        text: &str,
+        screenshot: bool,
+        group: Option<&str>,
+    ) -> Result<Note> {
         self.note(Op::NoteCreate {
             tab: tab.0.clone(),
             r#ref: r.to_owned(),
             revision,
             text: text.to_owned(),
             screenshot,
+            group: group.map(str::to_owned),
         })
         .await
     }
@@ -171,6 +200,25 @@ impl Notes<'_> {
             note: note.into(),
             request_revision,
             text: text.into(),
+            keep: false,
+        })
+        .await
+    }
+
+    /// Like [`Notes::answer_note_at`], but a note that already has this answer
+    /// to this request keeps it with its capture: safe to repeat. An older
+    /// service captures again.
+    pub async fn answer_note_once(
+        self,
+        note: &str,
+        request_revision: u64,
+        text: &str,
+    ) -> Result<Note> {
+        self.note(Op::NoteAnswerAt {
+            note: note.into(),
+            request_revision,
+            text: text.into(),
+            keep: true,
         })
         .await
     }

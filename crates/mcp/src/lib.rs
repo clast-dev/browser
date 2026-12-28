@@ -29,8 +29,8 @@ use clast_browser_sdk::{
     ErrorCode, Event, Evidence, EvidenceKind, Gesture, JoinableList, Level, MAX_SLEEP_MS,
     MISSED_EVENTS, NetworkFilter, Note, NoteAnswer, NoteClaims, NoteImage, NotePick, NoteStatus,
     Notice, Origin, ReplyIdentity, ResponseBody, Role, Screenshot, SnapshotScope, Tab, Target,
-    Unit, WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine, describe_notice,
-    describe_receipt, exe_build, older_build, parse_workspace_engine, session_key,
+    Unit, Untrusted, WORKFLOW_DEADLINE_MS, WorkflowReport, WorkflowStep, WorkspaceEngine,
+    describe_notice, describe_receipt, exe_build, older_build, parse_workspace_engine, session_key,
 };
 use clast_browser_sdk::{Compared, describe_compared};
 use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures, describe_certificate_hosts};
@@ -127,7 +127,7 @@ struct MainReply {
     notices: Vec<Notice>,
     identity: Option<ReplyIdentity>,
     close_reason: Option<CloseReason>,
-    script_failed: bool,
+    failed: bool,
 }
 
 impl MainReply {
@@ -549,6 +549,14 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         {
             Err("round does not apply to the pinned image".to_owned())
         }
+        None if matches!(name, "note_ack" | "note_answer")
+            && rest.get("note").is_some() == rest.get("notes").is_some() =>
+        {
+            Err("give note or notes".to_owned())
+        }
+        None if rest.get("notes").is_some() && rest.get("request_revision").is_some() => {
+            Err("each of notes has its own request_revision".to_owned())
+        }
         _ => check_args(&rest, spec),
     };
     if let Err(why) = checked {
@@ -588,6 +596,8 @@ enum Kind {
     Gesture,
     /// A non-empty list of strings.
     Strs,
+    /// A non-empty list of notes, each with its request revision.
+    Notes,
 }
 
 /// One argument: name, type, and whether it is required.
@@ -596,6 +606,7 @@ type Arg = (&'static str, Kind, bool);
 const TAB: Arg = ("tab", Kind::Str, true);
 const NOTE: Arg = ("note", Kind::Str, true);
 const REQUEST_REVISION: Arg = ("request_revision", Kind::Count, false);
+const NOTES: Arg = ("notes", Kind::Notes, false);
 const LEVELS: &[&str] = &["debug", "info", "warning", "error"];
 const COLOR_SCHEMES: &[&str] = &["dark", "light", "default"];
 const REDUCED_MOTIONS: &[&str] = &["reduce", "no-preference", "default"];
@@ -764,9 +775,14 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("delete", Kind::Str, false),
         ],
         "evidence" => &[("handle", Kind::Str, true)],
-        "notes" => &[],
-        "note_ack" => &[NOTE, REQUEST_REVISION],
-        "note_answer" => &[NOTE, REQUEST_REVISION, ("text", Kind::Str, true)],
+        "notes" => &[("note", Kind::Str, false)],
+        "note_ack" => &[("note", Kind::Str, false), REQUEST_REVISION, NOTES],
+        "note_answer" => &[
+            ("note", Kind::Str, false),
+            REQUEST_REVISION,
+            NOTES,
+            ("text", Kind::Str, true),
+        ],
         "note_image" => &[
             NOTE,
             ("image", Kind::OneOf(&["pinned", "picked", "answer"]), true),
@@ -802,6 +818,14 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
             Kind::Strs => value
                 .as_array()
                 .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)),
+            Kind::Notes => value.as_array().is_some_and(|notes| {
+                !notes.is_empty()
+                    && notes.iter().all(|n| {
+                        n["note"].is_string()
+                            && n["request_revision"].is_u64()
+                            && n.as_object().is_some_and(|o| o.len() == 2)
+                    })
+            }),
             Kind::Secrets => value
                 .as_object()
                 .is_some_and(|o| o.values().all(Value::is_string)),
@@ -845,6 +869,9 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
                 Kind::Positive => "a whole number from 1".to_owned(),
                 Kind::OneOf(allowed) => format!("one of {}", allowed.join(", ")),
                 Kind::Strs => "a non-empty list of strings".to_owned(),
+                Kind::Notes => {
+                    "a non-empty list of {\"note\", \"request_revision\"} objects".to_owned()
+                }
                 Kind::Secrets => "an object of strings".to_owned(),
                 Kind::Steps | Kind::Setup | Kind::Rule | Kind::Gesture => {
                     unreachable!("reported above")
@@ -1391,7 +1418,7 @@ impl Session {
         let mut reply = match result {
             Ok(items) => {
                 content.extend(items);
-                if main.script_failed {
+                if main.failed {
                     json!({ "content": content, "isError": true })
                 } else {
                     json!({ "content": content })
@@ -2043,7 +2070,7 @@ impl Session {
                     .await;
                 main.capture(c);
                 let value = value?;
-                main.script_failed = value.outcome.is_error();
+                main.failed = value.outcome.is_error();
                 vec![text_item(format!(
                     "{}\n{}",
                     value.outcome.as_str(),
@@ -2331,16 +2358,44 @@ impl Session {
                 let notes = c.notes().list_notes(false).await;
                 main.capture(c);
                 let notes = notes?;
-                let text = if notes.is_empty() {
-                    "no notes".to_owned()
-                } else {
-                    notes
-                        .iter()
-                        .map(note_with_history)
-                        .collect::<Vec<_>>()
-                        .join("\n\n")
+                let text = match args.get("note").and_then(Value::as_str) {
+                    Some(id) => (notes.iter().find(|n| n.note == id))
+                        .map_or_else(|| format!("no note {id}"), note_with_history),
+                    None if notes.is_empty() => "no notes".to_owned(),
+                    None => notes_text(&notes.iter().collect::<Vec<_>>()),
                 };
                 vec![text_item(text)]
+            }
+            "note_ack" | "note_answer" if args.get("notes").is_some() => {
+                let asked: Vec<(String, u64)> = (args["notes"].as_array().into_iter().flatten())
+                    .filter_map(|n| {
+                        let id = n["note"].as_str()?.to_owned();
+                        Some((id, n["request_revision"].as_u64()?))
+                    })
+                    .collect();
+                let did = match name {
+                    "note_ack" => "acknowledged",
+                    _ => "answered",
+                };
+                let mut results = Vec::new();
+                for (id, revision) in &asked {
+                    let result = match name {
+                        "note_ack" => c.notes().acknowledge_note_at(id, *revision).await,
+                        _ => {
+                            let text = arg("text");
+                            c.notes().answer_note_once(id, *revision, text).await
+                        }
+                    };
+                    // Each call has its own notice, such as of a reload.
+                    main.capture(c);
+                    match result {
+                        // The connection failed, and so would the rest.
+                        Err(e) if !matches!(e, Error::Service(_)) => return Err(e),
+                        result => results.push(result),
+                    }
+                }
+                main.failed = results.iter().all(Result::is_err);
+                vec![text_item(note_results_text(did, &asked, &results))]
             }
             "note_ack" | "note_answer" => {
                 let id = arg("note");
@@ -2660,8 +2715,7 @@ fn workflow_text(tab: &Tab, total: usize, r: &WorkflowReport) -> String {
 /// A note's current request and latest answer. The element's line is page
 /// text; the request is the person's.
 fn note_text(n: &Note) -> String {
-    let status = serde_json::to_value(n.status).unwrap_or_default();
-    let status = status.as_str().unwrap_or("unknown");
+    let status = status_name(n.status);
     let shot = if n.screenshot {
         "; pinned screenshot: note_image with image pinned"
     } else {
@@ -2677,13 +2731,17 @@ fn note_text(n: &Note) -> String {
         .linked_to
         .as_ref()
         .map_or_else(String::new, |linked_to| format!("\nlinked_to: {linked_to}"));
+    let group = n
+        .group
+        .as_ref()
+        .map_or_else(String::new, |group| format!("\ngroup: {group}"));
     let lock = if n.legacy_locked {
         "\nThis request became read-only when an older agent received it."
     } else {
         ""
     };
     let mut text = format!(
-        "note {} ({status}) on tab {} at revision {} of {}{shot}{request}{round}{linked}{lock}\nelement (ref {} in that revision):\n{}\nthe person wrote: {}",
+        "note {} ({status}) on tab {} at revision {} of {}{shot}{request}{round}{linked}{group}{lock}\nelement (ref {} in that revision):\n{}\nthe person wrote: {}",
         n.note,
         n.tab,
         n.revision,
@@ -2708,14 +2766,142 @@ pub fn waiting_notes(notes: &[Note], tab: &str) -> Option<String> {
     let waiting: Vec<_> = notes
         .iter()
         .filter(|n| n.status == NoteStatus::Open && n.tab == tab)
-        .map(note_with_history)
         .collect();
     let count = match waiting.len() {
         0 => return None,
         1 => "1 note waits".to_owned(),
         n => format!("{n} notes wait"),
     };
-    Some(format!("{count} for you:\n\n{}", waiting.join("\n\n")))
+    Some(format!("{count} for you:\n\n{}", notes_text(&waiting)))
+}
+
+/// `notes` in their order, each group as one entry where its first is.
+fn notes_text(notes: &[&Note]) -> String {
+    let mut entries = Vec::new();
+    for (at, note) in notes.iter().enumerate() {
+        if note.group.is_none() {
+            entries.push(note_with_history(note));
+        } else if !notes[..at].iter().any(|n| n.group == note.group) {
+            let members: Vec<_> = (notes.iter().copied())
+                .filter(|n| n.group == note.group)
+                .collect();
+            entries.push(group_text(&members));
+        }
+    }
+    entries.join("\n\n")
+}
+
+/// A group's words once, then what differs between its members.
+fn group_text(members: &[&Note]) -> String {
+    let first = members[0];
+    let shared = (members.iter().map(|n| &n.text))
+        .max_by_key(|text| {
+            let same = members.iter().filter(|n| n.text == **text).count();
+            // The earliest of equals.
+            (
+                same,
+                std::cmp::Reverse(members.iter().position(|n| n.text == **text)),
+            )
+        })
+        .expect("a group has members");
+    let mut text = format!(
+        "group {}: {} on tab {} of {}; pass several as notes to note_ack or note_answer; note_image has each note's pictures\nthe person wrote: {shared}",
+        first.group.as_deref().unwrap_or(&first.note),
+        match members.len() {
+            1 => "1 note".to_owned(),
+            n => format!("{n} notes"),
+        },
+        first.tab,
+        first.url
+    );
+    let mut told = std::collections::HashMap::new();
+    for n in members {
+        text.push_str(&format!(
+            "\n{} ({}) request_revision {}, ref {} at revision {}",
+            n.note,
+            status_name(n.status),
+            n.request_revision.unwrap_or_default(),
+            n.r#ref,
+            n.revision
+        ));
+        if n.screenshot {
+            text.push_str("; pinned screenshot");
+        }
+        if !n.history.is_empty() {
+            text.push_str(&format!("; earlier rounds: {}", n.history.len()));
+        }
+        if n.text != *shared {
+            text.push_str(&format!(
+                "\nfor {} the person wrote instead: {}",
+                n.note, n.text
+            ));
+        }
+        if let Some(pick) = &n.pick {
+            text.push_str(&note_pick_text(pick));
+        }
+        // A reopened note keeps the answer of the round before.
+        if let Some(answer) = n.answer.as_ref().filter(|a| a.round == n.round) {
+            if let Some(same) = told.get(&answer.text) {
+                let same = NoteAnswer {
+                    text: format!("(same words as for {same})"),
+                    ..answer.clone()
+                };
+                text.push_str(&note_answer_text(&same, None));
+            } else {
+                text.push_str(&note_answer_text(answer, None));
+                told.insert(&answer.text, &n.note);
+            }
+        }
+    }
+    let elements: Vec<_> = (members.iter())
+        .map(|n| format!("{}: {}", n.note, n.element.text.replace('\n', " ")))
+        .collect();
+    let elements = Untrusted {
+        text: elements.join("\n"),
+        ..first.element.clone()
+    };
+    text.push_str(&format!("\nelements:\n{}", elements.marked()));
+    text
+}
+
+/// What became of each of `asked` in one call for several notes.
+fn note_results_text(
+    did: &str,
+    asked: &[(String, u64)],
+    results: &[Result<Note, Error>],
+) -> String {
+    let done: Vec<_> = (asked.iter().zip(results))
+        .filter(|(_, result)| result.is_ok())
+        .map(|((id, _), _)| id.as_str())
+        .collect();
+    let mut lines = Vec::new();
+    if !done.is_empty() {
+        lines.push(format!("{did} {}", done.join(", ")));
+    }
+    for ((id, _), result) in asked.iter().zip(results) {
+        match result {
+            Ok(note) => {
+                if let Some(answer) = note.answer.as_ref().filter(|_| did == "answered") {
+                    if answer.element_missing {
+                        lines.push(format!(
+                            "{id}: ELEMENT MISSING at revision {}",
+                            answer.revision
+                        ));
+                    }
+                    if !answer.screenshot {
+                        lines.push(format!("{id}: screenshot unavailable, answer text saved"));
+                    }
+                }
+            }
+            Err(e) => lines.push(format!("{id} not {did}: {}", describe(e))),
+        }
+    }
+    lines.join("\n")
+}
+
+fn status_name(status: NoteStatus) -> String {
+    let status = serde_json::to_value(status).unwrap_or_default();
+    status.as_str().unwrap_or("unknown").to_owned()
 }
 
 fn note_with_history(n: &Note) -> String {
@@ -2725,8 +2911,7 @@ fn note_with_history(n: &Note) -> String {
     }
     text.push_str("\nearlier rounds (oldest first):");
     for round in &n.history {
-        let status = serde_json::to_value(round.status).unwrap_or_default();
-        let status = status.as_str().unwrap_or("unknown");
+        let status = status_name(round.status);
         text.push_str(&format!(
             "\nround {} ({status}), request_revision: {}\nthe person wrote: {}",
             round.round, round.request_revision, round.text
@@ -2970,7 +3155,7 @@ fn help(topic: &str) -> Option<String> {
             "{KEY_NOTE}\n\nkey_down takes one key: a letter, a digit, a named key or a modifier (Alt, Control, Meta, Shift). Until the last held key goes up with key_up, this session owns the tab's input and other sessions' input answers input_busy; reads still work. Held keys are released after 30 seconds without key input, when the session ends, or when a person takes the tab. A held modifier applies to the keys pressed after it."
         ),
         "notes" => format!(
-            "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
+            "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nA group is one request about several elements. notes gives its words once, then a line for each member with its id, status and request_revision, and other words only where a member has its own. Pass notes, a list of {{\"note\", \"request_revision\"}}, to note_ack or note_answer for all members or only those one answer covers. A member that is refused does not stop the others; repeat the call for it alone, or with the whole list: a member that has the answer keeps it. For a group, notes counts earlier rounds; call it with note for one member's.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
         ),
         "certificate_hosts" => "certificate_hosts lets this workspace open local HTTPS servers with a self-signed certificate, only in a private test workspace (an MCP server started with --unattended) on Chromium. add takes one exact host, for every port: localhost, a name under it such as app.localhost, a loopback address such as 127.0.0.1 or ::1, or a name that resolves to loopback alone. A scheme, port or *, and any other host, is bad_request. remove takes one host, clear is true for all, and without any of them the hosts are listed.\n\nAll the workspace's tabs accept them; other workspaces and the system's trust store do not. A redirect or a request to another host still fails with its certificate error, as does one on an accepted host for any reason but an unknown issuer. An unknown issuer covers an expired certificate or one for another name. A service worker's script still fails to load. After a removal, connections already open stay usable until they close: restart the server to be sure.".to_owned(),
         "test_setup" => "test_setup gives a tab what its next page starts with, before that page's first script, only in a private test workspace (an MCP server started with --unattended) on Chromium. Open a tab without a URL, add the items, then navigate. With only tab it lists what waits. add takes one item:\n\n{\"cookie\":{\"origin\":\"http://127.0.0.1:3000\",\"name\":\"sid\",\"value\":\"V\"}} sets a cookie at once for the whole workspace, so the first request carries it; optional domain, path, secure, http_only, same_site (strict, lax or none) and expires (seconds since 1970; in the past deletes the cookie). {\"local_storage\":{\"origin\":\"http://127.0.0.1:3000\",\"items\":{\"theme\":\"dark\"}}} and the same with session_storage are written once, into the tab's next page on that origin, over keys it has. {\"script\":{\"source\":\"window.ready = true\",\"origin\":\"http://127.0.0.1:3000\"}} runs as the body of a function in each new page of the tab, on every origin without origin, until removed. Nothing is written or run in frames and popups; what they share with the page by the browser's own rules, they share as always.\n\nItems apply in the order they were added. Scripts and unwritten storage are listed with an id such as s1: remove takes one, clear:true all; storage a page has, a cookie or a page a script ran in stays as it is. A script that does not parse is refused with the line; one that throws while it starts shows failed in the list and its message in console. An unloaded tab is not loaded for any of this. Lists show origins, storage keys and source sizes, never values or sources. Page code can read all of this, so use test credentials.".to_owned(),
@@ -3008,6 +3193,7 @@ fn tools() -> Value {
         }),
         &["tab"],
     );
+    let note_list = json!({ "type": "array", "minItems": 1, "items": { "type": "object", "required": ["note", "request_revision"] } });
     media["anyOf"] = json!([{"required": ["color_scheme"]}, {"required": ["reduced_motion"]}]);
     // Shapes are checked by the server, which names what is wrong; the
     // reference lives in browser_help.
@@ -3098,11 +3284,11 @@ fn tools() -> Value {
         { "name": "test_sign_in", "description": "Save a test sign-in for origins, or restore it in a new private test workspace before opening a tab. See browser_help test_sign_in.", "inputSchema": schema(json!({ "save": { "type": "array", "items": string }, "restore": string, "delete": string }), &[]) },
         { "name": "evidence", "description": "A snapshot or screenshot a workflow captured, by its handle.", "inputSchema": schema(json!({ "handle": string }), &["handle"]) },
         { "name": "receipt", "description": "What became of a change sent with this action id, should its reply be lost. See browser_help actions.", "inputSchema": schema(json!({ "action": string }), &["action"]) },
-        { "name": "notes", "description": "Note history. See browser_help notes.", "inputSchema": schema(json!({}), &[]) },
+        { "name": "notes", "description": "Note history, or one note's. See browser_help notes.", "inputSchema": schema(json!({ "note": string }), &[]) },
         { "name": "claim", "description": "Hold a tab's notes; their changes then arrive as notifications.", "inputSchema": on_tab.clone() },
         { "name": "release", "description": "Give up a tab's notes taken with claim.", "inputSchema": on_tab.clone() },
-        { "name": "note_ack", "description": "Take on a note at the request_revision from notes before acting.", "inputSchema": schema(json!({ "note": string, "request_revision": count }), &["note"]) },
-        { "name": "note_answer", "description": "Answer an acknowledged request_revision once the fix shows in its tab.", "inputSchema": schema(json!({ "note": string, "request_revision": count, "text": string }), &["note", "text"]) },
+        { "name": "note_ack", "description": "Take on a note at the request_revision from notes before acting, or several with notes.", "inputSchema": schema(json!({ "note": string, "request_revision": count, "notes": note_list }), &[]) },
+        { "name": "note_answer", "description": "Answer an acknowledged request_revision once the fix shows in its tab, or several alike with notes.", "inputSchema": schema(json!({ "note": string, "request_revision": count, "notes": note_list, "text": string }), &["text"]) },
         { "name": "note_image", "description": "A note's pinned, picked or answer PNG. Pass round for an earlier pick or answer.", "inputSchema": schema(json!({ "note": string, "image": { "enum": ["pinned", "picked", "answer"] }, "round": { "type": "integer", "minimum": 1 } }), &["note", "image"]) },
         {
             "name": "request_human",

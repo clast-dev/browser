@@ -1147,6 +1147,7 @@ mod tests {
             round: Some(1),
             history: Vec::new(),
             linked_to: None,
+            group: None,
             pick: None,
             legacy_locked: false,
             unreached: false,
