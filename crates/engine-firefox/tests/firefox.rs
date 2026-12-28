@@ -846,9 +846,12 @@ fn processes(firefox: &Firefox, names: &[&str]) -> Vec<u32> {
 }
 
 /// Ends the processes of all pages, `data:` pages too, and waits until `tab`
-/// says that it crashed.
+/// says that it crashed. That also ends the spare processes Firefox keeps for its
+/// next page. A page loaded in one before Firefox knows of its end crashes too
+/// (#1070), so this waits until Firefox has taken them all off the process list.
 async fn crash(firefox: &Firefox, context: &FirefoxContext, tab: &TabId) {
-    let pages = processes(firefox, &["Isolated Web", "Web Content"]);
+    let names = ["Isolated Web", "Web Content"];
+    let pages = processes(firefox, &names);
     let killed = std::process::Command::new("kill")
         .arg("-KILL")
         .args(pages.iter().map(u32::to_string))
@@ -856,7 +859,8 @@ async fn crash(firefox: &Firefox, context: &FirefoxContext, tab: &TabId) {
         .unwrap();
     assert!(killed.success());
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !context.crashed(tab).await.unwrap() {
+    let listed = || processes(firefox, &names).iter().any(|p| pages.contains(p));
+    while !context.crashed(tab).await.unwrap() || listed() {
         let late = std::time::Instant::now() > deadline;
         assert!(!late, "the crash is not told");
         tokio::time::sleep(Duration::from_millis(20)).await;
