@@ -456,10 +456,8 @@ async fn a_group_of_firefox_notes_is_answered_in_parts() {
 
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.firefox_workspace().await;
-    let tab = ws
-        .open_tab(Some(&format!("{base}/note-group.html")))
-        .await
-        .unwrap();
+    let url = format!("{base}/note-group.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
     let page = ws.snapshot(&tab).await.unwrap();
     let at = |name: &str| ref_of(&page.content.text, &format!("button \"{name}\""));
     let (revision, words) = (page.revision, "Same height");
@@ -500,7 +498,7 @@ async fn a_group_of_firefox_notes_is_answered_in_parts() {
         .acknowledge_note_at(&asked[1].0, asked[1].1)
         .await
         .unwrap();
-    ws.reload(&tab).await.unwrap();
+    ws.navigate(&tab, &url).await.unwrap();
     for ((note, revision), before) in asked.iter().zip(before) {
         let answer = ws.notes().answer_note_once(note, *revision, "Done").await;
         let answer = answer.unwrap();

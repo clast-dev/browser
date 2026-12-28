@@ -4428,6 +4428,12 @@ async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
     assert_eq!(status(&archive), NoteStatus::Acknowledged);
     assert_eq!(status(&save), NoteStatus::Answered);
 
+    let mut kept = Vec::new();
+    for id in [&save, &delete] {
+        let shot = person.notes().note_image(id, NoteImage::Answer).await;
+        kept.push((id, shot.unwrap().png));
+    }
+
     press(&mut person, "Expand it").await;
     // Something to tell a second capture of the answered ones by.
     person.reload(&tab).await.unwrap();
@@ -4462,6 +4468,10 @@ async fn a_group_of_notes_is_read_once_and_answered_in_parts() {
             let earlier = before.iter().find(|n| n.note == note.note).unwrap();
             assert_eq!(note, earlier, "an answered member keeps its answer");
         }
+    }
+    for (id, png) in kept {
+        let shot = person.notes().note_image(id, NoteImage::Answer).await;
+        assert!(shot.unwrap().png == png, "{id} was captured again");
     }
 
     let listed = agent.ok("notes", json!({})).await;
