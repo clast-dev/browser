@@ -909,6 +909,7 @@ mod tests {
                 short: "not installed",
                 message: "It has no clast-browser.".into(),
                 needs_path: true,
+                sign_in: false,
             };
             servers.answer(1, Answer::Failed(failed), cx);
         });
@@ -1278,6 +1279,7 @@ mod tests {
                     short: "not installed",
                     message: "It has no clast-browser.".into(),
                     needs_path: true,
+                    sign_in: false,
                 };
                 servers.answer(1, Answer::Failed(failed), cx);
             });

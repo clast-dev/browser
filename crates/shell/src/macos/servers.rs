@@ -102,6 +102,15 @@ pub(super) struct FormKeys {
 }
 
 impl Shell {
+    /// Asks each server that failed now, if the person opened the list.
+    pub(super) fn try_failed_servers(&self, cx: &App) {
+        if let Some(servers) = &self.servers
+            && !self.sidebar_collapsed
+        {
+            servers.view.read(cx).servers().read(cx).try_failed();
+        }
+    }
+
     /// Shows what the request with this [`alerts::Alert::id`] is about, once
     /// its server answered: right after the app starts none has.
     ///

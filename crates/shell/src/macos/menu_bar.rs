@@ -32,7 +32,7 @@ use crate::alerts::{
 use crate::instance::Request;
 use crate::sessions::POLL_EVERY;
 use crate::status::{menu_lines, server_lines};
-use crate::ui::servers::{app_servers, try_failed_servers};
+use crate::ui::servers::app_servers;
 
 enum Event {
     /// A later launch's request.
@@ -721,9 +721,6 @@ fn handle(cx: &mut App, request: Request) {
             return super::engine_host::forget(cx, &runtime, &store, removal);
         }
     };
-    if activate {
-        try_failed_servers(cx);
-    }
     cx.set_activation_policy(ActivationPolicy::Regular);
     match cx.windows().into_iter().next() {
         Some(window) if activate => {
@@ -752,6 +749,7 @@ fn handle(cx: &mut App, request: Request) {
         }
     }
     if activate {
+        with_shell(cx, |shell, cx| shell.try_failed_servers(cx));
         cx.activate(true);
     }
 }

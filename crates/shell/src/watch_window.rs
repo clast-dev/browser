@@ -31,7 +31,7 @@ use gpui_component::{
     window_paddings,
 };
 use gpui_kit_assets::IconName;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::timeout;
 
 mod address;
@@ -478,11 +478,14 @@ impl Link {
 }
 
 /// Reads the session's tabs while the window is open. The listing never
-/// wakes or starts the browser. `None` until the first answer.
+/// wakes or starts the browser. `None` until the first answer. After a refused
+/// sign-in it waits until the person is `signed_in` again: each further look
+/// would ask them.
 async fn poll_tabs(
     endpoint: AnyEndpoint,
     session: String,
     updates: watch::Sender<Option<Vec<StripTab>>>,
+    signed_in: Arc<Notify>,
 ) {
     let mut client = None;
     let mut wait = Duration::ZERO;
@@ -530,11 +533,16 @@ async fn poll_tabs(
                 updates.send_if_modified(|current| current.take().is_some());
                 return;
             }
-            // Each further look would ask the person to sign in again.
             Ok(Err(Error::Remote {
                 reason: RemoteFailure::SignIn,
                 ..
-            })) => return,
+            })) => {
+                client = None;
+                tokio::select! {
+                    () = updates.closed() => return,
+                    () = signed_in.notified() => {}
+                }
+            }
             _ => client = None,
         }
     }
@@ -790,6 +798,8 @@ struct WatchWindow {
     /// Feeds `tab`'s updates in. Dropping it stops them.
     listener: Option<Task<()>>,
     tab_listener: Option<Task<()>>,
+    /// Told with each picture: whoever waits for a connection has one.
+    signed_in: Arc<Notify>,
     /// The page area an own tab was last sized for, and what sizes it next.
     laid_out: Option<Size<Pixels>>,
     layout: Option<Task<()>>,
@@ -799,6 +809,7 @@ impl WatchWindow {
     fn new(link: Link, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let (listed, tab_updates) = watch::channel(None);
+        let signed_in = Arc::new(Notify::new());
         let own = link.own;
         // One of the person's own tabs is a part of their window, which has
         // the list and says what gets the focus.
@@ -821,8 +832,13 @@ impl WatchWindow {
             focus.focus(window, cx);
             cx.observe_window_activation(window, |view, _, _| view.notes.picker_enter_held = false)
                 .detach();
-            link.tasks
-                .spawn(poll_tabs(link.service(), link.session.clone(), listed));
+            let session = link.session.clone();
+            link.tasks.spawn(poll_tabs(
+                link.service(),
+                session,
+                listed,
+                signed_in.clone(),
+            ));
         }
         let connection = link.open(&tab);
         let notes = Notes::new(false, window, cx);
@@ -886,6 +902,7 @@ impl WatchWindow {
             tasks: Vec::new(),
             listener: None,
             tab_listener: None,
+            signed_in,
             laid_out: None,
             layout: None,
         };
@@ -1073,6 +1090,8 @@ impl WatchWindow {
                                         cx.drop_image(previous.image, Some(window));
                                     }
                                     view.close_popup_of_another_document();
+                                    // Not kept for one that does not wait.
+                                    view.signed_in.notify_waiters();
                                 }
                                 Feed::Ended(message) => view.end(message, window, cx),
                             }
@@ -3664,14 +3683,38 @@ mod tests {
     /// The tabs stay listed after the watch ended, so nobody asked for it.
     #[cfg(unix)]
     #[tokio::test]
-    async fn the_tabs_are_not_read_again_after_a_refused_sign_in() {
-        let refuses = "echo 'debug1: SSH2_MSG_SERVICE_ACCEPT received' >&2; exit 255";
+    async fn after_a_refused_sign_in_the_tabs_wait_for_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let refuses = format!(
+            "echo >> '{}'; echo 'debug1: SSH2_MSG_SERVICE_ACCEPT received' >&2; exit 255",
+            log.display()
+        );
         let server = RemoteEndpoint::new("devbox").unwrap();
-        let server = server.with_ssh("/bin/sh", ["-c", refuses]);
-        let (updates, _listed) = watch::channel(None);
-        let polling = poll_tabs(server.into(), "w1".into(), updates);
+        let server = server.with_ssh("/bin/sh", ["-c", &refuses]);
+        let (updates, listed) = watch::channel(None);
+        let signed_in = Arc::new(Notify::new());
+        let polling = poll_tabs(server.into(), "w1".into(), updates, signed_in.clone());
+        let polling = tokio::spawn(polling);
+        let starts = || std::fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+        let until = async |times| {
+            let waiting = async {
+                while starts() < times {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let waited = timeout(Duration::from_secs(10), waiting).await;
+            waited.expect("it asks");
+        };
+        until(1).await;
+        // It reads the tabs of a server that is off every one to eight seconds.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(starts(), 1);
+        signed_in.notify_waiters();
+        until(2).await;
+        drop(listed);
         let ended = timeout(Duration::from_secs(10), polling).await;
-        ended.expect("it asks once");
+        ended.expect("it ends with the window").unwrap();
     }
 
     #[test]

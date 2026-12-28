@@ -511,8 +511,12 @@ impl Said {
             if line.contains(REFUSED) {
                 return true;
             }
-            let lost = line.contains("Connection reset by ")
-                || line.contains("Connection to ") && line.contains(" port ");
+            let ends = [
+                "Connection closed by ",
+                "Connection reset by ",
+                "Connection to ",
+            ];
+            let lost = line.contains(" port ") && ends.iter().any(|end| line.contains(end));
             let signed_in = line.starts_with(SIGNED_IN) || line.starts_with(SUCCEEDED);
             if line.starts_with(SIGNING_IN) {
                 signing_in = true;
@@ -664,6 +668,7 @@ mod tests {
         assert_eq!(refused, (true, format!("{banner} {denied}")));
         assert!(said(&[connects, signs_in, offers]).await.0);
         for lost in [
+            "Connection closed by UNKNOWN port 65535",
             "Connection reset by 100.64.0.1 port 22",
             "Connection to 100.64.0.1 port 22 timed out",
             "ssh_dispatch_run_fatal: Connection to 100.64.0.1 port 22: Broken pipe",

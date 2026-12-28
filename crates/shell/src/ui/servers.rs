@@ -91,15 +91,6 @@ pub(crate) fn app_servers(dir: Option<PathBuf>, tasks: Handle, cx: &mut App) -> 
     servers
 }
 
-/// Asks each of the app's servers that failed now: the person opens the
-/// window with their list.
-#[cfg(target_os = "macos")]
-pub(crate) fn try_failed_servers(cx: &App) {
-    if let Some(servers) = cx.try_global::<AppServers>() {
-        servers.0.read(cx).try_failed();
-    }
-}
-
 /// Takes these for the app's, for the windows' tests.
 #[cfg(test)]
 pub(crate) fn set_app_servers(servers: Entity<Servers>, cx: &mut App) {
@@ -378,7 +369,8 @@ impl Servers {
         })
     }
 
-    fn try_failed(&self) {
+    /// Asks each server that failed now: the person opens the list.
+    pub(crate) fn try_failed(&self) {
         for entry in &self.entries {
             if matches!(entry.answer, Some(Answer::Failed(_))) {
                 entry.again.notify_one();
@@ -1842,13 +1834,6 @@ mod tests {
             ServersView::for_page(servers.clone(), hint.clone(), scroll, None, cx)
         };
         window.new(page);
-        assert_eq!(asked(window), [true, false]);
-        #[cfg(target_os = "macos")]
-        window.update(|_, cx| {
-            set_app_servers(servers.clone(), cx);
-            try_failed_servers(cx);
-        });
-        #[cfg(target_os = "macos")]
         assert_eq!(asked(window), [true, false]);
         // What it said last shows until it answers.
         servers.read_with(window, |servers, _| {
