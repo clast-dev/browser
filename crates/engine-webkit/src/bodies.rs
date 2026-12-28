@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use block2::RcBlock;
+use clast_browser_engine::shown::traffic::hide_body;
 use clast_browser_engine::{BodyContent, EngineError, ResponseBody, Result};
 use objc2::Message as _;
 use objc2::rc::Retained;
@@ -99,7 +100,12 @@ pub(super) fn read(
                         .map_err(|why| unavailable(&target.request, why)),
                 };
                 bytes.and_then(|bytes| {
-                    body(&target.url, bytes, max_bytes, &passwords)
+                    let body = ResponseBody {
+                        url: target.url.clone(),
+                        content: BodyContent::Binary(bytes),
+                        truncated: false,
+                    };
+                    hide_body(body, max_bytes, &passwords)
                         .ok_or_else(|| unavailable(&target.request, "it holds a typed password"))
                 })
             }
@@ -119,60 +125,6 @@ pub(super) fn read(
             }
         }
     }
-}
-
-/// The response as the service gets it: text when it is text, binary
-/// otherwise, and neither with a password the person typed in it. `None` for
-/// binary bytes that hold one, which cannot be hidden.
-fn body(url: &str, bytes: Vec<u8>, max_bytes: usize, passwords: &[String]) -> Option<ResponseBody> {
-    // The control bytes that make `traffic::plain_text` in the service call
-    // valid UTF-8 binary, such as silent 16-bit PCM.
-    let control = |b: &u8| b.is_ascii_control() && !b"\t\n\r\x0c".contains(b);
-    let url = clast_browser_engine::shown::hide(url, passwords);
-    match String::from_utf8(bytes) {
-        Ok(text) if !text.bytes().any(|b| control(&b)) => {
-            let mut text = clast_browser_engine::shown::hide(&text, passwords);
-            let truncated = text.len() > max_bytes;
-            if truncated {
-                let mut cut = max_bytes;
-                while !text.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                text.truncate(cut);
-            }
-            Some(ResponseBody {
-                url,
-                content: BodyContent::Text(text),
-                truncated,
-            })
-        }
-        Ok(text) => binary(url, text.into_bytes(), max_bytes, passwords),
-        Err(invalid) => binary(url, invalid.into_bytes(), max_bytes, passwords),
-    }
-}
-
-fn binary(
-    url: String,
-    mut bytes: Vec<u8>,
-    max_bytes: usize,
-    passwords: &[String],
-) -> Option<ResponseBody> {
-    let holds = |password: &String| {
-        !password.is_empty()
-            && bytes
-                .windows(password.len())
-                .any(|window| window == password.as_bytes())
-    };
-    if passwords.iter().any(holds) {
-        return None;
-    }
-    let truncated = bytes.len() > max_bytes;
-    bytes.truncate(max_bytes);
-    Some(ResponseBody {
-        url,
-        content: BodyContent::Binary(bytes),
-        truncated,
-    })
 }
 
 /// The bytes of subresource `url` in a web archive, in its frames' archives
@@ -243,13 +195,6 @@ fn find(archive: &AnyObject, url: &str, depth: usize, found: &mut Vec<Vec<u8>>) 
 mod tests {
     use super::*;
 
-    fn text(body: Option<ResponseBody>) -> String {
-        match body.unwrap().content {
-            BodyContent::Text(text) => text,
-            BodyContent::Binary(_) => panic!("binary"),
-        }
-    }
-
     fn archive(entries: &[(&str, &str)], frames: &[&[(&str, &str)]]) -> String {
         let resources = |entries: &[(&str, &str)]| {
             entries
@@ -281,36 +226,6 @@ mod tests {
              <key>WebSubframeArchives</key><array>{frames}</array></dict></plist>",
             resources(entries)
         )
-    }
-
-    #[test]
-    fn a_typed_password_is_hidden_from_the_text_and_the_url() {
-        let passwords = ["hunter2-secret".to_owned()];
-        let body = body(
-            "http://a/?p=hunter2-secret",
-            br#"{"echo":"hunter2-secret"}"#.to_vec(),
-            1 << 10,
-            &passwords,
-        );
-        let url = body.as_ref().unwrap().url.clone();
-        assert!(!url.contains("hunter2-secret"), "{url}");
-        assert!(!text(body).contains("hunter2-secret"));
-        // Binary bytes cannot be hidden, so they are not returned.
-        let mut bytes = b"\0\0hunter2-secret".to_vec();
-        bytes.push(0);
-        assert!(super::body("http://a/", bytes, 1 << 10, &passwords).is_none());
-    }
-
-    #[test]
-    fn valid_utf8_with_control_bytes_is_binary() {
-        // Silent 16-bit PCM is a run of NULs: valid UTF-8, not text.
-        let silence = vec![0u8; 64];
-        let wav = body("http://a/s.wav", silence.clone(), 1 << 10, &[]).unwrap();
-        assert!(matches!(wav.content, BodyContent::Binary(ref b) if *b == silence));
-        let page = body("http://a/", b"a\tb\r\n\x0c".to_vec(), 1 << 10, &[]);
-        assert_eq!(text(page), "a\tb\r\n\x0c");
-        let cut = body("http://a/", "héllo".as_bytes().to_vec(), 2, &[]).unwrap();
-        assert!(cut.truncated && matches!(cut.content, BodyContent::Text(ref t) if t == "h"));
     }
 
     #[test]

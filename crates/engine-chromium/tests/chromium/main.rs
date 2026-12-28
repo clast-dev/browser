@@ -9,6 +9,7 @@ mod element_shots;
 mod file_url;
 mod frames;
 mod inspect;
+mod link_tabs;
 mod lone_surrogate;
 mod named_controls;
 mod open_navigating_page;
