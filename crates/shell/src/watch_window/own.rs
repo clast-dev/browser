@@ -437,11 +437,18 @@ async fn serve(
     })
 }
 
-/// A new workspace, and how to act in it for the person.
+/// A new workspace, and how to act in it for the person. It has what they
+/// signed in to in the last one.
 async fn make(endpoint: &Endpoint) -> Result<(SessionKey, Endpoint), Error> {
     let mut owner = endpoint.for_person().await?;
-    let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
-    let grant = owner.create_workspace_on(options).await?;
+    let grant = match owner.browser().create_person_workspace().await {
+        // An older service that still runs keeps no sign-ins.
+        Err(error) if error.code() == Some(ErrorCode::Unsupported) => {
+            let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
+            owner.create_workspace_on(options).await?
+        }
+        made => made?,
+    };
     let sessions = owner.browser().list_sessions().await?;
     let made = sessions.iter().find(|made| made.id == grant.workspace);
     let own = SessionKey {
@@ -1030,6 +1037,30 @@ pub(super) mod tests {
             assert!(is_listed(&endpoint, &id).await, "the service still has it");
             end_leftover(endpoint.clone()).await;
             assert!(!is_listed(&endpoint, &id).await);
+        }
+
+        #[tokio::test]
+        async fn the_next_app_is_still_signed_in() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let url = serve_page(
+                "<script>document.title = document.cookie || 'signed out';
+                 document.cookie = 'user=ada; max-age=86400'</script>",
+            );
+            for expected in ["signed out", "user=ada"] {
+                let mut worker = Worker::start(&endpoint).await;
+                let frame = worker.act(TabCommand::Open(None)).await;
+                let tab = frame.active().unwrap().tab.clone();
+                let go = TabCommand::Load(tab, Load::Address(url.clone()));
+                let mut frame = worker.act(go).await;
+                while frame.active().unwrap().title != expected {
+                    let told = timeout(Duration::from_secs(10), worker.told.recv()).await;
+                    if let Some(Told::Changed(changed)) = told.expect(expected) {
+                        frame = *changed;
+                    }
+                }
+                drop(worker.told);
+                worker.running.await.unwrap().unwrap();
+            }
         }
 
         async fn find(endpoint: &Endpoint, id: &str) -> Option<SessionInfo> {

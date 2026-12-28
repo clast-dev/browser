@@ -74,7 +74,18 @@ agents. Your tabs stay open meanwhile.
 | Search a site directly | Add a search engine and a keyword in **Settings → Search**, then type the keyword and the query. |
 | Use the keyboard | Ctrl+T and Ctrl+W open and close a tab, Ctrl+Tab and Ctrl+Shift+Tab switch. Ctrl+L goes to the address, Alt+Left and Alt+Right through the history, and F5 or Ctrl+R reloads. |
 
-Your tabs and their sign-ins last until you quit the app or the service stops.
+Your tabs last until you quit the app or the service stops. What you signed in
+to stays: a site knows you again the next time you open it. As in other
+browsers, a site that asks to be remembered only until the browser closes
+forgets you. If Chromium itself is killed, the last half minute can be lost.
+
+Cookies and site data are in the `your-tabs` folder of the
+[state directory](reference.md#use-it-from-an-agent), `~/.local/state/clast-browser`
+on Linux and `%LOCALAPPDATA%\clast-browser\state` on Windows. Only your account
+can open the folder, and no agent's session uses it. The cookies in it are not
+protected by a password. To sign out everywhere and clear this data, quit the
+app, wait 15 seconds and delete `your-tabs`.
+
 Downloads and file pickers do not work in them yet, and you cannot annotate
 their pages or hand them to an agent.
 

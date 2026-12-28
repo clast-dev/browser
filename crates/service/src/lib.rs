@@ -211,20 +211,30 @@ pub struct Config {
 /// Starts and removes the browser of each session, for a service whose
 /// sessions each have their own ([`Service::set_session_browsers`]).
 pub struct SessionBrowsers {
-    /// Starts session `id`'s browser on the profile its earlier ones left,
-    /// or on a new one.
+    /// Starts a browser on the profile its earlier ones left, or on a new
+    /// one.
     pub launch: LaunchSession,
     /// Deletes session `id`'s profile, if it has one; none of its browsers
     /// runs. Fails with why it could not.
     pub remove: RemoveSession,
 }
 
-/// Starts the browser of the session it is given.
+/// Starts a session's browser on the profile it is given.
 pub type LaunchSession = Box<
-    dyn Fn(&str) -> Pin<Box<dyn Future<Output = clast_browser_engine::Result<DynEngine>> + Send>>
+    dyn Fn(
+            Profile<'_>,
+        ) -> Pin<Box<dyn Future<Output = clast_browser_engine::Result<DynEngine>> + Send>>
         + Send
         + Sync,
 >;
+
+/// Where a session's browser keeps its site data.
+pub enum Profile<'a> {
+    /// Of the session with this id; it goes when the session ends.
+    Session(&'a str),
+    /// Of the person's own tabs ([`Op::CreatePersonWorkspace`]); it stays.
+    Person,
+}
 
 /// Deletes the profile of the session it is given.
 pub type RemoveSession =
@@ -240,6 +250,9 @@ pub struct Service {
     session_browsers: std::sync::OnceLock<SessionBrowsers>,
     /// Set by [`Service::close_browsers`]: no browser starts after it.
     browsers_closed: AtomicBool,
+    /// Held by the one workspace whose browser may run on
+    /// [`Profile::Person`].
+    person_profile: Arc<tokio::sync::Mutex<()>>,
     /// Read-locked by each Firefox host until it and its profile are gone.
     firefox_hosts_run: Arc<tokio::sync::RwLock<()>>,
     relaunch: Option<Relaunch>,
@@ -530,6 +543,11 @@ impl<W> Grant<W> {
     }
 }
 
+/// How long a new workspace for the person's tabs waits for the browser of
+/// the last one to be gone: longer than its tabs and the browser get to
+/// close.
+const PROFILE_FREE_WITHIN: Duration = Duration::from_secs(20);
+
 /// What a new workspace is for.
 #[derive(Clone, Copy, PartialEq)]
 enum Purpose {
@@ -538,6 +556,8 @@ enum Purpose {
     PrivateTest,
     /// [`Op::CreateLentWorkspace`].
     Lent,
+    /// [`Op::CreatePersonWorkspace`].
+    Person,
 }
 
 /// Ends a lent workspace with its host's connection.
@@ -744,6 +764,13 @@ struct WorkspaceEntry<C> {
     private_test: bool,
     /// Its tabs are the hosting app's own ([`Op::CreateLentWorkspace`]).
     lent: bool,
+    /// Its tabs are the person's own ([`Op::CreatePersonWorkspace`]).
+    person: bool,
+    /// What such a workspace holds until its browser is gone
+    /// ([`Service::person_profile`]).
+    profile: std::sync::Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
+    /// Connections with its host token.
+    hosts: AtomicUsize,
     /// Whether it may hold a part of a test sign-in (#619), so it can only
     /// end. Written for as long as a restore runs; read by the operations
     /// that could meet one in a workspace without tabs.
@@ -1363,6 +1390,7 @@ impl Service {
             next_generation: (generation + 1).into(),
             session_browsers: std::sync::OnceLock::new(),
             browsers_closed: AtomicBool::new(false),
+            person_profile: Arc::default(),
             firefox_hosts_run: Arc::default(),
             relaunch: config.relaunch,
             forget_cookies,
@@ -1483,13 +1511,19 @@ impl Service {
                 if self.browsers_closed.load(Ordering::SeqCst) {
                     return Err(err(ErrorCode::Engine, "the service is stopping"));
                 }
-                if slot.crashed {
-                    (own.remove)(&ws.id)
-                        .await
-                        .map_err(|e| err(ErrorCode::Engine, &e))?;
+                if ws.person {
+                    // What the person signed in to outlasts a crash.
                     slot.crashed = false;
+                    (own.launch)(Profile::Person).await
+                } else {
+                    if slot.crashed {
+                        (own.remove)(&ws.id)
+                            .await
+                            .map_err(|e| err(ErrorCode::Engine, &e))?;
+                        slot.crashed = false;
+                    }
+                    (own.launch)(Profile::Session(&ws.id)).await
                 }
-                (own.launch)(&ws.id).await
             }
             (None, Some(relaunch)) => relaunch().await,
             (None, None) => {
@@ -2720,6 +2754,10 @@ impl Service {
             Grant::Workspace(w, _) => Some(w.session.watch()),
             _ => None,
         };
+        let _host = match &grant {
+            Grant::Workspace(w, Access::Host) => Some(Counted::enter(&w.hosts)),
+            _ => None,
+        };
         let _agent = match &grant {
             Grant::Workspace(w, Access::Agent | Access::Resumed | Access::Paired(_)) => {
                 Some(w.session.connected())
@@ -3699,6 +3737,12 @@ impl Service {
                 }
                 return (created, None);
             }
+            (Grant::Owner, Op::CreatePersonWorkspace {}) => {
+                let engine = Some(WorkspaceEngine::Chromium);
+                let created =
+                    self.create_keyed_workspace(engine, None, None, false, Purpose::Person, None);
+                return (created.await, None);
+            }
             (Grant::Owner, Op::ListWaiting) => return (Ok(self.waiting_sessions()), None),
             (Grant::Owner, Op::ResumeSession { session_key }) => {
                 let resumed = resume(
@@ -3955,7 +3999,8 @@ impl Service {
                 Grant::Workspace(..),
                 Op::CreateWorkspace { .. }
                 | Op::CreatePrivateWorkspace { .. }
-                | Op::CreateLentWorkspace { .. },
+                | Op::CreateLentWorkspace { .. }
+                | Op::CreatePersonWorkspace { .. },
             ) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
@@ -4194,14 +4239,17 @@ impl Service {
             },
             _ => None,
         };
-        // Nobody joins it and none of its tabs is shared (#610).
-        if ws.private_test
+        // Nobody joins them and none of their tabs is shared (#610, #1049).
+        if (ws.private_test || ws.person)
             && matches!(
                 op,
                 Op::SetJoinable { .. } | Op::AnswerJoin { .. } | Op::ShareTab { .. }
             )
         {
-            let denied = forbidden("a private test workspace takes no joins and shares no tabs");
+            let denied = forbidden(match ws.person {
+                true => "the person's own tabs take no joins and are not shared",
+                false => "a private test workspace takes no joins and shares no tabs",
+            });
             return (Err(denied), None);
         }
         if matches!(op, Op::RequestSiteSignin { .. })
@@ -5067,6 +5115,7 @@ impl Service {
             Op::CreateWorkspace { .. }
             | Op::CreatePrivateWorkspace { .. }
             | Op::CreateLentWorkspace { .. }
+            | Op::CreatePersonWorkspace { .. }
             | Op::Settings
             | Op::Stats
             | Op::ListSessions
@@ -7511,6 +7560,10 @@ impl Service {
     ) -> Result<Reply, ErrorBody> {
         let private_test = purpose == Purpose::PrivateTest;
         let wait = admission::session_wait(wait_ms)?;
+        let profile = match purpose {
+            Purpose::Person => Some(self.take_person_profile().await?),
+            _ => None,
+        };
         if private_test && engine == Some(WorkspaceEngine::Hosted) {
             let refused = "a private test workspace is the service's own, never hosted by an app";
             return Err(err(ErrorCode::BadRequest, refused));
@@ -7605,6 +7658,8 @@ impl Service {
             show_revealed_passwords,
             private_test,
             lent: purpose == Purpose::Lent,
+            person: profile.is_some(),
+            profile: std::sync::Mutex::new(profile),
             half_restored: Arc::default(),
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
@@ -7619,11 +7674,16 @@ impl Service {
             ..self.new_entry(self.next_id(), events, tabs, binding, session)
         });
         let id = entry.id.clone();
-        let (token, mut host_token) = (random_hex(), random_hex());
+        let (mut token, mut host_token) = (random_hex(), random_hex());
+        // Also for the person's tabs: the grants list each workspace by it.
         grants.insert(
             digest(&token),
             Grant::Workspace(entry.clone(), Access::Agent),
         );
+        if entry.person {
+            // No agent works in it, so nobody learns the token.
+            token.clear();
+        }
         grants.insert(
             digest(&host_token),
             Grant::Workspace(entry.clone(), Access::Host),
@@ -7690,6 +7750,37 @@ impl Service {
             workspace: id,
             token,
             host_token,
+        })
+    }
+
+    /// The profile of the person's tabs, once no browser runs on it. Ends
+    /// the workspace that has it, unless somebody is connected to that one:
+    /// an app that quit left it, and starts again before the grace is over.
+    async fn take_person_profile(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, ErrorBody> {
+        if self.session_browsers.get().is_none() {
+            let why = "this service has no browser for each session, so it keeps no sign-ins";
+            return Err(err(ErrorCode::Unsupported, why));
+        }
+        for ws in workspaces(&*self.grants.read().await) {
+            if !ws.person {
+                continue;
+            }
+            if ws.session.open() && ws.hosts.load(Ordering::Relaxed) > 0 {
+                let why = "your tabs are open in another copy of the app; quit that one first";
+                return Err(err(ErrorCode::Busy, why));
+            }
+            self.end_after(&ws, Duration::ZERO);
+            // Also ends the grace of one that was ending. In a task of its
+            // own: the end goes on when this request is dropped.
+            if let Some(service) = self.me.upgrade() {
+                tokio::spawn(async move { service.close_session(&ws).await });
+            }
+        }
+        let free = self.person_profile.clone().lock_owned();
+        let free = tokio::time::timeout(PROFILE_FREE_WITHIN, free).await;
+        free.map_err(|_| {
+            let why = "the browser of your last tabs is still closing; try again";
+            err(ErrorCode::Busy, why)
         })
     }
 
@@ -7796,6 +7887,9 @@ impl Service {
             show_revealed_passwords: false,
             private_test: false,
             lent: false,
+            person: false,
+            profile: std::sync::Mutex::default(),
+            hosts: AtomicUsize::default(),
             half_restored: Arc::default(),
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
@@ -8407,10 +8501,13 @@ impl Service {
         self.end_host(ws, place);
         // No handoff begins now the session is closed.
         self.forget_store(ws).await;
+        // Its place is free too, for the person's next workspace.
+        drop(lock(&ws.profile).take());
     }
 
     /// Ends a closed session's own browser, if it has one, and deletes its
     /// profile once the process is gone: its logins leave the disk with it.
+    /// The profile of the person's tabs stays.
     async fn end_own_browser(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) {
         let Some(own) = self.session_browsers.get() else {
             return;
@@ -8424,7 +8521,9 @@ impl Service {
         if let Some(r) = slot.running.take() {
             r.engine.close().await;
         }
-        let _ = (own.remove)(&ws.id).await;
+        if !ws.person {
+            let _ = (own.remove)(&ws.id).await;
+        }
         lock(&self.browsers).remove(&ws.id);
     }
 
@@ -11579,6 +11678,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         Op::CreateWorkspace { .. }
         | Op::CreatePrivateWorkspace { .. }
         | Op::CreateLentWorkspace { .. }
+        | Op::CreatePersonWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -11717,6 +11817,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::CreateWorkspace { .. }
         | Op::CreatePrivateWorkspace { .. }
         | Op::CreateLentWorkspace { .. }
+        | Op::CreatePersonWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -11837,6 +11938,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::CreateWorkspace { .. }
         | Op::CreatePrivateWorkspace { .. }
         | Op::CreateLentWorkspace { .. }
+        | Op::CreatePersonWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions

@@ -230,7 +230,8 @@ Limits:
   and each unloaded tab's sessionStorage, which Chromium drops when its page
   or process ends, stay in the service's memory until the page loads again.
   The profile is deleted when the session ends, and at the daemon's next
-  start if it exited without ending it. History, console and network logs
+  start if it exited without ending it; only that of
+  [the person's own tabs](#a-workspace-for-the-persons-own-tabs) stays. History, console and network logs
   and refs are gone. The sleep itself is not announced. Every idle timer
   (tab unloading, this sleep, sessions settling) counts only time the
   machine was awake: a laptop that slept for an hour wakes with its clocks
@@ -3542,6 +3543,28 @@ uses `create_lent_workspace` with the owner token instead (SDK
 open, and it ends as soon as the app's host connection does, along with every
 token and code for it.
 
+### A workspace for the person's own tabs
+
+An app that lets a person browse in Chromium tabs of their own makes a
+workspace for them with `create_person_workspace` and the owner token (SDK
+`client.browser().create_person_workspace()`, #1049). The window on Linux and
+Windows does. It answers like `create_workspace`, with these differences:
+
+- `token` is empty: no agent has one. The host token is for the app, and
+  `set_joinable`, `answer_join` and `share_tab` are `forbidden`.
+- Its cookies and site storage stay in `<state-dir>/your-tabs/`, readable by
+  you only, when it ends, its browser crashes or the service stops. The next
+  such workspace has them. Open tabs, and cookies without an expiry date, go
+  with the workspace.
+- There is one at a time. A new one ends the last at once, also within its 10 s
+  of `ending`, and starts when that one's browser is gone. While a client is
+  connected with the last one's host token, it answers `busy` instead.
+
+It is Chromium only, and counts against the
+[limits](#limits-on-sessions-and-memory). A service from before it refuses it
+(`unsupported` in the SDK). The owner token can make one, so keep that token
+from agents you do not trust with these sign-ins.
+
 ### The profile host
 
 The person's windows share one persistent WebKit data store, the profile, which
@@ -4041,7 +4064,7 @@ Reconnecting with the token returns `unauthorized`. The host's
 | `attach_profile`, `request_site_signin`, `answer_site_signin`, `list_site_signins`, `revoke_site_signin`, `fill_login`, `answer_login_fill` | Forbidden. |
 | `attach_app`, `answer_app_request`, `detach_app` | Forbidden. The subscription can report path-free file activity for the shared tabs. |
 | `list_joinable`, `open_browser`, `request_join`, `share_tab`, `claim_tab`, `stop_sharing`, `set_joinable`, `focused`, `answer_join`, `list_grants`, `revoke_grant`, `issue_grant` | Forbidden. |
-| `create_workspace`, `create_lent_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage`, `get_browser_app`, `set_browser_app` | Forbidden. |
+| `create_workspace`, `create_lent_workspace`, `create_person_workspace`, `resume_session`, `settings`, `stats`, `list_sessions`, `list_waiting`, `list_session_tabs`, `journal_list`, `journal_show`, `journal_save`, `history_list`, `history_delete`, `history_clear`, `report_context`, `end_session`, `cancel_end`, `list_dev_servers`, `revive_session`, `workspace_capabilities`, `usage`, `get_browser_app`, `set_browser_app` | Forbidden. |
 
 The agent column covers the workspace token, a resumed token and an
 approved grant. A pairing connection lists joinable workspaces, opens

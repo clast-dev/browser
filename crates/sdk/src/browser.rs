@@ -184,6 +184,38 @@ impl Browser<'_> {
         }
     }
 
+    /// Owner only: a Chromium workspace for tabs of the person's own, with an
+    /// empty `token`: no agent gets in. Its sign-ins stay on disk when it
+    /// ends, for the next one. Keep a connection with its host token: the
+    /// next call ends one that has none, and otherwise answers
+    /// [`ErrorCode::Busy`](crate::ErrorCode::Busy). A service from before it
+    /// answers [`ErrorCode::Unsupported`](crate::ErrorCode::Unsupported).
+    pub async fn create_person_workspace(self) -> Result<WorkspaceGrant> {
+        match self.0.request(Op::CreatePersonWorkspace {}).await {
+            Ok(Reply::Workspace {
+                workspace,
+                token,
+                host_token,
+            }) => Ok(WorkspaceGrant {
+                workspace,
+                token,
+                host_token,
+            }),
+            Ok(other) => Err(unexpected(other)),
+            Err(Error::Rejected(body))
+                if body.code == ErrorCode::BadRequest
+                    && (body.message).contains("unknown variant `create_person_workspace`") =>
+            {
+                Err(Error::Service(ErrorBody {
+                    code: ErrorCode::Unsupported,
+                    message: "the running browser service is too old to keep the person's sign-ins"
+                        .into(),
+                }))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Host only: creates a ten-minute, single-use code for `tab`.
     /// Copying again replaces the tab's previous unused code.
     pub async fn share_tab(self, tab: &Tab) -> Result<TabShare> {

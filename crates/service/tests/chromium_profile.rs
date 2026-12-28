@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clast_browser_sdk::{Client, Notice, Tab, WorkspaceEngine, WorkspaceOptions};
+use clast_browser_sdk::{
+    Client, Error, ErrorCode, Notice, Tab, WorkspaceEngine, WorkspaceGrant, WorkspaceOptions,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Service {
@@ -20,32 +22,46 @@ impl Service {
     async fn launch(args: &[&str]) -> Self {
         let state = tempfile::tempdir().unwrap();
         let socket = state.path().join("browser.sock");
-        let child = Command::new(env!("CARGO_BIN_EXE_clast-browserd"))
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--state-dir")
-            .arg(state.path())
-            .args(args)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
         let mut service = Self {
-            child,
+            child: Self::spawn(&socket, state.path(), args),
             socket,
             state,
         };
+        service.listening().await;
+        service
+    }
+
+    fn spawn(socket: &Path, state: &Path, args: &[&str]) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_clast-browserd"))
+            .arg("--socket")
+            .arg(socket)
+            .arg("--state-dir")
+            .arg(state)
+            .args(args)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    async fn listening(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(600);
-        while clast_browser_os::local::Stream::connect(&service.socket)
+        while clast_browser_os::local::Stream::connect(&self.socket)
             .await
             .is_err()
         {
-            if let Some(status) = service.child.try_wait().unwrap() {
+            if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("clast-browserd exited before listening: {status}");
             }
             assert!(Instant::now() < deadline, "clast-browserd did not start");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        service
+    }
+
+    /// Ends the service with `stop` and starts one on the same state.
+    async fn restart(&mut self, stop: impl FnOnce(&mut Child)) {
+        stop(&mut self.child);
+        self.child = Self::spawn(&self.socket, self.state.path(), &[]);
+        self.listening().await;
     }
 
     async fn owner(&self) -> Client {
@@ -61,6 +77,23 @@ impl Service {
             .await
             .unwrap();
         Client::connect(&self.socket, &grant.token).await.unwrap()
+    }
+
+    /// The workspace of the person's own tabs, and their connection to it.
+    async fn person(&self) -> (WorkspaceGrant, Client) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut owner = self.owner().await;
+        let grant = loop {
+            match owner.browser().create_person_workspace().await {
+                // The service has yet to hear that the last connection went.
+                Err(e) if e.code() == Some(ErrorCode::Busy) && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                made => break made.unwrap(),
+            }
+        };
+        let person = Client::connect(&self.socket, &grant.host_token).await;
+        (grant, person.unwrap())
     }
 
     fn browsers(&self) -> Vec<u32> {
@@ -260,4 +293,115 @@ async fn a_busy_session_keeps_no_other_sessions_browser_awake() {
     }
     assert!(!calling.is_finished(), "the busy session's call still runs");
     calling.abort();
+}
+
+/// A site whose `/login` signs in for a day, and whose pages say who is in.
+async fn site() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..n]).to_lowercase();
+                let login = request.starts_with("get /login ");
+                let cookie = match login {
+                    true => "set-cookie: sid=ada; Max-Age=86400; HttpOnly\r\n",
+                    false => "",
+                };
+                let body = match login || request.contains("sid=ada") {
+                    true => "Hello Ada",
+                    false => "Please sign in",
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n{cookie}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    url
+}
+
+/// What `url` says in a new tab.
+async fn read(client: &mut Client, url: &str) -> String {
+    let tab = client.open_tab(Some(url)).await.unwrap();
+    client.snapshot(&tab).await.unwrap().content.text
+}
+
+/// #1049: whichever way the workspace, its browser or the service ends.
+#[tokio::test]
+async fn the_persons_sign_ins_outlast_their_workspace() {
+    let site = site().await;
+    let mut service = Service::launch(&[]).await;
+    let (first, mut person) = service.person().await;
+    let page = read(&mut person, &format!("{site}/login")).await;
+    assert!(page.contains("Hello Ada"), "{page}");
+
+    // The app quits and starts again within the grace of the last end.
+    drop(person);
+    let mut owner = service.owner().await;
+    owner.browser().end_session(&first.workspace).await.unwrap();
+    let (second, mut person) = service.person().await;
+    let page = read(&mut person, &site).await;
+    assert!(page.contains("Hello Ada"), "after a quit: {page}");
+    let [browser] = service.browsers()[..] else {
+        panic!("one browser at a time on the profile");
+    };
+
+    processes::kill(browser);
+    let crashed = person.open_tab(None).await.unwrap_err();
+    assert_eq!(crashed.code(), Some(ErrorCode::BrowserCrashed));
+    let page = read(&mut person, &site).await;
+    assert!(page.contains("Hello Ada"), "after a crash: {page}");
+
+    // The app was killed: nobody ended its workspace.
+    drop(person);
+    let (_, mut person) = service.person().await;
+    let page = read(&mut person, &site).await;
+    assert!(page.contains("Hello Ada"), "after a killed app: {page}");
+    let sessions = owner.browser().list_sessions().await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_ne!(sessions[0].id, second.workspace);
+
+    let page = read(&mut service.workspace().await, &site).await;
+    assert!(page.contains("Please sign in"), "an agent's: {page}");
+
+    let killed = |child: &mut Child| {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    };
+    for stop in [processes::stop, killed] {
+        service.restart(stop).await;
+        let (_, mut person) = service.person().await;
+        let page = read(&mut person, &site).await;
+        assert!(page.contains("Hello Ada"), "after a restart: {page}");
+    }
+    let page = read(&mut service.workspace().await, &site).await;
+    assert!(page.contains("Please sign in"), "an agent's: {page}");
+}
+
+#[tokio::test]
+async fn no_agent_gets_into_the_persons_workspace() {
+    let service = Service::launch(&[]).await;
+    let (grant, mut person) = service.person().await;
+    assert_eq!(grant.token, "");
+    let code = |e: Error| e.code();
+    let refused = Client::connect(&service.socket, &grant.token).await;
+    assert_eq!(refused.err().and_then(code), Some(ErrorCode::Unauthorized));
+    let tab = person.open_tab(None).await.unwrap();
+    let shared = person.browser().share_tab(&tab).await;
+    assert_eq!(shared.err().and_then(code), Some(ErrorCode::Forbidden));
+    let joinable = person.browser().set_joinable(Some("Mine")).await;
+    assert_eq!(joinable.err().and_then(code), Some(ErrorCode::Forbidden));
+
+    // Another copy of the app neither takes the tabs nor ends them.
+    let mut owner = service.owner().await;
+    let second = owner.browser().create_person_workspace().await;
+    assert_eq!(second.err().and_then(code), Some(ErrorCode::Busy));
+    assert_eq!(person.list_tabs().await.unwrap().len(), 1);
+    let refused = person.browser().create_person_workspace().await;
+    assert_eq!(refused.err().and_then(code), Some(ErrorCode::Forbidden));
 }
