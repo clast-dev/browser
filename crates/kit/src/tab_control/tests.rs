@@ -1229,7 +1229,7 @@ async fn a_driver_without_the_keys_presses_plainly_and_never_the_wrong_button() 
         let press = Press {
             middle,
             platform: true,
-            shift: false,
+            ..Press::default()
         };
         let sent = plain.send_press(down(), press).await.ok();
         assert_eq!(matches!(sent, Some(Sent::Unsupported)), middle);

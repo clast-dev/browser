@@ -10,7 +10,7 @@ use crate::file_url::file_url;
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Area, Context, DriveInput, Driven, Engine, EngineError, Popup, PopupOption, TabId,
+    Area, Context, DriveInput, Driven, Engine, EngineError, Popup, PopupOption, Press, TabId,
 };
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
@@ -417,6 +417,115 @@ async fn text_goes_in_whole_into_a_text_field() {
     assert_eq!(events.matches("t:input").count(), 1, "{events}");
     assert!(events.ends_with("t:input=Lem"), "{events}");
     assert!(!events.contains("t:keydown"), "{events}");
+}
+
+/// #1073: a character that one key typed is that key's press in the page,
+/// which acts where the focus is and which the page can handle.
+#[tokio::test]
+async fn a_typed_character_is_a_key_press_that_the_page_can_take() {
+    let (_chromium, context, tab) = open().await;
+    let page = "data:text/html,<meta charset=utf-8><input id='text' aria-label='Text'>\
+        <button id='button'>Go</button><input id='date' type='date'>\
+        <p id='log'>log:</p><script>\
+        const log = text => document.getElementById('log').textContent %2B= ' ' %2B text;\
+        for (const type of ['keydown', 'input', 'keyup'])\
+        document.addEventListener(type, e => {\
+        if (e.key === 'Tab') return;\
+        log([e.target.id, type, e.key, e.keyCode, e.shiftKey].filter(\
+        part => part !== undefined).join('/'));\
+        if (type === 'keydown' %26%26 e.key === '/') e.preventDefault();\
+        });\
+        document.getElementById('text').focus();\
+        </script>";
+    context.navigate(&tab, page).await.unwrap();
+    let write = async |text: &str, shift: bool, key: bool| {
+        let press = Press {
+            shift,
+            key,
+            ..Press::default()
+        };
+        let text = DriveInput::Text(text.into());
+        let driven = context.drive_press(&tab, &text, press, true).await.unwrap();
+        assert_eq!(driven, Driven::Done, "{text:?}");
+    };
+    let mut before = String::new();
+    let mut new = async || {
+        let all = log(&context, &tab).await;
+        let new = all.strip_prefix(&before).unwrap().trim().to_owned();
+        before = all;
+        new
+    };
+    for (text, shift, events) in [
+        (
+            "a",
+            false,
+            "text/keydown/a/65/false text/input text/keyup/a/65/false",
+        ),
+        (
+            "B",
+            true,
+            "text/keydown/B/66/true text/input text/keyup/B/66/true",
+        ),
+        (
+            "?",
+            true,
+            "text/keydown/?/191/true text/input text/keyup/?/191/true",
+        ),
+        (
+            ".",
+            false,
+            "text/keydown/./190/false text/input text/keyup/./190/false",
+        ),
+        (
+            "ä",
+            false,
+            "text/keydown/ä/0/false text/input text/keyup/ä/0/false",
+        ),
+        // The page keeps it for its search.
+        (
+            "/",
+            false,
+            "text/keydown///191/false text/keyup///191/false",
+        ),
+    ] {
+        write(text, shift, true).await;
+        assert_eq!(new().await, events, "{text}");
+    }
+    let field = async || {
+        let snapshot = context.snapshot(&tab).await.unwrap().text;
+        let line = snapshot.lines().find(|line| line.contains("\"Text\""));
+        line.unwrap().to_owned()
+    };
+    let typed = field().await;
+    assert!(typed.contains("aB?.ä") && !typed.contains('/'), "{typed}");
+
+    // Text that a key commits after an accent has none.
+    let accent = DriveInput::Compose {
+        text: "´".into(),
+        selection: None,
+    };
+    context.drive(&tab, &accent).await.unwrap();
+    new().await;
+    write("é", false, true).await;
+    assert_eq!(new().await, "text/input");
+    assert!(field().await.contains("aB?.äé"), "{}", field().await);
+
+    // No field gets a letter that the button has.
+    let tabbed = DriveInput::Key("Tab".parse().unwrap());
+    context.drive(&tab, &tabbed).await.unwrap();
+    write("x", false, true).await;
+    assert_eq!(
+        new().await,
+        "button/keydown/x/88/false button/keyup/x/88/false"
+    );
+    assert!(field().await.ends_with("\"aB?.äé\""), "{}", field().await);
+
+    context.drive(&tab, &tabbed).await.unwrap();
+    for digit in ["0", "1", "0", "1", "2", "0", "2", "6"] {
+        write(digit, false, true).await;
+    }
+    let dated = new().await;
+    assert!(dated.contains("date/input"), "{dated}");
 }
 
 /// #1064: a person's Space acts on what has the focus, as in any browser.

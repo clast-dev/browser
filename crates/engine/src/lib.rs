@@ -791,6 +791,8 @@ pub struct Press {
     /// Held with it: ⌘ on macOS and Ctrl elsewhere.
     pub platform: bool,
     pub shift: bool,
+    /// The one character of a [`DriveInput::Text`] is typed with its key.
+    pub key: bool,
 }
 
 /// What [`Context::drive`] answers besides landing.

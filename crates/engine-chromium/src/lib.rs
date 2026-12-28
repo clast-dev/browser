@@ -3695,14 +3695,8 @@ impl Shared {
         String::from_utf8(raw).map_err(|e| EngineError::Engine(format!("trace data: {e}")))
     }
 
-    /// Presses and releases `key` in the tab's focused element.
-    /// The events run to the end in their own task, holding the tab's lock
-    /// `busy`, even when the caller stops waiting; every key that went down
-    /// is released after a failed event. No request leaves a key held, and
-    /// no other call runs between a chord's events.
-    /// A person's key (`driven`) stops waiting for replies once the page
-    /// waits for another document, which would hold them, and the lock,
-    /// until its server answers.
+    /// Presses and releases `key` in the tab's focused element, as
+    /// [`Self::press_events`] does.
     async fn press_keys(
         self: &Arc<Self>,
         tab: &Tab,
@@ -3713,6 +3707,25 @@ impl Shared {
     ) -> Result<()> {
         let held = keys::modifiers(&lock_held(tab));
         let events = keys::events(key, cfg!(target_os = "macos"), held);
+        self.press_events(tab, events, busy, driven, within).await
+    }
+
+    /// Sends the key `events` of a press to the tab's focused element.
+    /// The events run to the end in their own task, holding the tab's lock
+    /// `busy`, even when the caller stops waiting; every key that went down
+    /// is released after a failed event. No request leaves a key held, and
+    /// no other call runs between a chord's events.
+    /// A person's key (`driven`) stops waiting for replies once the page
+    /// waits for another document, which would hold them, and the lock,
+    /// until its server answers.
+    async fn press_events(
+        self: &Arc<Self>,
+        tab: &Tab,
+        events: Vec<Value>,
+        busy: OwnedMutexGuard<()>,
+        driven: bool,
+        within: Option<(Arc<Tab>, String, Element)>,
+    ) -> Result<()> {
         let method = "Input.dispatchKeyEvent";
         let opens = |event: &Value| matches!(cdp::Press::of(method, event), cdp::Press::Opens(_));
         let mut turn = self.press_turn(events.iter().any(opens)).await;
@@ -6284,6 +6297,15 @@ impl ChromiumContext {
                 return self.taken(&tab, armed, released).await;
             }
             DriveInput::Text(text) => {
+                // Only inserted text commits a composition.
+                if press.key
+                    && !tab.composing.load(Ordering::Relaxed)
+                    && let Ok(typed) = text.parse()
+                {
+                    let events = keys::typing(typed, press.shift);
+                    self.press_events(&tab, events, busy, true, None).await?;
+                    return Ok(Driven::Done);
+                }
                 if !self.type_temporal(&tab, text).await? {
                     self.call(&tab, "Input.insertText", json!({ "text": text }))
                         .await?;
