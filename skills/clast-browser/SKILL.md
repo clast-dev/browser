@@ -71,13 +71,15 @@ watching until the user says the page is done.
 | Host                                | How a note reaches you                                                                                                      |
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code with channels           | A `<channel source="clast-browser" note=... tab=...>` event starts a turn; nothing to run.                                  |
-| Claude Code without channels        | Run `clast-browser notes watch --tab <tab>` with the `Monitor` tool; each line is a note.                                   |
+| Claude Code without channels        | Run `clast-browser notes watch --tab <tab> --once` with the `Monitor` tool. Re-arm per note.                               |
 | T3 Code                             | Start `clast-browser notes watch --tab <tab> --once` in the background and wait with `t3_background_wait`. Re-arm per note. |
 | Codex, Antigravity, other harnesses | Run `clast-browser notes watch --tab <tab> --once` as a background command that wakes you on exit. Re-arm per note.         |
 
 Where the host has no background command, call `notes` before ending each
 turn instead. A `notes_missed` line or notification means some were lost:
 read `notes`, and `claim` the tab again if the claim was lost.
+A continuous watch reports group refreshes. Use `--once` for wakeups so
+linking or unlinking notes starts no turn.
 
 ## Handle a note
 

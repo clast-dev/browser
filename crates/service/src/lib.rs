@@ -6339,17 +6339,13 @@ impl Service {
                 };
                 if changed {
                     let group = Arc::new(store.group_change(before, &members));
-                    for member in &members {
-                        let event = Event::NoteGroupChanged {
-                            note: member.note.clone(),
-                            tab: member.tab.clone(),
-                        };
-                        let _ = entry.events.sender.send(Recorded {
-                            event,
-                            exit: None,
-                            group: Some(group.clone()),
-                        });
-                    }
+                    let _ = entry.events.sender.send(Recorded {
+                        event: Event::NoteGroupChanged {
+                            tab: group.tab.clone(),
+                        },
+                        exit: None,
+                        group: Some(group),
+                    });
                 }
                 mark_unreached(entry, &store, &mut members);
                 Ok(store.answer_with_all(members, hides))
@@ -9687,18 +9683,19 @@ impl EventView<'_> {
         if event == Event::SharesChanged {
             return self.person.then_some(event);
         }
-        if let Event::NoteGroupChanged { note, tab } = &event {
+        if let Event::NoteGroupChanged { tab } = &event {
             let visible = if self.person {
                 true
             } else if let Some(scope) = &self.tab {
+                if !scope.reaches(tab) {
+                    return None;
+                }
                 let store = lock(scope.notes);
-                scope.reaches(tab)
-                    && group?.affects(note, |id, sent| {
-                        sent.reaches(scope.share.notes_after)
-                            && store.sent_on(id, scope.share.notes_after).is_some()
-                    })
+                let notes_after = scope.share.notes_after;
+                let current = store.sent_ids_on(tab, notes_after);
+                group?.affects(|id, sent| sent.reaches(notes_after) && current.contains(id))
             } else {
-                group?.affects(note, |_, _| true)
+                group?.affects(|_, _| true)
             };
             return visible.then_some(event);
         }

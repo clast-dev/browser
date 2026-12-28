@@ -185,14 +185,64 @@ async fn watch_reports_group_changes_as_refreshes() {
         assert_eq!(opened["note"], *id);
     }
     person.notes().link_notes(&ids).await.unwrap();
+    let changed: serde_json::Value =
+        serde_json::from_str(&line(&mut lines, Duration::from_secs(1)).await).unwrap();
+    assert_eq!(
+        changed,
+        serde_json::json!({ "event": "note_group_changed", "tab": tab.0 })
+    );
+    let next = send(&mut person, &tab).await;
+    let request: serde_json::Value =
+        serde_json::from_str(&line(&mut lines, Duration::from_secs(1)).await).unwrap();
+    assert_eq!(request["event"], "note_changed");
+    assert_eq!(request["note"], next);
+}
+
+#[tokio::test]
+async fn once_ignores_a_group_change_and_exits_on_a_request() {
+    let (_dir, state) = state_dir();
+    let _daemon = Daemon::start(&state);
+    let grant = owner(&state).await.create_workspace().await.unwrap();
+    let mut person = Client::connect(state.join("browser.sock"), &grant.host_token)
+        .await
+        .unwrap();
+    let tab = person
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+    let ids = [send(&mut person, &tab).await, send(&mut person, &tab).await];
     for id in &ids {
-        let changed: serde_json::Value =
-            serde_json::from_str(&line(&mut lines, Duration::from_secs(1)).await).unwrap();
-        assert_eq!(
-            changed,
-            serde_json::json!({ "event": "note_group_changed", "note": id, "tab": tab.0 })
-        );
+        person.notes().acknowledge_note_at(id, 2).await.unwrap();
     }
+
+    let (mut child, mut lines) = watch(
+        &state,
+        &[("CLAST_BROWSER_TOKEN", &grant.token)],
+        &["--once", "--json"],
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let linked = person.notes().link_notes(&ids).await.unwrap();
+    assert!(
+        linked
+            .iter()
+            .all(|note| note.group.as_ref() == Some(&ids[0]))
+    );
+    let output = tokio::time::timeout(Duration::from_millis(300), lines.next_line()).await;
+    assert!(output.is_err(), "a link woke the watch: {output:?}");
+    assert!(child.try_wait().unwrap().is_none());
+
+    let note = send(&mut person, &tab).await;
+    let request: serde_json::Value =
+        serde_json::from_str(&line(&mut lines, Duration::from_secs(1)).await).unwrap();
+    assert_eq!(request["event"], "note_changed");
+    assert_eq!(request["note"], note);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 
 #[tokio::test]

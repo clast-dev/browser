@@ -50,7 +50,7 @@ pub(crate) fn options(args: &[&str]) -> Option<Options> {
 /// One line for the agent.
 enum Line<'a> {
     Note(&'a str, &'a str, Option<u64>),
-    GroupChanged(&'a str, &'a str),
+    GroupChanged(&'a str),
     Missed(&'a str),
 }
 
@@ -76,11 +76,11 @@ impl Options {
             (Line::Missed(reason), true) => {
                 json!({ "event": "notes_missed", "reason": reason }).to_string()
             }
-            (Line::GroupChanged(note, tab), false) => {
-                format!("note_group_changed\t{note}\t{tab}\tread notes")
+            (Line::GroupChanged(tab), false) => {
+                format!("note_group_changed\t{tab}\tread notes")
             }
-            (Line::GroupChanged(note, tab), true) => {
-                json!({ "event": "note_group_changed", "note": note, "tab": tab }).to_string()
+            (Line::GroupChanged(tab), true) => {
+                json!({ "event": "note_group_changed", "tab": tab }).to_string()
             }
         };
         if self.json {
@@ -230,8 +230,8 @@ async fn follow(mut events: Subscription, options: &Options, seen: &mut Seen) ->
                     return true;
                 }
             }
-            Ok(Some(Event::NoteGroupChanged { note, tab })) if options.wants(&tab) => {
-                if options.print(Line::GroupChanged(&note, &tab)) {
+            Ok(Some(Event::NoteGroupChanged { tab })) if !options.once && options.wants(&tab) => {
+                if options.print(Line::GroupChanged(&tab)) {
                     return true;
                 }
             }

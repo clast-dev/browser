@@ -1397,15 +1397,11 @@ async fn linked_notes_only_show_the_members_reached_by_each_code() {
         "a hidden member caused a notification: {unexpected:?}"
     );
     person.notes().link_notes(&ids).await.unwrap();
-    for id in [&second, &third] {
-        assert_eq!(
-            next_event(&mut events, |e| matches!(e, Event::NoteGroupChanged { .. })).await,
-            Event::NoteGroupChanged {
-                note: id.clone(),
-                tab: tab.0.clone()
-            }
-        );
-    }
+    let change = Event::NoteGroupChanged { tab: tab.0.clone() };
+    assert_eq!(
+        next_event(&mut events, |e| matches!(e, Event::NoteGroupChanged { .. })).await,
+        change
+    );
     let seen = workspace.notes().list_notes(true).await.unwrap();
     assert_eq!(seen.len(), 3);
     assert!(
@@ -1421,6 +1417,11 @@ async fn linked_notes_only_show_the_members_reached_by_each_code() {
 
     let ack = later.notes().acknowledge_note_at(&second, 2).await.unwrap();
     assert_eq!(ack.group.as_ref(), Some(&second));
+    next_event(&mut events, |e| {
+        assert!(!matches!(e, Event::NoteGroupChanged { .. }), "duplicate refresh");
+        matches!(e, Event::NoteChanged { note, status: NoteStatus::Acknowledged, .. } if note == &second)
+    })
+    .await;
     let answer = later
         .notes()
         .answer_note_at(&second, 2, "Wider now")
@@ -1501,15 +1502,70 @@ async fn note_replies_and_events_hide_a_private_group_leader() {
         .unwrap();
     assert_eq!(answer.group, None);
     let done = |e: &Event| matches!(e, Event::NoteChanged { note, status: NoteStatus::Answered, .. } if note == &other.note);
+    let change = Event::NoteGroupChanged { tab: tab.0.clone() };
+    assert_eq!(
+        next_event(&mut events, |e| matches!(e, Event::NoteGroupChanged { .. })).await,
+        change
+    );
     next_event(&mut events, |e| {
-        assert!(!matches!(e, Event::NoteGroupChanged { note, .. } if note == &private.note));
+        assert!(
+            !matches!(e, Event::NoteGroupChanged { .. }),
+            "duplicate refresh"
+        );
         done(e)
     })
     .await;
-    // The person's subscription must still hear about their draft.
-    next_event(&mut panel, |e| matches!(e,
-        Event::NoteGroupChanged { note, tab: changed } if note == &private.note && changed == &tab.0
-    )).await;
+    next_event(&mut panel, |e| e == &change).await;
+
+    // Removing the private draft leaves the agent's visible note ungrouped.
+    person.notes().unlink_note(&private.note).await.unwrap();
+    next_event(&mut panel, |e| e == &change).await;
+    let unexpected = tokio::time::timeout(Duration::from_millis(150), events.next()).await;
+    assert!(
+        unexpected.is_err(),
+        "a private change sent a refresh: {unexpected:?}"
+    );
+}
+
+#[tokio::test]
+async fn unlinking_agent_drafts_refreshes_the_agents_group() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let _host = env.host(&token).await;
+    let mut person = env.client(&env.host_token(&token)).await;
+    let mut agent = env.client(&token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let first = draft(&mut agent, &tab, "First agent draft").await;
+    let page = agent.snapshot(&tab).await.unwrap();
+    let reference = ref_of(&page.content.text);
+    agent
+        .notes()
+        .create_grouped_note(
+            &first,
+            &tab,
+            &reference,
+            page.revision,
+            "Second agent draft",
+            false,
+        )
+        .await
+        .unwrap();
+    let grouped = agent.notes().list_notes(true).await.unwrap();
+    assert_eq!(grouped.len(), 2);
+    assert!(
+        grouped
+            .iter()
+            .all(|note| note.group.as_ref() == Some(&first))
+    );
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    person.notes().unlink_note(&first).await.unwrap();
+    assert_eq!(
+        next_event(&mut events, |e| matches!(e, Event::NoteGroupChanged { .. })).await,
+        Event::NoteGroupChanged { tab: tab.0 }
+    );
+    let ungrouped = agent.notes().list_notes(true).await.unwrap();
+    assert_eq!(ungrouped.len(), 2);
+    assert!(ungrouped.iter().all(|note| note.group.is_none()));
 }
 
 /// #782: the person learns which sent note no tab agent has, and can send it

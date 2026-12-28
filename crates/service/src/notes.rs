@@ -14,6 +14,8 @@
 //! it, and the answer is flagged `element_missing` when nothing or several
 //! elements match.
 
+use std::collections::{HashMap, HashSet};
+
 use clast_browser_protocol::{
     CaptureGeometry, ErrorBody, ErrorCode, Note, NoteAnswer, NoteCapture, NoteCaptureTarget,
     NoteImage, NotePick, NoteRound, NoteStatus, Reply, Untrusted,
@@ -277,8 +279,12 @@ impl Entry {
         note
     }
 
+    fn visible_to(&self, host: bool) -> bool {
+        host || !self.host_draft
+    }
+
     fn check_draft_access(&self, host: bool) -> Result<(), ErrorBody> {
-        if self.host_draft && !host {
+        if !self.visible_to(host) {
             return Err(unknown(&self.note.note));
         }
         Ok(())
@@ -435,11 +441,12 @@ pub(crate) struct Target {
     version: u64,
 }
 
-pub(crate) type GroupIds = std::collections::HashMap<String, String>;
+pub(crate) type GroupIds = HashMap<String, String>;
 
 /// The membership a group change had on either side of the mutation, without
 /// note contents. A subscriber can read it after another mutation has run.
 pub(crate) struct GroupChange {
+    pub(crate) tab: String,
     members: Vec<GroupMember>,
 }
 
@@ -447,45 +454,38 @@ struct GroupMember {
     id: String,
     before: Option<String>,
     group: Option<String>,
-    draft: bool,
     sent: Sent,
 }
 
 impl GroupChange {
     /// Compare the readable members as well as the id the reader sees.
-    pub(crate) fn affects(&self, id: &str, reaches: impl Fn(&str, Sent) -> bool) -> bool {
-        let visible = || {
-            self.members
-                .iter()
-                .filter(|m| !m.draft && reaches(&m.id, m.sent))
-        };
-        let Some(member) = visible().find(|m| m.id == id) else {
-            return false;
-        };
-        let project = |key: Option<&str>, earlier: bool| {
-            let key = key?;
-            let names: Vec<_> = visible()
-                .filter(|m| {
-                    let group = if earlier {
-                        m.before.as_deref()
+    pub(crate) fn affects(&self, reaches: impl Fn(&str, Sent) -> bool) -> bool {
+        fn project<'a>(groups: HashMap<&'a str, Vec<&'a str>>) -> HashMap<&'a str, Vec<&'a str>> {
+            groups
+                .into_iter()
+                .filter(|(_, members)| members.len() >= 2)
+                .map(|(key, members)| {
+                    let shown = if members.contains(&key) {
+                        key
                     } else {
-                        m.group.as_deref()
+                        members[0]
                     };
-                    group == Some(key)
+                    (shown, members)
                 })
-                .map(|m| m.id.as_str())
-                .collect();
-            if names.len() < 2 {
-                return None;
+                .collect()
+        }
+
+        let mut before: HashMap<_, Vec<_>> = HashMap::new();
+        let mut after: HashMap<_, Vec<_>> = HashMap::new();
+        for member in self.members.iter().filter(|m| reaches(&m.id, m.sent)) {
+            if let Some(key) = member.before.as_deref() {
+                before.entry(key).or_default().push(member.id.as_str());
             }
-            let shown = names
-                .iter()
-                .copied()
-                .find(|name| *name == key)
-                .unwrap_or(names[0]);
-            Some((shown, names))
-        };
-        project(member.before.as_deref(), true) != project(member.group.as_deref(), false)
+            if let Some(key) = member.group.as_deref() {
+                after.entry(key).or_default().push(member.id.as_str());
+            }
+        }
+        project(before) != project(after)
     }
 }
 
@@ -712,19 +712,24 @@ impl Notes {
     }
 
     pub(crate) fn group_change(&self, mut before: GroupIds, affected: &[Note]) -> GroupChange {
+        let tab = affected
+            .first()
+            .expect("a changed group has members")
+            .tab
+            .clone();
+        let affected: HashSet<_> = affected.iter().map(|n| n.note.as_str()).collect();
         let members = self
             .items
             .iter()
-            .filter(|e| affected.iter().any(|n| n.note == e.note.note))
+            .filter(|e| e.visible_to(false) && affected.contains(e.note.note.as_str()))
             .map(|e| GroupMember {
                 id: e.note.note.clone(),
                 before: before.remove(&e.note.note),
                 group: e.note.group.clone(),
-                draft: e.note.status == NoteStatus::Draft,
                 sent: e.sent,
             })
             .collect();
-        GroupChange { members }
+        GroupChange { tab, members }
     }
 
     /// Has [`Self::hide`] show the second text of a pair for the first in the
@@ -845,6 +850,15 @@ impl Notes {
             .map(|e| e.note.tab.as_str())
     }
 
+    /// What a grant can read now on a tab, for filtering a queued group change.
+    pub(crate) fn sent_ids_on(&self, tab: &str, sends: u64) -> HashSet<&str> {
+        self.items
+            .iter()
+            .filter(|e| e.note.tab == tab && e.visible_to(false) && e.sent.reaches(sends))
+            .map(|e| e.note.note.as_str())
+            .collect()
+    }
+
     /// `reaches` as for [`Self::deliver_legacy`].
     pub(crate) fn list(
         &mut self,
@@ -858,7 +872,7 @@ impl Notes {
             .iter()
             .filter(|e| reaches(&e.note.tab, e.sent))
             .filter(|e| drafts || e.note.status != NoteStatus::Draft)
-            .filter(|e| host || !e.host_draft)
+            .filter(|e| e.visible_to(host))
             .map(|e| {
                 let mut note = e.snapshot();
                 self.project_group(
@@ -880,9 +894,7 @@ impl Notes {
     ) {
         let Some(group) = &note.group else { return };
         let mut visible = self.items.iter().filter(|e| {
-            e.note.group.as_ref() == Some(group)
-                && (host || !e.host_draft)
-                && reads(&e.note, e.sent)
+            e.note.group.as_ref() == Some(group) && e.visible_to(host) && reads(&e.note, e.sent)
         });
         let first = visible.next();
         note.group = match (first, visible.next()) {

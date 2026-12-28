@@ -1579,9 +1579,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab: Option<String>,
     },
-    /// The note's readable group changed. Refresh notes without starting a turn.
+    /// Linking or unlinking changed the readable groups on this tab.
+    /// Refresh notes without starting a turn.
     NoteGroupChanged {
-        note: String,
         tab: String,
     },
     /// An older reader received the text. Refresh edit availability without
@@ -2882,10 +2882,12 @@ pub enum Op {
     /// Turns this connection into one agent's note claims (#823); `holder`
     /// names the agent to the person. After the reply, the connection takes
     /// only [`Op::NoteClaim`] and [`Op::NoteRelease`], and the service
-    /// pushes, in order with their replies: [`Event::NoteChanged`] for the
-    /// tabs it claims, [`Event::TabClosed`] when one closes, also with its
-    /// browser (ending its claim), and [`Event::Lagged`]. Its claims end
-    /// with the connection. Needs the `events` capability.
+    /// pushes, in order with their replies: [`Event::NoteChanged`] and
+    /// [`Event::NoteGroupChanged`] for the tabs it claims, [`Event::TabClosed`]
+    /// when one closes, also with its browser (ending its claim), and
+    /// [`Event::Lagged`]. Changes in access alone send no group event.
+    /// Read the notes before answering. Claims end with the connection.
+    /// Needs the `events` capability.
     NoteClaims {
         holder: String,
     },
@@ -8688,15 +8690,9 @@ mod tests {
         let older: Event =
             serde_json::from_str(r#"{"kind":"note_changed","note":"n1","status":"open"}"#).unwrap();
         assert!(matches!(older, Event::NoteChanged { tab: None, .. }));
-        let group = Event::NoteGroupChanged {
-            note: "n1".into(),
-            tab: "t1".into(),
-        };
+        let group = Event::NoteGroupChanged { tab: "t1".into() };
         let line = serde_json::to_string(&group).unwrap();
-        assert_eq!(
-            line,
-            r#"{"kind":"note_group_changed","note":"n1","tab":"t1"}"#
-        );
+        assert_eq!(line, r#"{"kind":"note_group_changed","tab":"t1"}"#);
         assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), group);
         #[derive(Deserialize)]
         #[serde(tag = "kind", rename_all = "snake_case")]

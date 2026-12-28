@@ -2952,6 +2952,9 @@ requests. Events come in order, from the subscribe on:
   in flight at the crash, the next call or the idle check notices it.
 - `note_changed`: a note was sent or changed status (see [Notes](#notes)),
   with its `tab`. Creating a draft sends nothing.
+- `note_group_changed`: linking or unlinking changed the groups the subscriber
+  can read on `tab`. Changes in access alone send no group event. Read the
+  notes before answering.
 - `shares_changed`, to the person's clients only: an agent came to a shared tab or
   lost it (see [An agent in a shared tab](#an-agent-in-a-shared-tab)).
 
@@ -3399,8 +3402,8 @@ words in the editor.
 The host and app use SDK `link_notes(notes)` and `unlink_note(note)`. The owner
 passes `session` with `link_notes_in(session, notes)` or
 `unlink_note_in(session, note)`. Older services return their typed
-unknown-operation error. Watchers get `note_group_changed` with the note id
-and tab when the group they can read changes. A group change starts no agent turn.
+unknown-operation error. Watchers get one `note_group_changed` with the tab
+when the groups they can read change. A group change starts no agent turn.
 
 The Notes panel shows one card per group. Its header counts the elements and
 shows how many are answered (●), open (○), resolved (✓), or open with their
@@ -3456,9 +3459,11 @@ connection into that agent's claims (`holder` names it to the person) and
 returns `NoteClaims`: `claim(tab)`, `release(tab)` and `next()`. One
 connection holds a tab at a time; another's claim or release answers `claimed`
 with the holder's name. On the same connection, in order with the replies,
-come `note_changed` for its tabs only, `tab_closed` when one closes, also with
-its browser (its claim ends), and `lagged`. Claims also end with `release` and
-with the connection. It needs the `events` capability.
+come `note_changed` and `note_group_changed` for its tabs only, `tab_closed`
+when one closes, also with its browser (its claim ends), and `lagged`.
+Changes in access alone send no group event. Read the notes before answering.
+Claims also end with `release` and with the connection. It needs the `events`
+capability.
 
 The workspace's event stream says who holds a tab's notes: `notes_claimed`
 with the tab and `holder` when a claim starts, and without `holder` when a
@@ -3471,7 +3476,7 @@ client and process (`claude-code (pid 4242)`), so a cancelled tool call never
 ends a claim. Each `note_changed` becomes a `notifications/clast/note_changed`
 notification with the note id, tab, status and request revision when available.
 Each `note_group_changed` becomes a `notifications/clast/note_group_changed`
-notification with the note id and tab. Read `notes` again after it.
+notification with the tab. Read `notes` again after it.
 When the agent may have missed
 some, it sends `notifications/clast/notes_missed` with the tabs and
 `claims_lost`: after a lag (it claims its tabs again first, to tell which it
@@ -3513,15 +3518,15 @@ open. Sending, editing, reopening or replying gives the note a new request
 revision.
 The line is `note<TAB>ID<TAB>TAB<TAB>open<TAB>REVISION`. With `--json` it is
 `{"event":"note_changed","note":"n1","tab":"t1","status":"open","request_revision":2}`.
-For a group change it writes `note_group_changed<TAB>ID<TAB>TAB<TAB>read notes`
-or `{"event":"note_group_changed","note":"n1","tab":"t1"}` with `--json`.
-Older services omit the revision in both formats. It
-keeps running and reconnects by itself after a restart of the service or the
+Older services omit the revision in both formats.
+A continuous watch writes `note_group_changed<TAB>TAB<TAB>read notes` for a
+group change, or `{"event":"note_group_changed","tab":"t1"}` with `--json`.
+The watch reconnects by itself after a restart of the service or the
 shell. On connection the list shows the latest open revision of each note.
 It supersedes earlier events queued during that read. Since the watch cannot
 recover intermediate edits made while disconnected, it then prints a
-`notes_missed` line (also after a lag); read `notes` then. `--once` exits 0
-after its first line. `--tab` watches one tab.
+`notes_missed` line (also after a lag); read `notes` then. `--once` skips group
+changes and exits 0 after its first line. `--tab` watches one tab.
 
 It finds the agent's workspace the way the MCP server does:
 `CLAST_BROWSER_TOKEN`, else the harness session's workspace, else a
@@ -3532,19 +3537,19 @@ stays as it is. Without a token, a harness session or a shell it exits 1.
 | Harness                      | Recipe                                                                                                                                               |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code with channels    | The channel event above; nothing to run.                                                                                                             |
-| Claude Code without channels | Run `clast-browser notes watch` with the `Monitor` tool: each line is a notification.                                                                |
+| Claude Code without channels | Run `clast-browser notes watch --once` with the `Monitor` tool. Start it again after handling the note.                                                |
 | T3 Code                      | Start `clast-browser notes watch --once` as a background command and wait for it with `t3_background_wait`. After handling the note, start it again. |
 | Codex                        | Run `clast-browser notes watch --once` as a background exec; it wakes the agent when it exits. Start it again after each note.                       |
 | A plain shell                | `clast-browser notes watch --once && <next step>`                                                                                                    |
 
-`--once` re-armed after each note misses nothing: a note sent while it was
-not running is still `open`, so the next run prints it at once. A note the
-agent leaves unacknowledged therefore wakes it again.
+A request sent between runs stays `open`, so re-arming `--once` prints it
+at once. A note the agent leaves unacknowledged wakes it again.
 
 A Claude Code `Stop` hook can keep the turn open while notes wait. The
-watch prints open notes at once, so a one-second run tells whether any are
-there. The turn then ends only once the agent has acknowledged every open
-note. The hook finds the workspace by `CLAUDE_CODE_SESSION_ID` or
+watch prints open notes at once and skips group refreshes, so the hook can
+check for open requests with a one-second run. The turn then ends only once
+the agent has acknowledged every open note.
+The hook finds the workspace by `CLAUDE_CODE_SESSION_ID` or
 `CLAST_BROWSER_TOKEN`, else the CLI's kept grant for the visible shell:
 
 ```json
