@@ -169,11 +169,20 @@ jobs:
             | tee "$RUNNER_TEMP/firefox-warmup.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/firefox-warmup.log"
 
-      # Reuse the workspace test build and daemon binary compiled above.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-nextest@0.9.152
+          fallback: none
+
+      # As in scripts/check, Cargo covers doctests and harness-free binaries.
       - name: Build and test
         env:
           CLAST_TEST_DAEMON_BIN: ${{ github.workspace }}/target/debug/clast-browserd
-        run: cargo test --locked
+        run: |
+          cargo nextest run --locked --no-fail-fast
+          cargo test --locked --doc
+          cargo test --locked --test site_cookies --test context_fixtures
 
       - name: Save Cargo registry and build outputs
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -253,10 +262,23 @@ jobs:
         timeout-minutes: 10
         run: .\target\debug\clast-browser.exe serve --install
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-nextest@0.9.152
+          fallback: none
+
+      # Preserve --no-fail-fast across all three commands.
       - name: Build and test
         env:
           CLAST_TEST_DAEMON_BIN: ${{ github.workspace }}\target\debug\clast-browserd.exe
-        run: cargo test --workspace --exclude clast-browser-bench --locked --no-fail-fast
+        run: |
+          cargo nextest run --locked --workspace --exclude clast-browser-bench --no-fail-fast
+          $failed = $LASTEXITCODE -ne 0
+          cargo test --locked --workspace --exclude clast-browser-bench --doc
+          if ($LASTEXITCODE) { $failed = $true }
+          cargo test --locked --test site_cookies --test context_fixtures
+          if ($failed -or $LASTEXITCODE) { exit 1 }
 
       - name: Drive a page, and keep another account out
         if: success() || failure()
