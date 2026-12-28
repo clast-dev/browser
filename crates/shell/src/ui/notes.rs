@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use clast_browser_sdk::{Note, NoteRound, NoteStatus, Tab};
+use clast_browser_sdk::{Note, NoteAnswer, NoteRound, NoteStatus, Tab};
 use gpui::{
     AnyView, App, AppContext as _, Bounds, Context, Div, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable as _, Image, ImageFormat, ObjectFit, Pixels, Point, ScrollHandle,
@@ -387,7 +387,7 @@ impl NotesView {
         let (edit, note) = (self.edit.as_ref()?, self.edited_note()?);
         let text = edit.input.editor.read(cx).value();
         let reply = edit.kind == EditorKind::Reply;
-        let saved = !reply && note.text == *text;
+        let saved = !reply && note.text == *text && edit.error.is_none();
         (!text.trim().is_empty() && !saved).then(|| Unsent {
             page: note.url.clone(),
             text,
@@ -462,14 +462,25 @@ impl NotesView {
         let previous = &self.frame;
         // A replaced browser context retires its notes. An invisible editor
         // must not prevent starting a new edit in the replacement context.
-        if self.edit.as_ref().is_some_and(|edit| {
-            !next
+        if let Some(edit) = &mut self.edit {
+            if let Some(note) = next
                 .notes()
                 .items()
                 .iter()
-                .any(|note| note.note == edit.note)
-        }) {
-            self.edit = None;
+                .find(|note| note.note == edit.note)
+            {
+                // A group save can update this note even when another is refused.
+                // Its frame can arrive before or after the error.
+                if edit.kind == EditorKind::Edit
+                    && (edit.pending || edit.error.is_some())
+                    && let Some(revision) = editable_revision(note)
+                    && note.text == edit.input.editor.read(cx).value().trim()
+                {
+                    edit.revision = revision;
+                }
+            } else {
+                self.edit = None;
+            }
         }
         self.images.retain(|id, image| {
             next.notes()
@@ -626,16 +637,12 @@ impl NotesView {
                                 .child("Use Annotate to leave a note."),
                         )
                     })
-                    .children(on_tab.into_iter().map(|note| self.note_card(note, cx)))
+                    .children(self.note_cards(on_tab, cx))
                     .when(!others.is_empty(), |list| {
-                        list.child(self.other_tabs_header(others.len(), cx)).when(
-                            self.others,
-                            |list| {
-                                list.children(
-                                    others.into_iter().map(|note| self.note_card(note, cx)),
-                                )
-                            },
-                        )
+                        list.child(self.other_tabs_header(others.len(), cx))
+                            .when(self.others, |list| {
+                                list.children(self.note_cards(others, cx))
+                            })
                     }),
             )
     }
@@ -810,11 +817,20 @@ impl NotesView {
             EditorKind::Reply => changed || !self.picked_elsewhere(note),
         };
         if ready && self.can_submit(edit, cx) {
-            self.submit_note_edit(changed, cx);
+            self.submit_note_edit(changed, false, cx);
         }
     }
 
-    fn submit_note_edit(&mut self, follow_up: bool, cx: &mut Context<Self>) {
+    /// The editable members with the words of `note`, which one edit can change.
+    fn group_edits(&self, note: &Note) -> Vec<(String, u64)> {
+        let members = self.frame.notes().group_members(note);
+        members
+            .filter(|member| member.text == note.text)
+            .filter_map(|member| Some((member.note.clone(), editable_revision(member)?)))
+            .collect()
+    }
+
+    fn submit_note_edit(&mut self, follow_up: bool, only_one: bool, cx: &mut Context<Self>) {
         let Some(edit) = self.edit.as_ref().filter(|edit| !edit.pending) else {
             return;
         };
@@ -830,11 +846,23 @@ impl NotesView {
                 text,
                 pick,
             },
-            (false, EditorKind::Edit) => NotesAction::Edit {
-                note: edit.note.clone(),
-                request_revision: edit.revision,
-                text,
-            },
+            (false, EditorKind::Edit) => {
+                if !only_one
+                    && let Some(note) = self.edited_note()
+                    && editable_revision(note) == Some(edit.revision)
+                {
+                    let members = self.group_edits(note);
+                    if members.len() > 1 {
+                        self.act(NotesAction::EditGroup { members, text }, cx);
+                        return;
+                    }
+                }
+                NotesAction::Edit {
+                    note: edit.note.clone(),
+                    request_revision: edit.revision,
+                    text,
+                }
+            }
             (false, EditorKind::Reply) => NotesAction::Reply {
                 note: edit.note.clone(),
                 request_revision: edit.revision,
@@ -898,7 +926,7 @@ impl NotesView {
                                 .label("Send")
                                 .disabled(disabled || elsewhere)
                                 .on_click(cx.listener(|view, _, _, cx| {
-                                    view.submit_note_edit(false, cx);
+                                    view.submit_note_edit(false, false, cx);
                                 })),
                         )
                     })
@@ -912,7 +940,7 @@ impl NotesView {
                             .label("New note")
                             .disabled(disabled)
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.submit_note_edit(true, cx);
+                                view.submit_note_edit(true, false, cx);
                             })),
                     ))
                     .child(
@@ -971,7 +999,13 @@ impl NotesView {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(Self::thumbnail(
-                            "New pick", image, 96., false, &id, target, cx,
+                            "New pick",
+                            image,
+                            96.,
+                            "Capture unavailable",
+                            &id,
+                            target,
+                            cx,
                         )),
                 )
             })
@@ -1055,6 +1089,13 @@ impl NotesView {
             _ => "This note changed while you were editing. You can keep your changes in a private follow-up.",
         });
         let disabled = !self.can_submit(edit, cx) || note.request_revision.is_none();
+        let alike = if follow_up {
+            0
+        } else {
+            self.group_edits(note).len()
+        };
+        let members = self.frame.notes().group_members(note);
+        let editable = members.filter(|m| editable_revision(m).is_some()).count();
         div()
             .flex()
             .flex_col()
@@ -1089,6 +1130,7 @@ impl NotesView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new(if follow_up {
@@ -1112,17 +1154,35 @@ impl NotesView {
                         .small()
                         .primary()
                         .label(if edit.pending {
-                            "Saving…"
+                            "Saving…".to_owned()
                         } else if follow_up {
-                            "Save as draft"
+                            "Save as draft".to_owned()
+                        } else if alike > 1 && alike == editable {
+                            format!("Save for all {alike}")
+                        } else if alike > 1 {
+                            format!("Save for {alike} of {editable}")
                         } else {
-                            "Save"
+                            "Save".to_owned()
                         })
                         .disabled(disabled)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            view.submit_note_edit(follow_up, cx);
+                            view.submit_note_edit(follow_up, false, cx);
                         })),
                     )
+                    .when(alike > 1, |row| {
+                        row.child(
+                            Button::new("note-save-one")
+                                .debug_selector(|| "note-save-one".into())
+                                .accessibility_id("note-save-one")
+                                .small()
+                                .outline()
+                                .label(format!("Only {}", note.note))
+                                .disabled(disabled)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.submit_note_edit(false, true, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("note-edit-cancel")
                             .accessibility_id("note-edit-cancel")
@@ -1160,6 +1220,7 @@ impl NotesView {
                             view.history_open.remove(&id);
                         } else {
                             view.history_open.insert(id.clone());
+                            view.act(NotesAction::LoadHistoryPicks(id.clone()), cx);
                         }
                         cx.notify();
                     })),
@@ -1219,21 +1280,39 @@ impl NotesView {
                     label,
                     Some(image),
                     96.,
-                    false,
+                    "Capture unavailable",
                     &id,
                     CaptureTarget::Round(number),
                     cx,
                 ))
             })
+            .when(round.answer.is_some() && !round.screenshot, |entry| {
+                entry.child(
+                    div()
+                        .text_xs()
+                        .text_color(style.muted_foreground)
+                        .child(ANSWER_TOO_LARGE),
+                )
+            })
             .when(
-                round.answer.is_some()
-                    && (!round.screenshot || matches!(capture, Some(RoundCapture::Unavailable))),
+                matches!(capture, Some(RoundCapture::Unavailable)),
                 |entry| {
                     entry.child(
                         div()
                             .text_xs()
                             .text_color(style.muted_foreground)
                             .child("Capture unavailable"),
+                    )
+                },
+            )
+            .when_some(
+                round.answer.as_ref().and_then(viewport_explanation),
+                |entry, explanation| {
+                    entry.child(
+                        div()
+                            .text_xs()
+                            .text_color(style.muted_foreground)
+                            .child(explanation),
                     )
                 },
             )
@@ -1276,7 +1355,11 @@ impl NotesView {
             "Picked again",
             self.picked.get(&(id.to_owned(), pick)),
             height,
-            self.frame.notes().loading_images,
+            capture_placeholder(
+                true,
+                self.frame.notes().loading_images,
+                "Capture unavailable",
+            ),
             id,
             CaptureTarget::Pick { pick, round },
             cx,
@@ -1357,7 +1440,123 @@ impl NotesView {
         )
     }
 
-    fn note_card(&self, note: &Note, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn note_cards(&self, notes: Vec<&Note>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let mut groups = HashSet::new();
+        let mut cards = Vec::new();
+        let frame = self.frame.notes();
+        for note in notes {
+            if let Some(group) = &note.group {
+                if !groups.insert((&note.tab, group)) {
+                    continue;
+                }
+                let members: Vec<_> = frame.group_members(note).collect();
+                if members.len() > 1 {
+                    let shown = self
+                        .edit
+                        .as_ref()
+                        .and_then(|edit| members.iter().find(|member| member.note == edit.note))
+                        .or_else(|| {
+                            let selected = frame.selected_member(group)?;
+                            members.iter().find(|member| member.note == selected)
+                        })
+                        .copied()
+                        .unwrap_or(note);
+                    cards.push(self.note_card(shown, &members, cx));
+                    continue;
+                }
+            }
+            cards.push(self.note_card(note, &[], cx));
+        }
+        cards
+    }
+
+    fn group_pager(&self, shown: &Note, members: &[&Note], cx: &mut Context<Self>) -> Div {
+        let count = members.len();
+        let frame = &self.frame;
+        let coverage = group_coverage(frame, members);
+        let theme = cx.theme().clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pb_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .child(div().font_semibold().child(format!("{count} elements")))
+                    .child(
+                        wrapping_label()
+                            .id("note-coverage")
+                            .accessibility_id("note-coverage")
+                            .role(gpui::Role::Label)
+                            .text_color(theme.muted_foreground)
+                            .aria_label(coverage.clone())
+                            .child(coverage),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(members.iter().map(|member| {
+                        let (mark, state) = MemberState::of(frame, member).label();
+                        let picture = if answered_without_picture(member) {
+                            ", without a picture"
+                        } else {
+                            ""
+                        };
+                        let id = SharedString::from(format!("note-member-{}", member.note));
+                        let selected = member.note == shown.note;
+                        self.open_button(member, id, format!("{} {mark}", member.note), cx)
+                            .outline()
+                            .accessibility_label(format!("{}, {state}{picture}", member.note))
+                            .selected(selected)
+                            .toggled(selected)
+                            .map(|button| {
+                                if selected {
+                                    button.border_1().border_color(theme::INFO).font_semibold()
+                                } else {
+                                    button.text_color(theme.muted_foreground)
+                                }
+                            })
+                    })),
+            )
+    }
+
+    fn open_button(
+        &self,
+        note: &Note,
+        button: SharedString,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let (id, tab) = (note.note.clone(), Tab(note.tab.clone()));
+        Button::new(button.clone())
+            .debug_selector(|| button.to_string())
+            .accessibility_id(button)
+            .label(label)
+            .small()
+            .disabled(self.edit.is_some() || !self.facts.can_act)
+            .on_click(cx.listener(move |view, _, _, cx| {
+                cx.stop_propagation();
+                if !view.facts.stays_on_tab
+                    && view.frame.tabs().iter().any(|entry| entry.tab == tab)
+                    && view.frame.active().is_none_or(|active| active.tab != tab)
+                {
+                    cx.emit(NotesEvent::SelectTab(tab.clone()));
+                }
+                view.act(NotesAction::Open(Some(id.clone())), cx);
+            }))
+    }
+
+    fn note_card(&self, note: &Note, members: &[&Note], cx: &mut Context<Self>) -> Stateful<Div> {
         let unread = self.unread(note);
         let status = match unread {
             true => "No agent has this",
@@ -1394,8 +1593,12 @@ impl NotesView {
         let shown = (self.facts.shown.as_ref()).is_some_and(|tab| tab.0 == note.tab);
         let reachable = !self.facts.stays_on_tab || shown;
         let tab = Tab(note.tab.clone());
+        let also: Vec<_> = self.frame.notes().also_here(note).collect();
+        let card = format!("note-card-{id}");
+        let first = members.first().map_or(id.as_str(), |member| &member.note);
         div()
-            .id(SharedString::from(format!("note-{id}")))
+            .id(SharedString::from(format!("note-{first}")))
+            .debug_selector(move || card.clone())
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -1424,6 +1627,9 @@ impl NotesView {
                         view.act(NotesAction::Open(open.clone()), cx);
                     }))
             })
+            .when(!members.is_empty(), |card| {
+                card.child(self.group_pager(note, members, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -1446,12 +1652,16 @@ impl NotesView {
                                     .text_color(theme.foreground)
                                     .child(id.clone()),
                             )
-                            .child(status)
+                            .child(wrapping_label().child(status))
                             .when_some(note.round.filter(|round| *round > 1), |row, round| {
-                                row.child(format!("Round {round}"))
+                                row.child(wrapping_label().child(format!("Round {round}")))
                             })
                             .when(missing && !closed, |row| {
-                                row.child(div().text_color(theme.danger).child("Element missing"))
+                                row.child(
+                                    wrapping_label()
+                                        .text_color(theme.danger)
+                                        .child("Element missing"),
+                                )
                             }),
                     )
                     .when(edit.is_none() && editable_revision(note).is_some(), |row| {
@@ -1485,6 +1695,38 @@ impl NotesView {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(format!("Follow-up to {previous}")),
+                )
+            })
+            .when(!also.is_empty(), |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .child(
+                            div()
+                                .id("note-shared-label")
+                                .role(gpui::Role::Label)
+                                .aria_label("Also on this element:")
+                                .text_color(theme.muted_foreground)
+                                .child("Also on this element:"),
+                        )
+                        .children(also.iter().filter_map(|id| {
+                            let member = self
+                                .frame
+                                .notes()
+                                .items()
+                                .iter()
+                                .find(|note| note.note == *id)?;
+                            let button =
+                                SharedString::from(format!("note-also-{}-{id}", note.note));
+                            Some(
+                                self.open_button(member, button, (*id).to_owned(), cx)
+                                    .ghost(),
+                            )
+                        })),
                 )
             })
             .when(!note.history.is_empty(), |card| {
@@ -1552,7 +1794,7 @@ impl NotesView {
                         "Original",
                         self.pinned.get(&id),
                         height,
-                        note.screenshot && loading,
+                        capture_placeholder(note.screenshot, loading, "No picture when pinned."),
                         &id,
                         CaptureTarget::Pinned,
                         cx,
@@ -1578,7 +1820,7 @@ impl NotesView {
                                 label,
                                 self.images.get(&id),
                                 height,
-                                answer.screenshot && loading,
+                                capture_placeholder(answer.screenshot, loading, ANSWER_TOO_LARGE),
                                 &id,
                                 CaptureTarget::Answer,
                                 cx,
@@ -1610,11 +1852,13 @@ impl NotesView {
                                 .whitespace_normal()
                                 .child(answer.text.clone()),
                         )
-                        .when(answer.element_missing && answer.screenshot, |answer| {
+                        .when_some(viewport_explanation(answer), |answer, explanation| {
                             answer.child(
-                                div().text_xs().text_color(theme.muted_foreground).child(
-                                    "Capture shows the page because the element was missing.",
-                                ),
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .debug_selector(move || explanation.into())
+                                    .child(explanation),
                             )
                         }),
                 )
@@ -1638,7 +1882,7 @@ impl NotesView {
         label: &'static str,
         image: Option<&AnswerImage>,
         height: f32,
-        loading: bool,
+        placeholder: &'static str,
         id: &str,
         target: CaptureTarget,
         cx: &mut Context<Self>,
@@ -1652,11 +1896,12 @@ impl NotesView {
             .child(label);
         let Some(image) = image else {
             return slot
-                .child(if loading {
-                    "Loading…"
-                } else {
-                    "Capture unavailable"
-                })
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .debug_selector(move || placeholder.into())
+                        .child(placeholder),
+                )
                 .into_any_element();
         };
         // The PNG's IHDR dimensions reserve space without decoding offscreen images.
@@ -1805,6 +2050,86 @@ fn show_returned_slot(carried_round: Option<u64>, available: bool, cached: bool)
     carried_round.is_none() || !available || cached
 }
 
+fn wrapping_label() -> Div {
+    div().min_w_0().max_w_full().whitespace_normal()
+}
+
+enum MemberState {
+    Answered,
+    Open,
+    Resolved,
+    /// Still open, without its element. The card says so for the others.
+    Missing,
+}
+
+impl MemberState {
+    fn of(frame: &Frame, note: &Note) -> Self {
+        match note.status {
+            NoteStatus::Answered => Self::Answered,
+            NoteStatus::Resolved => Self::Resolved,
+            _ if frame.notes().missing(note) && !frame.note_elsewhere(note) => Self::Missing,
+            _ => Self::Open,
+        }
+    }
+
+    fn label(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Answered => ("●", "answered"),
+            Self::Open => ("○", "open"),
+            Self::Resolved => ("✓", "resolved"),
+            Self::Missing => ("!", "element missing"),
+        }
+    }
+}
+
+fn answered_without_picture(note: &Note) -> bool {
+    note.status == NoteStatus::Answered && note.answer.as_ref().is_some_and(|a| !a.screenshot)
+}
+
+fn group_coverage(frame: &Frame, members: &[&Note]) -> String {
+    use MemberState::*;
+    let (mut answered, mut open, mut resolved, mut missing, mut without_picture) = (0, 0, 0, 0, 0);
+    for note in members {
+        match MemberState::of(frame, note) {
+            Answered => answered += 1,
+            Open => open += 1,
+            Resolved => resolved += 1,
+            Missing => missing += 1,
+        }
+        without_picture += usize::from(answered_without_picture(note));
+    }
+    [
+        (answered, "● ", "answered"),
+        (open, "○ ", "open"),
+        (resolved, "✓ ", "resolved"),
+        (missing, "! ", "missing"),
+        (without_picture, "", "without a picture"),
+    ]
+    .into_iter()
+    .filter(|(count, ..)| *count != 0)
+    .map(|(count, mark, state)| format!("{mark}{count} {state}"))
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+const ANSWER_TOO_LARGE: &str = "The answer’s picture exceeded the storage limit.";
+
+fn viewport_explanation(answer: &NoteAnswer) -> Option<&'static str> {
+    answer.element_missing.then_some(if answer.screenshot {
+        "Capture shows the page because the element was missing."
+    } else {
+        "The element was missing."
+    })
+}
+
+fn capture_placeholder(available: bool, loading: bool, missing: &'static str) -> &'static str {
+    match (available, loading) {
+        (false, _) => missing,
+        (true, true) => "Loading…",
+        (true, false) => "Capture unavailable",
+    }
+}
+
 /// What the button that picks an element for a reply says, and when to use it,
 /// in a window that also does it with `keys`.
 fn pick_hints(keys: Option<&str>) -> [SharedString; 2] {
@@ -1883,7 +2208,7 @@ mod tests {
                 move |_, view, event: &NotesEvent, window, cx| {
                     match event {
                         NotesEvent::FocusField(field) => field.focus(window, cx),
-                        NotesEvent::Act(NotesAction::Edit { .. } | NotesAction::Reply { .. }) => {
+                        NotesEvent::Act(action) if action.submits_edit() => {
                             view.update(cx, |view, cx| view.edit_dispatched(dispatch, cx));
                         }
                         _ => {}
@@ -1955,6 +2280,255 @@ mod tests {
         window.simulate_keystrokes("ctrl-a cmd-a");
         window.simulate_input("Changed text");
         click(window, "note-save");
+    }
+
+    fn grouped(statuses: &[NoteStatus]) -> Frame {
+        let mut frame = frame(statuses[0], None);
+        let first = &frame.notes().items()[0];
+        let notes = statuses
+            .iter()
+            .enumerate()
+            .map(|(index, status)| {
+                let number = index + 1;
+                Note {
+                    note: format!("n{number}"),
+                    group: Some("n1".into()),
+                    request_revision: Some(number as u64),
+                    status: *status,
+                    ..first.clone()
+                }
+            })
+            .collect();
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        frame
+    }
+
+    #[gpui::test]
+    fn a_group_shows_one_card_and_pages_to_the_open_member(cx: &mut TestAppContext) {
+        let mut frame = grouped(&[NoteStatus::Open, NoteStatus::Open, NoteStatus::Open]);
+        let mut notes = frame.notes().items().to_vec();
+        notes.insert(
+            1,
+            Note {
+                note: "n4".into(),
+                group: None,
+                ..notes[0].clone()
+            },
+        );
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        let (view, events, mut window) = panel(cx, &frame, true);
+        let first = window.debug_bounds("note-card-n1").unwrap();
+        let separate = window.debug_bounds("note-card-n4").unwrap();
+        assert!(first.bottom() < separate.top());
+        assert!(window.debug_bounds("note-card-n2").is_none());
+        assert!(window.debug_bounds("note-card-n3").is_none());
+        assert!(
+            window.debug_bounds("note-member-n1").unwrap().left()
+                < window.debug_bounds("note-member-n2").unwrap().left()
+        );
+        click(&mut window, "note-member-n2");
+        assert!(matches!(events.borrow().as_slice(),
+            [NotesEvent::Act(NotesAction::Open(Some(id)))] if id == "n2"
+        ));
+        frame.notes.open(Some("n2".into()));
+        for opened in [Some("n2"), None, Some("n3")] {
+            frame.notes.open(opened.map(str::to_owned));
+            cx.update(|cx| view.update(cx, |view, cx| show(view, &frame, cx)));
+            window.run_until_parked();
+            let shown = if opened == Some("n3") {
+                "note-card-n3"
+            } else {
+                "note-card-n2"
+            };
+            assert!(window.debug_bounds(shown).is_some());
+            assert!(window.debug_bounds("note-card-n1").is_none());
+        }
+        let single = grouped(&[NoteStatus::Open]);
+        cx.update(|cx| view.update(cx, |view, cx| show(view, &single, cx)));
+        window.run_until_parked();
+        assert!(window.debug_bounds("note-card-n1").is_some());
+        assert!(window.debug_bounds("note-member-n1").is_none());
+    }
+
+    #[test]
+    fn group_coverage_counts_each_status_and_answers_without_pictures() {
+        let mut frame = grouped(&[
+            NoteStatus::Open,
+            NoteStatus::Acknowledged,
+            NoteStatus::Answered,
+            NoteStatus::Resolved,
+            NoteStatus::Answered,
+        ]);
+        let mut notes = frame.notes().items().to_vec();
+        let answer = NoteAnswer {
+            round: Some(1),
+            screenshot: false,
+            text: "Done".into(),
+            url: "about:blank".into(),
+            revision: 1,
+            element_missing: false,
+        };
+        notes[2].answer = Some(answer.clone());
+        notes[4].answer = Some(NoteAnswer {
+            screenshot: true,
+            element_missing: true,
+            ..answer
+        });
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        let members: Vec<_> = frame.notes().items().iter().collect();
+        assert_eq!(
+            group_coverage(&frame, &members),
+            "● 2 answered · ○ 2 open · ✓ 1 resolved · 1 without a picture"
+        );
+        assert_eq!(group_coverage(&frame, &members[..2]), "○ 2 open");
+    }
+
+    #[gpui::test]
+    fn the_card_explains_missing_evidence(cx: &mut TestAppContext) {
+        let mut frame = grouped(&[NoteStatus::Answered, NoteStatus::Answered]);
+        let mut notes = frame.notes().items().to_vec();
+        let answer = clast_browser_sdk::NoteAnswer {
+            round: Some(1),
+            screenshot: false,
+            text: "Done".into(),
+            url: "about:blank".into(),
+            revision: 1,
+            element_missing: false,
+        };
+        notes[0].answer = Some(answer.clone());
+        notes[1].answer = Some(clast_browser_sdk::NoteAnswer {
+            screenshot: true,
+            element_missing: true,
+            ..answer
+        });
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        let (view, _, mut window) = panel(cx, &frame, true);
+        assert!(window.debug_bounds("No picture when pinned.").is_some());
+        assert!(
+            window
+                .debug_bounds("The answer’s picture exceeded the storage limit.")
+                .is_some()
+        );
+        frame.notes.open(Some("n2".into()));
+        cx.update(|cx| view.update(cx, |view, cx| show(view, &frame, cx)));
+        window.run_until_parked();
+        assert!(
+            window
+                .debug_bounds("Capture shows the page because the element was missing.")
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn a_group_edit_can_save_all_matching_members_or_only_this_one(cx: &mut TestAppContext) {
+        let frame = grouped(&[NoteStatus::Draft, NoteStatus::Open, NoteStatus::Draft]);
+        let (_, events, mut window) = panel(cx, &frame, false);
+        click(&mut window, "note-edit-n1");
+        window.simulate_input("!");
+        click(&mut window, "note-save");
+        assert!(matches!(events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::EditGroup { members, text }))
+                if members == &[("n1".into(), 1), ("n2".into(), 2), ("n3".into(), 3)] && text == "Original text!"
+        ));
+        click(&mut window, "note-save-one");
+        assert!(matches!(events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::Edit { note, request_revision: 1, text }))
+                if note == "n1" && text == "Original text!"
+        ));
+    }
+
+    #[gpui::test]
+    fn members_with_the_same_words_save_together_when_another_differs(cx: &mut TestAppContext) {
+        let mut frame = grouped(&[NoteStatus::Open; 3]);
+        let mut notes = frame.notes().items().to_vec();
+        notes[0].text = "Only here".into();
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        frame.notes.open(Some("n2".into()));
+        let (_, events, mut window) = panel(cx, &frame, true);
+        click(&mut window, "note-edit-n2");
+        window.simulate_input("!");
+        click(&mut window, "note-save");
+        assert!(matches!(events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::EditGroup { members, .. }))
+                if members == &[("n2".into(), 2), ("n3".into(), 3)]
+        ));
+    }
+
+    #[gpui::test]
+    fn a_refused_group_member_leaves_the_words_in_the_editor(cx: &mut TestAppContext) {
+        for error_first in [true, false] {
+            let mut frame = grouped(&[NoteStatus::Open; 3]);
+            let (view, events, mut window) = panel(cx, &frame, true);
+            submit_edit(&mut window);
+            assert!(matches!(
+                events.borrow().last(),
+                Some(NotesEvent::Act(NotesAction::EditGroup { members, .. })) if members.len() == 3
+            ));
+            let events_before = events.borrow().len();
+            click(&mut window, "note-member-n2");
+            assert_eq!(events.borrow().len(), events_before);
+            let mut notes = frame.notes().items().to_vec();
+            for index in [0, 2] {
+                notes[index].text = "Changed text".into();
+                notes[index].request_revision = Some(4);
+            }
+            notes[1].status = NoteStatus::Acknowledged;
+            frame.notes = NotesFrame::for_panel_test(notes, None);
+            frame.notes.open(Some("n2".into()));
+            let finish = |view: &mut NotesView, cx: &mut Context<NotesView>| {
+                view.finish_edit(
+                    Some("Could not save these notes:\nn2: request picked up".into()),
+                    cx,
+                );
+            };
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    if error_first {
+                        finish(view, cx);
+                    }
+                    show(view, &frame, cx);
+                    if !error_first {
+                        finish(view, cx);
+                    }
+                })
+            });
+            window.run_until_parked();
+            assert!(
+                window.debug_bounds("note-follow-up").is_none(),
+                "Save as draft"
+            );
+            assert!(window.debug_bounds("note-save").is_some());
+            assert!(window.debug_bounds("note-edit-error").is_some());
+            assert!(window.debug_bounds("note-card-n2").is_none());
+            cx.read(|cx| {
+                let view = view.read(cx);
+                let edit = view.edit.as_ref().unwrap();
+                assert_eq!(edit.note, "n1");
+                assert_eq!(edit.revision, 4);
+                assert!(!edit.pending);
+                assert_eq!(view.unsent(cx).unwrap(), "Changed text");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_note_can_open_an_independent_note_on_the_same_element(cx: &mut TestAppContext) {
+        let mut frame = grouped(&[NoteStatus::Open, NoteStatus::Open]);
+        let mut notes = frame.notes().items().to_vec();
+        notes.push(Note {
+            note: "n3".into(),
+            group: None,
+            ..notes[1].clone()
+        });
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        frame.notes.set_shared_notes_for_test("t1", &["n2", "n3"]);
+        frame.notes.open(Some("n2".into()));
+        let (_, events, mut window) = panel(cx, &frame, true);
+        assert!(window.debug_bounds("note-also-n2-n1").is_none());
+        click(&mut window, "note-also-n2-n3");
+        assert!(matches!(events.borrow().as_slice(),
+            [NotesEvent::Act(NotesAction::Open(Some(id)))] if id == "n3"
+        ));
     }
 
     #[gpui::test]
@@ -2045,7 +2619,11 @@ mod tests {
         window.simulate_resize(gpui::size(width, gpui::px(520.)));
         window.run_until_parked();
         let edit = window.debug_bounds("note-edit-n1").unwrap();
-        assert!(edit.right() < width, "{edit:?}");
+        let card = window.debug_bounds("note-card-n1").unwrap();
+        assert!(
+            edit.right() < card.right(),
+            "{edit:?} extends past {card:?}"
+        );
         click(&mut window, "note-edit-n1");
         assert!(window.debug_bounds("note-field").is_some());
     }

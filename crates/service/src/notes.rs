@@ -980,7 +980,7 @@ impl Notes {
         })
     }
 
-    /// Note `id`, if `text` is its answer to the request of `revision`.
+    /// Note `id`, if it has this answer and the element was found.
     pub(crate) fn answered(
         &mut self,
         epoch: u32,
@@ -990,7 +990,11 @@ impl Notes {
     ) -> Option<Note> {
         let e = self.entry(epoch, id).ok()?;
         e.require_revision(revision).ok()?;
-        let same = e.note.answer.as_ref().is_some_and(|a| a.text == text);
+        let same = e
+            .note
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.text == text && !a.element_missing);
         (e.note.status == NoteStatus::Answered && same).then(|| e.note.clone())
     }
 
@@ -1931,6 +1935,8 @@ mod tests {
         assert!(!saved.screenshot);
         assert_eq!(notes.bytes(), MAX_IMAGE_BYTES);
         assert!(notes.image(0, &id, NoteImage::Answer).is_err());
+        let kept = notes.answered(0, &id, Some(3), &saved.text).unwrap();
+        assert_eq!(kept.answer.as_ref(), Some(&saved));
         let next = notes.reply(0, &id, 3, "more".into(), None, PERSON).unwrap();
         assert!(next.history[0].screenshot);
         assert_eq!(
@@ -1941,6 +1947,26 @@ mod tests {
         assert_eq!(next.history[1].answer.as_ref(), Some(&saved));
         assert!(notes.round_image(0, &id, 2).is_err());
         assert_eq!(notes.bytes(), MAX_IMAGE_BYTES);
+    }
+
+    #[test]
+    fn a_repeated_answer_retries_an_element_that_was_missing() {
+        let mut notes = Notes::default();
+        let id = draft(&mut notes, 0).note;
+        notes.send(0, None, true);
+        notes.acknowledge(0, &id, Some(2)).unwrap();
+        let target = notes.target(0, &id, Some(2)).unwrap();
+        let mut missing = answer(1);
+        missing.element_missing = true;
+        let text = missing.text.clone();
+        notes.answer(0, &id, &target, missing, png([1], 1)).unwrap();
+        assert!(notes.answered(0, &id, Some(2), &text).is_none());
+
+        let target = notes.target(0, &id, Some(2)).unwrap();
+        let saved = notes
+            .answer(0, &id, &target, answer(1), png([2], 1))
+            .unwrap();
+        assert_eq!(notes.answered(0, &id, Some(2), &text), Some(saved));
     }
 
     #[test]

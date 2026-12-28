@@ -331,6 +331,10 @@ impl Session {
                     self.finish_captures(completed.and_then(|done| done.ok()));
                     return Ok(SessionEvent::NoteImagesChanged);
                 }
+                Some(visible) = self.captures.visible.recv() => {
+                    self.notes.keep_captures(visible);
+                    return Ok(SessionEvent::NoteImagesChanged);
+                }
                 completed = self.dev_server_scan.join_next(), if !self.dev_server_scan.is_empty() => {
                     self.dev_servers = match completed {
                         Some(Ok(Ok(projects))) => DevServers::Available(projects),
