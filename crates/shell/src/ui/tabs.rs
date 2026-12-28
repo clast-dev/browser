@@ -488,9 +488,11 @@ impl TabsView {
 
 impl Render for TabsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Some tabs stay in view however much is below them.
+        let kept = self.facts.rows.len().min(3) as f32 * (ROW_HEIGHT + 2.);
         div()
             .flex_1()
-            .min_h(theme::ui(SECTION_HEIGHT))
+            .min_h(theme::ui(SECTION_HEIGHT + kept))
             .flex()
             .flex_col()
             .child(section_header("TABS", self.facts.collapsed).child(self.new_tab_buttons(cx)))

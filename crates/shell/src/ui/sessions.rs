@@ -994,11 +994,16 @@ impl Render for SessionsView {
         let header = (!page && self.server.is_none()).then(|| self.header(&groups, cx));
         let section = div()
             .id("sessions")
+            .when(self.server.is_none(), |section| {
+                section.debug_selector(|| "sessions-section".to_owned())
+            })
             .flex()
             .flex_col()
             .map(|section| match page {
                 true => section.size_full(),
-                false => section.flex_shrink_0(),
+                // A server's list scrolls with the other servers.
+                false if self.server.is_some() => section.flex_shrink_0(),
+                false => section.min_h_0(),
             })
             .children(header);
         if !page && !self.open {

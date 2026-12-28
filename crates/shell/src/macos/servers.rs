@@ -88,7 +88,7 @@ impl Shell {
             Some((server.id, watch.session.clone(), watch.tab.clone()))
         });
         // Room for two servers.
-        let max_height = self.section_height(1.5 * SECTION_HEIGHT, cx);
+        let max_height = self.section_height(1.5 * SECTION_HEIGHT);
         let place = Place::Sidebar(self.sidebar_width());
         let acts = self.can_act();
         view.update(cx, |view, _| {
@@ -240,6 +240,70 @@ mod tests {
         }
     }
 
+    /// The sessions here and the servers give way to the tabs and Settings, but
+    /// only as far as the window is low.
+    #[gpui::test]
+    fn the_sidebar_shows_tabs_and_settings_above_and_below_the_servers(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::ui::init);
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        let here = tempfile::tempdir().unwrap();
+        crate::servers::change(here.path(), |servers| {
+            servers.extend(["/nowhere/one", "/nowhere/two"].map(Server::new));
+            Ok(())
+        })
+        .unwrap();
+        let (dir, tasks) = (Some(here.path().to_owned()), runtime.handle().clone());
+        let servers = cx.new(|cx| Servers::new(dir, tasks, ssh, cx));
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = mpsc::channel(8);
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, None);
+            shell.connected = true;
+            shell.sessions.open = true;
+            shell.servers = Some(ServersUi::on(servers, window, cx));
+            shell
+        });
+        let mut frame = crate::Frame::default();
+        for tab in ["a", "b", "c"] {
+            frame.opened(Tab(tab.into()));
+        }
+        let session = |id: usize| {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("w{id}"), "created_ms": 0, "agents": 0, "tabs": 1,
+                "provenance": "explicit", "state": "active",
+            }))
+            .unwrap()
+        };
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.update(Update::Changed(frame), window, cx);
+                let sessions = (1..=6).map(session).collect();
+                shell.update(Update::Sessions(Some(sessions)), window, cx);
+            });
+        });
+        until(&runtime, cx, "the servers cannot be reached", |cx| {
+            cx.read(|cx| {
+                let servers = shell.read(cx).servers.as_ref().unwrap();
+                servers.view.read(cx).failed(cx) == 2
+            })
+        });
+        for (height, whole) in [(560., false), (1000., true)] {
+            cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(height)));
+            cx.run_until_parked();
+            let mut bounds = |name| cx.debug_bounds(name).expect(name);
+            let servers = bounds("servers");
+            let settings = bounds("settings-entry");
+            assert!(settings.bottom() <= gpui::px(height), "{settings:?}");
+            assert!(servers.bottom() <= settings.top(), "{servers:?}");
+            assert!(bounds("tab-c").bottom() <= bounds("sessions-section").top());
+            // The last one's.
+            let failure = bounds("server-failure");
+            assert_eq!(failure.bottom() <= servers.bottom(), whole, "{failure:?}");
+        }
+    }
+
     /// Setting another login up changes nothing for the open connection.
     #[test]
     fn the_login_is_the_one_that_the_connection_was_made_with() {
@@ -366,18 +430,6 @@ mod tests {
         until(&runtime, cx, "both servers list their session", |cx| {
             cx.read(|cx| view.read(cx).listed(cx)) == [1, 1]
         });
-
-        window
-            .update(cx, |shell, _, cx| {
-                shell.viewport = Some(gpui::size(gpui::px(900.), gpui::px(600.)));
-                let mut most = |open| {
-                    shell.sessions.open = open;
-                    shell.section_height(SECTION_HEIGHT, cx)
-                };
-                let (both, alone) = (most(true), most(false));
-                assert_eq!((both, alone), (gpui::px(150.), gpui::px(210.)));
-            })
-            .unwrap();
 
         // This computer's tab of the same name is another one.
         let banner = "Watching".to_owned();

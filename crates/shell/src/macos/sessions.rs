@@ -374,14 +374,12 @@ impl Shell {
     }
 
     /// The most that the sessions here, or those on servers, take of the
-    /// sidebar. In a low window that leaves room for tabs, beside both too.
-    pub(super) fn section_height(&self, most: f32, cx: &App) -> Pixels {
-        let servers = self.servers.as_ref();
-        let both = self.sessions.open && servers.is_some_and(|s| !s.view.read(cx).is_empty(cx));
-        let part = if both { 0.25 } else { 0.35 };
+    /// sidebar, which leaves room for tabs in a low window. Where the two
+    /// together do not, they shrink.
+    pub(super) fn section_height(&self, most: f32) -> Pixels {
         let most = theme::ui(most);
         self.viewport
-            .map_or(most, |viewport| most.min(viewport.height * part))
+            .map_or(most, |viewport| most.min(viewport.height * 0.35))
     }
 
     /// The section above the sidebar's footer. The rail has no room for it.
@@ -391,7 +389,7 @@ impl Shell {
             .watched_here()
             .or_else(|| waking.map(|(session, tab, _)| (session.as_str(), tab)))
             .map(|(session, tab)| (session.to_owned(), tab.clone()));
-        let max_height = self.section_height(SECTION_HEIGHT, cx);
+        let max_height = self.section_height(SECTION_HEIGHT);
         let place = Place::Sidebar(self.sidebar_width());
         let (open, acts) = (self.sessions.open, self.can_act());
         self.sessions.view.update(cx, |view, _| {

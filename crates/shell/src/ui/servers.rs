@@ -571,6 +571,14 @@ impl ServersView {
         self.sections.iter().map(listed).collect()
     }
 
+    /// How many servers failed.
+    #[cfg(test)]
+    pub fn failed(&self, cx: &App) -> usize {
+        let entries = self.servers.read(cx).entries.iter();
+        let failed = |entry: &&Entry| matches!(entry.answer, Some(Answer::Failed(_)));
+        entries.filter(failed).count()
+    }
+
     /// Picks the first session's tab on the server at `place`.
     #[cfg(test)]
     pub fn watch(&self, place: usize, cx: &mut Context<Self>) {
@@ -894,9 +902,9 @@ impl Render for ServersView {
         }
         div()
             .id("servers")
+            .debug_selector(|| "servers".to_owned())
             .flex()
             .flex_col()
-            .flex_shrink_0()
             .max_h(self.max_height)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
