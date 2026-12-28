@@ -369,6 +369,15 @@ impl Servers {
         })
     }
 
+    /// Asks each server that failed now: the person opens the list.
+    pub(crate) fn try_failed(&self) {
+        for entry in &self.entries {
+            if matches!(entry.answer, Some(Answer::Failed(_))) {
+                entry.again.notify_one();
+            }
+        }
+    }
+
     /// Asks a server that failed now, not when its turn comes.
     fn try_again(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(entry) = self.entry_mut(id) {
@@ -506,12 +515,15 @@ struct Form {
 impl EventEmitter<ServersEvent> for ServersView {}
 
 impl ServersView {
+    /// For a window that an agent can open too, out of the person's sight, so
+    /// it asks no server that failed.
     pub fn new(servers: Entity<Servers>, hint: Hint, cx: &mut Context<Self>) -> Self {
         let scroll = ScrollHandle::new();
         Self::laid_out(Layout::Section, servers, hint, scroll, None, cx)
     }
 
-    /// For a page that `scroll` scrolls, with `chosen` marked.
+    /// For a page that `scroll` scrolls, with `chosen` marked. The person
+    /// opened it: servers that failed are asked at once.
     pub fn for_page(
         servers: Entity<Servers>,
         hint: Hint,
@@ -519,6 +531,7 @@ impl ServersView {
         chosen: Option<Chosen>,
         cx: &mut Context<Self>,
     ) -> Self {
+        servers.read(cx).try_failed();
         Self::laid_out(Layout::Page, servers, hint, scroll, chosen, cx)
     }
 
@@ -1743,6 +1756,7 @@ mod tests {
                 short: "not installed",
                 message: "devbox has no clast-browser.".into(),
                 needs_path,
+                sign_in: false,
             })
         };
         answer(&view, 0, failure(false), window);
@@ -1777,6 +1791,54 @@ mod tests {
         let kept = servers::load(dir.path()).unwrap();
         assert_eq!(kept[0].browser.as_deref(), Some("~/bin/clast-browser2"));
         changed(&events);
+    }
+
+    #[gpui::test]
+    fn opening_the_list_asks_the_servers_that_failed_at_once(cx: &mut TestAppContext) {
+        let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
+        let (view, _, window) = open(dir.path(), &runtime, cx);
+        for name in ["refused", "fine"] {
+            add(&view, name, window);
+        }
+        let failed = Answer::Failed(Failure {
+            short: "can't sign in",
+            message: "Permission denied.".into(),
+            needs_path: false,
+            sign_in: true,
+        });
+        answer(&view, 0, failed.clone(), window);
+        answer(&view, 1, sessions(session(0)), window);
+        let servers = view.read_with(window, |view, _| view.servers.clone());
+        let asked = |window: &mut VisualTestContext| {
+            servers.read_with(window, |servers, _| {
+                let asked = |entry: &Entry| {
+                    runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            () = entry.again.notified() => true,
+                            () = std::future::ready(()) => false,
+                        }
+                    })
+                };
+                servers.entries.iter().map(asked).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(asked(window), [false, false]);
+        let hint: Hint = Rc::new(|_, _, _, _| unreachable!("nothing is pointed at"));
+        let new =
+            |cx: &mut Context<ServersView>| ServersView::new(servers.clone(), hint.clone(), cx);
+        window.new(new);
+        assert_eq!(asked(window), [false, false], "an agent can open that");
+        let scroll = ScrollHandle::new();
+        let page = |cx: &mut Context<ServersView>| {
+            ServersView::for_page(servers.clone(), hint.clone(), scroll, None, cx)
+        };
+        window.new(page);
+        assert_eq!(asked(window), [true, false]);
+        // What it said last shows until it answers.
+        servers.read_with(window, |servers, _| {
+            assert_eq!(servers.entries[0].answer, Some(failed));
+        });
     }
 
     /// It shows only in the app that hosts it, on the server.

@@ -14,7 +14,7 @@ use std::{
 
 use clast_browser_sdk::{
     AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode,
-    FrameFormat, Press, RemoteEndpoint, Tab,
+    FrameFormat, Press, RemoteEndpoint, RemoteFailure, Tab,
 };
 use gpui::{
     AnyView, App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -489,6 +489,7 @@ async fn poll_tabs(
 ) {
     let mut client = None;
     let mut wait = Duration::ZERO;
+    let mut refused = false;
     // Signing in to a server takes longer. It has limits of its own.
     let within = match endpoint {
         AnyEndpoint::Local(_) => Duration::from_secs(3),
@@ -498,6 +499,11 @@ async fn poll_tabs(
         tokio::select! {
             () = updates.closed() => return,
             () = tokio::time::sleep(wait) => {}
+        }
+        // Another look would ask the person to sign in again. A tab they choose
+        // does that.
+        if refused && matches!(&endpoint, AnyEndpoint::Remote(server) if !server.is_connected()) {
+            continue;
         }
         let list = timeout(within, async {
             let client = match &mut client {
@@ -514,6 +520,13 @@ async fn poll_tabs(
             listed = list => listed,
         };
         wait = strip::next_poll(wait, matches!(listed, Ok(Ok(_))));
+        refused = matches!(
+            listed,
+            Ok(Err(Error::Remote {
+                reason: RemoteFailure::SignIn,
+                ..
+            }))
+        );
         match listed {
             Ok(Ok(tabs)) => {
                 let tabs: Vec<_> = tabs
@@ -4099,6 +4112,36 @@ mod tests {
         assert!(!press.lost(None));
         press.other_button_released = false;
         assert!(press.lost(None));
+    }
+
+    /// The tabs stay listed after the watch ended, so nobody asked for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_a_refused_sign_in_the_tabs_ask_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let refuses = format!(
+            "echo >> '{}'; echo 'debug1: SSH2_MSG_SERVICE_ACCEPT received' >&2; exit 255",
+            log.display()
+        );
+        let server = RemoteEndpoint::new("devbox").unwrap();
+        let server = server.with_ssh("/bin/sh", ["-c", &refuses]);
+        let (updates, listed) = watch::channel(None);
+        let polling = tokio::spawn(poll_tabs(server.into(), "w1".into(), updates));
+        let starts = || std::fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+        let asks = async {
+            while starts() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let asked = timeout(Duration::from_secs(10), asks).await;
+        asked.expect("it asks once");
+        // It reads the tabs of a server that is off every one to eight seconds.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(starts(), 1);
+        drop(listed);
+        let ended = timeout(Duration::from_secs(10), polling).await;
+        ended.expect("it ends with the window").unwrap();
     }
 
     #[test]

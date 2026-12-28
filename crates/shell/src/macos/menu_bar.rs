@@ -749,6 +749,7 @@ fn handle(cx: &mut App, request: Request) {
         }
     }
     if activate {
+        with_shell(cx, |shell, cx| shell.try_failed_servers(cx));
         cx.activate(true);
     }
 }
