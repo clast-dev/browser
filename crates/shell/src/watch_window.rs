@@ -2861,7 +2861,7 @@ fn tab_stop(button: Stateful<Div>) -> Stateful<Div> {
         .role(gpui::Role::Button)
         .tab_index(0)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .focus_visible(|style| {
+        .focus(|style| {
             style.shadow(vec![BoxShadow {
                 color: rgb(0xf1f5f9).into(),
                 offset: point(px(0.), px(0.)),

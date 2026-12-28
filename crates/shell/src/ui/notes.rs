@@ -103,6 +103,8 @@ pub(crate) struct NotesView {
     stops: RefCell<HashMap<SharedString, FocusHandle>>,
     /// Which of it had the keys when the list was last drawn.
     followed: Rc<RefCell<Option<FocusHandle>>>,
+    /// A mouse button is down in the list.
+    pressed: Rc<Cell<bool>>,
 }
 
 struct Composer {
@@ -292,6 +294,7 @@ impl NotesView {
             refocus: false,
             stops: RefCell::default(),
             followed: Rc::default(),
+            pressed: Rc::default(),
         }
     }
 
@@ -329,6 +332,7 @@ impl NotesView {
     /// Laid over what has `focus`: brings it into view when it gets the keys.
     fn follow(&self, focus: FocusHandle) -> impl IntoElement + use<> {
         let (followed, scroll) = (self.followed.clone(), self.facts.scroll.clone());
+        let pressed = self.pressed.clone();
         gpui::canvas(
             move |bounds, window, cx| {
                 let mut followed = followed.borrow_mut();
@@ -342,7 +346,7 @@ impl NotesView {
                 }
                 *followed = Some(focus);
                 // The list must not move under a press.
-                if let Some(scroll) = scroll.filter(|_| window.last_input_was_keyboard()) {
+                if let Some(scroll) = scroll.filter(|_| !pressed.get()) {
                     // A button's border is around what is laid over it.
                     scroll_to(&scroll, bounds.dilate(px(1.)), window, cx);
                 }
@@ -737,6 +741,12 @@ impl NotesView {
                     .when_some(self.facts.scroll.as_ref(), |list, scroll| {
                         list.track_scroll(scroll)
                     })
+                    .capture_any_mouse_down(cx.listener(|view, _, _, _| view.pressed.set(true)))
+                    .capture_any_mouse_up(cx.listener(|view, _, _, _| view.pressed.set(false)))
+                    .on_mouse_up_out(
+                        gpui::MouseButton::Left,
+                        cx.listener(|view, _, _, _| view.pressed.set(false)),
+                    )
                     .p_3()
                     .flex()
                     .flex_col()
@@ -838,7 +848,7 @@ impl NotesView {
             .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
                 window.prevent_default();
             })
-            .focus_visible(|s| s.bg(theme::SURFACE_3))
+            .focus(|s| s.bg(theme::SURFACE_3))
             .relative()
             .child(self.follow(stop))
             .flex()

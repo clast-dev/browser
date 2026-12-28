@@ -2154,6 +2154,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_press_opens_a_capture_that_shows_only_in_part(cx: &mut TestAppContext) {
+        let (view, _sent, cx) = noted(420., 260., 150, cx);
+        update(&view, &answered(true), None, Done::Other, cx);
+        click(cx, "toggle-notes");
+        let capture = cx.debug_bounds("note-before-n1").unwrap();
+        let list = view.read_with(cx, |view, _| view.notes.scroll.bounds());
+        // Its top line is the list's last one.
+        let by = list.bottom() - px(8.) - capture.top();
+        view.update(cx, |view, cx| {
+            view.notes.scroll.set_offset(point(px(0.), by));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let at = point(capture.center().x, list.bottom() - px(4.));
+        let button = gpui::MouseButton::Left;
+        cx.simulate_mouse_down(at, button, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.notes.scroll.offset().y),
+            by
+        );
+        cx.simulate_mouse_up(at, button, Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.notes.viewer.is_some()));
+    }
+
+    #[gpui::test]
     fn keys_alone_write_a_reply_and_come_back_to_its_button(cx: &mut TestAppContext) {
         let (view, mut sent, cx) = noted(420., 260., 150, cx);
         update(&view, &answered(false), None, Done::Other, cx);
