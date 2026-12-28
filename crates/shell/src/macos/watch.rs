@@ -24,7 +24,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
-use clast_browser_sdk::{DriveInput, Endpoint, Popup, Tab};
+use clast_browser_sdk::{AnyEndpoint, DriveInput, Endpoint, Popup, Tab};
 use clast_browser_view::personal::{TabId, service_tab};
 use gpui::{
     Bounds, Context, EntityInputHandler, FocusHandle, Pixels, Subscription, UTF16Selection, Window,
@@ -45,6 +45,7 @@ use crate::TabRow;
 use crate::drive::{
     Modifiers, PageCursor, ViewEvent, ViewFocus, ViewInput, page_point, page_point_clamped,
 };
+use crate::ui::servers::{ServerId, ServerTab};
 use crate::watched_input::Composer;
 
 // The loop that shows and drives a watched tab is the kit's (#525); the
@@ -146,41 +147,57 @@ impl tab_control::Window for StreamWindow {
 impl Stream {
     pub(super) fn start(
         endpoint: &Endpoint,
-        start: WatchStart,
+        mut start: WatchStart,
         updates: mpsc::Sender<Update>,
     ) -> Self {
-        let WatchStart {
+        if let Some(files) = start.files.take() {
+            // Not a part of the stream: a download goes on without it.
+            tokio::spawn(files.run(endpoint.clone(), updates.clone()));
+        }
+        Self(tokio::spawn(start.run(endpoint.clone(), updates)))
+    }
+}
+
+impl WatchStart {
+    /// Shows the tab of the service at `endpoint` and drives it, until the
+    /// person stops or the watch ends.
+    pub(super) async fn run(self, endpoint: impl Into<AnyEndpoint>, updates: mpsc::Sender<Update>) {
+        let Self {
             session,
             tab,
             slot,
             stop,
             mut drive,
-            files,
-        } = start;
-        if let Some(files) = files {
-            // Not a part of the stream: a download goes on without it.
-            tokio::spawn(files.run(endpoint.clone(), updates.clone()));
-        }
+            files: _,
+        } = self;
+        let endpoint = endpoint.into();
         let mut frames = Watched::new(endpoint.clone(), session.clone(), tab.clone());
         // Its own owner connection: closing it hands the tab back, so
         // aborting this task mid-input needs no cleanup.
-        let mut driver = Driver::new(endpoint.clone(), session, tab);
+        let mut driver = Driver::new(endpoint, session, tab);
         let window = StreamWindow { slot, updates };
-        Self(tokio::spawn(async move {
-            // The person stopped: dropping the stream hangs up.
-            let ended = tokio::select! {
-                _ = stop => return,
-                ended = tab_control::run(&mut frames, &mut driver, &window, &mut drive) => ended,
-            };
-            if let Err(message) = ended {
-                window.update(WatchUpdate::Ended(message)).await;
-            }
-        }))
+        let watched = tab_control::run(&mut frames, &mut driver, &window, &mut drive);
+        // The person stopped: dropping the stream hangs up.
+        let ended = tokio::select! {
+            _ = stop => return,
+            ended = watched => ended,
+        };
+        if let Err(message) = ended {
+            window.update(WatchUpdate::Ended(message)).await;
+        }
     }
+}
+
+/// The server a watched tab is on. Its session and tab ids can be those of
+/// other ones here.
+pub(super) struct OnServer {
+    pub(super) id: ServerId,
+    pub(super) name: String,
 }
 
 /// What the person is watching.
 pub(super) struct Watching {
+    pub(super) server: Option<OnServer>,
     pub(super) notes: WatchedNotes,
     pub(super) personal: bool,
     pub(super) session: String,
@@ -221,6 +238,7 @@ impl Watching {
         };
         (
             Self {
+                server: None,
                 notes: WatchedNotes::on(service_tab(&TabId(tab.0.clone()))),
                 personal: true,
                 session: String::new(),
@@ -855,7 +873,7 @@ impl Shell {
     /// area: a tab this app hosts out of sight as its own view (#23), any
     /// other as the service's stream.
     pub fn watch_tab(&mut self, session: String, tab: Tab, banner: String, cx: &mut Context<Self>) {
-        if self.watched() == Some((&session, &tab)) {
+        if self.watched_here() == Some((&session, &tab)) {
             return;
         }
         self.recording.stop(cx);
@@ -889,13 +907,64 @@ impl Shell {
             cx.notify();
             return;
         }
+        self.stream(None, session, tab, banner, cx);
+    }
+
+    /// Shows a tab of an agent on a server live. The app is no host there, so
+    /// it is always a stream.
+    pub(super) fn watch_server_tab(&mut self, on: &ServerTab, cx: &mut Context<Self>) {
+        let shown = self.watched_server().is_some_and(|now| now.id == on.server);
+        if shown && self.watched() == Some((&on.session.id, &on.tab)) {
+            return;
+        }
+        self.recording.stop(cx);
+        self.reset_address_edit(cx);
+        self.stop_showing();
+        self.sessions.waking = None;
+        let (session, tab, banner) = (on.session.id.clone(), on.tab.clone(), on.banner.clone());
+        self.stream(Some(on), session, tab, banner, cx);
+    }
+
+    /// The connection to this computer's service has no part in it: it can end
+    /// and come back meanwhile. The stream ends with [`Watching`].
+    fn stream_from_server(
+        &mut self,
+        on: &ServerTab,
+        start: WatchStart,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(servers) = &self.servers else {
+            return false;
+        };
+        let tasks = servers.view.read(cx).tasks(cx);
+        tasks.spawn(start.run(on.endpoint.clone(), self.server_updates.clone()));
+        // What went wrong with the tab before is over. What the window says
+        // about this computer's service is not.
+        if let Some((before, _)) = self.watch_error {
+            self.forget_watch_error(before);
+        }
+        cx.notify();
+        true
+    }
+
+    fn stream(
+        &mut self,
+        on: Option<&ServerTab>,
+        session: String,
+        tab: Tab,
+        banner: String,
+        cx: &mut Context<Self>,
+    ) {
         let slot = Arc::new(FrameSlot::default());
         let (stop, stopped) = oneshot::channel();
         let (drive, inputs) = mpsc::unbounded_channel();
         // Another tab of the same session leaves its open questions alone.
-        let before = self.watching.as_ref().filter(|w| w.session == session);
+        let same = |w: &&Watching| w.server.is_none() && on.is_none() && w.session == session;
+        let before = self.watching.as_ref().filter(same);
         let runs = before.is_some_and(|w| w.files.as_ref().is_some_and(WatchedFiles::runs));
-        let (files, start_files) = (!runs).then(|| FilesStart::new(session.clone())).unzip();
+        // Nobody here answers for the files of a server's page.
+        let answers = !runs && on.is_none();
+        let (files, start_files) = answers.then(|| FilesStart::new(session.clone())).unzip();
         let start = WatchStart {
             session: session.clone(),
             tab: tab.clone(),
@@ -904,13 +973,26 @@ impl Shell {
             drive: inputs,
             files: start_files,
         };
+        let started = match on {
+            Some(on) => self.stream_from_server(on, start, cx),
+            None => self.send(start, cx),
+        };
         // Refused, the watch goes on, and so does what is written in it.
-        if self.send(start, cx) {
+        if started {
             self.keep_unfinished_note(cx);
-            let before = self.watching.take().and_then(|watch| watch.files);
+            let before = self.watching.take().filter(|_| on.is_none());
+            let before = before.and_then(|watch| watch.files);
+            self.notes_visible &= on.is_none();
             self.watching = Some(Watching {
+                server: on.map(|on| OnServer {
+                    id: on.server,
+                    name: on.name.clone(),
+                }),
                 files: files.or(before),
-                notes: WatchedNotes::on(tab.clone()),
+                notes: match on {
+                    Some(_) => WatchedNotes::default(),
+                    None => WatchedNotes::on(tab.clone()),
+                },
                 personal: false,
                 session,
                 tab,
@@ -991,12 +1073,23 @@ impl Shell {
             .map(crate::sessions::watch_banner)
     }
 
-    /// What the person is watching, as session id and tab.
+    /// What the person is watching, as session id and tab. Both are those of
+    /// the service of [`Shell::watched_server`].
     pub fn watched(&self) -> Option<(&str, &Tab)> {
         self.watching
             .as_ref()
             .map(|w| (w.session.as_str(), &w.tab))
             .or_else(|| self.showing.as_ref().map(|s| (s.session.as_str(), &s.tab)))
+    }
+
+    /// [`Shell::watched`], for a tab of this computer's service.
+    pub(super) fn watched_here(&self) -> Option<(&str, &Tab)> {
+        self.watched().filter(|_| self.watched_server().is_none())
+    }
+
+    /// The server of the watched tab, if it is on one.
+    pub(super) fn watched_server(&self) -> Option<&OnServer> {
+        self.watching.as_ref()?.server.as_ref()
     }
 
     /// The watched tab's address, empty while it is not known; `None` while
@@ -1038,6 +1131,13 @@ impl Shell {
         else {
             return false;
         };
+        // Whose service stopped, or which tab closed.
+        let server = watching.server.as_ref().map(|on| on.id);
+        let on = watching.server.as_ref().map(|on| on.name.clone());
+        let told = |message: String| match on {
+            Some(server) => format!("{server}: {message}"),
+            None => message,
+        };
         match update {
             WatchUpdate::Cursor(cursor) => {
                 return watching.driving
@@ -1055,7 +1155,11 @@ impl Shell {
                     watching.frame = Some(frame);
                 }
             }
-            WatchUpdate::Driving => watching.driving = true,
+            WatchUpdate::Driving => {
+                watching.driving = true;
+                // An earlier input that did not reach the tab.
+                self.forget_watch_error(server);
+            }
             WatchUpdate::Clicked => watching.trouble = None,
             // For a window that shows the tab's dialogs and holds its
             // popups; this one's drivers send none of them.
@@ -1074,6 +1178,8 @@ impl Shell {
                 popup::dismiss();
                 // The strip says that for as long as it is so.
                 if message != crate::PERSONAL_CRASHED {
+                    let message = told(message);
+                    self.watch_error = Some((server, message.clone()));
                     self.page_trouble(message);
                 }
             }
@@ -1082,10 +1188,21 @@ impl Shell {
                 self.keep_unfinished_note(cx);
                 self.watching = None;
                 popup::dismiss();
+                let message = told(message);
+                self.watch_error = Some((server, message.clone()));
                 self.error = Some(message);
             }
         }
         true
+    }
+
+    /// What went wrong with a watched tab on `server`, or on this computer, is
+    /// over. An error about anything else stays.
+    pub(super) fn forget_watch_error(&mut self, server: Option<ServerId>) {
+        let ours = |(on, _): &mut (Option<ServerId>, String)| *on == server;
+        if let Some((_, said)) = self.watch_error.take_if(ours) {
+            self.error.take_if(|error| *error == said);
+        }
     }
 
     /// Says what went wrong on the page on show: above a personal page in the

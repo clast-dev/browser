@@ -141,6 +141,12 @@ pub(crate) enum Change {
 }
 
 impl Change {
+    /// The id of the session it is about.
+    pub(crate) fn session(&self) -> &str {
+        let (Self::End(id) | Self::DeleteSpace(id) | Self::CancelEnd(id) | Self::Revive(id)) = self;
+        id
+    }
+
     /// Asks the service on `client`, an owner connection, or says for the
     /// person why it did not happen. A session's id is only its own until the
     /// service restarts, which ends the connection too.

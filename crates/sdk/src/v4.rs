@@ -151,7 +151,7 @@ impl MultiplexClient {
 
     /// Whether the connection has ended, so that every call fails.
     #[cfg(feature = "browser")]
-    pub(super) fn is_lost(&self) -> bool {
+    pub fn is_lost(&self) -> bool {
         self.routes.lock().unwrap().failure.is_some()
     }
 

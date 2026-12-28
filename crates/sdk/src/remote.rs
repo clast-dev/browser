@@ -13,8 +13,8 @@ use tokio::time::timeout;
 
 use crate::v4::{Pulse, refuses_v4};
 use crate::{
-    Client, Endpoint, Error, MultiplexClient, RemoteFailure, Result, SessionInfo, Tab, TabSummary,
-    Watch,
+    Client, Endpoint, Error, ErrorBody, ErrorCode, MultiplexClient, RemoteFailure, Result,
+    SessionInfo, Tab, TabSummary, Watch,
 };
 
 /// The bridge ends a connection that says nothing for `limit`, and so does
@@ -29,6 +29,9 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(60);
 
 /// How long `ssh` gets to end by itself.
 const END_WITHIN: Duration = Duration::from_secs(5);
+
+/// Reading the person's SSH configuration connects to nothing.
+const CONFIGURED_WITHIN: Duration = Duration::from_secs(5);
 
 /// The end of what `ssh` and the server's command said, to tell what failed.
 /// A `clast-browser` that does not know `bridge` says several kilobytes.
@@ -76,6 +79,8 @@ pub struct RemoteEndpoint {
     browser: String,
     ssh: OsString,
     ssh_args: Vec<OsString>,
+    /// The id of the only session this is for, and when it was made.
+    session: Option<(String, u64)>,
     shared: Arc<Mutex<Option<MultiplexClient>>>,
 }
 
@@ -103,6 +108,7 @@ impl RemoteEndpoint {
             browser: "clast-browser".into(),
             ssh: "ssh".into(),
             ssh_args: Vec::new(),
+            session: None,
             shared: Arc::default(),
         })
     }
@@ -131,9 +137,40 @@ impl RemoteEndpoint {
         self
     }
 
+    /// For the session `id` made at `created_ms` ([`SessionInfo::created_ms`])
+    /// and no other: each connection this hands out has it. A service that
+    /// restarted, or another one that the destination leads to by now, can
+    /// have given the id to a later session; every call then fails with
+    /// [`ErrorCode::UnknownSession`].
+    pub fn for_session(mut self, id: &str, created_ms: u64) -> Self {
+        self.session = Some((id.to_owned(), created_ms));
+        self
+    }
+
     /// The SSH destination, as given to [`RemoteEndpoint::new`].
     pub fn server(&self) -> &str {
         &self.server
+    }
+
+    /// The login on the server that `ssh` uses, as the person's SSH
+    /// configuration has it: whose sessions this lists. It connects to
+    /// nothing. `None` when `ssh` does not say.
+    pub async fn login(&self) -> Option<String> {
+        let mut command = Command::new(&self.ssh);
+        command
+            .args(&self.ssh_args)
+            .args(["-G", "--", &self.server])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let said = timeout(CONFIGURED_WITHIN, command.output()).await.ok()?;
+        let said = said.ok().filter(|said| said.status.success())?;
+        let options = String::from_utf8_lossy(&said.stdout);
+        let login = options
+            .lines()
+            .find_map(|line| line.strip_prefix("user "))?;
+        Some(login.trim().to_owned()).filter(|login| !login.is_empty())
     }
 
     /// As [`Endpoint::list_sessions`].
@@ -151,10 +188,31 @@ impl RemoteEndpoint {
         Watch::open(self.shared().await?, session, tab).await
     }
 
+    /// As [`Endpoint::for_person`], on the shared connection: every call of
+    /// the client is to the service that answered its first one.
+    pub async fn for_person(&self) -> Result<Client> {
+        self.shared().await
+    }
+
     /// As [`Endpoint::driver`]: a connection of its own, which gives the tab
     /// it drives back when it closes.
     pub async fn driver(&self) -> Result<Client> {
-        Ok(Client::multiplexed(self.connect().await?))
+        self.with_session(self.connect().await?).await
+    }
+
+    async fn with_session(&self, connected: MultiplexClient) -> Result<Client> {
+        let mut client = Client::multiplexed(connected);
+        if let Some((id, created_ms)) = &self.session {
+            let list = client.browser().list_sessions().await?;
+            let same = |s: &SessionInfo| s.id == *id && s.created_ms == *created_ms;
+            if !list.iter().any(same) {
+                return Err(Error::Service(ErrorBody {
+                    code: ErrorCode::UnknownSession,
+                    message: format!("session {id} ended"),
+                }));
+            }
+        }
+        Ok(client)
     }
 
     async fn shared(&self) -> Result<Client> {
@@ -164,7 +222,8 @@ impl RemoteEndpoint {
             None => self.connect().await?,
         };
         *shared = Some(connected.clone());
-        Ok(Client::multiplexed(connected))
+        drop(shared);
+        self.with_session(connected).await
     }
 
     async fn connect(&self) -> Result<MultiplexClient> {
@@ -497,6 +556,20 @@ mod tests {
         let windows = r"C:\Program Files\b.exe";
         assert_eq!(in_shell(windows), format!("\"{windows}\""));
         assert_eq!(in_shell("/a/$(x);'b'"), r"'/a/$(x);'\''b'\'''");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_login_is_the_one_ssh_would_use() {
+        let login = |script: &'static str| {
+            let remote = RemoteEndpoint::new("devbox").unwrap();
+            let remote = remote.with_ssh("/bin/sh", ["-c", script, "ssh"]);
+            async move { remote.login().await }
+        };
+        let says = r#"[ "$*" = "-G -- devbox" ] && printf 'host devbox\nuser deploy\nport 22\n'"#;
+        assert_eq!(login(says).await.as_deref(), Some("deploy"));
+        assert_eq!(login("echo user deploy; exit 255").await, None);
+        assert_eq!(login("echo port 22").await, None);
     }
 
     #[tokio::test]
