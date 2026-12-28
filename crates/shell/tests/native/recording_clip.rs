@@ -92,6 +92,11 @@ async fn click_button_at(
         find_button_by(&content, true, by_id, &|value| value == name)
     })
     .await;
+    click_screen_frame(view, frame);
+}
+
+pub(super) fn click_screen_frame(view: &NSView, frame: NSRect) {
+    let native = view.window().unwrap();
     let screen = NSPoint::new(
         frame.origin.x + frame.size.width / 2.,
         frame.origin.y + frame.size.height / 2.,
