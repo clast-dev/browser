@@ -387,7 +387,7 @@ the default. The file's sections are `sessions`, `tabs`, `journal`, `view`,
 value in the file, a flag or a variable, refuses the start with
 `config_invalid: KEY: ...`.
 
-On Linux and Windows, **Settings** in the window's session list, or Ctrl+,,
+On Linux and Windows, **Settings** in the window's sidebar, or Ctrl+,,
 changes the keys that work there: idle tabs, the agents' engine, sessions, the
 frame rates, the search engines for [your own tabs](guide.md#browse-in-tabs-of-your-own-on-linux-and-windows),
 the journal and when the service stops. **Appearance** resizes the
@@ -3119,9 +3119,9 @@ page input from either the person or the agent, with a ring for clicks.
 The recorder does not read the desktop pointer or record audio.
 
 Choose **Stop**, then **Play**, **Save…** or **Discard**. Until you save, the
-clip lives in memory and closes with the window. On Linux and Windows, going
-back to the session list waits until you save or discard it; another tab of the
-session keeps it in the bar. Save to a new
+clip lives in memory and closes with the window. On Linux and Windows, leaving
+the session waits until you save or discard it; another tab of the session keeps
+it in the bar. Save to a new
 file. On Linux, **Save…** needs a desktop portal with a file chooser. Use
 `.mov` for a QuickTime movie with lossless PNG frames (play it with VLC or
 ffplay), or `.png` for an animated PNG you can open in a browser. The new

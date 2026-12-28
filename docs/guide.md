@@ -62,20 +62,21 @@ to ask for your help on its tab. See [Watching a tab](reference.md#watching-a-ta
 [Takeover](reference.md#takeover).
 
 In the window on Linux and Windows, Ctrl+Alt+H takes control and hands it back.
-While you watch, Tab goes through the window's buttons, such as **Sessions** and
-**Take control**, and Enter presses one. While you have control, Tab goes to the
-page.
+While you watch, Tab goes through the window's buttons, such as **Take control**
+and **Home**, and Enter presses one. While you have control, Tab goes to the
+page. A tab you have control of keeps you until you hand it back: when you choose
+another one, or Settings, the window offers to do both.
 
 ## Help an agent on a server
 
 An agent on a machine without a screen can need you too. In the Mac app,
-choose **+** beside **Browser sessions**. On Linux and Windows, choose **Add
-server** above the list of sessions, a **+** in a narrow window, or press
-Ctrl+N. Then type what you would give to `ssh`: `devbox`, or `me@devbox`. While
-your computer is connected to Tailscale, the form also lists the devices of
-that network, and ↓ and ↑ put them into the field. The server's sessions then
-show under its name, below the ones of this computer. Watch a tab, take control
-and hand it back as you do here.
+choose **+** beside **Browser sessions**. On Linux and Windows, choose **+**
+beside **Agent sessions**, or press Ctrl+N in the list. Then type what you would
+give to `ssh`: `devbox`, or `me@devbox`. While your computer is connected to
+Tailscale, the form also lists the devices of that network, and ↓ and ↑ put
+them into the field. The server's sessions then show under its name, below the
+ones of this computer. Watch a tab, take control and hand it back as you do
+here.
 
 - An agent there that needs you alerts you as one here does, with the server's
   name, for as long as the app runs, also without a window. The alert opens
@@ -92,18 +93,19 @@ and hand it back as you do here.
   minute. **Try again** or opening the list asks at once. If you sign in again
   with a tab you watch there, the list comes back by itself.
 - **−** takes the server off the list. Its sessions go on.
-- On Linux and Windows, Tab and the arrows go through the servers and their
-  sessions too. On a server, Enter folds its sessions, Delete takes it off the
-  list, R tries again and P names its path.
+- On Linux and Windows, Tab goes to the list, and the arrows go through the
+  sessions, the servers and theirs. On a server, Enter folds its sessions,
+  Delete takes it off the list, R tries again and P names its path.
 
 [From another machine](reference.md#from-another-machine) has the details.
 
 ## Browse in tabs of your own on Linux and Windows
 
-In the window's session list, choose **Your tabs** or press Ctrl+T. Your tabs
-run in Chromium, in a session of their own that no agent joins. The list on
-the left has your tabs, and **Agent sessions** above it goes back to the
-agents. Your tabs stay open meanwhile.
+Choose **+** beside **Tabs**, press Ctrl+T, or type an address on the start page.
+Your tabs run in Chromium, in a session of their own that no agent joins. The
+sidebar lists them, and under them the agents' sessions with their tabs: choose
+one to go there. Your tabs stay open meanwhile. In a narrow window the sidebar is
+a row of icons, and the robot opens the agents' sessions.
 
 | What you want to do | Where to start |
 | --- | --- |
