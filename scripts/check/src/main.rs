@@ -296,13 +296,9 @@ fn run(repo: &Path, command: &[String]) -> std::io::Result<bool> {
     eprintln!("==> {}", shown(command));
     let gate = browser_gate();
     let mut child = check_command(repo, command, gate.as_deref());
-    // Nextest runs every test in its own process, so each would build the
-    // daemon (`tests/support/build_daemon.rs`). Build it once, the way the
-    // tests do, and hand every test the path Cargo reports.
-    if command.starts_with(&["cargo".to_owned(), "nextest".to_owned()])
-        && std::env::var_os("CLAST_TEST_DAEMON_BIN").is_none()
-    {
-        match build_daemon(repo) {
+    // Share one daemon across test processes, including nextest's process per test.
+    if rules::workspace_suite(command) && std::env::var_os("CLAST_TEST_DAEMON_BIN").is_none() {
+        match build_workspace_tests(repo) {
             Ok(daemon) => child.env("CLAST_TEST_DAEMON_BIN", daemon),
             Err(e) => {
                 eprintln!("daemon build failed: {e}");
@@ -338,17 +334,15 @@ fn check_env(repo: &Path, command: &mut Command) {
     }
 }
 
-/// Builds `clast-browserd` as `tests/support/build_daemon.rs` does and
-/// returns the executable Cargo reports, wherever its configuration puts it.
-fn build_daemon(repo: &Path) -> std::io::Result<PathBuf> {
+/// Build the daemon with the tests' unified features. A standalone build
+/// compiles another copy of the service and its dependencies.
+fn build_workspace_tests(repo: &Path) -> std::io::Result<PathBuf> {
     let mut cargo = Command::new("cargo");
     cargo.current_dir(repo).args([
-        "build",
+        "test",
         "--locked",
-        "-p",
-        "clast-browser-service",
-        "--bin",
-        "clast-browserd",
+        "--workspace",
+        "--no-run",
         "--message-format=json-render-diagnostics",
     ]);
     check_env(repo, &mut cargo);

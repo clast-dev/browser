@@ -120,9 +120,8 @@ fn now_unix() -> u64 {
 }
 
 /// Path of the current build's executable, downloading and verifying it if
-/// missing. Blocking; concurrent callers on one cache directory are safe
-/// (each unpacks into its own temporary directory and the first rename
-/// wins). Never fetches a manifest, so an installed build starts offline; a
+/// missing. Concurrent callers sharing a cache wait for one installer per
+/// build. Never fetches a manifest, so an installed build starts offline; a
 /// build past its update window only warns.
 pub fn ensure_chrome(cache_dir: &Path) -> io::Result<PathBuf> {
     hold_chrome(cache_dir).map(|held| held.exe)
@@ -187,7 +186,7 @@ pub fn hold_chrome_reporting(
     progress: &dyn Fn(u64, Option<u64>),
 ) -> io::Result<HeldChrome> {
     let fetch = |url: &str, out: &mut File| download_reporting(url, out, progress);
-    let (held, warning) = ensure(cache_dir, RELEASE_KEYS, &fetch, now_unix())?;
+    let (held, warning) = ensure_reporting(cache_dir, RELEASE_KEYS, &fetch, progress, now_unix())?;
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
@@ -196,10 +195,21 @@ pub fn hold_chrome_reporting(
 
 /// [`hold_chrome`] with its keys, network and clock passed in: the held
 /// build and the staleness warning to print, if any.
+#[cfg(test)]
 pub(crate) fn ensure(
     cache_dir: &Path,
     keys: &[[u8; 32]],
     fetch: Fetch,
+    now: u64,
+) -> io::Result<(HeldChrome, Option<String>)> {
+    ensure_reporting(cache_dir, keys, fetch, &|_, _| {}, now)
+}
+
+fn ensure_reporting(
+    cache_dir: &Path,
+    keys: &[[u8; 32]],
+    fetch: Fetch,
+    progress: &dyn Fn(u64, Option<u64>),
     now: u64,
 ) -> io::Result<(HeldChrome, Option<String>)> {
     fs::create_dir_all(cache_dir)?;
@@ -213,7 +223,7 @@ pub(crate) fn ensure(
         if release.version != CHROME_VERSION && !exe.is_file() {
             continue;
         }
-        let exe = install(cache_dir, &release, fetch)?;
+        let exe = install(cache_dir, &release, fetch, progress)?;
         let warning = release::staleness_warning(&release, now, !keys.is_empty());
         return Ok((
             HeldChrome {
@@ -320,7 +330,7 @@ fn apply_update(
             version: current.version,
         });
     }
-    let exe = install(cache_dir, &offered, fetch)?;
+    let exe = install(cache_dir, &offered, fetch, &|_, _| {})?;
     // Record the release only once its build is in place, so a failed
     // install leaves the previous one current.
     let mut cached = tempfile::NamedTempFile::new_in(cache_dir)?;
@@ -459,12 +469,36 @@ fn exe_path(cache_dir: &Path, release: &Release) -> io::Result<PathBuf> {
     platform_build(cache_dir, release).map(|(_, _, exe)| exe)
 }
 
-fn install(cache_dir: &Path, release: &Release, fetch: Fetch) -> io::Result<PathBuf> {
+fn install(
+    cache_dir: &Path,
+    release: &Release,
+    fetch: Fetch,
+    progress: &dyn Fn(u64, Option<u64>),
+) -> io::Result<PathBuf> {
     let (build, install, exe) = platform_build(cache_dir, release)?;
     if exe.is_file() {
         return Ok(exe);
     }
     fs::create_dir_all(cache_dir)?;
+
+    // A caller can already hold the shared in-use lock or the update lock.
+    // Serialize only installers of this build, then recheck after waiting.
+    let mut lock_path = install.as_os_str().to_owned();
+    lock_path.push(".install.lock");
+    let installer = open_lock(Path::new(&lock_path))?;
+    match installer.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            // Report that an install is already underway before blocking so
+            // callers waiting on status can answer immediately (#924).
+            progress(0, None);
+            installer.lock()?;
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    if exe.is_file() {
+        return Ok(exe);
+    }
 
     let mut archive = tempfile::tempfile_in(cache_dir)?;
     let digest = fetch(&build.url, &mut archive)?;
@@ -484,7 +518,7 @@ fn install(cache_dir: &Path, release: &Release, fetch: Fetch) -> io::Result<Path
             // The directory now lives at `install`; nothing left to clean.
             let _ = staging.keep();
         }
-        Err(_) if exe.is_file() => {} // another process won the race
+        Err(_) if exe.is_file() => {} // an older installer may not take the lock
         Err(e) => return Err(e),
     }
     if exe.is_file() {
@@ -595,6 +629,92 @@ mod tests {
 
     fn offline(url: &str, _: &mut File) -> io::Result<String> {
         Err(io::Error::other(format!("{url}: network is unreachable")))
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_installs_fetch_and_unpack_once() {
+        use std::sync::Barrier;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let cache = tempfile::tempdir().unwrap();
+        let (zip, sha256) = fake_build();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/build.zip", listener.local_addr().unwrap());
+        // Serve exactly one archive. Any second request will fail.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut lines = BufReader::new(&mut stream).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                zip.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&zip).await.unwrap();
+        });
+        let mut release = pinned_release();
+        *release.builds.get_mut(platform().unwrap()).unwrap() = Build { url, sha256 };
+        let (_, directory, exe) = platform_build(cache.path(), &release).unwrap();
+        let start = std::sync::Arc::new(Barrier::new(4));
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let start = start.clone();
+            let path = cache.path().to_owned();
+            let release = release.clone();
+            callers.spawn_blocking(move || {
+                start.wait();
+                install(&path, &release, &download, &|_, _| {}).unwrap()
+            });
+        }
+        while let Some(result) = callers.join_next().await {
+            assert_eq!(result.unwrap(), exe);
+        }
+        server.await.unwrap();
+        assert_eq!(fs::read(exe).unwrap(), b"#!/bin/sh\n");
+        for entry in fs::read_dir(cache.path()).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(!path.is_dir() || path == directory, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn waiting_for_another_installer_reports_progress_before_blocking() {
+        let cache = tempfile::tempdir().unwrap();
+        let release = pinned_release();
+        let (_, install_dir, exe) = platform_build(cache.path(), &release).unwrap();
+        let mut lock_path = install_dir.as_os_str().to_owned();
+        lock_path.push(".install.lock");
+        let held_lock = open_lock(Path::new(&lock_path)).unwrap();
+        held_lock.lock().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = cache.path().to_owned();
+        let waiter = std::thread::spawn(move || {
+            let progress = move |done: u64, total: Option<u64>| {
+                let _ = tx.send((done, total));
+            };
+            ensure_reporting(&path, &[], &offline, &progress, now_unix()).unwrap()
+        });
+
+        // Must report progress while the other installer still holds the lock.
+        let reported = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiting installer did not report progress before blocking");
+        assert_eq!(reported, (0, None));
+
+        // Finish the simulated install and release the lock so the waiter reuses it.
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "#!/bin/sh\n").unwrap();
+        drop(held_lock);
+
+        let (held, _) = waiter.join().unwrap();
+        assert_eq!(held.exe, exe);
     }
 
     #[test]

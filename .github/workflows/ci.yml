@@ -19,6 +19,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   test:
     name: test
@@ -45,14 +48,15 @@ jobs:
           cargo --version
 
       - name: Restore Cargo registry and build outputs
-        uses: actions/cache@v5
+        id: cargo-cache
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry
             target
-          key: browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: browser-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
-            browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-
+            browser-cargo-v2-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Restore pinned browsers
         uses: actions/cache@v5
@@ -159,13 +163,26 @@ jobs:
       # Warm the shared cache before the Firefox host's attach timer starts.
       - name: Pinned Firefox
         timeout-minutes: 10
-        run: cargo test --locked --test firefox a_dialog_never_hangs_the_tab -- --exact
+        shell: bash
+        run: |
+          cargo test --locked --test firefox contexts_keep_their_own_tabs_and_a_killed_browser_says_so -- --exact \
+            | tee "$RUNNER_TEMP/firefox-warmup.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/firefox-warmup.log"
 
       # Reuse the workspace test build and daemon binary compiled above.
       - name: Build and test
         env:
           CLAST_TEST_DAEMON_BIN: ${{ github.workspace }}/target/debug/clast-browserd
         run: cargo test --locked
+
+      - name: Save Cargo registry and build outputs
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Libraries the downloaded Firefox lacks
         if: failure()
@@ -210,14 +227,15 @@ jobs:
           cargo --version
 
       - name: Restore Cargo registry and build outputs
-        uses: actions/cache@v5
+        id: cargo-cache
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry
             target
-          key: browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: browser-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
-            browser-cargo-v1-${{ runner.os }}-${{ runner.arch }}-
+            browser-cargo-v2-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Restore pinned Chromium
         uses: actions/cache@v5
@@ -256,6 +274,15 @@ jobs:
           name: windows-window
           path: target/windows-window
           retention-days: 14
+
+      - name: Save Cargo registry and build outputs
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # Licences and RustSec advisories over the Linux and macOS graphs; policy in
   # deny.toml and about.toml.
