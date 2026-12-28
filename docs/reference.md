@@ -2429,7 +2429,7 @@ after a workflow fails.
 On Chromium and hosted WebKit, what the tab's password fields held (the last 256
 values) reads `[secret]`, as in [replies about traffic](#credentials-in-replies).
 On WebKit, and in a personal Chromium tab that it shares, the Mac app hides it, so
-it never reaches the service. On Chromium, a session made with
+it never reaches the service. A session with its own Chromium made with
 `--show-revealed-passwords` shows it.
 
 Hosted WebKit records the same messages with a script that wraps the page's

@@ -8,10 +8,10 @@ use crate::{
 };
 
 /// How much of a body to read past what is wanted, so that a password across that
-/// limit is whole: a byte of one takes up to 14 when it is escaped in JSON and
-/// then percent-encoded as often as [`hide`] decodes.
+/// limit is whole: a byte of one takes up to 6 when it is escaped in JSON, and each
+/// of these up to 7 when it is percent-encoded as often as [`hide`] decodes.
 pub fn overlap(passwords: &[String]) -> usize {
-    14 * passwords.iter().map(String::len).max().unwrap_or(0)
+    6 * 7 * passwords.iter().map(String::len).max().unwrap_or(0)
 }
 
 pub fn hide_message(message: &mut ConsoleMessage, passwords: &[String]) {
