@@ -203,6 +203,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             window: window.into(),
                             requests: Vec::new(),
                             servers,
+                            waiting: None,
                         };
                         background.start(launches, cx);
                     }

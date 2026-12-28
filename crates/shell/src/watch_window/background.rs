@@ -139,6 +139,9 @@ pub(super) struct Background {
     /// The open requests on this computer, as last listed.
     pub requests: Vec<Alert>,
     pub servers: Entity<Servers>,
+    /// The [`Alert::id`] the person opened, until its server says where that
+    /// is, and the server that the list opened on meanwhile.
+    pub waiting: Option<(String, Chosen)>,
 }
 
 fn tell(steps: Vec<Step>, cx: &mut App) {
@@ -221,6 +224,7 @@ impl Background {
                         tell(alerts.update_servers(&servers), cx);
                         there = server_requests(&servers);
                         item.send_replace(contents(here.as_deref(), &there));
+                        self.follow(cx);
                     }
                 });
             }
@@ -231,6 +235,7 @@ impl Background {
     /// Brings the window up, or opens one. `request` picks the tab an agent
     /// asked for the person in.
     pub(super) fn show(&mut self, request: Option<&str>, cx: &mut App) {
+        self.waiting = None;
         let mut target = request.and_then(|request| self.target(request, cx));
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
         let svg = self.svg.clone();
@@ -286,8 +291,29 @@ impl Background {
         }
     }
 
+    /// Opens the tab of an alert whose server had not answered when the person
+    /// opened it, if they did nothing else since.
+    pub(super) fn follow(&mut self, cx: &mut App) {
+        let Some((id, server)) = self.waiting.take() else {
+            return;
+        };
+        match self.servers.read(cx).asked(&id) {
+            Some(AskedOn::Unknown(_)) => self.waiting = Some((id, server)),
+            Some(AskedOn::Tab(_)) => {
+                let rests = self.window.update(cx, |root, _, cx| {
+                    let home = shown::<HomeWindow>(root, cx);
+                    home.is_some_and(|home| home.read(cx).rests_on(&server, cx))
+                });
+                if rests.unwrap_or(false) {
+                    self.show(Some(&id), cx);
+                }
+            }
+            Some(AskedOn::Row(_)) | None => {}
+        }
+    }
+
     /// What the alert with this [`Alert::id`] opens, if that is still there.
-    fn target(&self, id: &str, cx: &mut App) -> Option<Target> {
+    fn target(&mut self, id: &str, cx: &mut App) -> Option<Target> {
         if server_of(id).is_none() {
             let alert = self.requests.iter().find(|alert| alert.id() == id)?;
             let About::Request { tab, .. } = &alert.about else {
@@ -297,6 +323,9 @@ impl Background {
             return Some(Target::Tab(self.link(alert.session.clone()).into(), tab));
         }
         let asked = self.servers.read(cx).asked(id)?;
+        if let AskedOn::Unknown(server) = &asked {
+            self.waiting = Some((id.to_owned(), server.clone()));
+        }
         Some(match asked {
             AskedOn::Tab(tab) => {
                 let (home, tasks) = (self.endpoint.clone(), self.tasks.clone());

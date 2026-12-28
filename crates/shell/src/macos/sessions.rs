@@ -142,6 +142,9 @@ impl Shell {
     /// can be up to [`sessions::POLL_EVERY`] old and miss a new tab. A
     /// window that is not connected yet reads one once it is.
     pub fn reveal_request(&mut self, session: String, target: Target, _cx: &mut Context<Self>) {
+        if let Some(servers) = &mut self.servers {
+            servers.reveal = None;
+        }
         self.reveal = Some((session, target));
         self.refresh_sessions();
     }

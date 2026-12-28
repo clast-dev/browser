@@ -491,7 +491,35 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
         window: person.cx.windows()[0],
         requests,
         servers: person.servers.clone(),
+        waiting: None,
     };
+    // Opened before the server answered: the list shows until it does, and
+    // stays when the person went on to something there.
+    for goes_on in [true, false] {
+        person.servers.update(person.cx, |servers, cx| {
+            servers.ask_again(servers.id_of(&two.name).unwrap(), cx);
+        });
+        let app: &mut TestAppContext = person.cx;
+        app.update(|cx| background.show(Some(&ids[1]), cx));
+        app.run_until_parked();
+        app.update(|cx| background.follow(cx));
+        let home = person.home();
+        if goes_on {
+            person.press("up");
+        }
+        answers(&mut person, [true, true]);
+        let app: &mut TestAppContext = person.cx;
+        app.update(|cx| background.follow(cx));
+        app.run_until_parked();
+        if goes_on {
+            assert_eq!(person.home(), home);
+            continue;
+        }
+        let watched = person.watched();
+        watched.read_with(person.cx, |view, _| {
+            assert_eq!(view.link.server.as_ref().unwrap().name, two.name);
+        });
+    }
     let mut open = |person: &mut Person, id: &str| {
         // Not from inside the window, which `VisualTestContext::update` is.
         let app: &mut TestAppContext = person.cx;

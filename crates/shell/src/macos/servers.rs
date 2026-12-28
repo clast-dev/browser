@@ -14,14 +14,14 @@ use super::{Installed, Shell};
 use crate::ui::servers::{AskedOn, ServerId, ServersEvent, ServersView, app_servers};
 use crate::ui::sessions::SECTION_HEIGHT;
 
-/// The server, session and tab.
-type Watched = Option<(Option<ServerId>, String, Tab)>;
+/// The server, session and tab, and whether the person drives it.
+type Watched = Option<(Option<ServerId>, String, Tab, bool)>;
 
 pub(super) struct ServersUi {
     pub(super) view: Entity<ServersView>,
     /// The alert the person opened, until its server says where that is, and
     /// the tab they watched then.
-    reveal: Option<(String, Watched)>,
+    pub(super) reveal: Option<(String, Watched)>,
     _events: [Subscription; 2],
 }
 
@@ -89,6 +89,8 @@ impl Shell {
     ///
     /// [`alerts::Alert::id`]: crate::alerts::Alert::id
     pub(super) fn reveal_server_request(&mut self, alert: String, cx: &mut Context<Self>) {
+        // The last alert the person opened counts.
+        self.reveal = None;
         let watched = self.watched_there();
         if let Some(servers) = &mut self.servers {
             servers.reveal = Some((alert, watched));
@@ -99,7 +101,7 @@ impl Shell {
     fn watched_there(&self) -> Watched {
         let (session, tab) = self.watched()?;
         let server = self.watched_server().map(|on| on.id);
-        Some((server, session.to_owned(), tab.clone()))
+        Some((server, session.to_owned(), tab.clone(), self.driving()))
     }
 
     fn try_reveal_on_server(&mut self, cx: &mut Context<Self>) {
@@ -107,7 +109,7 @@ impl Shell {
         let Some(ui) = &mut self.servers else {
             return;
         };
-        // The person chose another tab since.
+        // The person chose another tab since, or took control of this one.
         let Some((alert, _)) = ui.reveal.take_if(|(_, then)| *then == now) else {
             ui.reveal = None;
             return;
@@ -479,25 +481,31 @@ mod tests {
         open(cx, &ids[0]);
         assert_eq!(watched(cx), one);
 
-        // The person chooses another tab before the server answers.
-        let id = |cx: &mut TestAppContext, at: usize| {
-            servers.read_with(cx, |servers, _| {
-                servers.id_of(&machines[at].name()).unwrap()
-            })
-        };
-        let second = id(cx, 1);
-        servers.update(cx, |servers, cx| servers.ask_again(second, cx));
-        open(cx, &ids[1]);
-        assert_eq!(watched(cx), one);
-        window
-            .update(cx, |shell, _, cx| shell.stop_watching(cx))
-            .unwrap();
-        until(&runtime, cx, "the second server answers again", |cx| {
-            let heard = servers.read_with(cx, |servers, _| servers.heard());
-            heard.iter().all(|(_, said)| said.is_some())
-        });
-        assert_eq!(watched(cx), None);
+        // Before the server answers, the person takes control, chooses another
+        // tab, or opens an alert of this computer.
+        let name = machines[1].name();
+        let second = servers.read_with(cx, |servers, _| servers.id_of(&name).unwrap());
+        let acts: [fn(&mut Shell, &mut Context<Shell>); 3] = [
+            |shell, _| shell.watching.as_mut().unwrap().driving = true,
+            |shell, cx| shell.stop_watching(cx),
+            |shell, cx| shell.reveal_alert("w1/h1", cx),
+        ];
+        for act in acts {
+            open(cx, &ids[0]);
+            assert_eq!(watched(cx), one);
+            servers.update(cx, |servers, cx| servers.ask_again(second, cx));
+            open(cx, &ids[1]);
+            window.update(cx, |shell, _, cx| act(shell, cx)).unwrap();
+            let chosen = watched(cx);
+            until(&runtime, cx, "the second server answers again", |cx| {
+                let heard = servers.read_with(cx, |servers, _| servers.heard());
+                heard.iter().all(|(_, said)| said.is_some())
+            });
+            assert_eq!(watched(cx), chosen);
+        }
         open(cx, &ids[0]);
+        let local = window.update(cx, |shell, _, _| shell.reveal.is_some());
+        assert!(!local.unwrap(), "the last alert counts");
 
         // One that ended leads to its server, and one on a server that left
         // the list nowhere.
