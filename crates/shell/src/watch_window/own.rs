@@ -541,8 +541,8 @@ async fn run(
                 tell.send(Told::File(news)).ok();
             }
             Some(look) = empty.looks.join_next() => {
-                if let Ok(Some(tab)) = look {
-                    close_empty(&mut session, tab).await?;
+                if let Ok(look) = look {
+                    look.settle(&mut session).await?;
                 }
             }
             event = session.recv() => {
@@ -588,9 +588,34 @@ struct EmptyTabs {
     /// any order.
     failed: Option<(Tab, Tab, Instant)>,
     asked: Option<(Tab, Instant)>,
-    /// Looks into those to close, each of which ends with the tab if there is
-    /// nothing in it. The window lets go of a tab on show first.
-    looks: JoinSet<Option<Tab>>,
+    /// Looks into those to close. The window lets go of a tab on show first.
+    looks: JoinSet<Look>,
+}
+
+/// What a look into a tab found.
+struct Look {
+    tab: Tab,
+    /// Whether a page wrote into it, if that is known.
+    written: Option<bool>,
+    /// The tab to which the window went from it for the look, and when.
+    left_for: Option<(Tab, Instant)>,
+}
+
+impl Look {
+    /// Closes the tab, or goes back to it if it has something to show. The
+    /// person stays where they went meanwhile, or have been for a while.
+    async fn settle(self, session: &mut Session) -> Result<(), ActionError> {
+        match (self.written, self.left_for) {
+            (Some(false), _) => close_empty(session, self.tab).await,
+            (Some(true), Some((to, left)))
+                if left.elapsed() < TOGETHER
+                    && session.frame().active().is_some_and(|row| row.tab == to) =>
+            {
+                refusal(act(session, &TabCommand::Select(self.tab)).await).map(drop)
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl EmptyTabs {
@@ -624,13 +649,20 @@ impl EmptyTabs {
         }
         let (tab, opener) = (tab.clone(), opener.clone());
         (self.failed, self.asked) = (None, None);
+        let mut left_for = None;
         if session.frame().active().is_some_and(|row| row.tab == tab) {
-            refusal(act(session, &TabCommand::Select(opener)).await)?;
+            refusal(act(session, &TabCommand::Select(opener.clone())).await)?;
+            left_for = Some((opener, Instant::now()));
         }
         let person = person.clone();
         self.looks.spawn(async move {
             let written = timeout(LOOKED_WITHIN, is_written(&person, &tab)).await;
-            matches!(written, Ok(Ok(false))).then_some(tab)
+            let written = written.ok().and_then(Result::ok);
+            Look {
+                tab,
+                written,
+                left_for,
+            }
         });
         Ok(())
     }
@@ -1442,6 +1474,21 @@ pub(super) mod tests {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let written = |tabs: &[TabRow]| tabs.iter().any(|row| row.title == "Written");
             until(&worker, written).await;
+            // On show again after the look into it, at the latest soon.
+            let mut shown = None;
+            loop {
+                let told = match worker.told.try_recv() {
+                    Ok(told) => told,
+                    Err(_) if shown.as_deref() == Some("Written") => break,
+                    Err(_) => timeout(Duration::from_secs(10), worker.told.recv())
+                        .await
+                        .expect("the person was taken elsewhere")
+                        .expect("the worker"),
+                };
+                if let Told::Changed(frame) = told {
+                    shown = frame.active().map(|row| row.title.clone());
+                }
+            }
         }
 
         #[tokio::test]
