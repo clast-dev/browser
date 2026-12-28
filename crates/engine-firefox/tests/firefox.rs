@@ -1162,7 +1162,21 @@ async fn a_menu_and_a_color_picker_are_the_windows_to_show() {
     send(&context, &tab, DriveInput::Color { popup: id, value }).await;
     until(&context, &tab, "c:change=#336699").await;
 
-    // Neither swallowed the input after it.
+    // Space on what has the focus opens them too.
+    let space = || DriveInput::Key("Space".parse().unwrap());
+    let picker = context.drive_popups(&tab, &space()).await.unwrap();
+    assert!(
+        matches!(picker, Driven::Popup(Popup::Color { .. })),
+        "{picker:?}"
+    );
+    press(&context, &tab, [40.0, 35.0], 1).await;
+    let menu = context.drive_popups(&tab, &space()).await.unwrap();
+    assert!(
+        matches!(menu, Driven::Popup(Popup::Select { .. })),
+        "{menu:?}"
+    );
+
+    // None swallowed the input after it.
     press(&context, &tab, [40.0, 365.0], 1).await;
     send(&context, &tab, DriveInput::Text("after".into())).await;
     let text = until(&context, &tab, ": \"after\"").await;

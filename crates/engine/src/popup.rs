@@ -133,20 +133,21 @@ pub const FRAME: &str = "clastPopup.frame";
 /// an input's end before a frame in another process handled it waits for this.
 pub const SEEN: &str = "clastPopup.seen";
 
-/// The keys that open a focused select's menu: the engine arms [`ARM`] for
-/// them, and the page listener keeps the menu closed on them. Chromium on a
-/// Mac opens it on the arrows; elsewhere it opens it on Return
+/// The keys, as the page's `KeyboardEvent.key`, that open a focused select's
+/// menu: the engine arms [`ARM`] for them, and the page listener keeps the
+/// menu closed on them. Every platform opens it on Space. Chromium on a
+/// Mac opens it on the arrows too; elsewhere it opens it on Return
 /// (`LayoutTheme::PopsMenuByReturnKey`), and the arrows step the value. The
 /// arrows show the menu everywhere, as the person sees it on the Mac;
 /// Return stays with the page on a Mac, where it can submit a form.
 pub const MENU_KEYS: &[&str] = if cfg!(target_os = "macos") {
-    &["ArrowDown", "ArrowUp"]
+    &["ArrowDown", "ArrowUp", " "]
 } else {
-    &["ArrowDown", "ArrowUp", "Enter"]
+    &["ArrowDown", "ArrowUp", "Enter", " "]
 };
 
-/// The keys that activate a focused control with a click, which opens a
-/// color input's picker on every platform: the engine arms [`ARM`] for
+/// The codes of the keys that activate a focused control with a click, which
+/// opens a color input's picker on every platform: the engine arms [`ARM`] for
 /// them as well, and its `click` listener keeps the picker closed.
 pub const CLICK_KEYS: &[&str] = &["Enter", "Space"];
 

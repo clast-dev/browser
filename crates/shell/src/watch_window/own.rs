@@ -656,6 +656,10 @@ fn readable(mut frame: Frame, started: &HashMap<String, String>) -> Frame {
 fn refusal(done: Result<(), ActionError>) -> Result<Option<String>, ActionError> {
     match done {
         Ok(()) => Ok(None),
+        // What the service says of it is for agents.
+        Err(ActionError::Sdk(error)) if error.code() == Some(ErrorCode::UnderHumanControl) => Ok(
+            Some("This tab is still busy. Try again in a moment.".into()),
+        ),
         Err(
             error @ (ActionError::InvalidAddress
             | ActionError::Unsupported(_)
@@ -906,6 +910,7 @@ impl OwnTabs {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use clast_browser_sdk::ErrorBody;
 
     /// What a window asked for.
     pub struct Asked(pub(super) mpsc::UnboundedReceiver<Ask>);
@@ -961,6 +966,18 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_tab_that_is_not_free_yet_says_so_to_the_person() {
+        let refused = |code| {
+            let message = "wait for handed_back, then take a new snapshot".into();
+            let error = Error::Service(ErrorBody { code, message });
+            refusal(Err(ActionError::Sdk(error))).unwrap().unwrap()
+        };
+        let busy = refused(ErrorCode::UnderHumanControl);
+        assert_eq!(busy, "This tab is still busy. Try again in a moment.");
+        assert!(refused(ErrorCode::Engine).contains("snapshot"));
+    }
+
+    #[test]
     fn one_app_at_a_time_keeps_the_name_of_its_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let key = |created_ms| SessionKey {
@@ -984,6 +1001,7 @@ pub(super) mod tests {
         use std::future::Future;
         use std::io::{BufRead as _, BufReader};
 
+        use clast_browser_kit::tab_control::sdk::Watched;
         use clast_browser_sdk::Result as SdkResult;
         use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -1272,30 +1290,33 @@ pub(super) mod tests {
             assert!(!arrived.contains(&shown.0));
         }
 
-        /// A tab that a page opened, whose server then had no page for it.
+        /// A tab that a page opened, whose server then had no page for it. The
+        /// browser never answers the first picture of it that the window asks
+        /// for.
         #[tokio::test]
-        async fn a_tab_that_never_showed_a_page_closes_with_input_on_its_way() {
+        async fn a_tab_that_never_showed_a_page_closes_at_once() {
             let (_daemon, endpoint) = daemon::start().await;
             let mut worker = Worker::start(&endpoint).await;
             let frame = worker.act(TabCommand::Open(None)).await;
             let opener = frame.active().unwrap().tab.clone();
-            let person = worker.workspace.endpoint.clone();
-            let id = worker.workspace.id.clone();
-            let mut driver = OwnDriver::new(person.clone(), id.clone(), opener.clone(), hold());
-            driver.take().await.unwrap();
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            let driver =
+                |tab: &Tab| OwnDriver::new(endpoint.clone(), id.clone(), tab.clone(), hold());
+            let mut opening = driver(&opener);
+            opening.take().await.unwrap();
             let url = serve_link();
-            driver.load(DriveInput::Navigate { url }).await.unwrap();
+            opening.load(DriveInput::Navigate { url }).await.unwrap();
             let tab = timeout(Duration::from_secs(10), async {
                 loop {
-                    let (x, y, count) = (50., 50., 1);
+                    let (x, y, count, extend) = (50., 50., 1, false);
                     let click = DriveInput::Click {
                         x,
                         y,
                         count,
-                        extend: false,
+                        extend,
                     };
-                    driver.send(click).await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    opening.send(click).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     while let Ok(told) = worker.told.try_recv() {
                         if let Told::Changed(frame) = told
                             && let Some(new) = frame.tabs().iter().find(|row| row.tab != opener)
@@ -1306,48 +1327,30 @@ pub(super) mod tests {
                 }
             });
             let tab = tab.await.expect("the link's tab");
-            drop(driver);
+            drop(opening);
 
-            let mut driver = OwnDriver::new(person, id, tab.clone(), hold());
-            let asked = Instant::now();
-            driver.lay_out([700., 560.], 1.).await;
-            eprintln!("sized after {:?}, owed {:?}", asked.elapsed(), driver.owed);
-            driver.take().await.unwrap();
-            eprintln!("taken after {:?}", asked.elapsed());
-            let mut watched = clast_browser_kit::tab_control::sdk::Watched::new(
-                worker.workspace.endpoint.clone(),
-                worker.workspace.id.clone(),
-                tab.clone(),
-            );
-            let frames = tokio::spawn(async move {
-                loop {
-                    let shot = watched.shot().await;
-                    eprintln!("a frame: {:?}", shot.as_ref().map(|shot| shot.css_size));
-                    if shot.is_err() {
-                        break;
-                    }
-                }
+            let mut watched = Watched::new(endpoint.clone(), id.clone(), tab.clone());
+            let shown = tokio::spawn(async move { watched.shot().await.map(drop) });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut driver = driver(&tab);
+            let used = tokio::spawn(async move {
+                driver.lay_out([700., 560.], 1.).await;
+                driver.take().await.unwrap();
+                let (x, y, pressed) = (60., 60., false);
+                driver
+                    .send(DriveInput::Move { x, y, pressed })
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
             });
-            let hover = tokio::spawn(async move {
-                for _ in 0..10 {
-                    driver.watched(true).await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                }
-                for step in 0..20 {
-                    let (x, y, pressed) = (60. + f64::from(step), 60., false);
-                    let asked = Instant::now();
-                    let sent = driver.send(DriveInput::Move { x, y, pressed }).await;
-                    eprintln!("hover {step}: {sent:?} after {:?}", asked.elapsed());
-                    driver.watched(true).await.unwrap();
-                }
-            });
-            tokio::time::sleep(Duration::from_millis(4000)).await;
-            eprintln!("hover over: {}", hover.is_finished());
-            hover.abort();
-            frames.abort();
+            // The size is given up by then, and the tab is the person's.
+            tokio::time::sleep(RELEASED_WITHIN + Duration::from_millis(500)).await;
+            assert!(!shown.is_finished(), "it showed a page");
+            assert!(!used.is_finished());
+            shown.abort();
+            used.abort();
             let asked = Instant::now();
             worker.act(TabCommand::Close(tab)).await;
-            eprintln!("closed after {:?}", asked.elapsed());
             assert!(asked.elapsed() < Duration::from_secs(1));
         }
 
@@ -1365,7 +1368,7 @@ pub(super) mod tests {
                     if first.contains(" /none ") {
                         write!(
                             asked,
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=a.bin\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
+                            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
                         )
                         .ok();
                         continue;

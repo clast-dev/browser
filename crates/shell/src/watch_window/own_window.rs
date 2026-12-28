@@ -330,7 +330,8 @@ impl OwnWindow {
             return;
         }
         let link = Link {
-            endpoint: workspace.endpoint.clone(),
+            home: workspace.endpoint.clone(),
+            server: None,
             session: workspace.id.clone(),
             created_ms: None,
             own: Some(own::Hold {

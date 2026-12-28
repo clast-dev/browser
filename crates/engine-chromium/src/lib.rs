@@ -2078,7 +2078,9 @@ impl Shared {
             admission,
         };
         if let Some(viewport) = viewport {
-            self.override_viewport(&fresh, Some(viewport)).await?;
+            let stays = std::future::pending();
+            self.override_viewport(&fresh, Some(viewport), stays)
+                .await?;
         }
         if !media.is_empty() {
             self.override_media(&fresh, media).await?;
@@ -3905,7 +3907,19 @@ impl Shared {
         scaled: Option<Scaled>,
         defer_clear: bool,
     ) -> Result<()> {
-        let _capture = tab.capture.lock().await;
+        let capture = tab.capture.lock().await;
+        self.set_density_in(&capture, tab, scaled, defer_clear)
+            .await
+    }
+
+    /// [`Self::set_density`] with the tab's `capture` held.
+    async fn set_density_in(
+        &self,
+        _capture: &MutexGuard<'_, ()>,
+        tab: &Tab,
+        scaled: Option<Scaled>,
+        defer_clear: bool,
+    ) -> Result<()> {
         if !defer_clear {
             clast_browser_engine::may_start()?;
         }
@@ -3952,7 +3966,14 @@ impl Shared {
         Ok(())
     }
 
-    async fn override_viewport(&self, tab: &Tab, explicit: Option<Viewport>) -> Result<()> {
+    /// Gives up once the caller is `gone`, unless Chromium has the size by
+    /// then: a screenshot of a page that never shows can keep it waiting.
+    async fn override_viewport(
+        &self,
+        tab: &Tab,
+        explicit: Option<Viewport>,
+        gone: impl Future<Output = ()>,
+    ) -> Result<()> {
         let mut sizing = tab.sizing.lock().await;
         if sizing.explicit == explicit && !sizing.unsure {
             return Ok(());
@@ -3972,8 +3993,16 @@ impl Shared {
             .map(|scaled| scaled.css)
             .or(view)
             .unwrap_or(sizing.initial_css);
+        let capture = tokio::select! {
+            biased;
+            capture = tab.capture.lock() => capture,
+            () = gone => {
+                return Err(EngineError::Engine("nobody waits for the viewport".into()));
+            }
+        };
         sizing.unsure = true;
-        self.set_density(tab, scaled, false).await?;
+        self.set_density_in(&capture, tab, scaled, false).await?;
+        drop(capture);
         sizing.explicit = explicit;
         sizing.unsure = false;
         self.viewport_becomes(tab, css).await?;
@@ -6840,13 +6869,14 @@ impl Context for ChromiumContext {
         let busy = tab.turn().await?;
         let engine = self.0.clone();
         let check = clast_browser_engine::StartCheck::current();
+        let (_waits, gone) = tokio::sync::oneshot::channel::<()>();
         // CDP can apply an override after its caller cancels. Keep the tab's
         // turn through the reply so its tracked sizing matches the browser.
         tokio::spawn(async move {
             let _busy = busy;
             clast_browser_engine::checking_start(
                 move || check.run(),
-                engine.override_viewport(&tab, viewport),
+                engine.override_viewport(&tab, viewport, async { drop(gone.await) }),
             )
             .await
         })
@@ -12705,6 +12735,26 @@ mod tests {
             assert!(Instant::now() < deadline, "the page got no release");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Nor does a size that nobody waits for any more keep the tab: a hand back
+    /// and a close would wait as long (#1053).
+    #[tokio::test]
+    async fn a_size_given_up_during_a_long_screenshot_leaves_the_tab_free() {
+        let (_chromium, context) = capped_context(1).await;
+        let a = context.open_tab(Some("about:blank")).await.unwrap();
+        let tab = context.tab(&a).await.unwrap();
+        let shot = tab.capture.lock().await;
+        let size = |width| Some(Viewport::new(width, 500, 1.0));
+        let sized = context.set_viewport(&a, size(700));
+        let sized = tokio::time::timeout(Duration::from_millis(300), sized).await;
+        sized.expect_err("the screenshot is still taken");
+        let freed = tokio::time::timeout(Duration::from_secs(5), context.forget_refs(&a)).await;
+        freed.expect("the tab's turn").unwrap();
+        drop(shot);
+        assert_eq!(tab.sizing.lock().await.explicit, None);
+        context.set_viewport(&a, size(710)).await.unwrap();
+        assert_eq!(context.viewport_sample(&tab).await.unwrap()[0], 710.0);
     }
 
     /// Input that ends before the page is drawn as it was leaves the wait to

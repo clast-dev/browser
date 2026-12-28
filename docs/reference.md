@@ -323,7 +323,7 @@ for session in server.list_sessions().await? {
   service that shares no protocol with this SDK. The SDK never starts, stops
   or replaces a service there. The bridge does what every command there does.
 
-The Mac app keeps the servers you add in `<state-dir>/shell-servers.json`. It
+The app keeps the servers you add in `<state-dir>/shell-servers.json`. It
 asks each for its sessions every 5 seconds, and one that fails less often, up
 to once a minute. It has one connection per server for all windows, and one
 more while you control a tab. It never hosts a workspace or your profile there.
@@ -3194,7 +3194,7 @@ the release. When the tab is handed back, or the driving connection closes,
 the service moves a button still down out of the viewport and releases it (so
 the page sees neither a click nor a drop) and restores the tab's density. What
 the page refuses meanwhile (behind a dialog) stays owed and is done before any
-other input reaches that tab. A `key` is `Enter`,
+other input reaches that tab. A `key` is `Enter`, `Space`,
 `Backspace`, `Delete`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
 `ArrowRight`, `Home`, `End`, `PageUp` or `PageDown`, optionally after `Mod+`, `Alt+` and `Shift+`, or `Mod+` with a
 capital letter for a page shortcut (`Mod+A`, `Mod+Shift+Z`); `Mod` is ⌘ on

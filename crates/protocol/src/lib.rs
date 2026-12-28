@@ -4614,6 +4614,8 @@ pub enum DriveInput {
     /// as a chord: `Mod`, `Alt` and `Shift` (each once, `Mod` being ⌘ on
     /// macOS and Ctrl elsewhere, for the page's platform) before one of
     /// [`DRIVE_KEYS`] or, with `Mod`, a letter (`Mod+A`, `Mod+Shift+Z`).
+    /// A service older than `Space` refuses it with
+    /// [`ErrorCode::BadRequest`].
     /// Copy, cut and paste are [`DriveInput::Copy`] and
     /// [`DriveInput::Paste`], never a chord.
     Key { key: String },
@@ -4741,8 +4743,9 @@ fn is_hex_color(value: &str) -> bool {
 pub const MAX_DRIVE_SCALE: f64 = 4.0;
 
 /// The keys [`DriveInput::Key`] presses.
-pub const DRIVE_KEYS: [&str; 12] = [
+pub const DRIVE_KEYS: [&str; 13] = [
     "Enter",
+    "Space",
     "Backspace",
     "Delete",
     "Tab",
@@ -6616,6 +6619,8 @@ mod tests {
             "Home",
             "Shift+End",
             "PageDown",
+            "Space",
+            "Shift+Space",
         ] {
             assert_eq!(key(good), Ok(()), "{good}");
         }
