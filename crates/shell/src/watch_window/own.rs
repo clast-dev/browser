@@ -1362,6 +1362,7 @@ pub(super) mod tests {
                 middle,
                 platform,
                 shift,
+                key: false,
             };
             for (tabs, press, behind) in [
                 (2, press(false, true, false), true),

@@ -3186,7 +3186,12 @@ mouse events carry the keys; no key goes down in the page, so none stays down
 after a hand back. Only Chromium tabs of the service take it. Other tabs, and
 a service older than the field, press plainly, and `middle` is refused there or
 would be a left click: send it only when `watched_dialog` answers
-`middle_click`. `back` and `forward`, the history buttons of a
+`middle_click`. With a `text` of one character, `key` says that one key typed
+it without an input method, with `shift` if that was held: a Chromium page
+gets that key press instead of inserted text, so its `keydown` handler can take
+it, and it changes no field that has no focus. A key's `code` and `keyCode` are
+those of a US keyboard, or empty and 0 for a character it lacks. Firefox gets
+all text as key presses. `back` and `forward`, the history buttons of a
 mouse, take it too and do not wait for the page; with no history that way they
 are refused with `navigation_failed` and take nothing. `navigate` and `reload`
 take the tab and do not wait for the page either. `navigate` opens only `http`

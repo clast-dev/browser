@@ -241,8 +241,7 @@ impl WatchWindow {
 
     /// The notes need the room of the tabs and the address.
     pub(super) fn notes_need_room(&self, window: &Window) -> bool {
-        content_size(window).height < theme::ui(LOW_BELOW)
-            && (self.annotating() || self.notes_cover_page(window))
+        self.is_low(window) && (self.annotating() || self.notes_cover_page(window))
     }
 
     /// Why the person has to stay on the tab, where they go on writing.
@@ -804,6 +803,7 @@ impl WatchWindow {
                 })
                 .child(self.notes.view.clone())
         });
+        let mut card = self.files_card(cx).filter(|_| !self.is_low(window));
         let view = cx.entity();
         let place = self.editor_place();
         let editor = self.note_editor(place, cx);
@@ -812,6 +812,7 @@ impl WatchWindow {
             Place::Above | Place::Right => (editor, None),
         };
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .flex()
@@ -845,9 +846,15 @@ impl WatchWindow {
                         .inset_0(),
                     )
                     .children(docked)
-                    .child(page.children(floating))
+                    .child(page.children(floating).children(card.take()))
             }))
             .children(panel)
+            // A question waits for two minutes only, so the notes hide none.
+            .children(card)
+    }
+
+    pub(super) fn is_low(&self, window: &Window) -> bool {
+        content_size(window).height < theme::ui(LOW_BELOW)
     }
 
     fn is_narrow(&self, window: &Window) -> bool {

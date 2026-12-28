@@ -18,6 +18,7 @@ const PLAIN: Press = Press {
     middle: false,
     platform: false,
     shift: false,
+    key: false,
 };
 const PLATFORM: Press = Press {
     platform: true,
