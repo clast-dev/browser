@@ -1600,7 +1600,7 @@ impl Context for FakeContext {
         self.drive_fake(tab, input, true).await
     }
 
-    /// Logs `drive_press t1 middle mod shift`, with what applies, before the
+    /// Logs `drive_press t1 middle mod shift key`, with what applies, before the
     /// input.
     async fn drive_press(
         &self,
@@ -1613,6 +1613,7 @@ impl Context for FakeContext {
             (press.middle, "middle"),
             (press.platform, "mod"),
             (press.shift, "shift"),
+            (press.key, "key"),
         ];
         let told: Vec<_> = (told.iter())
             .filter(|(on, _)| *on)

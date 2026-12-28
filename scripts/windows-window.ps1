@@ -279,6 +279,7 @@ try {
   [Desk]::Press(0xA5, 0x37); [Desk]::Press(0xA5, 0x30)            # AltGr: { and }
   [Desk]::Press(0xDE); [Desk]::Press(0xBA)                        # ä and ü
   [Desk]::Press(0xDD); [Desk]::Press(0x45)                        # dead acute, then e
+  [Desk]::Press(0x45)                                             # e without the accent
   Start-Sleep -Milliseconds 500
   Capture '3-typed'
   # A moment later the page has it, however the button is reached.
@@ -309,7 +310,7 @@ try {
   Start-Sleep 1
   $page = Browser snapshot $tab
   Set-Content "$out/page.txt" $page
-  Check 'the page has what was typed, AltGr and dead key included' ($page.Contains('Saved: hi @€{}äüé')) $page
+  Check 'the page has what was typed, AltGr and dead key included' ($page.Contains('Saved: hi @€{}äüée')) $page
   Check 'the wheel scrolled the page' ($page -match 'scroll [1-9]') $page
   Browser type $tab (Field $page) 'agent again' | Out-Null
   Check 'the agent edits the same tab after the hand back' ((Browser snapshot $tab) -match 'agent again') ''
@@ -385,7 +386,11 @@ try {
   # through other colors than the two of the field.
   [Desk]::Press(0x20)
   Await 'Space types in the field' { MarkerIsBlue } | Out-Null
-  [Desk]::Press(0x09); [Desk]::Press(0x09); [Desk]::Press(0x20)
+  # A letter on the button is none of the field's.
+  [Desk]::Press(0x09); [Desk]::Press(0x09); [Desk]::Press(0x4A)
+  Start-Sleep 1
+  Check 'a letter on a button types nowhere' (MarkerIsBlue) ''
+  [Desk]::Press(0x20)
   Await 'Space presses the button' { -not (FindPage) } | Out-Null
   Capture 'own-page'
   $seen = Browser tabs

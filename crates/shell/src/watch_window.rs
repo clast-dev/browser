@@ -2583,9 +2583,20 @@ impl Render for WatchWindow {
                 }
                 // The input method's while it composes, and a focused
                 // button's of the window.
-                if is_space(&event.keystroke)
-                    && !(view.composer.marked().is_empty() && view.focus.is_focused(window))
-                {
+                let types = view.composer.marked().is_empty() && view.focus.is_focused(window);
+                if is_space(&event.keystroke) && !types {
+                    return;
+                }
+                if types && let Some(text) = typed(&event.keystroke, cfg!(windows)) {
+                    // GPUI leaves Shift out of a sign's keystroke.
+                    let shift = event.keystroke.modifiers.shift || window.modifiers().shift;
+                    let key = Press {
+                        key: true,
+                        shift,
+                        ..Press::default()
+                    };
+                    view.input_with(DriveInput::Text { text }, key);
+                    cx.stop_propagation();
                     return;
                 }
                 match key_input(&event.keystroke) {
@@ -2725,6 +2736,7 @@ fn held_keys(held: Modifiers) -> Press {
         middle: false,
         platform: held.control && !held.alt,
         shift: held.shift,
+        key: false,
     }
 }
 
@@ -2739,6 +2751,18 @@ enum KeyInput {
 /// screen sends it under Wayland.
 fn is_space(stroke: &Keystroke) -> bool {
     matches!(stroke.key.as_str(), "space" | " ")
+}
+
+/// The character that the key alone types, in a page that composes nothing.
+/// On Windows an accent of a dead key before it shows only in the text, which
+/// then is not the key's own. The system must get that key, or the accent
+/// stays for the next one.
+fn typed(stroke: &Keystroke, windows: bool) -> Option<String> {
+    let text = stroke.key_char.as_ref()?;
+    let one = text.parse::<char>().is_ok_and(|c| !c.is_control());
+    let own = !windows || text.to_lowercase() == stroke.key.to_lowercase();
+    (one && own && !is_space(stroke) && stroke.modifiers.is_subset_of(&Modifiers::shift()))
+        .then(|| text.clone())
 }
 
 fn key_input(stroke: &Keystroke) -> Option<KeyInput> {
@@ -3152,6 +3176,7 @@ mod tests {
             middle,
             platform,
             shift,
+            key: false,
         };
         for (held, left) in [
             (Modifiers::none(), press(false, false, false)),
@@ -3392,6 +3417,99 @@ mod tests {
         inputs(cx);
         cx.update(|window, cx| window.dispatch_keystroke(stroke("space", " "), cx));
         assert_eq!(inputs(cx), [text(" ")], "the input method's");
+    }
+
+    #[gpui::test]
+    fn a_character_goes_to_the_page_as_its_key_unless_an_input_method_typed_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = watching(cx);
+        let (send, mut sent) = mpsc::unbounded_channel();
+        view.update_in(cx, |view, window, cx| {
+            view.chromium = true;
+            view.send = send;
+            let mut control = Control::default();
+            control.driving = true;
+            view.update_control(control, window);
+            view.focus.focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let mut inputs = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let mut inputs = Vec::new();
+            while let Ok(command) = sent.try_recv() {
+                match command {
+                    Command::Input(input) => inputs.push((input, Press::default())),
+                    Command::Press(input, press) => inputs.push((input, press)),
+                    _ => {}
+                }
+            }
+            inputs
+        };
+        let text = |text: &str, key, shift| {
+            let press = Press {
+                key,
+                shift,
+                ..Press::default()
+            };
+            (DriveInput::Text { text: text.into() }, press)
+        };
+        let stroke = |stroke: &'static str, types: &str| Keystroke {
+            key_char: Some(types.into()),
+            ..Keystroke::parse(stroke).unwrap()
+        };
+        inputs(cx);
+        for (pressed, input) in [
+            (stroke("x", "x"), text("x", true, false)),
+            (stroke("shift-x", "X"), text("X", true, true)),
+            (stroke("/", "/"), text("/", true, false)),
+            // The system's keyboard on the screen.
+            (stroke("7", "7"), text("7", true, false)),
+            // A composed text of more than one character.
+            (stroke("x", "´x"), text("´x", false, false)),
+        ] {
+            cx.update(|window, cx| window.dispatch_keystroke(pressed.clone(), cx));
+            assert_eq!(inputs(cx), [input], "{pressed:?}");
+        }
+        // Linux shows the accent of a dead key until the letter comes.
+        view.update_in(cx, |view, window, cx| {
+            view.replace_and_mark_text_in_range(None, "´", None, window, cx);
+        });
+        inputs(cx);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("e", "é"), cx));
+        assert_eq!(inputs(cx), [text("é", false, false)]);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("e", "e"), cx));
+        assert_eq!(inputs(cx), [text("e", true, false)], "the next one");
+    }
+
+    #[test]
+    fn a_dead_keys_letter_on_windows_is_the_systems() {
+        let typed = |key: &str, types: &str, windows| {
+            let stroke = Keystroke {
+                key: key.into(),
+                key_char: Some(types.into()),
+                modifiers: Modifiers::default(),
+            };
+            super::typed(&stroke, windows).is_some()
+        };
+        for (key, types, linux, windows) in [
+            ("e", "e", true, true),
+            ("e", "é", true, false),
+            // Caps Lock, and the letter of a German keyboard: Windows names
+            // it in upper case, Linux by its place on a US one.
+            ("a", "A", true, true),
+            ("Ä", "ä", true, true),
+            ("'", "ä", true, false),
+            // The number pad on Linux.
+            ("add", "+", true, false),
+            ("space", " ", false, false),
+            ("space", "´", false, false),
+            ("enter", "\r", false, false),
+        ] {
+            assert_eq!(typed(key, types, false), linux, "{key} {types} on Linux");
+            assert_eq!(typed(key, types, true), windows, "{key} {types} on Windows");
+        }
     }
 
     #[test]
