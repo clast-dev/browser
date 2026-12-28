@@ -1321,6 +1321,7 @@ impl Render for ServersView {
             let header = self.header(section, &server, answer.as_ref(), cx);
             section.sessions.update(cx, |view, _| {
                 view.hint = self.hint.clone();
+                view.gives_way = self.form.is_some();
                 view.watched = (self.watched.as_ref())
                     .filter(|(server, ..)| server.0 == section.id)
                     .map(|(_, session, tab)| (session.clone(), tab.clone()));

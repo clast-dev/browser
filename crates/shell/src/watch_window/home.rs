@@ -567,9 +567,11 @@ impl Render for HomeWindow {
         let button = |id: &'static str, label: &'static str| {
             Button::new(id).ghost().small().label(label).flex_shrink_0()
         };
-        let among_servers = !self.servers.read(cx).is_empty(cx);
+        let servers = self.servers.read(cx);
+        let (among_servers, form) = (!servers.is_empty(cx), servers.is_asking());
         let mut waiting = self.view.update(cx, |view, cx| {
             view.among_servers = among_servers;
+            view.gives_way = form;
             view.waiting(cx)
         });
         waiting.extend(self.servers.update(cx, |view, cx| view.waiting(cx)));
@@ -1356,6 +1358,16 @@ mod tests {
         press(cx, "p");
         answer(&home, many().collect(), cx);
         in_view(cx, "server-form");
+        press(cx, "escape");
+
+        // The form for a new server is far above the marked session.
+        press(cx, "up");
+        press(cx, "ctrl-n");
+        in_view(cx, "server-form");
+        list(cx, Ok(taller().collect()));
+        in_view(cx, "server-form");
+        press(cx, "escape");
+        in_view(cx, "session-w19");
     }
 
     /// The next question or Undo comes to where the pointer is.

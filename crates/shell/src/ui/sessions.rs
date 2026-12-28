@@ -104,6 +104,8 @@ pub(crate) struct SessionsView {
     pub scroll: ScrollHandle,
     /// The height of what names the sessions, above a page's part.
     pub above: Pixels,
+    /// Whether the page keeps something else in view than the chosen session.
+    pub gives_way: bool,
     pub hint: Hint,
     /// Whose sessions these are, when the view is a server's
     /// ([`super::servers`]): that draws the header, and scrolls the list.
@@ -137,6 +139,7 @@ impl SessionsView {
             max_height: theme::ui(SECTION_HEIGHT),
             scroll: ScrollHandle::new(),
             above: Pixels::ZERO,
+            gives_way: false,
             hint: Rc::new(|text, _, window, cx| {
                 let text = SharedString::from(text.to_owned());
                 // Wrapped, so that it fits the smallest window.
@@ -815,7 +818,7 @@ impl SessionsView {
             false => theme::ui(6.),
         };
         card.relative()
-            .when(chosen, |card| {
+            .when(chosen && !self.gives_way, |card| {
                 card.child(reveal(self.scroll.clone(), self.reveal.clone(), above))
             })
             .rounded(theme::RADIUS_SM)

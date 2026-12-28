@@ -175,9 +175,11 @@ pub(crate) fn reveal(page: ScrollHandle, kept: Rc<InView>, above: Pixels) -> imp
                 down.max(px(0.))
             };
             if by != px(0.) {
-                page.set_offset(point(offset.x, offset.y - by));
-                // This drawing has the offset from before.
-                window.defer(cx, |window, _| window.refresh());
+                // Not before all of this drawing is measured.
+                window.defer(cx, move |window, _| {
+                    page.set_offset(point(offset.x, offset.y - by));
+                    window.refresh();
+                });
             }
         },
         |_, (), _, _| {},
