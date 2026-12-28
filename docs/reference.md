@@ -3123,6 +3123,9 @@ If there are none, the bar closes and the window says why. See the [engine limit
 
 ## Takeover
 
+In the window on Linux and Windows, Ctrl+Alt+H takes the watched tab and gives
+it back. The page never gets these keys.
+
 A person takes a tab from the agents with `takeover` (SDK: `Browser::take_over`)
 and gives it back with `hand_back`. Only a connection with the workspace's
 host token may take a tab; an agent token or grant gets `forbidden`, so an

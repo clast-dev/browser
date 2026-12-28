@@ -104,7 +104,7 @@ pub(crate) struct NotesView {
     stops: RefCell<HashMap<SharedString, FocusHandle>>,
     /// Which of it had the keys when the list was last drawn.
     followed: Rc<RefCell<Option<FocusHandle>>>,
-    /// A mouse button is down in the list.
+    /// The left mouse button is down in the list.
     pressed: Rc<Cell<bool>>,
 }
 
@@ -341,7 +341,7 @@ impl NotesView {
     /// Laid over what has `focus`: brings it into view when it gets the keys.
     fn follow(&self, focus: FocusHandle) -> impl IntoElement + use<> {
         let (followed, scroll) = (self.followed.clone(), self.facts.scroll.clone());
-        let (pressed, reveal) = (self.pressed.clone(), self.reveal.clone());
+        let pressed = self.pressed.clone();
         gpui::canvas(
             move |bounds, window, cx| {
                 let mut followed = followed.borrow_mut();
@@ -354,8 +354,8 @@ impl NotesView {
                     return;
                 }
                 *followed = Some(focus);
-                // The list must not move under a press, nor twice at once.
-                if let Some(scroll) = scroll.filter(|_| !pressed.get() && !reveal.get()) {
+                // The list must not move under a press.
+                if let Some(scroll) = scroll.filter(|_| !pressed.get()) {
                     // A button's border is around what is laid over it.
                     scroll_to(&scroll, bounds.dilate(px(1.)), window, cx);
                 }
@@ -500,12 +500,15 @@ impl NotesView {
         cx.notify();
     }
 
-    /// Laid over what is `wanted` in view: brings it there once.
+    /// Laid over what is `wanted` in view: brings it there once. If it has the
+    /// keys, [`Self::follow`] over it has nothing left to do.
     fn bring(&self, wanted: &Rc<Cell<bool>>) -> impl IntoElement + use<> {
         let (wanted, scroll) = (wanted.clone(), self.facts.scroll.clone());
+        let followed = self.followed.clone();
         gpui::canvas(
             move |bounds, window, cx| {
                 if let Some(scroll) = scroll.filter(|_| wanted.take()) {
+                    *followed.borrow_mut() = window.focused(cx);
                     scroll_to(&scroll, bounds, window, cx);
                 }
             },
@@ -520,8 +523,8 @@ impl NotesView {
         leaves_on_tab(div())
             .debug_selector(|| "note-field".into())
             .relative()
-            .child(self.follow(focus))
             .child(self.bring(&self.reveal))
+            .child(self.follow(focus))
             .child(field)
     }
 
@@ -535,15 +538,18 @@ impl NotesView {
         Some(self.stop(&format!("note-{kind}-{}", note.note).into(), cx))
     }
 
-    /// Escape in the editor closes it, unless words would be lost. The pick of
-    /// a reply is the window's to end.
+    /// Escape in the editor ends a reply's pick, or closes the editor unless
+    /// words would be lost.
     fn escape_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = &self.edit else { return };
+        let (Some(edit), Some(note)) = (&self.edit, self.edited_note()) else {
+            return;
+        };
+        cx.stop_propagation();
         let repick = self.frame.notes().repick(&edit.note);
         if repick.is_some_and(|repick| repick.picking) {
+            self.act(NotesAction::Discard(Tab(note.tab.clone())), cx);
             return;
         }
-        cx.stop_propagation();
         if edit.pending {
             return;
         }
@@ -569,10 +575,17 @@ impl NotesView {
             }))
     }
 
-    /// What Escape says of words that are not saved.
-    fn kept_words(&self, edit: &NoteEdit, cx: &App) -> Option<impl IntoElement + use<>> {
+    /// What Escape says of words that are not saved. A reply to a note that
+    /// changed meanwhile has no Send.
+    fn kept_words(
+        &self,
+        edit: &NoteEdit,
+        changed: bool,
+        cx: &App,
+    ) -> Option<impl IntoElement + use<>> {
         let text = match edit.kind {
             EditorKind::Edit => "Not saved yet. Press Tab for Save and Cancel.",
+            EditorKind::Reply if changed => "Not sent yet. Press Tab for New note and Cancel.",
             EditorKind::Reply => "Not sent yet. Press Tab for Send and Cancel.",
         };
         edit.kept.then(|| {
@@ -753,7 +766,11 @@ impl NotesView {
                     .when_some(self.facts.scroll.as_ref(), |list, scroll| {
                         list.track_scroll(scroll)
                     })
-                    .capture_any_mouse_down(cx.listener(|view, _, _, _| view.pressed.set(true)))
+                    .capture_any_mouse_down(cx.listener(
+                        |view, press: &gpui::MouseDownEvent, _, _| {
+                            view.pressed.set(press.button == gpui::MouseButton::Left);
+                        },
+                    ))
                     .capture_any_mouse_up(cx.listener(|view, _, _, _| view.pressed.set(false)))
                     .on_mouse_up_out(
                         gpui::MouseButton::Left,
@@ -1062,7 +1079,7 @@ impl NotesView {
                     edit.input.editor.focus_handle(cx),
                 ),
             )
-            .children(self.kept_words(edit, cx))
+            .children(self.kept_words(edit, stale, cx))
             .child(self.reply_pick(note, edit.pending, cx))
             .when(elsewhere, |editor| {
                 editor.child(
@@ -1167,9 +1184,8 @@ impl NotesView {
                         .text_color(theme.muted_foreground)
                         .child(self.thumbnail(
                             "New pick",
-                            image,
+                            image.ok_or("Capture unavailable"),
                             96.,
-                            "Capture unavailable",
                             &id,
                             target,
                             cx,
@@ -1288,7 +1304,7 @@ impl NotesView {
                     edit.input.editor.focus_handle(cx),
                 ),
             )
-            .children(self.kept_words(edit, cx))
+            .children(self.kept_words(edit, follow_up, cx))
             .when_some(edit.error.clone(), |editor, error| {
                 editor.child(
                     div()
@@ -1436,9 +1452,8 @@ impl NotesView {
                 };
                 entry.child(self.thumbnail(
                     label,
-                    Some(image),
+                    Ok(image),
                     96.,
-                    "Capture unavailable",
                     &id,
                     CaptureTarget::Round(number),
                     cx,
@@ -1507,15 +1522,12 @@ impl NotesView {
         height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let loading = self.frame.notes().loading_images;
+        let image = self.picked.get(&(id.to_owned(), pick));
         self.thumbnail(
             "Picked again",
-            self.picked.get(&(id.to_owned(), pick)),
+            image.ok_or(capture_placeholder(true, loading, "Capture unavailable")),
             height,
-            capture_placeholder(
-                true,
-                self.frame.notes().loading_images,
-                "Capture unavailable",
-            ),
             id,
             CaptureTarget::Pick { pick, round },
             cx,
@@ -1935,9 +1947,12 @@ impl NotesView {
                     )
                     .child(self.thumbnail(
                         "Original",
-                        self.pinned.get(&id),
+                        self.pinned.get(&id).ok_or(capture_placeholder(
+                            note.screenshot,
+                            loading,
+                            "No picture when pinned.",
+                        )),
                         height,
-                        capture_placeholder(note.screenshot, loading, "No picture when pinned."),
                         &id,
                         CaptureTarget::Pinned,
                         cx,
@@ -1961,9 +1976,12 @@ impl NotesView {
                             };
                             row.child(self.thumbnail(
                                 label,
-                                self.images.get(&id),
+                                self.images.get(&id).ok_or(capture_placeholder(
+                                    answer.screenshot,
+                                    loading,
+                                    ANSWER_TOO_LARGE,
+                                )),
                                 height,
-                                capture_placeholder(answer.screenshot, loading, ANSWER_TOO_LARGE),
                                 &id,
                                 CaptureTarget::Answer,
                                 cx,
@@ -2021,12 +2039,12 @@ impl NotesView {
             )
     }
 
+    /// `image`, or what to say in its place.
     fn thumbnail(
         &self,
         label: &'static str,
-        image: Option<&AnswerImage>,
+        image: Result<&AnswerImage, &'static str>,
         height: f32,
-        placeholder: &'static str,
         id: &str,
         target: CaptureTarget,
         cx: &mut Context<Self>,
@@ -2038,15 +2056,18 @@ impl NotesView {
             .min_w_0()
             .gap_1()
             .child(label);
-        let Some(image) = image else {
-            return slot
-                .child(
-                    div()
-                        .whitespace_normal()
-                        .debug_selector(move || placeholder.into())
-                        .child(placeholder),
-                )
-                .into_any_element();
+        let image = match image {
+            Ok(image) => image,
+            Err(placeholder) => {
+                return slot
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .debug_selector(move || placeholder.into())
+                            .child(placeholder),
+                    )
+                    .into_any_element();
+            }
         };
         // The PNG's IHDR dimensions reserve space without decoding offscreen images.
         let ratio = match dimensions(&image.png) {
@@ -2810,8 +2831,10 @@ mod tests {
                 let focus = window.update(|window, cx| window.focused(cx)).unwrap();
                 view.read_with(window, |view, _| view.stop_of(&focus))
             };
-            while !focused(&mut window).is_some_and(|stop| stop.ends_with("-cancel")) {
-                press_keys(&mut window, "tab");
+            for _ in 0..12 {
+                if !focused(&mut window).is_some_and(|stop| stop.ends_with("-cancel")) {
+                    press_keys(&mut window, "tab");
+                }
             }
             press_keys(&mut window, "enter");
             assert_eq!(edited(&mut window), None);

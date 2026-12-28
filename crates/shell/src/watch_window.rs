@@ -1488,6 +1488,13 @@ impl WatchWindow {
             && self.ended.is_none()
     }
 
+    /// The keys are the page's, or the address field's over it: no button has
+    /// them, and the notes do not cover the page.
+    fn page_takes_keys(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+            && (self.address_bar.edit().is_some() || !self.notes_cover_page(window))
+    }
+
     /// Whether the person's input goes to the page.
     fn can_reach_page(&self) -> bool {
         self.can_drive() && !self.control.opening
@@ -2576,7 +2583,11 @@ impl Render for WatchWindow {
                     .truncate()
                     .text_sm()
                     .line_height(theme::ui(16.))
-                    .child(status)
+                    // Tab stays in the page now: this is the way out of it.
+                    .child(match status == holder(true) {
+                        true => format!("{status} · {CONTROL_KEYS} hands back").into(),
+                        false => SharedString::from(status),
+                    })
                     .into_any_element()
             }))
             // The strip under it marks the watched tab.
@@ -2688,8 +2699,12 @@ impl Render for WatchWindow {
                         .child(format!("Hand back and watch {}", tab.label)),
                 )
             }));
-        // Else Tab goes around the window's own buttons.
-        let page_keys = self.focus.is_focused(window) && (own || self.control.driving && !ended);
+        // Else Tab goes around the window's own buttons. The page is one of its
+        // stops while the person has something to do there.
+        let driving_here = self.control.driving && !ended;
+        let page_keys = self.page_takes_keys(window) && (own || driving_here);
+        let page_stop =
+            !own && (driving_here || self.annotating()) && !self.notes_cover_page(window);
         let (above, over) = match own {
             true => (None, notice_shown.then_some(toolbar)),
             false => (Some(toolbar), None),
@@ -2702,7 +2717,7 @@ impl Render for WatchWindow {
             .flex_col()
             .bg(rgb(0x10151d))
             .when(page_keys, |view| view.key_context(RAW_KEYS))
-            .track_focus(&self.focus)
+            .track_focus(&self.focus.clone().tab_stop(page_stop))
             .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, _| {
                 if event.keystroke.key == "enter" {
                     view.notes.picker_enter_held = false;
@@ -2735,15 +2750,15 @@ impl Render for WatchWindow {
                 if view.notes.has_keys(window, cx) {
                     return;
                 }
-                // They press the button that has the focus.
-                if !view.focus.is_focused(window)
-                    && (event.keystroke.key == "enter" || is_space(&event.keystroke))
-                {
-                    return;
-                }
                 if view.annotating() && event.keystroke.key == "escape" {
                     cx.stop_propagation();
                     view.cancel_pick(window, cx);
+                    return;
+                }
+                // From a button of the window, only its own shortcuts work.
+                if !view.page_takes_keys(window)
+                    && !(view.can_drive() && address::shortcut(&event.keystroke).is_some())
+                {
                     return;
                 }
                 if view.annotating()

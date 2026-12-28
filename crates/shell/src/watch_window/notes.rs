@@ -223,7 +223,7 @@ impl WatchWindow {
 
     /// The panel has no room beside the page, which it covers then. The page
     /// comes back while the person picks an element on it, or for its dialog.
-    fn notes_cover_page(&self, window: &Window) -> bool {
+    pub(super) fn notes_cover_page(&self, window: &Window) -> bool {
         self.notes.shown
             && !self.annotating()
             && (self.control.dialog.is_none() || self.ended.is_some())
@@ -2152,6 +2152,15 @@ mod tests {
             click(cx, "toggle-notes");
             if driving {
                 drive(&view, cx);
+                // Neither what no editor took up nor a press that ended
+                // elsewhere keeps the list from scrolling.
+                view.update(cx, |view, cx| {
+                    view.notes.view.update(cx, |view, cx| view.reveal_edit(cx));
+                });
+                let list = view.read_with(cx, |view, _| view.notes.scroll.bounds());
+                let right = gpui::MouseButton::Right;
+                cx.simulate_mouse_down(list.center(), right, Modifiers::none());
+                cx.simulate_mouse_up(point(px(2.), px(2.)), right, Modifiers::none());
             }
             view.update_in(cx, |view, window, cx| view.notes.focus[0].focus(window, cx));
             let (mut stops, others) = around(&view, "tab", cx);
@@ -2165,13 +2174,76 @@ mod tests {
         }
     }
 
+    /// Presses Tab until `there` is so of the window.
+    fn tab_until(
+        view: &Entity<WatchWindow>,
+        cx: &mut VisualTestContext,
+        there: impl Fn(&WatchWindow, &Window, &App) -> bool,
+    ) {
+        for _ in 0..20 {
+            press_keys(cx, "tab");
+            if view.update_in(cx, |view, window, cx| there(view, window, cx)) {
+                return;
+            }
+        }
+        panic!("Tab does not come there");
+    }
+
+    fn stop_is<'a>(stop: &'a str) -> impl Fn(&WatchWindow, &Window, &App) -> bool + 'a {
+        move |view, window, cx| {
+            let stop_of = |focus| view.notes.view.read(cx).stop_of(&focus);
+            window.focused(cx).and_then(stop_of).as_deref() == Some(stop)
+        }
+    }
+
+    #[gpui::test]
+    fn a_driven_page_gets_keys_only_when_it_shows_and_has_the_focus(cx: &mut TestAppContext) {
+        let page_keys = |sent: &mut Sent| {
+            let commands = std::iter::from_fn(|| sent.page.try_recv().ok());
+            let keys = commands.filter_map(|command| match command {
+                PageCommand::Input(DriveInput::Key { key }) => Some(key),
+                PageCommand::Paste { .. } => Some("paste".to_owned()),
+                _ => None,
+            });
+            keys.collect::<Vec<_>>()
+        };
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        click(cx, "toggle-notes");
+        drive(&view, cx);
+        view.update_in(cx, |view, window, cx| view.notes.focus[0].focus(window, cx));
+        press_keys(cx, "shift-tab delete ctrl-v left");
+        assert_eq!(page_keys(&mut sent), [""; 0], "a button has the keys");
+        tab_until(&view, cx, |view, window, _| view.focus.is_focused(window));
+        press_keys(cx, "tab delete ctrl-v");
+        assert_eq!(page_keys(&mut sent), ["Tab", "Delete", "paste"]);
+        // The notes cover it.
+        cx.simulate_resize(size(px(420.), px(650.)));
+        cx.run_until_parked();
+        press_keys(cx, "delete");
+        assert_eq!(page_keys(&mut sent), [""; 0]);
+        press_keys(cx, "tab");
+        assert!(!view.update_in(cx, |view, window, _| view.focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn tab_comes_back_to_a_pick(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        click(cx, "annotate");
+        assert!(matches!(sent.act(), Some(NotesAction::Annotate(_))));
+        press_keys(cx, "tab down");
+        assert!(sent.notes.try_recv().is_err(), "a button has the keys");
+        tab_until(&view, cx, |view, window, _| view.focus.is_focused(window));
+        press_keys(cx, "down");
+        assert!(matches!(sent.notes.try_recv(), Ok(Command::Input(_))));
+    }
+
     #[gpui::test]
     fn the_address_takes_the_keys_from_a_button(cx: &mut TestAppContext) {
         let (view, _sent, cx) = noted(960., 650., 100, cx);
         click(cx, "toggle-notes");
         drive(&view, cx);
         view.update_in(cx, |view, window, cx| view.notes.focus[0].focus(window, cx));
-        press_keys(cx, "tab");
+        press_keys(cx, "shift-tab");
         assert!(!view.update_in(cx, |view, window, _| view.focus.is_focused(window)));
         press_keys(cx, "ctrl-l");
         assert!(view.update_in(cx, |view, window, _| view.focus.is_focused(window)));
@@ -2257,32 +2329,25 @@ mod tests {
         let (view, mut sent, cx) = noted(420., 260., 150, cx);
         update(&view, &answered(false), None, Done::Other, cx);
         click(cx, "toggle-notes");
-        let on = |view: &Entity<WatchWindow>, cx: &mut VisualTestContext| {
-            let focus = cx.update(|window, cx| window.focused(cx)).unwrap();
-            view.read_with(cx, |view, cx| view.notes.view.read(cx).stop_of(&focus))
-        };
-        while on(&view, cx).as_deref() != Some("note-reply-n1") {
-            press_keys(cx, "tab");
-        }
+        tab_until(&view, cx, stop_is("note-reply-n1"));
         press_keys(cx, "enter");
         cx.simulate_input("Darker");
         press_keys(cx, "tab shift-tab");
         cx.simulate_input("!");
         assert_eq!(reply(&view, cx), "Darker!");
-        while on(&view, cx).as_deref() != Some("note-reply-send") {
-            press_keys(cx, "tab");
-        }
+        tab_until(&view, cx, stop_is("note-reply-send"));
         press_keys(cx, "enter");
         assert!(matches!(sent.act(), Some(NotesAction::Reply { .. })));
         update(&view, &answered(false), None, Done::Edit, cx);
         assert!(cx.debug_bounds("note-field").is_none());
-        assert_eq!(on(&view, cx).as_deref(), Some("note-reply-n1"));
-        // A control that goes leaves the keys in the window.
-        click(cx, "note-reply-n1");
+        assert!(view.update_in(cx, |view, window, cx| {
+            stop_is("note-reply-n1")(view, window, cx)
+        }));
+        // A control that goes leaves the keys to the panel around it.
         update(&view, &blank(), None, Done::Other, cx);
-        let before = cx.update(|window, cx| window.focused(cx));
-        press_keys(cx, "tab");
-        assert_ne!(cx.update(|window, cx| window.focused(cx)), before);
+        assert!(view.update_in(cx, |view, window, _| {
+            view.notes.focus[0].is_focused(window)
+        }));
     }
 
     #[gpui::test]
