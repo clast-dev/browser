@@ -11,12 +11,19 @@ use gpui::{App, Context, Entity, FocusHandle, Subscription, Window, prelude::*};
 use super::control::OnScreen;
 use super::sidebar_hint::{self, Place};
 use super::{Installed, Shell};
-use crate::ui::servers::{ServersEvent, ServersView, app_servers};
+use crate::ui::servers::{AskedOn, ServersEvent, ServersView, app_servers};
 use crate::ui::sessions::SECTION_HEIGHT;
+
+/// The tab on screen, and whether the person drives an agent's there. `None`
+/// while the window starts, before its own tabs are there.
+type Seen = Option<(Option<OnScreen>, bool)>;
 
 pub(super) struct ServersUi {
     pub(super) view: Entity<ServersView>,
-    _events: Subscription,
+    /// The alert the person opened, until its server says where that is, and
+    /// what they saw then.
+    pub(super) reveal: Option<(String, Seen)>,
+    _events: [Subscription; 2],
 }
 
 impl ServersUi {
@@ -44,6 +51,7 @@ impl ServersUi {
                 sidebar_hint::build(text, face, Place::Pointer, window, cx)
             },
         );
+        let answers = cx.observe(&servers, |shell, _, cx| shell.try_reveal_on_server(cx));
         let view = cx.new(|cx| ServersView::new(servers, hint, cx));
         let events = cx.subscribe_in(&view, window, |shell, _, event, window, cx| match event {
             ServersEvent::Watch(tab) => {
@@ -71,7 +79,8 @@ impl ServersUi {
         });
         Self {
             view,
-            _events: events,
+            reveal: None,
+            _events: [events, answers],
         }
     }
 }
@@ -93,6 +102,70 @@ pub(super) struct FormKeys {
 }
 
 impl Shell {
+    /// Shows what the request with this [`alerts::Alert::id`] is about, once
+    /// its server answered: right after the app starts none has.
+    ///
+    /// [`alerts::Alert::id`]: crate::alerts::Alert::id
+    pub(super) fn reveal_server_request(&mut self, alert: String, cx: &mut Context<Self>) {
+        // The last alert the person opened counts.
+        self.reveal = None;
+        let seen = self.seen();
+        if let Some(servers) = &mut self.servers {
+            servers.reveal = Some((alert, seen));
+            self.try_reveal_on_server(cx);
+        }
+    }
+
+    fn seen(&self) -> Seen {
+        let tab = self.on_screen();
+        let starts = tab.is_none() && !self.connected;
+        (!starts).then(|| (tab, self.driving()))
+    }
+
+    /// The window has its own tabs: what the person does from here on ends the
+    /// wait of an alert they opened before.
+    pub(super) fn started(&mut self) {
+        let seen = self.seen();
+        let reveal = self.servers.as_mut().and_then(|ui| ui.reveal.as_mut());
+        if let Some((_, then @ None)) = reveal {
+            *then = seen;
+        }
+    }
+
+    fn try_reveal_on_server(&mut self, cx: &mut Context<Self>) {
+        let now = self.seen();
+        let Some(ui) = &mut self.servers else {
+            return;
+        };
+        let Some((alert, then)) = ui.reveal.take() else {
+            return;
+        };
+        // The person chose another tab since, or took control of this one.
+        if then.is_some() && then != now {
+            return;
+        }
+        let servers = ui.view.read(cx).servers().clone();
+        let Some(asked) = servers.read(cx).asked(&alert) else {
+            return;
+        };
+        if matches!(asked, AskedOn::Unknown(_)) {
+            ui.reveal = Some((alert, now));
+            return;
+        }
+        self.settings = None;
+        self.history = None;
+        match asked {
+            AskedOn::Tab(tab) => self.watch_server_tab(&tab, cx),
+            AskedOn::Row(chosen) | AskedOn::Unknown(chosen) => {
+                if self.sidebar_collapsed {
+                    self.toggle_sidebar(cx);
+                }
+                servers.update(cx, |servers, cx| servers.unfold(chosen.server, cx));
+            }
+        }
+        cx.notify();
+    }
+
     fn keys(&self, window: &Window, cx: &App) -> Option<Keys> {
         let focused = window.focused(cx);
         let drawn = focused.as_ref() == Some(&self.page_keys.read(cx).focus);
@@ -194,7 +267,8 @@ mod tests {
 
     use clast_browser_engine_fake::{DrivingEngine, KeyLog};
     use clast_browser_sdk::{
-        BridgeOptions, Client, DriveInput, Endpoint, ErrorCode, RemoteEndpoint, SessionState, Tab,
+        BridgeOptions, Client, DriveInput, Endpoint, ErrorCode, HumanReason, RemoteEndpoint,
+        SessionState, Tab,
     };
     use gpui::TestAppContext;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -203,6 +277,7 @@ mod tests {
     use super::super::watch::{DriveCommand, WatchStart, WatchUpdate};
     use super::super::{Command, Update, start_test_service_with};
     use super::*;
+    use crate::alerts;
     use crate::servers::{Answer, Asked, Server, change_sessions, follow};
     use crate::sessions::{Change, SessionKey};
     use crate::ui::servers::Servers;
@@ -430,6 +505,174 @@ mod tests {
         let again = cx.debug_bounds("try-server").unwrap().center();
         cx.simulate_click(again, gpui::Modifiers::none());
         assert_eq!(shell.read_with(cx, |shell, _| shell.error.clone()), None);
+    }
+
+    /// The agents on two servers ask with the same ids. An alert can be
+    /// opened before its server answered: the app has just started.
+    #[gpui::test]
+    fn an_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::ui::init);
+        let here = tempfile::tempdir().unwrap();
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        let mut machines = [Machine::new(), Machine::new()];
+        let ids = machines.each_mut().map(|machine| {
+            let name = machine.name();
+            machine.runtime.block_on(async {
+                let asked = machine
+                    .agent
+                    .request_human(&machine.tab, HumanReason::Login, None);
+                asked.await.unwrap();
+                let there = ssh(&Server::new(&name)).unwrap();
+                let listed = there.list_sessions().await.unwrap();
+                let alert = alerts::requests(Some(&name), &listed).next();
+                alert.unwrap().id()
+            })
+        });
+        crate::servers::change(here.path(), |servers| {
+            servers.extend(machines.each_ref().map(|m| Server::new(&m.name())));
+            // A folded one alerts like any other.
+            servers[1].open = false;
+            Ok(())
+        })
+        .unwrap();
+        let (dir, tasks) = (Some(here.path().to_owned()), runtime.handle().clone());
+        let servers = cx.new(|cx| Servers::new(dir, tasks, ssh, cx));
+        let (actions, _commands) = mpsc::channel(32);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, None);
+            shell.servers = Some(ServersUi::on(servers.clone(), window, cx));
+            shell
+        });
+        let open = |cx: &mut TestAppContext, id: &str| {
+            let show = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                shell.reveal_alert(id, cx);
+            };
+            window.update(cx, show).unwrap();
+        };
+        let watched = |cx: &mut TestAppContext| {
+            let on = window.update(cx, |shell, _, _| {
+                let on = shell.watched_server()?.name.clone();
+                Some((on, shell.watched()?.1.clone()))
+            });
+            on.unwrap()
+        };
+        let [one, two] = machines.each_ref().map(|m| Some((m.name(), m.tab.clone())));
+        open(cx, &ids[1]);
+        let ready = |shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+            let mut frame = crate::Frame::default();
+            frame.opened(Tab("own".into()));
+            shell.update(Update::Ready(frame, None, None, None), window, cx);
+        };
+        window.update(cx, ready).unwrap();
+        assert_eq!(watched(cx), None);
+        until(&runtime, cx, "the second server's tab shows", |cx| {
+            watched(cx) == two
+        });
+        until(&runtime, cx, "the first server answers too", |cx| {
+            let heard = servers.read_with(cx, |servers, _| servers.heard());
+            heard.iter().all(|(_, said)| said.is_some())
+        });
+        open(cx, &ids[0]);
+        assert_eq!(watched(cx), one);
+
+        // Before the server answers, the person takes control, chooses another
+        // tab, or opens an alert of this computer.
+        let name = machines[1].name();
+        let second = servers.read_with(cx, |servers, _| servers.id_of(&name).unwrap());
+        let acts: [fn(&mut Shell, &mut Context<Shell>); 3] = [
+            |shell, _| shell.watching.as_mut().unwrap().driving = true,
+            |shell, cx| shell.stop_watching(cx),
+            |shell, cx| shell.reveal_alert("w1/h1", cx),
+        ];
+        for act in acts {
+            open(cx, &ids[0]);
+            assert_eq!(watched(cx), one);
+            servers.update(cx, |servers, cx| servers.ask_again(second, cx));
+            open(cx, &ids[1]);
+            window.update(cx, |shell, _, cx| act(shell, cx)).unwrap();
+            let chosen = watched(cx);
+            until(&runtime, cx, "the second server answers again", |cx| {
+                let heard = servers.read_with(cx, |servers, _| servers.heard());
+                heard.iter().all(|(_, said)| said.is_some())
+            });
+            assert_eq!(watched(cx), chosen);
+        }
+        // Another of the window's own tabs, with none watched.
+        let select = |cx: &mut TestAppContext, tab: &str| {
+            let tab = Tab(tab.into());
+            let select = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                shell.stop_watching(cx);
+                shell.connected = true;
+                shell.frame.opened(tab.clone());
+                shell.frame.tabs.select(&tab);
+                assert!(shell.on_screen().is_some());
+            };
+            window.update(cx, select).unwrap();
+        };
+        select(cx, "own1");
+        servers.update(cx, |servers, cx| servers.ask_again(second, cx));
+        open(cx, &ids[1]);
+        select(cx, "own2");
+        until(&runtime, cx, "the second server answers again", |cx| {
+            let heard = servers.read_with(cx, |servers, _| servers.heard());
+            heard.iter().all(|(_, said)| said.is_some())
+        });
+        assert_eq!(watched(cx), None);
+        // From the start page, which has no tab, to an agent's; and the same
+        // in a window that was still starting.
+        for connected in [true, false] {
+            let home = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                shell.stop_watching(cx);
+                shell.connected = connected;
+                shell.frame = crate::Frame::default();
+                assert!(shell.on_screen().is_none());
+            };
+            window.update(cx, home).unwrap();
+            servers.update(cx, |servers, cx| servers.ask_again(second, cx));
+            open(cx, &ids[1]);
+            if !connected {
+                window.update(cx, ready).unwrap();
+            }
+            let watch = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                shell.watch_tab("w9".into(), Tab("t9".into()), "Watching".into(), cx);
+            };
+            window.update(cx, watch).unwrap();
+            until(&runtime, cx, "the second server answers again", |cx| {
+                let heard = servers.read_with(cx, |servers, _| servers.heard());
+                heard.iter().all(|(_, said)| said.is_some())
+            });
+            let session = window.update(cx, |shell, _, _| shell.watched().unwrap().0.to_owned());
+            assert_eq!(session.unwrap(), "w9", "{connected}");
+        }
+        open(cx, &ids[0]);
+        let local = window.update(cx, |shell, _, _| shell.reveal.is_some());
+        assert!(!local.unwrap(), "the last alert counts");
+
+        // One that ended leads to its server, and one on a server that left
+        // the list nowhere.
+        let ended = format!("{}0", ids[1]);
+        window
+            .update(cx, |shell, _, _| shell.sidebar_collapsed = true)
+            .unwrap();
+        let folded = || {
+            let kept = crate::servers::load(here.path()).unwrap();
+            kept.iter().map(|kept| !kept.open).collect::<Vec<_>>()
+        };
+        assert_eq!(folded(), [false, true]);
+        open(cx, &ended);
+        assert_eq!(watched(cx), one);
+        let collapsed = window.update(cx, |shell, _, _| shell.sidebar_collapsed);
+        assert!(!collapsed.unwrap());
+        assert_eq!(folded(), [false, false]);
+        servers.update(cx, |servers, cx| {
+            let id = servers.id_of(&machines[1].name()).unwrap();
+            servers.take_off(id, cx);
+        });
+        open(cx, &ids[1]);
+        assert_eq!(watched(cx), one);
     }
 
     #[gpui::test]

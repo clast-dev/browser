@@ -142,8 +142,20 @@ impl Shell {
     /// can be up to [`sessions::POLL_EVERY`] old and miss a new tab. A
     /// window that is not connected yet reads one once it is.
     pub fn reveal_request(&mut self, session: String, target: Target, _cx: &mut Context<Self>) {
+        if let Some(servers) = &mut self.servers {
+            servers.reveal = None;
+        }
         self.reveal = Some((session, target));
         self.refresh_sessions();
+    }
+
+    /// Shows what the alert with this [`alerts::Alert::id`] is about.
+    pub(super) fn reveal_alert(&mut self, id: &str, cx: &mut Context<Self>) {
+        if alerts::server_of(id).is_some() {
+            self.reveal_server_request(id.to_owned(), cx);
+        } else if let Some((session, target)) = alerts::notification_target(id) {
+            self.reveal_request(session.to_owned(), target, cx);
+        }
     }
 
     fn try_reveal(&mut self, cx: &mut Context<Self>) {
@@ -203,8 +215,6 @@ impl Shell {
                 .flex_shrink_0()
                 .children(alerts.into_iter().map(|alert| {
                     let (id, one_off) = (alert.id(), alert.one_off());
-                    let target = alerts::notification_target(&id)
-                        .map(|(session, target)| (session.to_owned(), target));
                     div()
                         .flex()
                         .items_center()
@@ -233,9 +243,7 @@ impl Shell {
                                             .retain(|alert| alert.id() != id);
                                         cx.notify();
                                     }
-                                    if let Some((session, target)) = target.clone() {
-                                        shell.reveal_request(session, target, cx);
-                                    }
+                                    shell.reveal_alert(&id, cx);
                                 })),
                         )
                 })),
