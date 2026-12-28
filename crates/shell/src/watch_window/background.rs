@@ -257,7 +257,9 @@ impl Background {
         }
         let options = window_options(cx);
         let opened = cx.open_window(options, |window, cx| {
-            rooted(window, cx, |window, cx| build(target, window, cx))
+            rooted(window, cx, |window, cx| {
+                build(target, window, cx).opened(cx)
+            })
         });
         match opened {
             Ok(window) => self.window = window.into(),

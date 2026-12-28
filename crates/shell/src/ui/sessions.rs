@@ -513,6 +513,14 @@ impl SessionsView {
         self.listed().iter().filter(ending).count()
     }
 
+    /// Whether this one is, or the person just ended it here and did not take
+    /// that back.
+    pub fn ends(&self, id: &str) -> bool {
+        let ending = |s: &SessionInfo| s.id == id && s.state == SessionState::Ending;
+        let undone = self.undoing.iter().any(|(undone, _)| undone == id);
+        !undone && (self.listed().iter().any(ending) || self.ended.hidden().iter().any(|e| e == id))
+    }
+
     /// Whether the chosen session is one of them.
     pub fn chosen_ends(&self, cx: &App) -> bool {
         self.selected_row(cx).is_some_and(|row| row.ending)
@@ -1025,12 +1033,9 @@ impl SessionsView {
                     .truncate()
                     .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(if page { theme::FG_2 } else { theme::FG_3 })
-                    .child(match (page, row.watchable.is_empty()) {
-                        (false, _) => row.detail(),
-                        (true, false) => format!("{} · {}", row.engine, row.detail()),
-                        (true, true) => {
-                            format!("{} · {} · nothing to watch", row.engine, row.detail())
-                        }
+                    .child(match page {
+                        true => state_first(row),
+                        false => row.detail(),
                     }),
             )
             .when(page, |text| {
@@ -1262,6 +1267,25 @@ const ROW_AVATAR: f32 = 24.;
 const PAGE_LEFT: f32 = 6.;
 const PAGE_TEXT: f32 = PAGE_LEFT + ROW_AVATAR + 8.;
 
+/// The line under a page's label. A narrow page cuts its end, so what the
+/// person has to know of the session is first.
+fn state_first(row: &Row) -> String {
+    let about = [
+        row.ending.then_some("ending"),
+        row.idle.then_some("idle"),
+        row.space.then_some("space"),
+        row.keeps.as_deref().filter(|_| !row.space),
+        row.watchable.is_empty().then_some("nothing to watch"),
+    ];
+    let tabs = match row.tabs {
+        1 => "1 tab".to_owned(),
+        tabs => format!("{tabs} tabs"),
+    };
+    let rest = [tabs.as_str(), &row.engine].map(Some);
+    let parts: Vec<_> = about.into_iter().chain(rest).flatten().collect();
+    parts.join(" · ")
+}
+
 /// Marks a tab whose question waits for the person.
 fn asks_mark() -> impl IntoElement {
     div()
@@ -1450,18 +1474,35 @@ mod tests {
 
     /// Watches `t1` of `w1`, whose tabs are these.
     fn watch(view: &Entity<SessionsView>, tabs: &[&str], window: &mut VisualTestContext) {
-        view.update(window, |view, cx| {
-            view.watched = Some(("w1".into(), Tab("t1".into())));
-            let named = tabs.iter().map(|tab| NamedTab {
-                tab: Tab((*tab).into()),
-                label: "A page with a title".into(),
-                asks: false,
-            });
-            view.watched_tabs = named.collect();
-            view.set_list(Some(vec![session("w1", "active", tabs, &[])]), cx);
-            cx.notify();
-        });
+        view.update(window, |view, cx| watches(view, tabs, cx));
         window.run_until_parked();
+    }
+
+    fn watches(view: &mut SessionsView, tabs: &[&str], cx: &mut Context<SessionsView>) {
+        view.watched = Some(("w1".into(), Tab("t1".into())));
+        let named = tabs.iter().map(|tab| NamedTab {
+            tab: Tab((*tab).into()),
+            label: "A page with a title".into(),
+            asks: false,
+        });
+        view.watched_tabs = named.collect();
+        view.set_list(Some(vec![session("w1", "active", tabs, &[])]), cx);
+        cx.notify();
+    }
+
+    /// The sidebar has room for about 20 letters.
+    #[test]
+    fn a_page_says_what_a_session_is_in_before_the_room_ends() {
+        let row = |state, tabs: &[&str]| {
+            let groups = sessions::groups(&[session("w1", state, tabs, &[])], 0, &[]);
+            state_first(rows(&groups).next().unwrap())
+        };
+        assert_eq!(row("active", &["t1"]), "1 tab · Chromium");
+        let ending = row("ending", &["t1", "t2", "t3"]);
+        assert!(ending.starts_with("ending · "), "{ending}");
+        assert_eq!(row("active", &[]), "nothing to watch · 0 tabs · Chromium");
+        let settled = row("settled", &["t1"]);
+        assert!(settled.starts_with("kept until you end it"), "{settled}");
     }
 
     #[gpui::test]
@@ -1481,6 +1522,21 @@ mod tests {
             &events.take()[..],
             [SessionsEvent::Watch { tab, .. }] if tab.0 == "t3"
         ));
+        // It is the same one in another place, and no other is.
+        let press = |released: &'static str, window: &mut VisualTestContext| {
+            watch(&view, &["t1", "t2", "t3"], window);
+            let from = window.debug_bounds("watch-w1-t2").unwrap().center();
+            window.simulate_mouse_down(from, gpui::MouseButton::Left, Modifiers::none());
+            watch(&view, &["t2", "t3", "t1"], window);
+            let to = window.debug_bounds(released).unwrap().center();
+            window.simulate_mouse_up(to, gpui::MouseButton::Left, Modifiers::none());
+            events.take()
+        };
+        assert!(matches!(
+            &press("watch-w1-t2", window)[..],
+            [SessionsEvent::Watch { tab, .. }] if tab.0 == "t2"
+        ));
+        assert!(press("watch-w1-t3", window).is_empty());
     }
 
     #[gpui::test]
@@ -1497,18 +1553,30 @@ mod tests {
         resize(window, 120.);
         // Tabs can close before the window draws the first list.
         let tabs = ["t2", "t3", "t4", "t5", "t6", "t1"];
-        watch(&view, &tabs, window);
+        window.update(|_, cx| {
+            for tabs in [&["t0", "t2", "t3", "t4", "t5", "t6", "t1"][..], &tabs] {
+                view.update(cx, |view, cx| watches(view, tabs, cx));
+            }
+        });
+        window.run_until_parked();
         assert!(in_sight(window, 120.));
         // A window can open high and get its real size after the list.
         for height in [900., 120.] {
             resize(window, height);
             assert!(in_sight(window, height), "{height}");
         }
-        // A later list leaves the person where they scrolled to.
-        view.update(window, |view, cx| {
-            view.scroll.set_offset(gpui::point(px(0.), px(0.)));
-            cx.notify();
-        });
+        // A later list leaves the person where they scrolled to, also with
+        // other tabs of the same session.
+        let scroll_up = |window: &mut VisualTestContext| {
+            view.update(window, |view, cx| {
+                view.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                cx.notify();
+            });
+        };
+        scroll_up(window);
+        watch(&view, &["t3", "t4", "t5", "t6", "t1", "t7"], window);
+        assert!(!in_sight(window, 120.));
+        scroll_up(window);
         let sessions = vec![
             session("w1", "active", &tabs, &[]),
             session("w2", "active", &["t1"], &[]),

@@ -1,7 +1,7 @@
 //! Where the window can go, and when an agent's tab lets go of the person.
 
 use clast_browser_sdk::Tab;
-use gpui::{Context, EventEmitter, ScrollHandle, SharedString, Window};
+use gpui::{App, Context, EventEmitter, ScrollHandle, SharedString, Window};
 
 use super::session_tabs::SessionTab;
 use super::{Link, WatchWindow};
@@ -12,6 +12,9 @@ use crate::watched_input::dialogs::DialogInput;
 
 /// Leaving the watched session drops its page, and the clip with it.
 pub(super) const UNSAVED_CLIP: &str = "Save or discard the recording before you leave this tab.";
+
+/// The person handed the watched tab back to go to one that is gone.
+pub(super) const CLOSED_MEANWHILE: &str = "The tab you wanted to go to closed meanwhile.";
 
 /// What the person, an alert or the status item asks the window to show.
 #[derive(Clone)]
@@ -35,6 +38,29 @@ pub(super) enum Target {
         by_keys: bool,
     },
     Usage,
+}
+
+impl Target {
+    /// Tells it from every other one, for the button that goes there.
+    pub(super) fn key(&self) -> String {
+        match self {
+            Self::Home => "home".into(),
+            Self::OwnTabs => "own-tabs".into(),
+            Self::OwnTab(tab) => format!("own-{}", tab.0),
+            Self::NewTab(address) => format!("new-{address:?}"),
+            Self::Tab(link, tab) => format!(
+                "{:?}-{}-{:?}-{}",
+                link.server.as_ref().map(|on| on.id),
+                link.session,
+                link.created_ms,
+                canonical(&tab.0)
+            ),
+            Self::Server(chosen) => format!("{chosen:?}"),
+            Self::Settings(entry) => format!("settings-{:?}", entry.map(|entry| &entry.title)),
+            Self::History { .. } => "history".into(),
+            Self::Usage => "usage".into(),
+        }
+    }
 }
 
 /// The agent has the tab again that kept the person from going there.
@@ -146,9 +172,39 @@ impl WatchWindow {
         let Some(target) = self.after_hand_back.take() else {
             return;
         };
-        let there = (self.of_session(&target)).is_none_or(|tab| self.listed(tab).is_some());
-        if there && !self.control.driving && self.control.error.is_none() {
-            cx.emit(HandedBack(target));
+        if self.control.driving || self.control.error.is_some() {
+            return;
+        }
+        match self.has_left(&target) {
+            true => self.stay_for_closed(cx),
+            false => cx.emit(HandedBack(target)),
+        }
+    }
+
+    /// Whether `target` is a tab that the watched session has no more.
+    pub(super) fn has_left(&self, target: &Target) -> bool {
+        let tab = self.of_session(target).filter(|_| self.tabs.is_some());
+        tab.is_some_and(|tab| self.listed(tab).is_none())
+    }
+
+    /// Says why the window stays here after a hand back.
+    pub(super) fn stay_for_closed(&mut self, cx: &mut Context<Self>) {
+        self.stay_notice = Some(CLOSED_MEANWHILE);
+        cx.notify();
+    }
+
+    /// Takes the offer back if `gone` says that of its target.
+    pub(super) fn drop_offer(
+        &mut self,
+        gone: impl FnOnce(&Self, &Target, &App) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let offer = self.hand_back_offer.as_ref();
+        // Not under a press: the page moves when the notice goes. The release
+        // clears it then.
+        if offer.is_some_and(|target| gone(self, target, cx)) && self.press.is_none() {
+            self.clear_stay_notice();
+            cx.notify();
         }
     }
 

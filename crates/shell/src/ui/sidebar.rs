@@ -105,11 +105,15 @@ pub(crate) struct SidebarView {
     watching: bool,
     /// The list is open beside the rail.
     panel: bool,
+    /// Of all in it, not of the list alone.
+    panel_focus: FocusHandle,
+    /// The window opened, and has yet to draw the list.
+    is_news: bool,
     /// What to say in place of this computer's sessions.
     pub message: Option<SharedString>,
     /// Why the last change to one of them did not happen.
     pub refused: Option<SharedString>,
-    _events: [Subscription; 3],
+    _events: [Subscription; 4],
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
@@ -136,7 +140,17 @@ impl SidebarView {
         });
         let servers =
             cx.new(|cx| ServersView::for_page(servers, hint.clone(), scroll.clone(), there, cx));
+        let panel_focus = cx.focus_handle();
         let events = [
+            cx.on_focus_out(&panel_focus, window, |_, _, window, cx| {
+                // What had the keys may be gone alone, and the window finds
+                // them another place. Another window can have them, too.
+                cx.defer_in(window, |view, window, cx| {
+                    if !view.panel_focus.contains_focused(window, cx) {
+                        view.close_panel(cx);
+                    }
+                });
+            }),
             cx.subscribe(&tabs, |view, _, event, cx| {
                 view.panel = false;
                 cx.emit(SidebarEvent::Tabs(event.clone()));
@@ -184,6 +198,8 @@ impl SidebarView {
             rows: 0,
             watching: false,
             panel: false,
+            panel_focus,
+            is_news: false,
             message: Some("Connecting…".into()),
             refused: None,
             _events: events,
@@ -199,6 +215,9 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) {
         self.facts = facts;
+        if std::mem::take(&mut self.is_news) && !facts.narrow {
+            self.look_at_servers(cx);
+        }
         self.rows = rows.len();
         self.watching = watched.is_some();
         let tabs = TabsFacts {
@@ -247,9 +266,44 @@ impl SidebarView {
 
     /// Gives the list the keys, and opens it where there is only the rail.
     pub fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.facts.narrow && !self.panel {
+            self.look_at_servers(cx);
+        }
         self.panel = true;
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// The window shows something else, or the keys are there now: the open
+    /// list would hide where they are.
+    pub fn close_panel(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.panel) {
+            cx.notify();
+        }
+    }
+
+    /// The person opened this window, and the list with it where it has the
+    /// room. One that comes back from a screen is no news to them.
+    pub fn opened(&mut self) {
+        self.is_news = true;
+    }
+
+    /// The person opens the list: servers that failed are asked at once.
+    fn look_at_servers(&self, cx: &gpui::App) {
+        (self.servers.read(cx).servers().read(cx)).try_failed();
+    }
+
+    /// Whether the session is about to end, on `server` or on this computer.
+    pub fn ends(&self, server: Option<ServerId>, session: &str, cx: &gpui::App) -> bool {
+        match server {
+            Some(server) => self.servers.read(cx).ends(server, session, cx),
+            None => self.sessions.read(cx).ends(session),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn has_keys(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
 
     pub fn selected(&self, cx: &gpui::App) -> Option<Selected> {
@@ -438,7 +492,7 @@ impl SidebarView {
 
     /// The sessions and the servers under their header, with what waits for
     /// the person's answer in view above them.
-    fn list(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn list(&self, has_keys: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let servers = self.servers.read(cx);
         let (among_servers, form) = (!servers.is_empty(cx), servers.is_asking());
         let mut waiting = self.sessions.update(cx, |view, cx| {
@@ -464,7 +518,6 @@ impl SidebarView {
                     .accessibility_label("Add a server")
                     .on_click(cx.listener(|view, _, window, cx| view.add_server(window, cx))),
             );
-        let chosen = self.selected(cx).is_some();
         div()
             .id("agents")
             .debug_selector(|| "agents".to_owned())
@@ -472,14 +525,17 @@ impl SidebarView {
             .on_key_down(cx.listener(Self::key_down))
             .role(gpui::Role::List)
             .aria_label("Agent sessions")
+            .relative()
             .flex()
             .flex_col()
             .overflow_hidden()
             .border_t_1()
-            .border_color(theme::LINE)
-            // What the keys chose shows where they are.
-            .when(!chosen, |list| {
-                list.focus(|list| list.border_color(theme::FG_2))
+            // Also with a session chosen: its card looks the same without the
+            // keys.
+            .border_color(if has_keys { theme::FG_2 } else { theme::LINE })
+            .when(has_keys, |list| {
+                let place = div().absolute().top_0().w_full();
+                list.child(place.debug_selector(|| "list-has-keys".to_owned()))
             })
             .child(section_header("AGENT SESSIONS", false).child(add))
             .when(waits, |list| {
@@ -531,11 +587,12 @@ impl SidebarView {
     }
 
     /// The list over the page, beside the rail.
-    fn over_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn over_page(&self, has_keys: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let rail = theme::ui(RAIL);
         let width = theme::ui(PANEL).min(self.facts.window - rail);
         let list = div()
             .occlude()
+            .track_focus(&self.panel_focus)
             .absolute()
             .top_0()
             .bottom_0()
@@ -556,7 +613,7 @@ impl SidebarView {
                     }
                 }),
             )
-            .child(self.list(cx).flex_1().min_h_0())
+            .child(self.list(has_keys, cx).flex_1().min_h_0())
             .child(
                 div()
                     .flex_none()
@@ -577,6 +634,10 @@ impl SidebarView {
             true => "Agent sessions. An agent needs you.",
             false => "Agent sessions",
         };
+        let id = match self.panel {
+            true => "close-sessions",
+            false => "open-sessions",
+        };
         let hint = self.hint.clone();
         div()
             .id("sessions-hint")
@@ -584,7 +645,8 @@ impl SidebarView {
             .relative()
             .tooltip(move |window, cx| hint(label, None, window, cx))
             .child(
-                self.entry("sessions", "Agent sessions", IconName::Bot)
+                // By what it does, which a key can change under a press.
+                self.entry(id, "Agent sessions", IconName::Bot)
                     .accessibility_label(label)
                     .selected(self.panel || self.watching)
                     .on_click(cx.listener(|view, _, window, cx| match view.panel {
@@ -627,8 +689,9 @@ fn line(text: &SharedString) -> gpui::Div {
 }
 
 impl Render for SidebarView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = self.facts.narrow;
+        let has_keys = self.focus.is_focused(window);
         self.panel &= narrow;
         // In a low window the sessions give way first, and up to three tabs
         // only once those have.
@@ -680,9 +743,11 @@ impl Render for SidebarView {
                             .pt(theme::ui(4.))
                             .child(self.list_entry(cx)),
                     )
-                    .when(self.panel, |sidebar| sidebar.child(self.over_page(cx))),
+                    .when(self.panel, |sidebar| {
+                        sidebar.child(self.over_page(has_keys, cx))
+                    }),
                 false => sidebar.child(
-                    self.list(cx)
+                    self.list(has_keys, cx)
                         .flex_shrink(GIVES_WAY)
                         .min_h(theme::ui(SECTION_HEIGHT + 60.)),
                 ),

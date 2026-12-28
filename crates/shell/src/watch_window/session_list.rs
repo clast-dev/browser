@@ -214,7 +214,7 @@ impl BrowserWindow {
                     view.acts = answers;
                     view.set_list(list, cx);
                 });
-                self.service_answers(answers, cx);
+                cx.notify();
             }
             Update::Stats(stats) => sessions.update(cx, |view, cx| {
                 view.show_stats(stats.map(|(stats, at)| (Rc::new(stats), at)), cx);
@@ -541,6 +541,52 @@ mod tests {
         let at = cx.debug_bounds(selector).expect(selector).center();
         cx.simulate_click(at, Modifiers::none());
         cx.run_until_parked();
+    }
+
+    /// A sign-in that was refused can ask the person something again.
+    #[gpui::test]
+    fn a_server_that_failed_is_asked_when_the_person_opens_the_list(cx: &mut TestAppContext) {
+        let (home, _state, _asked, cx) = open_with(["devbox", "buildbox"], cx);
+        let view = home.read_with(cx, |home, cx| home.sidebar.read(cx).servers().clone());
+        let servers = view.read_with(cx, |view, _| view.servers().clone());
+        let asked = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            servers.read_with(cx, |servers, _| servers.asked_at_once())
+        };
+        // `open_with` makes the window as one after Settings.
+        assert_eq!(asked(cx), [false, false]);
+        cx.simulate_resize(size(px(420.), px(260.)));
+        cx.run_until_parked();
+        assert_eq!(asked(cx), [false, false], "it is closed");
+        for _ in 0..2 {
+            click(cx, "sessions");
+            assert_eq!(asked(cx), [false, true]);
+            press(cx, "escape");
+            assert_eq!(asked(cx), [false, false]);
+        }
+        press(cx, "ctrl-,");
+        press(cx, "escape");
+        assert_ne!(frame(cx), home);
+        assert_eq!(asked(cx), [false, false], "the same window goes on");
+
+        // One that opens with the list in it, and one that is too narrow.
+        for (width, asks) in [(960., true), (420., false)] {
+            cx.simulate_resize(size(px(width), px(650.)));
+            let home = frame(cx);
+            cx.update(|window, cx| {
+                let (endpoint, tasks, svg) = {
+                    let home = home.read(cx);
+                    (home.endpoint.clone(), home.tasks.clone(), home.svg.clone())
+                };
+                window.replace_root(cx, |window, cx| {
+                    let home = cx.new(|cx| {
+                        BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx).opened(cx)
+                    });
+                    Root::new(home, window, cx)
+                });
+            });
+            assert_eq!(asked(cx), [false, asks], "{width}");
+        }
     }
 
     /// Without a pointer, in the smallest window at the largest usual size.

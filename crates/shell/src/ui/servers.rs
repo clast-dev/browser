@@ -105,6 +105,17 @@ impl Servers {
         cx.notify();
     }
 
+    /// Which of them were to be asked at once since the last call.
+    #[cfg(test)]
+    pub(crate) fn asked_at_once(&self) -> Vec<bool> {
+        let mut waker = std::task::Context::from_waker(std::task::Waker::noop());
+        let asked = |entry: &Entry| {
+            let asked = std::pin::pin!(entry.again.notified());
+            asked.poll(&mut waker).is_ready()
+        };
+        self.entries.iter().map(asked).collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn id_of(&self, name: &str) -> Option<ServerId> {
         let entry = self.entries.iter().find(|e| e.server.name == name)?;
@@ -517,15 +528,14 @@ struct Form {
 impl EventEmitter<ServersEvent> for ServersView {}
 
 impl ServersView {
-    /// For a window that an agent can open too, out of the person's sight, so
-    /// it asks no server that failed.
+    /// It asks no server that failed: an agent can open this window too, out
+    /// of the person's sight. [`Servers::try_failed`] does once they look.
     pub fn new(servers: Entity<Servers>, hint: Hint, cx: &mut Context<Self>) -> Self {
         let scroll = ScrollHandle::new();
         Self::laid_out(Layout::Section, servers, hint, scroll, None, cx)
     }
 
-    /// For a page that `scroll` scrolls, with `chosen` marked. The person
-    /// opened it: servers that failed are asked at once.
+    /// The same for a page that `scroll` scrolls, with `chosen` marked.
     pub fn for_page(
         servers: Entity<Servers>,
         hint: Hint,
@@ -533,7 +543,6 @@ impl ServersView {
         chosen: Option<Chosen>,
         cx: &mut Context<Self>,
     ) -> Self {
-        servers.read(cx).try_failed();
         Self::laid_out(Layout::Page, servers, hint, scroll, chosen, cx)
     }
 
@@ -889,6 +898,12 @@ impl ServersView {
         let servers = self.servers.read(cx);
         let view = |section: &'a Section| (&section.sessions, !servers.is_open(section.id));
         self.sections.iter().map(view)
+    }
+
+    /// Whether this session on `server` is about to end.
+    pub fn ends(&self, server: ServerId, session: &str, cx: &App) -> bool {
+        let section = self.sections.iter().find(|section| section.id == server.0);
+        section.is_some_and(|section| section.sessions.read(cx).ends(session))
     }
 
     fn toggle(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1810,18 +1825,7 @@ mod tests {
         answer(&view, 1, sessions(session(0)), window);
         let servers = view.read_with(window, |view, _| view.servers.clone());
         let asked = |window: &mut VisualTestContext| {
-            servers.read_with(window, |servers, _| {
-                let asked = |entry: &Entry| {
-                    runtime.block_on(async {
-                        tokio::select! {
-                            biased;
-                            () = entry.again.notified() => true,
-                            () = std::future::ready(()) => false,
-                        }
-                    })
-                };
-                servers.entries.iter().map(asked).collect::<Vec<_>>()
-            })
+            servers.read_with(window, |servers, _| servers.asked_at_once())
         };
         assert_eq!(asked(window), [false, false]);
         let hint: Hint = Rc::new(|_, _, _, _| unreachable!("nothing is pointed at"));
@@ -1834,6 +1838,8 @@ mod tests {
             ServersView::for_page(servers.clone(), hint.clone(), scroll, None, cx)
         };
         window.new(page);
+        assert_eq!(asked(window), [false, false], "the window made it again");
+        servers.read_with(window, |servers, _| servers.try_failed());
         assert_eq!(asked(window), [true, false]);
         // What it said last shows until it answers.
         servers.read_with(window, |servers, _| {

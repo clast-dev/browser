@@ -716,7 +716,9 @@ impl WatchWindow {
             Some(why) => ("Annotate", why),
             None => ("Annotate", "Pick an element and write a note on it"),
         };
-        Button::new("annotate")
+        // By what it does and in which tab, as the button for control.
+        let id = if picking { "cancel-pick" } else { "annotate" };
+        Button::new(self.id_here(id, cx.entity_id()))
             .debug_selector(|| "annotate".into())
             .ghost()
             .small()
@@ -741,7 +743,7 @@ impl WatchWindow {
         } else {
             "Show notes"
         };
-        Button::new("toggle-notes")
+        Button::new(self.id_here("toggle-notes", cx.entity_id()))
             .debug_selector(|| "toggle-notes".into())
             .ghost()
             .small()

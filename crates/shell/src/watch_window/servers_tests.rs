@@ -681,6 +681,82 @@ fn the_agent_has_its_tab_when_the_connection_is_lost_or_the_server_goes(cx: &mut
     person.until("the agent has its tab back", |_| !two.held_by_the_person());
 }
 
+/// The way back, an offer and an alert were there before the server went.
+#[gpui::test]
+fn no_way_leads_to_a_server_that_is_off_the_list(cx: &mut TestAppContext) {
+    let one = Machine::new("one");
+    let dir = tempfile::tempdir().unwrap();
+    let mut person = Person::new(&[&one], stopped(&dir), cx);
+    person.choose(&one);
+    person.press("enter");
+    person.take_control();
+    let watched = person.watched();
+    watched.update_in(person.cx, |view, window, cx| {
+        view.change_control(window, cx)
+    });
+    person.until("the agent has its tab back", |person| {
+        watched.read_with(person.cx, |view, _| !view.control.driving)
+    });
+    let link = watched.read_with(person.cx, |view, _| view.link.clone());
+    let frame = person.frame();
+    person.press("ctrl-,");
+    let gone = frame.downgrade();
+    drop((frame, watched));
+    person.servers.update(person.cx, |servers, cx| {
+        let id = servers.id_of(&one.name).unwrap();
+        servers.take_off(id, cx);
+    });
+    person.cx.run_until_parked();
+    one.line.lock().unwrap().asked.clear();
+    person.press("escape");
+    let home = person.home();
+    assert_ne!(gone.upgrade().as_ref(), Some(&home));
+    person.go_to(Target::Tab(link.into(), one.browser.tab.clone()));
+    person.home();
+    let until = Instant::now() + Duration::from_millis(300);
+    person.until("a connection had the time", |_| Instant::now() > until);
+    assert_eq!(one.asked(), BTreeSet::new());
+}
+
+/// A restarted service on this computer gives the id to another session.
+#[gpui::test]
+fn a_session_here_that_got_the_id_since_is_never_driven(cx: &mut TestAppContext) {
+    let mut here = Machine::new("here");
+    let mut person = Person::new(&[], here.browser.endpoint.clone(), cx);
+    let listed = here.runtime.block_on(here.browser.endpoint.list_sessions());
+    let made = listed.unwrap()[0].created_ms;
+    let link = |created_ms, person: &mut Person| Link {
+        home: here.browser.endpoint.clone(),
+        server: None,
+        session: here.browser.session.clone(),
+        created_ms: Some(created_ms),
+        own: None,
+        tasks: person.runtime.handle().clone(),
+        svg: person.cx.update(|_, cx| cx.svg_renderer()),
+    };
+    let (earlier, same) = (link(made - 1, &mut person), link(made, &mut person));
+    let tab = here.browser.tab.clone();
+    person.go_to(Target::Tab(earlier.into(), tab.clone()));
+    let watched = person.watched();
+    // Keys can ask before anything shows.
+    watched.update_in(person.cx, |view, window, cx| {
+        view.change_control(window, cx);
+        assert!(view.pending.is_some());
+    });
+    person.until("the watch ends", |person| {
+        person.notice() == Some((Notice::Ended, super::SESSION_ENDED.to_owned()))
+    });
+    watched.read_with(person.cx, |view, _| {
+        assert!(view.frame.is_none(), "nor does the person see it");
+        assert_eq!(view.link.created_ms, Some(made - 1));
+    });
+    assert!(!here.held_by_the_person());
+
+    person.go_to(Target::Tab(same.into(), tab));
+    person.take_control();
+    assert!(here.held_by_the_person());
+}
+
 /// The person sees nothing any more, while the connection they drive over
 /// still works.
 #[gpui::test]

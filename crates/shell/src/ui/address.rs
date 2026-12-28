@@ -447,9 +447,24 @@ impl AddressView {
             .is_some_and(|edit| self.text(cx).as_ref() == edit.text && edit.rows.contains(row))
     }
 
-    #[cfg(test)]
-    pub(crate) fn input(&self) -> &Entity<InputState> {
+    pub fn input(&self) -> &Entity<InputState> {
         &self.input
+    }
+
+    /// Whether an input method has text here that it can still change.
+    pub fn composes(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        (self.input).update(cx, |state, cx| {
+            state.marked_text_range(window, cx).is_some()
+        })
+    }
+
+    /// Keeps the text of an input method as it is once the keys are elsewhere.
+    pub fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composes(window, cx) {
+            self.input.update(cx, |state, cx| {
+                state.set_value(state.value(), window, cx);
+            });
+        }
     }
 
     #[cfg(test)]

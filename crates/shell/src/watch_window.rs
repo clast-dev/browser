@@ -14,7 +14,7 @@ use std::{
 
 use clast_browser_sdk::{
     AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, FrameFormat, Press,
-    RemoteEndpoint, Tab,
+    RemoteEndpoint, SessionInfo, Tab,
 };
 use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
@@ -31,12 +31,13 @@ use gpui_component::{
     window_paddings,
 };
 use gpui_kit_assets::IconName;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 mod agent_files;
 mod background;
 mod browser_window;
+mod composing;
 mod files;
 mod history;
 mod leave;
@@ -76,7 +77,8 @@ use crate::watched_input::dialogs::{
     dialog_origin, prompt_for,
 };
 use crate::watched_input::{
-    Composer, Composition, Field, PageCursor, page_point, page_point_clamped, visible_char,
+    Composer, Composition, Field, PageCursor, ended_message, page_point, page_point_clamped,
+    visible_char,
 };
 use crate::watched_notes::PICK_WAIT;
 
@@ -88,6 +90,9 @@ const SHORTENED_ROOM: f32 = 24.;
 
 /// How long a window keeps its size before the page of an own tab follows.
 const RESIZED_AFTER: Duration = Duration::from_millis(150);
+
+/// The same words as [`ended_message`] has for it.
+const SESSION_ENDED: &str = "The watched session ended.";
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
@@ -177,7 +182,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 cx.open_window(options, move |window, cx| {
                     let (endpoint, tasks, svg) = app;
                     rooted(window, cx, |window, cx| {
-                        BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx)
+                        BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx).opened(cx)
                     })
                 })
                 .map(|window| {
@@ -334,6 +339,8 @@ enum Notice {
     RightClick,
     MiddleClick,
     Ended,
+    /// It goes by itself once the person takes that back.
+    Ending,
     /// It goes by itself once the person has control.
     Waiting,
 }
@@ -382,6 +389,11 @@ impl Link {
             && known.is_none_or(|(one, other)| one == other)
     }
 
+    /// Whether the person took its server off the list.
+    fn has_lost_server(&self, cx: &App) -> bool {
+        (self.server.as_ref()).is_some_and(|on| !on.servers.read(cx).has(on.id))
+    }
+
     /// The service that has the session.
     fn service(&self) -> AnyEndpoint {
         match &self.server {
@@ -411,6 +423,25 @@ impl Link {
         })
     }
 
+    /// Whether the service still has that very session, or why the watch ends:
+    /// a restarted one gives the id to another. The endpoint of a server sees
+    /// to that by itself.
+    async fn check_session(&self) -> Result<(), String> {
+        let Some(created_ms) = self.created_ms else {
+            return Ok(());
+        };
+        let Some(endpoint) = self.here().filter(|_| self.own.is_none()) else {
+            return Ok(());
+        };
+        let listed = endpoint.list_sessions().await;
+        let listed = listed.map_err(|error| ended_message(&error))?;
+        let same = |s: &SessionInfo| s.id == self.session && s.created_ms == created_ms;
+        match listed.iter().any(same) {
+            true => Ok(()),
+            false => Err(SESSION_ENDED.into()),
+        }
+    }
+
     fn open(&self, tab: &Tab) -> Connection {
         let (frames, frame_updates) = watch::channel(Feed::Waiting);
         let (control, control_updates) = watch::channel(Control::default());
@@ -423,29 +454,35 @@ impl Link {
             copied,
         };
         // Dropped with its task, the driver's connection hands the tab back.
+        let (is_same, goes) = oneshot::channel();
         let drives = match self.own.clone() {
             Some(unsent) => self.tasks.spawn(drive(
                 OwnDriver::new(self.home.clone(), session, tab.clone(), unsent),
                 receive,
                 window,
             )),
-            None => self.tasks.spawn(drive(
-                DialogDriver::new(self.service(), session, tab.clone()),
-                receive,
-                window,
-            )),
+            None => {
+                let driver = DialogDriver::new(self.service(), session, tab.clone());
+                self.tasks.spawn(async move {
+                    if goes.await.is_ok() {
+                        drive(driver, receive, window).await;
+                    }
+                })
+            }
         };
-        let tasks = vec![
-            self.tasks.spawn(read_frames(
-                self.service(),
-                self.session.clone(),
-                tab.clone(),
-                self.svg.clone(),
-                frames,
-                drives.abort_handle(),
-            )),
-            drives,
-        ];
+        let (link, tab) = (self.clone(), tab.clone());
+        let driver = drives.abort_handle();
+        let watches = self.tasks.spawn(async move {
+            match link.check_session().await {
+                Ok(()) => {
+                    is_same.send(()).ok();
+                    let (service, session) = (link.service(), link.session.clone());
+                    read_frames(service, session, tab, link.svg, frames, driver).await;
+                }
+                Err(message) => drop(frames.send(Feed::Ended(message))),
+            }
+        });
+        let tasks = vec![watches, drives];
         Connection {
             send,
             frames: frame_updates,
@@ -678,6 +715,8 @@ struct WatchWindow {
     tabs: Option<Vec<SessionTab>>,
     /// The width that the frame's sidebar takes from the window.
     beside: Pixels,
+    /// The person, or someone else, ended the session, and Undo still works.
+    session_ends: bool,
     link: Link,
     /// The newest frame. It stays, dimmed, after the watch ended.
     frame: Option<Frame>,
@@ -785,6 +824,7 @@ impl WatchWindow {
             tab,
             tabs: None,
             beside: Pixels::ZERO,
+            session_ends: false,
             link,
             frame: None,
             ended: None,
@@ -1025,6 +1065,11 @@ impl WatchWindow {
                 };
                 if let Some(session) = sessions.into_iter().find(|s| s.id == session) {
                     this.update(cx, |view, cx| {
+                        // The id of another one by now: that watch ends.
+                        let known = view.link.created_ms;
+                        if known.is_some_and(|known| known != session.created_ms) {
+                            return;
+                        }
                         view.link.created_ms = Some(session.created_ms);
                         view.chromium = session.engine.as_deref() == Some("chromium");
                         cx.notify();
@@ -1091,7 +1136,15 @@ impl WatchWindow {
                         if this.update_in(window, |view, window, cx| {
                             match frame {
                                 Feed::Waiting => {}
-                                Feed::Frame(frame) => {
+                                Feed::Frame(mut frame) => {
+                                    // A service that stops still sends the
+                                    // page, but not where it is.
+                                    if frame.url.is_empty()
+                                        && let Some(last) = &view.frame
+                                        && last.revision == frame.revision
+                                    {
+                                        frame.url.clone_from(&last.url);
+                                    }
                                     if let Some(previous) = view.frame.replace(frame) {
                                         cx.drop_image(previous.image, Some(window));
                                     }
@@ -1127,15 +1180,7 @@ impl WatchWindow {
                 if this
                     .update_in(window, |view, _, cx| {
                         view.tabs = tabs;
-                        let offer = view.hand_back_offer.as_ref();
-                        let gone = offer
-                            .and_then(|target| view.of_session(target))
-                            .is_some_and(|tab| view.listed(tab).is_none());
-                        // Not under a press: the page moves when the notice
-                        // goes. The release clears it then.
-                        if gone && view.press.is_none() {
-                            view.clear_stay_notice();
-                        }
+                        view.drop_offer(|view, target, _| view.has_left(target), cx);
                         cx.notify();
                     })
                     .is_err()
@@ -1216,6 +1261,11 @@ impl WatchWindow {
             (Notice::Control, error.filter(|_| !self.error_closed)),
             (Notice::Load, self.loads.error()),
             (Notice::Stay, self.stay_notice),
+            (
+                Notice::Ending,
+                (self.session_ends)
+                    .then_some("This session is about to end. Undo in the sidebar keeps it."),
+            ),
             (Notice::Recording, self.recording_error.as_deref()),
             (Notice::Notes, self.notes.error.as_deref()),
             (
@@ -1247,7 +1297,7 @@ impl WatchWindow {
             Notice::RightClick => self.right_click_closed = true,
             Notice::MiddleClick => self.middle_click_notice = false,
             Notice::Ended => self.ended_closed = true,
-            Notice::Waiting => {}
+            Notice::Waiting | Notice::Ending => {}
         }
         cx.notify();
     }
@@ -1646,6 +1696,28 @@ impl WatchWindow {
             self.composing_in
                 .composed(field, !self.composer.marked().is_empty());
         }
+        // The window keeps track of where the input method composes.
+        cx.notify();
+    }
+
+    /// Whether an input method can write here now: the page, or its prompt.
+    fn takes_text(&self) -> bool {
+        match self.control.dialog {
+            Some(_) => self.can_answer() && self.prompt.is_some(),
+            None => self.can_reach_page() && self.popup.is_none(),
+        }
+    }
+
+    /// Whether the input method composes here, or ends here what it composed
+    /// somewhere else.
+    fn composes(&self) -> bool {
+        self.composing_in.left_behind(None)
+    }
+
+    /// It began in another field of the window: what comes of that is not for
+    /// this page.
+    fn composes_elsewhere(&mut self) {
+        self.composing_in.composed(Some(Field::OtherTab), true);
     }
 
     fn compose(
@@ -2433,35 +2505,37 @@ impl Render for WatchWindow {
                             })
                             .child(message.clone()),
                     )
-                    .children((notice != Notice::Waiting).then(|| {
-                        // A press closes no notice that came in place of the
-                        // one it began on.
-                        let asked = self.control.transition;
-                        let target = self.hand_back_offer.as_ref();
-                        let target = target.map(|target| self.offer_label(target));
-                        let id = SharedString::from(format!(
-                            "close-notice-{asked}-{target:?}-{message}"
-                        ));
-                        let close = Button::new(id)
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .accessibility_label("Close message")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.close_notice(notice, cx);
-                            }));
-                        div()
-                            .debug_selector(|| "close-notice".to_owned())
-                            .flex_none()
-                            .child(close)
-                    }))
+                    .children(
+                        (![Notice::Waiting, Notice::Ending].contains(&notice)).then(|| {
+                            // A press closes no notice that came in place of the
+                            // one it began on.
+                            let asked = self.control.transition;
+                            let target = self.hand_back_offer.as_ref().map(Target::key);
+                            let id = SharedString::from(format!(
+                                "close-notice-{asked}-{target:?}-{message}"
+                            ));
+                            let close = Button::new(id)
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .accessibility_label("Close message")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.close_notice(notice, cx);
+                                }));
+                            div()
+                                .debug_selector(|| "close-notice".to_owned())
+                                .flex_none()
+                                .child(close)
+                        }),
+                    )
             }))
             .children(offer.map(|target| {
                 let label = self.offer_label(target);
                 let target = target.clone();
                 div().px_3().pb_2().flex().child(
                     div()
-                        .id("hand-back-and-watch")
+                        // By its target: a press goes nowhere else.
+                        .id(SharedString::from(format!("hand-back-{}", target.key())))
                         .debug_selector(|| "hand-back-and-watch".to_owned())
                         .min_w_0()
                         .truncate()

@@ -312,9 +312,6 @@ pub(super) struct OwnTabs {
     /// The tabs the person left on their way to an address, by id.
     departures: HashMap<String, Departure>,
     error: Option<String>,
-    /// The workspace of that error took the person's tabs along, or one on its
-    /// way.
-    cost_tabs: bool,
     files: Entity<Files>,
     _listener: Option<Task<()>>,
 }
@@ -358,7 +355,6 @@ pub(super) fn own_tabs(
             closing: HashSet::new(),
             departures: HashMap::new(),
             error: None,
-            cost_tabs: false,
             files: cx.new(|_| Files::new(clast_browser_os::files::downloads_folder())),
             _listener: None,
         }
@@ -458,12 +454,6 @@ impl OwnTabs {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
-    }
-
-    /// The same for a person who is not at their tabs: one who has none hears
-    /// nothing of a workspace that the window made by itself.
-    pub fn error_with_tabs(&self) -> Option<&str> {
-        self.error().filter(|_| self.cost_tabs)
     }
 
     pub fn clear_error(&mut self, cx: &mut Context<Self>) {
@@ -577,7 +567,6 @@ impl OwnTabs {
             Told::File(news) => self.files.update(cx, |files, cx| files.hear(news, cx)),
             Told::Ended(why) => {
                 self.files.update(cx, |files, cx| files.end(cx));
-                self.cost_tabs = self.has_tabs();
                 self.frame = Frame::default();
                 self.workspace = None;
                 self.asks = None;

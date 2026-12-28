@@ -6,10 +6,12 @@
 use std::rc::Rc;
 
 use clast_browser_sdk::DriveInput;
-use gpui::{AnyElement, Context, Div, Entity, Pixels, SharedString, Window, deferred, div};
+use gpui::{
+    AnyElement, Context, Div, Entity, EntityId, Pixels, SharedString, Window, deferred, div,
+};
 use gpui::{prelude::*, relative};
 use gpui_component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _,
+    Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit_assets::IconName;
@@ -31,8 +33,12 @@ const SHORT_BELOW: f32 = 480.;
 /// And one narrower than this has the controls of an agent's tab in a row of
 /// their own.
 const ONE_ROW_FROM: f32 = 680.;
-/// And the narrowest has icons for who has control and to change it.
+/// And the narrowest has an icon for who has control.
 const ICONS_BELOW: f32 = 300.;
+
+fn icons(room: Pixels) -> bool {
+    room < theme::ui(ICONS_BELOW)
+}
 
 /// They take control and hand it back.
 const CONTROL_KEYS: &str = "Ctrl+Alt+H";
@@ -64,10 +70,11 @@ impl BrowserWindow {
             .as_ref()
             .filter(|_| one_row)
             .map(|page| self.controls(page, room, true, cx));
-        let below = agent
-            .as_ref()
-            .filter(|_| !one_row)
-            .map(|page| row(CONTROLS).child(self.controls(page, room, false, cx)));
+        let below = agent.as_ref().filter(|_| !one_row).map(|page| {
+            // The words on its button need all of a narrow one.
+            let row = row(CONTROLS).when(icons(room), |row| row.px(theme::ui(7.)));
+            row.child(self.controls(page, room, false, cx))
+        });
         div()
             .flex_none()
             .flex()
@@ -78,7 +85,7 @@ impl BrowserWindow {
                 toolbar.child(
                     row(TOOLBAR)
                         .children(self.history_buttons(cx))
-                        .child(self.address_field(room, one_row && agent.is_some(), cx))
+                        .child(self.address_field(room, one_row && agent.is_some(), window, cx))
                         .children(beside),
                 )
             })
@@ -96,7 +103,7 @@ impl BrowserWindow {
             last,
         ]
         .map(|(label, icon, input)| {
-            let button = Button::new(label)
+            let button = Button::new(self.id_here(label, cx))
                 .ghost()
                 .icon(icon)
                 .size(theme::ui(BUTTON))
@@ -113,6 +120,16 @@ impl BrowserWindow {
         })
     }
 
+    /// The id of a button for the tab on show: a press that began on another
+    /// one does nothing here.
+    fn id_here(&self, name: &str, cx: &gpui::App) -> SharedString {
+        let own = self.shown.as_ref().map(|tab| tab.0.as_str());
+        match self.agent() {
+            Some(page) => id_in(page, name, cx),
+            None => format!("{name}-{}", own.unwrap_or_default()).into(),
+        }
+    }
+
     /// Whether the page on show loads.
     fn loads(&self, cx: &gpui::App) -> bool {
         match self.agent() {
@@ -122,7 +139,14 @@ impl BrowserWindow {
     }
 
     /// `shares`: the controls of an agent's tab are in the same row.
-    fn address_field(&self, room: Pixels, shares: bool, cx: &mut Context<Self>) -> Div {
+    fn address_field(
+        &self,
+        room: Pixels,
+        shares: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let guards = self.composes_for_page(window, cx);
         let page = self.agent().or(self.page.as_ref());
         let failed = page.is_some_and(|page| {
             let page = page.read(cx);
@@ -163,6 +187,7 @@ impl BrowserWindow {
             .flex_1()
             .min_w(theme::ui(if shares { 160. } else { 0. }))
             .child(self.address.clone())
+            .children(guards.then(|| self.swallow_composition(cx)))
             .children(self.suggestion_list(room < theme::ui(SHORT_BELOW), cx))
     }
 
@@ -200,7 +225,7 @@ impl BrowserWindow {
         beside: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let icons = room < theme::ui(ICONS_BELOW);
+        let icons = icons(room);
         let view = page.read(cx);
         let (driving, ended) = (view.control.driving, view.ended.is_some());
         let status = view.status();
@@ -231,14 +256,15 @@ impl BrowserWindow {
         let chromium = view.chromium;
         let can_pick = view.can_pick(cx) && !view.annotating();
         let label = if driving { "Hand back" } else { "Take control" };
-        let control = Button::new("control")
+        // By what it does and in which tab: a press that began on something
+        // else does nothing.
+        let control = Button::new(id_in(page, label, cx))
             .debug_selector(|| "control".into())
             .outline()
             .small()
-            .map(|button| match icons {
-                true => button.icon(IconName::Hand).selected(driving),
-                false => button.label(label),
-            })
+            .flex_none()
+            .when(!words, |button| button.ml_auto())
+            .label(label)
             .accessibility_label(label)
             .tooltip(format!("{label} ({CONTROL_KEYS})"))
             .disabled(!can_change)
@@ -246,7 +272,7 @@ impl BrowserWindow {
                 let page = page.clone();
                 move |_, window, cx| page.update(cx, |page, cx| page.change_control(window, cx))
             });
-        let record = Button::new("pick-clip")
+        let record = Button::new(id_in(page, "pick-clip", cx))
             .debug_selector(|| "pick-clip".into())
             .ghost()
             .small()
@@ -278,9 +304,8 @@ impl BrowserWindow {
             .flex()
             .items_center()
             .gap(theme::ui(GAP))
-            .children(server.map(server_mark))
+            .children(server.map(|name| server_mark(name, icons)))
             .child(status)
-            .when(!words, |controls| controls.child(div().flex_1()))
             .when(!ended, |controls| controls.child(control))
             .when(chromium && !ended, |controls| controls.child(record))
             .children(notes.0)
@@ -288,8 +313,13 @@ impl BrowserWindow {
     }
 }
 
+fn id_in(page: &Entity<WatchWindow>, name: &str, cx: &gpui::App) -> SharedString {
+    page.read(cx).id_here(name, page.entity_id())
+}
+
 /// The server the session is on, where it shows in every size of the window.
-fn server_mark(name: String) -> impl IntoElement {
+/// The name `gives_way` to the buttons beside it.
+fn server_mark(name: String, gives_way: bool) -> impl IntoElement {
     let name = SharedString::from(name);
     let about = SharedString::from(format!("On the server {name}"));
     div()
@@ -297,7 +327,10 @@ fn server_mark(name: String) -> impl IntoElement {
         .debug_selector(|| "server-mark".to_owned())
         .role(gpui::Role::Image)
         .aria_label(about.clone())
-        .flex_none()
+        .map(|mark| match gives_way {
+            true => mark.flex_initial().min_w_0(),
+            false => mark.flex_none(),
+        })
         .max_w(relative(0.45))
         .pr(theme::ui(GAP))
         .flex()
@@ -310,6 +343,11 @@ fn server_mark(name: String) -> impl IntoElement {
 }
 
 impl WatchWindow {
+    /// The id of a toolbar button for the tab on show. `page` is this one.
+    pub(super) fn id_here(&self, name: &str, page: EntityId) -> SharedString {
+        format!("{name}-{page}-{}", self.tab.0).into()
+    }
+
     /// The page shows, or what it asks.
     fn is_live(&self) -> bool {
         (self.frame.is_some() || self.control.dialog.is_some()) && self.ended.is_none()
@@ -452,6 +490,9 @@ mod tests {
                 ] {
                     let bounds = cx.debug_bounds(part).expect(part);
                     assert!(bounds.right() <= px(width), "{part} {case}: {bounds:?}");
+                    // Two states with one icon would look the same.
+                    let words = part != "control" || bounds.size.width > theme::ui(50.);
+                    assert!(words, "{part} {case}: {bounds:?}");
                     let least = match part {
                         "address" => px(80.),
                         _ => theme::ui(19.),
