@@ -137,9 +137,16 @@ const SELECT_WAIT: Duration = Duration::from_secs(5);
 /// Bound the extra WebKit round trip even if the page is busy.
 const CURSOR_LOOKUP_WAIT: Duration = Duration::from_millis(75);
 
+/// How many refused popups wait for their page to become a tab.
+const UNNAMED_REFUSALS: usize = 64;
+
 struct Delivery {
     updates: broadcast::Receiver<(TabId, TabMetadata)>,
     picks: broadcast::Receiver<TabEvent>,
+    /// The pages that were refused a popup before they were a tab of the
+    /// service, one entry for each, the oldest first: a page can try while
+    /// its first load still runs.
+    refused: VecDeque<TabId>,
 }
 
 #[derive(Clone)]
@@ -286,6 +293,7 @@ impl HostedViews {
             picks: context
                 .events()
                 .expect("WebKit always provides a picker stream"),
+            refused: VecDeque::new(),
         });
         Self {
             context,
@@ -838,6 +846,7 @@ impl HostedViews {
             },
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
             TabEventKind::NoteAnchorLost => HostEvent::NoteAnchorLost,
+            TabEventKind::PopupRefused => HostEvent::PopupRefused,
             TabEventKind::DialogOpened(dialog) => {
                 if !self.dialogs.lock().unwrap().insert(tab.clone()) {
                     return Ok(());
@@ -974,6 +983,15 @@ impl HostedViews {
     ) -> clast_browser_sdk::Result<()> {
         for _ in 0..delivery.picks.len() {
             match delivery.picks.try_recv() {
+                Ok(event)
+                    if event.kind == TabEventKind::PopupRefused
+                        && self.service_tab(&event.tab).is_none() =>
+                {
+                    if delivery.refused.len() == UNNAMED_REFUSALS {
+                        delivery.refused.pop_front();
+                    }
+                    delivery.refused.push_back(event.tab);
+                }
                 Ok(event) => {
                     // WebKit reports a document's commit before any dialog
                     // it opens: send the commit first, or the service drops
@@ -995,6 +1013,12 @@ impl HostedViews {
                     )));
                 }
                 Err(_) => break,
+            }
+        }
+        for page in std::mem::take(&mut delivery.refused) {
+            match self.service_tab(&page) {
+                Some(tab) => sender.event(&tab, HostEvent::PopupRefused).await?,
+                None => delivery.refused.push_back(page),
             }
         }
         Ok(())

@@ -377,11 +377,11 @@ impl Tab {
                     config
                 }
             };
-            // WebKit on macOS lets a page open windows without a click
-            // unless asked; with this its popup blocker decides.
+            // No page opens a window without a click. WebKit's own blocker
+            // would refuse it unheard, so the UI delegate does where it can.
             config
                 .preferences()
-                .setJavaScriptCanOpenWindowsAutomatically(false);
+                .setJavaScriptCanOpenWindowsAutomatically(crate::dialog::hears_of_every_popup());
             crate::keys::install(&config);
             crate::pointer::install(&config);
             let missing = crate::unthrottle::configure(&config);

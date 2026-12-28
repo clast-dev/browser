@@ -1,7 +1,8 @@
 use std::time::Duration;
 
-use clast_browser_engine::{Context, Engine, EngineError};
+use clast_browser_engine::{Context, EVENT_BUFFER, Engine, EngineError, TabEventKind};
 use clast_browser_engine_webkit::{HiddenThrottling, StoreId, WebKitEngine, hidden_throttling};
+use tokio::sync::broadcast::error::TryRecvError;
 
 use super::{fixture_url, parity, ref_of};
 
@@ -133,15 +134,30 @@ async fn a_blank_link_opens_a_listed_tab_that_names_its_opener(engine: &WebKitEn
     println!("a_blank_link_opens_a_listed_tab_that_names_its_opener passed");
 }
 
-/// #534: a page opens no tab without a click, and one click opens one.
+/// #534: a page opens no tab without a click, and one click opens one. Each
+/// refused attempt is reported on the tab that made it (#596), and any number
+/// of them leaves room in the stream for other events.
 async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) {
     let context = engine.create_context().await.unwrap();
+    let mut events = context.events().unwrap();
+    let mut refused = move || {
+        let mut tabs = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(event) if event.kind == TabEventKind::PopupRefused => tabs.push(event.tab),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => return tabs,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    };
     let opener = context
         .open_tab(Some(&fixture_url("popup-on-load.html")))
         .await
         .unwrap();
     let page = context.snapshot(&opener).await.unwrap();
     let line = page.text.lines().find(|l| l.contains("Open two")).unwrap();
+    assert_eq!(refused(), [opener.clone()], "the window on load");
     context.click(&opener, ref_of(line)).await.unwrap();
     let tabs = tabs_until(&context, |tabs| {
         tabs.iter().any(|(_, info)| info.url.ends_with("?one"))
@@ -161,6 +177,18 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) 
         .map(|(_, info)| info.url.rsplit('/').next().unwrap().to_owned())
         .collect();
     assert_eq!(urls, ["popup-on-load.html", "popup-target.html?one"]);
+    assert_eq!(refused(), [opener.clone()], "the click's second window");
+
+    let page = "data:text/html,<title>Many</title><a id=a target=_blank href=about:blank>A</a>\
+                <script>a.click(); for (let i = 0; i < 1000; i++) window.open('about:blank')</script>";
+    let many = context.open_tab(Some(page)).await.unwrap();
+    let reported = refused();
+    assert!(
+        (2..=EVENT_BUFFER / 2).contains(&reported.len()) && reported.iter().all(|tab| *tab == many),
+        "{} reports",
+        reported.len()
+    );
+    assert_eq!(context.list_tabs().await.unwrap().len(), 3);
     println!("a_page_opens_one_tab_per_click_and_none_on_load passed");
 }
 

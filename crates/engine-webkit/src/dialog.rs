@@ -17,14 +17,17 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use block2::RcBlock;
 use clast_browser_engine::{
-    Dialog, DialogKind, EngineError, Result, TabEvent, TabEventKind, TabId,
+    Dialog, DialogKind, EVENT_BUFFER, EngineError, Result, TabEvent, TabEventKind, TabId,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_foundation::{NSArray, NSString, NSURL, NSUUID};
 use objc2_web_kit::{
-    WKFrameInfo, WKOpenPanelParameters, WKUIDelegate, WKWebView, WKWebViewConfiguration,
+    WKFrameInfo, WKNavigationAction, WKOpenPanelParameters, WKUIDelegate, WKWebView,
+    WKWebViewConfiguration,
 };
 use tokio::sync::{broadcast, watch};
 
@@ -189,8 +192,8 @@ define_class!(
         }
 
         /// A window the page opens becomes a tab of the same context, named
-        /// as this one's. WebKit's popup blocker asks only for windows a
-        /// click or key press opens; of those, one per input opens.
+        /// as this one's. One opens per click or key press; every other is
+        /// refused and reported.
         #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
         fn create_web_view(
             &self,
@@ -199,19 +202,22 @@ define_class!(
             action: &NSObject,
             _: &AnyObject,
         ) -> Option<Retained<WKWebView>> {
-            let state = self.ivars();
-            // A closing tab opens nothing.
-            (!state.closed.get() && takes_gesture(action))
-                .then(|| crate::lifecycle::open_popup(self.mtm(), state.context, &state.tab, config))
-                .flatten()
+            self.open_popup(config, action)
         }
     }
 );
 
+/// Whether WebKit may ask about a window that no click or key press opens:
+/// only [`takes_gesture`] refuses it then, and it needs the action's input.
+/// Otherwise WebKit's popup blocker refuses it without a word.
+pub(crate) fn hears_of_every_popup() -> bool {
+    WKNavigationAction::class().responds_to(sel!(_userInitiatedAction))
+}
+
 /// Whether the input behind navigation action `action` may still open a
 /// window, using it up if so. WebKit keeps one private `_WKUserInitiatedAction`
 /// per click or key press for this, as Safari limits popups; without it the
-/// popup blocker alone decides.
+/// popup blocker alone decides ([`hears_of_every_popup`]).
 fn takes_gesture(action: &NSObject) -> bool {
     if !action.respondsToSelector(sel!(_userInitiatedAction)) {
         return true;
@@ -346,6 +352,28 @@ impl DialogDelegate {
             state.shown.send_modify(|d| d.open = None);
             pending.complete(false, None);
         }
+    }
+
+    fn open_popup(
+        &self,
+        config: &WKWebViewConfiguration,
+        action: &NSObject,
+    ) -> Option<Retained<WKWebView>> {
+        let state = self.ivars();
+        // A closing tab opens nothing, and nothing follows its end.
+        if state.closed.get() {
+            return None;
+        }
+        let popup = takes_gesture(action)
+            .then(|| crate::lifecycle::open_popup(self.mtm(), state.context, &state.tab, config))
+            .flatten();
+        // A page can be refused any number of windows in a row. They fill
+        // half the stream at most, so that no dialog or pick is lost to them.
+        let events = state.events.upgrade();
+        if popup.is_none() && events.is_some_and(|events| events.len() < EVENT_BUFFER / 2) {
+            self.emit(TabEventKind::PopupRefused);
+        }
+        popup
     }
 
     fn emit(&self, kind: TabEventKind) {

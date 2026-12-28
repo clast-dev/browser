@@ -2945,8 +2945,9 @@ in a Firefox tab opens one tab at most too, also when a script makes more clicks
 of it.
 - `popup_refused`: the page in this tab tried to open a tab that was refused
   (no click or key press allowed it, the input already opened one, or there
-  was no room) and closed. Only Chromium sends it; Firefox and WebKit do not
-  yet.
+  was no room). Chromium and WebKit send it; Firefox does not yet. WebKit tabs
+  need a Mac app and a service that both know it. A page that tries many times
+  in a row gets fewer events than attempts there.
 - `file_activity`: a download or picker was refused or timed out, or an
   approved download finished or failed. See [Downloads and file pickers](#downloads-and-file-pickers).
 - `tab_closed`.

@@ -140,6 +140,11 @@ person or script navigation) into the #659 revision and fans it out on the #658
 stream. The revision is assigned by the service and ordered before any later
 result on that tab.
 
+A service ends the connection of a host whose event it cannot read. A newer
+event therefore goes only to a service that names it in the `events` of the
+`host` role in `Welcome`; `HostSender` leaves it out otherwise. The first is
+`popup_refused`: the tab's page tried to open a tab and was refused.
+
 At most one host is live per workspace. A second `HostHello` gets
 `Rejected{host_taken}`.
 

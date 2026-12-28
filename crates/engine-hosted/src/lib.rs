@@ -2287,6 +2287,7 @@ impl HostSession {
             }
             H::PickCancelled => Some(TabEventKind::PickCancelled),
             H::NoteAnchorLost => Some(TabEventKind::NoteAnchorLost),
+            H::PopupRefused => Some(TabEventKind::PopupRefused),
             H::DialogOpened { dialog } => {
                 let dialog = dialog_of(dialog, &t.url);
                 t.dialog = Some(dialog.clone());
@@ -3932,6 +3933,15 @@ mod tests {
             .unwrap();
         assert_eq!(event.tab, tab);
         assert!(matches!(event.kind, TabEventKind::NoteAnchorLost));
+    }
+
+    #[tokio::test]
+    async fn a_refused_popup_reaches_the_tab_event_stream() {
+        let (ctx, session, tab) = with_tab(Timing::default()).await;
+        let mut events = ctx.events().unwrap();
+        session.event(&tab.0, wire::HostEvent::PopupRefused);
+        let event = events.try_recv().unwrap();
+        assert_eq!((event.tab, event.kind), (tab, TabEventKind::PopupRefused));
     }
 
     #[tokio::test]

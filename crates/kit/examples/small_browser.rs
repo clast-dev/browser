@@ -34,7 +34,7 @@ async fn main() -> Result<(), Failure> {
         ..Endpoint::from_env()?
     };
     let (mut session, _) = TabSession::connect(&endpoint).await?;
-    let Role::Host { workspace } = session.requests().role().clone() else {
+    let Role::Host { workspace, .. } = session.requests().role().clone() else {
         return Err("The service gave no workspace to host.".into());
     };
     let (tabs, mut changes) = SessionTabs::start(session);

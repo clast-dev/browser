@@ -1299,6 +1299,9 @@ pub struct HostConsoleMessage {
     pub url: Option<String>,
 }
 
+/// [`HostEvent::PopupRefused`] in the events of [`Role::Host`].
+pub const POPUP_REFUSED: &str = "popup_refused";
+
 /// What happened in a hosted tab's view, in order. The service turns each
 /// into the matching [`Event`] and keeps the tab's URL, title and page
 /// revision from them.
@@ -1379,6 +1382,10 @@ pub enum HostEvent {
     PickCancelled,
     /// An element the note markers point at left the document.
     NoteAnchorLost,
+    /// The page tried to open a tab that was refused. A host sends it only to
+    /// a service that names [`POPUP_REFUSED`] in [`Role::Host`]: an older one
+    /// ends the connection of a host whose event it cannot read.
+    PopupRefused,
     /// The page opened a modal dialog. Hosts that declare `dialogs` send it
     /// before they answer the call that opened it, and answer that call
     /// with [`ErrorCode::DialogOpen`]. The service reads that answer as
@@ -1899,6 +1906,10 @@ pub enum Role {
     },
     Host {
         workspace: String,
+        /// The [`HostEvent`] kinds the service reads that not every version
+        /// does, such as [`POPUP_REFUSED`]. Only on a host's connection.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        events: Vec<String>,
     },
     Feature {
         workspace: String,
@@ -7581,6 +7592,30 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<HostEvent>(r#"{"kind":"opened"}"#).unwrap(),
             older
+        );
+    }
+
+    /// #596: a host learns from its role whether the service reads
+    /// `popup_refused`. A service from before that names no events.
+    #[test]
+    fn a_hosts_role_names_the_events_the_service_reads() {
+        let role = |events| Role::Host {
+            workspace: "w1".into(),
+            events,
+        };
+        let older = r#"{"kind":"host","workspace":"w1"}"#;
+        assert_eq!(
+            serde_json::from_str::<Role>(older).unwrap(),
+            role(Vec::new())
+        );
+        assert_eq!(serde_json::to_string(&role(Vec::new())).unwrap(), older);
+        assert_eq!(
+            serde_json::to_string(&role(vec![POPUP_REFUSED.into()])).unwrap(),
+            r#"{"kind":"host","workspace":"w1","events":["popup_refused"]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&HostEvent::PopupRefused).unwrap(),
+            format!(r#"{{"kind":"{POPUP_REFUSED}"}}"#)
         );
     }
 
