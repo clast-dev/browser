@@ -479,6 +479,11 @@ impl SessionsView {
         self.listed().iter().filter(ending).count()
     }
 
+    /// Whether the chosen session is one of them.
+    pub fn chosen_ends(&self, cx: &App) -> bool {
+        self.selected_row(cx).is_some_and(|row| row.ending)
+    }
+
     /// Until when Undo takes back the session that was ended last here.
     pub fn undo_until(&self) -> Option<u64> {
         self.ended.latest_until(unix_ms())
@@ -618,15 +623,18 @@ impl SessionsView {
             )
     }
 
+    /// The server, for what a page shows apart from its name.
+    fn on_server(&self) -> Option<&SharedString> {
+        (self.server.as_ref()).filter(|_| self.layout == Layout::Page)
+    }
+
     fn undo_line(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let ended = if self.is_space(self.ended.latest(unix_ms())?) {
             "Space deleted"
         } else {
             "Session ended"
         };
-        // A page's line is not under the server's name.
-        let on = (self.server.as_ref()).filter(|_| self.layout == Layout::Page);
-        let ended = match on {
+        let ended = match self.on_server() {
             Some(server) => format!("{ended} on {server}"),
             None => ended.to_owned(),
         };
@@ -688,6 +696,7 @@ impl SessionsView {
             .bg(theme::SURFACE_3)
             .text_size(theme::ui(theme::TEXT_XS))
             .text_color(theme::FG)
+            .children(self.on_server().map(|server| format!("On {server}")))
             .child(sessions::delete_warning(row, working))
             .child(
                 div()

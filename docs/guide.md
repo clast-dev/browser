@@ -78,7 +78,7 @@ and hand it back as you do here.
 - The page stays on the server. Notes, recordings, downloads and your saved
   logins do not work in it.
 - A server that does not answer says why. If `clast-browser` is not on the
-  server's `PATH`, choose **Name its path…**.
+  server's `PATH`, or the one there is too old, choose **Name its path…**.
 - **−** takes the server off the list. Its sessions go on.
 - On Linux and Windows, Tab and the arrows go through the servers and their
   sessions too. On a server, Enter folds its sessions, Delete takes it off the

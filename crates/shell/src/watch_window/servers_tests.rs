@@ -15,6 +15,7 @@ use gpui_component::Root;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::runtime::Runtime;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use super::home::{HomeWindow, Selected};
@@ -83,6 +84,8 @@ struct Line {
     connections: JoinSet<()>,
     /// What came over it, by the name of the operation.
     asked: BTreeSet<String>,
+    /// Ends the connection that last asked for pictures, alone.
+    pictures: Arc<Notify>,
 }
 
 /// A machine that `ssh` reaches.
@@ -101,6 +104,7 @@ impl Machine {
             to: Some(browser.endpoint.clone()),
             connections: JoinSet::new(),
             asked: BTreeSet::new(),
+            pictures: Arc::default(),
         }));
         let near = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let port = near.local_addr().unwrap().port();
@@ -129,6 +133,13 @@ impl Machine {
         line.to = to;
     }
 
+    /// Ends the connection with the pictures. Others stay, and none is new.
+    fn lose_pictures(&self) {
+        let mut line = self.line.lock().unwrap();
+        line.pictures.notify_one();
+        line.to = None;
+    }
+
     fn asked(&self) -> BTreeSet<String> {
         self.line.lock().unwrap().asked.clone()
     }
@@ -149,12 +160,18 @@ async fn sshd(near: TcpListener, line: Arc<Mutex<Line>>) {
 async fn bridge(stream: TcpStream, endpoint: Endpoint, line: Arc<Mutex<Line>>) {
     let (read, write) = stream.into_split();
     let (mut on, input) = tokio::io::duplex(1 << 16);
+    let ends = Arc::new(Notify::new());
+    let ended = ends.clone();
     let hears = async move {
         let mut lines = BufReader::new(read).lines();
         while let Ok(Some(text)) = lines.next_line().await {
             let said: serde_json::Value = serde_json::from_str(&text).unwrap();
             if let Some(op) = said["op"]["op"].as_str() {
-                line.lock().unwrap().asked.insert(op.to_owned());
+                let mut line = line.lock().unwrap();
+                line.asked.insert(op.to_owned());
+                if op == "watch" {
+                    line.pictures = ends.clone();
+                }
             }
             if on.write_all(format!("{text}\n").as_bytes()).await.is_err() {
                 return;
@@ -165,9 +182,15 @@ async fn bridge(stream: TcpStream, endpoint: Endpoint, line: Arc<Mutex<Line>>) {
         silence_limit: None,
         newest_picture: true,
     };
-    tokio::join!(hears, async {
-        let _ = endpoint.bridge(input, write, options).await;
-    });
+    let runs = async {
+        tokio::join!(hears, async {
+            let _ = endpoint.bridge(input, write, options).await;
+        });
+    };
+    tokio::select! {
+        () = runs => {}
+        () = ended.notified() => {}
+    }
 }
 
 /// `ssh` to a [`Machine`], whose name ends with its port.
@@ -448,11 +471,50 @@ fn the_agent_has_its_tab_when_the_connection_is_lost_or_the_server_goes(cx: &mut
     person.until("the agent has its tab back", |_| !two.held_by_the_person());
 }
 
+/// The person sees nothing any more, while the connection they drive over
+/// still works.
+#[gpui::test]
+fn no_input_follows_the_last_picture(cx: &mut TestAppContext) {
+    let mut one = Machine::new("one");
+    let dir = tempfile::tempdir().unwrap();
+    let mut person = Person::new(&[&one], stopped(&dir), cx);
+    person.choose(&one);
+    person.press("enter");
+    person.take_control();
+    let watched = person.watched();
+    one.lose_pictures();
+    let mut clicks = 0;
+    let ended = |person: &mut Person| watched.read_with(person.cx, |view, _| view.ended.is_some());
+    while !ended(&mut person) {
+        assert!(clicks < 1000, "the window does not say that it is lost");
+        let wait = async { tokio::time::sleep(Duration::from_millis(20)).await };
+        person.runtime.block_on(wait);
+        // The last one comes after the end and before the window hears of it.
+        clicks += 1;
+        let x = f64::from(clicks);
+        watched.update(person.cx, |view, _| {
+            view.input(DriveInput::Click {
+                x,
+                y: 10.,
+                count: 1,
+                extend: false,
+            });
+        });
+        person.cx.run_until_parked();
+    }
+    person.until("the agent has its tab back", |_| !one.held_by_the_person());
+    let driven = one.browser.driven();
+    let last = format!("drive_click t1 {clicks},10 1");
+    assert!(!driven.contains(&last), "{last} in {driven:?}");
+}
+
 /// The service restarts, or the name leads elsewhere by now: another session
 /// has the ids.
 #[gpui::test]
 fn a_session_that_got_the_id_since_is_never_touched(cx: &mut TestAppContext) {
     let one = Machine::new("one");
+    // Only the time tells the two sessions apart.
+    std::thread::sleep(Duration::from_millis(5));
     let mut other = Machine::new("other");
     let dir = tempfile::tempdir().unwrap();
     let mut person = Person::new(&[&one], stopped(&dir), cx);

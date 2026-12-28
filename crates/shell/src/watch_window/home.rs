@@ -245,7 +245,11 @@ impl HomeWindow {
         let server_events =
             cx.subscribe_in(&servers, window, |home, _, event, window, cx| match event {
                 ServersEvent::Watch(tab) => home.watch_on_server(tab, window, cx),
-                ServersEvent::Closed => home.focus.focus(window, cx),
+                ServersEvent::Closed => {
+                    home.focus.focus(window, cx);
+                    // A server that was just added is chosen alone.
+                    home.choose(home.selected(cx), cx);
+                }
                 // The page says itself what fails, and shows no tab that a
                 // server's end would take along.
                 ServersEvent::Failed(_) | ServersEvent::Removed(_) | ServersEvent::TryAgain(_) => {}
@@ -304,6 +308,10 @@ impl HomeWindow {
                 }
                 self.message = message;
                 let before = std::mem::replace(&mut self.connection, connection);
+                if self.view.read(cx).list().is_none() && sessions.is_some() {
+                    // They push the servers down.
+                    self.servers.update(cx, |view, cx| view.show_again(cx));
+                }
                 self.view.update(cx, |view, cx| {
                     // Stats read while the first one opened stay.
                     if before != 0 && before != connection {
@@ -382,16 +390,12 @@ impl HomeWindow {
         views.extend(self.servers.read(cx).views().cloned());
         let last = views.iter().max_by_key(|view| view.read(cx).undo_until());
         let last = last.filter(|view| view.read(cx).undo_until().is_some());
-        let chosen = || views.iter().find(|view| view.read(cx).selected.is_some());
-        let ending = |view: &&Entity<SessionsView>| view.read(cx).ending() > 0;
+        let chosen = || views.iter().find(|view| view.read(cx).chosen_ends(cx));
         let only = || {
-            let mut ending = views.iter().filter(ending);
+            let mut ending = views.iter().filter(|view| view.read(cx).ending() > 0);
             ending.next().filter(|_| ending.next().is_none())
         };
-        let view = last
-            .or_else(|| chosen().filter(ending))
-            .or_else(only)
-            .cloned();
+        let view = last.or_else(chosen).or_else(only).cloned();
         if let Some(view) = view {
             view.update(cx, |view, cx| view.undo_last(cx));
         }
@@ -998,6 +1002,8 @@ mod tests {
         assert!(row.bottom() <= px(260.), "{row:?}");
         let chosen = home.read_with(cx, |home, cx| home.selected(cx));
         assert!(matches!(chosen, Some(Selected::There(at)) if at.session.is_none()));
+        let here = home.read_with(cx, |home, cx| home.view.read(cx).selected.clone());
+        assert_eq!(here, None, "one thing alone is marked");
         press(cx, "delete");
         assert_eq!(kept().len(), 2, "the keys are at the new one");
     }
@@ -1065,5 +1071,181 @@ mod tests {
         assert!(asked.try_recv().is_err());
         press(cx, "ctrl-z");
         assert_eq!(asked.try_recv().unwrap().1, Change::CancelEnd("w1".into()));
+    }
+
+    /// Has the first of the page's servers list `sessions`.
+    fn answer(home: &Entity<HomeWindow>, sessions: Vec<SessionInfo>, cx: &mut VisualTestContext) {
+        let servers = home.read_with(cx, |home, cx| home.servers.read(cx).servers().clone());
+        servers.update(cx, |servers, cx| {
+            let listed = Answer::Sessions {
+                list: sessions,
+                login: None,
+            };
+            servers.answer(0, listed, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn session(id: &str, state: &str, space: Option<&str>) -> SessionInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "created_ms": 0, "agents": 1, "tabs": 1, "provenance": "explicit",
+            "state": state, "engine": "chromium", "mode": "headless", "open_tabs": ["t1"],
+            "space": space,
+        }))
+        .unwrap()
+    }
+
+    /// Their buttons are the same but for the computer.
+    #[gpui::test]
+    fn each_undo_and_each_question_is_about_its_own_computer(cx: &mut TestAppContext) {
+        let (home, _state, mut asked, cx) = open_with(["devbox", "buildbox"], cx);
+        let ended = |cx: &mut VisualTestContext| {
+            home.read_with(cx, |home, cx| {
+                let there = home.servers.read(cx).views().next().unwrap().read(cx);
+                [home.view.read(cx), there].map(|view| view.undo_until().is_some())
+            })
+        };
+        press(cx, "down");
+        press(cx, "delete");
+        asked.try_recv().unwrap();
+        press(cx, "down down");
+        press(cx, "delete");
+        assert_eq!(ended(cx), [true, true]);
+        // This computer's line is the one above.
+        let there = cx.debug_bounds("undo-end").unwrap().center();
+        let here = there - point(px(0.), theme::ui(28.));
+        cx.simulate_click(here, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(ended(cx), [false, true]);
+        assert_eq!(asked.try_recv().unwrap().1, Change::CancelEnd("w1".into()));
+        click(cx, "undo-end");
+        assert_eq!(ended(cx), [false, false]);
+        assert!(asked.try_recv().is_err());
+
+        let space = |id| session(id, "active", Some("/src/shop"));
+        home.update(cx, |home, cx| {
+            home.take(Update::Listed(1, Ok(vec![space("w1")])), cx);
+        });
+        answer(&home, vec![space("there")], cx);
+        press(cx, "down down");
+        press(cx, "delete");
+        press(cx, "down down");
+        press(cx, "delete");
+        let asks = |cx: &mut VisualTestContext| {
+            home.read_with(cx, |home, cx| {
+                let there = home.servers.read(cx).views().next().unwrap().read(cx);
+                [home.view.read(cx), there].map(|view| view.deleting().is_some())
+            })
+        };
+        assert_eq!(asks(cx), [true, true]);
+        click(cx, "confirm-delete-space");
+        assert_eq!(asks(cx), [true, false]);
+        assert!(asked.try_recv().is_err(), "nothing for this computer");
+        click(cx, "confirm-delete-space");
+        let delete = Change::DeleteSpace("w1".into());
+        assert_eq!(asked.try_recv().unwrap().1, delete);
+    }
+
+    #[gpui::test]
+    fn the_keys_leave_a_session_alone_that_is_folded_away(cx: &mut TestAppContext) {
+        let (home, state, _asked, cx) = open_with(["devbox", "buildbox"], cx);
+        press(cx, "down down down");
+        click(cx, "server-devbox");
+        press(cx, "delete");
+        press(cx, "enter");
+        let ends = |cx: &mut VisualTestContext| {
+            home.read_with(cx, |home, cx| {
+                let there = home.servers.read(cx).views().next().unwrap().read(cx);
+                there.undo_until().is_some()
+            })
+        };
+        assert!(!ends(cx));
+        let kept = crate::servers::load(state.path()).unwrap();
+        assert!(kept.len() == 2 && !kept[0].open);
+        click(cx, "server-devbox");
+        press(cx, "delete");
+        assert!(ends(cx), "it is marked still");
+    }
+
+    /// The page was left meanwhile, so only the lists say what ends.
+    #[gpui::test]
+    fn undo_never_picks_one_of_several(cx: &mut TestAppContext) {
+        let (home, _state, mut asked, cx) = open_with(["devbox", "buildbox"], cx);
+        let sessions = [("w1", "active"), ("w2", "ending")];
+        let sessions = sessions.map(|(id, state)| session(id, state, None));
+        home.update(cx, |home, cx| {
+            home.take(Update::Listed(1, Ok(sessions.to_vec())), cx);
+            let chosen = SessionKey {
+                id: "w1".into(),
+                created_ms: 0,
+            };
+            home.choose(Some(Selected::Here(chosen)), cx);
+        });
+        answer(&home, vec![session("there", "ending", None)], cx);
+        press(cx, "ctrl-z");
+        assert!(asked.try_recv().is_err());
+        answer(&home, vec![session("there", "active", None)], cx);
+        press(cx, "ctrl-z");
+        assert_eq!(asked.try_recv().unwrap().1, Change::CancelEnd("w2".into()));
+    }
+
+    #[gpui::test]
+    fn the_form_for_a_path_never_keeps_the_keys_out_of_sight(cx: &mut TestAppContext) {
+        let (home, state, _asked, cx) = open_with(["buildbox", "devbox"], cx);
+        press(cx, "shift-tab");
+        press(cx, "p");
+        cx.simulate_input("/opt");
+        let servers = home.read_with(cx, |home, cx| home.servers.read(cx).servers().clone());
+        servers.update(cx, |servers, cx| {
+            let listed = Answer::Sessions {
+                list: vec![session("back", "active", None)],
+                login: None,
+            };
+            servers.answer(1, listed, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-back").is_some());
+        assert!(cx.debug_bounds("server-form").is_some());
+        cx.simulate_input("/x");
+        press(cx, "enter");
+        let kept = || crate::servers::load(state.path()).unwrap();
+        assert_eq!(kept()[1].browser.as_deref(), Some("/opt/x"));
+
+        servers.update(cx, |servers, cx| {
+            let failed = Failure {
+                short: "not installed",
+                message: "It has no clast-browser.".into(),
+                needs_path: true,
+            };
+            servers.answer(1, Answer::Failed(failed), cx);
+        });
+        cx.run_until_parked();
+        press(cx, "p");
+        assert!(cx.debug_bounds("server-form").is_some());
+        click(cx, "server-devbox");
+        assert!(cx.debug_bounds("server-form").is_none());
+        press(cx, "space");
+        assert!(kept()[1].open, "the page has the keys again");
+    }
+
+    /// This computer's service answers last.
+    #[gpui::test]
+    fn the_chosen_session_of_a_server_stays_in_view(cx: &mut TestAppContext) {
+        let (home, _state, _asked, cx) = open_with(["devbox", "buildbox"], cx);
+        cx.simulate_resize(size(px(420.), px(260.)));
+        press(cx, "down down down");
+        let list = |cx: &mut VisualTestContext, listing| {
+            home.update(cx, |home, cx| home.take(Update::Listed(2, listing), cx));
+            cx.run_until_parked();
+            let at = cx.debug_bounds("session-there").unwrap();
+            let page = home.read_with(cx, |home, _| home.scroll.bounds());
+            assert!(
+                at.top() >= page.top() && at.bottom() <= page.bottom(),
+                "{at:?} in {page:?}"
+            );
+        };
+        list(cx, Err(NOT_RUNNING.into()));
+        let many = (0..20).map(|n| session(&format!("w{n}"), "active", None));
+        list(cx, Ok(many.collect()));
     }
 }

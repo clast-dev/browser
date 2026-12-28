@@ -1080,9 +1080,12 @@ impl WatchWindow {
         }
     }
 
-    /// The watch is over: the last frame stays, dimmed.
+    /// The watch is over: the last frame stays, dimmed. What the person did
+    /// just before reaches the tab no more, and the agent has it.
     fn end(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.send.send(Command::Stop).ok();
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
         self.recording.update(cx, RecordingView::stop);
         self.composer.cancel();
         self.press = None;
@@ -1097,13 +1100,10 @@ impl WatchWindow {
     }
 
     /// The person took the server off the list: nothing connects to it from
-    /// here any more, and the agent has its tab.
+    /// here any more.
     fn lose_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_listener = None;
         self.tabs = None;
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
         self.listener = None;
         self.end(
             "This server is not in your list any more.".into(),

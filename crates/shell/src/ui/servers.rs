@@ -194,6 +194,11 @@ impl Servers {
         self.entries.iter().find(|entry| entry.id == id)
     }
 
+    /// Whether the server is in the list and what it says shows.
+    fn is_open(&self, id: u64) -> bool {
+        self.entry(id).is_some_and(|entry| entry.server.open)
+    }
+
     fn entry_mut(&mut self, id: u64) -> Option<&mut Entry> {
         self.entries.iter_mut().find(|entry| entry.id == id)
     }
@@ -464,10 +469,9 @@ impl ServersView {
             }
             stays
         });
-        if let Some(Form { of: Some(id), .. }) = &self.form
-            && servers.read(cx).entry(*id).is_none()
-        {
-            self.form = None;
+        let of = self.form.as_ref().and_then(|form| form.of);
+        if of.is_some_and(|id| !servers.read(cx).is_open(id)) {
+            self.close_form(cx);
         }
         let known: Vec<_> = servers.read(cx).entries.iter().map(|e| e.id).collect();
         for (place, id) in known.into_iter().enumerate() {
@@ -635,7 +639,17 @@ impl ServersView {
                     .child(format!("{}: {why}", entry.server.name));
                 waiting.push(refused.into_any_element());
             }
-            waiting.extend(section.sessions.update(cx, |view, cx| view.waiting(cx)));
+            let asked = section.sessions.update(cx, |view, cx| view.waiting(cx));
+            if !asked.is_empty() {
+                // The buttons have the same ids on every server.
+                let asked = div()
+                    .id(("server-waiting", section.id))
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .children(asked);
+                waiting.push(asked.into_any_element());
+            }
         }
         waiting
     }
@@ -649,7 +663,7 @@ impl ServersView {
             let server = ServerId(section.id);
             let stop = |session| Chosen { server, session };
             stops.push(stop(None));
-            if servers.entry(section.id).is_some_and(|e| e.server.open) {
+            if servers.is_open(section.id) {
                 let sessions = section.sessions.read(cx).stops(cx).into_iter();
                 stops.extend(sessions.map(|session| stop(Some(session))));
             }
@@ -682,17 +696,33 @@ impl ServersView {
         cx.notify();
     }
 
-    /// The chosen server itself, or the view of the chosen session.
-    fn target(&self) -> Option<(u64, Option<Entity<SessionsView>>)> {
+    /// Brings the open form, or else what the keys chose, back into view once
+    /// what is above it took another height.
+    pub fn show_again(&self, cx: &mut Context<Self>) {
+        match self.target(cx) {
+            Some((_, Some(sessions))) if self.form.is_none() => {
+                sessions.update(cx, |view, cx| view.choose(view.selected.clone(), cx));
+            }
+            _ => self.reveal.set(true),
+        }
+        cx.notify();
+    }
+
+    /// The chosen server itself, or the view of the chosen session. Nothing
+    /// while that is folded away: no key acts on what does not show.
+    fn target(&self, cx: &App) -> Option<(u64, Option<Entity<SessionsView>>)> {
         let chosen = self.chosen.as_ref()?;
         let section = self.sections.iter().find(|s| s.id == chosen.server.0)?;
-        let sessions = chosen.session.is_some().then(|| section.sessions.clone());
-        Some((section.id, sessions))
+        if chosen.session.is_none() {
+            return Some((section.id, None));
+        }
+        let shows = self.servers.read(cx).is_open(section.id);
+        shows.then(|| (section.id, Some(section.sessions.clone())))
     }
 
     /// Shows or folds the chosen server, or watches the chosen session's tab.
     pub fn open_chosen(&mut self, cx: &mut Context<Self>) {
-        match self.target() {
+        match self.target(cx) {
             Some((id, None)) => self.toggle(id, cx),
             Some((_, Some(sessions))) => sessions.update(cx, |view, cx| view.watch_selected(cx)),
             None => {}
@@ -701,7 +731,7 @@ impl ServersView {
 
     /// Takes the chosen server off the list, or ends the chosen session.
     pub fn end_chosen(&mut self, cx: &mut Context<Self>) {
-        match self.target() {
+        match self.target(cx) {
             Some((id, None)) => {
                 let place = self.sections.iter().position(|s| s.id == id);
                 self.remove(id, cx);
@@ -727,7 +757,7 @@ impl ServersView {
     /// Asks the chosen server again if it failed, or revives the chosen
     /// session if it is settled.
     pub fn retry_chosen(&mut self, cx: &mut Context<Self>) {
-        match self.target() {
+        match self.target(cx) {
             Some((id, None)) if self.failure_of(id, cx).is_some() => self.try_again(id, cx),
             Some((_, Some(sessions))) => sessions.update(cx, |view, cx| view.revive_selected(cx)),
             _ => {}
@@ -736,7 +766,7 @@ impl ServersView {
 
     /// Asks where `clast-browser` is on the chosen server, if it needs that.
     pub fn name_path_of_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((id, None)) = self.target()
+        if let Some((id, None)) = self.target(cx)
             && self.failure_of(id, cx).is_some_and(|f| f.needs_path)
         {
             self.open_path_form(id, window, cx);
@@ -1267,9 +1297,12 @@ impl Render for ServersView {
                 _ if !server.open => None,
                 None => None,
                 Some(Answer::Sessions { .. }) => Some(section.sessions.clone().into_any_element()),
-                Some(Answer::Failed(_)) if form.is_some() => form.map(|form| self.form(form, cx)),
+                Some(Answer::Failed(_)) if form.is_some() => None,
                 Some(Answer::Failed(failure)) => Some(self.failure(section.id, &failure, cx)),
             };
+            // It has the keys until the person closes it, whatever the server
+            // answers meanwhile.
+            let form = form.map(|form| self.form(form, cx));
             parts.push(
                 div()
                     .id(section.id as usize)
@@ -1283,6 +1316,7 @@ impl Render for ServersView {
                         part.relative().child(reveal(page, wanted, Pixels::ZERO))
                     })
                     .child(header)
+                    .children(form)
                     .children(body)
                     .into_any_element(),
             );
