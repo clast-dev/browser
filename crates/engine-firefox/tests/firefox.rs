@@ -1614,8 +1614,15 @@ async fn click_page() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
             if let Some((_, name)) = path.split_once('?') {
                 asks.lock().unwrap().push(name.to_owned());
             }
-            let body = include_str!("click-keys.html");
-            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close";
+            let (kind, body) = match path {
+                "/drawing" => (
+                    "image/svg+xml",
+                    "<svg xmlns='http://www.w3.org/2000/svg'><a href='/?inside'>\
+                     <rect width='300' height='40'/></a></svg>",
+                ),
+                _ => ("text/html", include_str!("click-keys.html")),
+            };
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close");
             let page = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
             let _ = stream.write_all(page.as_bytes()).await;
         }
@@ -1659,6 +1666,11 @@ async fn a_click_with_keys_or_the_middle_button_opens_one_tab() {
         let asked = std::mem::take(&mut *asked.lock().unwrap());
         assert_eq!(asked, Vec::from_iter(wanted), "row {row}, {press:?}");
     }
+    let drawing = format!("{page}drawing");
+    let drawing = context.open_tab(Some(&drawing)).await.unwrap();
+    click_with(&context, &drawing, [20.0, 20.0], CTRL).await;
+    let opened = opened_by(&context, &drawing, 1).await;
+    assert_eq!(opened, ["inside visible"]);
 }
 
 #[tokio::test]
@@ -1717,6 +1729,7 @@ async fn a_link_in_a_frame_opens_one_tab_for_a_click_with_keys() {
     let page = "<body style='margin:0'><iframe style='border:0'></iframe>";
     let frame = "<title>none</title><body style='margin:0'>\
         <a style='display:block;height:40px' href=/frame>link</a>\
+        <a style='display:block;height:40px' href=/frame onclick=\"window.open('/frame')\">both</a>\
         <script>if (top === window) document.title = 'link ' + document.visibilityState</script>";
     let tab = context
         .open_tab(Some(&serve_framed(page, frame).await))
@@ -1735,6 +1748,24 @@ async fn a_link_in_a_frame_opens_one_tab_for_a_click_with_keys() {
             opened.len() == 1 && opened[0].starts_with("link "),
             "{opened:?}"
         );
+    }
+    // Firefox names no opener for this one.
+    let before = context.list_tabs().await.unwrap().len();
+    click_with(&context, &sandboxed, [20.0, 20.0], SHIFT).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while context.list_tabs().await.unwrap().len() != before + 1 {
+        assert!(std::time::Instant::now() < deadline, "no tab for Shift");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A frame that may open pages gets one, too, when it opens its own.
+    let opens = page.replace("<iframe", "<iframe sandbox='allow-scripts allow-popups'");
+    let opens = context
+        .open_tab(Some(&serve_framed(&opens, frame).await))
+        .await
+        .unwrap();
+    for tab in [&tab, &opens] {
+        click_with(&context, tab, [20.0, 60.0], CTRL).await;
+        assert_eq!(opened_by(&context, tab, 1).await.len(), 1);
     }
 }
 

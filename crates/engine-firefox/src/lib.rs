@@ -106,12 +106,14 @@ pub const CAPABILITIES: &[Capability] = &[
 /// The second map holds each frame, by its context.
 /// The third lists popups a page opened that no [`FirefoxContext`] has
 /// taken yet: (user context, top-level context). The fourth lists new popups,
-/// whose windows are about to come to the front: (window, context, opener).
+/// whose windows are about to come to the front: (window, context, opener). The
+/// last counts the tabs the engine asked Firefox for and has no answer about.
 struct Tabs(
     HashMap<String, Page>,
     HashMap<String, Frame>,
     Vec<(String, String)>,
     Vec<(String, String, Option<String>)>,
+    usize,
 );
 
 impl Tabs {
@@ -662,12 +664,14 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                 let url = p["url"].as_str().unwrap_or_default().to_owned();
                 tabs.1.insert(context.to_owned(), Frame { top, url });
             } else if p["parent"].is_null()
-                && p["originalOpener"].is_string()
                 && let Some(user_context) = p["userContext"].as_str()
+                && !tabs.0.contains_key(context)
+                && (p["originalOpener"].is_string() || tabs.4 == 0 && user_context != "default")
             {
                 // A top-level context a page opened (`window.open`, a
-                // `_blank` link). One the engine opens has no opener. A
-                // frame's popup is opened by the frame's tab.
+                // `_blank` link). One the engine opens has no opener, and
+                // neither has a link that Firefox itself opens for a click
+                // with Shift. A frame's popup is opened by the frame's tab.
                 let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
                 if let Some(window) = p["clientWindow"].as_str() {
                     let popup = (window.to_owned(), context.to_owned(), opener.clone());
@@ -1020,10 +1024,13 @@ impl NewTab {
         opened: Arc<Mutex<Opened>>,
         params: Value,
     ) -> Result<Self> {
+        lock(&tabs).4 += 1;
         // However late the answer comes; it fails once Firefox is gone.
         let created = bidi
             .call("browsingContext.create", params, Duration::MAX)
-            .await?;
+            .await;
+        lock(&tabs).4 -= 1;
+        let created = created?;
         let context = created["context"]
             .as_str()
             .ok_or_else(|| engine("browsingContext.create gave no context"))?
@@ -2291,11 +2298,18 @@ mod tests {
         }
         let engine =
             json!({ "context": "c", "parent": null, "originalOpener": null, "userContext": "u" });
+        tabs.4 = 1;
         record(&mut tabs, "browsingContext.contextCreated", &engine);
         assert!(
             !tabs.0.contains_key("c"),
             "a tab the engine opened is not a popup"
         );
+        tabs.4 = 0;
+        let preloaded = json!({ "context": "d", "parent": null, "userContext": "default" });
+        record(&mut tabs, "browsingContext.contextCreated", &preloaded);
+        assert!(!tabs.0.contains_key("d"), "a page of no session");
+        record(&mut tabs, "browsingContext.contextCreated", &engine);
+        assert!(tabs.0["c"].opener.is_none(), "Firefox opened it for a link");
     }
 
     #[test]

@@ -225,10 +225,10 @@ pub(crate) const SWALLOW: &str = "((on) => {
 /// Shift or the middle button as a `_blank` link, which the popup blocker counts
 /// like any other. Firefox would open it as a second tab of the window, and one
 /// with Shift without naming its opener. The handler comes last at every node on
-/// the event's way, so the page can prevent the click or stop it anywhere; one it
-/// stops with `stopImmediatePropagation` stays Firefox's, and so does one in a
-/// closed shadow root or in a sandboxed frame that may open no page. The page
-/// hears nothing of [`Held::keys`].
+/// the event's way, so the page can prevent the click or stop it. Firefox still
+/// opens the link in a closed shadow root or a sandboxed frame, and of a click
+/// that the page stops with `stopImmediatePropagation` or on its way down at the
+/// window. The page hears nothing of [`Held::keys`].
 pub(crate) const LINKS: &str = "(() => {
     globalThis.clastHideKey ??= (event) => {
         if (!event.isTrusted || !['ControlRight', 'ShiftRight'].includes(event.code)) return;
@@ -251,7 +251,7 @@ pub(crate) const LINKS: &str = "(() => {
         if (['INPUT', 'TEXTAREA'].includes(target.tagName)) return;
         const href = (node) => node.getAttribute('href') ?? node.getAttribute('xlink:href');
         const link = path.find((node) => ['a', 'area'].includes(node.localName) && href(node) !== null);
-        if (!link || sandboxed()) return;
+        if (!link) return;
         // The click before, if its page stopped it. One that is still under way
         // had this one made.
         if (!globalThis.clastLink?.event.eventPhase) globalThis.clastLink?.over.abort();
@@ -267,8 +267,13 @@ pub(crate) const LINKS: &str = "(() => {
             const url = URL.parse(href(link), link.baseURI);
             if (now.defaultPrevented || href(link) === null) return;
             if (!url || url.protocol === 'javascript:') return;
+            // The frame may open no page itself. One it did open is the click's.
+            if (sandboxed()) {
+                if (!navigator.userActivation.isActive) now.preventDefault();
+                return;
+            }
             now.preventDefault();
-            const open = document.createElement('a');
+            const open = document.createElementNS('http://www.w3.org/1999/xhtml', 'a');
             open.href = url.href;
             open.target = '_blank';
             open.rel = link.relList?.contains('noreferrer') ? 'noreferrer' : 'noopener';
