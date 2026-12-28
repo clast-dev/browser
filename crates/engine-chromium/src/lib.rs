@@ -4240,10 +4240,23 @@ impl Shared {
             let sizing = tab.sizing.lock().await;
             (sizing.explicit == size, sizing.unsure)
         };
-        if size.is_none() || has_size().await == (true, false) {
+        tokio::pin!(gone);
+        if size.is_none() {
+            return self.override_device(tab, device).await;
+        }
+        let now = tokio::select! {
+            biased;
+            () = &mut gone => {
+                return Err(EngineError::Engine("nobody waits for the device".into()));
+            }
+            now = has_size() => now,
+        };
+        if now == (true, false) {
             return self.override_device(tab, device).await;
         }
         refuse_open(&tab.revision.dialog())?;
+        // Chromium would take the size for the page that comes back.
+        self.cdp.page_gone(&tab.session).map_err(engine)?;
         let sized = self.override_viewport(tab, size, gone).await;
         let rest = match sized {
             // It began, so it goes on: a preset is one change.
@@ -4251,11 +4264,9 @@ impl Shared {
                 let rest = self.override_device(tab, device);
                 clast_browser_engine::checking_start(|| Ok(()), rest).await
             }
-            Err(e @ (EngineError::DialogOpen(_) | EngineError::DialogOpened(_)))
-                if has_size().await != (false, false) =>
-            {
-                Err(e)
-            }
+            // Kept by now, or sent when the dialog cut its reply short.
+            Err(e @ EngineError::DialogOpen(_)) if has_size().await.0 => Err(e),
+            Err(e @ EngineError::DialogOpened(_)) if has_size().await != (false, false) => Err(e),
             Err(e) => return Err(e),
         };
         rest.map_err(|e| {

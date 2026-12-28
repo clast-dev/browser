@@ -384,7 +384,8 @@ impl Gesture {
             // Only a tap lets a page open a tab, as in Chromium: no touch
             // that is still down, moved or was cancelled.
             (crate::touch::METHOD, Some("touchStart"), _) => Self::Touching,
-            (crate::touch::METHOD, Some("touchEnd"), Self::Touching) => {
+            // A key pressed beside the finger may have made it fresh already.
+            (crate::touch::METHOD, Some("touchEnd"), Self::Touching | Self::Fresh(..)) => {
                 Self::Fresh(Instant::now(), behind)
             }
             (crate::touch::METHOD, ..) => Self::None,
@@ -2436,6 +2437,15 @@ pub(crate) mod tests {
             }
             assert_eq!(gesture.take(true), opens, "{kinds:?}");
         }
+        let mut gesture = Gesture::default();
+        for (method, params) in [
+            touch("touchStart", 0),
+            key("rawKeyDown", 0),
+            touch("touchEnd", platform),
+        ] {
+            gesture.sent(method, &params);
+        }
+        assert_eq!(gesture.take(true), Some(true), "a key beside the finger");
         let mut old = Gesture::Fresh(Instant::now() - GESTURE_LASTS, false);
         old.sent("Input.dispatchMouseEvent", &json!({ "type": "mouseMoved" }));
         assert_eq!(old.take(true), None);

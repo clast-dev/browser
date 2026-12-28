@@ -993,6 +993,9 @@ fn device_options<'a>(options: &[&'a str]) -> Result<(Option<&'a str>, DeviceEmu
     };
     let mut device = DeviceEmulation::default();
     while let [flag, rest @ ..] = flags {
+        if !matches!(*flag, "--touch" | "--user-agent") {
+            return Err(Error::Protocol(format!("unknown device option {flag}")));
+        }
         let [value, rest @ ..] = rest else {
             return Err(Error::Protocol(format!("{flag} needs a value")));
         };
@@ -1005,9 +1008,7 @@ fn device_options<'a>(options: &[&'a str]) -> Result<(Option<&'a str>, DeviceEmu
                 device.user_agent = Some(serde_json::from_value((*value).into()).map_err(bad)?);
             }
             _ => {
-                return Err(Error::Protocol(format!(
-                    "unknown or repeated device option {flag}"
-                )));
+                return Err(Error::Protocol(format!("repeated device option {flag}")));
             }
         }
         flags = rest;

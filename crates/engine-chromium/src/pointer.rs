@@ -350,7 +350,10 @@ impl Shared {
             }
         };
         let geometry = |place: bool| json!([points, frame.border, frame.frac, place]);
-        self.reveal(tab, r, &element, geometry(false)).await?;
+        // Under a held finger that would undo what it scrolled.
+        if !(finger && matches!(pointer, Pointer::Move(_) | Pointer::Up(_))) {
+            self.reveal(tab, r, &element, geometry(false)).await?;
+        }
         // Scrolling can change the layout (a scroll handler resizing the
         // element): map the points again, and place them, hit-test them and
         // read the frame they rest on in that same run.

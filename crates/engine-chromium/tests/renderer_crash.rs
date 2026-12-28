@@ -10,7 +10,7 @@ use clast_browser_engine::request_rules::RuleChange;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
     Area, Context, DeviceEmulation, DriveInput, Engine, EngineError, PageScriptValue, TabId, Touch,
-    UserAgent,
+    UserAgent, Viewport,
 };
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -372,24 +372,28 @@ async fn a_device_outlives_a_crash_but_not_a_refused_change_of_it() {
         touch: None,
         user_agent: Some(UserAgent::Mobile),
     };
-    context.emulate_device(&tab, None, mobile).await.unwrap();
+    let desk = Some(Viewport::new(1000, 700, 1.0));
+    context.emulate_device(&tab, desk, mobile).await.unwrap();
     kill_renderers(&chromium);
     crash_reported().await;
     let touch = DeviceEmulation {
         touch: Some(Touch::On),
         user_agent: Some(UserAgent::Default),
     };
-    let refused = context.emulate_device(&tab, None, touch).await;
-    assert!(
-        matches!(refused, Err(EngineError::PageCrashed)),
-        "{refused:?}"
-    );
+    for size in [None, Some(Viewport::new(400, 800, 1.0))] {
+        let refused = context.emulate_device(&tab, size, touch).await;
+        assert!(
+            matches!(refused, Err(EngineError::PageCrashed)),
+            "{refused:?}"
+        );
+    }
     past_the_crash(async || context.navigate(&tab, &url).await).await;
-    let read = "[navigator.maxTouchPoints, navigator.userAgent.includes('Mobile')].join()";
+    let read =
+        "[navigator.maxTouchPoints, navigator.userAgent.includes('Mobile'), innerWidth].join()";
     let within = Duration::from_secs(5);
     let (_, device) = context.run_page_script(&tab, read, within).await.unwrap();
     assert!(
-        matches!(&device, PageScriptValue::Returned(v) if v == "0,true"),
+        matches!(&device, PageScriptValue::Returned(v) if v == "0,true,1000"),
         "{device:?}"
     );
     // A tap would fail or go unheard: the click is the mouse's.

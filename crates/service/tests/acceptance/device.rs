@@ -219,6 +219,37 @@ async fn a_phone_preset_taps_swipes_and_asks_as_a_phone_in_one_tab() {
     step(&mut ws, Gesture::Up { x: 120.0, y: 20.0 })
         .await
         .unwrap();
+    shows(&mut ws, &tab, &["taps 3"]).await;
+    // A finger that scrolls takes the element along. A lift at a point that
+    // is out of view by then is refused instead of scrolling back to it.
+    let hold = async |ws: &mut Client, gesture| {
+        let done = ws.pointer(&tab, &row, gesture, Origin::Border, Unit::Px);
+        done.await.map(drop)
+    };
+    hold(&mut ws, Gesture::Down { x: 100.0, y: 330.0 })
+        .await
+        .unwrap();
+    hold(&mut ws, Gesture::Move { x: 100.0, y: 230.0 })
+        .await
+        .unwrap();
+    let scrolled = async |ws: &mut Client| loop {
+        let page = shows(ws, &tab, &["list at"]).await;
+        if list_at(&page) > at + 50 {
+            break list_at(&page);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let within = Duration::from_secs(10);
+    let now = tokio::time::timeout(within, scrolled(&mut ws))
+        .await
+        .unwrap();
+    let out_of_view = Gesture::Up { x: 100.0, y: 10.0 };
+    let refused = hold(&mut ws, out_of_view).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::OutsideBox), "{refused}");
+    let page = shows(&mut ws, &tab, &["list at"]).await;
+    assert!((list_at(&page) - now).abs() <= 60, "{now}: {page}");
+    let y = now as f64 + 60.0;
+    hold(&mut ws, Gesture::Up { x: 100.0, y }).await.unwrap();
     let before = shows(&mut ws, &tab, &["taps 3"]).await;
     // What only a mouse can do is refused, and the page gets nothing.
     for mouse in [
