@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
     AnchorLookup, BrowserMode, Client, CloseReason, DriveInput, Error, ErrorCode, Event, Gesture,
-    Origin, SnapshotScope, Target, Unit, Watch, WorkspaceEngine, WorkspaceOptions,
+    Origin, Press, SnapshotScope, Target, Unit, Watch, WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit, watch};
@@ -1500,6 +1500,60 @@ async fn a_stuck_frame_holds_up_no_input_to_a_watched_firefox_tab() {
     let page = agent.snapshot(&tab).await.unwrap().content.text;
     assert!(page.contains("round 2 and on"), "{page}");
     println!("input beside the stuck frame: {took:?}");
+}
+
+/// #1100: a person's middle click and one with Ctrl each open a tab of the
+/// session. A hosted tab whose host cannot take them says so.
+#[tokio::test]
+async fn a_person_opens_links_of_a_firefox_tab_in_tabs_of_its_session() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut owner = Client::connect(&service.socket, &service.owner_token())
+        .await
+        .unwrap();
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Firefox))
+        .await
+        .unwrap();
+    let session = &grant.workspace;
+    let mut agent = Client::connect(&service.socket, &grant.token)
+        .await
+        .unwrap();
+    let page = format!(
+        "data:text/html,<body style='margin:0'>\
+         <a style='display:block;height:40px' href='{base}/editing.html'>link</a>"
+    );
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let state = owner.browser().watched_dialog(session, &tab).await.unwrap();
+    assert!(state.middle_click);
+    let middle = Press {
+        middle: true,
+        ..Press::default()
+    };
+    let held = Press {
+        platform: true,
+        ..Press::default()
+    };
+    for (count, press) in [(2, middle), (3, held)] {
+        let click = DriveInput::Click {
+            x: 20.0,
+            y: 20.0,
+            count: 1,
+            extend: false,
+        };
+        let sent = owner.browser().drive_press(session, &tab, click, press);
+        sent.await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let tabs = agent.list_tabs().await.unwrap();
+            let opened = tabs.iter().filter(|t| t.title.text == "Editing").count();
+            if tabs.len() == count && opened == count - 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{tabs:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    owner.browser().drive_end(session, &tab).await.unwrap();
 }
 
 /// Waits until the tab's page has the title `wanted`.

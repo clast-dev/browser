@@ -23,10 +23,11 @@ use clast_browser_engine::{
     CloseReason, ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, Dialog,
     DialogKind, DriveInput, Driven, EVENT_BUFFER, ElementShot, Engine, EngineError, HeldByApp,
     HeldKey, InspectOptions, InspectTarget, Inspected, Level, LoadState, Located, LoginBinding,
-    LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Recorded, Refusal,
-    RequestDetails, RequestStep, ResponseBody, Result, Screenshot, SelectedOption, SentBody,
-    ShownText, StartCheck, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
-    TabObserver, TabStats, Traffic, TrafficPoint, UploadFile, Usage, from_page_json,
+    LoginField, NetworkRequest, PageSnapshot, PickedRefs, PointFrame, Pointer, Press, Recorded,
+    Refusal, RequestDetails, RequestStep, ResponseBody, Result, Screenshot, SelectedOption,
+    SentBody, ShownText, StartCheck, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    TabLifecycleEvent, TabObserver, TabStats, Traffic, TrafficPoint, UploadFile, Usage,
+    from_page_json,
 };
 use clast_browser_protocol::{self as wire, SECRET_MARK};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -122,6 +123,7 @@ const DECLARABLE: &[Capability] = &[
     Capability::SelectTab,
     Capability::SiteCookies,
     Capability::Drive,
+    Capability::DrivePress,
     Capability::Downloads,
     Capability::FilePicker,
 ];
@@ -1531,21 +1533,36 @@ impl HostedContext {
         &self,
         tab: &TabId,
         input: &DriveInput,
+        mut press: Press,
         popups: bool,
         undo: bool,
     ) -> Result<Driven> {
         let mut input = drive::wire_input(input);
-        if let wire::DriveInput::Click { extend, .. } = &mut input {
+        let declares = |capability| {
             let st = self.shared.lock();
-            *extend &= st
-                .host
+            st.host
                 .as_ref()
-                .is_some_and(|host| host.capabilities.contains(&Capability::PickExtend));
+                .is_some_and(|host| host.capabilities.contains(&capability))
+        };
+        if let wire::DriveInput::Click { extend, .. } = &mut input {
+            *extend &= declares(Capability::PickExtend);
+        }
+        if press != Press::default() && !declares(Capability::DrivePress) {
+            if press.middle {
+                return Err(EngineError::Unsupported(Capability::DrivePress));
+            }
+            press = Press::default();
         }
         let op = wire::HostOp::Drive {
             input,
             popups,
             undo,
+            press: wire::Press {
+                middle: press.middle,
+                platform: press.platform,
+                shift: press.shift,
+                key: press.key,
+            },
         };
         match self.page_call(tab, op).await?.result {
             wire::HostResult::Done => Ok(Driven::Done),
@@ -2786,15 +2803,26 @@ impl Context for HostedContext {
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.drive_call(tab, input, false, false).await
+        self.drive_press(tab, input, Press::default(), false).await
     }
 
     async fn undo(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.drive_call(tab, input, false, true).await
+        self.drive_call(tab, input, Press::default(), false, true)
+            .await
     }
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.drive_call(tab, input, true, false).await
+        self.drive_press(tab, input, Press::default(), true).await
+    }
+
+    async fn drive_press(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+        press: Press,
+        popups: bool,
+    ) -> Result<Driven> {
+        self.drive_call(tab, input, press, popups, false).await
     }
 
     async fn viewport(&self, tab: &TabId) -> Result<[f64; 2]> {
@@ -4110,6 +4138,61 @@ mod tests {
             assert_eq!(extend, declares);
             host.reply(call, 1, done());
             driving.await.unwrap().unwrap();
+        }
+    }
+
+    /// A host from before `press` would click the left button for the middle
+    /// one, so it gets no such click, and none with keys.
+    #[tokio::test]
+    async fn only_a_host_that_declares_drive_press_gets_keys_and_the_middle_button() {
+        let (ctx, first, tab) = with_tab(Timing::default()).await;
+        drop(first);
+        let click = DriveInput::Click {
+            at: [1., 2.],
+            count: 1,
+            extend: false,
+        };
+        let middle = Press {
+            middle: true,
+            ..Press::default()
+        };
+        let keys = Press {
+            platform: true,
+            shift: true,
+            ..Press::default()
+        };
+        for declares in [false, true] {
+            let mut names = vec!["open".to_owned(), "drive".to_owned()];
+            names.extend(declares.then(|| "drive_press".to_owned()));
+            let mut host = ctx.attach("firefox", &names).unwrap();
+            let (reopen, _) = written(&mut host).await.unwrap();
+            host.reply(reopen, 1, done());
+            for (press, reaches) in [(middle, declares), (keys, true)] {
+                let driving = tokio::spawn({
+                    let (ctx, tab, click) = (ctx.clone(), tab.clone(), click.clone());
+                    async move { ctx.drive_press(&tab, &click, press, false).await }
+                });
+                if !reaches {
+                    let refused = driving.await.unwrap().unwrap_err();
+                    let missing = EngineError::Unsupported(Capability::DrivePress);
+                    assert_eq!(refused.to_string(), missing.to_string());
+                    continue;
+                }
+                let (call, op) = written(&mut host).await.unwrap();
+                let wire::HostOp::Drive { press: sent, .. } = op else {
+                    panic!("{op:?}");
+                };
+                let wanted = wire::Press {
+                    middle: press.middle,
+                    platform: press.platform,
+                    shift: press.shift,
+                    key: press.key,
+                };
+                let plain = wire::Press::default();
+                assert_eq!(sent, if declares { wanted } else { plain });
+                host.reply(call, 1, done());
+                driving.await.unwrap().unwrap();
+            }
         }
     }
 

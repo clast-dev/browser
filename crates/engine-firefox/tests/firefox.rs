@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clast_browser_engine::{
     AnchorMatch, Area, Context, Dialog, DialogKind, DriveInput, Driven, Engine, EngineError, Level,
-    Popup, TabEventKind, TabId,
+    Popup, Press, TabEventKind, TabId,
 };
 use clast_browser_engine_chromium::default_cache_dir;
 use clast_browser_engine_firefox::FirefoxContext;
@@ -1540,6 +1540,241 @@ async fn a_popup_and_its_opener_get_their_own_mouse_events() {
     send(&context, &opener, hover).await;
     let hovered = &format!("{CLICKED} mousemove");
     titles(&context, [&opener, &popup], [hovered, CLICKED]).await;
+}
+
+const PLAIN: Press = Press {
+    middle: false,
+    platform: false,
+    shift: false,
+    key: false,
+};
+const CTRL: Press = Press {
+    platform: true,
+    ..PLAIN
+};
+const SHIFT: Press = Press {
+    shift: true,
+    ..PLAIN
+};
+const MIDDLE: Press = Press {
+    middle: true,
+    ..PLAIN
+};
+
+async fn click_with(context: &FirefoxContext, tab: &TabId, at: [f64; 2], press: Press) {
+    let click = DriveInput::Click {
+        at,
+        count: 1,
+        extend: false,
+    };
+    let sent = context.drive_press(tab, &click, press, true);
+    assert_eq!(sent.await.unwrap(), Driven::Done);
+}
+
+/// The titles of the tabs that a click in `opener` opened, closed again: as many
+/// as `count`, or more that come within a moment.
+async fn opened_by(context: &FirefoxContext, opener: &TabId, count: usize) -> Vec<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let opened = async || {
+        let mut tabs = context.list_tabs().await.unwrap();
+        tabs.retain(|(_, info)| info.opener.is_some());
+        tabs
+    };
+    let loaded = |title: &str| title.ends_with("visible") || title.ends_with("hidden");
+    loop {
+        let tabs = opened().await;
+        if tabs.len() >= count && tabs.iter().all(|(_, info)| loaded(&info.title)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{tabs:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut titles = Vec::new();
+    for (tab, info) in opened().await {
+        assert_eq!(info.opener.as_ref(), Some(opener), "{}", info.title);
+        titles.push(info.title);
+        context.close_tab(&tab).await.unwrap();
+    }
+    titles
+}
+
+/// Serves `click-keys.html`; the address, and what a click asked for.
+async fn click_page() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let asks = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]);
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            if let Some((_, name)) = path.split_once('?') {
+                asks.lock().unwrap().push(name.to_owned());
+            }
+            let (kind, body) = match path {
+                "/drawing" => (
+                    "image/svg+xml",
+                    "<svg xmlns='http://www.w3.org/2000/svg'><a href='/?inside'>\
+                     <rect width='300' height='40'/></a></svg>",
+                ),
+                _ => ("text/html", include_str!("click-keys.html")),
+            };
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close");
+            let page = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(page.as_bytes()).await;
+        }
+    });
+    (url, asked)
+}
+
+/// #1100: one tab for a click, in a window of its own, as its page says. A page
+/// that is no tab would be asked for too.
+#[tokio::test]
+async fn a_click_with_keys_or_the_middle_button_opens_one_tab() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let (page, asked) = click_page().await;
+    let tab = context.open_tab(Some(&page)).await.unwrap();
+    let both = Press {
+        shift: true,
+        ..CTRL
+    };
+    for (row, press, wanted) in [
+        (0, CTRL, Some("link")),
+        (0, MIDDLE, Some("link")),
+        (0, SHIFT, Some("link")),
+        (0, both, Some("link")),
+        (1, CTRL, Some("own")),
+        (1, MIDDLE, None),
+        // The page used up the click.
+        (2, CTRL, Some("own")),
+        (3, PLAIN, Some("scripted")),
+        (4, CTRL, Some("stopped")),
+        (5, CTRL, None),
+        (6, CTRL, None),
+        (7, CTRL, Some("drawn")),
+        (8, CTRL, Some("link")),
+        (9, CTRL, Some("late")),
+    ] {
+        click_with(&context, &tab, [20.0, 20.0 + 40.0 * f64::from(row)], press).await;
+        let opened = opened_by(&context, &tab, wanted.iter().len()).await;
+        let shown = wanted.map(|name| format!("{name} visible"));
+        assert_eq!(opened, Vec::from_iter(shown), "row {row}, {press:?}");
+        let asked = std::mem::take(&mut *asked.lock().unwrap());
+        assert_eq!(asked, Vec::from_iter(wanted), "row {row}, {press:?}");
+    }
+    let drawing = format!("{page}drawing");
+    let drawing = context.open_tab(Some(&drawing)).await.unwrap();
+    click_with(&context, &drawing, [20.0, 20.0], CTRL).await;
+    let opened = opened_by(&context, &drawing, 1).await;
+    assert_eq!(opened, ["inside visible"]);
+}
+
+#[tokio::test]
+async fn a_page_hears_the_keys_held_with_a_press_and_no_key_of_their_own() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = format!(
+        "file://{}/tests/click-keys.html",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let tab = context.open_tab(Some(&page)).await.unwrap();
+    let text = |x| [x, 260.0];
+    let down = |x| DriveInput::Down {
+        at: text(x),
+        count: 1,
+    };
+    let up = |x| DriveInput::Up {
+        at: text(x),
+        count: 1,
+    };
+    let mut heard = Vec::new();
+    for (input, press, tells) in [
+        (down(3.0), PLAIN, "mousedown"),
+        (up(3.0), PLAIN, "mouseup click"),
+        (down(135.0), SHIFT, "mousedown+shift"),
+        (up(135.0), SHIFT, "mouseup+shift click+shift"),
+    ] {
+        context
+            .drive_press(&tab, &input, press, true)
+            .await
+            .unwrap();
+        heard.push(tells);
+        titles(&context, [&tab], [&heard.join(" ")]).await;
+    }
+    let copied = send(&context, &tab, DriveInput::Copy { cut: false }).await;
+    assert_eq!(copied, Driven::Text("alpha bravo".into()));
+
+    click_with(&context, &tab, text(3.0), CTRL).await;
+    heard.push("mousedown+ctrl mouseup+ctrl click+ctrl");
+    click_with(&context, &tab, text(3.0), MIDDLE).await;
+    heard.push("mousedown mouseup auxclick");
+    let typed = Press { key: true, ..SHIFT };
+    let letter = DriveInput::Text("A".into());
+    context
+        .drive_press(&tab, &letter, typed, true)
+        .await
+        .unwrap();
+    heard.push("keydown keyup");
+    // The middle button found no key down, nor does an agent's click.
+    let shot = context.snapshot(&tab).await.unwrap().text;
+    let button = ref_of(&shot, "button");
+    context.click(&tab, &button).await.unwrap();
+    heard.push("click");
+    titles(&context, [&tab], [&heard.join(" ")]).await;
+    let popup = opened_by(&context, &tab, 1).await;
+    assert_eq!(popup, ["own visible"]);
+}
+
+#[tokio::test]
+async fn a_link_in_a_frame_opens_one_tab_for_a_click_with_keys() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let page = "<body style='margin:0'><iframe style='border:0'></iframe>";
+    let frame = "<title>none</title><body style='margin:0'>\
+        <a style='display:block;height:40px' href=/frame>link</a>\
+        <a style='display:block;height:40px' href=/frame onclick=\"window.open('/frame')\">both</a>\
+        <script>if (top === window) document.title = 'link ' + document.visibilityState</script>";
+    let tab = context
+        .open_tab(Some(&serve_framed(page, frame).await))
+        .await
+        .unwrap();
+    // A frame that may open no page: Firefox opens it, in the same window.
+    let sandboxed = page.replace("<iframe", "<iframe sandbox='allow-scripts'");
+    let sandboxed = serve_framed(&sandboxed, frame).await;
+    let sandboxed = context.open_tab(Some(&sandboxed)).await.unwrap();
+    for press in [CTRL, MIDDLE] {
+        click_with(&context, &tab, [20.0, 20.0], press).await;
+        assert_eq!(opened_by(&context, &tab, 1).await, ["link visible"]);
+        click_with(&context, &sandboxed, [20.0, 20.0], press).await;
+        let opened = opened_by(&context, &sandboxed, 1).await;
+        assert!(
+            opened.len() == 1 && opened[0].starts_with("link "),
+            "{opened:?}"
+        );
+    }
+    // Firefox names no opener for this one.
+    let before = context.list_tabs().await.unwrap().len();
+    click_with(&context, &sandboxed, [20.0, 20.0], SHIFT).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while context.list_tabs().await.unwrap().len() != before + 1 {
+        assert!(std::time::Instant::now() < deadline, "no tab for Shift");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A frame that may open pages gets one, too, when it opens its own.
+    let opens = page.replace("<iframe", "<iframe sandbox='allow-scripts allow-popups'");
+    let opens = context
+        .open_tab(Some(&serve_framed(&opens, frame).await))
+        .await
+        .unwrap();
+    for tab in [&tab, &opens] {
+        click_with(&context, tab, [20.0, 60.0], CTRL).await;
+        assert_eq!(opened_by(&context, tab, 1).await.len(), 1);
+    }
 }
 
 /// A popup that asks for a small window is a tab like any other, and the next

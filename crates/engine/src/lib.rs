@@ -2099,8 +2099,8 @@ pub trait Context: Send + Sync + 'static {
     }
 
     /// [`Context::drive`], or with `popups` [`Context::drive_popups`], for an
-    /// input that `press` tells more about. An engine without this presses
-    /// plainly, and refuses the middle button.
+    /// input that `press` tells more about. An engine without
+    /// [`Capability::DrivePress`] presses plainly, and refuses the middle button.
     fn drive_press(
         &self,
         tab: &TabId,
