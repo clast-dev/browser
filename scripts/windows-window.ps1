@@ -154,6 +154,13 @@ function FindPage {
   @{ Scale = $scale; Right = $at.X + $x.Maximum + 1 + 24 * $scale; Top = $at.Y + $y.Minimum - 20 * $scale }
 }
 
+# The size of the window's own area.
+function ClientSize { $size = [Box]::new(); [void][Desk]::GetClientRect($script:window, [ref]$size); $size }
+
+# Clicks what the sidebar has at its foot: `$x` from its left, `$up` from the
+# window's lower edge.
+function ClickFoot($x, $up) { ClickAt $x ((ClientSize).B - $up) }
+
 # Clicks the page's point: `$x` CSS pixels from its left, `$y` from its top.
 function ClickPage($x, $y) {
   $page = FindPage
@@ -263,11 +270,12 @@ try {
   [void][Desk]::SetForegroundWindow($script:window)
   Start-Sleep 2
   Capture '1-sessions'
-  [Desk]::Press(0x28); [Desk]::Press(0x0D)
+  # The only session's row, above the line with what it costs.
+  ClickFoot 80 90
   Await 'the chosen session shows its tab' { FindPage } | Out-Null
   Capture '2-agent-control'
 
-  ClickAt 160 21
+  ClickAt ((ClientSize).R - 116) 21
   Start-Sleep 1
   $refused = & $exe type $tab $field 'x' 2>&1 | Out-String
   Check 'the agent is refused while the person drives' ($refused -match 'UnderHumanControl') $refused
@@ -319,7 +327,8 @@ try {
   Start-Sleep 1
   Capture '5-resized-and-scrolled'
 
-  ClickAt 150 21
+  # A narrow window has the button in a row under the address.
+  ClickAt ((ClientSize).R - 116) 60
   Start-Sleep 1
   $page = Browser snapshot $tab
   Set-Content "$out/page.txt" $page
@@ -328,9 +337,11 @@ try {
   Browser type $tab (Field $page) 'agent again' | Out-Null
   Check 'the agent edits the same tab after the hand back' ((Browser snapshot $tab) -match 'agent again') ''
 
-  # Sessions, then Ctrl+H. Tab goes from the search field to "Last hour".
+  # Home, then the list by its heading, which leaves the session chosen, then
+  # Ctrl+H. Tab goes from the search field to "Last hour".
   ClickAt 50 21
   Start-Sleep 1
+  ClickFoot 30 129
   [Desk]::Press(0x11, 0x48)
   Await 'Ctrl+H opens the history' { $app.Refresh(); $app.MainWindowTitle -match 'History$' } | Out-Null
   Start-Sleep 1
@@ -340,10 +351,11 @@ try {
   Start-Sleep 1
   Capture 'history-cleared'
   [Desk]::Press(0x11, 0x48)
-  Await 'Ctrl+H goes back to the sessions' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
+  Await 'Ctrl+H goes back to the start page' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
   Capture 'history-closed'
 
   # The second reading, after 5 seconds, is the first with a CPU share.
+  ClickFoot 30 129
   [Desk]::Press(0x11, 0x55)
   Await 'Ctrl+U opens the usage' { $app.Refresh(); $app.MainWindowTitle -match 'Usage$' } | Out-Null
   Start-Sleep 8
@@ -352,7 +364,7 @@ try {
   Await 'the gauge shows CPU and RAM from now on' { (Get-Content "$state/usage-indicator" -ErrorAction SilentlyContinue) -eq 'Both false' } | Out-Null
   Capture 'usage-both'
   [Desk]::Press(0x1B)
-  Await 'Escape goes back to the sessions' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
+  Await 'Escape goes back to the start page' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
 
   # Tab reaches the search, and "most" with Enter the loaded-tab limit.
   [Desk]::Press(0x11, 0xBC)
@@ -375,6 +387,7 @@ try {
 
   # The session the person came from is still the chosen one.
   Start-Sleep 2
+  ClickFoot 30 129
   [Desk]::Press(0x2E)
   Await 'Delete ends the chosen session' { (Browser sessions list) -match '\bending\b' } | Out-Null
   Capture 'session-ended'
