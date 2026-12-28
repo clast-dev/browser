@@ -1344,6 +1344,7 @@ mod tests {
             remaining_ms: 30_000,
             received: std::time::Instant::now(),
             deadline_mono_ms: None,
+            grant: None,
             call: HostOp::PickCancel,
         };
         let id = |call: Option<HostCall>| call.map(|call| call.id);

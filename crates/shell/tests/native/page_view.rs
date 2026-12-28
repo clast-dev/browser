@@ -676,6 +676,9 @@ async fn serve_fixtures() -> Fixtures {
                         "<p id='hits'>0</p><script>pad.onclick = () => ",
                         "hits.textContent = 1 + +hits.textContent</script>",
                     ),
+                    Some("/opens-pad") => {
+                        "<!doctype html><title>Opens</title><a href=/pad target=_blank>Open a pad</a>"
+                    }
                     Some("/ref-cursor") => concat!(
                         "<!doctype html><title>Ref cursor</title><style>",
                         "body { margin: 0; padding: 24px; font: 16px system-ui }",
@@ -4661,6 +4664,188 @@ async fn takeover_and_hand_back(
         .unwrap()
 }
 
+/// Opens the menu of the sidebar's tab row `index`.
+fn right_click_row(cx: &mut AsyncApp, window: ShellWindow, index: u32) {
+    // A synthetic AppKit right mouse event still reports button number zero.
+    window
+        .update(cx, |_, window, cx| {
+            let position = point(px(25.), px(tab_row(index) as f32));
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Right,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+}
+
+/// #603: Stop Sharing takes the pointer of the shared tab's agent out of the
+/// tab its page opened, and leaves another agent's, there and in a tab of
+/// its own.
+async fn stop_sharing_takes_only_that_agents_pointer(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    socket: PathBuf,
+    runtime: &tokio::runtime::Runtime,
+) {
+    let chrome = window
+        .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
+        .unwrap();
+    let native = chrome.window().unwrap();
+    let shown = |cx: &mut AsyncApp| cx.read_entity(shell, |shell, _| shell.agent_cursor());
+    let at = |tab: &Tab, x: f64| {
+        Some(AgentCursorState {
+            tab: tab.clone(),
+            at: [x, 100.],
+            pressed: false,
+        })
+    };
+    async fn hover(agent: &mut Client, tab: &Tab, x: f64) {
+        let snapshot = agent.snapshot(tab).await.unwrap();
+        let pad = snapshot_ref(&snapshot, "button \"Pad\"").to_owned();
+        let hover = Gesture::Hover { x, y: 100. };
+        let hovered = agent.pointer(tab, &pad, hover, Origin::Border, Unit::Px);
+        hovered.await.unwrap();
+    }
+    let (token, before) = cx.read_entity(shell, |shell, _| {
+        (
+            shell.workspace_token().unwrap().to_owned(),
+            shell.frame().active().unwrap().tab.clone(),
+        )
+    });
+    let (path, urls) = (
+        socket.clone(),
+        ["opens-pad", "pad"].map(|p| fixtures.url(p)),
+    );
+    let (mut other, root, own) = runtime
+        .spawn(async move {
+            let mut other = Client::connect(path, &token).await.unwrap();
+            let root = other.open_tab(Some(&urls[0])).await.unwrap();
+            let own = other.open_tab(Some(&urls[1])).await.unwrap();
+            (other, root, own)
+        })
+        .await
+        .unwrap();
+    let row = wait_for(cx, "the shared tab's row", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let mut rows = shell.frame().tabs().iter();
+            rows.position(|row| row.tab == root)
+        })
+    })
+    .await;
+    let row = u32::try_from(row).unwrap();
+
+    let mut opened = vec![root.clone(), own.clone()];
+    for another in ["in the opened tab", "in its own tab", "nowhere"] {
+        let mut clipboard = Clipboard::save();
+        clipboard.write("");
+        type_into_next_menu(&native, &[("c", 8)], "Copy for Agent");
+        right_click_row(cx, window, row);
+        let text = wait_for(cx, "the copied code", |_| clipboard.copied_code()).await;
+        drop(clipboard);
+        let line = text.lines().next().unwrap();
+        let code = line.strip_prefix("/clast-browser claim ").unwrap();
+        let (code, path, shared) = (code.to_owned(), socket.clone(), root.clone());
+        let known = opened.clone();
+        let (child, back) = runtime
+            .spawn(async move {
+                let mut agent = Client::claim_tab(&path, &code).await.unwrap();
+                let snapshot = agent.snapshot(&shared).await.unwrap();
+                let link = snapshot_ref(&snapshot, "link \"Open a pad\"").to_owned();
+                agent.click(&shared, &link).await.unwrap();
+                let child = tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        let tabs = agent.list_tabs().await.unwrap();
+                        for entry in tabs {
+                            if entry.url.ends_with("/pad") && !known.contains(&entry.tab) {
+                                return entry.tab;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+                let child = child.await.expect("the link opens a tab");
+                other.select_tab(&child).await.unwrap();
+                hover(&mut agent, &child, 40.).await;
+                (child, other)
+            })
+            .await
+            .unwrap();
+        other = back;
+        opened.push(child.clone());
+        assert_eq!(shown(cx), at(&child, 40.));
+        let kept = match another {
+            "in the opened tab" => Some(child),
+            "in its own tab" => Some(own.clone()),
+            _ => None,
+        };
+        if let Some(tab) = kept.clone() {
+            other = runtime
+                .spawn(async move {
+                    other.select_tab(&tab).await.unwrap();
+                    hover(&mut other, &tab, 90.).await;
+                    other
+                })
+                .await
+                .unwrap();
+        }
+        let has_agent = |cx: &mut AsyncApp| {
+            cx.read_entity(shell, |shell, _| {
+                let mut rows = shell.frame().tabs().iter();
+                rows.any(|row| row.tab == root && row.agent.is_some())
+            })
+        };
+        wait_for(cx, "the shared tab's agent", |cx| {
+            has_agent(cx).then_some(())
+        })
+        .await;
+        type_into_next_menu(&native, &[("s", 1)], "Stop Sharing");
+        right_click_row(cx, window, row);
+        wait_for(cx, "the shared tab to lose its agent", |cx| {
+            (!has_agent(cx)).then_some(())
+        })
+        .await;
+        // The service tells the app of the grant's end before the row's
+        // change, and the app takes its calls in order: this one came later.
+        let tab = root.clone();
+        other = runtime
+            .spawn(async move {
+                other.snapshot(&tab).await.unwrap();
+                other
+            })
+            .await
+            .unwrap();
+        let kept = kept.and_then(|tab| at(&tab, 90.));
+        assert_eq!(shown(cx), kept, "the other agent acted {another}");
+    }
+    runtime
+        .spawn(async move {
+            other.select_tab(&before).await.unwrap();
+            for tab in opened {
+                other.close_tab(&tab).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    println!("ok stop_sharing_takes_only_that_agents_pointer");
+}
+
 async fn closing_window_releases_leases(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -4702,31 +4887,7 @@ async fn closing_window_releases_leases(
     wait_for_lease(cx, &shell, &active, true).await;
     // The row's menu is native: typing picks its item by title.
     let items = type_into_next_menu(&native, &[("t", 17)], "Take control");
-    // A synthetic AppKit right mouse event still reports button number zero.
-    window
-        .update(cx, |_, window, cx| {
-            let position = point(px(25.), px(tab_row(0) as f32));
-            window.dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    button: MouseButton::Right,
-                    position,
-                    modifiers: Default::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }),
-                cx,
-            );
-            window.dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    button: MouseButton::Right,
-                    position,
-                    modifiers: Default::default(),
-                    click_count: 1,
-                }),
-                cx,
-            );
-        })
-        .unwrap();
+    right_click_row(cx, window, 0);
     wait_for_lease(cx, &shell, &other, true).await;
     assert_eq!(items.take(), ["Take control", "Copy for Agent"]);
 
@@ -5505,6 +5666,15 @@ async fn check_shell_page(
     }
     agent_cursor_follows_the_agents_pointer(cx, window, &shell, &fixtures, socket.clone(), runtime)
         .await;
+    stop_sharing_takes_only_that_agents_pointer(
+        cx,
+        window,
+        &shell,
+        &fixtures,
+        socket.clone(),
+        runtime,
+    )
+    .await;
     recording_clip::check(cx, window, &shell, &fixtures, &socket, runtime).await;
     closing_window_releases_leases(cx, window, shell, socket, runtime).await;
 }

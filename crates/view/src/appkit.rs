@@ -7,7 +7,8 @@ use clast_browser_engine_webkit::{
     Backstage, LoginEvent, LoginForm, SavedLogins, SignIn, StoreId, WebKitEngine, fill_login,
     inspector, off_screen, persistent_stores, search_link, set_automatic_frame,
 };
-use clast_browser_sdk::{Tab, host::Host};
+use clast_browser_sdk::Tab;
+use clast_browser_sdk::host::{GRANT_ENDED, Host};
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
 use objc2::{MainThreadMarker, sel};
@@ -64,12 +65,20 @@ pub struct AppKitHost {
     task: tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
     logins: tokio::task::JoinHandle<()>,
     workspace: Option<String>,
+    ends_grants: bool,
     store: Option<StoreId>,
 }
 
 /// What the views send themselves rather than through the engine: pointer
-/// input and holds, showing a tab, and what the tab's password fields held.
-const HOST_PROVIDED: &[&str] = &["pointer", "pointer_hold", "select_tab", "hide_held"];
+/// input and holds, showing a tab, what the tab's password fields held, and
+/// whose pointer they show.
+const HOST_PROVIDED: &[&str] = &[
+    "pointer",
+    "pointer_hold",
+    "select_tab",
+    "hide_held",
+    GRANT_ENDED,
+];
 
 /// The hello's capabilities: every operation the WebKit engine implements,
 /// since the views forward those to it, plus [`HOST_PROVIDED`],
@@ -193,6 +202,7 @@ impl AppKitHost {
             }
             let (calls, sender) = Host::connect(socket, &token, "webkit", &declared).await?;
             let workspace = calls.workspace().map(str::to_owned);
+            let ends_grants = calls.ends_grants();
             let (events, receiver) = broadcast::channel(64);
             let _ = events.send(ViewEvent::Attached);
             let logins = context.logins();
@@ -210,6 +220,7 @@ impl AppKitHost {
                 task,
                 logins,
                 workspace,
+                ends_grants,
                 store,
             })
         }
@@ -456,6 +467,13 @@ impl AppKitHost {
         if let Some(views) = self.views.upgrade() {
             views.cursor.clear(&tab.0);
         }
+    }
+
+    /// Whether the agent cursor goes by itself when its agent's grant ends.
+    /// Not with an older service: call [`AppKitHost::clear_agent_cursor`] for
+    /// a tab that lost its agent (`Event::TabAgent`).
+    pub fn ends_agent_cursors(&self) -> bool {
+        self.ends_grants
     }
 
     fn request_sleep(
@@ -772,7 +790,7 @@ mod tests {
         assert_eq!(from_engine, WebKitEngine::available_capabilities());
         for name in HOST_PROVIDED
             .iter()
-            .filter(|n| !["pointer_hold", "hide_held"].contains(n))
+            .filter(|n| !["pointer_hold", "hide_held", GRANT_ENDED].contains(n))
         {
             assert!(declared_capability(name).is_some(), "{name}");
         }

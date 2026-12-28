@@ -481,12 +481,19 @@ impl Access {
     /// none for the workspace's own token.
     fn client(&self) -> Option<&str> {
         match self {
+            Self::Host => Some("host"),
+            _ => self.grant(),
+        }
+    }
+
+    /// The pairing grant it was given.
+    fn grant(&self) -> Option<&str> {
+        match self {
             Self::Paired(grant)
             | Self::Feature(grant)
             | Self::App(grant)
             | Self::Tab { grant, .. } => Some(grant),
-            Self::Host => Some("host"),
-            Self::Agent | Self::Resumed | Self::Owner => None,
+            Self::Agent | Self::Resumed | Self::Host | Self::Owner => None,
         }
     }
 
@@ -967,6 +974,9 @@ struct Stream {
     history: Arc<history::Tabs>,
     /// Its session's identity, which each tab open carries (#907).
     identity: std::sync::OnceLock<Arc<std::sync::Mutex<clast_browser_protocol::SessionIdentity>>>,
+    /// Its workspace's tabs when an app hosts them. The context feeds this
+    /// stream, so it is not kept alive from here.
+    hosted: std::sync::OnceLock<std::sync::Weak<HostedContext>>,
 }
 
 impl Stream {
@@ -990,6 +1000,7 @@ impl Stream {
             tabs: std::sync::OnceLock::new(),
             history: Arc::default(),
             identity: std::sync::OnceLock::new(),
+            hosted: std::sync::OnceLock::new(),
         })
     }
 
@@ -999,7 +1010,18 @@ impl Stream {
 
     /// Takes the marks of `pairing`'s ended grants off the tabs.
     fn drop_ended_marks(&self, pairing: &pairing::Pairing) {
+        // First, so that whoever sees a mark go finds the pointer gone too.
+        for grant in self.marks.ended_callers(pairing) {
+            self.grant_ended(grant);
+        }
         self.marks.drop_ended(pairing, |e| self.send(e));
+    }
+
+    /// Tells the app that hosts the tabs, if one does.
+    fn grant_ended(&self, grant: String) {
+        if let Some(hosted) = self.hosted.get().and_then(std::sync::Weak::upgrade) {
+            hosted.grant_ended(grant);
+        }
     }
 
     /// The same once shares of tabs ended, which can leave notes that no agent
@@ -2966,7 +2988,12 @@ impl Service {
         self.settle_copied(&ws);
         let role = Role::Host {
             workspace: ws.id.clone(),
-            events: vec![clast_browser_protocol::POPUP_REFUSED.into()],
+            events: [
+                clast_browser_protocol::POPUP_REFUSED,
+                clast_browser_protocol::GRANT_ENDED,
+            ]
+            .map(String::from)
+            .into(),
         };
         // The connection must not keep an ended workspace.
         drop(ws);
@@ -3062,6 +3089,7 @@ impl Service {
                         deadline_unix_ms: now + left,
                         remaining_ms: left,
                         deadline_mono_ms: mono.map(|m| m + left),
+                        grant: call.grant,
                         call: call.call,
                     };
                     // A host that stops reading only holds up the calls behind
@@ -4684,7 +4712,13 @@ impl Service {
             };
             return (restored, restarted);
         }
-        let (result, mut reload) = clast_browser_engine::reporting_reload(async {
+        let grant = access.grant().map(str::to_owned);
+        if let Some(grant) = &grant
+            && !ws.events.marks.calls(grant, &ws.pairing)
+        {
+            ws.events.grant_ended(grant.clone());
+        }
+        let running = clast_browser_engine::reporting_reload(async {
             // Before the change, which can close the tab, and after it, which
             // can be what fills a field.
             let journaled = tab_of(&mut op).map(|tab| TabId(tab.clone()));
@@ -4794,8 +4828,8 @@ impl Service {
                 }
             }
             result
-        })
-        .await;
+        });
+        let (result, mut reload) = clast_browser_engine::acting_for(grant, running).await;
         if let Some((tab, grant)) = acts
             && receipts::acted(&result, steps.as_deref())
         {
@@ -8001,6 +8035,7 @@ impl Service {
         tabs: &Arc<std::sync::Mutex<tab_lifecycle::Tabs>>,
     ) -> (Binding<Ctx<DynContext>>, Arc<HostedContext>) {
         let context = Arc::new(HostedContext::new(*lock(&self.host_timing)));
+        let _ = events.hosted.set(Arc::downgrade(&context));
         tab_lifecycle::Tabs::observe(tabs, context.as_ref(), 0, 0);
         // Generation 0 is no browser's: only this context feeds it.
         let ctx = Arc::new(Ctx::Hosted(context.clone()));
