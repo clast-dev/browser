@@ -1769,9 +1769,30 @@ mod tests {
             .read_with(window.cx, |view, _| view.files.clone());
         let folder = window.state.path().to_owned();
         files.update(window.cx, |files, cx| {
-            for request in [1, 2] {
-                files.pretend_saved(request, folder.join(format!("{request}.pdf")), cx);
-            }
+            files.pretend_saving(1, folder.join("1.pdf"), cx);
+            files.pretend_saving(2, folder.join("2.pdf"), cx);
+        });
+        // A download that takes its time gets the whole time too.
+        window
+            .cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        window.cx.run_until_parked();
+        files.update(window.cx, |files, cx| {
+            files.hear(
+                News::Done {
+                    request: 1,
+                    ok: true,
+                },
+                cx,
+            );
+            files.hear(
+                News::Done {
+                    request: 2,
+                    ok: true,
+                },
+                cx,
+            );
         });
         let shows = |seconds| {
             for _ in 0..seconds {

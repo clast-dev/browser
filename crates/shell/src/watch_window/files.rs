@@ -5,7 +5,7 @@
 
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use clast_browser_sdk::{
     AppAnswer, AppHost, AppRequestEnd, AppWant, Endpoint, Error, Event, SecretValue, Tab,
@@ -310,7 +310,7 @@ pub(super) struct Files {
     shown: Option<Tab>,
     /// The item the card is about, and since when.
     front_since: Option<(u64, Instant)>,
-    /// When the press began that is not yet a click.
+    /// When the last press on the card began.
     pressed: Option<Instant>,
 }
 
@@ -471,6 +471,8 @@ impl Files {
         let mut item = self.items.remove(at);
         item.state = state;
         (item.hidden, item.problem, item.dialog) = (false, None, None);
+        // What it says now is new to the person.
+        self.front_since.take_if(|(front, _)| *front == item.id);
         self.items.push(item);
         cx.notify();
     }
@@ -615,7 +617,10 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         let now = cx.background_executor().now();
-        let pressed = self.pressed.take().unwrap_or(now);
+        let pressed = match click {
+            ClickEvent::Mouse(_) => self.pressed.unwrap_or(now),
+            _ => now,
+        };
         let meant = |(front, since): (u64, Instant)| {
             front == id && pressed.saturating_duration_since(since) >= SETTLED_AFTER
         };
@@ -697,9 +702,11 @@ impl Files {
             }
             _ => {
                 let chosen = cx.prompt_for_new_path(&folder, item.name());
+                let opened = SystemTime::now();
                 cx.spawn(async move |files, cx| {
                     let chosen = chosen.await.ok().and_then(Result::ok);
-                    let done = files.update(cx, |files, cx| files.place_chosen(id, chosen, cx));
+                    let done =
+                        files.update(cx, |files, cx| files.place_chosen(id, chosen, opened, cx));
                     done.ok();
                 })
             }
@@ -767,13 +774,45 @@ impl Files {
         }
     }
 
-    fn place_chosen(&mut self, id: u64, chosen: Option<Option<PathBuf>>, cx: &mut Context<Self>) {
-        if let Some(path) = self.chosen(id, chosen, cx) {
-            // The dialog has just asked about a file that is there.
-            let replace = path.symlink_metadata().is_ok();
-            self.save_at(id, path, replace, cx);
+    fn place_chosen(
+        &mut self,
+        id: u64,
+        chosen: Option<Option<PathBuf>>,
+        opened: SystemTime,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut path) = self.chosen(id, chosen, cx) else {
+            return;
+        };
+        // The dialog asks before it gives the name of a file that is there. One
+        // that came while it was up may have come after that.
+        let changed = changed_at(&path);
+        if changed.is_some_and(|changed| changed >= opened)
+            && let (Some(folder), Some(name)) = (path.parent(), path.file_name())
+        {
+            path = free_name(folder, &name.to_string_lossy(), &self.taken());
+            return self.save_at(id, path, false, cx);
         }
+        self.save_at(id, path, changed.is_some(), cx);
     }
+}
+
+/// When a file came to `path` or changed there, or `None` if there is none.
+fn changed_at(path: &Path) -> Option<SystemTime> {
+    let there = path.symlink_metadata().ok()?;
+    let times = [there.modified().ok(), there.created().ok()];
+    // A finished download is moved here, which keeps its other times.
+    #[cfg(unix)]
+    let moved = {
+        use std::os::unix::fs::MetadataExt as _;
+        let nanos = Duration::from_nanos(there.ctime_nsec().unsigned_abs());
+        let since = Duration::from_secs(there.ctime().unsigned_abs()) + nanos;
+        Some(SystemTime::UNIX_EPOCH + since)
+    };
+    #[cfg(not(unix))]
+    let moved = None;
+    let latest = times.into_iter().chain([moved]).flatten().max();
+    Some(latest.unwrap_or(SystemTime::UNIX_EPOCH))
 }
 
 impl Render for Files {
@@ -886,8 +925,8 @@ impl Files {
         self.front().map(|item| self.says(item)).unwrap_or_default()
     }
 
-    /// A download the person said yes to is at `path`.
-    pub fn pretend_saved(&mut self, request: u64, path: PathBuf, cx: &mut Context<Self>) {
+    /// A download that the person said yes to goes to `path`.
+    pub fn pretend_saving(&mut self, request: u64, path: PathBuf, cx: &mut Context<Self>) {
         let (url, filename) = ("blob:".into(), "a.pdf".into());
         self.hear(
             News::Asked {
@@ -899,7 +938,6 @@ impl Files {
             cx,
         );
         self.save_at(self.last_id, path, false, cx);
-        self.hear(News::Done { request, ok: true }, cx);
     }
 }
 
@@ -1162,6 +1200,17 @@ mod tests {
             assert_eq!(card.answers(), [(request, save(&path, replace))]);
             card.download(2, "t1", "b.pdf");
         }
+
+        // A file that comes while the dialog is up stays.
+        card.click(Files::ask_with_dialog);
+        let taken = card.folder.path().join("late.pdf");
+        // Longer than a file system's clock takes for a step.
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(&taken, "").unwrap();
+        card.cx.simulate_new_path_selection(|_| Some(taken));
+        card.cx.run_until_parked();
+        let free = card.folder.path().join("late (2).pdf");
+        assert_eq!(card.answers(), [(2, save(&free, false))]);
     }
 
     #[gpui::test]
