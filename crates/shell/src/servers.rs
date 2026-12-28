@@ -130,7 +130,7 @@ fn save(dir: &Path, servers: &[Server]) -> std::io::Result<()> {
 pub enum Answer {
     Sessions {
         list: Vec<SessionInfo>,
-        /// The login it looked in, asked for when there are none.
+        /// The login whose sessions these are.
         login: Option<String>,
     },
     Failed(Failure),
@@ -213,8 +213,8 @@ pub async fn follow(
     }
 }
 
-/// A connection, and the login it looks in once that was asked for. The
-/// person can set another one up, which the next connection then uses.
+/// A connection, and the login it was made with. The person can set another
+/// one up, which only the next connection uses.
 struct Connected {
     client: Client,
     login: Option<String>,
@@ -227,13 +227,10 @@ async fn ask(endpoint: &RemoteEndpoint, connected: &mut Option<Connected>) -> An
             Some(on) => connected.insert(on),
             None => connected.insert(Connected {
                 client: endpoint.for_person().await?,
-                login: None,
+                login: endpoint.login().await,
             }),
         };
         let list = on.client.browser().list_sessions().await?;
-        if list.is_empty() && on.login.is_none() {
-            on.login = endpoint.login().await;
-        }
         let login = on.login.clone();
         Ok(Answer::Sessions { list, login })
     };

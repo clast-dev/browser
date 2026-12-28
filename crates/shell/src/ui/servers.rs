@@ -207,7 +207,7 @@ impl Servers {
             let kept = kept.iter_mut().find(|kept| kept.name == server.name);
             let kept = kept.ok_or_else(|| {
                 format!(
-                    "Another app removed {} from the list. Add it again.",
+                    "Another app removed {} from the list. Remove it here too, then add it again.",
                     server.name
                 )
             })?;

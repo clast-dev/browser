@@ -119,12 +119,12 @@ mod tests {
     };
     use gpui::TestAppContext;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{Notify, mpsc, oneshot, watch};
 
     use super::super::watch::{DriveCommand, Stream, WatchStart, WatchUpdate};
     use super::super::{Command, Update, start_test_service_with};
     use super::*;
-    use crate::servers::{Asked, Server, change_sessions};
+    use crate::servers::{Answer, Asked, Server, change_sessions, follow};
     use crate::sessions::{Change, SessionKey};
     use crate::ui::servers::Servers;
 
@@ -212,9 +212,13 @@ mod tests {
         }
     }
 
-    /// `ssh` to a [`Machine`], whose name is its socket.
+    /// `ssh` to a [`Machine`], whose name is its socket. A file beside it
+    /// has the login that is set up.
     fn ssh(server: &Server) -> Result<RemoteEndpoint, String> {
-        let connects = r#"while [ "$1" != -- ]; do shift; done; exec /usr/bin/nc -U "$2""#;
+        let connects = r#"
+            [ "$1" = -G ] && exec cat "$3.login"
+            while [ "$1" != -- ]; do shift; done
+            exec /usr/bin/nc -U "$2""#;
         Ok(server
             .endpoint()?
             .with_ssh("/bin/sh", ["-c", connects, "ssh"]))
@@ -237,6 +241,31 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(20), "{what}");
             runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
         }
+    }
+
+    /// Setting another login up changes nothing for the open connection.
+    #[test]
+    fn the_login_is_the_one_that_the_connection_was_made_with() {
+        let machine = Machine::new();
+        let file = format!("{}.login", machine.name());
+        let endpoint = ssh(&Server::new(&machine.name())).unwrap();
+        machine.runtime.block_on(async {
+            let (again, (answers, mut answered)) = (Arc::new(Notify::new()), watch::channel(None));
+            std::fs::write(&file, "user alice\n").unwrap();
+            tokio::spawn(follow(endpoint, again.clone(), answers));
+            for setup in ["user bob\n", "user carol\n"] {
+                let answer = tokio::time::timeout(Duration::from_secs(20), answered.changed());
+                answer.await.expect("an answer").unwrap();
+                match &*answered.borrow_and_update() {
+                    Some(Answer::Sessions { login, .. }) => {
+                        assert_eq!(login.as_deref(), Some("alice"));
+                    }
+                    other => panic!("{other:?}"),
+                }
+                std::fs::write(&file, setup).unwrap();
+                again.notify_one();
+            }
+        });
     }
 
     /// An Undo clicked right after End comes after it, and none of them, nor a

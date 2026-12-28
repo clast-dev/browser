@@ -88,6 +88,7 @@ struct Person {
     frames: Mutex<usize>,
     copied: Mutex<Vec<String>>,
     failed: Mutex<Vec<String>>,
+    driving: Mutex<bool>,
 }
 
 impl Screen for Person {
@@ -99,8 +100,10 @@ impl Screen for Person {
 
 impl Window for Person {
     async fn update(&self, update: Update) -> bool {
-        if let Update::DriveFailed(why) | Update::Ended(why) = update {
-            self.failed.lock().unwrap().push(why);
+        match update {
+            Update::DriveFailed(why) | Update::Ended(why) => self.failed.lock().unwrap().push(why),
+            Update::Driving => *self.driving.lock().unwrap() = true,
+            _ => {}
         }
         true
     }
@@ -262,7 +265,7 @@ async fn a_connection_for_a_session_never_reaches_another_with_its_id() {
 #[cfg(unix)]
 #[tokio::test]
 async fn the_person_hears_that_the_connection_they_drive_over_is_lost() {
-    let mut server = server().await;
+    let server = server().await;
     let ssh = Ssh::new();
     let remote = ssh.to(&server.state);
     let person = Person::default();
@@ -271,11 +274,11 @@ async fn the_person_hears_that_the_connection_they_drive_over_is_lost() {
     let mut driver = Driver::new(remote, session, tab);
     let (commands, mut queued) = mpsc::unbounded_channel();
     let helping = run(&mut watched, &mut driver, &person, &mut queued);
-    let server = tokio::sync::Mutex::new(&mut server);
-    let controlled = async || under_control(*server.lock().await).await;
     let story = async {
+        until("a picture", async || *person.frames.lock().unwrap() > 0).await;
         commands.send(Command::Input(CLICK)).unwrap();
-        until("taking the tab", controlled).await;
+        // Told once the click was answered: no call is on its way then.
+        until("driving", async || *person.driving.lock().unwrap()).await;
         let starts = ssh.starts();
         assert_eq!(starts.len(), 2, "the watch has the first");
         let pid = starts[1].split(' ').next().unwrap();
