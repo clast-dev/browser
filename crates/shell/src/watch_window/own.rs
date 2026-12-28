@@ -444,6 +444,8 @@ async fn make(endpoint: &Endpoint) -> Result<(SessionKey, Endpoint), Error> {
     let grant = match owner.browser().create_person_workspace().await {
         // An older service that still runs keeps no sign-ins.
         Err(error) if error.code() == Some(ErrorCode::Unsupported) => {
+            // The oldest hang up on a request they do not know.
+            owner = endpoint.for_person().await?;
             let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
             owner.create_workspace_on(options).await?
         }

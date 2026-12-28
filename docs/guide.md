@@ -84,7 +84,9 @@ Cookies and site data are in the `your-tabs` folder of the
 on Linux and `%LOCALAPPDATA%\clast-browser\state` on Windows. Only your account
 can open the folder, and no agent's session uses it. The cookies in it are not
 protected by a password. To sign out everywhere and clear this data, quit the
-app, wait half a minute and delete `your-tabs`.
+app and delete `your-tabs` once its browser is gone, usually after 10 seconds.
+On Linux `pgrep -f your-tabs` prints nothing then. Windows says that a file is
+in use until then: try again a moment later.
 
 Downloads and file pickers do not work in them yet, and you cannot annotate
 their pages or hand them to an agent.

@@ -450,3 +450,47 @@ async fn the_persons_workspace_needs_no_place_among_the_sessions() {
     let _agent = service.workspace().await;
     service.person().await;
 }
+
+/// Only the last of them lives, whoever asks at the same time or takes the
+/// end of an earlier one back.
+#[tokio::test]
+async fn the_person_has_one_workspace_at_a_time() {
+    let service = Service::launch(&[]).await;
+    let (first, person) = service.person().await;
+    let (mut one, mut two, mut undo) = (
+        service.owner().await,
+        service.owner().await,
+        service.owner().await,
+    );
+    undo.browser().end_session(&first.workspace).await.unwrap();
+    let both = async {
+        tokio::join!(
+            one.browser().create_person_workspace(),
+            two.browser().create_person_workspace(),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(person);
+                // Until the first is closed for good.
+                while undo.browser().cancel_end(&first.workspace).await.is_ok()
+                    || undo.browser().end_session(&first.workspace).await.is_ok()
+                {}
+            }
+        )
+    };
+    let (one, two, ()) = both.await;
+    let made = [one.unwrap(), two.unwrap()];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let left = loop {
+        let left = undo.browser().list_sessions().await.unwrap();
+        if left.len() == 1 || Instant::now() > deadline {
+            break left;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let [left] = &left[..] else {
+        panic!("{left:?}");
+    };
+    let last = made.iter().find(|made| made.workspace == left.id);
+    let last = Client::connect(&service.socket, &last.unwrap().host_token).await;
+    last.unwrap().open_tab(None).await.unwrap();
+}

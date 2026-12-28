@@ -250,6 +250,9 @@ pub struct Service {
     session_browsers: std::sync::OnceLock<SessionBrowsers>,
     /// Set by [`Service::close_browsers`]: no browser starts after it.
     browsers_closed: AtomicBool,
+    /// Held while a workspace for the person's tabs takes the place of the
+    /// last one: there is one at a time.
+    replacing_person: tokio::sync::Mutex<()>,
     /// Read-locked by each Firefox host until it and its profile are gone.
     firefox_hosts_run: Arc<tokio::sync::RwLock<()>>,
     relaunch: Option<Relaunch>,
@@ -539,6 +542,10 @@ impl<W> Grant<W> {
         }
     }
 }
+
+/// How long the helper processes of a Chromium that crashed may still write
+/// to its profile. They took up to 0.1 s.
+const HELPERS_GONE_WITHIN: Duration = Duration::from_millis(500);
 
 /// How long the connection of an app that quit or was killed may still count.
 const HOST_GONE_WITHIN: Duration = Duration::from_secs(1);
@@ -1388,6 +1395,7 @@ impl Service {
             next_generation: (generation + 1).into(),
             session_browsers: std::sync::OnceLock::new(),
             browsers_closed: AtomicBool::new(false),
+            replacing_person: tokio::sync::Mutex::default(),
             firefox_hosts_run: Arc::default(),
             relaunch: config.relaunch,
             forget_cookies,
@@ -1510,7 +1518,10 @@ impl Service {
                 }
                 if ws.person {
                     // What the person signed in to outlasts a crash.
-                    slot.crashed = false;
+                    if slot.crashed {
+                        tokio::time::sleep(HELPERS_GONE_WITHIN).await;
+                        slot.crashed = false;
+                    }
                     (own.launch)(Profile::Person).await
                 } else {
                     if slot.crashed {
@@ -3742,6 +3753,7 @@ impl Service {
                 return (created, None);
             }
             (Grant::Owner, Op::CreatePersonWorkspace {}) => {
+                let _one = self.replacing_person.lock().await;
                 if let Err(e) = self.end_last_person_workspace().await {
                     return (Err(e), None);
                 }
@@ -7775,12 +7787,17 @@ impl Service {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            // Also ends the grace of one that was ending. In a task of its
-            // own, as the end goes on when this request is dropped, and may
-            // take long. The next browser waits for it.
-            self.end_after(&ws, Duration::ZERO);
-            if let Some(service) = self.me.upgrade() {
-                tokio::spawn(async move { service.close_session(&ws).await });
+            // Also ends the grace of one that was ending. Nobody can undo it
+            // once closed; an undo that came before that does not count.
+            while !ws.session.is_closed() {
+                self.end_after(&ws, Duration::ZERO);
+                if let Some(place) = self.begin_close(&ws).await
+                    && let Some(service) = self.me.upgrade()
+                {
+                    // The next browser waits for the end of this one.
+                    let ws = ws.clone();
+                    tokio::spawn(async move { service.finish_close(&ws, place).await });
+                }
             }
         }
         Ok(())
@@ -8446,15 +8463,33 @@ impl Service {
     /// The end of an `ending` session: its tokens go, its open connections
     /// close, then its tabs and context.
     async fn close_session(&self, ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>) {
+        if let Some(place) = self.begin_close(ws).await {
+            self.finish_close(ws, place).await;
+        }
+    }
+
+    /// Closes an `ending` session for good, with the place it still holds:
+    /// [`Service::finish_close`] has to follow. `None` when it was not ending.
+    async fn begin_close(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+    ) -> Option<Option<admission::Place>> {
         // Closed, it no longer counts, but its place frees only once its
         // browser is gone. Both under one lock, as when it was made.
-        let grants = self.grants.write().await;
+        let _grants = self.grants.write().await;
         let place = admission::counts(ws).then(|| self.admission.hold(ws));
         if !ws.session.close() {
-            return;
+            return None;
         }
         ws.events.apps.close();
-        drop(grants);
+        Some(place)
+    }
+
+    async fn finish_close(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+        place: Option<admission::Place>,
+    ) {
         self.signins.closed(&ws.id);
         // Before its tabs close, which would be kept as a space with none.
         self.delete_space(ws);

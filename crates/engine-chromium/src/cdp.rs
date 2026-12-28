@@ -1061,9 +1061,15 @@ fn spawn_with_pipes(
         "--remote-debugging-io-pipes={},{}",
         r as usize, w as usize
     ));
-    let mut handles = vec![commands.as_handle(), replies.as_handle()];
-    handles.extend(holds.map(|file| file.as_handle()));
-    clast_browser_os::process::spawn_with(&mut cmd, &handles)
+    let handles = [commands.as_handle(), replies.as_handle()];
+    let mut child = clast_browser_os::process::spawn_with(&mut cmd, &handles)?;
+    if let Some(file) = holds
+        && let Err(e) = clast_browser_os::process::give(&child, file)
+    {
+        let _ = child.kill();
+        return Err(e);
+    }
+    Ok(child)
 }
 
 /// The browser process and the one CDP connection to it. Dropping it kills
