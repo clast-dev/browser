@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use gpui::{App, Context, Entity, FocusHandle, Subscription, Window, prelude::*};
 
+use super::control::OnScreen;
 use super::sidebar_hint::{self, Place};
 use super::{Installed, Shell};
 use crate::ui::servers::{ServersEvent, ServersView, app_servers};
@@ -65,6 +66,7 @@ impl ServersUi {
                 shell.forget_watch_error(Some(*server));
                 cx.notify();
             }
+            ServersEvent::Opened => shell.form_has_keys(window, cx),
             ServersEvent::Closed => shell.give_keys_back(window, cx),
         });
         Self {
@@ -74,60 +76,88 @@ impl ServersUi {
     }
 }
 
-/// What the person typed into before they went to the form.
-pub(super) enum Keys {
-    Page,
+/// What the person types into.
+#[derive(PartialEq)]
+enum Keys {
+    Page(OnScreen),
     Field(FocusHandle),
+}
+
+/// Who had the keys before the form for a server.
+#[derive(Default)]
+pub(super) struct FormKeys {
+    /// Before the last press in the window, which takes them for the window:
+    /// a click opens and closes the form only after that.
+    pressed: Option<Keys>,
+    before: Option<Keys>,
+    /// The form's own field, while it is open.
+    field: Option<FocusHandle>,
 }
 
 impl Shell {
     fn keys(&self, window: &Window, cx: &App) -> Option<Keys> {
         let focused = window.focused(cx);
-        if self.page_should_have_focus
-            || self.private_page_has_keys
-            || focused.as_ref() == Some(&self.page_keys.read(cx).focus)
-        {
-            return Some(Keys::Page);
+        let drawn = focused.as_ref() == Some(&self.page_keys.read(cx).focus);
+        if self.page_should_have_focus || self.native_page_has_keys || drawn {
+            return self.on_screen().map(Keys::Page);
         }
-        let field = focused.filter(|focused| *focused != self.focus);
+        let own = [Some(&self.focus), self.form_keys.field.as_ref()];
+        let field = focused.filter(|focused| !own.contains(&Some(focused)));
         field.map(Keys::Field)
     }
 
-    /// Call it when a press takes the keys for the window: the form opens only
-    /// after that.
+    /// Call it before a press takes the keys for the window.
     pub(super) fn remember_keys(&mut self, window: &Window, cx: &App) {
-        let form = (self.servers.as_ref()).is_some_and(|ui| ui.view.read(cx).is_asking());
-        // With it open, most presses are on it or beside it.
-        if !form || self.page_or_address_has_keys(window, cx) {
-            self.keys_before_form = self.keys(window, cx);
+        self.form_keys.pressed = self.keys(window, cx);
+    }
+
+    fn form_has_keys(&mut self, window: &Window, cx: &App) {
+        self.form_keys.field = window.focused(cx);
+        // Asked for again, it had them before the press, or nobody had.
+        if let Some(keys) = self.form_keys.pressed.take() {
+            self.form_keys.before = Some(keys);
         }
     }
 
-    fn page_or_address_has_keys(&self, window: &Window, cx: &App) -> bool {
-        matches!(self.keys(window, cx), Some(Keys::Page)) || self.address_has_focus(window, cx)
-    }
-
-    /// The form closed.
     fn give_keys_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let before = self.keys_before_form.take();
-        if self.page_or_address_has_keys(window, cx) {
-            // The person went on there while it was open.
+        // The person went on to something else while the form was open.
+        let elsewhere = self.keys(window, cx).is_some();
+        let FormKeys {
+            pressed, before, ..
+        } = std::mem::take(&mut self.form_keys);
+        if elsewhere {
             return;
         }
         self.take_keys(window, cx);
-        let covered = self.settings_open() || self.history_open() || self.viewer.is_some();
-        match before {
-            Some(Keys::Field(field)) => field.focus(window, cx),
-            Some(Keys::Page) if covered || self.home_visible() => {}
-            Some(Keys::Page) if self.watched().is_some() => {
-                if self.driving() {
-                    let focus = self.page_keys.read(cx).focus.clone();
-                    focus.focus(window, cx);
-                    self.watch_view.focus_page();
-                }
+        match pressed.or(before) {
+            Some(Keys::Field(field)) if self.focus.contains(&field, window) => {
+                field.focus(window, cx);
             }
-            Some(Keys::Page) => self.focus_page(window, cx),
-            None => {}
+            Some(Keys::Page(page)) if self.on_screen().as_ref() == Some(&page) => {
+                self.focus_shown_page(window, cx);
+            }
+            // It does not show any more.
+            _ => {}
+        }
+    }
+
+    /// Gives the keys to the page on screen, if they can go there.
+    fn focus_shown_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open() || self.history_open() || self.viewer.is_some() {
+            return;
+        }
+        if self.personal_tab().is_some() || self.watched().is_none() {
+            self.focus_page(window, cx);
+        } else if !self.driving() {
+            // The agent has it.
+        } else if let Some(page) = self.guest.page() {
+            if let Some(native) = page.window() {
+                native.makeFirstResponder(Some(&page));
+            }
+        } else {
+            let focus = self.page_keys.read(cx).focus.clone();
+            focus.focus(window, cx);
+            self.watch_view.focus_page();
         }
     }
 
@@ -461,10 +491,40 @@ mod tests {
         assert!(cx.debug_bounds("server-form").is_none());
         assert!(page(cx) && !address(cx));
 
+        // Its tab, not whichever shows by then.
+        let show = |cx: &mut gpui::VisualTestContext, tab: &str| {
+            shell.update(cx, |shell, cx| {
+                shell.frame = crate::Frame::default();
+                shell.frame.opened(Tab(tab.into()));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        add(cx);
+        show(cx, "t2");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!page(cx) && !address(cx));
+
+        // A field that went.
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.focus_address(window, cx)));
+        add(cx);
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| shell.toggle_history(window, cx));
+        });
+        let view = shell.read_with(cx, |shell, _| shell.servers.as_ref().unwrap().view.clone());
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.close_form(cx));
+        cx.run_until_parked();
+        assert!(!page(cx) && !address(cx));
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| shell.leave_history(window, cx));
+        });
+        cx.run_until_parked();
+
         // The person goes on elsewhere while it is open.
         add(cx);
         cx.update(|window, cx| shell.update(cx, |shell, cx| shell.focus_address(window, cx)));
-        let view = shell.read_with(cx, |shell, _| shell.servers.as_ref().unwrap().view.clone());
         view.update(cx, |view, cx| view.close_form(cx));
         cx.run_until_parked();
         assert!(address(cx) && !page(cx));

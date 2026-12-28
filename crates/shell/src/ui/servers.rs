@@ -338,6 +338,8 @@ pub(crate) enum ServersEvent {
     /// The person asks a server that failed again: what went wrong on it is
     /// over.
     TryAgain(ServerId),
+    /// The form has the keys now: it opened, or was asked for again.
+    Opened,
     /// The form closed and has no use for the keys any more.
     Closed,
 }
@@ -855,6 +857,7 @@ impl ServersView {
         cx: &mut Context<Self>,
     ) {
         self.reveal.want(true);
+        cx.emit(ServersEvent::Opened);
         cx.notify();
         if let Some(form) = self.form.as_ref().filter(|form| form.of == of) {
             // It is open and only lost the keys.
@@ -1423,6 +1426,7 @@ mod tests {
                     ServersEvent::Removed(server) => ServersEvent::Removed(*server),
                     ServersEvent::Failed(why) => ServersEvent::Failed(why.clone()),
                     ServersEvent::TryAgain(server) => ServersEvent::TryAgain(*server),
+                    ServersEvent::Opened => return,
                     ServersEvent::Closed => ServersEvent::Closed,
                 });
             })

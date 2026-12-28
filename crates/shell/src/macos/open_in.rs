@@ -57,11 +57,6 @@ impl Shell {
             .is_some_and(|window| window.makeFirstResponder(Some(&native.view)))
     }
 
-    pub(super) fn private_webkit_has_focus(&self, window: &Window) -> bool {
-        self.private_webkit_view()
-            .is_some_and(|page| page_slot::has_focus_within(window, &page))
-    }
-
     /// The view of the personal WebKit page on screen, if one is.
     pub(super) fn private_webkit_view(&self) -> Option<Retained<NSView>> {
         let shown = self.personal_tab()?;

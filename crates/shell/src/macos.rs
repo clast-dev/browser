@@ -814,9 +814,10 @@ pub struct Shell {
     focus_page_on_mount: bool,
     page_should_have_focus: bool,
     page_had_focus_on_mouse_down: bool,
-    /// Whether AppKit gives the keys to the personal WebKit page on screen.
-    private_page_has_keys: bool,
-    keys_before_form: Option<servers::Keys>,
+    /// Whether AppKit gives the keys to the page on screen, when that is a
+    /// personal WebKit tab or an agent's that this app hosts.
+    native_page_has_keys: bool,
+    form_keys: servers::FormKeys,
     workspace_token: Option<String>,
     actions: mpsc::Sender<Command>,
     /// From the watched tab of a server, whose stream is no part of the
@@ -917,7 +918,9 @@ impl Shell {
                         shell.page_should_have_focus = true;
                         shell.focus.focus(window, cx);
                     }
-                    shell.private_page_has_keys = shell.private_webkit_has_focus(window);
+                    let native = shell.private_webkit_view().or_else(|| shell.guest.page());
+                    shell.native_page_has_keys =
+                        native.is_some_and(|page| page_slot::has_focus_within(window, &page));
                     false
                 })
                 .unwrap_or(false)
@@ -1027,8 +1030,8 @@ impl Shell {
             focus_page_on_mount: false,
             page_should_have_focus: false,
             page_had_focus_on_mouse_down: false,
-            private_page_has_keys: false,
-            keys_before_form: None,
+            native_page_has_keys: false,
+            form_keys: servers::FormKeys::default(),
             workspace_token: None,
             actions,
             server_updates,
