@@ -181,6 +181,7 @@ enum Update {
     },
     Finished(Frame, Option<String>),
     NoteEditFinished(Frame, Option<String>),
+    NoteGroupFinished(Frame, Option<String>),
     ViewChanged(Option<Tab>),
     /// The person signed in on the tab's page (#102).
     SignedIn(Tab, SignIn),
@@ -556,6 +557,7 @@ async fn drive(
                     };
                     let selected_from_chrome = matches!(action, Action::Tab(TabCommand::Select(_)));
                     let editing_note = matches!(&action, Action::Notes(action) if action.submits_edit());
+                    let grouping_notes = matches!(&action, Action::Notes(action) if action.changes_group());
                     if matches!(
                         action,
                         Action::Tab(
@@ -566,6 +568,9 @@ async fn drive(
                     }
                     let error = match session.act(action).await {
                         Ok(()) => None,
+                        Err(ActionError::Sdk(Error::Service(body))) if grouping_notes => {
+                            Some(body.message)
+                        }
                         Err(
                             error @ (ActionError::InvalidAddress
                             | ActionError::Unsupported(_)
@@ -576,6 +581,8 @@ async fn drive(
                     let frame = session.frame();
                     if editing_note {
                         Update::NoteEditFinished(frame, error)
+                    } else if grouping_notes {
+                        Update::NoteGroupFinished(frame, error)
                     } else if selected_from_chrome && error.is_none() {
                         Update::Selected(frame)
                     } else {
@@ -1870,6 +1877,12 @@ impl Shell {
                 self.notes
                     .view
                     .update(cx, |view, cx| view.finish_edit(error, cx));
+                frame
+            }
+            Update::NoteGroupFinished(frame, error) => {
+                self.notes
+                    .view
+                    .update(cx, |view, cx| view.finish_group(error, cx));
                 frame
             }
             Update::ViewChanged(tab) => {
