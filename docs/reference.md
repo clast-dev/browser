@@ -3306,8 +3306,8 @@ answers from **Show history**.
 
 When the editable members still have the same words, **Save for all** edits
 each one at its own request revision. **Only n2**, for example, saves only
-that member. If another member has different words, Save changes only those
-that share the text. If a member refuses the edit, the panel names it and keeps the
+that member. If another member has different words, **Save for 2 of 3** leaves
+it alone. If a member refuses the edit, the panel names it and keeps the
 words in the editor.
 
 1. `Client::notes().create_note(tab, ref, revision, text, screenshot)` (feature

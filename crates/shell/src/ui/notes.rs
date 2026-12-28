@@ -1095,7 +1095,7 @@ impl NotesView {
             self.group_edits(note).len()
         };
         let members = self.frame.notes().group_members(note);
-        let all = alike == members.filter(|m| editable_revision(m).is_some()).count();
+        let editable = members.filter(|m| editable_revision(m).is_some()).count();
         div()
             .flex()
             .flex_col()
@@ -1157,10 +1157,10 @@ impl NotesView {
                             "Saving…".to_owned()
                         } else if follow_up {
                             "Save as draft".to_owned()
-                        } else if alike > 1 && all {
+                        } else if alike > 1 && alike == editable {
                             format!("Save for all {alike}")
                         } else if alike > 1 {
-                            format!("Save for {alike} with this text")
+                            format!("Save for {alike} of {editable}")
                         } else {
                             "Save".to_owned()
                         })

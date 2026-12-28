@@ -38,7 +38,10 @@ pub(super) fn find_button_by(
                 node.respondsToSelector(sel!(isAccessibilityEnabled))
                     && msg_send![node, isAccessibilityEnabled]
             };
-            if role.as_deref() == Some(&NSString::from_str("AXButton"))
+            // A button with a pressed state is a check box to AppKit.
+            let is_button = role
+                .is_some_and(|role| matches!(role.to_string().as_str(), "AXButton" | "AXCheckBox"));
+            if is_button
                 && value.is_some_and(|value| wanted(&value.to_string()))
                 && (!enabled || takes_clicks())
             {
