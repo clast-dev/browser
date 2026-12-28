@@ -27,8 +27,9 @@ impl HomeUi {
                     cx.notify();
                 }
                 shell
-                    .address
-                    .update(cx, |state, cx| state.focus(window, cx));
+                    .address_ui
+                    .view
+                    .update(cx, |view, cx| view.focus(false, window, cx));
             }
         });
         Self {
@@ -100,7 +101,7 @@ impl Shell {
     /// Gives the start page what only the window knows. The view keeps what
     /// it last got, so this goes before each question to it.
     pub(super) fn sync_home(&self, cx: &mut Context<Self>) {
-        let query = self.address.read(cx).value();
+        let query = self.address_ui.view.read(cx).text(cx);
         let acts = self.can_act();
         let title = |url: &str| {
             let url = url.trim_end_matches('/');
@@ -136,7 +137,7 @@ impl Shell {
             self.leave_home(window, cx);
             return !self.home_visible();
         }
-        if self.address_suggestions.is_visible() {
+        if self.address_suggestions_visible(cx) {
             return false;
         }
         self.sync_home(cx);

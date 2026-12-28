@@ -8,6 +8,7 @@
 //! closing, and takes the answer through a method. The window subscribes,
 //! talks to the service, and decides what opens, closes and goes where.
 
+pub(crate) mod address;
 pub(crate) mod history;
 pub(crate) mod home;
 pub(crate) mod notes;

@@ -1,8 +1,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use clast_browser_sdk::HistoryEntry;
-use gpui::{Bounds, Context, IntoElement, Pixels, Styled as _, Subscription, Task, Window, canvas};
+use gpui::{
+    App, AppContext as _, Bounds, Context, Entity, IntoElement, Pixels, Styled as _, Subscription,
+    Window, canvas,
+};
 use objc2::{
     AnyThread as _, DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class,
     msg_send, rc::Retained, runtime::AnyObject, sel,
@@ -18,125 +20,60 @@ use tokio::sync::oneshot;
 
 use super::history::HistoryReply;
 use super::page_slot::{chrome_has_focus, chrome_view, round_corners, slot_frame};
+use super::sidebar_hint::{self, Place};
 use super::theme::{native_color, set_layer_color};
-use super::{Command, Installed, Shell, sessions::unix_ms, submitted_address, theme};
-use crate::address_prefix::{self, Prefix};
+use super::{Command, Installed, Shell, theme};
+use crate::address_prefix::Prefix;
 use crate::history::Change;
-use crate::search_engines::{Engine, Engines};
 use crate::settings;
 use crate::settings_search::Target;
 use crate::suggest::{self, Remote, Suggestion};
-use crate::{Action, Frame, TabCommand};
+use crate::ui::address::{AddressEvent, AddressView, SuggestionFacts, SuggestionUpdate};
+use crate::{Action, TabCommand};
 
-#[derive(Default)]
-pub(super) struct AddressSuggestions {
-    pub(super) prefix: Option<Prefix>,
-    edit: Option<Edit>,
+pub(super) struct AddressUi {
+    pub(super) view: Entity<AddressView>,
     overlay: Option<Overlay>,
+    _events: Subscription,
+    _keys: Subscription,
 }
 
-struct Edit {
-    text: String,
-    engines: Engines,
-    history: Vec<HistoryEntry>,
-    queries: Vec<String>,
-    rows: Vec<Suggestion>,
-    selected: Option<usize>,
-    // Dropping the edit cancels both receivers, even when the next edit
-    // ends up with the same text. Remote also aborts the engine task.
-    _history_task: Option<Task<()>>,
-    _remote_task: Option<Task<()>>,
-    _remote: Option<Remote>,
-}
-
-impl Edit {
-    fn merge(
-        &mut self,
-        frame: &Frame,
-        home: bool,
-        preferences: Option<&std::path::Path>,
-        prefix: Option<&Prefix>,
-    ) {
-        let selected = self.selected.map(|index| &self.rows[index]);
-        let mut rows = if let Some(prefix) = prefix {
-            suggest::prefixed(prefix, &self.text, &self.queries)
-        } else {
-            suggest::merge(
-                &self.text,
-                frame.tabs(),
-                frame.active().filter(|_| !home).map(|tab| &tab.tab),
-                &self.history,
-                &self.queries,
-                &self.engines,
-                unix_ms(),
+impl AddressUi {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
+        let view = cx.new(|cx| {
+            AddressView::new(
+                Some(|text, window, cx| {
+                    sidebar_hint::build(text, None, Place::Toolbar, window, cx)
+                }),
+                window,
+                cx,
             )
-        };
-        let switches = rows.iter_mut().filter_map(|row| match row {
-            Suggestion::Setting { entry, checked } => {
-                let Target::Key(key) = entry.target else {
-                    return None;
-                };
-                // A button that says Off while the service still runs with On
-                // misleads; the Settings row shows what waits for a restart
-                // and which flag or variable overrides the file.
-                let (on, _) = settings::switch_values(key)
-                    .filter(|_| settings::applies_live(key) && key.env().is_none())?;
-                Some((key, on, checked))
-            }
-            _ => None,
         });
-        let mut switches = switches.peekable();
-        if switches.peek().is_some()
-            && let Some(rows) = preferences.and_then(|dir| settings::service_rows(dir, None).ok())
-        {
-            for (key, on, checked) in switches {
-                *checked = rows
-                    .iter()
-                    .find(|row| row.key == key)
-                    .map(|row| row.value == on);
-            }
-        }
-        self.selected = selected.and_then(|selected| {
-            rows.iter().position(|row| match (row, selected) {
-                (Suggestion::Setting { entry: a, .. }, Suggestion::Setting { entry: b, .. }) => {
-                    a == b
+        let events = cx.subscribe_in(&view, window, |shell, _, event, window, cx| match event {
+            AddressEvent::Changed => shell.suggest_address(window, cx),
+            AddressEvent::Submit => shell.submit_address(window, cx),
+            AddressEvent::Dismissed => {
+                if !shell.address_suggestions_visible(cx) {
+                    shell.address_ui.hide_suggestions();
+                    cx.notify();
                 }
-                _ => row == selected,
-            })
+            }
         });
-        self.rows = rows;
-    }
-}
-
-impl AddressSuggestions {
-    pub(super) fn has_different_text(&self, value: &str) -> bool {
-        self.edit.as_ref().is_some_and(|edit| edit.text != value)
-    }
-
-    /// The engines the open edit of `text` offered: what it searches must
-    /// not change under it, as when another window removes a keyword.
-    pub(super) fn engines(&self, text: &str) -> Option<&[Engine]> {
-        let edit = self.edit.as_ref().filter(|edit| edit.text == text)?;
-        Some(&edit.engines.active)
+        Self {
+            view,
+            overlay: None,
+            _events: events,
+            _keys: Self::intercept_keys(window, cx),
+        }
     }
 
-    pub(super) fn clear(&mut self) -> bool {
+    pub(super) fn hide_suggestions(&self) {
         if let Some(overlay) = &self.overlay {
             overlay.view.setHidden(true);
         }
-        self.edit.take().is_some()
     }
 
-    pub(super) fn is_visible(&self) -> bool {
-        self.edit.as_ref().is_some_and(|edit| !edit.rows.is_empty())
-    }
-
-    pub(super) fn selected(&self, text: &str) -> Option<&Suggestion> {
-        let edit = self.edit.as_ref().filter(|edit| edit.text == text)?;
-        edit.rows.get(edit.selected?)
-    }
-
-    pub(super) fn intercept_keys(window: &Window, cx: &mut Context<Shell>) -> Subscription {
+    fn intercept_keys(window: &Window, cx: &mut Context<Shell>) -> Subscription {
         let window_id = window.window_handle().window_id();
         let shell = cx.weak_entity();
         cx.intercept_keystrokes(move |event, window, cx| {
@@ -182,20 +119,37 @@ impl AddressSuggestions {
 }
 
 impl Shell {
+    pub(super) fn address_suggestions_visible(&self, cx: &App) -> bool {
+        !self.address_ui.view.read(cx).rows().0.is_empty()
+    }
+
     pub(super) fn dismiss_address_suggestions(&mut self, cx: &mut Context<Self>) {
-        if self.address_suggestions.clear() {
+        self.address_ui.hide_suggestions();
+        if self.address_ui.view.update(cx, |view, cx| view.dismiss(cx)) {
             cx.notify();
         }
     }
 
     pub(super) fn reset_address_edit(&mut self, cx: &mut Context<Self>) {
-        if self.address_suggestions.prefix.take().is_some() {
+        self.address_ui.hide_suggestions();
+        if self.address_ui.view.update(cx, |view, cx| view.reset(cx)) {
             cx.notify();
         }
-        self.dismiss_address_suggestions(cx);
     }
 
-    pub(super) fn suggest_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn suggestion_facts(&self) -> SuggestionFacts<'_> {
+        SuggestionFacts {
+            tabs: self.frame.tabs(),
+            active: self
+                .frame
+                .active()
+                .filter(|_| self.home.is_none())
+                .map(|tab| &tab.tab),
+            preferences: self.preferences.as_deref(),
+        }
+    }
+
+    fn suggest_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_address_suggestions(cx);
         if self.personal_tab().is_some() {
             return;
@@ -210,49 +164,36 @@ impl Shell {
         if !self.can_act() || !self.address_has_focus(window, cx) || !chrome_has_focus(window) {
             return;
         }
-        let Some(text) = self
-            .address
-            .update(cx, |state, cx| submitted_address(state, window, cx))
-            .filter(|text| !text.trim().is_empty())
-        else {
+        let Some(requests) = self.address_ui.view.update(cx, |view, cx| {
+            view.begin_edit(self.preferences.as_deref(), window, cx)
+        }) else {
             return;
         };
 
-        let preferences = self.preferences.as_deref();
-        let engines = Engines::read(preferences);
-        let chip = self.address_suggestions.prefix.clone();
-        // A prefixed edit has its own destination and does not ask history or the default engine.
-        let (prefix, query) = match &chip {
-            Some(prefix) => (Some(prefix.clone()), text.as_ref()),
-            None => address_prefix::parse(&text, &engines.active)
-                .map_or((None, text.as_ref()), |(prefix, rest)| (Some(prefix), rest)),
-        };
-        let endpoint = suggest::suggestions_template(
-            &engines,
-            prefix.as_ref(),
-            suggest::suggestions_on(preferences),
-        );
-        let mut remote = endpoint
-            .zip(cx.try_global::<Installed>())
-            .map(|(url, runtime)| Remote::new(Some(url), runtime.0.clone()));
-        let remote_task = remote
-            .as_mut()
-            .and_then(|remote| remote.request(query))
-            .map(|task| {
-                cx.spawn_in(window, async move |shell, cx| {
-                    if let Ok(queries) = task.await {
-                        let _ = cx.update(|window, cx| {
-                            let _ = shell.update(cx, |shell, cx| {
-                                shell.update_suggestions(window, cx, |edit| edit.queries = queries);
+        let (remote, remote_task) = match (requests.remote, cx.try_global::<Installed>()) {
+            (Some((url, query)), Some(runtime)) => {
+                let mut remote = Remote::new(Some(url), runtime.0.clone());
+                let task = remote.request(&query).map(|task| {
+                    cx.spawn_in(window, async move |shell, cx| {
+                        if let Ok(queries) = task.await {
+                            let _ = cx.update(|window, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.update_suggestions(
+                                        SuggestionUpdate::Queries(queries),
+                                        window,
+                                        cx,
+                                    );
+                                });
                             });
-                        });
-                    }
-                })
-            });
-
-        let history_task = prefix.is_none().then(|| {
+                        }
+                    })
+                });
+                (Some(remote), task)
+            }
+            _ => (None, None),
+        };
+        let history_task = requests.history.map(|query| {
             let actions = self.actions.clone();
-            let query = text.trim().to_owned();
             cx.spawn_in(window, async move |shell, cx| {
                 cx.background_executor().timer(suggest::DEBOUNCE).await;
                 let (reply, entries) = oneshot::channel();
@@ -268,25 +209,20 @@ impl Shell {
                 {
                     let _ = cx.update(|window, cx| {
                         let _ = shell.update(cx, |shell, cx| {
-                            shell.update_suggestions(window, cx, |edit| edit.history = entries);
+                            shell.update_suggestions(
+                                SuggestionUpdate::History(entries),
+                                window,
+                                cx,
+                            );
                         });
                     });
                 }
             })
         });
-        let mut edit = Edit {
-            text: text.to_string(),
-            engines,
-            history: Vec::new(),
-            queries: Vec::new(),
-            rows: Vec::new(),
-            selected: None,
-            _history_task: history_task,
-            _remote_task: remote_task,
-            _remote: remote,
-        };
-        edit.merge(&self.frame, self.home.is_some(), preferences, chip.as_ref());
-        self.address_suggestions.edit = Some(edit);
+        let facts = self.suggestion_facts();
+        self.address_ui.view.update(cx, |view, cx| {
+            view.show_edit(facts, history_task, remote_task, remote, cx);
+        });
         cx.notify();
     }
 
@@ -294,35 +230,29 @@ impl Shell {
     /// so a tab closed or navigated elsewhere goes and a newly matching one
     /// appears.
     pub(super) fn refresh_address_suggestions(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.address_suggestions.edit.is_some() {
-            self.update_suggestions(window, cx, |_| {});
+        if self.address_ui.view.read(cx).has_edit() {
+            self.update_suggestions(SuggestionUpdate::Refresh, window, cx);
         }
     }
 
     fn update_suggestions(
         &mut self,
+        update: SuggestionUpdate,
         window: &Window,
         cx: &mut Context<Self>,
-        update: impl FnOnce(&mut Edit),
     ) {
         if !self.address_has_focus(window, cx) || !chrome_has_focus(window) {
             self.dismiss_address_suggestions(cx);
             return;
         }
-        if let Some(edit) = &mut self.address_suggestions.edit
-            && self.address.read(cx).value().as_ref() == edit.text
+        let facts = self.suggestion_facts();
+        if self
+            .address_ui
+            .view
+            .update(cx, |view, cx| view.refresh(facts, update, cx))
         {
-            update(edit);
-            edit.merge(
-                &self.frame,
-                self.home.is_some(),
-                self.preferences.as_deref(),
-                self.address_suggestions.prefix.as_ref(),
-            );
-            if edit.rows.is_empty()
-                && let Some(overlay) = &self.address_suggestions.overlay
-            {
-                overlay.view.setHidden(true);
+            if !self.address_suggestions_visible(cx) {
+                self.address_ui.hide_suggestions();
             }
             cx.notify();
         }
@@ -335,55 +265,35 @@ impl Shell {
         {
             return false;
         }
-        let value = self.address.read(cx).value();
+        let view = self.address_ui.view.read(cx);
         if matches!(key, "tab" | "space") {
-            let edit = self
-                .address_suggestions
-                .edit
-                .as_ref()
-                .filter(|edit| edit.text == value.as_ref());
-            let row = edit.and_then(|edit| {
-                let index = edit.selected.or((key == "tab").then_some(0))?;
-                edit.rows.get(index)
-            });
-            if let Some(Suggestion::Prefix(prefix)) = row {
-                self.accept_address_prefix(prefix.clone(), window, cx);
+            if let Some(prefix) = view.prefix_to_accept(key == "tab", cx) {
+                self.accept_address_prefix(prefix, window, cx);
                 return true;
             }
             return false;
         }
-        let chip = self.address_suggestions.prefix.is_some();
-        if chip && (key == "escape" || (key == "backspace" && value.is_empty())) {
+        if view.prefix_clears_on(key, cx) {
             self.reset_address_edit(cx);
             return true;
         }
         if key == "backspace" {
             return false;
         }
-        let prefixed = chip || {
-            let edit = self.address_suggestions.edit.as_ref();
-            let engines = edit.map_or(&[][..], |edit| &edit.engines.active);
-            address_prefix::parse(&value, engines).is_some()
-        };
-        if !prefixed && self.home_key(key, window, cx) {
+        if !view.is_prefixed(cx) && self.home_key(key, window, cx) {
             return true;
         }
-        let Some(edit) = &mut self.address_suggestions.edit else {
+        if !self.address_suggestions_visible(cx) {
             return false;
-        };
-        let Some(last) = edit.rows.len().checked_sub(1) else {
-            return false;
-        };
+        }
         if key == "escape" {
             self.dismiss_address_suggestions(cx);
-            return true;
-        }
-        edit.selected = Some(if key == "down" {
-            edit.selected.map_or(0, |index| (index + 1).min(last))
         } else {
-            edit.selected.map_or(last, |index| index.saturating_sub(1))
-        });
-        cx.notify();
+            self.address_ui
+                .view
+                .update(cx, |view, cx| view.step(key == "down", cx));
+            cx.notify();
+        }
         true
     }
 
@@ -393,37 +303,24 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.address_suggestions.prefix = Some(prefix);
-        self.address
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.address_ui
+            .view
+            .update(cx, |view, cx| view.accept_prefix(prefix, window, cx));
         self.suggest_address(window, cx);
         cx.notify();
     }
 
-    pub(super) fn pick_address_suggestion(
-        &mut self,
-        suggestion: &Suggestion,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.act_on_suggestion(suggestion, false, window, cx);
-    }
-
-    fn act_on_suggestion(
+    pub(super) fn act_on_suggestion(
         &mut self,
         suggestion: &Suggestion,
         toggle: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let value = self.address.read(cx).value();
+        let view = self.address_ui.view.read(cx);
         if !self.address_has_focus(window, cx)
             || !chrome_has_focus(window)
-            || !self
-                .address_suggestions
-                .edit
-                .as_ref()
-                .is_some_and(|edit| value.as_ref() == edit.text && edit.rows.contains(suggestion))
+            || !view.contains(suggestion, cx)
         {
             return;
         }
@@ -441,6 +338,7 @@ impl Shell {
             }
             return;
         }
+        let value = view.text(cx);
         self.dismiss_address_suggestions(cx);
         match suggestion {
             Suggestion::Tab { tab, .. } => {
@@ -449,7 +347,9 @@ impl Shell {
                 }
             }
             Suggestion::History { url, .. } | Suggestion::Search { url, .. } => {
-                self.address_suggestions.prefix = None;
+                self.address_ui
+                    .view
+                    .update(cx, |view, cx| view.clear_prefix(cx));
                 self.submit_address_url(url.clone(), &value, window, cx);
             }
             Suggestion::Setting { entry, .. } => {
@@ -470,16 +370,11 @@ impl Shell {
             self.dismiss_address_suggestions(cx);
             return;
         }
-        let Some(edit) = &self.address_suggestions.edit else {
+        let (rows, selected) = self.address_ui.view.read(cx).rows();
+        let Some(chrome) = chrome_view(window).filter(|_| !rows.is_empty()) else {
             return;
         };
-        let Some(chrome) = chrome_view(window) else {
-            return;
-        };
-        if edit.rows.is_empty() {
-            return;
-        }
-        let height = row_height() * edit.rows.len() as f64 + 2. * INSET;
+        let height = row_height() * rows.len() as f64 + 2. * INSET;
         let available = chrome.bounds().size.height - f64::from(f32::from(bounds.bottom())) - 12.;
         let height = height.min(available);
         if height < row_height() {
@@ -494,7 +389,7 @@ impl Shell {
         slot.size.width = bounds.size.width.max(theme::ui(320.)).min(room);
         slot.origin.x = bounds.origin.x.min(room + gpui::px(8.) - slot.size.width);
         let frame = slot_frame(slot, chrome.bounds(), chrome.isFlipped());
-        let overlay = self.address_suggestions.overlay.get_or_insert_with(|| {
+        let overlay = self.address_ui.overlay.get_or_insert_with(|| {
             let shell = cx.weak_entity();
             let handle = window.window_handle();
             let async_cx = cx.to_async();
@@ -509,7 +404,7 @@ impl Shell {
                 }),
             )
         });
-        overlay.layout(frame, &edit.rows, edit.selected);
+        overlay.layout(frame, rows, selected);
     }
 }
 
@@ -829,11 +724,11 @@ fn label(
 
 #[cfg(test)]
 mod tests {
-    use clast_browser_sdk::{Event, Tab};
+    use clast_browser_sdk::{Event, HistoryEntry, Tab};
     use gpui::{EntityInputHandler as _, TestAppContext, WindowHandle};
     use tokio::sync::mpsc;
 
-    use super::super::{Update, personal};
+    use super::super::{Frame, Update, personal};
     use super::*;
     use crate::Load;
     use clast_browser_kit::tabs::TabChange;
@@ -845,7 +740,7 @@ mod tests {
         type_address(window, cx, "frames");
         window
             .update(cx, |shell, window, cx| {
-                assert!(shell.address_suggestions.selected("frames").is_none());
+                assert!(shell.address_ui.view.read(cx).selected("frames").is_none());
                 assert!(shell.suggestion_key("down", window, cx));
                 shell.submit_address(window, cx);
                 assert_eq!(
@@ -855,7 +750,11 @@ mod tests {
                         Target::Key(clast_browser_sdk::settings::Key::WatchFps),
                     ))
                 );
-                assert_eq!(shell.address.read(cx).value(), "", "the tab's own address");
+                assert_eq!(
+                    shell.own_address_input(cx).read(cx).value(),
+                    "",
+                    "the tab's own address"
+                );
             })
             .unwrap();
     }
@@ -893,9 +792,9 @@ mod tests {
         window
             .update(cx, |shell, window, cx| {
                 let address = if shell.personal_tab().is_some() {
-                    &shell.personal.address
+                    shell.personal.address.clone()
                 } else {
-                    &shell.address
+                    shell.own_address_input(cx)
                 };
                 address.update(cx, |state, cx| {
                     state.replace_text_in_range(None, text, window, cx);
@@ -916,7 +815,9 @@ mod tests {
         cx.run_until_parked();
         let chip = |cx: &mut TestAppContext| {
             window
-                .update(cx, |shell, _, _| shell.address_suggestions.prefix.clone())
+                .update(cx, |shell, _, cx| {
+                    shell.address_ui.view.read(cx).prefix().cloned()
+                })
                 .unwrap()
         };
         let keys = |cx: &mut TestAppContext, keys: &str| {
@@ -928,7 +829,7 @@ mod tests {
         assert_eq!(chip(cx), Some(Prefix::Chromium));
         window
             .update(cx, |shell, _, cx| {
-                assert!(shell.address.read(cx).value().is_empty())
+                assert!(shell.own_address_input(cx).read(cx).value().is_empty())
             })
             .unwrap();
         keys(cx, "backspace");
@@ -939,7 +840,7 @@ mod tests {
         assert_eq!(chip(cx), None);
         window
             .update(cx, |shell, _, cx| {
-                assert_eq!(shell.address.read(cx).value(), "set ")
+                assert_eq!(shell.own_address_input(cx).read(cx).value(), "set ")
             })
             .unwrap();
 
@@ -982,7 +883,7 @@ mod tests {
         window
             .update(cx, |shell, _, cx| {
                 assert!(shell.error.is_some() && !shell.settings_are_open());
-                assert_eq!(shell.address.read(cx).value(), "zzzz");
+                assert_eq!(shell.own_address_input(cx).read(cx).value(), "zzzz");
             })
             .unwrap();
         keys(cx, "escape");
@@ -1032,7 +933,11 @@ mod tests {
         submit(cx, "ch: example.com");
         window
             .update(cx, |shell, _, cx| {
-                assert_eq!(shell.address.read(cx).value(), "", "the tab's own address");
+                assert_eq!(
+                    shell.own_address_input(cx).read(cx).value(),
+                    "",
+                    "the tab's own address"
+                );
             })
             .unwrap();
         assert!(
@@ -1095,8 +1000,8 @@ mod tests {
         };
         let chip = |cx: &mut TestAppContext| {
             window
-                .update(cx, |shell, _, _| {
-                    let prefix = shell.address_suggestions.prefix.as_ref()?;
+                .update(cx, |shell, _, cx| {
+                    let prefix = shell.address_ui.view.read(cx).prefix()?;
                     Some(prefix.chip().to_owned())
                 })
                 .unwrap()
@@ -1191,7 +1096,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |shell, window, cx| {
-                shell.address.update(cx, |state, cx| {
+                shell.own_address_input(cx).update(cx, |state, cx| {
                     state.select_all(window, cx);
                     state.replace_text_in_range(None, "atlas", window, cx);
                 });
@@ -1222,9 +1127,10 @@ mod tests {
 
         let rows = |cx: &mut TestAppContext| {
             window
-                .update(cx, |shell, _, _| {
-                    let edit = shell.address_suggestions.edit.as_ref().unwrap();
-                    edit.rows.clone()
+                .update(cx, |shell, _, cx| {
+                    let view = shell.address_ui.view.read(cx);
+                    assert!(view.has_edit());
+                    view.rows().0.to_vec()
                 })
                 .unwrap()
         };

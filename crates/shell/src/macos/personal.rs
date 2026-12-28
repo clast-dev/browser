@@ -7,6 +7,7 @@ pub(super) mod share;
 pub(super) use self::files::Answers;
 use self::share::{Access, Command as ShareCommand, Relays, ShareReply, Shared};
 use super::*;
+use crate::search_engines::Engines;
 use crate::{PERSONAL_COPIED, share_notice, share_text};
 use clast_browser_sdk::TabAgent;
 use clast_browser_sdk::settings::{File, Key};
