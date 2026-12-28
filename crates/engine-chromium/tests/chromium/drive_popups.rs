@@ -441,7 +441,8 @@ async fn space_presses_what_has_the_focus_and_types_in_a_text_field() {
         let driven = context.drive_popups(&tab, &pressed).await.unwrap();
         assert_eq!(driven, Driven::Done, "{key}");
     };
-    press("End").await;
+    // Behind the "a". End does not move there on a Mac.
+    press("ArrowRight").await;
     press("Space").await;
     let events = log(&context, &tab).await;
     assert!(
