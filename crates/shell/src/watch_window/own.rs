@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use clast_browser_kit::tab_control::sdk::DialogDriver;
 use clast_browser_kit::tab_control::{Drive, DriveError, Reach, Sent};
+use clast_browser_kit::tabs::Load;
 use clast_browser_kit::watched_input::SERVICE_STOPPED;
 use clast_browser_sdk::{
-    Client, DriveInput, Endpoint, Error, ErrorCode, Event, SessionInfo, Tab, Viewport,
-    WatchedDialogState, WorkspaceEngine, WorkspaceOptions,
+    Client, DriveInput, Endpoint, Error, ErrorCode, Event, SessionInfo, SessionState, Tab,
+    Viewport, WatchedDialogState, WorkspaceEngine, WorkspaceOptions,
 };
 use gpui::{App, Context, Entity, Global, Task, prelude::*};
 use tokio::sync::{mpsc, watch};
@@ -60,9 +61,9 @@ fn is(session: &SessionInfo, key: &SessionKey) -> bool {
     session.id == key.id && session.created_ms == key.created_ms
 }
 
-/// The file that names the workspace of the app that runs, for the next one to
-/// end should this one crash. The app holds it locked, so nobody ends the
-/// tabs of an app that still runs.
+/// The file that names the workspace of the app that ran last, for the next
+/// one to end should that one crash. The app holds it locked, so nobody ends
+/// the tabs of an app that still runs.
 struct Kept(File);
 
 impl Kept {
@@ -101,10 +102,8 @@ impl Kept {
 
     /// A file that cannot be written only means that nobody tidies up after
     /// a crash.
-    fn write(&mut self, own: Option<&SessionKey>) {
-        let text = own.map_or_else(String::new, |own| {
-            format!("{} {}\n", own.id, own.created_ms)
-        });
+    fn write(&mut self, own: &SessionKey) {
+        let text = format!("{} {}\n", own.id, own.created_ms);
         let written = (self.0.rewind())
             .and_then(|()| self.0.set_len(0))
             .and_then(|()| self.0.write_all(text.as_bytes()));
@@ -113,14 +112,13 @@ impl Kept {
         }
     }
 
-    /// Ends the workspace it names, if there is one. It takes a while to go,
-    /// and is no agent's session to list or to take back meanwhile.
+    /// Ends the workspace it names, if there is one. The service keeps it for
+    /// a while, when it is no agent's session to list or to take back. So the
+    /// name stays for an app that starts meanwhile.
     async fn end(&mut self, endpoint: &Endpoint) {
         let Some(left) = self.read() else { return };
         hide(&left);
-        if let Ok(Ok(())) = timeout(END_WITHIN, end(endpoint, &left)).await {
-            self.write(None);
-        }
+        timeout(END_WITHIN, end(endpoint, &left)).await.ok();
     }
 }
 
@@ -246,12 +244,14 @@ impl OwnTabs {
     }
 
     /// Whether a new window waits for a tab that an earlier one asked for,
-    /// also when it has come. One that failed is no reason not to open the
-    /// `new_tab` the person asks for now.
-    pub fn is_awaited(&mut self, new_tab: bool) -> bool {
-        if new_tab && self.arrival == Some(None) {
-            self.arrival = None;
-            self.first_address = None;
+    /// also when it has come. With `new_tab` the person asks for another one:
+    /// what has come goes to its address by itself.
+    pub fn is_awaited(&mut self, new_tab: bool, cx: &mut Context<Self>) -> bool {
+        if new_tab && let Some(arrived) = self.arrival.take() {
+            let url = self.first_address.take();
+            if let (Some(tab), Some(url)) = (arrived, url) {
+                self.control(TabCommand::Load(tab, Load::Address(url)), cx);
+            }
         }
         self.is_opening() || self.arrival.is_some()
     }
@@ -374,6 +374,9 @@ impl OwnTabs {
                 self.asks = None;
                 self.closing.clear();
                 self.arrival = (std::mem::take(&mut self.opening) > 0).then_some(None);
+                if self.arrival.is_none() {
+                    self.first_address = None;
+                }
                 self.error = Some(why);
             }
         }
@@ -415,7 +418,7 @@ async fn serve(
     let why = |error: Error| failure(&error, &endpoint);
     let (own, person) = make(&endpoint).await.map_err(why)?;
     if let Some(kept) = &mut kept {
-        kept.write(Some(&own));
+        kept.write(&own);
     }
     hide(&own);
     tell.send(Told::Ready(own.id.clone(), person.clone())).ok();
@@ -457,7 +460,8 @@ async fn make(endpoint: &Endpoint) -> Result<(SessionKey, Endpoint), Error> {
 async fn end(endpoint: &Endpoint, own: &SessionKey) -> Result<(), Error> {
     let mut owner = endpoint.for_person().await?;
     let sessions = owner.browser().list_sessions().await?;
-    if sessions.iter().any(|open| is(open, own)) {
+    let ends = |open: &&SessionInfo| is(open, own) && open.state != SessionState::Ending;
+    if sessions.iter().find(ends).is_some() {
         owner.browser().end_session(&own.id).await?;
     }
     Ok(())
@@ -746,6 +750,10 @@ impl OwnTabs {
         self.take(Told::Changed(Box::new(frame)), cx);
     }
 
+    pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
+        self.take(Told::Ended(SERVICE_STOPPED.into()), cx);
+    }
+
     pub(super) fn answer(
         &mut self,
         command: TabCommand,
@@ -806,22 +814,19 @@ pub(super) mod tests {
         let mut kept = Kept::take(dir.path()).unwrap();
         assert_eq!(kept.read(), None);
         for created_ms in [1234, 5] {
-            kept.write(Some(&key(created_ms)));
+            kept.write(&key(created_ms));
             assert_eq!(kept.read(), Some(key(created_ms)));
         }
         assert!(Kept::take(dir.path()).is_none(), "the app still runs");
         drop(kept);
         let mut kept = Kept::take(dir.path()).unwrap();
         assert_eq!(kept.read(), Some(key(5)));
-        kept.write(None);
-        assert_eq!(kept.read(), None);
     }
 
     #[cfg(unix)]
     mod live {
-        use std::io::{BufRead as _, BufReader};
-
         use std::future::Future;
+        use std::io::{BufRead as _, BufReader};
 
         use clast_browser_sdk::Result as SdkResult;
         use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -982,9 +987,8 @@ pub(super) mod tests {
         }
 
         async fn ends(endpoint: &Endpoint, id: &str) -> bool {
-            let sessions = endpoint.list_sessions().await.unwrap();
-            let open = sessions.iter().find(|open| open.id == id);
-            open.is_none_or(|open| open.state == clast_browser_sdk::SessionState::Ending)
+            let open = find(endpoint, id).await;
+            open.is_none_or(|open| open.state == SessionState::Ending)
         }
 
         #[tokio::test]
@@ -998,8 +1002,7 @@ pub(super) mod tests {
                 crashed.running.abort();
                 crashed.running.await.unwrap_err();
                 assert!(!ends(&endpoint, &id).await, "nobody ended it");
-                // The next app is another process, which never made it.
-                WORKSPACES.lock().unwrap().retain(|own| own.id != id);
+                forget(&endpoint, &id).await;
                 if next_shows_tabs {
                     let next = Worker::start(&endpoint).await;
                     assert!(!ends(&endpoint, &next.workspace.id).await);
@@ -1008,10 +1011,38 @@ pub(super) mod tests {
                     end_leftover(endpoint.clone()).await;
                 }
                 assert!(ends(&endpoint, &id).await);
-                let sessions = endpoint.list_sessions().await.unwrap();
-                let left = sessions.iter().find(|left| left.id == id);
-                assert!(left.is_none_or(is_own), "the list shows it as an agent's");
+                assert!(!is_listed(&endpoint, &id).await, "as an agent's");
             }
+        }
+
+        #[tokio::test]
+        async fn an_app_that_starts_again_lists_nothing_of_the_one_before() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let quit = Worker::start(&endpoint).await;
+            let id = quit.workspace.id.clone();
+            drop(quit.told);
+            quit.running.await.unwrap().unwrap();
+            forget(&endpoint, &id).await;
+            assert!(is_listed(&endpoint, &id).await, "the service still has it");
+            end_leftover(endpoint.clone()).await;
+            assert!(!is_listed(&endpoint, &id).await);
+        }
+
+        async fn find(endpoint: &Endpoint, id: &str) -> Option<SessionInfo> {
+            let sessions = endpoint.list_sessions().await.unwrap();
+            sessions.into_iter().find(|open| open.id == id)
+        }
+
+        /// Whether the session list has it.
+        async fn is_listed(endpoint: &Endpoint, id: &str) -> bool {
+            let open = find(endpoint, id).await;
+            open.is_some_and(|open| !is_own(&open))
+        }
+
+        /// The next app is another process, which knows of no workspace.
+        async fn forget(endpoint: &Endpoint, id: &str) {
+            let open = find(endpoint, id).await.expect("a session");
+            WORKSPACES.lock().unwrap().retain(|own| !is(&open, own));
         }
 
         /// The address of a server that answers everything with `page`.

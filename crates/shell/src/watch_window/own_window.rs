@@ -169,7 +169,7 @@ impl OwnWindow {
         view.focus.focus(window, cx);
         view.expecting = view.own.update(cx, |own, cx| {
             // A tab that an earlier window asked for may have come meanwhile.
-            let expecting = own.is_awaited(new_tab);
+            let expecting = own.is_awaited(new_tab, cx);
             own.start(cx);
             own.discover(cx);
             expecting
@@ -242,7 +242,11 @@ impl OwnWindow {
             });
         }
         if let Some(url) = first {
-            self.go(DriveInput::Navigate { url }, window, cx);
+            self.send_page(DriveInput::Navigate { url }, window, cx);
+            // The person may be at the next address already.
+            if !self.address.read(cx).is_edited(cx) {
+                self.focus_page(window, cx);
+            }
         } else if !self.shows_home(cx) && (self.page.is_none() || self.at_home) {
             if self.page.is_none() {
                 self.show_page(None, window, cx);
@@ -322,8 +326,16 @@ impl OwnWindow {
         self.page = Some(page);
     }
 
-    /// Sends the shown tab somewhere. A page whose watch ended starts again.
+    /// Sends the shown tab somewhere, and gives its page the keys.
     fn go(&mut self, input: DriveInput, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_page(input, window, cx);
+        self.focus_page(window, cx);
+        self.at_home = self.shows_home(cx);
+        cx.notify();
+    }
+
+    /// A page whose watch ended starts again.
+    fn send_page(&mut self, input: DriveInput, window: &mut Window, cx: &mut Context<Self>) {
         self.leaving = match &input {
             DriveInput::Navigate { url } if url != "about:blank" => Leaving::Asked,
             _ => Leaving::No,
@@ -336,9 +348,6 @@ impl OwnWindow {
             Some(page) => page.update(cx, |page, cx| page.load_own(input, cx)),
             None => self.show_page(Some(input), window, cx),
         }
-        self.focus_page(window, cx);
-        self.at_home = self.shows_home(cx);
-        cx.notify();
     }
 
     /// Gives the page the keys, or the address while the start page shows.
@@ -1046,6 +1055,7 @@ impl Render for OwnWindow {
 #[cfg(test)]
 mod tests {
     use clast_browser_kit::tab_control::Command;
+    use clast_browser_kit::tabs::Load;
     use clast_browser_sdk::Event;
     use gpui::{EntityInputHandler as _, TestAppContext, VisualTestContext, point};
     use gpui_component::Root;
@@ -1381,6 +1391,52 @@ mod tests {
         window.come_back(|window| window.open_arrives("t1"), false);
         assert_eq!(window.loads(), 1);
         assert!(!window.shows_home() && window.page_has_keys());
+    }
+
+    #[gpui::test]
+    fn a_new_tab_that_comes_leaves_the_next_address_the_keys(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[]);
+        window.enter("one.test");
+        window.cx.simulate_keystrokes("enter ctrl-l");
+        window.cx.simulate_input("two");
+        window.open_arrives("t0");
+        assert_eq!(window.loads(), 1);
+        window.change(|frame| arrive(frame, "t0", ONE));
+        assert!(!window.page_has_keys());
+        window.cx.simulate_input(" more");
+        assert_eq!(window.address(), "two more");
+    }
+
+    #[gpui::test]
+    fn a_new_tab_opens_beside_one_that_came_out_of_sight(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[]);
+        window.enter("one.test");
+        window.cx.simulate_keystrokes("enter");
+        window.asked.commands();
+        window.come_back(|window| window.open_arrives("t0"), true);
+        let load = TabCommand::Load(Tab("t0".into()), Load::Address(ONE.into()));
+        assert_eq!(window.asked.commands(), [load, TabCommand::Open(None)]);
+        window.open_arrives("t1");
+        assert!(window.shows_home());
+    }
+
+    #[gpui::test]
+    fn an_address_does_not_outlast_the_service_its_tab_was_in(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[]);
+        window.enter("one.test");
+        window.cx.simulate_keystrokes("enter");
+        let stops = |window: &mut Opened| {
+            window.open_arrives("t0");
+            let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+            own.update(window.cx, |own, cx| own.stop(cx));
+        };
+        window.come_back(stops, false);
+        assert_eq!(window.address(), "");
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        assert_eq!(
+            own.read_with(window.cx, |own, _| own.first_address.clone()),
+            None
+        );
     }
 
     #[gpui::test]

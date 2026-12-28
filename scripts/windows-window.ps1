@@ -370,8 +370,11 @@ try {
   Await 'an address opens in a tab of the person' { $app.Refresh(); $app.MainWindowTitle -match '^Watched tab fixture' -and (FindPage) } 40 | Out-Null
   Start-Sleep 1
   Check 'the page starts without text' (-not (MarkerIsBlue)) ''
-  [Desk]::Press(0x09); [Desk]::Press(0x48); [Desk]::Press(0x49)
-  Await 'the page gets the keys' { MarkerIsBlue } | Out-Null
+  # Each character turns the marker into the other color.
+  [Desk]::Press(0x09); [Desk]::Press(0x48)
+  Await 'the page gets the first key' { MarkerIsBlue } | Out-Null
+  [Desk]::Press(0x49)
+  Await 'the page gets the second key' { (FindPage) -and -not (MarkerIsBlue) } | Out-Null
   Capture 'own-page'
   $seen = Browser tabs
   Check 'the agent lists its own tab only' (([regex]::Matches($seen, 'linux-watch\.html')).Count -eq 1) $seen
