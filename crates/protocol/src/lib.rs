@@ -1743,7 +1743,7 @@ pub enum Event {
         request: String,
         reason: HumanRequestEnd,
     },
-    /// The page in `tab` tried to open a tab that was refused and closed.
+    /// The page in `tab` tried to open a tab that was refused.
     /// Older clients read this as [`Event::Unknown`].
     PopupRefused {
         tab: String,

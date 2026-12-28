@@ -140,8 +140,10 @@ async fn a_blank_link_opens_a_listed_tab_that_names_its_opener(engine: &WebKitEn
 async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) {
     let context = engine.create_context().await.unwrap();
     let mut events = context.events().unwrap();
-    let mut refused = move || {
+    let mut refused = async || {
         let mut tabs = Vec::new();
+        // Longer than a report takes, so that one too many shows.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         loop {
             match events.try_recv() {
                 Ok(event) if event.kind == TabEventKind::PopupRefused => tabs.push(event.tab),
@@ -157,7 +159,7 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) 
         .unwrap();
     let page = context.snapshot(&opener).await.unwrap();
     let line = page.text.lines().find(|l| l.contains("Open two")).unwrap();
-    assert_eq!(refused(), [opener.clone()], "the window on load");
+    assert_eq!(refused().await, [opener.clone()], "the window on load");
     context.click(&opener, ref_of(line)).await.unwrap();
     let tabs = tabs_until(&context, |tabs| {
         tabs.iter().any(|(_, info)| info.url.ends_with("?one"))
@@ -177,18 +179,51 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) 
         .map(|(_, info)| info.url.rsplit('/').next().unwrap().to_owned())
         .collect();
     assert_eq!(urls, ["popup-on-load.html", "popup-target.html?one"]);
-    assert_eq!(refused(), [opener.clone()], "the click's second window");
+    assert_eq!(
+        refused().await,
+        [opener.clone()],
+        "the click's second window"
+    );
 
-    let page = "data:text/html,<title>Many</title><a id=a target=_blank href=about:blank>A</a>\
-                <script>a.click(); for (let i = 0; i < 1000; i++) window.open('about:blank')</script>";
+    // `noopener` gives the page no window for a tab that did open.
+    let page = "data:text/html,<button onclick=\"open('about:blank', '', 'noopener')\">Open</button>\
+                <p id=p></p><script>p.textContent = open.name + ' ' + open</script>";
+    let quiet = context.open_tab(Some(page)).await.unwrap();
+    let page = context.snapshot(&quiet).await.unwrap().text;
+    // The page's `open` is wrapped, and looks native as before.
+    assert!(page.contains("open function "), "{page}");
+    assert!(page.contains("{ [native code] }"), "{page}");
+    let line = page.lines().find(|l| l.contains("button")).unwrap();
+    context.click(&quiet, ref_of(line)).await.unwrap();
+    assert_eq!(tabs_until(&context, |tabs| tabs.len() == 4).await.len(), 4);
+    assert_eq!(refused().await, [], "a tab that opened");
+
+    let page = "data:text/html,<title>Many</title>\
+                <script>for (let i = 0; i < 1000; i++) open('about:blank')</script>";
     let many = context.open_tab(Some(page)).await.unwrap();
-    let reported = refused();
+    let reported = refused().await;
     assert!(
-        (2..=EVENT_BUFFER / 2).contains(&reported.len()) && reported.iter().all(|tab| *tab == many),
+        (1..=EVENT_BUFFER / 2).contains(&reported.len()) && reported.iter().all(|tab| *tab == many),
         "{} reports",
         reported.len()
     );
-    assert_eq!(context.list_tabs().await.unwrap().len(), 3);
+    assert_eq!(context.list_tabs().await.unwrap().len(), 5);
+
+    // A refused window leaves the page's own navigation alone.
+    let leaving = context
+        .open_tab(Some(&fixture_url("popup-form-while-leaving.html")))
+        .await
+        .unwrap();
+    let tabs = tabs_until(&context, |tabs| {
+        tabs.iter()
+            .any(|(_, info)| info.url.ends_with("other.html"))
+    })
+    .await;
+    let (left, _) = tabs.last().unwrap();
+    assert!(
+        *left == leaving && tabs[5].1.url.ends_with("other.html"),
+        "{tabs:?}"
+    );
     println!("a_page_opens_one_tab_per_click_and_none_on_load passed");
 }
 

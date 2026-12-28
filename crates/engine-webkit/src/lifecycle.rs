@@ -35,6 +35,7 @@ use crate::{
     network::NetworkDelegate,
     passwords::PasswordHandler,
     picker::Picker,
+    popups::PopupHandler,
     records::RawRecords,
     sign_in::{LoginEvent, SignInHandler},
 };
@@ -364,7 +365,7 @@ impl Tab {
         let (base, opener) = popup.unzip();
         // SAFETY: the marker proves main-thread access. Configure the
         // store before WebKit copies the configuration, and retain its weak delegate.
-        let (view, delegate, console, passwords) = unsafe {
+        let (view, delegate, console, passwords, popups) = unsafe {
             let config = match base {
                 Some(base) => {
                     // The opener's scripts would name the opener's tab.
@@ -377,11 +378,11 @@ impl Tab {
                     config
                 }
             };
-            // No page opens a window without a click. WebKit's own blocker
-            // would refuse it unheard, so the UI delegate does where it can.
+            // WebKit on macOS lets a page open windows without a click
+            // unless asked; with this its popup blocker decides.
             config
                 .preferences()
-                .setJavaScriptCanOpenWindowsAutomatically(crate::dialog::hears_of_every_popup());
+                .setJavaScriptCanOpenWindowsAutomatically(false);
             crate::keys::install(&config);
             crate::pointer::install(&config);
             let missing = crate::unthrottle::configure(&config);
@@ -390,6 +391,7 @@ impl Tab {
             let picker = Picker::install(&config, id.clone(), events, passwords.clone());
             SignInHandler::install(&config, id.clone(), context.logins.downgrade());
             let console = ConsoleHandler::install(&config);
+            let popups = PopupHandler::install(&config);
             let metadata = Metadata::new(id.clone(), opener, context.metadata.downgrade());
             let delegate = NavigationDelegate::new(mtm, context_id, id.clone(), picker, metadata);
             let this = PageView::alloc(mtm).set_ivars(Cell::new(None));
@@ -399,10 +401,11 @@ impl Tab {
             crate::unthrottle::finish(&view, missing);
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             delegate.observe(&view);
-            (view, delegate, console, passwords)
+            (view, delegate, console, passwords, popups)
         };
         let network = NetworkDelegate::install(mtm, &view, delegate.revision_cell());
         let dialogs = DialogDelegate::new(mtm, context_id, id.clone(), context.events.downgrade());
+        popups.report_to(&dialogs);
         // SAFETY: the view and its weak UI delegate, retained by this tab,
         // stay on the AppKit thread.
         unsafe { view.setUIDelegate(Some(ProtocolObject::from_ref(&*dialogs))) };

@@ -137,8 +137,10 @@ const SELECT_WAIT: Duration = Duration::from_secs(5);
 /// Bound the extra WebKit round trip even if the page is busy.
 const CURSOR_LOOKUP_WAIT: Duration = Duration::from_millis(75);
 
-/// How many refused popups wait for their page to become a tab.
-const UNNAMED_REFUSALS: usize = 64;
+/// How many refused popups wait for their page to become a tab: of one page,
+/// and of all. Past the second, those of pages that never became one go.
+const REFUSED_OF_A_PAGE: usize = 8;
+const REFUSED_WAITING: usize = 64 * REFUSED_OF_A_PAGE;
 
 struct Delivery {
     updates: broadcast::Receiver<(TabId, TabMetadata)>,
@@ -936,6 +938,8 @@ impl HostedViews {
                         tab.viewport = viewport;
                     }
                 } else {
+                    // What the closed page told last still names its tab.
+                    self.drain_picks(&mut delivery, sender).await?;
                     self.forget(&call.tab);
                 }
                 (revision, Ok(answer.outcome))
@@ -981,16 +985,27 @@ impl HostedViews {
         delivery: &mut Delivery,
         sender: &HostSender,
     ) -> clast_browser_sdk::Result<()> {
+        // Those of a page that is a tab by now go before its later events.
+        for page in std::mem::take(&mut delivery.refused) {
+            match self.service_tab(&page) {
+                Some(tab) => sender.event(&tab, HostEvent::PopupRefused).await?,
+                None => delivery.refused.push_back(page),
+            }
+        }
         for _ in 0..delivery.picks.len() {
             match delivery.picks.try_recv() {
                 Ok(event)
                     if event.kind == TabEventKind::PopupRefused
                         && self.service_tab(&event.tab).is_none() =>
                 {
-                    if delivery.refused.len() == UNNAMED_REFUSALS {
-                        delivery.refused.pop_front();
+                    let waiting = &mut delivery.refused;
+                    let of_page = waiting.iter().filter(|page| **page == event.tab).count();
+                    if of_page < REFUSED_OF_A_PAGE {
+                        waiting.push_back(event.tab);
                     }
-                    delivery.refused.push_back(event.tab);
+                    if waiting.len() > REFUSED_WAITING {
+                        waiting.pop_front();
+                    }
                 }
                 Ok(event) => {
                     // WebKit reports a document's commit before any dialog
@@ -1013,12 +1028,6 @@ impl HostedViews {
                     )));
                 }
                 Err(_) => break,
-            }
-        }
-        for page in std::mem::take(&mut delivery.refused) {
-            match self.service_tab(&page) {
-                Some(tab) => sender.event(&tab, HostEvent::PopupRefused).await?,
-                None => delivery.refused.push_back(page),
             }
         }
         Ok(())
