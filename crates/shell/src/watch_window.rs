@@ -958,9 +958,10 @@ impl WatchWindow {
     }
 
     /// The driver stops waiting for a page that takes long to come, which then
-    /// still has the size of a new tab.
+    /// still has the size of a new tab. A resize on its way brings the size.
     fn size_first_page(&mut self, css: [f64; 2]) {
-        let Some(size) = self.laid_out.filter(|_| self.link.own.is_some()) else {
+        let sized = self.link.own.is_some() && self.layout.is_none();
+        let Some(size) = self.laid_out.filter(|_| sized) else {
             return;
         };
         if own::page_sides([size.width, size.height].map(f64::from)) != css {
@@ -3008,11 +3009,12 @@ mod tests {
     }
 
     /// The driver gave up on the size of a page that took long to come (#1084).
+    /// A resize on its way brings a newer size.
     #[gpui::test]
     fn an_own_page_that_comes_in_another_size_is_sized_again(cx: &mut TestAppContext) {
         let image = empty_page(cx);
         let (view, cx) = watching(cx);
-        let mut views = |own: bool, css: [f64; 2]| {
+        let mut views = |own: bool, resizing: bool, css: [f64; 2]| {
             let (frames, feed) = watch::channel(Feed::Waiting);
             let (send, mut sent) = mpsc::unbounded_channel();
             let connection = Connection {
@@ -3026,6 +3028,7 @@ mod tests {
                 view.link.own = own.then(own::Unsent::default);
                 view.frame = None;
                 view.laid_out = Some(size(px(700.4), px(560.)));
+                view.layout = resizing.then(|| Task::ready(()));
                 view.attach(connection, window, cx);
             });
             let frame = |css| {
@@ -3046,10 +3049,15 @@ mod tests {
             }
             views
         };
-        assert_eq!(views(true, [1280., 720.]), 1, "only the first picture");
-        assert_eq!(views(true, [700., 560.]), 0, "it has its size");
         assert_eq!(
-            views(false, [1280., 720.]),
+            views(true, false, [1280., 720.]),
+            1,
+            "only the first picture"
+        );
+        assert_eq!(views(true, false, [700., 560.]), 0, "it has its size");
+        assert_eq!(views(true, true, [1280., 720.]), 0, "a newer size follows");
+        assert_eq!(
+            views(false, false, [1280., 720.]),
             0,
             "an agent's tab keeps its size"
         );

@@ -2083,23 +2083,22 @@ impl Service {
         // A window starts to watch a tab as it sends it somewhere, and the
         // engine has no picture of a page between documents. One try can last
         // until a slow page comes, and fail then: each page gets its own time.
-        let mut failing: Option<(Option<u64>, tokio::time::Instant)> = None;
+        let mut failing_since = None;
+        let mut page = None;
         let mut wait = FIRST_FRAME_RETRY;
         let first = loop {
             match self.watch_frame(&watching, conn).await {
                 Err(e) if e.code == ErrorCode::Engine => {
-                    let page = page_revision(&watching).await;
-                    let since = match failing {
-                        Some((same, since)) if same == page => since,
-                        _ => {
-                            wait = FIRST_FRAME_RETRY;
-                            tokio::time::Instant::now()
-                        }
-                    };
+                    let now = page_revision(&watching).await.or(page);
+                    if page.is_some() && now != page {
+                        failing_since = None;
+                        wait = FIRST_FRAME_RETRY;
+                    }
+                    page = now;
+                    let since = failing_since.get_or_insert_with(tokio::time::Instant::now);
                     if since.elapsed() >= FIRST_FRAME_WITHIN {
                         return Err(e);
                     }
-                    failing = Some((page, since));
                     tokio::time::sleep(wait).await;
                     wait = (wait * 2).min(FIRST_FRAME_RETRY_MAX);
                 }
@@ -10280,10 +10279,12 @@ async fn watched_tab<C: Context>(watching: &Watching<Ctx<C>>) -> Option<(Arc<Ctx
     live_tab(&watching.entry, &canonical_tab(&watching.tab)).await
 }
 
-/// Which page the watched tab has now, if the engine can tell.
+/// Which page the watched tab has now, if the engine can tell soon: a page that
+/// is stuck can keep it waiting.
 async fn page_revision<C: Context>(watching: &Watching<Ctx<C>>) -> Option<u64> {
     let (ws, tab) = watched_tab(watching).await?;
-    Some(ws.tab_info(&tab).await.ok()?.revision)
+    let info = tokio::time::timeout(FIRST_FRAME_RETRY_MAX, ws.tab_info(&tab)).await;
+    Some(info.ok()?.ok()?.revision)
 }
 
 impl<C> Drop for Watching<C> {

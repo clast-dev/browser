@@ -1069,6 +1069,7 @@ pub(super) mod tests {
     mod live {
         use std::future::Future;
         use std::io::{BufRead as _, BufReader};
+        use std::sync::mpsc::{Receiver, channel};
 
         use clast_browser_kit::tab_control::sdk::Watched;
         use clast_browser_sdk::Result as SdkResult;
@@ -1515,13 +1516,13 @@ pub(super) mod tests {
 
         /// The tab that the link of a page opens, for which the server has what
         /// `path` says.
-        async fn follow_link(worker: &mut Worker, path: &str) -> Tab {
+        async fn follow_link(worker: &mut Worker, path: &str, late: Receiver<()>) -> Tab {
             let frame = worker.act(TabCommand::Open(None)).await;
             let opener = frame.active().unwrap().tab.clone();
             let Workspace { id, endpoint } = worker.workspace.clone();
             let mut opening = OwnDriver::new(endpoint, id, opener.clone(), Unsent::default());
             opening.take().await.unwrap();
-            let url = format!("{}?{path}", serve_link());
+            let url = format!("{}?{path}", serve_link(late));
             opening.load(DriveInput::Navigate { url }).await.unwrap();
             let tab = timeout(Duration::from_secs(10), async {
                 loop {
@@ -1552,18 +1553,22 @@ pub(super) mod tests {
         async fn a_slow_page_in_a_new_tab_shows_and_then_gets_its_size() {
             let (_daemon, endpoint) = daemon::start().await;
             let mut worker = Worker::start(&endpoint).await;
-            let tab = follow_link(&mut worker, "/late").await;
+            let (send_page, late) = channel();
+            let tab = follow_link(&mut worker, "/late", late).await;
             let Workspace { id, endpoint } = worker.workspace.clone();
             let mut watched = Watched::new(endpoint.clone(), id.clone(), tab.clone());
             let shown = tokio::spawn(async move {
                 let first = watched.shot().await;
                 (watched, first)
             });
+            let started = Instant::now();
             tokio::time::sleep(Duration::from_millis(500)).await;
             let mut driver = OwnDriver::new(endpoint, id, tab, Unsent::default());
             driver.lay_out([700., 560.], 1.).await;
             driver.take().await.unwrap();
+            tokio::time::sleep_until(started + Duration::from_secs(6)).await;
             assert!(!shown.is_finished(), "the page is not there yet");
+            send_page.send(()).unwrap();
             let first = timeout(Duration::from_secs(20), shown).await;
             let (mut watched, first) = first.expect("a picture").unwrap();
             let first = first.unwrap();
@@ -1583,7 +1588,7 @@ pub(super) mod tests {
         async fn a_tab_that_never_showed_a_page_closes_at_once() {
             let (_daemon, endpoint) = daemon::start().await;
             let mut worker = Worker::start(&endpoint).await;
-            let tab = follow_link(&mut worker, "/none").await;
+            let tab = follow_link(&mut worker, "/none", channel().1).await;
             let Workspace { id, endpoint } = worker.workspace.clone();
             let mut driver =
                 OwnDriver::new(endpoint.clone(), id.clone(), tab.clone(), Unsent::default());
@@ -1617,9 +1622,9 @@ pub(super) mod tests {
         }
 
         /// The address of a page that is one link to a new tab, for the path in
-        /// its query. The server has no page at `/none`, and is slow to send
-        /// the one at `/late`.
-        fn serve_link() -> String {
+        /// its query. The server has no page at `/none`, and sends the one at
+        /// `/late` once `late` says so.
+        fn serve_link(late: Receiver<()>) -> String {
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", server.local_addr().unwrap());
             std::thread::spawn(move || {
@@ -1629,7 +1634,7 @@ pub(super) mod tests {
                     let first = head.next().unwrap_or_default();
                     head.take_while(|line| !line.is_empty()).for_each(drop);
                     if first.contains(" /late ") {
-                        std::thread::sleep(Duration::from_secs(7));
+                        late.recv().ok();
                     }
                     if first.contains(" /none ") {
                         write!(
