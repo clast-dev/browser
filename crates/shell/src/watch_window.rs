@@ -3,6 +3,7 @@
 //! status area differ between the two.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     ops::Range,
     path::{Path, PathBuf},
@@ -12,7 +13,8 @@ use std::{
 };
 
 use clast_browser_sdk::{
-    Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode, FrameFormat, Tab,
+    AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode,
+    FrameFormat, RemoteEndpoint, Tab,
 };
 use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
@@ -20,7 +22,7 @@ use gpui::{
     Keystroke, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
     RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, Subscription, SvgRenderer, Task,
     UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, img,
-    point, prelude::*, px, rgb, size,
+    point, prelude::*, px, relative, rgb, size,
 };
 use gpui_component::{
     Disableable as _, Icon, Root, Sizable as _,
@@ -41,6 +43,8 @@ mod notes;
 mod own;
 mod own_window;
 mod popup;
+#[cfg(all(test, target_os = "linux"))]
+mod servers_tests;
 mod settings;
 mod strip;
 mod suggestions;
@@ -48,7 +52,7 @@ mod usage;
 
 use address::{AddressBar, Shortcut};
 use background::Background;
-use home::HomeWindow;
+use home::{HomeWindow, Selected};
 use notes::Notes;
 use own::OwnDriver;
 use strip::StripTab;
@@ -60,6 +64,7 @@ use crate::instance::{Claim, Request, claim};
 use crate::recording::{self, Source};
 use crate::sessions::{SessionKey, canonical};
 use crate::ui::recording::{RecordingFailed, RecordingView};
+use crate::ui::servers::{Chosen, ServerId, ServerTab, Servers};
 use crate::ui::settings::agents::agent_apps;
 use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar, theme};
 use crate::watched_input::dialogs::{
@@ -160,7 +165,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let opened = match watched {
             Some((session, tab)) => {
                 let link = Link {
-                    endpoint,
+                    home: endpoint,
+                    server: None,
                     session,
                     created_ms: None,
                     own: false,
@@ -296,7 +302,13 @@ fn on_resize_band(padding: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels
 
 /// What reaches the tabs of one session.
 struct Link {
-    endpoint: Endpoint,
+    /// This computer's service, which the list of sessions goes back to
+    /// wherever the session is. [`Link::here`] and [`Link::service`] are for
+    /// what is done with the session.
+    home: Endpoint,
+    /// The server the session is on, if it is not on this computer. Its id
+    /// and those of its tabs can be those of other ones here.
+    server: Option<OnServer>,
     session: String,
     /// When the session was made, once known: the list marks it when the
     /// person comes back.
@@ -306,6 +318,16 @@ struct Link {
     own: bool,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
+}
+
+/// The server of a watched session.
+struct OnServer {
+    id: ServerId,
+    name: String,
+    /// To that very session: a restarted service gives the id to another.
+    endpoint: RemoteEndpoint,
+    /// The list it is in.
+    servers: Entity<Servers>,
 }
 
 /// Where the toolbar's notice comes from.
@@ -332,12 +354,66 @@ struct Connection {
 }
 
 impl Link {
+    /// The tab of an agent on a server. For it the window only looks and
+    /// helps: it is no host there.
+    fn on_server(
+        on: &ServerTab,
+        servers: Entity<Servers>,
+        home: Endpoint,
+        tasks: tokio::runtime::Handle,
+        svg: SvgRenderer,
+    ) -> Self {
+        Self {
+            home,
+            server: Some(OnServer {
+                id: on.server,
+                name: on.name.clone(),
+                endpoint: on.endpoint.clone(),
+                servers,
+            }),
+            session: on.session.id.clone(),
+            created_ms: Some(on.session.created_ms),
+            own: false,
+            tasks,
+            svg,
+        }
+    }
+
+    /// The service that has the session.
+    fn service(&self) -> AnyEndpoint {
+        match &self.server {
+            Some(on) => on.endpoint.clone().into(),
+            None => self.home.clone().into(),
+        }
+    }
+
+    /// The same if it is this computer's. Notes, recordings, settings and
+    /// the person's own tabs work with no other.
+    fn here(&self) -> Option<&Endpoint> {
+        self.server.is_none().then_some(&self.home)
+    }
+
+    /// The session in the list the person comes back to.
+    fn left(&self) -> Option<Selected> {
+        let session = SessionKey {
+            id: self.session.clone(),
+            created_ms: self.created_ms?,
+        };
+        Some(match &self.server {
+            Some(on) => Selected::There(Chosen {
+                server: on.id,
+                session: Some(session),
+            }),
+            None => Selected::Here(session),
+        })
+    }
+
     fn open(&self, tab: &Tab) -> Connection {
         let (frames, frame_updates) = watch::channel(Feed::Waiting);
         let (control, control_updates) = watch::channel(Control::default());
         let (send, receive) = mpsc::unbounded_channel();
         let (copied, copies) = mpsc::unbounded_channel();
-        let (endpoint, session) = (self.endpoint.clone(), self.session.clone());
+        let session = self.session.clone();
         let window = Controls {
             state: Mutex::default(),
             updates: control,
@@ -346,23 +422,24 @@ impl Link {
         // Dropped with its task, the driver's connection hands the tab back.
         let drives = match self.own {
             true => self.tasks.spawn(drive(
-                OwnDriver::new(endpoint, session, tab.clone()),
+                OwnDriver::new(self.home.clone(), session, tab.clone()),
                 receive,
                 window,
             )),
             false => self.tasks.spawn(drive(
-                DialogDriver::new(endpoint, session, tab.clone()),
+                DialogDriver::new(self.service(), session, tab.clone()),
                 receive,
                 window,
             )),
         };
         let tasks = vec![
             self.tasks.spawn(read_frames(
-                self.endpoint.clone(),
+                self.service(),
                 self.session.clone(),
                 tab.clone(),
                 self.svg.clone(),
                 frames,
+                drives.abort_handle(),
             )),
             drives,
         ];
@@ -379,25 +456,36 @@ impl Link {
 /// Reads the session's tabs while the window is open. The listing never
 /// wakes or starts the browser. `None` until the first answer.
 async fn poll_tabs(
-    endpoint: Endpoint,
+    endpoint: AnyEndpoint,
     session: String,
     updates: watch::Sender<Option<Vec<StripTab>>>,
 ) {
     let mut client = None;
     let mut wait = Duration::ZERO;
+    // Signing in to a server takes longer. It has limits of its own.
+    let within = match endpoint {
+        AnyEndpoint::Local(_) => Duration::from_secs(3),
+        AnyEndpoint::Remote(_) => Duration::MAX,
+    };
     loop {
         tokio::select! {
             () = updates.closed() => return,
             () = tokio::time::sleep(wait) => {}
         }
-        let listed = timeout(Duration::from_secs(3), async {
-            connect_driver(&mut client, &endpoint)
-                .await?
-                .browser()
-                .session_tabs(&session)
-                .await
-        })
-        .await;
+        let list = timeout(within, async {
+            let client = match &mut client {
+                Some(client) => client,
+                None => client.insert(match &endpoint {
+                    AnyEndpoint::Local(endpoint) => endpoint.driver().await?,
+                    AnyEndpoint::Remote(server) => server.for_person().await?,
+                }),
+            };
+            client.browser().session_tabs(&session).await
+        });
+        let listed = tokio::select! {
+            () = updates.closed() => return,
+            listed = list => listed,
+        };
         wait = strip::next_poll(wait, matches!(listed, Ok(Ok(_))));
         match listed {
             Ok(Ok(tabs)) => {
@@ -440,12 +528,15 @@ enum Feed {
     Ended(String),
 }
 
+/// Reads the tab's pictures. After the last one nothing of the person's
+/// reaches the tab: `driver` ends before the window even hears of it.
 async fn read_frames(
-    endpoint: Endpoint,
+    endpoint: AnyEndpoint,
     session: String,
     tab: Tab,
     svg: SvgRenderer,
     updates: watch::Sender<Feed>,
+    driver: tokio::task::AbortHandle,
 ) {
     let mut watch = Watched::new(endpoint, session, tab).waiting_for_dialogs();
     let mut bad = 0;
@@ -483,6 +574,7 @@ async fn read_frames(
             }
         }
     };
+    driver.abort();
     updates.send(Feed::Ended(message)).ok();
 }
 
@@ -622,7 +714,7 @@ struct WatchWindow {
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
     address_bar: AddressBar,
-    /// Where `search.engine` is set.
+    /// Where the person's `search.engine` is set, also for a tab on a server.
     state_dir: Option<PathBuf>,
     /// The document the last press or key was for, and a popup it opens.
     input_revision: Cell<u64>,
@@ -650,8 +742,8 @@ struct WatchWindow {
     recording_error: Option<String>,
     /// Where the person clicked to pick the element, until they have control.
     pick_at: Option<[f64; 2]>,
-    /// The session's browser is Chromium: it can record an element, and its
-    /// tabs take notes.
+    /// The session's browser is Chromium on this computer: it can record an
+    /// element, and its tabs take notes.
     chromium: bool,
     notes: Notes,
     _recording_events: [Subscription; 2],
@@ -674,7 +766,10 @@ impl WatchWindow {
         // One of the person's own tabs is a part of their window, which has
         // the list and says what gets the focus.
         if !own {
-            window.set_window_title("Clast Browser — Watched tab");
+            window.set_window_title(&match &link.server {
+                Some(on) => format!("Clast Browser — Watched tab on {}", on.name),
+                None => "Clast Browser — Watched tab".to_owned(),
+            });
             // The app can outlive the window, and gpui drops a closed window's
             // view only seconds later. The person's control ends right here.
             let view = cx.weak_entity();
@@ -685,11 +780,8 @@ impl WatchWindow {
             focus.focus(window, cx);
             cx.observe_window_activation(window, |view, _, _| view.notes.picker_enter_held = false)
                 .detach();
-            link.tasks.spawn(poll_tabs(
-                link.endpoint.clone(),
-                link.session.clone(),
-                listed,
-            ));
+            link.tasks
+                .spawn(poll_tabs(link.service(), link.session.clone(), listed));
         }
         let connection = link.open(&tab);
         let notes = Notes::new(false, window, cx);
@@ -711,7 +803,7 @@ impl WatchWindow {
             focus,
             tab,
             tabs: None,
-            state_dir: link.endpoint.state_dir.clone(),
+            state_dir: link.home.state_dir.clone(),
             link,
             frame: None,
             ended: None,
@@ -755,7 +847,19 @@ impl WatchWindow {
         view.attach(connection, window, cx);
         if !own {
             view.listen_for_tabs(tab_updates, window, cx);
-            view.learn_session(cx);
+            match &view.link.server {
+                None => view.learn_session(cx),
+                Some(on) => {
+                    let id = on.id;
+                    cx.observe_in(&on.servers, window, move |view, servers, window, cx| {
+                        // Once: the person can have closed the message.
+                        if view.tab_listener.is_some() && !servers.read(cx).has(id) {
+                            view.lose_server(window, cx);
+                        }
+                    })
+                    .detach();
+                }
+            }
         }
         view
     }
@@ -836,7 +940,10 @@ impl WatchWindow {
     /// know only the session's id, while the list marks the session by when it
     /// was made, too.
     fn learn_session(&self, cx: &mut Context<Self>) {
-        let (endpoint, session) = (self.link.endpoint.clone(), self.link.session.clone());
+        let Some(endpoint) = self.link.here().cloned() else {
+            return;
+        };
+        let session = self.link.session.clone();
         let tasks = self.link.tasks.clone();
         cx.spawn(async move |this, cx| {
             // Without an answer the window offers no recording and no notes:
@@ -979,9 +1086,12 @@ impl WatchWindow {
         }
     }
 
-    /// The watch is over: the last frame stays, dimmed.
+    /// The watch is over: the last frame stays, dimmed. What the person did
+    /// just before reaches the tab no more, and the agent has it.
     fn end(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.send.send(Command::Stop).ok();
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
         self.recording.update(cx, RecordingView::stop);
         self.composer.cancel();
         self.press = None;
@@ -995,6 +1105,20 @@ impl WatchWindow {
         self.stop_notes(window, cx);
     }
 
+    /// The person took the server off the list: nothing connects to it from
+    /// here any more.
+    fn lose_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_listener = None;
+        self.tabs = None;
+        self.listener = None;
+        self.end(
+            "This server is not in your list any more.".into(),
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
     fn clear_strip_notice(&mut self) {
         self.strip_notice = None;
         self.hand_back_offer = None;
@@ -1002,7 +1126,21 @@ impl WatchWindow {
 
     /// What the toolbar says went wrong or is happening: the most important
     /// one of what there is.
-    fn notice(&self) -> Option<(Notice, &str)> {
+    fn notice(&self) -> Option<(Notice, Cow<'_, str>)> {
+        let (notice, text) = self.said()?;
+        // Whose service stopped, or which tab closed.
+        let of_service = matches!(notice, Notice::Control | Notice::RightClick | Notice::Ended);
+        let on = self.link.server.as_ref().filter(|_| of_service);
+        Some((
+            notice,
+            match on {
+                Some(on) => format!("{}: {text}", on.name).into(),
+                None => text.into(),
+            },
+        ))
+    }
+
+    fn said(&self) -> Option<(Notice, &str)> {
         if let Some(ended) = &self.ended {
             let tabs = self.tabs.as_deref().unwrap_or_default();
             // What the person just tried after the watch ended goes first.
@@ -1103,10 +1241,10 @@ impl WatchWindow {
         }
     }
 
-    /// Watches `target`, a session's tab, or goes back to the list of
-    /// sessions. Like a switch to another tab, it never hands control back
-    /// by itself. Nor does it drop a clip the person has yet to save, or what
-    /// they write in a note.
+    /// Watches `target`, a tab of a session on this computer, or goes back to
+    /// the list of sessions. Like a switch to another tab, it never hands
+    /// control back by itself. Nor does it drop a clip the person has yet to
+    /// save, or what they write in a note.
     fn leave_for(
         &mut self,
         target: Option<(String, Tab)>,
@@ -1114,7 +1252,10 @@ impl WatchWindow {
         cx: &mut Context<Self>,
     ) {
         let watched = target.as_ref().is_some_and(|(session, tab)| {
-            *session == self.link.session && *tab == self.tab && self.ended.is_none()
+            self.link.server.is_none()
+                && *session == self.link.session
+                && *tab == self.tab
+                && self.ended.is_none()
         });
         if watched {
             return;
@@ -1130,11 +1271,12 @@ impl WatchWindow {
                 self.detach(window, cx);
                 self.recording
                     .update(cx, |recording, cx| recording.discard(window, cx));
-                let endpoint = self.link.endpoint.clone();
+                let home = self.link.home.clone();
                 let (tasks, svg) = (self.link.tasks.clone(), self.link.svg.clone());
                 if let Some((session, tab)) = target {
                     let link = Link {
-                        endpoint,
+                        home,
+                        server: None,
                         session,
                         created_ms: None,
                         own: false,
@@ -1145,12 +1287,9 @@ impl WatchWindow {
                         WatchWindow::new(link, tab, window, cx)
                     });
                 } else {
-                    let left = self.link.created_ms.map(|created_ms| SessionKey {
-                        id: self.link.session.clone(),
-                        created_ms,
-                    });
+                    let left = self.link.left();
                     replace_view(window, cx, |window, cx| {
-                        HomeWindow::new(endpoint, tasks, svg, left, window, cx)
+                        HomeWindow::new(home, tasks, svg, left, window, cx)
                     });
                 }
                 return;
@@ -1225,11 +1364,14 @@ impl WatchWindow {
 
     /// Records the element the person picks next in the page.
     fn record(&mut self, cx: &mut Context<Self>) {
+        let Some(endpoint) = self.link.here().cloned() else {
+            return;
+        };
         if !self.can_pick(cx) || self.annotating() {
             return;
         }
         let (recorder, feed) = recording::channel();
-        let (endpoint, tab) = (self.link.endpoint.clone(), self.tab.clone());
+        let tab = self.tab.clone();
         let source = Source::Watched(self.link.session.clone());
         self.link
             .tasks
@@ -1596,6 +1738,32 @@ impl WatchWindow {
                     }))
                     .child(tab.label.clone())
             }))
+    }
+
+    /// The server the session is on, left of its tabs, where it shows in every
+    /// size of the window.
+    fn server_mark(&self) -> Option<impl IntoElement + use<>> {
+        let name = SharedString::from(self.link.server.as_ref()?.name.clone());
+        let about = SharedString::from(format!("On the server {name}"));
+        let mark = div()
+            .id("server")
+            .debug_selector(|| "server-mark".to_owned())
+            .role(gpui::Role::Image)
+            .aria_label(about.clone())
+            .flex_none()
+            .max_w(relative(0.45))
+            .h(theme::ui(30.))
+            .pl_3()
+            .pb_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_sm()
+            .text_color(rgb(0xb9c9dd))
+            .tooltip(move |window, cx| hint(about.clone(), window, cx))
+            .child(Icon::new(IconName::Server).flex_none().size(theme::ui(14.)))
+            .child(div().min_w_0().truncate().child(name));
+        Some(mark)
     }
 
     fn marked_len(&self) -> usize {
@@ -2194,7 +2362,7 @@ impl Render for WatchWindow {
         let held = driving || self.annotating();
         let notice = self
             .notice()
-            .map(|(notice, text)| (notice, text.to_owned()));
+            .map(|(notice, text)| (notice, text.into_owned()));
         let notice_shown = notice.is_some();
         let offer = self
             .hand_back_offer
@@ -2328,7 +2496,13 @@ impl Render for WatchWindow {
             .children((!own).then_some(toolbar_row))
             .when(!notes_need_room && !own, |toolbar| {
                 toolbar
-                    .child(self.strip_row(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .children(self.server_mark())
+                            .child(div().flex_1().min_w_0().child(self.strip_row(cx))),
+                    )
                     .child(self.address_row(window, cx))
             })
             .children(notice.map(|(notice, message)| {
@@ -2749,7 +2923,8 @@ mod tests {
             .build()
             .unwrap();
         let link = Link {
-            endpoint: Endpoint {
+            server: None,
+            home: Endpoint {
                 socket: "/nowhere/browser.sock".into(),
                 state_dir: None,
                 token: None,
