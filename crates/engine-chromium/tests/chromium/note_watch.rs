@@ -305,6 +305,25 @@ async fn frames() -> u16 {
     port
 }
 
+/// The page's records leave out what happens in a frame, and the frame's what
+/// happens in a shadow tree.
+#[tokio::test]
+async fn a_tab_asks_for_its_markers_when_a_noted_element_leaves_a_shadow_tree_in_a_frame() {
+    let mut page = open(
+        "data:text/html,<iframe srcdoc=\"<div></div><script>\
+         const root = document.querySelector('div').attachShadow({mode: 'open'});\
+         root.innerHTML = '<button>Save</button>';\
+         onmessage = () => root.firstChild.remove()</script>\"></iframe>",
+        false,
+    )
+    .await;
+    assert_eq!(page.mark(&["Save"]).await.hidden, ["Save"]);
+    page.rests("its element is there").await;
+    page.run("document.querySelector('iframe').contentWindow.postMessage('', '*')")
+        .await;
+    page.asks_soon("the element left the tree").await;
+}
+
 async fn a_note_in_a_frame(site_per_process: bool) {
     let port = frames().await;
     let mut page = open(&format!("http://127.0.0.1:{port}/"), site_per_process).await;
