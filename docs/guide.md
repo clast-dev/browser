@@ -61,6 +61,11 @@ on the watch banner when you're done. An agent can also call `request_human`
 to ask for your help on its tab. See [Watching a tab](reference.md#watching-a-tab) and
 [Takeover](reference.md#takeover).
 
+In the window on Linux and Windows, Ctrl+Alt+H takes control and hands it back.
+While you watch, Tab goes through the window's buttons, such as **Sessions** and
+**Take control**, and Enter presses one. While you have control, Tab goes to the
+page.
+
 ## Help an agent on a server
 
 An agent on a machine without a screen can need you too. In the Mac app,
