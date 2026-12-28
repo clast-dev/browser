@@ -395,7 +395,7 @@ fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
         server: None,
         session: two.browser.session.clone(),
         created_ms: None,
-        own: false,
+        own: None,
         tasks: person.runtime.handle().clone(),
         svg: person.cx.update(|_, cx| cx.svg_renderer()),
     };
@@ -455,7 +455,7 @@ fn keys_alone_take_control_hand_it_back_and_leave(cx: &mut TestAppContext) {
                 server: None,
                 session: machine.browser.session.clone(),
                 created_ms: None,
-                own: false,
+                own: None,
                 tasks: person.runtime.handle().clone(),
                 svg: person.cx.update(|_, cx| cx.svg_renderer()),
             };
