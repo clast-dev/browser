@@ -300,14 +300,22 @@ impl OwnWindow {
         });
     }
 
-    /// Lets go of the shown tab's page. The tab stays open.
+    /// Lets go of the shown tab's page. The tab stays open, and goes to the
+    /// address the person entered last.
     fn leave_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The shortcuts need the focus somewhere in the window.
         if self.page_has_keys(window, cx) {
             self.focus.focus(window, cx);
         }
         if let Some(page) = self.page.take() {
-            page.update(cx, |page, cx| page.detach(window, cx));
+            let (tab, unsent) = page.update(cx, |page, cx| {
+                page.detach(window, cx);
+                (page.tab.clone(), page.take_unsent())
+            });
+            let unsent = unsent.filter(|_| !self.own.read(cx).is_closing(&tab));
+            if let Some(url) = unsent {
+                self.own.update(cx, |own, _| own.send_off(tab, url));
+            }
         }
     }
 
@@ -325,7 +333,10 @@ impl OwnWindow {
             endpoint: workspace.endpoint.clone(),
             session: workspace.id.clone(),
             created_ms: None,
-            own: true,
+            own: Some(own::Hold {
+                unsent: own::Unsent::default(),
+                departing: own.departing(),
+            }),
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         };
@@ -411,11 +422,11 @@ impl OwnWindow {
         if self.own.read(cx).is_closing(tab) {
             return;
         }
+        let close = TabCommand::Close(tab.clone());
+        self.own.update(cx, |own, cx| own.control(close, cx));
         if self.shown.as_ref() == Some(tab) {
             self.leave_page(window, cx);
         }
-        let close = TabCommand::Close(tab.clone());
-        self.own.update(cx, |own, cx| own.control(close, cx));
     }
 
     fn select(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1268,6 +1279,28 @@ mod tests {
             view.page.as_ref().unwrap().read(cx).address_bar.loads()
         });
         assert_eq!(loads, 1);
+    }
+
+    #[gpui::test]
+    fn a_tab_left_before_its_address_went_out_is_sent_off(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        let departing = |window: &mut Opened| {
+            (window.view).read_with(window.cx, |view, cx| {
+                *view.own.read(cx).departing().borrow()
+            })
+        };
+        // No task runs here, so nothing that is sent goes out.
+        window.enter("three.test");
+        window.cx.simulate_keystrokes("enter ctrl-t");
+        assert_eq!(departing(&mut window), 1);
+        window.open_arrives("t2");
+        window.change(|frame| {
+            frame.tabs.select(&Tab("t1".into()));
+        });
+        assert_eq!(departing(&mut window), 1, "nothing was entered for it");
+        window.enter("four.test");
+        window.cx.simulate_keystrokes("enter ctrl-w");
+        assert_eq!(departing(&mut window), 1, "a tab that closes goes nowhere");
     }
 
     #[gpui::test]

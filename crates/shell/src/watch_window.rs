@@ -162,7 +162,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     endpoint,
                     session,
                     created_ms: None,
-                    own: false,
+                    own: None,
                     tasks,
                     svg,
                 };
@@ -302,7 +302,7 @@ struct Link {
     created_ms: Option<u64>,
     /// The person's own tabs: the endpoint acts for them in the session, and
     /// no agent has these.
-    own: bool,
+    own: Option<own::Hold>,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
 }
@@ -343,13 +343,13 @@ impl Link {
             copied,
         };
         // Dropped with its task, the driver's connection hands the tab back.
-        let drives = match self.own {
-            true => self.tasks.spawn(drive(
-                OwnDriver::new(endpoint, session, tab.clone()),
+        let drives = match self.own.clone() {
+            Some(hold) => self.tasks.spawn(drive(
+                OwnDriver::new(endpoint, session, tab.clone(), hold),
                 receive,
                 window,
             )),
-            false => self.tasks.spawn(drive(
+            None => self.tasks.spawn(drive(
                 DialogDriver::new(endpoint, session, tab.clone()),
                 receive,
                 window,
@@ -669,7 +669,7 @@ impl WatchWindow {
     fn new(link: Link, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let (listed, tab_updates) = watch::channel(None);
-        let own = link.own;
+        let own = link.own.is_some();
         // One of the person's own tabs is a part of their window, which has
         // the list and says what gets the focus.
         if !own {
@@ -794,8 +794,17 @@ impl WatchWindow {
         self.compose(Composer::unmark, cx);
         self.close_popup(cx);
         self.address_bar.clear_error();
+        if let Some(own) = &self.link.own {
+            own.unsent.note(&input);
+        }
         self.send_load(input);
         cx.notify();
+    }
+
+    /// Where an own tab that is let go of still has to go.
+    fn take_unsent(&self) -> Option<String> {
+        let own = self.link.own.as_ref().filter(|_| self.ended.is_none())?;
+        own.unsent.take()
     }
 
     /// Gives an own tab's page the size of its area.
@@ -1023,7 +1032,7 @@ impl WatchWindow {
             (Notice::Notes, self.notes.error.as_deref()),
             (
                 Notice::Waiting,
-                (matches!(self.pending, Some(Pending::TakeControl)) && !self.link.own)
+                (matches!(self.pending, Some(Pending::TakeControl)) && self.link.own.is_none())
                     .then_some("Waiting for the agent's current action to finish."),
             ),
             (
@@ -1136,7 +1145,7 @@ impl WatchWindow {
                         endpoint,
                         session,
                         created_ms: None,
-                        own: false,
+                        own: None,
                         tasks,
                         svg,
                     };
@@ -1611,7 +1620,7 @@ impl WatchWindow {
         let kind = opened.dialog.kind;
         let (title, accept, dismiss) = dialog_labels(kind);
         let enabled = self.can_answer();
-        let room = match self.link.own {
+        let room = match self.link.own.is_some() {
             true => self.page_bounds.get().size.width,
             false => content_width(window),
         };
@@ -1913,7 +1922,7 @@ impl WatchWindow {
                         });
                         view.focus.focus(window, cx);
                         view.input(DriveInput::Down { x, y, count });
-                    } else if view.link.own {
+                    } else if view.link.own.is_some() {
                         view.focus.focus(window, cx);
                         view.take_own();
                     }
@@ -1967,7 +1976,7 @@ impl WatchWindow {
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, cx| {
-                        let own = view.read(cx).link.own;
+                        let own = view.read(cx).link.own.is_some();
                         let before = view.read(cx).page_bounds.replace(bounds);
                         if own && before != bounds {
                             let view = view.clone();
@@ -2151,7 +2160,7 @@ impl EntityInputHandler for WatchWindow {
 
 impl Render for WatchWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let own = self.link.own;
+        let own = self.link.own.is_some();
         // The window around an own tab keeps the rem of the shared screens.
         if !own {
             window.set_rem_size(theme::ui(REM));
@@ -2502,7 +2511,7 @@ impl Render for WatchWindow {
                     return;
                 }
                 if !view.can_reach_page() {
-                    if view.link.own {
+                    if view.link.own.is_some() {
                         view.take_own();
                     }
                     return;
@@ -2736,7 +2745,7 @@ mod tests {
             },
             session: "w1".into(),
             created_ms: None,
-            own: false,
+            own: None,
             tasks: runtime.handle().clone(),
             svg: cx.update(|cx| cx.svg_renderer()),
         };
