@@ -14,6 +14,8 @@ use crate::watched_input::{CONNECTION_LOST, SERVICE_STOPPED, connection_message,
 
 /// How often a driver looks whether its connection still is one.
 const LOST_POLL: Duration = Duration::from_millis(500);
+/// How soon a driver asks again for a tab that is not free yet.
+const TAKE_RETRY: Duration = Duration::from_millis(50);
 
 /// How long a server that could not be reached is left alone. Each try
 /// starts an `ssh`.
@@ -298,6 +300,8 @@ pub struct DialogDriver {
     /// Why the server could not be reached, and until when that is taken to
     /// be so.
     unreached: Option<(Instant, DriveError)>,
+    /// How long [`Drive::take`] asks again while someone else has the tab.
+    takes_within: Duration,
     driving: bool,
     /// The open dialog, as the service last said.
     dialog: Option<u64>,
@@ -319,6 +323,7 @@ impl DialogDriver {
             client: None,
             owns_client: false,
             unreached: None,
+            takes_within: Duration::ZERO,
             driving: false,
             dialog: None,
             opening: false,
@@ -326,6 +331,13 @@ impl DialogDriver {
             middle_click: false,
             legacy: false,
         }
+    }
+
+    /// For a tab that only this window drives. It can show the tab again while
+    /// its last connection to it still closes.
+    pub fn taking_within(mut self, within: Duration) -> Self {
+        self.takes_within = within;
+        self
     }
 
     async fn connect(&mut self, to_drive: bool) -> Result<&mut Client, Error> {
@@ -416,13 +428,22 @@ impl Drive for DialogDriver {
     async fn take(&mut self) -> Result<(), DriveError> {
         let taken = async {
             let (session, tab) = (self.session.clone(), self.tab.clone());
+            let (asked, within) = (Instant::now(), self.takes_within);
             let client = self.connect(true).await?;
-            // The browser treats a cancel with no composition as a no-op.
-            // The first drive takes the tab without a page click or key.
-            client
-                .browser()
-                .drive(&session, &tab, cancel_composition())
-                .await
+            loop {
+                // The browser treats a cancel with no composition as a no-op.
+                // The first drive takes the tab without a page click or key.
+                let take = cancel_composition();
+                match client.browser().drive(&session, &tab, take).await {
+                    Err(error)
+                        if error.code() == Some(ErrorCode::UnderHumanControl)
+                            && asked.elapsed() < within =>
+                    {
+                        tokio::time::sleep(TAKE_RETRY).await;
+                    }
+                    taken => return taken,
+                }
+            }
         };
         match timeout(Duration::from_secs(30), taken).await {
             Ok(Ok(())) => {}

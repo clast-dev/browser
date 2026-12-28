@@ -149,6 +149,9 @@ impl WatchWindow {
 
     pub(super) fn stop_loading(&mut self) {
         if self.can_drive() && self.control.loading {
+            if let Some(unsent) = &self.link.own {
+                unsent.note(&DriveInput::Stop);
+            }
             let id = self.address_bar.loads;
             self.send
                 .send(Command::Load {

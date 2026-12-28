@@ -500,7 +500,7 @@ impl HomeWindow {
             server: None,
             session: session.id.clone(),
             created_ms: Some(session.created_ms),
-            own: false,
+            own: None,
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         };
