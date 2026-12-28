@@ -1127,7 +1127,11 @@ impl Shell {
                     watching.frame = Some(frame);
                 }
             }
-            WatchUpdate::Driving => watching.driving = true,
+            WatchUpdate::Driving => {
+                watching.driving = true;
+                // An earlier input that did not reach the tab.
+                self.go_on();
+            }
             WatchUpdate::Clicked => watching.trouble = None,
             // For a window that shows the tab's dialogs and holds its
             // popups; this one's drivers send none of them.

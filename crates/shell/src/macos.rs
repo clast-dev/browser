@@ -3834,9 +3834,15 @@ mod tests {
                 shell.update(Update::Watch(slot.clone(), refused), window, cx);
                 assert!(!shell.driving());
                 assert_eq!(
-                    shell.error.take().as_deref(),
+                    shell.error.as_deref(),
                     Some("Someone else controls this tab.")
                 );
+                shell.update(
+                    Update::Watch(slot.clone(), WatchUpdate::Driving),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.error, None, "the next input reached it");
 
                 shell.send(Action::Tab(TabCommand::Select(t2.clone())), cx);
                 assert_eq!(shell.watched(), None);

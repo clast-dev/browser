@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use clast_browser_sdk::{RemoteEndpoint, Tab};
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, KeyDownEvent, Pixels, ScrollHandle,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, KeyDownEvent, Pixels, ScrollHandle,
     SharedString, Subscription, Task, Window, div, prelude::*,
 };
 use gpui_component::{
@@ -541,7 +541,14 @@ impl ServersView {
                 form.error = Some(why);
                 cx.notify();
             }
-            _ => self.close_form(cx),
+            _ => {
+                self.close_form(cx);
+                if of.is_none() {
+                    let servers = self.servers.read(cx);
+                    let above = servers.entries.len() - 1 + usize::from(servers.unread.is_some());
+                    self.scroll.scroll_to_item(above);
+                }
+            }
         }
     }
 
@@ -771,9 +778,14 @@ impl ServersView {
                                 // An × ends a session.
                                 .icon(IconName::Minus)
                                 .accessibility_label(format!("Remove {name}"))
-                                .on_click(cx.listener(move |view, _, _, cx| {
+                                .on_click(cx.listener(move |view, click: &ClickEvent, _, cx| {
                                     // Not the header's click too.
                                     cx.stop_propagation();
+                                    // The next server's button can be there by
+                                    // the second click of a double click.
+                                    if click.click_count() > 1 {
+                                        return;
+                                    }
                                     let servers = view.servers.clone();
                                     let done =
                                         servers.update(cx, |servers, cx| servers.remove(id, cx));
@@ -1035,6 +1047,40 @@ mod tests {
         let (view, _, window) = open(dir.path(), &runtime, cx);
         assert_eq!(names(&view, window), ["devbox"]);
         assert!(!servers::load(dir.path()).unwrap()[0].open);
+    }
+
+    #[gpui::test]
+    fn a_new_server_shows_and_a_double_click_removes_one(cx: &mut TestAppContext) {
+        let (dir, runtime) = (tempfile::tempdir().unwrap(), idle());
+        let (view, _, window) = open(dir.path(), &runtime, cx);
+        let low = gpui::px(90.);
+        view.update(window, |view, _| view.max_height = low);
+        for name in ["one", "two", "three", "four", "five", "six"] {
+            add(&view, name, window);
+        }
+        let row = window.debug_bounds("server-six").unwrap();
+        assert!(row.top() >= gpui::px(0.) && row.bottom() <= low, "{row:?}");
+
+        let at = window.debug_bounds("remove-six").unwrap().center();
+        window.simulate_click(at, Modifiers::none());
+        // At the end of the list the one above comes down to the pointer.
+        window.run_until_parked();
+        let at = window.debug_bounds("remove-five").unwrap().center();
+        window.simulate_event(gpui::MouseDownEvent {
+            position: at,
+            click_count: 2,
+            ..Default::default()
+        });
+        window.simulate_event(gpui::MouseUpEvent {
+            position: at,
+            click_count: 2,
+            ..Default::default()
+        });
+        window.run_until_parked();
+        assert_eq!(
+            names(&view, window),
+            ["one", "two", "three", "four", "five"]
+        );
     }
 
     #[gpui::test]

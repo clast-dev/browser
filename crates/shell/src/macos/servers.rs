@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui::{Context, Entity, Subscription, Window, prelude::*};
 
 use super::sidebar_hint::{self, Place};
-use super::{Installed, Shell, theme};
+use super::{Installed, Shell};
 use crate::ui::servers::{ServersEvent, ServersView, app_servers};
 use crate::ui::sessions::SECTION_HEIGHT;
 
@@ -87,11 +87,8 @@ impl Shell {
             let server = watch.server.as_ref()?;
             Some((server.id, watch.session.clone(), watch.tab.clone()))
         });
-        // Room for two servers, which leaves some for tabs in a low window.
-        let height = theme::ui(1.5 * SECTION_HEIGHT);
-        let max_height = self
-            .viewport
-            .map_or(height, |viewport| height.min(viewport.height * 0.35));
+        // Room for two servers.
+        let max_height = self.section_height(1.5 * SECTION_HEIGHT, cx);
         let place = Place::Sidebar(self.sidebar_width());
         let acts = self.can_act();
         view.update(cx, |view, _| {
@@ -369,6 +366,18 @@ mod tests {
         until(&runtime, cx, "both servers list their session", |cx| {
             cx.read(|cx| view.read(cx).listed(cx)) == [1, 1]
         });
+
+        window
+            .update(cx, |shell, _, cx| {
+                shell.viewport = Some(gpui::size(gpui::px(900.), gpui::px(600.)));
+                let mut most = |open| {
+                    shell.sessions.open = open;
+                    shell.section_height(SECTION_HEIGHT, cx)
+                };
+                let (both, alone) = (most(true), most(false));
+                assert_eq!((both, alone), (gpui::px(150.), gpui::px(210.)));
+            })
+            .unwrap();
 
         // This computer's tab of the same name is another one.
         let banner = "Watching".to_owned();
