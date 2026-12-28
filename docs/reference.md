@@ -310,6 +310,9 @@ for session in server.list_sessions().await? {
 - `login` says which login `ssh` would use there, from the configuration alone.
 - Calls and watches share one connection. Each `driver` has its own, and the
   tab goes back to its agent when that closes.
+- Session ids are unique within one service, and a restarted one gives them out
+  again. `for_session` with a session's id and `created_ms` checks each
+  connection for that session, and fails with `UnknownSession` without it.
 - Both ends give up after 30 seconds without a word from the other. The next
   call connects again.
 - `Error::Remote` says what is missing: `ssh` failed, the server has no
