@@ -239,7 +239,11 @@ impl OwnWindow {
             "about:blank" => "",
             url => url,
         });
-        if first.is_none() && self.leaving == Leaving::No && !self.expecting {
+        if failed && self.shown.is_none() {
+            // The address went nowhere, so it is the person's to send again.
+            self.address.update(cx, |view, _| view.submitted(""));
+            self.focus_address(false, window, cx);
+        } else if first.is_none() && self.leaving == Leaving::No && !self.expecting {
             // What the person typed for the new tab meanwhile stays.
             let replaces = switched && arrival.is_none();
             self.address.update(cx, |view, cx| {
@@ -1313,12 +1317,18 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_tab_that_does_not_open_drops_the_address(cx: &mut TestAppContext) {
+    fn an_address_that_got_no_tab_stays_to_be_sent_again(cx: &mut TestAppContext) {
         let mut window = open(cx, &[]);
         window.enter("one.test");
         window.cx.simulate_keystrokes("enter");
+        window.asked.commands();
         window.answer(TabCommand::Open(None), Some("No room."));
         assert!(window.cx.debug_bounds("notice").is_some());
+        window.change(|_| {});
+        assert_eq!(window.address(), "one.test");
+        window.cx.simulate_keystrokes("enter");
+        assert_eq!(window.asked.commands(), [TabCommand::Open(None)]);
+        window.answer(TabCommand::Open(None), Some("No room."));
         window.change(|frame| arrive(frame, "t1", "about:blank"));
         assert_eq!(window.loads(), 0, "a later tab goes nowhere by itself");
     }
