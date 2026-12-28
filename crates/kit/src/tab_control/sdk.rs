@@ -7,13 +7,17 @@ use clast_browser_sdk::{
     AnyEndpoint, Client, DialogKind, DriveInput, Error, ErrorCode, Tab, Watch, WatchFrame,
     WatchedDialogState,
 };
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use super::{DIALOG_POLL, Drive, DriveError, Frame, Frames, Reach, Sent};
 use crate::watched_input::{CONNECTION_LOST, SERVICE_STOPPED, connection_message, ended_message};
 
 /// How often a driver looks whether its connection still is one.
 const LOST_POLL: Duration = Duration::from_millis(500);
+
+/// How long a server that could not be reached is left alone. Each try
+/// starts an `ssh`.
+const REACH_AGAIN: Duration = Duration::from_secs(5);
 
 /// The service's stream of the tab's viewport, connected on the first
 /// frame asked for.
@@ -276,11 +280,19 @@ pub fn drive_failed(error: &Error) -> String {
 ///
 /// Every call the person waits for has a time limit. A call that fails or
 /// runs out of time drops the connection, which hands the tab back.
+///
+/// On a server it reads over the connection that calls and watches share,
+/// and has one of its own only while the person drives.
 pub struct DialogDriver {
     endpoint: AnyEndpoint,
     session: String,
     tab: Tab,
     client: Option<Client>,
+    /// Closing `client` hands the tab back.
+    owns_client: bool,
+    /// Why the server could not be reached, and until when that is taken to
+    /// be so.
+    unreached: Option<(Instant, DriveError)>,
     driving: bool,
     /// The open dialog, as the service last said.
     dialog: Option<u64>,
@@ -299,6 +311,8 @@ impl DialogDriver {
             session,
             tab,
             client: None,
+            owns_client: false,
+            unreached: None,
             driving: false,
             dialog: None,
             opening: false,
@@ -307,11 +321,49 @@ impl DialogDriver {
         }
     }
 
-    async fn connect(&mut self) -> Result<&mut Client, Error> {
-        if self.client.is_none() {
-            self.client = Some(self.endpoint.driver().await?);
+    async fn connect(&mut self, to_drive: bool) -> Result<&mut Client, Error> {
+        if to_drive && !self.owns_client {
+            self.client = None;
         }
+        if self.client.is_none() {
+            let (client, owned) = match &self.endpoint {
+                AnyEndpoint::Remote(server) if !to_drive => (server.for_person().await?, false),
+                endpoint => (endpoint.driver().await?, true),
+            };
+            self.client = Some(client);
+            self.owns_client = owned;
+        }
+        self.unreached = None;
         Ok(self.client.as_mut().expect("connected above"))
+    }
+
+    /// Connects to a server to read, unless it just could not be reached.
+    /// Signing in takes longer than a read may, and has its own limit.
+    async fn reach(&mut self) -> Result<(), DriveError> {
+        if self.client.is_some() || matches!(self.endpoint, AnyEndpoint::Local(_)) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if let Some((until, error)) = &self.unreached
+            && now < *until
+        {
+            return Err(error.clone());
+        }
+        let connected = self.connect(false).await.map(drop);
+        connected.map_err(|error| {
+            let error = self.refused(error);
+            self.unreached = Some((Instant::now() + REACH_AGAIN, error.clone()));
+            error
+        })
+    }
+
+    /// How long the service may take to say what the tab shows. The end of a
+    /// connection to a server is told by its own limit.
+    fn reads_within(&self) -> Duration {
+        match self.endpoint {
+            AnyEndpoint::Local(_) => Duration::from_secs(3),
+            AnyEndpoint::Remote(_) => Duration::from_secs(30),
+        }
     }
 
     fn see(&mut self, watched: WatchedDialogState) -> WatchedDialogState {
@@ -356,7 +408,7 @@ impl Drive for DialogDriver {
     async fn take(&mut self) -> Result<(), DriveError> {
         let taken = async {
             let (session, tab) = (self.session.clone(), self.tab.clone());
-            let client = self.connect().await?;
+            let client = self.connect(true).await?;
             // The browser treats a cancel with no composition as a no-op.
             // The first drive takes the tab without a page click or key.
             client
@@ -450,25 +502,24 @@ impl Drive for DialogDriver {
             return Ok(None);
         }
         let (session, tab) = (self.session.clone(), self.tab.clone());
+        let within = self.reads_within();
         if !poll {
             // After a command: over the connection it used, if it left one.
             let Some(client) = &mut self.client else {
                 return Ok(None);
             };
-            let read = timeout(
-                Duration::from_secs(3),
-                client.browser().watched_dialog(&session, &tab),
-            );
+            let read = timeout(within, client.browser().watched_dialog(&session, &tab));
             return match read.await {
                 Ok(Ok(watched)) => Ok(Some(self.see(watched))),
                 _ => Err(DriveError::Failed("Could not read the page dialog.".into())),
             };
         }
+        self.reach().await?;
         let read = async {
-            let client = self.connect().await?;
+            let client = self.connect(false).await?;
             client.browser().watched_dialog(&session, &tab).await
         };
-        match timeout(Duration::from_secs(3), read).await {
+        match timeout(within, read).await {
             Ok(Ok(watched)) => Ok(Some(self.see(watched))),
             Ok(Err(error)) if error.code() == Some(ErrorCode::Unsupported) => {
                 self.legacy = true;
@@ -531,6 +582,9 @@ impl Drive for DialogDriver {
                 Err(_) => {
                     return Err(DriveError::Failed("Handing the tab back timed out.".into()));
                 }
+            }
+            if matches!(self.endpoint, AnyEndpoint::Remote(_)) {
+                self.client = None;
             }
         }
         self.driving = false;

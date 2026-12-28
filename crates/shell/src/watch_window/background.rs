@@ -258,7 +258,8 @@ impl Background {
 
     fn link(&self, session: String) -> Link {
         Link {
-            endpoint: self.endpoint.clone(),
+            home: self.endpoint.clone(),
+            server: None,
             session,
             created_ms: None,
             own: false,

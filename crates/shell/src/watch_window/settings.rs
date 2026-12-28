@@ -18,10 +18,10 @@ use gpui_kit_assets::IconName;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::home::{HomeWindow, NO_ANSWER, NOT_RUNNING, OTHER_STATE_DIR, failure};
+use super::home::{HomeWindow, NO_ANSWER, NOT_RUNNING, OTHER_STATE_DIR, Selected, failure};
 use super::own_window::OwnWindow;
 use super::{content_width, replace_view};
-use crate::sessions::{POLL_EVERY, SessionKey};
+use crate::sessions::POLL_EVERY;
 use crate::settings::Section;
 use crate::settings_search::{Entry, Target};
 use crate::ui::settings::{Offer, Own, SettingsEvent, SettingsView};
@@ -96,7 +96,7 @@ pub(super) fn offers(entry: &Entry) -> bool {
 /// Where the screen was opened, and where closing it goes.
 pub(super) enum Back {
     /// The session marked in the list.
-    Sessions(Option<SessionKey>),
+    Sessions(Option<Selected>),
     /// Opened for a setting, if there is one, from the person's own tabs.
     OwnTabs(Option<&'static Entry>),
 }
