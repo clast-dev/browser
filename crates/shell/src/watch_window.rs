@@ -776,6 +776,7 @@ struct WatchWindow {
     /// What agents' tabs want to save and to read: those of the watched
     /// session, if it is on this computer, and then what is left of others.
     files: Vec<Entity<Files>>,
+    files_events: Vec<Subscription>,
     _recording_events: [Subscription; 2],
     send: mpsc::UnboundedSender<Command>,
     /// The watch and drive tasks of `tab`.
@@ -873,6 +874,7 @@ impl WatchWindow {
             chromium: false,
             notes,
             files: Vec::new(),
+            files_events: Vec::new(),
             _recording_events: recording_events,
             send: connection.send.clone(),
             tasks: Vec::new(),
@@ -1138,8 +1140,11 @@ impl WatchWindow {
         self.address_bar.reset();
         self.clear_strip_notice();
         self.after_hand_back = None;
+        self.stop_files(cx);
         self.ended = Some(message);
         self.ended_closed = false;
+        // What still runs is told here, too.
+        self.start_files(window, cx);
         self.stop_notes(window, cx);
     }
 
@@ -1366,11 +1371,14 @@ impl WatchWindow {
         }
         self.detach(window, cx);
         self.tab = Tab(tab.id.clone());
-        self.show_files(cx);
-        self.ended = None;
+        let ended = self.ended.take().is_some();
         self.recording_error = None;
         self.pick_at = None;
         self.control = Control::default();
+        match ended {
+            true => self.start_files(window, cx),
+            false => self.show_files(cx),
+        }
         self.pending = None;
         self.press = None;
         self.composer.cancel();
@@ -1574,6 +1582,7 @@ impl WatchWindow {
     fn control_changed(&mut self, control: Control, window: &mut Window, cx: &mut App) {
         let closed = self.control.dialog.is_some() && control.dialog.is_none();
         self.update_control(control, window);
+        self.show_files(cx);
         if closed {
             self.reply_after_dialog(window, cx);
         }

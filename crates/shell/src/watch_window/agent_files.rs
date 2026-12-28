@@ -3,6 +3,8 @@
 //! said yes to goes on after that, and the next agent's tab they see tells how
 //! it went.
 
+use std::collections::HashSet;
+
 use clast_browser_sdk::{AppHost, Endpoint, Error};
 use gpui::{App, Context, Entity, Global, Window, div, prelude::*};
 use tokio::sync::mpsc;
@@ -22,10 +24,11 @@ async fn watch(
     mut answers: mpsc::UnboundedReceiver<Answer>,
     tell: impl Fn(News),
 ) {
+    let mut saving = HashSet::new();
     loop {
         match attach(&endpoint, &session, &mut made).await {
             Ok(Some(app)) => {
-                if !follow(app, &mut answers, &tell).await {
+                if !follow(app, &mut answers, &mut saving, &tell).await {
                     return;
                 }
                 tell(News::Lost);
@@ -80,10 +83,14 @@ fn left(cx: &mut App) -> Vec<Entity<Files>> {
 }
 
 impl WatchWindow {
-    /// Answers for the watched session from now on.
+    /// Answers for the watched session from now on, unless the watch ended.
     pub(super) fn start_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link.own {
+            return;
+        }
         self.files = left(cx);
-        if let Some(endpoint) = self.link.here().cloned() {
+        let endpoint = self.link.here().filter(|_| self.ended.is_none());
+        if let Some(endpoint) = endpoint.cloned() {
             let (answers, answered) = mpsc::unbounded_channel();
             let (tell, mut news) = mpsc::unbounded_channel();
             let (session, made) = (self.link.session.clone(), self.link.created_ms);
@@ -105,25 +112,27 @@ impl WatchWindow {
             });
             self.files.insert(0, files);
         }
+        self.files_events.clear();
         for files in &self.files {
-            cx.observe(files, |view, _, cx| {
-                view.show_files(cx);
-                cx.notify();
-            })
-            .detach();
-            cx.subscribe_in(files, window, |view, _, _: &Answered, window, cx| {
-                if !view.notes.has_keys(window, cx) {
-                    view.focus.focus(window, cx);
-                }
-            })
-            .detach();
+            self.files_events.extend([
+                cx.observe(files, |view, _, cx| {
+                    view.show_files(cx);
+                    cx.notify();
+                }),
+                cx.subscribe_in(files, window, |view, _, _: &Answered, window, cx| {
+                    if !view.notes.has_keys(window, cx) {
+                        view.focus.focus(window, cx);
+                    }
+                }),
+            ]);
         }
         self.show_files(cx);
     }
 
     /// The watched session's, which know the tab on show.
     fn session_files(&self) -> Option<&Entity<Files>> {
-        self.files.first().filter(|_| self.link.here().is_some())
+        let watches = self.link.here().is_some() && self.ended.is_none();
+        self.files.first().filter(|_| watches)
     }
 
     /// Those with a card to show, the watched session's first.
@@ -132,12 +141,15 @@ impl WatchWindow {
     }
 
     /// Tells them what the person sees.
-    pub(super) fn show_files(&self, cx: &mut Context<Self>) {
+    pub(super) fn show_files(&self, cx: &mut App) {
         let front = self.front_files(cx).cloned();
         for files in &self.files {
             let watched = self.session_files() == Some(files);
             files.update(cx, |files, cx| match watched {
-                true => files.show(Some(self.tab.clone()), cx),
+                true => {
+                    files.drives(self.control.driving);
+                    files.show(Some(self.tab.clone()), cx);
+                }
                 false if front.as_ref().is_some_and(|front| *front == cx.entity()) => {
                     files.show(None, cx);
                 }
@@ -222,8 +234,6 @@ mod session_tests {
                         by_person,
                         ..
                     } => return (request, want, by_person),
-                    // Every app of the session hears of each download.
-                    News::Done { .. } => {}
                     other => panic!("expected a question, got {other:?}"),
                 }
             }
@@ -383,6 +393,9 @@ mod session_tests {
             }
         }
         assert_eq!(ends, [(request, true)]);
+
+        // The service tells every app, but the second window saved nothing.
+        assert!(again.news.try_recv().is_err());
         assert!(!again.runs.is_finished());
     }
 
@@ -453,7 +466,7 @@ mod window_tests {
     use gpui_component::Root;
 
     use super::super::tests::{empty_page, watching};
-    use super::super::{Frame, Link, Target, shown};
+    use super::super::{Control, Frame, Link, StripTab, Target, shown};
     use super::*;
 
     fn asks(request: u64, tab: &str, want: AppWant, by_person: bool) -> News {
@@ -541,10 +554,49 @@ mod window_tests {
         let (files, _answered) = session(&view, cx);
         let field = AppWant::Files { multiple: false };
         hear(&files, asks(1, "t1", field.clone(), false), cx);
+        // The person has the tab in another window.
+        hear(&files, asks(4, "t1", field.clone(), true), cx);
+        view.update_in(cx, |view, window, cx| {
+            let mut control = Control::default();
+            control.driving = true;
+            view.control_changed(control, window, cx);
+        });
         hear(&files, asks(2, "t2", field.clone(), true), cx);
         assert!(!cx.did_prompt_for_paths());
         hear(&files, asks(3, "t1", field, true), cx);
         assert!(cx.did_prompt_for_paths());
+    }
+
+    #[gpui::test]
+    fn an_ended_watch_asks_nothing_until_the_person_watches_again(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        let (files, mut answered) = session(&view, cx);
+        files.update(cx, |files, cx| {
+            files.pretend_saving(1, "/tmp/a.pdf".into(), cx)
+        });
+        answered.try_recv().unwrap();
+        hear(&files, download(2), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.end("The tab closed.".into(), window, cx);
+            assert_eq!(view.session_files(), None);
+            assert_eq!(view.front_files(cx), Some(&files), "it still runs");
+        });
+        assert!(answered.is_closed() && answered.try_recv().is_err());
+        assert_eq!(
+            files.read_with(cx, |files, _| files.line()),
+            "Downloading “a.pdf”…"
+        );
+        let next = StripTab {
+            id: "t2".into(),
+            label: "Next".into(),
+        };
+        view.update_in(cx, |view, window, cx| view.switch_to(&next, window, cx));
+        let (again, _answered) = session(&view, cx);
+        assert_ne!(again, files);
+        hear(&again, download(3), cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.front_files(cx), Some(&again))
+        });
     }
 
     #[gpui::test]

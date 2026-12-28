@@ -88,10 +88,11 @@ pub(super) async fn relay(
     mut answers: mpsc::UnboundedReceiver<Answer>,
     tell: impl Fn(News),
 ) -> Infallible {
+    let mut saving = HashSet::new();
     loop {
         match attached {
             Ok(app) => {
-                if !follow(app, &mut answers, &tell).await {
+                if !follow(app, &mut answers, &mut saving, &tell).await {
                     break;
                 }
                 tell(News::Lost);
@@ -109,13 +110,14 @@ pub(super) async fn relay(
 /// Until the service hangs up. `false` if there is nothing more to follow:
 /// nobody can answer any more and no download runs, or the service is too old
 /// to say how a download went. Then it refuses all, as it does without an app.
+/// `saving` has the downloads this app said yes to, which outlast a connection.
 pub(super) async fn follow(
     mut app: AppHost,
     answers: &mut mpsc::UnboundedReceiver<Answer>,
+    saving: &mut HashSet<u64>,
     tell: &impl Fn(News),
 ) -> bool {
     let mut answering = true;
-    let mut saving = HashSet::new();
     while answering || !saving.is_empty() {
         tokio::select! {
             answer = answers.recv(), if answering => {
@@ -164,8 +166,10 @@ pub(super) async fn follow(
                     tell(News::Ended { request, end });
                 }
                 Ok(Some(Event::AppDownloadEnded { request, saved })) => {
-                    saving.remove(&request);
-                    tell(News::Done { request, ok: saved });
+                    // Every app hears of it, also of what another one saved.
+                    if saving.remove(&request) {
+                        tell(News::Done { request, ok: saved });
+                    }
                 }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => return true,
@@ -352,6 +356,8 @@ pub(super) struct Files {
     /// Whether the window shows the tabs now, and the one on show.
     open: bool,
     shown: Option<Tab>,
+    /// The person's clicks in the tab on show come from this window.
+    drives: bool,
     /// The item the card is about, and since when.
     front_since: Option<(u64, Instant)>,
     /// When the last press on the card began.
@@ -370,6 +376,7 @@ impl Files {
             folder,
             open: false,
             shown: None,
+            drives: true,
             front_since: None,
             pressed: None,
         }
@@ -386,6 +393,11 @@ impl Files {
             (self.open, self.shown) = (true, shown);
             cx.notify();
         }
+    }
+
+    /// Whether the person has control of the tab on show in this window.
+    pub fn drives(&mut self, drives: bool) {
+        self.drives = drives;
     }
 
     /// The window shows something else, or it closed.
@@ -438,6 +450,7 @@ impl Files {
                 // Only for a click in the page the person sees, and one dialog
                 // at a time.
                 let by_itself = by_person
+                    && self.drives
                     && matches!(want, AppWant::Files { .. })
                     && self.shown.as_ref() == Some(&tab)
                     && !self.has_dialog();
@@ -482,6 +495,7 @@ impl Files {
                     }
                     if matches!(item.state, State::Saving(_)) {
                         // Its end can come while nobody listens.
+                        item.hidden = false;
                         item.problem = Some("The app lost track of it. Look in the folder.");
                         continue;
                     }
@@ -625,16 +639,18 @@ impl Files {
     /// Takes away what the card says of `id`, until it changes.
     fn dismiss(&mut self, id: u64, cx: &mut Context<Self>) {
         match self.item(id) {
-            Some(item) if matches!(item.state, State::Saving(_)) => item.hidden = true,
+            Some(item) if matches!(item.state, State::Saving(_)) && item.problem.is_none() => {
+                item.hidden = true;
+            }
             _ => self.items.retain(|item| item.id != id),
         }
         cx.notify();
     }
 
-    /// Where downloads are or go.
+    /// Where downloads go that still run.
     fn places(&self) -> impl Iterator<Item = PathBuf> {
         self.items.iter().filter_map(|item| match &item.state {
-            State::Saving(path) | State::Saved(path) => Some(path.clone()),
+            State::Saving(path) => Some(path.clone()),
             _ => None,
         })
     }
@@ -871,12 +887,14 @@ impl Files {
             return;
         };
         // The dialog asks before it gives the name of a file that is there. One
-        // that came while it was up may have come after that.
+        // that came while it was up may have come after that, and one that is
+        // on its way it does not know.
         let changed = changed_at(&path);
-        if changed.is_some_and(|changed| changed >= opened)
+        let taken = self.taken(cx);
+        if (changed.is_some_and(|changed| changed >= opened) || reserved(&taken, &path))
             && let (Some(folder), Some(name)) = (path.parent(), path.file_name())
         {
-            path = free_name(folder, &name.to_string_lossy(), &self.taken(cx));
+            path = free_name(folder, &name.to_string_lossy(), &taken);
             return self.save_at(id, path, false, cx);
         }
         self.save_at(id, path, changed.is_some(), cx);
@@ -1198,6 +1216,16 @@ mod tests {
 
         card.click(Files::dismiss);
 
+        // Nobody may ever hear of its end, so the person can take it away.
+        card.download(6, "t1", "a.pdf");
+        card.click(Files::save);
+        card.click(Files::dismiss);
+        assert_eq!(card.says(), "");
+        card.hear(News::Lost);
+        assert_eq!(card.says(), "Downloading “a.pdf”…");
+        card.click(Files::dismiss);
+        assert!(card.files.read_with(card.cx, |files, _| files.is_empty()));
+
         // It stops. A new one counts from the start.
         card.download(1, "t1", "c.pdf");
         card.click(Files::save);
@@ -1309,6 +1337,14 @@ mod tests {
         card.cx.run_until_parked();
         let free = card.folder.path().join("late (2).pdf");
         assert_eq!(card.answers(), [(2, save(&free, false))]);
+
+        // The dialog does not know of a download on its way there.
+        card.download(3, "t1", "c.pdf");
+        card.click(Files::ask_with_dialog);
+        card.cx.simulate_new_path_selection(|_| Some(free));
+        card.cx.run_until_parked();
+        let free = card.folder.path().join("late (2) (2).pdf");
+        assert_eq!(card.answers(), [(3, save(&free, false))]);
     }
 
     #[gpui::test]
